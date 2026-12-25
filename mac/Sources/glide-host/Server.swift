@@ -654,7 +654,7 @@ final class Server: @unchecked Sendable {
     /// Settings window: clipboard, audio and file-transfer options for the next session.
     func updateSharing(_ c: HostConfig) {
         lock.lock(); settingsValue.applySharing(c); let s = settingsValue; lock.unlock()
-        log("settings: next session: clipboard \(s.clipboardEnabled ? "on" : "off")\(s.clipboardSyncConcealed ? " (concealed too)" : ""), audio \(s.audioEnabled ? "on" : "off"), files \(s.files.enabled ? "on" : "off") (receiving \(s.files.receive ? "on" : "off") into \(s.files.downloadDir.path)), security keys \(s.securityKeysEnabled ? "offered" : "off"), USB devices \(s.usb?.isEnabled == true ? "on" : "off") (both apply now)")
+        log("settings: next session: clipboard \(s.clipboardEnabled ? "on" : "off")\(s.clipboardSyncConcealed ? " (concealed too)" : ""), audio \(s.audioEnabled ? "on" : "off"), files \(s.files.enabled ? "on" : "off") (receiving \(s.files.receive ? "on" : "off") into \(s.files.downloadDir.path)), security keys \(s.securityKeysEnabled ? "offered" : "off"), USB devices \(s.usb?.isEnabled == true ? "on" : "off"), power commands \(s.powerEnabled ? "on" : "off"), privacy screen \(s.privacyScreenEnabled ? "on" : "off") (these four apply now)")
         if !s.files.enabled { SessionFiles.kept.forget() }
         // The switch for this Mac's files counts at once. (A session with the screen asks for each question.)
         if !s.files.folders {
@@ -665,6 +665,8 @@ final class Server: @unchecked Sendable {
         for session in sessions.all { session.securityKeysSettingChanged(s.securityKeysEnabled) }
         // So does USB redirection: a new UsbCaps (§8.1 step 3).
         for session in sessions.all { session.usbSettingChanged(s.usb) }
+        // And the power commands and the privacy screen: a new PowerCaps (§12.1).
+        for session in sessions.all { session.powerSettingChanged(commands: s.powerEnabled, hiding: s.privacyScreenEnabled) }
     }
 
     /// Whether the dialer has a PC to dial (setDialTarget with an address).

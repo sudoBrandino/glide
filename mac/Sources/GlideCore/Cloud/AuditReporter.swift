@@ -212,6 +212,16 @@ public final class AuditReporter: @unchecked Sendable {
         report("session.local_end", sessionId: sessionId, detail: ["by": .string(byHostUser ? "host_user" : "viewer_user")])
     }
 
+    /// `session.power`: the host accepted this command (`PowerAction.auditName`).
+    public func power(sessionId: String, action: String) {
+        report("session.power", sessionId: sessionId, detail: ["action": .string(action)])
+    }
+
+    /// `session.privacy_screen`: the host's screens went black, or show something again (`ended`: why).
+    public func privacyScreen(sessionId: String, ended: String?) {
+        report("session.privacy_screen", sessionId: sessionId, detail: ended.map { ["on": .bool(false), "reason": .string($0)] } ?? ["on": .bool(true)])
+    }
+
     public func error(code: String, message: String, sessionId: String? = nil) {
         let message = String(String.UnicodeScalarView(message.unicodeScalars.prefix(500)))
         report("client.error", sessionId: sessionId, detail: [

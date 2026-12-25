@@ -70,6 +70,9 @@ pub enum Action {
     ShowFiles(bool),
     /// Disconnect one that does, by its connection's number.
     EndFiles(u64),
+    /// Whether other computers may use the power commands here, and hide the screen.
+    AllowPower(bool),
+    AllowPrivacy(bool),
     /// Let a new computer pair for two minutes, or stop.
     Pairing(bool),
     /// End a paired computer's access (after asking): its key.
@@ -198,6 +201,9 @@ pub struct Host {
     pub address: Option<String>,
     pub key: Option<String>,
     pub paired: Vec<Paired>,
+    /// What a computer that controls this one may do besides.
+    pub power: bool,
+    pub privacy: bool,
     /// Seconds a new computer can still pair.
     pub pairing_left: Option<u64>,
     pub can_pair: bool,
@@ -618,6 +624,18 @@ impl Settings {
             }
             card.end();
         }
+
+        p.title("What they may do");
+        let mut card = Card::new(p);
+        let (mut power, mut privacy) = (h.power, h.privacy);
+        if card.switch("power", "Lock, sleep, restart and shut down", "From the menu of the computer that controls this one. It can also wake this one, if this computer’s settings allow it.", &mut power, true) {
+            out.push(Action::AllowPower(power));
+        }
+        card.line();
+        if card.switch("privacy", "Hide the screen", "This computer’s own screens go black while it is controlled. Esc takes it back at any time, and locks it.", &mut privacy, true) {
+            out.push(Action::AllowPrivacy(privacy));
+        }
+        card.end();
 
         if let Some(f) = &h.firewall {
             p.title("Windows Firewall");
@@ -1117,6 +1135,8 @@ mod tests {
                 files: true,
                 can_pair: true,
                 anywhere: Some(Anywhere { server: Some("meet.example.org".into()), from: None, gone: None, unseen: false, status: ("Paired computers can reach this one from anywhere.".into(), Tone::Good) }),
+                power: true,
+                privacy: true,
                 pairing_note: "Opens pairing for two minutes. Both screens show the same code.".into(),
                 firewall: Some(Firewall { text: "Windows Firewall lets Glide in on private networks.".into(), tone: Tone::Good, ..Default::default() }),
                 ..Default::default()

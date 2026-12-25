@@ -257,6 +257,24 @@ fn what_the_host_refuses() {
     v.end();
 }
 
+/// Power commands and the privacy screen (§12) are about the whole computer, so never in an envelope.
+#[test]
+fn no_stream_carries_a_power_command() {
+    let _turn = crate::host::power::tests::my_turn();
+    let (desk, power) = (desk(), Arc::new(crate::host::power::tests::FakeDesk::default()));
+    desk.desk().power = Some(power.clone());
+    let mut v = Many::new(&desk, ALL | crate::protocol::CAP_POWER);
+    v.begin().opened(1, 2);
+    for m in [ClientMsg::PowerCommand { action: 3 }, ClientMsg::PrivacySwitch { on: 1 }, ClientMsg::PrivacySwitch { on: 0 }] {
+        v.send(&wrap(1, &m.encode()));
+    }
+    v.settle();
+    thread::sleep(Duration::from_millis(100));
+    v.settle();
+    v.end();
+    assert!(power.done.lock().unwrap().is_empty() && power.hid_nothing_after.lock().unwrap().is_empty());
+}
+
 #[test]
 fn a_display_that_fails_costs_only_its_window() {
     let desk = desk();

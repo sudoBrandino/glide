@@ -29,6 +29,8 @@ pub enum Action {
     Test { address: String, turn: u64 },
     /// Save the form; answer with [`Computers::saved`] or [`Computers::refused`].
     Save { editing: Option<String>, draft: Draft },
+    /// Ask a computer that sleeps to wake up.
+    Wake(String),
     /// Stop connecting to a computer that is still in `Facts::opening`.
     Cancel(String),
     ThisComputer,
@@ -786,6 +788,9 @@ impl Computers {
         if is_org(r) && r.supported {
             v.push(item(icons::EYE, "View only", "", Action::Connect { id: id(), view_only: true }));
         }
+        if r.wakes && r.online != Some(true) && !r.active {
+            v.push(item(icons::POWER, "Wake", "", Action::Wake(id())));
+        }
         if is_saved(r) {
             v.push(item(icons::STAR, if r.favorite { "Take out of favorites" } else { "Favorite" }, "Alt+T", Action::Favorite { id: id(), on: !r.favorite }));
             v.push(item(icons::EDIT, "Edit…", "F2", Action::Edit(id())));
@@ -1122,7 +1127,7 @@ mod tests {
     use crate::ui::theme::{Contrast, DARK, LIGHT};
 
     fn row(id: &str, name: &str, address: &str) -> Row {
-        Row { id: id.into(), name: name.into(), address: address.into(), group: String::new(), status: "Paired".into(), paired: true, last_used: "2 hours ago".into(), active: false, favorite: false, supported: true, online: None }
+        Row { id: id.into(), name: name.into(), address: address.into(), group: String::new(), status: "Paired".into(), paired: true, last_used: "2 hours ago".into(), active: false, favorite: false, supported: true, online: None, wakes: false }
     }
 
     fn rows() -> Vec<Row> {
@@ -1403,6 +1408,16 @@ mod tests {
             w.frame(3.0, e, |ui| out.extend(v.ui(ui)));
         }
         assert_eq!(out, [Action::Connect { id: "b".into(), view_only: false }]);
+    }
+
+    #[test]
+    fn wake_is_for_computers_that_may_sleep() {
+        let v = view();
+        let wake = |r: Row| v.menu_items(&r).iter().any(|i| i.label == "Wake");
+        let r = Row { wakes: true, ..row("z", "Studio Mac", "192.168.1.20") };
+        assert!(wake(r.clone()) && wake(Row { online: Some(false), ..r.clone() }));
+        assert!(!wake(Row { online: Some(true), ..r.clone() }) && !wake(Row { active: true, ..r.clone() }));
+        assert!(!wake(Row { wakes: false, ..r }), "nothing is known to wake it with");
     }
 
     /// A screen reader reads a row's button alone: it says which computer it is for.

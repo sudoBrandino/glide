@@ -7,6 +7,7 @@
 use super::stream::{Action, StreamAction};
 use crate::cloud::perms::Flow;
 use crate::cloud::{Direction, Permissions, SecurityKeyGrant};
+use crate::power::{PowerCaps, PRIVACY_NOT_ALLOWED, STATUS_NOT_ALLOWED};
 use crate::protocol::*;
 use crate::streams;
 use std::sync::Arc;
@@ -63,6 +64,11 @@ impl Gate {
         is_secure(pt) && self.allows() == Allows::Everything
     }
 
+    /// The same for what was let in and had to wait since then.
+    pub fn still_lets_in(&self, a: &Action) -> bool {
+        self.allows() == Allows::Everything || only_the_session(a)
+    }
+
     /// A message to the viewer.
     pub fn lets_out(&self, pt: &[u8]) -> bool {
         self.0.is_none() || itself(pt, streams::From::Host).is_some_and(|pt| says_nothing(pt) || self.permits(Flow::FromHost, pt))
@@ -105,6 +111,9 @@ fn only_the_session(a: &Action) -> bool {
         // As `SelectDisplay`: the pictures wait.
         Action::Stream(StreamAction::Open { .. } | StreamAction::Close(_) | StreamAction::Focus(_)) => true,
         Action::Stream(StreamAction::Data(_, a)) => only_the_session(a),
+        // The computer's own screens show the desktop again.
+        Action::Privacy(on) => !on,
+        Action::Power(_) => false,
         Action::DisplayPreference(_) | Action::Folder(_) | Action::AwayServer(_) => false,
     }
 }
@@ -128,6 +137,10 @@ fn says_nothing(pt: &[u8]) -> bool {
         MSG_FILE_PULL_RESULT => pt.get(1).is_some_and(|s| *s != 0),
         MSG_FILE_ANSWER | MSG_FILE_CLIP_LISTING | MSG_FILE_RESUME_AT | MSG_FILES_RESULT => pt.get(5).is_some_and(|s| *s != 0),
         MSG_FOLDER_LISTING => matches!(HostMsg::decode_slice(pt), Ok(HostMsg::Folder(FolderMsg::Listing { status, entries, .. })) if status != 0 && entries.is_empty()),
+        // Nothing is offered now, or allowed. What is offered names the network cards.
+        MSG_POWER_CAPS => matches!(HostMsg::decode_slice(pt), Ok(HostMsg::PowerCaps(c)) if c == PowerCaps::default()),
+        MSG_POWER_RESULT => pt.get(2) == Some(&STATUS_NOT_ALLOWED),
+        MSG_PRIVACY_STATE => pt.get(1..3) == Some(&[0, PRIVACY_NOT_ALLOWED][..]),
         MSG_FILE_CLIP => pt.get(5..9) == Some(&[0; 4][..]),
         _ => false,
     }
@@ -143,7 +156,7 @@ mod tests {
     fn closed_only_a_few_messages_get_out() {
         let gate = Gate::new(|| Allows::Nothing);
         let out: Vec<u8> = (0..=255).filter(|ty| gate.lets_out(&[*ty, 0, 1, 0, 0, 0, 1, 0, 0, 0])).collect();
-        assert_eq!(out, [0x02, 0x03, 0x05, 0x06, 0x07, 0x31, 0x44, 0x46, 0x47, 0x51, 0x60, 0x70, 0x76, 0xB0, 0xB2, 0xB3, 0xD8, 0xDD, 0xE8, 0xEB]);
+        assert_eq!(out, [0x02, 0x03, 0x05, 0x06, 0x07, 0x31, 0x44, 0x46, 0x47, 0x51, 0x60, 0x70, 0x76, 0xB0, 0xB2, 0xB3, 0xD2, 0xD8, 0xDD, 0xE8, 0xEB]);
         let watch = Gate::new(|| Allows::ToWatch);
         let more: Vec<u8> = (0..=255).filter(|ty| watch.lets_out(&[*ty, 0, 1, 0, 0, 0, 1, 0, 0, 0]) && !out.contains(ty)).collect();
         assert_eq!(more, [0x04, 0x40, 0x41, 0x42, 0x43, 0x50, 0x61, 0x81]);
@@ -221,6 +234,39 @@ mod tests {
         assert!(!Gate::default().lets_in_secure(&[]));
         // What goes to the broker by its type.
         assert!(!crate::secure::outer::is_outer(streams::DATA));
+    }
+
+    /// §12: only with everything allowed, and never in an envelope. Showing the desktop again always works.
+    #[test]
+    fn power_commands_need_everything() {
+        use crate::power::{Card, CARD_WIRED, WAKE_ON};
+        let offer = PowerCaps { actions: 1, cards: vec![Card { mac: [2, 0, 0, 0, 0, 1], kind: CARD_WIRED, wake: WAKE_ON, ip: [192, 168, 1, 50].into() }], ..Default::default() };
+        for allows in [Allows::Nothing, Allows::ToWatch, Allows::Everything] {
+            let (gate, all) = (Gate::new(move || allows), allows == Allows::Everything);
+            let (off, on) = (ClientMsg::PrivacySwitch { on: 0 }, ClientMsg::PrivacySwitch { on: 1 });
+            for (m, passes) in (0..=6).map(|action| (ClientMsg::PowerCommand { action }, all)).chain([(on, all), (off, true)]) {
+                let pt = m.encode();
+                assert_eq!(gate.lets_in(&pt, &dispatch(&pt).unwrap()), passes, "{allows:?} {m:?}");
+                let w = streams::wrap(1, &pt);
+                assert!(streams::Msg::decode(&w, streams::From::Viewer).is_none());
+                assert!(!dispatch(&w).is_ok_and(|a| matches!(a, Action::Power(_) | Action::Privacy(_) | Action::Stream(_))), "{m:?}");
+            }
+            let mut out = vec![(HostMsg::PowerCaps(PowerCaps::default()), true), (HostMsg::PowerCaps(offer.clone()), all)];
+            for flags in 1..=255 {
+                out.push((HostMsg::PowerCaps(PowerCaps { privacy: flags, ..Default::default() }), all));
+                out.push((HostMsg::PowerCaps(PowerCaps { flags, ..Default::default() }), all));
+            }
+            for n in 0..=20 {
+                out.push((HostMsg::PowerResult { action: 1, status: n }, all || n == STATUS_NOT_ALLOWED));
+                out.push((HostMsg::PrivacyState { on: false, reason: n }, all || n == PRIVACY_NOT_ALLOWED));
+                out.push((HostMsg::PrivacyState { on: true, reason: n }, all));
+            }
+            for (m, passes) in out {
+                let pt = m.encode();
+                assert_eq!(gate.lets_out(&pt), passes, "{allows:?} {m:?}");
+                assert!(!gate.lets_out(&streams::wrap(1, &pt)), "{m:?}");
+            }
+        }
     }
 
     #[test]

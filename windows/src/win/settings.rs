@@ -307,6 +307,8 @@ impl Window {
             }),
             Action::ShowFiles(on) => self.host(|x| x.show_files(on)),
             Action::EndFiles(id) => super::glide_app::end_files(id),
+            Action::AllowPower(on) => self.host(|x| x.switch("power", on)),
+            Action::AllowPrivacy(on) => self.host(|x| x.switch("privacyScreen", on)),
             Action::Pairing(open) => super::glide_app::pairing(open),
             Action::Remove(key) => self.host(|x| x.remove(&key)),
             Action::Anywhere(text) => match crate::away::link::Link::parse(&text) {

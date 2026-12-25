@@ -122,7 +122,7 @@ fn serve(mut fit: SessionFit, from: Receiver<Say>, to: Sender<Answer>) {
                     // Not on a prompt or the lock screen; there may be no picture either.
                     fit.no_picture_expected();
                 } else if fit.failed() {
-                    act = Some(Act::GiveUp);
+                    act = (!fit.later()).then_some(Act::GiveUp);
                 } else {
                     act = fit.plan(display, fps, || device).map(Act::Apply);
                 }

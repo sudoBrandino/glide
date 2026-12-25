@@ -53,6 +53,9 @@ public enum SessionCommand: Hashable, Sendable {
     case sendShortcut(PCShortcut)
     case toggleStats, toggleMute, toggleClipboard, toggleFullScreen, toggleKeyboard, toggleRelativeMouse, toggleModifierMapping, togglePinBar
     case showFiles, sendFiles, getFiles, cancelFiles, showReceivedFiles
+    case power(PowerAction)
+    /// The other computer's own screens go black, or show the desktop again (PROTOCOL.md §12.4).
+    case togglePrivacyScreen
     case refreshPicture, reconnect, disconnect
     case showComputers, showSettings
 
@@ -91,7 +94,7 @@ public indirect enum SessionMenuItem: Equatable, Sendable {
 
 /// The submenus, which the Connection menu in the menu bar shows too.
 public enum SessionSubmenu: String, CaseIterable, Sendable {
-    case display, displayMode, resolution, frameRate, sendToPC, files, input
+    case display, displayMode, resolution, frameRate, sendToPC, files, power, input
 
     public var title: String {
         switch self {
@@ -101,6 +104,7 @@ public enum SessionSubmenu: String, CaseIterable, Sendable {
         case .frameRate: return "Frame Rate"
         case .sendToPC: return "Send to PC"
         case .files: return "Files"
+        case .power: return "Power"
         case .input: return "Input"
         }
     }
@@ -169,6 +173,8 @@ public struct SessionMenuState: Equatable, Sendable {
     public var clipboard: Bool?
     /// What file transfer can do; nil when this session has none (an older Glide, turned off or not allowed).
     public var files: ViewerFiles.State?
+    /// Power commands and the privacy screen; nil when this session has neither.
+    public var power: PowerMenu?
     public var barPinned = false
     public var mapsModifiers = true
     /// Whether it is on; nil when the other computer doesn't take relative motion (an older Glide).
@@ -200,10 +206,14 @@ public enum SessionMenu {
             .info(s.streaming ? "Connected to \(s.computer)" : "Not connected to \(s.computer)"),
             .separator,
         ]
-        for m in [SessionSubmenu.display, .displayMode, .resolution, .frameRate, .sendToPC, .files] { if let items = submenu(m, s) { out.append(.submenu(m, items)) } }
+        for m in [SessionSubmenu.display, .displayMode, .resolution, .frameRate, .sendToPC, .files, .power] { if let items = submenu(m, s) { out.append(.submenu(m, items)) } }
         out.append(.separator)
         if let m = s.muted { out.append(.command(.toggleMute, "Mute Sound", checked: m, enabled: s.streaming)) }
         if let c = s.clipboard { out.append(.command(.toggleClipboard, "Clipboard Sync", checked: c)) }
+        if s.control, let hidden = s.power?.hidden {
+            let pc = s.hostType == .mac || s.hostType == .windows ? "the \(s.hostType.noun)" : "the Other Computer"
+            out.append(.command(.togglePrivacyScreen, "Hide \(pc)’s Screen", checked: hidden, enabled: s.streaming))
+        }
         out.append(.command(.toggleStats, "Stats Overlay", checked: s.statsShown))
         out.append(.command(.toggleFullScreen, s.fullScreen ? "Exit Full Screen" : "Enter Full Screen"))
         if s.control {
@@ -262,6 +272,9 @@ public enum SessionMenu {
             out.append(.command(.cancelFiles, "Cancel File Transfer", enabled: f.busy))
             if f.gets { out += [.separator, .command(.showReceivedFiles, "Show Received Files")] }
             return out
+        case .power:
+            guard s.control, let a = s.power?.actions, !a.isEmpty else { return nil }
+            return a.map { .command(.power($0.action), $0.action.title + ($0.asks ? "…" : ""), enabled: s.streaming) }
         case .input:
             guard s.control else { return nil }
             let relative = s.relativeMouse.map {

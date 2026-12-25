@@ -133,6 +133,8 @@ const TEST_ACTION_TIMER: usize = 5;
 const WM_APP_INPUTCAPS: u32 = WM_APP + 0x40;
 /// What the host's screen shows changed (§3.7).
 const WM_APP_HOST_SCREEN: u32 = WM_APP + 0x41;
+/// The host is open to anyone there (§12.4).
+const WM_APP_NOT_LOCKED: u32 = WM_APP + 0x42;
 /// A lock key changed: read and send the new state once Windows has applied it.
 const LOCK_TIMER: usize = 0x40;
 /// While focused: notice the secure desktop (Ctrl+Alt+Del, UAC) taking the keyboard mid-chord.
@@ -2943,6 +2945,7 @@ fn menu_state(hwnd: HWND, popup: bool) -> menu_model::MenuState {
             relative_mouse: (connected() && sh.input_caps.load(Ordering::Relaxed) & protocol::INPUT_CAPS_RELATIVE != 0).then_some(s.relative.is_some()),
             security_keys: seckey::menu_item(),
             usb: usb::menu(popup),
+            power: sh.power.lock().unwrap().menu(),
         }
     })
 }
@@ -3048,6 +3051,13 @@ fn run_menu_cmd(hwnd: HWND, c: Cmd) {
         Cmd::UsbInstall => usb::install(hwnd),
         Cmd::UsbRepair => usb::repair(hwnd),
         Cmd::UsbStopSharing => usb::stop_sharing_cmd(hwnd),
+        c if connected() && (c == Cmd::TogglePrivacy || c.power().is_some()) => {
+            let sh = &ui().shared;
+            let host = sh.host_name.lock().unwrap().clone();
+            let on = *sh.host_type.lock().unwrap();
+            let (question, chosen) = sh.power.lock().unwrap().chosen(c, &host, on);
+            power(hwnd, question, chosen);
+        }
         Cmd::ToggleSecurityKeys => {
             // The indicator follows with the driver's `Notice::Changed`.
             if let Some(t) = seckey::toggle() {
@@ -3069,6 +3079,19 @@ fn run_menu_cmd(hwnd: HWND, c: Cmd) {
             toast(if on { "Natural scrolling on (reversed)" } else { "Natural scrolling off" });
         }
         _ => {}
+    }
+}
+
+/// Something on the other computer, once the person said yes.
+fn power(hwnd: HWND, question: Option<crate::viewer::power::Question>, chosen: crate::viewer::power::Chosen) {
+    let yes = question.is_none_or(|q| {
+        let kind = if q.danger { Kind::Danger } else { Kind::Primary };
+        prompt::confirm(Some(hwnd), Mark::Attention, &q.title, &q.text, (q.yes, kind), "Cancel")
+    });
+    // The connection it was asked for may have been lost meanwhile.
+    let m = if yes && connected() { ui().shared.power.lock().unwrap().confirmed(chosen) } else { None };
+    if let Some(m) = m {
+        send(m);
     }
 }
 
@@ -3467,6 +3490,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_APP_HOST_SCREEN => {
             host_screen_changed();
+            LRESULT(0)
+        }
+        WM_APP_NOT_LOCKED => {
+            let sh = &ui().shared;
+            let host = sh.host_name.lock().unwrap().clone();
+            let asked = sh.power.lock().unwrap().not_locked(&host);
+            if let Some((question, chosen)) = asked {
+                power(hwnd, Some(question), chosen);
+            }
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == PLACEMENT_TIMER => {
@@ -4103,6 +4135,7 @@ impl Platform for Win {
             Event::Displays => WM_APP_DISPLAYS,
             Event::Panes => WM_APP_PANES,
             Event::HostScreen => WM_APP_HOST_SCREEN,
+            Event::NotLocked => WM_APP_NOT_LOCKED,
             // Read when it is needed.
             Event::HostType => return,
             Event::PairingNotSaved(text) => {

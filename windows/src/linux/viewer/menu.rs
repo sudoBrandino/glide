@@ -24,6 +24,7 @@ fn offered(c: Cmd, card: bool) -> bool {
         C::SendFiles | C::ReceiveFiles | C::CancelFiles | C::OpenReceived => true,
         // Files and folders are copied the same way.
         C::SendFolder => false,
+        C::PowerLock | C::PowerSleep | C::PowerSignOut | C::PowerRestart | C::PowerShutDown | C::TogglePrivacy => true,
         C::ToggleSecurityKeys | C::UsbDevice(_) | C::UsbInstall | C::UsbRepair | C::UsbStopSharing => false,
     }
 }

@@ -265,6 +265,8 @@ The host's offer (§6.4) and the `POST /v1/sessions` response carry the same **p
 - `control: false` = view only: the host drops all input messages, touch, pen and game controllers
   ([PROTOCOL.md](PROTOCOL.md) §3.10, §11) included, and refuses the viewer's file
   offers and clipboard pushes.
+  The power commands and the privacy screen need `control`, too (§12.5). A managed session never learns the
+  host's network cards, so it can't wake it.
 - `clipboard`, `files`: `"both"`, `"to_host"`, `"to_viewer"` or `"off"`, from the data's point of
   view (`to_host` = viewer → host). Each side enforces both what it sends and what it accepts, so
   a modified peer can't get around the other side's check.
@@ -538,7 +540,9 @@ Reported by clients through `POST /v1/audit`, attributed to the reporting device
 for a session that device is part of (or none): `session.file_sent`, `session.file_received`
 (`count`, `bytes`, `names?`, `names_omitted?`, `partial?`), `session.clipboard` (`direction`,
 `kind`: `text`|`image`, `bytes`; never contents), `session.local_end` (`by`:
-`host_user`|`viewer_user`), `client.error` (`code`, `message`).
+`host_user`|`viewer_user`), `session.power` (`action`: `lock`|`sleep`|`sign_out`|`restart`|`shut_down`,
+a command the host accepted), `session.privacy_screen` (`on`; when it ended, also `reason`:
+`viewer`|`taken_back`|`not_allowed`|`not_locked`|`locked`|`failed`), `client.error` (`code`, `message`).
 
 **Files.** A sender reports what it sent, however the transfer ended and whether or not the other
 side confirmed it; that includes files copied on one computer and pasted on the other

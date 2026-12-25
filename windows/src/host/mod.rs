@@ -18,6 +18,8 @@
 //!   `files`: file transfer of one session (§6); `file_window` and `folders`: the folders here for the viewer (§15),
 //!   and `person`: what this computer's person is told about that;
 //! - `evdev`: HID usage → Linux key code;
+//! - `power`: power commands and the privacy screen of a session (§12); `privacy`: when this computer's own
+//!   screens are black;
 //! - `screen`: what the host's screen shows (a prompt or lock screen the viewer can't use), and when
 //!   the viewer is told (§3.7);
 //! - `displays`: which display a session streams and what the viewer is told about it (§3.5);
@@ -51,6 +53,8 @@ pub mod pads;
 pub mod pointer;
 #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
 pub mod linux;
+pub mod power;
+pub mod privacy;
 pub mod screen;
 pub mod session;
 pub mod share;
@@ -68,6 +72,29 @@ pub mod win;
 /// Default TCP port of this host (docs/WINDOWS_HOST.md: 7420 is the Windows viewer's). Linux has its
 /// own, so the two systems of a dual-boot PC keep separate pins.
 pub const DEFAULT_PORT: u16 = if cfg!(target_os = "linux") { 7422 } else { 7421 };
+
+/// Locks this computer, for the privacy screen's second process ([`privacy::Curtain::lock`]).
+pub fn lock_now(again: u32) {
+    #[cfg(windows)]
+    let r = win::power::try_lock(again).map_err(|e| win::hr(&e));
+    #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+    let r = linux::power::lock_after_crash(again);
+    #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-desktop"))))]
+    let r = Err::<(), _>(format!("not on this system ({again})"));
+    if let Err(e) = r {
+        log(&format!("this computer couldn't be locked: {e}"));
+    }
+}
+
+/// The same process asks whether that worked.
+pub fn locked_now() -> bool {
+    #[cfg(windows)]
+    return win::power::locked();
+    #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+    return linux::power::locked_here();
+    #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-desktop"))))]
+    false
+}
 
 /// One log line on stderr with a wall-clock time stamp (UTC, `HH:MM:SS.mmm`).
 pub fn log(line: &str) {

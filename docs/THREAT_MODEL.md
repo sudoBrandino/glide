@@ -127,12 +127,20 @@ security step.** Decline any pairing prompt you didn't start.
   flooding video reconfigurations); the caps above prevent crashes and unbounded memory from
   parsing, not every way to waste CPU.
 
+- **Power commands and waking.** A paired viewer with control can lock, restart or shut down the host. It
+  could do nearly the same with the mouse. The host can turn it off. The wake packet
+  (Wake-on-LAN) has no protection by design: anyone in the same network who knows a card's address can wake
+  the computer, with or without Glide. Waking gives no access: pairing and the lock screen still hold.
+- **Hiding the host's screen:** see [Privacy screen](#privacy-screen).
+
 ### What leaks
 
 - The plaintext preambles show that a connection is Glide and which versions it speaks.
 - Noise XX reveals the **host's** public key (and so its fingerprint) to anyone who connects,
   and tells them whether the host's pairing window is open. The viewer's key is encrypted and
   is sent only after the host key matched its pin.
+- A host tells its paired viewers the hardware and IP addresses of its network cards (at most four), inside the
+  encrypted session and not in managed ones. The viewer keeps them until the pairing is removed.
 - Record sizes and timing aren't hidden. An observer can tell when the screen changes, roughly
   how much, and **when keys are pressed** (each key event is its own small record). It can't
   tell which keys were pressed.
@@ -385,6 +393,52 @@ entitlement and isn't released yet. These are the rules both follow:
   timing, which for a redirected keyboard includes when keys are pressed. The grant's `usb`
   permission is default deny; clients report `session.usb` attach and detach events, never the
   traffic.
+
+## Privacy screen
+
+A viewer can make the host's own screens black (PROTOCOL.md §12.4). What it is for: people who pass by, or sit at the
+host, don't see what the viewer does, and don't find an unlocked desktop afterwards. It is no protection from
+somebody who prepares the computer, opens it up or runs programs on it.
+
+- **The desktop behind it is unlocked.** So everything that ends it, except the viewer who asked for it, locks the
+  computer first and only then takes the black away: the way out at the host, the end of the session (after 10 seconds in
+  which the same viewer may come back), another viewer who connects, the switch in the host's settings, and Glide
+  quitting. Another viewer gets no picture and no input until the computer is locked. "The same viewer" is the same
+  static key, not the same name or address.
+- **The way out can't be taken away.** Input from the viewer never counts as the way out, and nothing the viewer
+  sends, or doesn't read, can switch it off or hold it up. After somebody took the screen back, no viewer can hide it
+  again for 10 minutes, and a viewer never does so by itself. A restart of Glide or of the computer, which a viewer may
+  ask for, ends these 10 minutes. If the computer can't be locked within 5 seconds, although Glide tried in every way it
+  has, the black goes away all the same: a person at the computer isn't shut out of it. The viewer is told clearly
+  that the computer is not locked. That is why it is told before the start if the computer has no password or no
+  screen locker. A Mac that is set never to ask for a password after locking doesn't hide its screen at all.
+- **If Glide crashes** or is killed, the system takes the black away at once, because the windows (or the color tables) belong
+  to the process. A small second process waits for exactly that and locks the computer. The desktop can be seen
+  for a moment. On test machines with Windows, the lock came less than 0.1 seconds later. Without this second process
+  nothing is hidden; if it ends, it is started again, or the computer is locked. If both processes are killed at the
+  same time, nothing locks. That takes a program of the same user, which could unhide the desktop anyway.
+- **If Glide hangs** while the screens are black, that second process locks the computer and then ends Glide's host,
+  so nobody is left in front of a black screen. On Windows, the same happens if only the thread that draws the black and
+  watches for the way out hangs.
+- **What still shows:** on Windows the Start menu, notifications, administrator prompts and the on-screen keyboard;
+  on a Mac the pointer. The viewer says so before it starts.
+- **What still works at the host:** on Windows, the keyboard and mouse while a program that runs as administrator is
+  in front, and Ctrl+Alt+Del, which takes the screen back; on a Mac, keys pressed while a password field has the keyboard go to that field; on Linux, keys and mouse
+  always reach the desktop, but any use ends the privacy screen. While the viewer itself uses the mouse or keyboard,
+  Linux doesn't say who it was: use at the computer counts when it comes after the desktop was done with the viewer's
+  last input. If the viewer doesn't pause for 25 seconds, the host holds its input back for 2.6 seconds to find out, so
+  a key pressed there every 2 seconds is noticed within 30 seconds, or a minute if the computer is very busy. A display that is
+  connected on Linux while the others are black shows the desktop until the computer is locked. The
+  other text consoles of a Linux computer (Ctrl+Alt+F2) aren't covered.
+- **Programs that make key presses** (key remappers, macro tools): on a Mac and on Windows, keys that go through one
+  reach the hidden desktop. Its Esc and its double-click are a way out like those of the keyboard and mouse. So a
+  program that presses Esc by itself ends the privacy screen, and the computer locks.
+- **Sound isn't hidden.** What plays through the host's speakers can be heard there.
+- **Never a trap for the viewer:** if the black would get into the captured picture, the host ends it.
+- **An abusive viewer** could hide the screen to work unseen. It needs control, which already lets it do anything the user
+  can. The black screen says that the computer is in use from another one, and Esc ends it. The host can turn the feature off.
+  An organization sees in its audit log when a power command was accepted, when the screens went black, and why that
+  ended ([ENTERPRISE.md §9](ENTERPRISE.md)).
 
 ## Administrator approval on Windows
 

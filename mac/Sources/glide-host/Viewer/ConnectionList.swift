@@ -700,6 +700,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
             add("Save to Computers…", #selector(saveTailscalePeer(_:)), enabled: target != nil, symbol: "plus.circle")
             add("Copy Address", #selector(copyAddress(_:)), symbol: "doc.on.doc")
             add("Test Connection", #selector(testClicked(_:)), enabled: canTest, symbol: "stethoscope")
+            if let target, !config.wakeCards(for: target).isEmpty { add("Wake", #selector(wakeClicked(_:)), enabled: !lanBlocked, symbol: "power") }
             menu.addItem(.separator())
             add("Unpair…", #selector(unpairClicked(_:)), enabled: paired, symbol: "lock.open")
             add("Refresh Tailscale", #selector(refreshTailscaleClicked(_:)), symbol: "arrow.clockwise")
@@ -728,6 +729,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         add(r.favorite ? "Remove from Favorites" : "Add to Favorites", #selector(toggleFavorite(_:)), symbol: r.favorite ? "star.slash" : "star")
         add("Copy Address", #selector(copyAddress(_:)), symbol: "doc.on.doc")
         add("Test Connection", #selector(testClicked(_:)), enabled: canTest, symbol: "stethoscope")
+        if let t = saved(r)?.target, !config.wakeCards(for: t).isEmpty { add("Wake", #selector(wakeClicked(_:)), enabled: !lanBlocked, symbol: "power") }
         menu.addItem(.separator())
         add("Unpair…", #selector(unpairClicked(_:)), enabled: r.paired, symbol: "lock.open")
         add("Remove…", #selector(removeClicked(_:)), symbol: "trash")
@@ -915,6 +917,27 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
             }
             self.reload()
         }
+    }
+
+    /// Asks the computer to wake up for a while, in the background (PROTOCOL.md §12.3).
+    @objc private func wakeClicked(_ sender: Any?) {
+        let peer = selectedTailscale
+        let target = peer.flatMap { p in tailscaleStatus.flatMap { p.hostTarget(magicDNSEnabled: $0.magicDNSEnabled) } } ?? selectedRow.flatMap(saved)?.target
+        guard let target, let name = peer?.displayName ?? selectedRow?.name else { return }
+        let cards = config.wakeCards(for: target), plan = Wake.plan(Wake.networks(), cards)
+        guard !plan.isEmpty else {
+            let t = WakeText.notFromHere(name)
+            showError(t.title, t.text)
+            return
+        }
+        DispatchQueue.global().async {
+            for round in 0..<6 {
+                if round > 0 { Thread.sleep(forTimeInterval: Wake.every) }
+                if let problem = Wake.send(plan) { viewerLog("wake: nothing could be sent: \(problem)") }
+            }
+        }
+        let t = WakeText.sent(name, cards)
+        showError(t.title, t.text)
     }
 
     @objc private func unpairClicked(_ sender: Any?) {

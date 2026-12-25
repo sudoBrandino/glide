@@ -173,6 +173,10 @@ impl Platform for Windows {
         Some(Arc::new(crate::secure::win::agent::Here))
     }
 
+    fn power(&self) -> Option<Arc<dyn crate::host::power::PowerDesk>> {
+        Some(Arc::new(super::power::Desk))
+    }
+
     fn sound(&self, out: crate::host::audio::AudioOut) -> Result<Option<super::sound::Sound>, String> {
         super::sound::Sound::start(out).map(Some)
     }

@@ -13,6 +13,7 @@
 
 use super::glide_app as app;
 use crate::firewall::{AppCheck, Repaired};
+use crate::host::power::PowerOptions;
 use crate::ipc::HostSession;
 use crate::ui::computers::Tone;
 use crate::ui::settings::{Anywhere, Firewall, Host, Paired};
@@ -40,6 +41,11 @@ pub struct ThisComputer {
 fn trust() -> Option<crate::host::trust::TrustStore> {
     let path = crate::host::trust::config_dir()?.join(crate::host::trust::CONFIG_FILE);
     Some(crate::host::trust::TrustStore::new(Some(path), Default::default()))
+}
+
+fn config() -> crate::host::trust::HostConfig {
+    let path = crate::host::trust::config_dir().map(|d| d.join(crate::host::trust::CONFIG_FILE));
+    path.and_then(|p| crate::host::trust::HostConfig::load(&p).ok()).unwrap_or_default()
 }
 
 /// How it is, in a few words, and what there is to add.
@@ -172,6 +178,7 @@ impl ThisComputer {
     pub fn facts(&self) -> Host {
         let v = app::view();
         let list = trust().map(|t| t.list()).unwrap_or_default();
+        let may = PowerOptions::from_config(&config());
         let (status, detail) = status(&v);
         let open = v.status.as_ref().and_then(|s| s.pairing_left).filter(|_| v.allow);
         let busy = self.pending.borrow().is_some();
@@ -184,6 +191,8 @@ impl ThisComputer {
             address: copy_address(&v),
             key: copy_key(&v),
             pairing_left: open,
+            power: may.commands,
+            privacy: may.privacy,
             can_pair: v.allow && v.status.as_ref().is_some_and(|s| s.lan_allowed && s.pairing_allowed && !s.listening.is_empty()),
             pairing_note: pairing_text(&v, list.len()),
             paired: list
@@ -218,6 +227,14 @@ impl ThisComputer {
     pub fn show_files(&self, on: bool) -> Result<(), String> {
         let Some(dir) = crate::host::trust::config_dir() else { return Err("Glide’s settings folder can’t be found.".into()) };
         crate::host::trust::set_files_shown(&dir.join(crate::host::trust::CONFIG_FILE), on)
+    }
+
+    /// What a computer that controls this one may do (`host::power`). The agent looks by itself.
+    pub fn switch(&self, key: &str, on: bool) -> Result<(), String> {
+        let Some(t) = trust() else { return Err("Glide’s settings folder wasn’t found.".into()) };
+        crate::host::power::save_switch(&t, key, on).map_err(|e| format!("This change wasn’t saved. {e}"))?;
+        crate::viewer_log!("{key}: {}", if on { "on" } else { "off" });
+        Ok(())
     }
 
     /// End the access of the paired computer with this key.

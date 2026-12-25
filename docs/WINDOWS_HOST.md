@@ -73,6 +73,7 @@ lock screen.
 | Files copied on the PC, pasted on the viewer (§6.7) | yes | not yet: they're fetched into the download folder |
 | Files copied on the viewer, pasted on the PC (§6.8) | yes | yes |
 | Hybrid mode (§3.1): full-color sharp text once the picture settles | not yet | yes, where the Mac decodes HEVC 4:4:4 in hardware |
+| Power commands, waking the PC and hiding its screen (§12) | yes | yes |
 | Dial-out from the host (§0) | not yet: the host only listens | not yet: the viewer only dials |
 
 Capabilities the programs don't implement are simply not advertised (`codec_caps` bits, `InputCaps`,
@@ -131,6 +132,10 @@ Glide brings no display driver of its own; [why, and what there is](design/FITTE
   task with "Run with highest privileges"), because paired Macs could then control administrator
   windows: it logs why and exits. `Glide.exe --host-agent --allow-elevated` accepts that. With
   UAC turned off it starts as before.
+- **A hidden screen isn't hidden completely:** the Start menu, notifications, administrator prompts and the
+  on-screen keyboard show above the black, because Windows draws them above every normal program. A touch screen or
+  a pen can't be ignored, so using one takes the PC back, like Esc.
+  [More limits](USER_GUIDE.md#hide-the-screen).
 - **One display at a time:** the main one, or the one picked on the Mac
   ([Session controls](#session-controls)). Mirrored monitors count as one.
 - **Game controllers** need the ViGEmBus driver, which Glide uses if it is there but doesn't install
@@ -276,6 +281,8 @@ Everything you can adjust during a session is in one **Controls** menu. Open it:
 | Frame Rate | **Match This Mac's Display** (default), or at most 60 or 30 fps |
 | Send to PC | Start menu, Task View, Switch Windows, Task Manager, Screenshot, File Explorer. Sent as Windows shortcuts whatever the modifier mapping |
 | Files | Send files, get the ones copied on the PC, cancel, and show what you received. See [File transfer](#file-transfer). Not with a computer that has none, or if your organization doesn't allow it |
+| Power | Lock, sleep, sign out, restart, shut down. See [the user guide](USER_GUIDE.md#wake-lock-restart-and-hide-the-screen) |
+| Hide the PC's Screen | The PC's own screens go black while you use it. Same page |
 | Mute Sound | See [Sound](#sound). Only with a computer that sends sound |
 | Clipboard Sync | See [Clipboard](#clipboard). Not with a computer that has none, or if your organization doesn't allow it |
 | Stats Overlay | Frame rate, decode time, delay, bandwidth, picture size and codec, top left |

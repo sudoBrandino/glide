@@ -220,6 +220,12 @@ fn here(bus: &Bus) -> Option<Saver> {
     [("org.gnome.Shell", GNOME), (KDE_MORE, KDE)].into_iter().find(|(name, _)| bus.has(name)).map(|(_, s)| s)
 }
 
+/// Whether GNOME or KDE locks itself when asked to. None = another desktop.
+pub fn own() -> Option<bool> {
+    let saver = here(&Bus::session().ok()?)?;
+    Some(saver == KDE || setting("org.gnome.desktop.lockdown", "disable-lock-screen").as_deref() != Some("true"))
+}
+
 /// This is KDE.
 pub fn is_kde() -> bool {
     Bus::session().ok().and_then(|b| here(&b)) == Some(KDE)

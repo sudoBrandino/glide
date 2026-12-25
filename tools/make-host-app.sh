@@ -79,6 +79,7 @@ cat > "$OUT/Contents/Info.plist" <<PLIST
   <key>NSDocumentsFolderUsageDescription</key><string>A computer that you paired is looking through this Mac's files, or sends some here. Settings, Sharing turns that off.</string>
   <key>NSDownloadsFolderUsageDescription</key><string>A computer that you paired is looking through this Mac's files, or sends some here. Settings, Sharing turns that off.</string>
   <key>NSRemovableVolumesUsageDescription</key><string>A computer that you paired is looking through this Mac's files, or sends some here. Settings, Sharing turns that off.</string>
+  <key>NSAppleEventsUsageDescription</key><string>A device you allowed to control this Mac can then sign out, restart or shut it down.</string>
 </dict>
 </plist>
 PLIST
@@ -109,7 +110,7 @@ cat > "$OUT/Contents/Library/LaunchAgents/$GLIDE_BUNDLE_ID.plist" <<PLIST
 </plist>
 PLIST
 plutil -lint "$OUT/Contents/Library/LaunchAgents/$GLIDE_BUNDLE_ID.plist" >/dev/null
-# Hardened runtime entitlements: none are needed (packaging/macos/glide-host.entitlements says why).
+# Hardened runtime entitlements: one (packaging/macos/glide-host.entitlements says why).
 # Restricted ones (USB redirection's virtual controller) only with a provisioning profile that
 # grants them, embedded before signing so the signature seals it.
 # One executable: the symlinks are sealed by the bundle's signature like any other file.

@@ -96,6 +96,10 @@ pub enum Action {
     AudioEnable(bool),
     /// Clipboard sync on or off (§5).
     ClipboardSwitch(bool),
+    /// §12.2: the action's number.
+    Power(u8),
+    /// The privacy screen on or off (§12.4).
+    Privacy(bool),
     /// Only from a viewer that got `FileCaps`; otherwise it is ignored.
     File(crate::protocol::FileMsg),
     /// About a game controller (§11); only from a viewer that was told it can, otherwise it is ignored.
@@ -183,6 +187,9 @@ pub fn dispatch(pt: &[u8]) -> Result<Action, String> {
         ClientMsg::AudioEnable { enabled } => Action::AudioEnable(enabled),
         ClientMsg::ClipboardSwitch { on: on @ (0 | 1) } => Action::ClipboardSwitch(on == 1),
         ClientMsg::ClipboardSwitch { .. } => Action::Ignore("ClipboardSwitch with an unknown value"),
+        ClientMsg::PowerCommand { action } => Action::Power(action),
+        ClientMsg::PrivacySwitch { on: on @ (0 | 1) } => Action::Privacy(on == 1),
+        ClientMsg::PrivacySwitch { .. } => Action::Ignore("PrivacySwitch with an unknown value"),
         ClientMsg::File(m) => Action::File(m),
         ClientMsg::AwayServer(m) => Action::AwayServer(m),
         ClientMsg::Folder(m) => Action::Folder(m),
@@ -219,6 +226,7 @@ pub fn dispatch_permitted(pt: &[u8], perms: Option<&crate::cloud::Permissions>) 
                 Some(MSG_FILE_CAPS..=MSG_FILE_RESUME_AT) => "file transfer (not allowed in this session)",
                 Some(MSG_FOLDER_OPEN..=MSG_FILES_HELLO) => "looking through files (not allowed in this session)",
                 Some(MSG_SET_DISPLAY_PREFERENCE) => "SetDisplayPreference (view-only session)",
+                Some(MSG_POWER_COMMAND | MSG_PRIVACY_SWITCH) => "power commands (view-only session)",
                 Some(MSG_PAD_CAPS..=MSG_PAD_RESULT) => "game controllers (view-only session)",
                 Some(MSG_AUDIO_ENABLE) => "AudioEnable (no audio in this session)",
                 _ => "input (view-only session)",

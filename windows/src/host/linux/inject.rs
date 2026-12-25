@@ -11,7 +11,7 @@ use crate::host::evdev::{button_to_evdev, hid_to_evdev};
 use crate::host::input::{describe, Held, Release};
 use crate::host::log;
 use crate::host::pointer::{Contacts, PointerDevice};
-use crate::host::session::{InputSink, OutputInfo, VIEWER_SILENT};
+use crate::host::session::{Hold, InputSink, OutputInfo, VIEWER_SILENT};
 use crate::host::stream::InputEvent;
 use crate::host::uinput::{self, TouchPen};
 use crate::pointer::{Contact, PenState, Phase, TOUCH_MAX};
@@ -46,6 +46,12 @@ const DEVICE_READY: Duration = Duration::from_secs(1);
 /// of this length says it again.
 const BIND_AGAIN: Duration = Duration::from_secs(10);
 
+/// Asked before anything goes to a device of the kernel's: `Injector::with` doesn't see that.
+fn before_writing() -> bool {
+    super::curtain::note_injected();
+    seat::is_ours()
+}
+
 /// Called with a device's name; returns once the desktop takes its input, on the right display.
 type Ready = Box<dyn FnMut(&str) -> Result<(), String> + Send>;
 /// Has the desktop tie the pen of a stream (§13; 0 = the main one), and its touchscreen where there is one, to
@@ -66,7 +72,7 @@ pub struct Pointing {
 
 impl Pointing {
     fn new(fingers: bool, bind: Bind, ready: Ready) -> Pointing {
-        Pointing { fingers, bind, frame: Vec::new(), kernel: Some(TouchPen::new(ready, seat::is_ours)) }
+        Pointing { fingers, bind, frame: Vec::new(), kernel: Some(TouchPen::new(ready, before_writing)) }
     }
 
     /// Where somebody was asked for mouse and keyboard, and nothing else.
@@ -238,6 +244,7 @@ impl Injector {
             self.connect();
         }
         let Some(d) = self.devices.as_mut() else { return false };
+        super::curtain::note_injected();
         f(d.as_mut());
         match d.flush() {
             Ok(()) => true,
@@ -322,6 +329,14 @@ impl Injector {
         self.devices = None;
     }
 
+    fn stop_typing(&mut self, why: &str) {
+        let keys = self.held.typing();
+        if !keys.is_empty() {
+            log(&format!("input: {why}; releasing {}", describe(&keys)));
+            keys.into_iter().for_each(|r| self.release(r));
+        }
+    }
+
     fn release_all(&mut self) {
         let r = self.pointers.release_all();
         self.point_failed(r);
@@ -338,6 +353,15 @@ impl Injector {
 }
 
 impl InputSink for Injector {
+    fn hold(&self) -> Hold {
+        super::curtain::hold()
+    }
+    fn hold_begins(&mut self) {
+        self.stop_typing("the viewer's input has to wait for a moment");
+        if self.devices.as_ref().is_some_and(|d| d.scroll_over_in(Instant::now()).is_some()) {
+            self.with(|d| d.scroll_over());
+        }
+    }
     fn handle(&mut self, ev: &InputEvent) {
         self.active.note();
         match *ev {
@@ -433,11 +457,7 @@ impl InputSink for Injector {
 
     /// Programs repeat a held key until they are told that it was released.
     fn viewer_silent(&mut self) {
-        let keys = self.held.typing();
-        if !keys.is_empty() {
-            log(&format!("input: nothing from the viewer for {} s; releasing {}", VIEWER_SILENT.as_secs(), describe(&keys)));
-            keys.into_iter().for_each(|r| self.release(r));
-        }
+        self.stop_typing(&format!("nothing from the viewer for {} s", VIEWER_SILENT.as_secs()));
     }
 
     fn finish(&mut self) {
@@ -829,6 +849,38 @@ mod tests {
         assert!(i.held.is_empty());
     }
 
+    /// The same when its input has to wait. And a touchpad's scrolling is over then.
+    #[test]
+    fn when_input_has_to_wait_nothing_goes_on() {
+        use std::sync::mpsc;
+        struct Fake(mpsc::Sender<&'static str>);
+        impl Devices for Fake {
+            fn key(&mut self, _: u16, down: bool) {
+                self.0.send(if down { "down" } else { "up" }).unwrap();
+            }
+            fn motion(&mut self, _: f32, _: f32) {}
+            fn button(&mut self, _: u8, _: bool) {}
+            fn wheel(&mut self, _: f32, _: f32) {}
+            fn scroll_over_in(&self, _: Instant) -> Option<Duration> {
+                Some(SCROLL_OVER)
+            }
+            fn scroll_over(&mut self) {
+                self.0.send("over").unwrap();
+            }
+            fn flush(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let mut i = without_desktop();
+        i.devices = Some(Box::new(Fake(tx)));
+        [0xE1, 0x0D].into_iter().for_each(|usage| i.handle(&InputEvent::Key { usage, down: true }));
+        i.hold_begins();
+        assert_eq!(i.held.all(), [Release::Key(0xE1)]);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["down", "down", "up", "over"]);
+        i.devices = None;
+    }
+
     /// PRIVACY.md promises that this host's log doesn't say what was typed or copied. Runs
     /// `log_samples` in a process of its own and reads everything it logged.
     #[test]
@@ -841,6 +893,7 @@ mod tests {
         assert!(out.status.success(), "{log}");
         for line in [
             "input: nothing from the viewer for 2 s; releasing 1 key\n",
+            "input: the viewer's input has to wait for a moment; releasing 1 key\n",
             "input: releasing left button, 2 keys\n",
             "clipboard: content marked as a secret, not sent\n",
             "clipboard: text too large",
@@ -860,6 +913,8 @@ mod tests {
         i.held.key(0x07, true);
         i.held.key(0xE1, true);
         i.viewer_silent();
+        i.held.key(0x07, true);
+        i.hold_begins();
         i.held.key(0x07, true);
         i.held.key(0xE1, true);
         i.held.button(0, true);

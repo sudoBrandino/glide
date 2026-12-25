@@ -1,5 +1,6 @@
 //! Windows-only: D3D11 + Media Foundation decode, renderer, window/input, probe.
 
+pub mod adapters;
 pub mod app;
 pub mod approval;
 pub mod audio;
