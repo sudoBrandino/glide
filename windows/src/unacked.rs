@@ -38,7 +38,8 @@ impl Unacked {
 }
 
 /// How many bytes left for the first time. Windows doesn't document whether what it counts includes the
-/// ones it repeats, so this takes no word for it: whatever is more than there was to send is a repeat.
+/// ones it repeats (it was seen to count the ones that ask a full other end for room), so this takes no
+/// word for it: whatever is more than there was to send is a repeat.
 /// Too much by no more than what the system still kept back at its emptiest since the last repeat, and
 /// never too little.
 #[cfg(any(windows, test))]
@@ -118,16 +119,26 @@ mod tests {
     #[test]
     fn counts_what_the_other_end_does_not_take() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // Small on this side, or its system takes and confirms all that the other one accepts.
+        socket2::SockRef::from(&l).set_recv_buffer_size(16 << 10).unwrap();
         let mut a = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let mut b = l.accept().unwrap().0;
         a.write_all(&[1; 1000]).unwrap();
         b.read_exact(&mut [0; 1000]).unwrap();
         let u = Unacked::new(&a);
+        socket2::SockRef::from(&a).set_send_buffer_size(256 << 10).unwrap();
         a.set_nonblocking(true).unwrap();
         let written = AtomicU64::new(0);
-        // Until nothing more fits here and there.
-        while let Ok(n) = a.write(&[2; 65536]) {
-            written.fetch_add(n as u64, Ordering::SeqCst);
+        // Until nothing more has fit here and there for a while.
+        let mut last = Instant::now();
+        while last.elapsed() < Duration::from_millis(200) {
+            match a.write(&[2; 65536]) {
+                Ok(n) => {
+                    written.fetch_add(n as u64, Ordering::SeqCst);
+                    last = Instant::now();
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
         }
         let all = written.load(Ordering::SeqCst);
         let n = u.confirmed(&a, &written, &written).unwrap();

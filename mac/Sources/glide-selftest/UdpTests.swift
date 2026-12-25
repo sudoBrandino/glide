@@ -317,7 +317,7 @@ private func streamingPair(ceiling: Int = 50_000_000, limits: UdpVideoSender.Lim
     for d in s.poll(nowUs: t).datagrams { for r in v.receive(d.data, nowMs: Int(t / 1000)) { s.receive(r, from: v.peer, nowUs: t + 2000) } }
     t += 2000
     _ = s.poll(nowUs: t)
-    _ = s.startRate(ceiling: ceiling, known: nil)
+    s.startRate(ceiling: ceiling, known: nil)
     s.beginEpoch(1, nowUs: t)
     return (s, v)
 }
