@@ -38,23 +38,53 @@ The Mac's `ViewerSession` holds connection, window and menus in one class. The a
 
 - iOS 17 and later. The identity key is made on the device and kept in the Keychain, for this device only
   (never in a backup or iCloud). The pins and saved computers are in `viewer.json`, as on the Mac.
-- Pairing is the usual one: both screens show six digits, both sides confirm. *Codes match* can be
-  chosen after a second. Cancel is the default.
+- Pairing is the usual one: both screens show six digits, both sides confirm. The digits fill the screen, with one
+  question under them. *Yes, the same* can be chosen after a second. *No* is the default.
 - A changed host key stops the connection, as on the Mac.
-- An address without a port tries the port of the chosen system: Mac 7420, Windows 7421, Linux 7422.
-- *Add a Computer* first lists the computers that announce `_glide._tcp`, and the address field comes below.
-  A host does that only while its pairing window is open, with its name and port and nothing else. Older ones
-  never do, and the empty list says what to do there. It is only a hint for the address: the six digits
-  decide. One tap connects. If the port isn't one of the three above, the form is filled in and asks for the system.
-- How to start pairing on the other computer stands right above the address field, so that it stays in sight with
-  the keyboard open. The keyboard doesn't open by itself.
-- A computer that is saved already isn't added twice: its entry is used, with its key.
+- Nobody has to say which system the other computer has. An address without a port tries the ports of all three
+  (`PortFinder`: Windows 7421, Linux 7422, Mac 7420), and the first answer that counts becomes the connection.
+- The first page and *Add a Computer* list the computers that announce `_glide._tcp`. A host does that only while its
+  pairing window is open, with its name and port and nothing else. Older ones never do. It is only a hint for the
+  address: the six digits decide. One tap connects. *Where is that?* says how to start pairing on each system.
+- A computer that is saved already isn't added twice: its entry is used, with its key. One that was added by its address
+  gets the name that it has itself.
+- If it fails, a page says the likely cause and offers one thing to do (`PageWords`). "It may be asleep" only if nothing
+  answers at all; a computer that refuses is on. *More help* has only what fits that computer.
 - While it waits to try again, a network that comes back is used at once, without the countdown. Without any
   network it says so.
 - **In the background** the connection is kept for up to 20 seconds, without drawing, so a quick look at
   another app costs nothing. Then it is closed and all keys are released. Coming back connects again at once,
-  with the last picture dimmed until the new one is there. The app switcher shows a cover instead of
-  the other computer's screen.
+  with the last picture in grey until the new one is there. The app switcher shows a cover instead of
+  the other computer's screen, in the list as in a session.
+
+## The list
+
+Everything outside a session is the same page: a computer's screen, a few words under it, and at most one blue thing
+to do. Black or white behind it, without frames, so that a picture seems to grow into the session.
+
+- The computer used last comes first, then favorites, then the others as they were added. On a phone the first one is
+  large and the others are in twos; a very wide one has its own row. A wider window gets rows from edge to edge, as
+  even in height as the order allows (`ScreenRows`). With very large text there is one in each row.
+- A touch on the picture connects. A touch on the name opens the details: name, address, key, unpair, remove.
+- *Didn't answer* and grey: the last real attempt failed. The list itself never asks a computer whether it is there,
+  because a host counts a connection that only opens and closes as a failed attempt, and then keeps this device waiting (§2.5).
+  It goes away with a connection or another network.
+- A screen that Glide has never seen shows the two ribbons of the logo.
+
+### The kept picture
+
+The list shows each computer as it was at the end of the last session. *Keep the last picture* in the settings turns that
+off and deletes all of them at once.
+
+- **Never of a lock or sign-in screen** or of a question that Windows protects (`PictureRule`). Only the other computer knows what it shows,
+  and it notices a change a moment late. So a picture counts only if the computer has said in this connection that it
+  surely shows its desktop (§3.7), and has then answered a ping that left two seconds after the picture was taken, without
+  saying anything else before. A computer that doesn't say what it shows gets no picture.
+- **What stays possible:** a question for an administrator's password that is an ordinary window there can't be told from other
+  windows. And whoever holds the unlocked device sees the pictures. The settings say so.
+- **Where:** one JPEG of at most 1200 pixels in width for each computer, on the device only. It can't be read while the device is locked,
+  and isn't in a backup (`KeptPictures`). The file's name is a hash of the computer's key.
+- **Until when:** the next picture, or until the computer is unpaired, removed or has another key.
 
 ## Picture
 
@@ -77,21 +107,23 @@ The Mac's `ViewerSession` holds connection, window and menus in one class. The a
 
 ## Touch
 
-Two modes, switched by one button. A phone starts as a trackpad, an iPad with direct touch. The choice is
-remembered.
+An iPad starts with direct touch. On a phone a finger covers too much of a small picture to move things under it: there a tap
+clicks under the finger, and one moving finger moves the pointer. *Use as a trackpad* in *More* changes either, and is remembered.
 
-| | Direct touch | Trackpad |
-|---|---|---|
-| Tap | click where you tapped | click at the pointer |
-| Tap twice | double-click | double-click |
-| Move one finger | scroll; move the picture while zoomed in | move the pointer |
-| Hold, then lift | right-click there | right-click |
-| Hold, then move | drag | drag |
-| Tap, then touch and move | move, as with one finger | drag |
-| Two fingers: tap | right-click | right-click |
-| Two fingers: move | scroll, with momentum | scroll, with momentum |
-| Two fingers: pinch | zoom at the fingers | zoom at the pointer |
-| Three fingers: tap | show or hide the keyboard | show or hide the keyboard |
+| | iPad: direct touch | iPhone | Trackpad |
+|---|---|---|---|
+| Tap | click where you tapped | click where you tapped | click at the pointer |
+| Tap within 2 s of moving the pointer | | click at the pointer | |
+| Tap twice | double-click | double-click | double-click |
+| Move one finger | scroll; move the picture while zoomed in | move the pointer | move the pointer |
+| Hold, then lift | right-click there | right-click there | right-click |
+| Hold, then move | drag | drag | drag |
+| Two fingers: tap | right-click | right-click | right-click |
+| Two fingers: move | scroll, with momentum | scroll, with momentum | scroll, with momentum |
+| Two fingers: pinch | zoom at the fingers | zoom at the fingers | zoom at the pointer |
+| Three fingers: tap | show or hide the keyboard | show or hide the keyboard | show or hide the keyboard |
+
+- While a tap clicks at the pointer on an iPhone, the pointer has a ring.
 
 - Two fingers are either scrolling or zooming, whichever moves enough first. While zooming, moving both
   fingers moves the picture.
@@ -100,12 +132,11 @@ remembered.
 - In trackpad mode the zoomed picture follows the pointer.
 - **An upright iPhone starts zoomed in,** because the whole desktop would be a strip with unreadable text: the
   picture fills the height, shows at least three tenths of its width, and starts at the other computer's
-  pointer. A round button next to the Glide button leads to the whole picture and back. Turning the iPhone
+  pointer. *Whole picture* in *More* shows all of it, and back. Turning the iPhone
   shows everything. A zoom chosen with the fingers stays until the device is turned.
 - The keyboard doesn't make the picture smaller: the picture moves so that the pointer stays in sight.
-- **Help:** the first session shows these gestures as a card, for the chosen mode; later it is in the
-  panel (*Touch Help*). A test tries every line of it with the gesture code.
-  The card comes back in the next session until it was closed with *Got It*.
+- **Help:** *Gestures*, in *More* and in the settings, lists them for the chosen way. A test tries every line of it with the
+  gesture code.
 - **Apple Pencil** is always a pointer: touching presses the button at once, hovering moves the pointer.
 - **Mouse and trackpad on the iPad:** pointer, all buttons and scrolling go straight through. *Capture
   pointer* locks it and sends relative motion, for games and 3D, where the host takes that. A finger on
@@ -115,9 +146,9 @@ remembered.
 
 ## Keyboard on screen
 
-A row of keys sits above the keyboard: Esc, Tab, Ctrl, Alt, Cmd or Win, arrows, F keys and shortcuts of
-the other system. Ctrl, Alt, Shift and Cmd: a tap holds it for the next key or click, two taps lock it. Names
-and symbols follow the other computer.
+A row of keys sits above the keyboard: Esc, Tab, Ctrl, Alt, Cmd or Win, and pages with the arrows and F keys.
+Ctrl, Alt, Shift and Cmd: a tap holds it for the next key or click, two taps lock it. While one is held, a row above shows
+the shortcuts that go with it. Names and symbols follow the other computer.
 
 While the other computer shows a lock screen or an administrator's question, the keyboard counts as a password
 field: iOS then shows its own keyboard, not one from another maker, and offers no dictation. The app can't
@@ -133,8 +164,7 @@ wrong, and "ß" or "字" can't be typed. Then the app says so and offers Paste; 
   picture. After three seconds the app says so; there is no time limit.
 - A Mac or Linux computer that is locked can be unlocked from here (§3.7). A line at the top says so, with a button
   for the keyboard. A Windows lock screen takes no input from away, so nothing invites a password there.
-- Several displays are drawn as they stand on the desk, and a tap chooses one. If two show the same, or one
-  would be too small for a finger, and with very large text, there is a list instead.
+- Several displays are a list in the bar, in the order in which they stand on the desk.
 
 ## Keyboard shortcuts on the iPad
 
@@ -152,9 +182,10 @@ Text only, and only when asked. The app connects with clipboard sync off (caps b
 
 ## Look
 
-Glide's own colors from `brand/tokens.json`, the system font, dark and light. The session is
-edge to edge; one small button, which can be dragged along the edges, opens a panel with everything else. VoiceOver labels on every control,
-Dynamic Type in all lists, reduced motion respected.
+Plain black or white, the system font, and Glide's blue (`brand/tokens.json`) only for the one thing to do. The session is
+edge to edge. **A handle at the edge** can be pulled along it and to the other side; pulled inward or tapped, it is a bar with the keyboard, paste, the displays,
+*More*, and the cross that leaves. At the first session the bar is open and then slides into its handle. VoiceOver labels on every control,
+and their names on a long press with large text. Dynamic Type everywhere, reduced motion respected.
 
 ## App Store content
 

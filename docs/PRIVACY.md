@@ -62,9 +62,15 @@ computers you add, and to nobody else. Its key is in the iPhone's or iPad's Keyc
 device. The saved computers (name, address, key fingerprint) stay in the app; like any app's data they are
 part of the device's own backup. What you copied on the device reaches the other computer only when you tap
 **Paste**, and the app takes what is copied there only when you tap **Copy**. iOS asks once whether Glide may
-find devices in the local network. It needs that to reach a computer there. While the form for a new computer is
-open, the app also asks that network (Bonjour) for computers that are waiting to be paired. It connects to none of
+find devices in the local network. It needs that to reach a computer there. While you add a computer,
+and on the first page as long as there is none, the app also asks that network (Bonjour) for computers that are waiting to be paired. It connects to none of
 them until you choose one.
+
+The list shows each computer's screen as it was at the end of your last session. For that the app keeps one picture of each computer,
+at most 1200 pixels wide. It stays on the device, can't be read while the device is locked, isn't in a backup, and is
+covered in the app switcher. There is never one of a lock or sign-in screen, and none of a computer that doesn't say whether it shows
+one. Other windows can be in it, also one that asks for a password, and whoever holds your unlocked device can see it. **Keep the last
+picture** in the app's settings turns this off and deletes all of them at once. A picture also goes when you unpair or remove its computer.
 
 The app writes no log file and sends no reports. If you got it through Apple's TestFlight, Apple collects crash
 reports, how often you use the app, your device's model and system version, and the feedback you send, and shows them to

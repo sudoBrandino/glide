@@ -952,6 +952,21 @@ final class PictureRuleTests: XCTestCase {
         XCTAssertEqual(files(k), [])
     }
 
+    /// The entry of `a` leads to another computer: the old picture goes, also before anything answers there.
+    func testAnEntryWithANewAddressLosesItsPicture() throws {
+        let (s, k) = try list([("a", a)])
+        XCTAssertTrue(try k.save(Data("x".utf8), of: a, wanted: true, s.load()))
+        var c = try s.load().connections[0]
+        c.address = "other.local:7420"
+        XCTAssertNil(s.save(c))
+        try k.tidy(wanted: true, s.load())
+        XCTAssertEqual(files(k), [])
+        let there = try XCTUnwrap(c.target)
+        XCTAssertNil(s.update { $0.pin(there, key: self.b, name: "b", at: Date()) })
+        XCTAssertFalse(try k.save(Data("x".utf8), of: a, wanted: true, s.load()))
+        XCTAssertTrue(try k.save(Data("y".utf8), of: b, wanted: true, s.load()))
+    }
+
     func testAKeyThatWasLeftBehindKeepsNoPicture() throws {
         let (s, k) = try list([("a", a)])
         XCTAssertTrue(try k.save(Data("x".utf8), of: a, wanted: true, s.load()))
