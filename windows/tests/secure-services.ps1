@@ -6,7 +6,10 @@
 # locks the screen at the end.
 #
 #   secure-services.ps1 -Dir folder\with\glide-secure.exe\and\secure-probe.exe
-param([Parameter(Mandatory)][string]$Dir, [switch]$GoOn)
+#
+# With -Part 1 it ends before the lock screen, and with -Part 2 it does only that. CI runs them on two machines at once.
+# Without it, all of them run on this one.
+param([Parameter(Mandatory)][string]$Dir, [ValidateSet(1, 2)][int]$Part, [switch]$GoOn)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $from = (Resolve-Path $Dir).Path
@@ -18,10 +21,14 @@ $pipeB = '\\.\pipe\GlideSecureService'
 $pipeC = '\\.\pipe\GlideSecureSetup'
 $begin = Get-Date
 $problems = [Collections.Generic.List[string]]::new()
+# So many checks run at least, also those that say SKIP. Whoever adds one counts it here. The first one is in both parts.
+$least = @{ 0 = 336; 1 = 257; 2 = 80 }[$Part]
+$checks = [Collections.Generic.List[string]]::new()
 # The programs that the test has started.
 $probes = [Collections.Generic.List[object]]::new()
 function Check([string]$What, $Good, $Detail = '') {
     $Good = [bool]$Good
+    $checks.Add($What)
     "$(if ($Good) { 'ok  ' } else { 'FAIL' }) $What$(if ($Detail) { ": $(@($Detail) -join ' | ')" })"
     if (-not $Good) { $problems.Add($What) }
 }
@@ -29,7 +36,7 @@ function Check([string]$What, $Good, $Detail = '') {
 # all, which proves nothing. Server 2022 has one, so CI runs there too.
 $skipped = [Collections.Generic.List[string]]::new()
 function Check-Pointer([string]$What, $Lines) {
-    if ($Lines -match '^the pointer: 0 wide' -and [Environment]::OSVersion.Version.Build -gt 20348) { "SKIP ${What}: this machine has no pointer"; $skipped.Add($What) }
+    if ($Lines -match '^the pointer: 0 wide' -and [Environment]::OSVersion.Version.Build -gt 20348) { "SKIP ${What}: this machine has no pointer"; $skipped.Add($What); $checks.Add($What) }
     else { Check $What ($Lines -match '^the pointer: [1-9]\d? wide, another one') $Lines }
 }
 # These machines are sometimes very slow: an administrator prompt once took 25 seconds. So whatever depends on Windows may take
@@ -222,6 +229,14 @@ try {
     $admin = $names[2]
     $sid = [regex]::Match((sc.exe showsid GlideSecureBroker) -join "`n", 'S-1-5-80-[\d-]+').Value
     Check "the broker's SID" ($sid -eq $names[0]) $sid
+    # For both parts.
+    $one, $two, $three, $four, $five = 1..5 | ForEach-Object { (Probe admin 'public', "$_")[0] }
+    $line = { param($key, $sid, $n) @{ key = $key; account = $sid; name = "Mac $n"; prompts = $true; lock = $true; last_used = 0 } }
+    $uac = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+    New-Item -ItemType Directory "$work\pics\setup" | Out-Null
+    $answers = "$work\pics\setup"
+
+    if ($Part -ne 2) { # up to the lock screen, not indented
 
     # ---- what a crash leaves behind ----
 
@@ -383,8 +398,6 @@ try {
     $r = Probe there 'status'
     Check 'an empty list' ($r[0] -eq 'list: ') $r
     Stop-Both
-    $one, $two, $three, $four, $five = 1..5 | ForEach-Object { (Probe admin 'public', "$_")[0] }
-    $line = { param($key, $sid, $n) @{ key = $key; account = $sid; name = "Mac $n"; prompts = $true; lock = $true; last_used = 0 } }
     $list = @{ version = 1; viewers = @((& $line $one $admin 1), (& $line $two $userSid 2), (& $line $three $admin 3), (& $line $four $admin 4), (& $line $five $admin 5)) } | ConvertTo-Json -Depth 4
     # Written by an administrator, so that is the owner: neither side takes it.
     [IO.File]::WriteAllText("$data\viewers.json", $list)
@@ -412,7 +425,6 @@ try {
 
     # ---- administrator prompts, on Windows' protected desktop and on the normal one ----
 
-    $uac = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
     Get-ItemProperty $uac | Select-Object EnableLUA, ConsentPromptBehaviorUser, PromptOnSecureDesktop | Format-List
     foreach ($secure in 1, 0) {
         Set-ItemProperty $uac PromptOnSecureDesktop $secure
@@ -689,8 +701,6 @@ try {
     Remove-Item "$data\viewers.json"
     Start-Both
     $six = (Probe admin 'public', '6')[0]
-    New-Item -ItemType Directory "$work\pics\setup" | Out-Null
-    $answers = "$work\pics\setup"
     function Get-Allowed { if (Test-Path "$data\viewers.json") { , @((Get-Content "$data\viewers.json" -Raw | ConvertFrom-Json).viewers) } else { , @() } }
     # A viewer that asks, and its code.
     function Start-Pairing {
@@ -1170,6 +1180,31 @@ try {
     Start-Both
     Remove-ItemProperty $uac SoftwareSASGeneration
 
+    } else {
+
+    # ---- what the lock screen needs of all that ----
+
+    # The services make their folder and the key. The first program as the test user takes long (17 s), and below a viewer
+    # that runs for a minute waits for one. Then the test user signs in beside the screen.
+    Start-Both
+    $null = Probe user 'names'
+    Start-Session
+    Wait-Until { (Probe there 'status')[0] -like 'list:*' }
+    # An empty list that the service has written itself: it refuses one that SYSTEM doesn't own, and it says who may read it.
+    Stop-Both
+    [IO.File]::WriteAllText("$data\viewers.json", (@{ version = 1; viewers = @(& $line $one $admin 1) } | ConvertTo-Json -Depth 4))
+    icacls "$data\viewers.json" /setowner '*S-1-5-18' | Out-Null
+    Start-Both
+    Wait-Until { (Probe admin 'remove-all')[0] -eq 'Removed(true)' }
+    $access = { param($File) (Get-Acl "$data\$File").Sddl.Replace('D:PAI', 'D:P') }
+    Wait-Until { (& $access viewers.json) -eq (& $access broker.key) }
+    # The first part leaves Windows like this.
+    Set-ItemProperty $uac PromptOnSecureDesktop 0
+    Remove-ItemProperty $uac SoftwareSASGeneration -ErrorAction SilentlyContinue
+
+    }
+    if ($Part -ne 1) { # up to the end, not indented
+
     # ---- the lock screen, last: the tests before it need the desktop ----
 
     Stop-Both
@@ -1575,8 +1610,12 @@ try {
     $good = Wait-For { (& $state) -match "\s$console\s+Disc" } 50
     Check 'where locking fails, the session is disconnected' $good (& $state)
     Check 'and the event log says so' (((Get-Log) -join ' ') -match "couldn't be locked. Glide keeps trying") (Get-Log)
+
+    }
 }
 catch { $problems.Add("$_"); "$_"; $_.ScriptStackTrace }
 Show-Log
+"$($checks.Count) checks, at least $least expected"
+if ($checks.Count -lt $least) { $problems.Add("only $($checks.Count) checks ran, not $least") }
 if ($problems) { throw "$($problems.Count) problems: $($problems -join '; ')" }
 "everything held$(if ($skipped) { ", not checked: $($skipped -join '; ')" })"
