@@ -392,6 +392,7 @@ in place (unused) so a rollback to v1 binaries still works.
 | `0x21` | SetMode | `u8 mode` (0 fast, 1 sharp), `u32 bitrate_kbps` (0 = auto), `u8 max_fps` (0 = keep) |
 | `0x30` | Ping | `u64 client_time_us` |
 | `0x48` | AwayServer | a server for a host that has none — see §3.9 (only after the host sent one with state 0) |
+| `0x49` | UpdateHost | (none) — "install the newest Glide on yourself", see §3.11 (only after a `HostApp` that allows it) |
 | `0x50` | Clipboard | clipboard snapshot, see §5 (only after the host sent `ClipboardCaps`) |
 | `0x52` | ClipboardSwitch | `u8 on` — clipboard sync on or off for this session, see §5 (only after a `ClipboardCaps` with bit 3) |
 | `0x62` | AudioEnable | `u8 enabled` — see §3.2 |
@@ -467,6 +468,8 @@ dimensions separately.
 | `0x46` | HostState | `u8 screen`, `u8 access` — the host shows a screen the viewer can't see or use, see §3.7 (only to clients with caps bit 21) |
 | `0x47` | HostType | `u8 type` — what kind of computer the host is, see §3.8 |
 | `0x48` | AwayServer | where the host can be reached from anywhere — see §3.9 |
+| `0x49` | HostApp | `u8 how`, `str version` — the host's Glide and who updates it, see §3.11 |
+| `0x4A` | UpdateState | `u8 state`, `u8 percent`, `str version` — how the update goes, see §3.11 (only after `UpdateHost`) |
 | `0x50` | Clipboard | clipboard snapshot, see §5 (only to clients with caps bit 8) |
 | `0x51` | ClipboardCaps | `u32 formats`, `u32 max_bytes` — see §5 (only to clients with caps bit 8) |
 | `0x60` | AudioConfig | see §3.2 (only to clients with caps bit 9) |
@@ -1216,6 +1219,74 @@ Touch {id 1 down 0.5, 0.25}                     1b 01 01 00 0000003f 0000803e 00
 Pen {touching, 0.5, 0.5, half, tilt 30, -10}    1c 03 0000003f 0000003f 0080 1e f6 ffff
 ```
 
+## 3.11 Updating the host (v1.26)
+
+A viewer can ask the host to install the newest Glide on itself ([design/UPDATES.md](design/UPDATES.md)).
+The viewer sends no file, no address and no version: the host finds the newest release itself and checks
+that it comes from the Glide project.
+
+| type | name | payload |
+|----|----|----|
+| `0x49` (host → viewer) | HostApp | `u8 how`, `str version`: who updates the host's Glide, and its version (`1.2.3`, at most 64 bytes) |
+| `0x49` (viewer → host) | UpdateHost | (none) |
+| `0x4A` (host → viewer) | UpdateState | `u8 state`, `u8 percent`, `str version` (the version it is about; empty = not known yet) |
+
+| `how` | who updates this Glide |
+|----|----|
+| 1 | Glide itself, also when a viewer asks |
+| 2 | Homebrew |
+| 3 | the Microsoft Store |
+| 4 | an organization |
+| 5 | the system's package manager |
+| 6 | the user, by hand |
+| 7 | Glide itself, but the host's user turned off updates from other computers |
+
+| `state` | |
+|----|----|
+| 1 | looking for the newest version |
+| 2 | downloading; `percent` 0–100 |
+| 3 | restarting: the connection ends now, and the host is back in about a minute |
+| 4 | nothing newer exists |
+| 16 | couldn't check: no answer from GitHub, or one that is out of date or not signed by the project |
+| 17 | the download failed or isn't the file that was released |
+| 18 | Glide is in use there: the host controls another computer, transfers files or is pairing, or somebody there has just said no |
+| 19 | not allowed |
+| 20 | it can't be written there, for example because the disk is full |
+| 21 | the last update of the host went back to the old version |
+
+Rules:
+- The host sends `HostApp` once, after `HostType` (and `AwayServer`, §3.9), in a direct session with control. There is
+  no caps bit: older viewers ignore it, as with `HostType`. Where the host's desktop asks somebody there first
+  ([LINUX_HOST.md](LINUX_HOST.md#what-each-desktop-allows)), it is sent only once they have allowed the control, and an
+  `UpdateHost` that comes before that is ignored.
+- None of these messages is sent in a managed session (Glide Cloud), where the organization decides, on a connection
+  for files only (§15.1), or in an envelope (§13).
+- A viewer sends `UpdateHost` only after a `HostApp` with `how` 1. The host checks for itself that it may be
+  asked, and answers `UpdateState` 19 otherwise. In a managed or view-only session it ignores the message.
+- One update at a time. More `UpdateHost` messages while one runs change nothing. After state 4 or a state
+  of 16 or higher, the host answers further requests within 60 s with the same state, whoever asks. The exception is
+  an 18 given at once, before anything was downloaded: the next request is looked at again.
+- If somebody at the host cancels an update, the host answers every request with 18 for an hour, or until
+  somebody there starts an update.
+- The host may answer 21 instead of installing a version that didn't run well there in the last day.
+- The host sends `UpdateState` when the state changes, and `percent` at most twice a second. After state 3 it
+  ends the session. A viewer whose connection ends without a state 3 treats that as any lost connection.
+- States 1–15 are steps, 16 and higher are ends without an update. Viewers show an unknown one in general
+  words. They treat an unknown `how` as 6.
+- State 21 is sent without a request, right after `HostApp`, in the first session after the host went back, if this
+  viewer (its key) had asked for that update. It is the only one: a viewer that hasn't asked ignores every other
+  state, and a second 21 in the same connection.
+- The viewer goes by the version in the next `HostApp` for whether it worked, not by `UpdateState`.
+- The version is the host's own statement: for wording and for offering an update, never for trust.
+
+Reference encodings (`docs/update-vectors.json`, `messages`):
+
+```
+HostApp {itself, 1.2.3}               49 01 05 00 31 2e 32 2e 33
+UpdateHost                            49
+UpdateState {downloading, 40 %, 1.3.0}  4a 02 28 05 00 31 2e 33 2e 30
+```
+
 ## 4. Test vectors
 
 - `docs/noise-vectors.json`: the official Noise_XX_25519_ChaChaPoly_SHA256 vectors (cacophony,
@@ -1254,6 +1325,9 @@ Pen {touching, 0.5, 0.5, half, tilt 30, -10}    1c 03 0000003f 0000003f 0080 1e 
 - `docs/power-vectors.json` (§12): power, wake and privacy screen messages, wake packets and which card is
   woken from which network, generated by `tools/glide_power.py --vectors`; CI regenerates and compares it,
   and `glide-selftest` and `cargo test` check it.
+- `docs/update-vectors.json` (§3.11 and design/UPDATES.md): the update messages, and signed lists of
+  releases with what an app decides about each, generated by `tools/glide_update.py --vectors`; CI
+  regenerates and compares it, and `glide-selftest` and `cargo test` check it.
 - `docs/clipboard-privacy-vectors.json` (§5 step 4): a ClientHello with the clipboard-privacy
   bits, `ClipboardCaps` with the privacy bit, a concealed text item and a clear; fixed bytes,
   checked by `glide-selftest` and `cargo test`.

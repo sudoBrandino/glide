@@ -1,0 +1,5 @@
+# The public keys that Glide takes updates from (docs/RELEASING.md, "The update key").
+# One per line: a name and the 32 bytes of an Ed25519 public key in base64.
+#
+# There must be two: "current" signs the releases, "spare" stays offline and is there for the day the
+# first one is lost or has to be replaced. With fewer than two, Glide doesn't install updates itself.

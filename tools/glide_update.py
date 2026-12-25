@@ -1,0 +1,954 @@
+#!/usr/bin/env python3
+"""The signed list of a release's downloads (docs/design/UPDATES.md, "The signed list"): makes it, puts
+the signature in, checks it, and is the reference for what the apps decide about one.
+
+  glide_update.py release vX.Y.Z --key current.pem     all of it, on the maintainer's own computer
+  glide_update.py fetch vX.Y.Z --dir OUT               only the checks, the downloads and OUT/list.json
+  glide_update.py make --dir DIST --changelog CHANGELOG.md [--number N] [--date D] VERSION > list.json
+  glide_update.py to-sign list.json > message          what the key signs
+  glide_update.py wrap list.json signature > glide-update.txt
+  glide_update.py check --dir DIST --keys packaging/update-keys.txt VERSION glide-update.txt
+  glide_update.py keys packaging/update-keys.txt       are there two different keys?
+  glide_update.py --vectors docs/update-vectors.json   test vectors for the apps (needs cryptography)
+  glide_update.py --selftest
+
+Only the last two need a Python package. Signatures are the openssl program's work, so that the release
+job runs nothing from others. This file needs no other one of the repository: a copy of it can be kept
+next to the key (docs/RELEASING.md, "The update key").
+"""
+import argparse, base64, datetime, hashlib, json, os, re, struct, subprocess, sys, tempfile, time, zipfile, zlib
+
+MAGIC = "glide-update-v1"
+FILE_NAME = "glide-update.txt"
+MAX_LIST = 64 * 1024
+MAX_FILES = 8
+MAX_CONTENTS = 16
+MAX_NOTES = 40
+MAX_NOTE = 300
+MAX_DOWNLOAD = 200 << 20
+MAX_AGE = 366 * 86400  # "nothing newer" from an older list doesn't count
+MAX_AHEAD = 2 * 86400  # a list signed later than this from now isn't used
+NAMES = {"macos-arm64": "Glide-{}-macos-arm64.zip", "windows-x64": "Glide-{}-windows-x64.zip"}
+VERSION = re.compile(r"(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})")
+MEMBER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+HASH = re.compile(r"[0-9a-f]{64}")
+KINDS = {"Added": "new", "Changed": "changed", "Fixed": "fixed", "Security": "fixed", "Removed": "changed", "Deprecated": "changed"}
+
+
+class Refused(Exception):
+    """Why a list isn't used: "signature", "format", "old" or "future"."""
+
+
+def version_key(s):
+    """1.2.3, or 1.2.3-rc.1 (before 1.2.3). None: not a version."""
+    base, _, pre = s.partition("-")
+    m = VERSION.fullmatch(base)
+    if not m or (("-" in s) and not re.fullmatch(r"[0-9A-Za-z.-]+", pre)):
+        return None
+    parts = [(0, int(p), "") if p.isdigit() else (1, 0, p) for p in pre.split(".")] if pre else []
+    return tuple(int(g) for g in m.groups()), pre == "", parts
+
+
+# --- making one ----------------------------------------------------------------------------------
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while b := f.read(1 << 20):
+            h.update(b)
+    return h.hexdigest()
+
+
+def plain(text):
+    """Markdown as plain text."""
+    text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"\s*\((?:#\d+(?:,\s*)?)+\)", "", text)
+    text = text.replace("**", "").replace("`", "")
+    text = re.sub(r"(?<!\w)[*_]([^*_]+)[*_](?!\w)", r"\1", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def first_sentence(text):
+    m = re.search(r"[.!?](?=\s+[^a-z\s])", text)
+    text = text[:m.end()] if m else text
+    return text if len(text) <= MAX_NOTE else text[:MAX_NOTE - 1].rstrip() + "…"
+
+
+def changelog_notes(changelog, version):
+    """What changed, for people: the bullets under "### In short", else the first sentence of each entry."""
+    m = re.search(r"^## \[" + re.escape(version) + r"\][^\n]*\n(.*?)(?=^## |\Z)", changelog, re.M | re.S)
+    if not m:
+        raise SystemExit(f"error: CHANGELOG.md has no section for {version}")
+    parts = re.split(r"^### +(.+?) *$", m.group(1), flags=re.M)
+    sections = list(zip(parts[1::2], parts[2::2]))
+    short = [s for s in sections if s[0].lower() == "in short"]
+    out = []
+    for head, body in short or sections:
+        for item in re.findall(r"^- +(.*?)(?=^- |^\S|\Z)", body, re.M | re.S):
+            text = first_sentence(plain(item))
+            if text:
+                out.append({"kind": KINDS.get(head, "changed"), "text": text})
+    return out[:MAX_NOTES]
+
+
+def make(directory, changelog, version, number, date):
+    if not VERSION.fullmatch(version):
+        raise SystemExit(f"error: {version} is not a release version (X.Y.Z)")
+    files = []
+    for system, name in NAMES.items():
+        path = os.path.join(directory, name.format(version))
+        f = {"for": system, "name": name.format(version), "size": os.path.getsize(path), "sha256": sha256_file(path)}
+        if system == "windows-x64":
+            # Windows files have no signature of their own: each one is named here.
+            with zipfile.ZipFile(path) as z:
+                f["contents"] = [{"name": i.filename, "size": i.file_size, "sha256": hashlib.sha256(z.read(i)).hexdigest()}
+                                 for i in sorted(z.infolist(), key=lambda i: i.filename)]
+        else:
+            with open(path, "rb") as b:
+                wrong = mac_zip(b.read())
+            if wrong:
+                raise SystemExit(f"error: Macs would not unpack {f['name']}: {wrong}")
+        files.append(f)
+    out = {"type": "glide-update", "version": version, "date": date, "number": number, "files": files,
+           "notes": changelog_notes(changelog, version)}
+    data = (json.dumps(out, ensure_ascii=False, indent=1) + "\n").encode()
+    parse(data)  # what the apps would refuse isn't signed
+    return data
+
+
+def message(payload):
+    return MAGIC.encode() + b"\n" + payload
+
+
+def wrap(payload, signature):
+    if len(signature) != 64:
+        raise SystemExit("error: an Ed25519 signature has 64 bytes")
+    out = MAGIC.encode() + b" " + base64.b64encode(signature) + b"\n" + payload
+    if len(out) > MAX_LIST:
+        raise SystemExit("error: the list is too long for the apps")
+    return out
+
+
+# --- what the apps do with one -------------------------------------------------------------------
+
+def parse(payload):
+    """The list in a payload whose signature is right. Raises Refused("format")."""
+    def need(ok):
+        if not ok:
+            raise Refused("format")
+
+    def whole(v, low, high):
+        return type(v) is int and low <= v <= high
+    try:
+        o = json.loads(payload.decode("utf-8"))
+    except ValueError:
+        raise Refused("format")
+    need(isinstance(o, dict) and o.get("type") == "glide-update")
+    version, date = o.get("version"), o.get("date")
+    need(isinstance(version, str) and VERSION.fullmatch(version))
+    need(isinstance(date, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date))
+    need(whole(o.get("number"), 1, 2 ** 53))
+    files, seen = o.get("files"), {}
+    need(isinstance(files, list) and 1 <= len(files) <= MAX_FILES)
+    for f in files:
+        need(isinstance(f, dict) and isinstance(f.get("for"), str))
+        if f["for"] not in NAMES:
+            continue  # a system this version doesn't know
+        need(f["for"] not in seen)
+        need(f.get("name") == NAMES[f["for"]].format(version))
+        need(whole(f.get("size"), 1, MAX_DOWNLOAD))
+        need(isinstance(f.get("sha256"), str) and HASH.fullmatch(f["sha256"]))
+        inside = f.get("contents")
+        if f["for"] == "windows-x64":
+            need(isinstance(inside, list) and 1 <= len(inside) <= MAX_CONTENTS)
+            for c in inside:
+                need(isinstance(c, dict) and isinstance(c.get("name"), str) and MEMBER.fullmatch(c["name"]) and not c["name"].endswith("."))
+                need(whole(c.get("size"), 1, MAX_DOWNLOAD))
+                need(isinstance(c.get("sha256"), str) and HASH.fullmatch(c["sha256"]))
+            names = [c["name"].lower() for c in inside]
+            need(len(set(names)) == len(names) and any(c["name"] == "Glide.exe" for c in inside))
+        seen[f["for"]] = f
+    notes = o.get("notes", [])
+    need(isinstance(notes, list) and len(notes) <= MAX_NOTES)
+    clean = []
+    for n in notes:
+        need(isinstance(n, dict) and isinstance(n.get("kind"), str) and isinstance(n.get("text"), str))
+        text = "".join(c for c in n["text"] if ord(c) >= 32 and not 127 <= ord(c) < 160 and c not in "\u2028\u2029\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+        clean.append({"kind": n["kind"] if n["kind"] in ("new", "fixed") else "changed", "text": text[:MAX_NOTE]})
+    return {"version": version, "date": date, "number": o["number"], "files": seen, "notes": clean}
+
+
+def open_list(data, verify):
+    """`verify(signature, message)`: the name of the project's key that made it, or None. The list has
+    it as "key"."""
+    line, sep, payload = data.partition(b"\n")
+    m = re.fullmatch(re.escape(MAGIC).encode() + rb" ([A-Za-z0-9+/]{86}==)", line)
+    if len(data) > MAX_LIST or not sep or not m:
+        raise Refused("format")
+    signature = base64.b64decode(m.group(1))
+    if base64.b64encode(signature) != m.group(1):
+        raise Refused("format")
+    key = verify(signature, message(payload))
+    if not key:
+        raise Refused("signature")
+    return {**parse(payload), "key": key}
+
+
+def decide(found, running, seen_number, seen_version, now):
+    """"newer" or "current". Raises Refused("old") or ("future"). `seen_…`: the highest that this computer
+    has seen signed with the same key."""
+    v = version_key(found["version"])
+    if found["number"] > now + MAX_AHEAD:
+        raise Refused("future")
+    if found["number"] < seen_number or (seen_version and v < version_key(seen_version)):
+        raise Refused("old")
+    if v > version_key(running):
+        return "newer"
+    if now - found["number"] > MAX_AGE:
+        raise Refused("old")
+    return "current"
+
+
+class Memory:
+    """What a computer remembers of the lists it was shown. `order`: the names of its keys, as in the
+    keys file. The spare is after the key in use, and a list from it withdraws every key before it for
+    good: what those have signed, or will, no longer counts."""
+    def __init__(self, order):
+        self.order, self.seen, self.withdrawn = order, {}, []
+
+    def look(self, data, verify, running, now):
+        found = open_list(data, lambda *a: (lambda k: None if k in self.withdrawn else k)(verify(*a)))
+        key = found["key"]
+        if found["number"] > now + MAX_AHEAD:
+            raise Refused("future")
+        for k in self.order[:self.order.index(key)]:
+            if k not in self.withdrawn:
+                self.withdrawn.append(k)
+            self.seen.pop(k, None)
+        number, version = self.seen.get(key, (0, ""))
+        result = decide(found, running, number, version, now)
+        if not version or version_key(version) < version_key(found["version"]):
+            version = found["version"]
+        self.seen[key] = (max(number, found["number"]), version)
+        return result
+
+
+LINKS = ("Glide.app/Contents/MacOS/glide-host", "Glide.app/Contents/MacOS/glide-viewer")
+MAX_APP = 1 << 29  # all of it, unpacked
+PART = re.compile(r"[A-Za-z0-9_+-][A-Za-z0-9._+ -]*")
+
+
+def mac_zip(b):
+    """What is wrong with the Mac's download, or None. macOS's own program unpacks it, before the app's
+    signature can be checked, so nothing in it may lead out of the folder: only files and folders of
+    Glide.app, each in a folder that is there already, and the two links to Glide itself. Both lists of
+    names that a zip has must be the same, with nothing in between: neither between two entries nor inside
+    one, where a program that reads from the start would find it. So every entry is unpacked, in memory."""
+    if len(b) < 22 or b[-22:-18] != b"PK\5\6":
+        return "no end, or something after it"
+    disk, first, here, count, size, start, comment = struct.unpack("<4H2IH", b[-18:])
+    if disk or first or comment or here != count or not 1 <= count <= 1000 or start + size != len(b) - 22:
+        return "its table isn't at the end"
+
+    def extra(x):
+        while x:
+            if len(x) < 4 or x[:2] not in (b"UX", b"UT", b"ux") or len(x) < 4 + int.from_bytes(x[2:4], "little"):
+                return False
+            x = x[4 + int.from_bytes(x[2:4], "little"):]
+        return True
+
+    def is_whole(data, method, crc, whole):
+        """What is packed ends exactly where its entry ends, and is what the table says."""
+        if method == 0:
+            return len(data) == whole and zlib.crc32(data) == crc
+        z, sum_, size = zlib.decompressobj(-15), 0, 0
+        while not z.eof:
+            try:
+                part = z.decompress(data, 1 << 16)
+            except zlib.error:
+                return False
+            sum_, size, data = zlib.crc32(part, sum_), size + len(part), z.unconsumed_tail
+            if size > whole or not (part or data or z.eof):
+                return False
+        return not z.unused_data and not data and (sum_, size) == (crc, whole)
+    at, end, kinds, total = start, 0, {}, 0
+    for _ in range(count):
+        if at + 46 > len(b) - 22:
+            return "its table is cut off"
+        sig, made, _, flags, method, _, _, crc, packed, whole, n, x, c, disk, _, attributes, offset = struct.unpack("<4s6H3I5H2I", b[at:at + 46])
+        name, more = b[at + 46:at + 46 + n], b[at + 46 + n:at + 46 + n + x]
+        at += 46 + n + x
+        if sig != b"PK\1\2" or at > len(b) - 22 or made >> 8 != 3 or flags & ~8 or method not in (0, 8) or c or disk or not extra(more):
+            return "an entry of a kind that isn't used"
+        try:
+            text = name.decode("ascii")
+        except ValueError:
+            return "a strange name"
+        mode = attributes >> 16
+        kind = {0o040000: "folder", 0o100000: "file", 0o120000: "link"}.get(mode & 0o170000)
+        path = text[:-1] if kind == "folder" and text.endswith("/") else text
+        parts = path.split("/")
+        if not all(PART.fullmatch(p) for p in parts) or parts[0] != "Glide.app" or (kind == "folder") != text.endswith("/"):
+            return "a name outside Glide.app"
+        if kind is None or mode & 0o7000 or (kind == "folder" and whole) or path.lower() in kinds:
+            return "a strange entry, or one that is there twice"
+        if len(parts) > 1 and kinds.get("/".join(parts[:-1]).lower()) != "folder":
+            return "an entry without its folder"
+        if offset != end or offset + 30 > start:
+            return "something between two entries"
+        lsig, _, lflags, lmethod, _, _, lcrc, lpacked, lwhole, ln, lx = struct.unpack("<4s5H3I2H", b[offset:offset + 30])
+        data = offset + 30 + ln + lx
+        end = data + packed + (16 if flags & 8 else 0)
+        known = (0, 0, 0) if flags & 8 else (crc, packed, whole)
+        if end > start or lsig != b"PK\3\4" or (lflags, lmethod) != (flags, method) or b[offset + 30:offset + 30 + ln] != name or not extra(b[offset + 30 + ln:data]):
+            return "an entry that its table describes in another way"
+        if (lcrc, lpacked, lwhole) not in (known, (crc, packed, whole)) or (flags & 8 and b[data + packed:end] != struct.pack("<4s3I", b"PK\7\x08", crc, packed, whole)):
+            return "an entry that its table describes in another way"
+        total += whole
+        if total > MAX_APP or (method == 0 and (packed != whole or flags & 8)):
+            return "a size that can't be, or can't be told"
+        if not is_whole(b[data:data + packed], method, crc, whole):
+            return "an entry that isn't what its table says"
+        if kind == "link" and (path not in LINKS or method or b[data:data + packed] != b"Glide"):
+            return "a link that isn't Glide's"
+        kinds[path.lower()] = kind
+    return None if end == start and at == len(b) - 22 else "something between the entries and the table"
+
+
+# --- keys ----------------------------------------------------------------------------------------
+
+def read_keys(text):
+    """[(name, 32 bytes)]: one "name base64" per line, # for comments."""
+    out = []
+    for line in text.splitlines():
+        line = line.split("#")[0].strip()
+        if line:
+            name, key = line.split()
+            raw = base64.b64decode(key, validate=True)
+            if len(raw) != 32 or name in [n for n, _ in out] or raw in [k for _, k in out]:
+                raise SystemExit(f"error: key “{name}” is wrong or there twice")
+            out.append((name, raw))
+    return out
+
+
+SPKI = bytes.fromhex("302a300506032b6570032100")  # SubjectPublicKeyInfo of an Ed25519 key, up to the key
+
+
+def openssl():
+    """The program: OpenSSL 3 or newer. The one that comes with macOS is another and can't do this."""
+    for p in (os.environ.get("OPENSSL"), "openssl", "/opt/homebrew/opt/openssl@3/bin/openssl", "/usr/local/opt/openssl@3/bin/openssl"):
+        try:
+            if p and re.match(r"OpenSSL ([3-9]|\d\d)\.", subprocess.run([p, "version"], capture_output=True, text=True).stdout):
+                return p
+        except OSError:
+            pass
+    raise SystemExit("error: needs OpenSSL 3 (on a Mac: brew install openssl@3)")
+
+
+def openssl_sign(key, msg):
+    """`key`: the file of the private key. openssl asks for its password itself."""
+    with tempfile.TemporaryDirectory() as d:
+        m, out = os.path.join(d, "m"), os.path.join(d, "s")
+        with open(m, "wb") as f:
+            f.write(msg)
+        if subprocess.run([openssl(), "pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", m, "-out", out]).returncode:
+            raise SystemExit("error: not signed")
+        with open(out, "rb") as f:
+            return f.read()
+
+
+def openssl_verify(keys):
+    def verify(signature, msg):
+        with tempfile.TemporaryDirectory() as d:
+            p = lambda n: os.path.join(d, n)
+            for n, b in (("m", msg), ("s", signature)):
+                with open(p(n), "wb") as f:
+                    f.write(b)
+            for name, raw in keys:
+                with open(p("k"), "wb") as f:
+                    f.write(SPKI + raw)
+                r = subprocess.run([openssl(), "pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey", p("k"),
+                                    "-rawin", "-in", p("m"), "-sigfile", p("s")], capture_output=True)
+                if r.returncode == 0:
+                    return name
+        return None
+    return verify
+
+
+def check(directory, keys, version, path):
+    """What the release job checks before the list is published: the apps would take it, for these files."""
+    with open(path, "rb") as f:
+        found = open_list(f.read(), openssl_verify(keys))
+    if found["key"] != keys[0][0]:
+        # Every Glide that sees a list of a later key never again takes one of the keys before it.
+        raise SystemExit(f"error: signed with “{found['key']}”, but the first key of this release is “{keys[0][0]}”. If you really change to "
+                         f"“{found['key']}”, it comes first in packaging/update-keys.txt (docs/RELEASING.md, “If the key leaks”)")
+    if found["version"] != version or set(found["files"]) != set(NAMES):
+        raise SystemExit(f"error: the list is for {found['version']} and {sorted(found['files'])}")
+    for f in found["files"].values():
+        p = os.path.join(directory, f["name"])
+        if os.path.getsize(p) != f["size"] or sha256_file(p) != f["sha256"]:
+            raise SystemExit(f"error: {f['name']} is not the file in the list")
+    return found
+
+
+# --- a release on GitHub ---------------------------------------------------------------------------
+
+REPO = "sudoBrandino/glide"
+
+
+def gh(*args):
+    r = subprocess.run(["gh", *args], stdout=subprocess.PIPE)
+    if r.returncode:
+        raise SystemExit(f"error: gh {' '.join(args[:3])} failed")
+    return r.stdout
+
+
+def fetch(tag, directory, commit=None, number=None, date=None, ask=gh):
+    """Everything that must be true of a release before its list is signed, and then the list. Asks GitHub
+    for all of it, so it doesn't matter where this runs. `commit`: the one that is expected."""
+    version = tag[1:]
+    if tag[:1] != "v" or not VERSION.fullmatch(version):
+        raise SystemExit(f"error: {tag} is not the tag of a release (vX.Y.Z)")
+    api = lambda path, *more: ask("api", f"repos/{REPO}/{path}", *more).decode()
+    sha = api(f"commits/refs/tags/{tag}", "--jq", ".sha").strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", sha) or (commit and commit != sha):
+        raise SystemExit(f"error: {tag} is {sha}, not {commit}")
+    if api(f"compare/main...{sha}", "--jq", ".status").strip() not in ("identical", "behind"):
+        raise SystemExit(f"error: {sha} is not on main")
+    text = lambda path: api(f"contents/{path}?ref={sha}", "-H", "Accept: application/vnd.github.raw+json")
+    if text("VERSION").strip() != version:
+        raise SystemExit(f"error: VERSION at {tag} is {text('VERSION').strip()}")
+    keys = read_keys(text("packaging/update-keys.txt"))
+    if len(keys) < 2:
+        raise SystemExit(f"error: {tag} has {len(keys)} of the two keys (docs/RELEASING.md, “The update key”)")
+    draft = json.loads(ask("release", "view", tag, "--repo", REPO, "--json", "isDraft"))["isDraft"]
+    newest = json.loads(ask("release", "view", "--repo", REPO, "--json", "tagName"))["tagName"]
+    if draft and not version_key(newest[1:]) < version_key(version):
+        raise SystemExit(f"error: {newest} is out already, so {tag} is not a new version")
+    if not draft and newest != tag:
+        raise SystemExit(f"error: {newest} is newer than {tag}: only the newest release gets a new list")
+    for name in NAMES.values():
+        ask("release", "download", tag, "--repo", REPO, "--dir", directory, "--pattern", name.format(version))
+        # Built by this repository's release workflow, from this tag and this commit, on GitHub's machines.
+        ask("attestation", "verify", os.path.join(directory, name.format(version)), "--repo", REPO, "--source-ref", f"refs/tags/{tag}",
+            "--source-digest", sha, "--signer-workflow", f"{REPO}/.github/workflows/release.yml", "--deny-self-hosted-runners")
+    payload = make(directory, text("CHANGELOG.md"), version, number or int(time.time()), date or today())
+    return payload, keys, sha
+
+
+def today():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+
+
+def release(tag, key, upload=True, ask=gh, confirm=input):
+    """`fetch`, the signature and the upload, on a computer that has the key."""
+    with tempfile.TemporaryDirectory() as d:
+        payload, keys, sha = fetch(tag, d, ask=ask)
+        print(f"\n{payload.decode()}\n{tag} is commit {sha}, on main:")
+        print("  " + ask("api", f"repos/{REPO}/commits/{sha}", "--jq", '.commit.committer.date + "  " + (.commit.message | split("\n")[0])').decode().strip())
+        if confirm(f"Every Glide will offer this version. Sign it? Type {tag[1:]}: ").strip() != tag[1:]:
+            raise SystemExit("not signed")
+        path = os.path.join(d, FILE_NAME)
+        with open(path, "wb") as f:
+            f.write(wrap(payload, openssl_sign(key, message(payload))))
+        try:
+            found = check(d, keys, tag[1:], path)
+        except Refused as e:
+            raise SystemExit(f"error: the apps in {tag} would refuse this list ({e}): is it the right key?")
+        if upload:
+            ask("release", "upload", tag, path, "--repo", REPO, "--clobber")
+        else:
+            with open(path, "rb") as f, open(FILE_NAME, "wb") as out:
+                out.write(f.read())
+        print(f"{FILE_NAME}: signed with the key “{found['key']}”" + (f", in {tag}. Publish the release now." if upload else ", in this folder."))
+
+
+# --- the messages of PROTOCOL.md §3.11 -----------------------------------------------------------
+
+HOW = {"itself": 1, "homebrew": 2, "store": 3, "organization": 4, "packages": 5, "hand": 6, "off": 7}
+STATES = {"looking": 1, "downloading": 2, "restarting": 3, "current": 4, "unchecked": 16, "download": 17, "in-use": 18, "refused": 19, "room": 20, "went-back": 21}
+UPDATE_HOST = b"\x49"
+
+
+def _str(s):
+    b = s.encode()
+    return len(b).to_bytes(2, "little") + b
+
+
+def host_app(how, version):
+    return bytes([0x49, how]) + _str(version)
+
+
+def update_state(state, percent, version):
+    return bytes([0x4A, state, percent]) + _str(version)
+
+
+def decode_message(m):
+    """HostApp / UpdateState -> (kind, fields). Raises ValueError."""
+    at = {0x49: 2, 0x4A: 3}.get(m[0])
+    if at is None or len(m) < at + 2 or len(m) < at + 2 + int.from_bytes(m[at:at + 2], "little"):
+        raise ValueError("not an update message, or cut off")
+    version = m[at + 2:at + 2 + int.from_bytes(m[at:at + 2], "little")].decode("utf-8", "replace")
+    return ("app", (m[1], version)) if m[0] == 0x49 else ("state", (m[1], m[2], version))
+
+
+MESSAGES = [
+    ("HostAppItself", host_app(1, "1.2.3")),
+    ("HostAppStore", host_app(3, "1.0.0-rc.1")),
+    ("UpdateHost", UPDATE_HOST),
+    ("UpdateStateLooking", update_state(1, 0, "")),
+    ("UpdateStateDownloading", update_state(2, 40, "1.3.0")),
+    ("UpdateStateInUse", update_state(18, 0, "1.3.0")),
+]
+
+
+# --- test vectors --------------------------------------------------------------------------------
+
+def vectors():
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+    from cryptography.exceptions import InvalidSignature
+    key = lambda n: Ed25519PrivateKey.from_private_bytes(hashlib.sha256(f"glide update test key {n}".encode()).digest())
+    raw = lambda k: k.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    current, spare, other = key("current"), key("spare"), key("other")
+    keys = [("current", raw(current)), ("spare", raw(spare))]
+    T = 1_800_000_000
+
+    def verify(signature, msg):
+        for n, k in keys:
+            try:
+                Ed25519PublicKey.from_public_bytes(k).verify(signature, msg)
+                return n
+            except InvalidSignature:
+                pass
+        return None
+
+    def body(version="1.2.0", number=T, **more):
+        h = lambda s: hashlib.sha256(s.encode()).hexdigest()
+        o = {"type": "glide-update", "version": version, "date": "2027-01-15", "number": number, "files": [
+            {"for": "macos-arm64", "name": f"Glide-{version}-macos-arm64.zip", "size": 3400000, "sha256": h("mac")},
+            {"for": "windows-x64", "name": f"Glide-{version}-windows-x64.zip", "size": 5400000, "sha256": h("win"),
+             "contents": [{"name": "Glide.exe", "size": 13000000, "sha256": h("exe")}, {"name": "README.txt", "size": 900, "sha256": h("readme")}]}],
+            "notes": [{"kind": "new", "text": "Glide updates itself."}, {"kind": "fixed", "text": "A “quoted” name."}]}
+        o.update(more)
+        return o
+    enc = lambda o: (json.dumps(o, ensure_ascii=False) + "\n").encode()
+    sign = lambda p, k=current: wrap(p, k.sign(message(p)))
+    out = []
+
+    def case(name, data, running="1.1.0", seen_number=0, seen_version="", now=T + 86400):
+        try:
+            found = open_list(data, verify)
+            result = decide(found, running, seen_number, seen_version, now)
+        except Refused as e:
+            found, result = None, str(e)
+        c = {"name": name, "data": base64.b64encode(data).decode(), "running": running, "seen_number": seen_number,
+             "seen_version": seen_version, "now": now, "result": result}
+        if found and result == "newer":
+            c.update(version=found["version"], date=found["date"], number=found["number"], notes=found["notes"],
+                     names={k: f["name"] for k, f in sorted(found["files"].items())})
+        out.append(c)
+
+    def changed(f, **b):
+        o = body(**b)
+        f(o)
+        return sign(enc(o))
+    good = sign(enc(body()))
+    case("a newer version", good)
+    case("signed with the spare key", sign(enc(body()), spare))
+    case("signed with another key", sign(enc(body()), other))
+    case("the running version", good, running="1.2.0")
+    case("a version after the released one", good, running="1.3.0")
+    case("the candidate of this version", good, running="1.2.0-rc.1")
+    case("1.10 is newer than 1.9", sign(enc(body("1.10.0"))), running="1.9.9")
+    case("the list seen last", good, seen_number=T, seen_version="1.2.0")
+    case("a list behind the last one", good, seen_number=T + 1, seen_version="1.2.0")
+    case("a version behind the last one", good, seen_version="1.2.1")
+    case("nothing newer in a list of a year ago", good, running="1.2.0", now=T + MAX_AGE)
+    case("nothing newer in an older list", good, running="1.2.0", now=T + MAX_AGE + 1)
+    case("something newer in an older list", good, now=T + 3 * MAX_AGE)
+    case("this computer's clock is far behind", good, running="1.2.0", now=1000)
+    case("signed two days from now", good, now=T - MAX_AHEAD)
+    case("signed later than that", good, now=T - MAX_AHEAD - 1)
+    case("the highest number there is", sign(enc(body(number=2 ** 53))), seen_version="1.2.0")
+    case("one byte changed", good[:-20] + bytes([good[-20] ^ 1]) + good[-19:])
+    case("one byte more", good + b" ")
+    case("the signature of another list", good.split(b"\n", 1)[0] + b"\n" + enc(body("1.2.1")))
+    p = enc(body())
+    case("signed without the first line", wrap(p, current.sign(p)))
+    case("no signature", p)
+    case("empty", b"")
+    case("another format", b"glide-update-v2" + good[len(MAGIC):])
+    case("a signature that is too short", MAGIC.encode() + b" " + base64.b64encode(b"\1" * 63) + b"\n" + p)
+    case("a line end from Windows", good.replace(b"\n", b"\r\n", 1))
+    case("not JSON", sign(b"hello\n"))
+    case("not an object", sign(b"[]\n"))
+    case("not UTF-8", sign(b'{"type":"glide-update\xff"}\n'))
+    case("another type", changed(lambda o: o.update(type="glide-other")))
+    case("a candidate", changed(lambda o: None, version="1.2.0-rc.1"))
+    case("a version with a zero in front", changed(lambda o: None, version="1.02.0"))
+    case("a version with two parts", changed(lambda o: None, version="1.2"))
+    case("a number that is text", changed(lambda o: o.update(number=str(T))))
+    case("a number with a point", changed(lambda o: o.update(number=T + 0.5)))
+    case("no number", changed(lambda o: o.pop("number")))
+    case("true as a number", changed(lambda o: o.update(number=True)))
+    case("a date in words", changed(lambda o: o.update(date="yesterday")))
+    case("another version's file", changed(lambda o: o["files"][1].update(name="Glide-1.1.0-windows-x64.zip")))
+    case("a path as a name", changed(lambda o: o["files"][0].update(name="../Glide-1.2.0-macos-arm64.zip")))
+    case("a file that is too large", changed(lambda o: o["files"][0].update(size=MAX_DOWNLOAD + 1)))
+    case("an empty file", changed(lambda o: o["files"][0].update(size=0)))
+    case("a short hash", changed(lambda o: o["files"][0].update(sha256="ab")))
+    case("a hash in capitals", changed(lambda o: o["files"][0].update(sha256="AB" * 32)))
+    case("a system twice", changed(lambda o: o["files"].append(dict(o["files"][0]))))
+    case("no files", changed(lambda o: o.update(files=[])))
+    case("a system from later", changed(lambda o: o["files"].append({"for": "windows-arm64", "size": "?"})))
+    case("fields from later", changed(lambda o: o.update(channel="stable")))
+    case("Windows files without names", changed(lambda o: o["files"][1].pop("contents")))
+    case("no Glide.exe", changed(lambda o: o["files"][1]["contents"].pop(0)))
+    for bad in ("..\\Glide.exe", "a/b", ".update", "C:x", "", "x.", "NUL ", "a" * 65):
+        case(f"a Windows file called {bad[:12]!r}", changed(lambda o: o["files"][1]["contents"][1].update(name=bad)))
+    case("a Windows file twice", changed(lambda o: o["files"][1]["contents"][1].update(name="glide.EXE")))
+    case("no notes", changed(lambda o: o.pop("notes")))
+    case("notes with controls and too much text", changed(lambda o: o.update(notes=[{"kind": "x", "text": "a\u0007b\nc\u202ed" + "é" * 400}])))
+    case("too many notes", changed(lambda o: o.update(notes=[{"kind": "new", "text": "a"}] * (MAX_NOTES + 1))))
+    case("too long", sign_long(enc(body(notes=[{"kind": "new", "text": "a" * 2000}] * 40)), current))
+    # What a computer remembers from one list to the next.
+    histories = []
+
+    def history(name, *steps):
+        m, done = Memory([n for n, _ in keys]), []
+        for data, running, now in steps:
+            try:
+                result = m.look(data, verify, running, now)
+            except Refused as e:
+                result = str(e)
+            done.append({"data": base64.b64encode(data).decode(), "running": running, "now": now, "result": result, "withdrawn": sorted(m.withdrawn),
+                         "seen": {k: {"number": n, "version": v} for k, (n, v) in sorted(m.seen.items())}})
+        histories.append({"name": name, "steps": done})
+    H = 3600
+    at = lambda v, n, k=current: sign(enc(body(v, n)), k)
+    history("a mistake is signed, and the spare key puts it right",
+            (at("999999.0.0", T + 24 * H), "1.1.0", T), (at("1.3.0", T + 25 * H), "1.1.0", T + 25 * H), (at("1.3.0", T + 25 * H, spare), "1.1.0", T + 25 * H),
+            (at("1.4.0", T + 26 * H), "1.1.0", T + 26 * H), (at("1.4.0", T + 27 * H, spare), "1.1.0", T + 27 * H))
+    history("a number from far ahead leaves nothing behind", (at("1.2.0", 2 ** 53), "1.1.0", T), (at("1.2.0", T), "1.1.0", T))
+    history("one of the spare key's from far ahead withdraws nothing", (at("1.2.0", T + 72 * H, spare), "1.1.0", T), (at("1.2.0", T), "1.1.0", T))
+    history("an old list of the spare key withdraws the other one too", (at("1.2.0", T), "1.2.0", T), (at("1.1.0", T - 2 * MAX_AGE, spare), "1.2.0", T), (at("1.3.0", T + H), "1.2.0", T + H))
+    history("the spare key's lists go forward only", (at("1.3.0", T, spare), "1.1.0", T), (at("1.2.0", T + H, spare), "1.1.0", T + H), (at("1.3.0", T - H, spare), "1.1.0", T + H))
+    history("the key in use doesn't withdraw the spare", (at("1.2.0", T), "1.1.0", T), (at("1.1.5", T - H, spare), "1.1.0", T + H))
+    zips = [{"name": n, "data": base64.b64encode(b).decode(), "good": mac_zip(b) is None} for n, b in mac_zips()]
+    versions = ["0.9.9", "0.9.10", "0.10.0", "1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-rc.2", "1.0.0-rc.10", "1.0.0", "1.0.1", "2.0.0"]
+    assert sorted(versions, key=version_key) == versions
+    return {"comment": "Generated by tools/glide_update.py --vectors. The keys are for tests only.",
+            "keys": "".join(f"{n} {base64.b64encode(k).decode()}\n" for n, k in keys), "cases": out, "histories": histories, "mac_zips": zips,
+            "messages": [{"name": n, "hex": b.hex()} for n, b in MESSAGES],
+            "versions_in_order": versions, "not_versions": ["", "1", "1.2", "1.2.3.4", "01.2.3", "v1.2.3", "1.2.3-", "1.2.x", "1.2.3 "]}
+
+
+# 150000 zeros, packed. As bytes, because not every zlib makes the same ones.
+ZEROS = "edc13101000000c2a0f54f6d0b2fa0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000007818"
+
+
+def mac_zips():
+    """(name, zip): one as macOS makes it, and what must not be unpacked."""
+    A = "Glide.app/"
+    app = [(A, None), (A + "Contents/", None), (A + "Contents/MacOS/", None), (A + "Contents/MacOS/glide-viewer", "Glide"), (A + "Contents/MacOS/Glide", b"program" * 9), (A + "Contents/MacOS/glide-host", "Glide"),
+           (A + "Contents/Info.plist", b"<plist/>")]
+
+    def build(entries, change=lambda i, e: None, gap=b"", tail=b"", comment=b""):
+        out, table = b"", b""
+        for i, (name, content) in enumerate(entries):
+            link, folder = isinstance(content, str), content is None
+            data = content.encode() if link else content or b""
+            e = {"name": name.encode() if isinstance(name, str) else name, "mode": 0o040755 if folder else 0o120755 if link else 0o100644, "extra": b"" if link else b"UX\x08\0" + b"\1" * 8,
+                 "flags": 0 if link or folder else 8, "method": 0 if link or folder else 8, "made": 0x0315, "offset": None, "size": len(data), "crc": zlib.crc32(data)}
+            e["local"] = e["name"]
+            change(i, e)
+            if "raw" in e:
+                data = e["raw"]
+            elif e["method"]:
+                data = struct.pack("<BHH", 1, len(data), 0xffff ^ len(data)) + data  # the same with every zlib
+            sizes = (e["crc"], len(data), e["size"])
+            offset = len(out)
+            out += struct.pack("<4s5H3I2H", b"PK\3\4", 20, e["flags"], e["method"], 0, 0, *((0, 0, 0) if e["flags"] & 8 else sizes), len(e["local"]), len(e["extra"])) + e["local"] + e["extra"] + data
+            if e["flags"] & 8:
+                out += struct.pack("<4s3I", b"PK\7\x08", *sizes)
+            out += gap
+            table += struct.pack("<4s6H3I5H2I", b"PK\1\2", e["made"], 20, e["flags"], e["method"], 0, 0, *sizes, len(e["name"]), len(e["extra"]), 0, 0, 0, e["mode"] << 16, offset if e["offset"] is None else e["offset"]) + e["name"] + e["extra"]
+        return out + tail + table + struct.pack("<4s4H2IH", b"PK\5\6", 0, 0, len(entries), len(entries), len(table), len(out + tail), len(comment)) + comment
+
+    def on(n, **what):
+        return lambda i, e: e.update(what) if i == n else None
+    good = build(app)
+    yield "as macOS makes it", good
+    yield "one file that isn't packed", build(app, on(6, method=0, flags=0))
+    yield "really packed", build(app[:6] + [(app[6][0], bytes(150000))], on(6, raw=bytes.fromhex(ZEROS)))
+    more = lambda *e: build(app + list(e))
+    yield "one more file", more((A + "Contents/_CodeSignature/", None), (A + "Contents/_CodeSignature/CodeResources", b"x"))
+    yield "a way up", more((A + "../evil", b"x"))
+    yield "a way up in the middle", more((A + "Contents/../../../evil", b"x"))
+    yield "from the root", more(("/tmp/evil", b"x"))
+    yield "next to the app", more(("evil", b"x"))
+    yield "another app", more(("Evil.app/", None), ("Evil.app/x", b"x"))
+    yield "a name that only begins like it", more(("Glide.app.evil", b"x"))
+    yield "an empty part", more((A + "Contents//evil", b"x"))
+    yield "a dot as a part", more((A + "./evil", b"x"))
+    yield "a backslash", more((A + "Contents\\evil", b"x"))
+    yield "a colon", more((A + "Contents/a:b", b"x"))
+    yield "a name with a zero", more((A + "Contents/a\0b", b"x"))
+    yield "a name that isn't ASCII", more((A + "Contents/\u00e9", b"x"))
+    yield "what goes with another file", more((A + "Contents/._Info.plist", b"x"))
+    yield "another link", more((A + "Contents/evil", "/tmp"))
+    yield "a link and something behind it", more((A + "Contents/evil", "/tmp"), (A + "Contents/evil/x", b"x"))
+    yield "Glide's link to somewhere else", build([(n, "../../.." if n.endswith("glide-host") else c) for n, c in app])
+    yield "something behind Glide's link", more((A + "Contents/MacOS/glide-host/x", b"x"))
+    yield "something behind a file", more((A + "Contents/Info.plist/x", b"x"))
+    yield "a file twice", more((A + "Contents/Info.plist", b"x"))
+    yield "a file twice, in capitals", more((A + "Contents/INFO.plist", b"x"))
+    yield "a file without its folder", more((A + "Contents/Resources/x", b"x"))
+    yield "a folder that is a file", build(app, on(1, mode=0o100755))
+    yield "a device", build(app, on(6, mode=0o020644))
+    yield "with another user's rights", build(app, on(4, mode=0o104755))
+    yield "made on another system", build(app, on(6, made=0x0014))
+    yield "two names for one file", build(app, on(6, local=b"Glide.app/../../evil "[:19] + b"xx"))
+    yield "two names of the same length", build(app, on(6, local=b"Glide.app/../../../evil.pl"))
+    yield "another name hidden in it", build(app, on(6, extra=b"up\x06\0\1....x"))
+    yield "with a password", build(app, on(6, flags=9))
+    yield "packed in another way", build(app, on(6, method=0, flags=0, size=99))
+    # The whole entry of a file next to the app, as it would stand in the zip, inside of another one.
+    evil = more(("../evil", b"evil"))
+    evil = evil[int.from_bytes(good[-6:-2], "little"):evil.index(b"PK\1\2")]
+    plist = b"<plist/>"
+    stored = struct.pack("<BHH", 1, len(plist), 0xffff ^ len(plist)) + plist
+    after = lambda n: struct.pack("<4s3I", b"PK\7\x08", zlib.crc32(plist), n, len(plist))
+    yield "an entry hidden in a packed one", build(app, on(6, raw=stored + after(len(stored)) + evil))
+    inside = plist + after(len(plist)) + evil
+    yield "an entry hidden in one that isn't packed", build(app, on(6, method=0, raw=inside, size=len(inside), crc=zlib.crc32(inside)))
+    yield "not packed, and its size comes after it", build(app, on(6, method=0))
+    yield "packed data that goes on", build(app, on(6, raw=b"\0" + stored[1:]))
+    yield "packed data that ends early", build(app, on(6, raw=stored + b"x"))
+    yield "packed data that is none", build(app, on(6, raw=b"\xff" * 13))
+    yield "nothing where there is something", build(app, on(6, raw=b""))
+    yield "longer than it says", build(app, on(6, size=7))
+    yield "shorter than it says", build(app, on(6, size=9))
+    yield "another checksum", build(app, on(6, crc=1))
+    yield "another checksum, not packed", build(app, on(6, method=0, flags=0, crc=1))
+    yield "more than an app can be", build(app, on(6, size=1 << 30))
+    yield "a wrong place in the table", build(app, on(6, offset=0))
+    yield "something between the files", build(app, gap=b"x")
+    yield "something before the table", build(app, tail=b"PK\3\4 hidden")
+    yield "something after the end", good + b"x"
+    yield "a comment", build(app, comment=b"hello")
+    yield "cut off", good[:-1]
+    yield "nothing in it", struct.pack("<4s4H2IH", b"PK\5\6", 0, 0, 0, 0, 0, 0, 0)
+    yield "empty", b""
+
+
+def sign_long(p, k):
+    return MAGIC.encode() + b" " + base64.b64encode(k.sign(message(p))) + b"\n" + p
+
+
+def selftest():
+    v = vectors()
+    want = {"a newer version": "newer", "signed with the spare key": "newer", "signed with another key": "signature", "the running version": "current",
+            "a list behind the last one": "old", "nothing newer in an older list": "old", "something newer in an older list": "newer",
+            "one byte changed": "signature", "signed without the first line": "signature", "another version's file": "format", "too long": "format",
+            "a system from later": "newer", "no Glide.exe": "format", "signed two days from now": "newer", "signed later than that": "future"}
+    got = {c["name"]: c["result"] for c in v["cases"]}
+    assert len(got) == len(v["cases"]), "a name twice"
+    for k, r in want.items():
+        assert got[k] == r, (k, got[k])
+    steps = {h["name"]: [s["result"] for s in h["steps"]] for h in v["histories"]}
+    assert steps["a mistake is signed, and the spare key puts it right"] == ["newer", "old", "newer", "signature", "newer"], steps
+    assert steps["an old list of the spare key withdraws the other one too"] == ["current", "old", "signature"], steps
+    assert steps["the key in use doesn't withdraw the spare"] == ["newer", "newer"], steps
+    assert [z["name"] for z in v["mac_zips"] if z["good"]] == ["as macOS makes it", "one file that isn't packed", "really packed", "one more file"]
+    for bad in v["not_versions"]:
+        assert version_key(bad) is None, bad
+    for name, b in MESSAGES:
+        if name != "UpdateHost":
+            kind, f = decode_message(b)
+            assert {"app": host_app, "state": update_state}[kind](*f) == b, name
+            for n in range(1, len(b)):
+                try:
+                    decode_message(b[:n])
+                    raise AssertionError(f"{name} cut at {n} was read")
+                except ValueError:
+                    pass
+    log = ("# Changelog\n\n## [Unreleased]\n\n- Not this.\n\n## [1.2.0] - 2027-01-15\n\n### Added\n\n- **Updates.** Glide says so.\n"
+           "  More [here](docs/X.md).\n- Sound from `glide host` works with 1.5 channels (#12). Really.\n\n### Fixed\n\n- A bug\n  on two lines\n\n## [1.1.0] - 2026\n\n- Old.\n")
+    notes = changelog_notes(log, "1.2.0")
+    assert notes == [{"kind": "new", "text": "Updates."}, {"kind": "new", "text": "Sound from glide host works with 1.5 channels."},
+                     {"kind": "fixed", "text": "A bug on two lines"}], notes
+    assert changelog_notes(log.replace("### Added", "### In short\n\n- Short.\n\n### Added"), "1.2.0") == [{"kind": "changed", "text": "Short."}]
+    # The whole way a release goes, with openssl as the signer.
+    with tempfile.TemporaryDirectory() as d:
+        p = lambda n: os.path.join(d, n)
+        with open(p("Glide-1.2.0-macos-arm64.zip"), "wb") as f:
+            f.write(next(mac_zips())[1])
+        with zipfile.ZipFile(p("Glide-1.2.0-windows-x64.zip"), "w") as z:
+            z.writestr("Glide.exe", "MZ")
+            z.writestr("LICENSE.txt", "MIT")
+        raws = []
+        for n in ("a", "b"):
+            subprocess.run([openssl(), "genpkey", "-algorithm", "ed25519", "-out", p(n)], check=True, capture_output=True)
+            der = subprocess.run([openssl(), "pkey", "-in", p(n), "-pubout", "-outform", "DER"], check=True, capture_output=True).stdout
+            assert der.startswith(SPKI)
+            raws.append((n, der[len(SPKI):]))
+        payload = make(d, log, "1.2.0", int(time.time()), "2027-01-15")
+        for n in ("a", "b"):
+            with open(p("list"), "wb") as f:
+                f.write(wrap(payload, openssl_sign(p(n), message(payload))))
+            first = [k for k in raws if k[0] == n] + [k for k in raws if k[0] != n]
+            assert check(d, first, "1.2.0", p("list"))["key"] == n
+            try:
+                check(d, first[::-1], "1.2.0", p("list"))
+                raise AssertionError("signed with the second key")
+            except SystemExit as e:
+                assert "the first key" in str(e), e
+        selftest_release(d, raws, log)
+        for n in ("a", "b"):
+            with open(p("list"), "wb") as f:
+                f.write(wrap(payload, openssl_sign(p(n), message(payload))))
+            for keys in ([], [k for k in raws if k[0] != n]):
+                try:
+                    check(d, keys, "1.2.0", p("list"))
+                    raise AssertionError("another key's signature was taken")
+                except Refused as e:
+                    assert str(e) == "signature"
+        with open(p("Glide-1.2.0-windows-x64.zip"), "ab") as f:
+            f.write(b"x")
+        try:
+            check(d, raws, "1.2.0", p("list"))
+            raise AssertionError("a changed file was taken")
+        except SystemExit:
+            pass
+    print(f"glide_update: {len(v['cases'])} cases, {len(v['histories'])} histories, {len(v['mac_zips'])} zips and a signed release: OK")
+
+
+def selftest_release(d, raws, log):
+    """`release` against a GitHub that is a few answers."""
+    import contextlib, io, shutil
+    sha = "ab" * 20
+    good = {"sha": sha, "status": "behind", "VERSION": "1.2.0\n", "newest": "v1.1.0", "draft": True, "CHANGELOG.md": log,
+            "packaging/update-keys.txt": "".join(f"{n} {base64.b64encode(k).decode()}\n" for n, k in raws)}
+
+    uploaded = []
+
+    def go(key="a", typed="1.2.0", tag="v1.2.0", commit=None, **other):
+        said = {**good, **other}
+        uploaded.clear()
+
+        def ask(*a):
+            if a[0] == "api":
+                path = a[1].removeprefix(f"repos/{REPO}/")
+                if path == f"commits/refs/tags/{tag}":
+                    return said["sha"].encode()
+                if path.startswith("contents/"):
+                    name, _, ref = path.removeprefix("contents/").partition("?ref=")
+                    assert ref == sha
+                    return said[name].encode()
+                return {f"compare/main...{sha}": said["status"], f"commits/{sha}": "2027-01-15  Release"}[path].encode()
+            if a[:2] == ("release", "view"):
+                return json.dumps({"isDraft": said["draft"]} if a[2] == tag else {"tagName": said["newest"]}).encode()
+            if a[:2] == ("release", "download"):
+                shutil.copy(os.path.join(d, a[a.index("--pattern") + 1]), a[a.index("--dir") + 1])
+            elif a[:2] == ("attestation", "verify"):
+                need = {"--source-digest": sha, "--source-ref": f"refs/tags/{tag}", "--repo": REPO, "--signer-workflow": f"{REPO}/.github/workflows/release.yml"}
+                assert all(a[a.index(k) + 1] == x for k, x in need.items()) and "--deny-self-hosted-runners" in a, a
+                if said.get("attested") is False:
+                    raise SystemExit("error: gh attestation verify failed")
+            else:
+                assert a[:3] == ("release", "upload", tag), a
+                with open(a[3], "rb") as f:
+                    uploaded.append(f.read())
+            return b""
+        with contextlib.redirect_stdout(io.StringIO()):
+            if commit:
+                fetch(tag, d, commit, ask=ask)
+            else:
+                release(tag, os.path.join(d, key), ask=ask, confirm=lambda _: typed)
+        return list(uploaded)
+    assert open_list(go()[0], openssl_verify(raws))["key"] == "a"
+    assert len(go(draft=False, newest="v1.2.0")) == 1, "a new date for the newest release"
+    lines = good["packaging/update-keys.txt"].splitlines(True)
+    assert open_list(go("b", **{"packaging/update-keys.txt": lines[1] + lines[0]})[0], openssl_verify(raws))["key"] == "b", "a change of keys"
+    for why, other in {"the spare by mistake": {"key": "b"}, "not on main": {"status": "diverged"}, "ahead of main": {"status": "ahead"}, "a moved tag": {"commit": "cd" * 20}, "an old draft": {"newest": "v1.2.0"},
+                       "an older draft": {"newest": "v1.10.0"}, "not the newest": {"draft": False, "newest": "v1.3.0"}, "one key": {"packaging/update-keys.txt": good["packaging/update-keys.txt"].splitlines()[0]},
+                       "another VERSION": {"VERSION": "1.2.1"}, "not confirmed": {"typed": "yes"}, "not attested": {"attested": False}, "a candidate": {"tag": "v1.2.0-rc.1"}}.items():
+        try:
+            go(**other)
+            raise AssertionError(f"{why}: signed")
+        except SystemExit:
+            assert not uploaded, why
+
+
+def main():
+    if sys.argv[1:2] == ["--vectors"]:
+        with open(sys.argv[2], "w", encoding="utf-8") as f:
+            json.dump(vectors(), f, ensure_ascii=False, indent=1)
+            f.write("\n")
+        return
+    if sys.argv[1:] == ["--selftest"]:
+        return selftest()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("make")
+    a.add_argument("--dir", required=True)
+    a.add_argument("--changelog", required=True)
+    a.add_argument("--number", type=int, default=int(time.time()))
+    a.add_argument("--date", default=today())
+    a.add_argument("version")
+    a = sub.add_parser("release")
+    a.add_argument("--key", required=True, help="the file with the private key; it can have a password")
+    a.add_argument("--no-upload", action="store_true", help="leave glide-update.txt in this folder")
+    a.add_argument("tag")
+    a = sub.add_parser("fetch")
+    a.add_argument("--dir", required=True)
+    a.add_argument("--commit", help="the tag must be this commit")
+    a.add_argument("tag")
+    a = sub.add_parser("to-sign")
+    a.add_argument("list")
+    a = sub.add_parser("wrap")
+    a.add_argument("list")
+    a.add_argument("signature")
+    a = sub.add_parser("check")
+    a.add_argument("--dir", required=True)
+    a.add_argument("--keys", required=True)
+    a.add_argument("version")
+    a.add_argument("file")
+    a = sub.add_parser("keys")
+    a.add_argument("file")
+    o = ap.parse_args()
+
+    def read(p):
+        with open(p, "rb") as f:
+            return f.read()
+    out = sys.stdout.buffer
+    if o.cmd == "make":
+        out.write(make(o.dir, read(o.changelog).decode(), o.version, o.number, o.date))
+    elif o.cmd == "release":
+        release(o.tag, o.key, not o.no_upload)
+    elif o.cmd == "fetch":
+        payload, _, _ = fetch(o.tag, o.dir, o.commit)
+        with open(os.path.join(o.dir, "list.json"), "wb") as f:
+            f.write(payload)
+    elif o.cmd == "to-sign":
+        out.write(message(read(o.list)))
+    elif o.cmd == "wrap":
+        out.write(wrap(read(o.list), read(o.signature)))
+    elif o.cmd == "check":
+        try:
+            found = check(o.dir, read_keys(read(o.keys).decode()), o.version, o.file)
+        except Refused as e:
+            raise SystemExit(f"error: the apps would refuse this list ({e})")
+        print(f"{o.file}: Glide {found['version']}, {len(found['notes'])} notes, signed by a key the apps know")
+    elif o.cmd == "keys":
+        keys = read_keys(read(o.file).decode())
+        if len(keys) < 2:
+            raise SystemExit(f"error: {o.file} has {len(keys)} of the two keys (docs/RELEASING.md, “The update key”)")
+        print("keys: " + ", ".join(n for n, _ in keys))
+
+
+if __name__ == "__main__":
+    main()

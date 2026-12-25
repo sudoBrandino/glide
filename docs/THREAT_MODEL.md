@@ -565,6 +565,35 @@ The risk is that a paired host, or any program on it, listens without the person
 - Glide Cloud sessions and view-only sessions have no microphone. On a Linux host that asks somebody there first, the
   microphone needs the permission to control: until then it isn't offered, and it ends when the permission does.
 
+## Updates
+
+Glide can replace itself with a new version ([design](design/UPDATES.md), with the full list of threats). What that
+rests on:
+
+- **Two keys of the project, built into the app.** A Glide without both of them asks nobody anything, installs
+  nothing and leaves alone what looks like an unfinished update. The list of a release is signed with one of them, and names
+  the version and every file with size and SHA-256. Glide checks the signature before it reads anything else. On
+  the Mac the new app must also have the signature of the running one.
+- **On Windows the update key alone decides.** The Windows files have no signature of their own yet. Whoever has
+  the key and can also publish a release, or stands between a computer and GitHub, can install programs on it with
+  the user's rights. So the key belongs on a computer of the maintainer's own, with a password, and not on GitHub
+  or a server ([RELEASING.md](RELEASING.md#the-update-key)).
+- **The second key takes the first one out of use.** Once a computer has seen a list signed with the spare key, it
+  never again takes one from the key before it. That is how a stolen key or a list signed by mistake is put right.
+- **Never backwards.** Glide installs only something newer than itself, and refuses a list that is behind the newest
+  one it has seen from the same key, or that is dated more than two days ahead of the computer's clock. When a new
+  version doesn't run well, only the version it replaced comes back, and only if nobody has installed another one
+  meanwhile. Somebody who can stand between a computer and GitHub in spite of TLS can still hide a new version,
+  for up to a year.
+- **A paired viewer can start an update, not choose what is installed.** It sends no file, address or version. It
+  could control the computer anyway. Asking often costs the computer nothing: for a minute the answer is the same,
+  a version that didn't run well isn't tried again for a viewer within a day, and an update that somebody at the
+  computer cancelled not within an hour.
+- **No administrator rights.** Glide updates itself only in a folder that the user can write to, and the helper
+  refuses to run as administrator. Any program of the user's can change such a folder, with or without updates.
+- **Test builds take other keys.** The code for that isn't in a normal build, and the release workflow refuses to
+  publish a program that has it (`windows/tests/release-files.ps1`). The Mac app has no such way in.
+
 ## Untrusted input, by side
 
 - **Host** (from any peer): handshake messages (≤ 1 KiB each), records (≤ 64 KiB until
@@ -597,6 +626,8 @@ The risk is that a paired host, or any program on it, listens without the person
 - **Both, with a meeting point set:** what the server sends (WebSocket messages over HTTPS, with a limit), answers of STUN servers, rings, and tunnel
   packets from the internet. Nothing in a ring or a tunnel packet is read before its tag has been checked, and every
   buffer has a limit (AWAY_PROTOCOL.md).
+- **Both** (from GitHub): the update list (≤ 64 KiB, nothing but its first line is read before the signature is
+  checked) and the download (≤ 200 MiB, unpacked only after its size and hash were checked).
 
 Both sides' decoders are fuzzed in CI: `cargo test` (`windows/src/fuzz_tests.rs`) and
 `glide-selftest` (`FuzzTests.swift`) mutate every message in the test vectors with fixed seeds.
