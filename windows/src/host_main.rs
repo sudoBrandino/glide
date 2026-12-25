@@ -936,7 +936,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     };
     // What the app asks of the agent works once everything below exists.
     let late: Arc<std::sync::OnceLock<Late>> = Arc::new(std::sync::OnceLock::new());
-    // Before any other thread: one that doesn't know the signals would end Glide at once.
+    // Early: until then, being asked to end ends Glide at once.
     #[cfg(target_os = "linux")]
     {
         let late = late.clone();

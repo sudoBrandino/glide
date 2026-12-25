@@ -309,6 +309,9 @@ waiting times make that hard to use, but don't exclude it.
   only if the broker's account owns it. When someone signs out, the broker cuts off everyone at that place
   before anyone else can get it. If more than 16 are signed in, the last ones wait for a free place, but the
   session at the PC's screen comes first: only that one has anything to show.
+- **An account that is signed in twice can open the pipes of both sessions.** The broker ends a connection from the
+  wrong one without a word. Its first answer therefore tells a program that it found its own, also before it carries
+  anything; until then the program goes on looking.
 - **When Windows gives no answer about who is signed in,** its last one counts for five seconds more. After that
   the person counts as gone, so an error that never ends keeps nobody signed in.
 - **A program that takes a name before the broker starts** only takes that place away; the others work. If all
@@ -352,7 +355,7 @@ waiting times make that hard to use, but don't exclude it.
 
 | Command | Effect |
 |---|---|
-| `Open`, `Data`, `Close` | carries sealed bytes between the Mac and the broker |
+| `Carry`, `Data`, closing the pipe | carries sealed bytes between the Mac and the broker |
 | `Status` | the caller's own account only: the allowed Macs, their permissions, when each was last used, version |
 | `Remove(Mac)`, `RemoveAll` | takes a Mac, or all of them, off the list of the caller's own account |
 
@@ -424,10 +427,12 @@ it says so instead of showing an empty one. While they are off it says only that
     bring up a prompt for an administrator, and show its copy right before or after. So a Ctrl+Alt+Del that comes too early
     ends set-up too, and so does the prompt of another program. The person can start again. The window ends it itself
     until the service answers, and after that the service does.
-  - The window looks with every message, and at least about every 100 ms. Any program can keep all processors busy, so that the
-    window has to wait, and show its copy just then. So more than 300 ms without a look count like something else on the
-    screen. While the codes are compared, the attempt goes on, but no other one may follow it. The window has a high
-    priority, so that a PC that is only busy doesn't end set-up *(tests on Server 2022 and 2025)*.
+  - A thread of the window does nothing but look, about every 10 ms, and what it has seen counts before the next key or click.
+    Any program can keep all processors busy with threads of the highest ordinary priority, and show its copy just then. A
+    thread with that same priority then waits up to 200 ms each time, and one with a normal priority for seconds. So the thread
+    has a real-time priority, which only administrators can give: at most 26 ms between two looks, whatever ran beside it
+    *(measured on Server 2022 and 2025)*. More than 100 ms count like something else on the screen. While the codes are
+    compared, the attempt goes on then, but no other one may follow it.
   - **While the codes are compared,** the helper has to see `Winlogon` before the window is back. If it saw anything else
     before that, or for more than a second after it, or nobody could tell for ten seconds, set-up is over. If the window can
     open the other desktop itself, it is over at once. Once the window was off the screen, an attempt that
@@ -775,6 +780,14 @@ Glide.
   screen saver's, says nothing about the field. Without a viewer the service looks every five seconds for that, as long
   as it remembers something.
 
+  The helper goes by the same when it ends. As soon as it sees the normal desktop with the input, nothing is in the field
+  any more, and it says so at once. It doesn't take that back if the PC is locked again in the same moment and the new
+  lock screen has no window yet. Otherwise the next viewer would wait a minute for somebody who has unlocked the PC and
+  locked it again *(seen on Server 2025)*. It then says that it has watched only until it saw that desktop, so what
+  somebody pressed after that counts for the next helper. The Enter that unlocks the PC can also come when no window is
+  in front any more. It counts for the lock screen before, not for the next one. If the same lock screen comes back
+  after its clock, everything counts as before.
+
   If a helper that was told to end is still running after ten seconds, the event log says so: no other one starts
   until it has ended, and nobody gets a secure screen of this PC until then.
 
@@ -782,19 +795,43 @@ Glide.
   So the helper clears nothing until nobody has pressed a key or a mouse button there for a minute, unless the
   viewer's Enter has sent all of it off since. It asks Windows when the last input was, at every look and right
   before it clears, and leaves out its own. It never reads which key it was. A mouse that only moves doesn't count.
-  A busy PC can set that time late. If it isn't there right after Glide's own keys, the first new one within a second
-  counts as Glide's. A key
-  from the PC is missed that way only if both fall between two looks, and the next one counts.
+  A busy PC can set that time late. The helper waits up to 0.1 seconds for the time of its own keys. What comes more
+  than 0.04 seconds after the call that sent them counts as somebody's at the PC, although it can still be Glide's:
+  then the next viewer waits for nothing, but no key of theirs is taken for one of Glide's.
   The next viewer waits that long, because it could look at their password with the eye. It gets nothing for as long
-  as somebody goes on typing. If no other viewer comes, there is no helper that could clear the field later, and the
+  as somebody goes on typing. That doesn't depend on whether a viewer had typed anything itself.
+
+  A new helper hasn't seen what was pressed before it started. The one before says until when it has watched, and the
+  service passes that on. If Windows' last input is later than that, or if there was no helper, it can be somebody
+  who is typing: the minute counts from it, and then the field is cleared as well. A prompt doesn't get Escape for
+  that. Nobody waits for input from the first three seconds of a lock screen or a prompt: the keys of Windows+L come up
+  again, and the viewer's mouse still moves on the desktop. Otherwise nearly everyone who locks the PC and goes to the
+  Mac would wait for a minute. But it can be letters, so the helper clears the field once before the first picture, on
+  the lock screen with the round and without Escape, which can bring back its clock *(Windows 11: stage 3)*. Input from
+  before a prompt came up can't be in its field. On the lock screen that is cleared too: Windows says when the program
+  began by the PC's clock, and after that was set back, the lock screen looks newer than it is. *Known limit:* a prompt
+  looks newer then as well, and there it isn't cleared.
+
+  A viewer's Enter doesn't say that letters typed at the PC are gone: whoever typed them can have moved on to the eye,
+  and Enter then only shows them. So the next viewer doesn't wait, but the field is cleared for it. If Windows doesn't
+  say which desktop is on the screen, what is pressed counts as well.
+
+  If no other viewer comes, there is no helper that could clear the field later, and the
   letters stay with the person who is there. When they stay for this reason, or because Windows didn't take the keys,
   the event log says so.
 
   The service keeps what it remembers with its notes for locking again, so a restart doesn't lose it.
 
   *Known limit:* while the viewer keeps moving the pointer, Windows' time of the last input is nearly always the
-  viewer's own, so single keys that somebody presses at the PC can be missed. So can those from right before the
-  helper started, unless the one before had left something in the field.
+  viewer's own, so single keys that somebody presses at the PC can be missed. The next key without that counts. Clearing
+  the field after every viewer that has moved the pointer would close this, but it has its own cost: the keys for that
+  would go to each prompt and lock screen that a viewer only looked at, and could take letters from somebody who is
+  typing there. That viewer sees the screen anyway.
+
+  **A viewer that is connected sees what somebody types at the PC,** like everything else on that screen: dots, and the
+  letters if it opens the eye beside the field. At a prompt that can be the password of another administrator. All of the
+  above is only about the next viewer. The set-up window says so for each of the two permissions, and the line at the
+  top of the screen names whoever is connected.
 - **What is typed doesn't stay in memory.** The three programs wipe every block of memory that they free, and the
   buffers of their pipes after each message. When one of them crashes, it ends itself before Windows can write a
   report with its memory. The installer also puts `glide-secure.exe` on Windows' list of programs that are left out of

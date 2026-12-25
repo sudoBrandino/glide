@@ -12,6 +12,7 @@ private func key(_ n: UInt8) -> Key { try! Key(rawRepresentation: Data(repeating
 func secureScreenTests(vectors path: String) {
     secureStoreTests()
     secureTextTests()
+    secureOuterTests()
     secureVectorTests(path)
     secureInputGateTests()
     secureSessionTests()
@@ -20,6 +21,31 @@ func secureScreenTests(vectors path: String) {
     if case let .hello(_, caps, _, _, _, _, _) = ViewerHello.message(viewW: 1920, viewH: 1080, maxFps: 60, name: "test", clipboard: true, files: true, udp: true) {
         check(!SecureScreensRelease.offered && caps.rawValue & (1 << 23) == 0, "secure screens: not offered in this build")
     } else { check(false, "secure screens: the viewer's hello") }
+}
+
+// MARK: - Outer messages
+
+/// The same bytes as in windows/src/secure/outer.rs.
+private func secureOuterTests() {
+    let bytes: [(SecureOuter, [UInt8])] = [
+        (.caps(version: 1, flags: 1), [0xC0, 1, 1]),
+        (.open(0x0403_0201), [0xC1, 1, 2, 3, 4]),
+        (.data(7, Data([9, 8])), [0xC2, 7, 0, 0, 0, 9, 8]),
+        (.close(7, 3), [0xC3, 7, 0, 0, 0, 3]),
+    ]
+    for (m, b) in bytes {
+        check(m.encoded == Data(b) && (try? SecureOuter.decode(Data(b))) == m && SecureOuter.isOuter(Data(b)), "secure outer: \(m)")
+        // Part of a larger buffer, as it comes from the session.
+        check((try? SecureOuter.decode(Data([0] + b).dropFirst())) == m, "secure outer: \(m) from the middle of a buffer")
+        check((try? SecureOuter.decode(Data(b.dropLast(m == bytes[2].0 ? 2 : 1)))) == nil, "secure outer: \(m) cut off")
+    }
+    check((try? SecureOuter.decode(Data([0xC0, 2, 0xFF, 5, 6]))) == .caps(version: 2, flags: 0xFF), "secure outer: a newer version")
+    let most = SecureOuter.data(1, Data(count: SecureOuter.maxData)).encoded
+    check((try? SecureOuter.decode(most)) != nil && (try? SecureOuter.decode(most + [0])) == nil, "secure outer: at most 64 KiB")
+    for b: [UInt8] in [[], [0xC1, 1, 0, 0, 0, 0], [0xC3, 1, 0, 0, 0, 0, 0], [0xC4, 1, 0, 0, 0], [0xBF, 1, 1]] {
+        check((try? SecureOuter.decode(Data(b))) == nil, "secure outer: \(b) isn't one")
+    }
+    check(!SecureOuter.isOuter(Data()) && !SecureOuter.isOuter(Data([0xC4])) && !SecureOuter.isOuter(Data([0xBF])), "secure outer: which types")
 }
 
 // MARK: - Vectors

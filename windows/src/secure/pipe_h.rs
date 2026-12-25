@@ -25,21 +25,23 @@ pub enum FromHelper {
     Left(Left),
     /// To the last `Clear` or `End`, which had this number: whether the field has nothing any more that a viewer typed
     /// before it. Again when it becomes true later.
-    Clean { n: u32, clean: bool },
+    ///
+    /// `seen`: until then it has watched for somebody at the PC.
+    Clean { n: u32, clean: bool, seen: Tick },
     /// The next viewer waits long for the field to be drawn again. For the event log.
     Slow(Slow),
 }
 
 /// What is in the field when a viewer comes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
 pub enum Before {
-    /// Nothing of a viewer's: Windows has made it anew.
-    Nothing = 0,
     /// What this helper has typed itself, and knows.
-    Known = 1,
+    Known,
     /// Something that an earlier helper couldn't clear, or nobody knows.
-    LeftOver = 2,
+    LeftOver,
+    /// Nothing of a viewer's, or Windows has made it anew. But no helper has watched since then, so somebody at the PC can
+    /// have begun to type.
+    Unwatched(Tick),
 }
 
 /// A text, or its start if it is longer.
@@ -79,8 +81,6 @@ pub enum ToHelper {
     Clear { n: u32, before: Before },
     /// The same with `Known`, and then it ends.
     End(u32),
-    /// The service presses a key now, to bring up the password field. That isn't somebody at the PC.
-    Pressing,
     /// Set-up: show this viewer's name and this code on the Ctrl+Alt+Del screen, where no program of the user can draw. None:
     /// not any more.
     Code(Option<(Text, u32)>),
@@ -104,7 +104,7 @@ impl FromHelper {
             FromHelper::Dropped => Put::new(4),
             FromHelper::KeyHeld(usage) => Put::new(5).u16(usage),
             FromHelper::Left(why) => Put::new(6).bytes(&[why as u8]),
-            FromHelper::Clean { n, clean } => Put::new(7).u32(n).bytes(&[clean as u8]),
+            FromHelper::Clean { n, clean, seen } => Put::new(7).u32(n).bytes(&[clean as u8]).u64(seen),
             FromHelper::Slow(Slow::Waiting(s)) => Put::new(8).u32(s),
             FromHelper::Slow(Slow::Took(s)) => Put::new(9).u32(s),
         }
@@ -163,6 +163,7 @@ impl FromHelper {
                     1 => true,
                     _ => return Err(Malformed("answer")),
                 },
+                seen: t.u64(),
             },
             _ => return Err(Malformed("unknown type")),
         };
@@ -179,11 +180,17 @@ impl ToHelper {
             ToHelper::Input { prompt, at, ref input } => Put::new(3).u64(prompt).u64(at).input(input),
             ToHelper::DropSeen => Put::new(4),
             ToHelper::Viewer(name) => Put::new(5).bytes(&name.0),
-            ToHelper::Clear { n, before } => Put::new(6).u32(n).bytes(&[before as u8]),
+            ToHelper::Clear { n, before } => {
+                let m = Put::new(6).u32(n);
+                match before {
+                    Before::Known => m.bytes(&[1]),
+                    Before::LeftOver => m.bytes(&[2]),
+                    Before::Unwatched(since) => m.bytes(&[3]).u64(since),
+                }
+            }
             ToHelper::End(n) => Put::new(7).u32(n),
-            ToHelper::Pressing => Put::new(8),
-            ToHelper::Code(None) => Put::new(9),
-            ToHelper::Code(Some((name, code))) => Put::new(10).u32(code).text(&name),
+            ToHelper::Code(None) => Put::new(8),
+            ToHelper::Code(Some((name, code))) => Put::new(9).u32(code).text(&name),
         }
         .0
     }
@@ -199,16 +206,15 @@ impl ToHelper {
             6 => ToHelper::Clear {
                 n: t.u32(),
                 before: match t.u8() {
-                    0 => Before::Nothing,
                     1 => Before::Known,
                     2 => Before::LeftOver,
+                    3 => Before::Unwatched(t.u64()),
                     _ => return Err(Malformed("before")),
                 },
             },
             7 => ToHelper::End(t.u32()),
-            8 => ToHelper::Pressing,
-            9 => ToHelper::Code(None),
-            10 => match t.u32() {
+            8 => ToHelper::Code(None),
+            9 => match t.u32() {
                 code if code < CODES => ToHelper::Code(Some((t.text(), code))),
                 _ => return Err(Malformed("code")),
             },
@@ -234,12 +240,12 @@ mod tests {
             View::Open { program: Program::Lock, pid: 99, prompt: u64::MAX },
             View::Open { program: Program::Prompt, pid: 99, prompt: 1 },
         ];
-        for m in views.map(|view| FromHelper::Saw { at: 7, view }).into_iter().chain([FromHelper::Picture { prompt: 5, width: 1366, height: 768 }, FromHelper::Stopped(Text::new("no room")), FromHelper::Dropped, FromHelper::KeyHeld(0x28), FromHelper::Left(Left::SomebodyIsThere), FromHelper::Left(Left::DidntWork), FromHelper::Clean { n: 7, clean: true }, FromHelper::Clean { n: u32::MAX, clean: false }, FromHelper::Slow(Slow::Waiting(10)), FromHelper::Slow(Slow::Took(u32::MAX))]) {
+        for m in views.map(|view| FromHelper::Saw { at: 7, view }).into_iter().chain([FromHelper::Picture { prompt: 5, width: 1366, height: 768 }, FromHelper::Stopped(Text::new("no room")), FromHelper::Dropped, FromHelper::KeyHeld(0x28), FromHelper::Left(Left::SomebodyIsThere), FromHelper::Left(Left::DidntWork), FromHelper::Clean { n: 7, clean: true, seen: 9 }, FromHelper::Clean { n: u32::MAX, clean: false, seen: Tick::MAX }, FromHelper::Slow(Slow::Waiting(10)), FromHelper::Slow(Slow::Took(u32::MAX))]) {
             assert_eq!(FromHelper::decode(&m.encode()), Ok(m));
         }
         assert_eq!(Text::new("no room").to_string(), "no room");
         assert_eq!(Text::new(&"é".repeat(300)).to_string(), "é".repeat(100));
-        for m in [ToHelper::Show(0), ToHelper::Show(9), ToHelper::Taken, ToHelper::DropSeen, ToHelper::Clear { n: 1, before: Before::Nothing }, ToHelper::Clear { n: u32::MAX, before: Before::Known }, ToHelper::Clear { n: 3, before: Before::LeftOver }, ToHelper::End(4), ToHelper::Pressing, ToHelper::Code(None), ToHelper::Code(Some((Text::new("Studio Mac"), 973_429))), ToHelper::Viewer(Text::new("Studio Mac")), ToHelper::Input { prompt: 9, at: 7, input: Input::KeyPress { usage: 4, modifiers: 8 } }] {
+        for m in [ToHelper::Show(0), ToHelper::Show(9), ToHelper::Taken, ToHelper::DropSeen, ToHelper::Clear { n: 1, before: Before::Unwatched(0) }, ToHelper::Clear { n: u32::MAX, before: Before::Known }, ToHelper::Clear { n: 3, before: Before::LeftOver }, ToHelper::Clear { n: 4, before: Before::Unwatched(Tick::MAX) }, ToHelper::End(4), ToHelper::Code(None), ToHelper::Code(Some((Text::new("Studio Mac"), 973_429))), ToHelper::Viewer(Text::new("Studio Mac")), ToHelper::Input { prompt: 9, at: 7, input: Input::KeyPress { usage: 4, modifiers: 8 } }] {
             assert_eq!(ToHelper::decode(&m.encode()), Ok(m));
         }
         for m in [

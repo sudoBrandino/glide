@@ -874,7 +874,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let mut i = without_desktop();
         i.devices = Some(Box::new(Fake(tx)));
-        [0xE1, 0x0D].map(|usage| i.handle(&InputEvent::Key { usage, down: true }));
+        [0xE1, 0x0D].into_iter().for_each(|usage| i.handle(&InputEvent::Key { usage, down: true }));
         i.hold_begins();
         assert_eq!(i.held.all(), [Release::Key(0xE1)]);
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["down", "down", "up", "over"]);

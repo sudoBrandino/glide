@@ -2718,7 +2718,8 @@ delay, drop or end them, but not read, change or forge them. Every rule below as
 ### 10.1 Outer messages
 
 ClientHello `codec_caps` bit **23** = `SECURE_SCREENS`. A host with a broker answers such a viewer with
-`SecureCaps` after `ServerHello`. Managed sessions (Glide Cloud) and view-only ones don't use this section.
+`SecureCaps` after `ServerHello`, or later if the PC is set up while the session runs, and again when the flags
+change. Managed sessions (Glide Cloud) and view-only ones don't use this section.
 Whether a session is one of those is decided by what the viewer itself knows, never by what the host says.
 
 | dir | type | name | payload |
@@ -3334,6 +3335,8 @@ unlocked.
   displays waits, too. Everything else goes on, and what waited arrives afterwards in its order. If
   the computer was locked in between, only releases still arrive. So somebody who presses a key every 2 seconds is
   noticed within 30 seconds, or a minute if the computer is very busy.
+- **Secure screens (§10) change nothing here.** On the lock screen the privacy screen is over, as always. An
+  administrator prompt shows above the black, and what the viewer does there isn't use of the computer.
 - **Whoever takes it back is left alone.** For 10 minutes, the host refuses every viewer (`reason` 8). A viewer never
   asks for the privacy screen by itself, also not after an interruption.
 - **Nothing in the session holds the way out up.** The host doesn't wait for the network there: a viewer that stops

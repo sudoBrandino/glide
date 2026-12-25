@@ -1,7 +1,6 @@
 //! Handles, access lists and named pipes.
 
 use super::{is, wide, Result};
-use crate::secure::pipe_a::PLACES;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::{Error, PCWSTR, PWSTR};
@@ -232,27 +231,6 @@ pub fn connect(name: &str) -> windows::core::Result<Handle> {
     let wname = wide(name);
     // SAFETY: the name ends with 0 and outlives the call.
     unsafe { CreateFileW(PCWSTR(wname.as_ptr()), super::PIPE_CLIENT, FILE_SHARE_NONE, None, OPEN_EXISTING, flags, None) }.map(Handle)
-}
-
-/// For a program that wants to talk to the broker: connects to the one pipe that lets its account in.
-/// Names can be anybody's while the broker isn't there, so only a pipe that its account owns counts.
-pub fn find() -> Result<Conn> {
-    let start = Instant::now();
-    loop {
-        let mut busy = false;
-        for place in 1..=PLACES {
-            match connect(&format!("{}{place}", super::PIPE_A)) {
-                Ok(h) if owner(&h, SE_KERNEL_OBJECT).is_ok_and(|o| o == super::BROKER_SID) => return Conn::new(h),
-                Ok(_) => {}
-                Err(e) => busy |= is(&e, ERROR_PIPE_BUSY),
-            }
-        }
-        // Another program of this account has just connected, and the next instance isn't there yet.
-        if !busy || start.elapsed() >= BUSY {
-            return Err("the broker has no pipe for this account".into());
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 
 /// One end of a pipe. One thread may read while another writes.

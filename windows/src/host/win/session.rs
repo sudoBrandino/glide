@@ -168,6 +168,11 @@ impl Platform for Windows {
         Some(Arc::new(super::pads::Bus))
     }
 
+    #[cfg(any(test, feature = "secure-screens"))]
+    fn broker(&self) -> Option<Arc<dyn crate::secure::agent::Broker>> {
+        Some(Arc::new(crate::secure::win::agent::Here))
+    }
+
     fn power(&self) -> Option<Arc<dyn crate::host::power::PowerDesk>> {
         Some(Arc::new(super::power::Desk))
     }

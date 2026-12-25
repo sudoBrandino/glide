@@ -377,6 +377,34 @@ fn no_stream_sends_a_picture_of_a_locked_computer() {
     v.end();
 }
 
+/// Whichever secure screen it is, and on whichever display: the host itself refuses it.
+#[test]
+fn a_secure_screen_takes_no_input_on_any_display() {
+    let desk = desk();
+    let mut v = Many::new(&desk, ALL);
+    v.begin().opened(1, 2).opened(2, 3);
+    let (at, key) = (ClientMsg::MouseMove { x: 0.5, y: 0.5 }.encode(), |down| ClientMsg::Key { hid_usage: 4, down });
+    for s in [Screen::Protected, Screen::AdminPrompt, Screen::LockClock, Screen::Lock] {
+        desk.desk().screen = Some(s);
+        let n = desk.desk().retries;
+        desk.wait("two more looks at the screen", |d| d.retries >= n + 2);
+        desk.desk().input.clear();
+        v.send(&wrap(1, &at));
+        v.send(&wrap(2, &at));
+        v.v.send(key(true));
+        v.v.send(key(false));
+        desk.wait("the release", |d| !d.input.is_empty());
+        let d = desk.desk();
+        assert_eq!((&d.moved_on[..], &d.input[..]), (&[][..], &[InputEvent::Key { usage: 4, down: false }][..]), "{s:?}");
+    }
+    desk.desk().screen = None;
+    desk.wait("the desktop", |d| d.recovered == 1);
+    v.send(&wrap(1, &at));
+    v.send(&wrap(2, &at));
+    desk.wait("both displays again", |d| d.moved_on.len() == 2);
+    v.end();
+}
+
 /// Everything about a display that isn't the main one, also with the pointer's display left of it.
 #[test]
 fn touch_and_pen_on_another_display() {

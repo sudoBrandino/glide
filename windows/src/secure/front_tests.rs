@@ -72,7 +72,10 @@ impl Pc {
     }
     fn program(&mut self, pipe: Pipe, first: Ask) {
         assert!(self.f.connected(pipe, 0, 1, KIM, self.now));
+        let carry = first == Ask::Carry;
         self.say(pipe, first);
+        // At once, so that the program knows it has found its own pipe.
+        assert!(!carry || self.heard(pipe) == [Answer::Carrying]);
     }
     fn say(&mut self, pipe: Pipe, ask: Ask) {
         self.did(|f, now| f.bytes(pipe, &ask.encode(), now));
