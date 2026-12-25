@@ -395,6 +395,8 @@ pub fn run_test_session(a: Authed, host_name: &str, stop: Arc<AtomicBool>) {
     if let Some(p) = perms {
         tx.set_filter(crate::cloud::perms::filter(p, crate::cloud::perms::Flow::FromHost));
     }
+    // Nobody is asked, so nothing is allowed.
+    tx.set_gate(super::gate::Gate::new(|| super::gate::Allows::Nothing));
     let cfg = VideoConfig { width: 640, height: 360, codec: Codec::H264, chroma: 0, color: 0, scale: 1.0 };
     if tx
         .send_plaintext(&HostMsg::ServerHello { version: crate::protocol::PROTOCOL_VERSION, host_name: host_name.into(), config: cfg }.encode())

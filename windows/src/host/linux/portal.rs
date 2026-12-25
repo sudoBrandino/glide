@@ -276,8 +276,7 @@ impl Link {
             let ask = move || {
                 let r = Session::ask();
                 if let Some(l) = me.upgrade() {
-                    *l.state() = r.map_or_else(State::Refused, |s| State::Allowed(Arc::new(s)));
-                    l.1.notify_all();
+                    l.answered(r);
                 }
             };
             std::thread::Builder::new().name("glide-portal".into()).spawn(ask).map_err(|e| format!("thread: {e}"))?;
@@ -291,6 +290,31 @@ impl Link {
                 _ => st = self.1.wait_timeout(st, end.saturating_duration_since(Instant::now())).unwrap_or_else(PoisonError::into_inner).0,
             }
         }
+    }
+
+    /// An answer that comes after `end` counts for nothing: its session ends here.
+    fn answered(&self, r: Result<Session, String>) {
+        let mut st = self.state();
+        if let State::Asking = *st {
+            *st = r.map_or_else(State::Refused, |s| State::Allowed(Arc::new(s)));
+            self.1.notify_all();
+        }
+    }
+
+    /// The viewer's session is over, and with it what was allowed. Others can still hold this then, like
+    /// the clipboard for as long as the viewer's text is on it.
+    pub fn end(&self) {
+        let was = std::mem::replace(&mut *self.state(), State::Refused("the session is over".into()));
+        self.1.notify_all();
+        // Tells the portal: not while others wait for `allows`.
+        drop(was);
+    }
+
+    /// The portal's PipeWire. `allows` reads the same connection to the bus on other threads, and would
+    /// take the answer: it has to wait.
+    fn pipewire(&self, s: &Session) -> Result<std::fs::File, String> {
+        let _wait = self.state();
+        s.bus.call(NAME, PATH, CAST, "OpenPipeWireRemote", (&s.path, PropMap::new())).map(|r: (std::fs::File,)| r.0)
     }
 
     /// For the session's `Gate`.
@@ -319,8 +343,7 @@ pub struct Capture {
 impl Capture {
     pub fn new(link: &Arc<Link>, cursor: Arc<CursorFeed>) -> Result<Capture, String> {
         let session = link.session()?;
-        let (remote,): (std::fs::File,) = session.bus.call(NAME, PATH, CAST, "OpenPipeWireRemote", (&session.path, PropMap::new()))?;
-        let cast = Cast::start(session.node, Some(remote.into()), cursor)?;
+        let cast = Cast::start(session.node, Some(link.pipewire(&session)?.into()), cursor)?;
         let (_, _, _, d) = Desktop::open()?;
         let here = |o: &&Output| o.is_on() && session.at == Some(o.logical_pos);
         let output = d.outputs.iter().find(here).or_else(|| d.main()).ok_or("the desktop has no display")?.clone();
@@ -425,6 +448,16 @@ impl Devices for Input {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_after_the_end_counts_for_nothing() {
+        let l = Link::default();
+        *l.state() = State::Asking;
+        l.end();
+        l.answered(Err("declined".into()));
+        assert!(matches!(&*l.state(), State::Refused(e) if e == "the session is over"));
+        assert_eq!(l.allows(), Allows::Nothing);
+    }
 
     #[test]
     fn reads_the_chosen_display() {

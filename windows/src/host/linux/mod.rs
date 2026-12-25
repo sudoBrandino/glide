@@ -131,6 +131,12 @@ impl Linux {
     }
 }
 
+impl Drop for Linux {
+    fn drop(&mut self) {
+        self.portal.end();
+    }
+}
+
 impl Default for Linux {
     fn default() -> Linux {
         Linux::new()

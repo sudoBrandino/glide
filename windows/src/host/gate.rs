@@ -85,7 +85,7 @@ fn says_nothing(pt: &[u8]) -> bool {
     match ty {
         MSG_SERVER_HELLO | MSG_HOST_TYPE | MSG_VIDEO_CONFIG | MSG_DISPLAY_INFO | MSG_DISPLAY_LIST | MSG_DISPLAY_CHANGED | MSG_PONG | MSG_HOST_STATE => true,
         MSG_INPUT_CAPS | MSG_CLIPBOARD_CAPS | MSG_AUDIO_CONFIG | MSG_FILE_CAPS | MSG_PAD_CAPS | MSG_PAD_RESULT => true,
-        wire::OFFER | wire::CLOSE => true,
+        wire::OFFER | wire::CLOSE | wire::PATH => true,
         MSG_CLIPBOARD => matches!(HostMsg::decode_slice(pt), Ok(HostMsg::ClipboardWithPrivacy(_, ClipboardPrivacy::Clear))),
         MSG_FILE_CANCEL => true,
         MSG_FILE_PULL_RESULT => pt.get(1).is_some_and(|s| *s != 0),
@@ -104,7 +104,7 @@ mod tests {
     fn closed_only_a_few_messages_get_out() {
         let gate = Gate::new(|| Allows::Nothing);
         let out: Vec<u8> = (0..=255).filter(|ty| gate.lets_out(&[*ty, 0, 1, 0, 0, 0, 1, 0, 0, 0])).collect();
-        assert_eq!(out, [0x02, 0x03, 0x05, 0x06, 0x07, 0x31, 0x44, 0x46, 0x47, 0x51, 0x60, 0x70, 0x76, 0xB0, 0xB3, 0xD8, 0xDD]);
+        assert_eq!(out, [0x02, 0x03, 0x05, 0x06, 0x07, 0x31, 0x44, 0x46, 0x47, 0x51, 0x60, 0x70, 0x76, 0xB0, 0xB2, 0xB3, 0xD8, 0xDD]);
         assert!((0..=255).all(|ty| Gate::default().lets_out(&[ty])), "nobody is asked here");
         assert!(!gate.lets_out(&[]));
     }

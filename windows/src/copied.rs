@@ -5,7 +5,7 @@
 //! Independent of `files::Service`: up to `MAX_FETCHES` fetches run at once, in turn. One thread
 //! reads the files and sends; the acknowledgements bound what is on its way.
 
-use crate::files::{collect, count_files, human_bytes, status, Limits, Outgoing, SendFn, SourceFile, Transferred};
+use crate::files::{collect, count_files, human_bytes, status, Limits, Outgoing, SendFn, SourceFile, Transferred, NOT_ALLOWED};
 use crate::paste::End;
 use crate::protocol::{FileMsg, FILE_CHUNK_MAX, FILE_SEND_WINDOW};
 use std::collections::{HashSet, VecDeque};
@@ -363,8 +363,12 @@ impl Worker {
                         if let FileMsg::Chunk { data, .. } = m {
                             f.out.recycle(data);
                         }
-                        if sent.is_err() {
-                            self.end(f, 0); // the connection is gone
+                        if let Err(e) = sent {
+                            // Otherwise the connection is gone.
+                            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                                self.refuse(f.out.id, status::DECLINED, NOT_ALLOWED);
+                            }
+                            self.end(f, 0);
                             continue;
                         }
                     }
@@ -445,16 +449,22 @@ mod tests {
         msgs: mpsc::Receiver<FileMsg>,
         events: mpsc::Receiver<Event>,
         locked: Arc<AtomicBool>,
+        /// Contents aren't let out any more.
+        kept: Arc<AtomicBool>,
     }
 
     impl Raw {
         fn new() -> Raw {
             let ((tx, msgs), (etx, events)) = (mpsc::channel(), mpsc::channel());
             let locked = Arc::new(AtomicBool::new(false));
-            let l = locked.clone();
-            let send: SendFn = Arc::new(move |m: &FileMsg, _| tx.send(m.clone()).map_err(|_| std::io::ErrorKind::BrokenPipe.into()));
+            let kept = Arc::new(AtomicBool::new(false));
+            let (l, k) = (locked.clone(), kept.clone());
+            let send: SendFn = Arc::new(move |m: &FileMsg, bulk| match bulk && k.load(Ordering::SeqCst) {
+                true => Err(std::io::ErrorKind::PermissionDenied.into()),
+                false => tx.send(m.clone()).map_err(|_| std::io::ErrorKind::BrokenPipe.into()),
+            });
             let c = Copied::start(End::Viewer, Limits { max_total_bytes: 10 << 20, max_files: 100 }, send, move || l.load(Ordering::SeqCst), move |e| drop(etx.send(e))).unwrap();
-            Raw { c, msgs, events, locked }
+            Raw { c, msgs, events, locked, kept }
         }
         fn next(&self) -> FileMsg {
             self.msgs.recv_timeout(Duration::from_secs(10)).expect("a message")
@@ -584,6 +594,18 @@ mod tests {
         r.c.on_message(FileMsg::Cancel { id: ID, reason: status::CANCELLED, detail: String::new() });
         let parts = r.ended().iter().filter(|e| matches!(e, Event::Sent(t) if t.partial && t.bytes == FILE_SEND_WINDOW)).count();
         assert_eq!(parts, MAX_FETCHES);
+    }
+
+    #[test]
+    fn the_other_side_is_told_when_the_rest_may_not_be_sent() {
+        let d = Dir::new("kept");
+        let r = Raw::new();
+        r.c.announce(vec![d.file("a.bin", b"first")]);
+        r.next();
+        assert_eq!(r.list(1).0, status::OK);
+        r.kept.store(true, Ordering::SeqCst);
+        assert_eq!(r.refused(ID, 1, 0), (status::DECLINED, NOT_ALLOWED.to_string()));
+        assert!(r.ended().iter().all(|e| !matches!(e, Event::Sent(_))));
     }
 
     #[test]

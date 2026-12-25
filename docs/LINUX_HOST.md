@@ -229,8 +229,10 @@ display and allow the control. Until then nothing goes in or out: no picture, in
 same holds as soon as the desktop ends the sharing. Glide remembers the answer, also after a restart of the host, but
 the desktop can ask again, for example when a monitor was changed. Fingers and a pen arrive as a mouse there, and game
 controllers don't work, because the question is only about mouse and keyboard. If the desktop doesn't say whether it
-is locked, Glide sends no sound, clipboard or files from this computer. The clipboard isn't shared there if the desktop keeps it from
-programs in the background. So that way isn't for a computer you reach while nobody is there. `glide host off`
+is locked, Glide sends no sound, clipboard or files from this computer. That is so on a desktop without GNOME's or KDE's
+screen lock if there is no logind (systemd or elogind), if you are logged in to two graphical sessions at once, or if the
+desktop was started from a text console and logind still lists that login as text. The clipboard isn't shared there if
+the desktop keeps it from programs in the background. So that way isn't for a computer you reach while nobody is there. `glide host off`
 forgets the answer.
 
 ### Stop it at the computer

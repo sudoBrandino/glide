@@ -1296,6 +1296,9 @@ pub type LockedFn = Arc<dyn Fn() -> bool + Send + Sync>;
 /// What a transfer that ended because of `LockedFn` says on this computer.
 pub const KEPT: &str = "This computer is locked, so the copied files weren\u{2019}t sent";
 
+/// Why a transfer ends whose messages the connection no longer lets out (`Sender::set_gate`, `set_filter`).
+pub const NOT_ALLOWED: &str = "it isn\u{2019}t allowed any more";
+
 #[derive(Clone)]
 pub struct ServiceConfig {
     /// Where received files go (created on demand).
@@ -1791,7 +1794,11 @@ fn run_outgoing(sh: &Shared, send: &SendFn, gen: u64, session: &Option<String>, 
     let id = og.id;
     let lost = |e: io::Error| {
         eprintln!("files: send failed: {e}");
-        None
+        // The connection stays, so the other side has to be told.
+        (e.kind() == io::ErrorKind::PermissionDenied).then(|| {
+            let _ = send(&FileMsg::Cancel { id, reason: status::DECLINED, detail: NOT_ALLOWED.into() }, false);
+            format!("File transfer stopped: {NOT_ALLOWED}")
+        })
     };
     send(&og.offer(), false).map_err(lost)?;
     // Wait until `pred` holds for the current phase/acks; returns the phase.
@@ -2786,6 +2793,28 @@ pub(crate) mod tests {
                 assert!(Instant::now() < end, "the host doesn't go on");
             }
         }
+    }
+
+    #[test]
+    fn the_other_side_is_told_when_the_rest_may_not_be_sent() {
+        let base = tmpdir("not-allowed");
+        fs::write(base.join("a.txt"), b"first").unwrap();
+        let ((tx, msgs), (ntx, says)) = (mpsc::channel(), mpsc::channel());
+        let limits = Limits { max_total_bytes: 1 << 20, max_files: 10 };
+        let s = Service::start(ServiceConfig { download_dir: base.join("in"), limits, receive: true, mark: no_mark, host_role: true }, move |n| drop(ntx.send(n)));
+        let send: SendFn = Arc::new(move |m: &FileMsg, _| match m {
+            FileMsg::Chunk { .. } => Err(io::ErrorKind::PermissionDenied.into()),
+            m => tx.send(m.clone()).map_err(|_| io::ErrorKind::BrokenPipe.into()),
+        });
+        s.connected(send, None);
+        s.set_peer_caps(FILE_CAPS_RECEIVE, limits);
+        s.send_paths(vec![base.join("a.txt")]);
+        let next = || msgs.recv_timeout(Duration::from_secs(10)).expect("a message");
+        let FileMsg::Offer { id, .. } = next() else { panic!("an offer") };
+        s.on_message(FileMsg::Answer { id, status: status::OK, detail: String::new() });
+        assert_eq!(next(), FileMsg::Cancel { id, reason: status::DECLINED, detail: NOT_ALLOWED.into() });
+        wait_for(&says, |n| matches!(n, Notice::Failed(_)));
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
