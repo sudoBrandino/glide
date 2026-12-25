@@ -56,6 +56,27 @@ import Testing
         window(news, saved: "100 100 210 300 0 0 1512 944 ") { #expect($0.frame.size == $0.minSize) }
     }
 
+    /// An update, its progress and an error come and go while the window is open.
+    @Test func theWindowKeepsItsSizeWhileNewsComesAndGoes() throws {
+        let news = UpdatesModel(card: UpdateCard(state: UpdateShown(title: "Glide")), banner: nil)
+        let list = ConnectionListController(updates: news, load: { ViewerConfig() }), w = list.window
+        defer { w.setFrameAutosaveName("") }
+        let banner = try #require(views(NSHostingView<UpdateBanner>.self, in: w.contentView).first)
+        let shown: [UpdateShown?] = [Self.news(lines: 1), UpdateShown(title: "Downloading…", busy: .share(0.4)), nil,
+                                     UpdateShown(title: "The update failed", text: "No connection to getglide.dev.", problem: true, buttons: [.init(.install, "Try Again")], close: .later), nil]
+        for size in [w.minSize, NSSize(width: 800, height: 600)] {
+            resize(w, size.width, size.height)
+            for b in shown {
+                news.banner = b
+                RunLoop.main.run(until: Date() + 0.1)
+                w.layoutIfNeeded()
+                #expect(w.frame.size == size)
+                #expect(banner.frame.width == size.width)
+                #expect(b == nil ? banner.frame.height == 0 : banner.frame.height > 30)
+            }
+        }
+    }
+
     @Test func newsThatWrapsHasTheRoom() throws {
         func height(_ lines: Int, _ width: CGFloat) throws -> CGFloat {
             try window(Self.news(lines: lines)) { w in

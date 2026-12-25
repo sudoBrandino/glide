@@ -366,7 +366,7 @@ final class AppUpdates: UpdateSystem, @unchecked Sendable {
 
 /// The model of the views: redrawn whenever something about updates changes.
 final class UpdatesModel: ObservableObject {
-    @Published private(set) var banner: UpdateShown?
+    @Published var banner: UpdateShown?
     @Published private(set) var card: UpdateCard
     @Published private(set) var fromViewers: Bool?
     private var observer: NSObjectProtocol?
