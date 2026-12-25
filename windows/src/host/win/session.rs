@@ -130,6 +130,10 @@ impl Platform for Windows {
         desktop::screen()
     }
 
+    fn knows_screen(&self, said: Screen) -> bool {
+        said != Screen::Desktop || desktop::says_locked()
+    }
+
     fn pipeline(&self, display: Option<u32>) -> Result<Pipe, String> {
         let mut d = self.displays.borrow_mut();
         let device = display.and_then(|id| d.device(id));

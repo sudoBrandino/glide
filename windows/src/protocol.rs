@@ -155,6 +155,8 @@ pub const HOST_SCREEN_OTHER_SESSION: u8 = 4;
 /// `HostState.access`: the stream shows the screen; the viewer's input reaches it.
 pub const HOST_ACCESS_SHOWN: u8 = 1;
 pub const HOST_ACCESS_INPUT: u8 = 2;
+/// Only with the desktop: the host said before what its screen shows, and can't tell any more.
+pub const HOST_ACCESS_UNSURE: u8 = 1 << 2;
 /// Host → viewer (§3.8): `u8 type` (`HostType`), to every viewer.
 pub const MSG_HOST_TYPE: u8 = 0x47;
 

@@ -125,6 +125,11 @@ impl Lock {
         w.as_ref().map(Watch::on)
     }
 
+    /// This desktop says whether it is locked. While it is silent, that is no answer.
+    pub fn can_tell(&self) -> bool {
+        self.saver.is_some()
+    }
+
     /// None = it can't be told.
     pub fn locked(&self) -> Option<bool> {
         let on = self.saver_on();
@@ -327,6 +332,7 @@ mod tests {
     #[test]
     fn without_a_desktop_nothing_is_claimed() {
         assert_eq!(Lock::default().locked(), None);
+        assert!(!Lock::default().can_tell());
         Lock::default().wake();
     }
 }

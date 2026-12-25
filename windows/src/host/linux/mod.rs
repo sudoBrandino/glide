@@ -37,7 +37,7 @@ use crate::net::Sender;
 use crate::protocol::{Codec, HostType, MacDisplay};
 use crate::util::now_us;
 use desktop::Way;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -97,6 +97,8 @@ pub struct Linux {
     displays: RefCell<displays::Displays>,
     /// No sound goes out: see `screen`.
     quiet: Arc<AtomicBool>,
+    /// What `screen` said last is certain.
+    certain: Cell<bool>,
 }
 
 impl Linux {
@@ -117,6 +119,7 @@ impl Linux {
             active: Arc::new(Activity { last: AtomicU64::new(now_us()) }),
             displays: RefCell::default(),
             quiet: Arc::default(),
+            certain: Cell::default(),
         }
     }
 
@@ -199,7 +202,14 @@ impl Platform for Linux {
             _ => shows.locked() && !self.lock_usable(),
         };
         self.quiet.store(quiet, Ordering::SeqCst);
+        // Through the portal, only a screen saver that locks this desktop says that it isn't locked.
+        let open = || (self.lock.can_tell() || self.way != Ok(Way::Portal)) && seat::is_ours();
+        self.certain.set(certain(shows, told, open));
         shows
+    }
+
+    fn knows_screen(&self, _: Screen) -> bool {
+        self.certain.get()
     }
 
     fn lock(&self) -> crate::lock::Ask {
@@ -400,6 +410,16 @@ fn screen_of(someone_else: bool, locked: impl FnOnce() -> Option<bool>) -> Scree
     }
 }
 
+/// Whether it is certain that this computer shows that. `told`: what the desktop said of the lock just now.
+/// `open`: "not locked" is an answer here.
+fn certain(shows: Screen, told: Option<bool>, open: impl FnOnce() -> bool) -> bool {
+    match told {
+        Some(true) => true,
+        Some(false) => open(),
+        None => shows == Screen::OtherSession,
+    }
+}
+
 /// Shared-memory capture and software encoding.
 pub struct SoftwarePipeline {
     display: Option<u32>,
@@ -471,6 +491,20 @@ mod tests {
     fn locked_when_the_desktop_says_so_or_shows_someone_else() {
         for (someone_else, answer, locked) in [(false, Some(true), true), (false, Some(false), false), (false, None, false), (true, Some(false), true), (true, None, true)] {
             assert_eq!(screen_of(someone_else, || answer).locked(), locked, "{someone_else} {answer:?}");
+        }
+    }
+
+    #[test]
+    fn certain_only_with_an_answer() {
+        for (shows, told, open, want) in [
+            (Screen::Desktop, Some(false), true, true),
+            (Screen::Desktop, Some(false), false, false),
+            (Screen::Desktop, None, true, false),
+            (Screen::Lock, Some(true), false, true),
+            (Screen::Lock, None, true, false),
+            (Screen::OtherSession, None, false, true),
+        ] {
+            assert_eq!(certain(shows, told, || open), want, "{shows:?} {told:?} {open}");
         }
     }
 

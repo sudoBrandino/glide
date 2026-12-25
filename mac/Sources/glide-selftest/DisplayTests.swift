@@ -42,6 +42,7 @@ func displayTests(vectorsDir: URL) throws {
         "HostStateAdminPrompt": .hostState(HostScreenState(screen: .adminPrompt, access: [])),
         "HostStateLockUsable": .hostState(HostScreenState(screen: .lock, access: [.shown, .input])),
         "HostStateDesktop": .hostState(.desktop),
+        "HostStateUnsure": .hostState(.unsure),
         "HostTypeMac": .hostType(.mac), "HostTypeWindows": .hostType(.windows), "HostTypeLinux": .hostType(.linux),
     ]
     let client: [String: ClientMessage] = ["SelectDisplay": .selectDisplay(id: 2), "SelectDisplayAutomatic": .selectDisplay(id: 0)]

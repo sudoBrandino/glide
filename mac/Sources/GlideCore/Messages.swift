@@ -861,14 +861,18 @@ public struct HostScreenAccess: OptionSet, Sendable, Equatable {
     public static let shown = HostScreenAccess(rawValue: 1)
     /// The viewer's input reaches it.
     public static let input = HostScreenAccess(rawValue: 2)
+    /// Only with the desktop: the host said before what its screen shows, and can't tell any more.
+    public static let unsure = HostScreenAccess(rawValue: 4)
 }
 
 public struct HostScreenState: Sendable, Equatable {
     public var screen: HostScreen
     public var access: HostScreenAccess
     public init(screen: HostScreen, access: HostScreenAccess) { self.screen = screen; self.access = access }
-    /// The state every session starts in.
+    /// What a viewer goes by until the host says something.
     public static let desktop = HostScreenState(screen: .desktop, access: [.shown, .input])
+    /// The host can't tell any more. A viewer goes on as at the desktop.
+    public static let unsure = HostScreenState(screen: .desktop, access: [.shown, .input, .unsure])
 
     /// The state as a viewer applies it (§3.7): a normal desktop never locks input out, input
     /// never goes to a screen that isn't shown, and another session is never seen or controlled.
@@ -880,6 +884,21 @@ public struct HostScreenState: Sendable, Equatable {
             guard access.contains(.shown) else { return HostScreenState(screen: screen, access: []) }
             return HostScreenState(screen: screen, access: access.intersection([.shown, .input]))
         }
+    }
+}
+
+/// What one viewer was told of this computer's screen (§3.7).
+public struct HostScreenTold: Sendable {
+    private var last: HostScreenState?
+
+    public init() {}
+
+    /// `shows`: what the screen shows now; nil: nobody can tell. Returns what to tell the viewer, if anything.
+    public mutating func next(_ shows: HostScreenState?) -> HostScreenState? {
+        // A host that never could tell stays silent.
+        guard let now = shows ?? (last == nil ? nil : .unsure), now != last else { return nil }
+        last = now
+        return now
     }
 }
 

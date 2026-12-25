@@ -469,7 +469,7 @@ dimensions separately.
 | `0x43` | CursorShapeRef | `u32 shape_id` — switch to a previously sent shape |
 | `0x44` | InputCaps | `u32 flags` — which §3.6 input messages the host accepts (only to clients with caps bit 12) |
 | `0x45` | — | reserved for §3.6 |
-| `0x46` | HostState | `u8 screen`, `u8 access` — the host shows a screen the viewer can't see or use, see §3.7 (only to clients with caps bit 21) |
+| `0x46` | HostState | `u8 screen`, `u8 access` — what the host's screen shows, see §3.7 (only to clients with caps bit 21) |
 | `0x47` | HostType | `u8 type` — what kind of computer the host is, see §3.8 |
 | `0x48` | AwayServer | where the host can be reached from anywhere — see §3.9 |
 | `0x49` | HostApp | `u8 how`, `str version` — the host's Glide and who updates it, see §3.11 |
@@ -1033,8 +1033,8 @@ Windows that is the **secure desktop**: administrator (UAC) prompts and the lock
 screens. Without this message the viewer sees a picture that has stopped, and no reason.
 
 **Capability.** ClientHello `codec_caps` bit **21** = `HOST_STATE`. A host sends `0x46` only to
-viewers that set it. An older host ignores the bit and never sends the message, so a viewer must not
-conclude anything from its absence.
+viewers that set it. An older host ignores the bit and never sends the message, and one that can't tell
+what its screen shows stays silent too, so a viewer must not conclude anything from its absence.
 
 `HostState` (`0x46`, H→C): `u8 screen`, `u8 access`.
 
@@ -1050,13 +1050,23 @@ conclude anything from its absence.
 |----|----|
 | 0 | the stream shows this screen |
 | 1 | the viewer's input reaches this screen |
+| 2 | (v1.29) only with `screen` 0: the host said before what its screen shows, and can't tell any more |
 
 Rules:
-- The state at `ServerHello` is `{0, 3}`: the desktop, shown and controllable. The host sends
-  `HostState` when the state differs from what the viewer was last told, so a session that starts
-  while the PC is locked gets one right after `ServerHello`.
-- `screen` 0 always comes with `access` 3, and a viewer treats `screen` 0 with any other `access` as
-  `{0, 3}`: a normal desktop never locks input out.
+- Until it hears something else, a viewer goes on as with `{0, 3}`: the desktop, shown and controllable.
+- **At the start (v1.29).** A host that can tell what its screen shows says so in every session, right after
+  `ServerHello`, also when that is `{0, 3}`, and from then on whenever it changes. Before v1.29 it said only
+  what differed from `{0, 3}`.
+- A host can tell only if it has a definite answer: who is at the screen, and whether it is locked. No
+  answer, or a desktop that isn't known to report its lock, is none. Where somebody at the computer has
+  to allow the session first ([LINUX_HOST.md](LINUX_HOST.md#what-each-desktop-allows)), it says nothing until
+  they have. A host that can't tell sends nothing, and starts to when it can.
+- A host that has told and can't any more sends `{0, 7}`. That takes back what it said last: the viewer goes
+  on as at the start, with everything usable. The next definite answer ends it.
+- A viewer that must be certain that it sees the desktop, to keep a picture of it for example, needs a
+  `screen` 0 without bit 2 as the last `HostState` of this connection.
+- `screen` 0 always comes with `access` 3 or 7, and for what can be seen and used a viewer treats `screen` 0
+  with any `access` as `{0, 3}`: a normal desktop never locks input out.
 - `access` bit 1 without bit 0 is forbidden: nobody answers a prompt they can't see. A host never
   sends it, and a viewer treats it as `access` 0.
 - `screen` 4 always comes with `access` 0, and a viewer treats any other `access` as 0. A paired
@@ -1094,6 +1104,7 @@ Reference encodings (`docs/display-vectors.json`):
 HostState {administrator prompt, no access}   46 01 00
 HostState {lock screen, seen and controlled}  46 02 03
 HostState {desktop}                           46 00 03
+HostState {it can't tell any more}            46 00 07
 ```
 
 ## 3.8 Host type (v1.14)

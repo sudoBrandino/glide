@@ -1061,7 +1061,7 @@ def select_display(display_id):
 # Host screen state (§3.7)
 CAP_HOST_STATE = 1 << 21
 SCREEN_DESKTOP, SCREEN_ADMIN_PROMPT, SCREEN_LOCK, SCREEN_PROTECTED, SCREEN_OTHER_SESSION = range(5)
-ACCESS_SHOWN, ACCESS_INPUT = 1, 2
+ACCESS_SHOWN, ACCESS_INPUT, ACCESS_UNSURE = 1, 2, 4
 
 
 def host_state(screen, access):
@@ -1153,6 +1153,7 @@ def display_vectors():
         ("HostStateAdminPrompt", host_state(SCREEN_ADMIN_PROMPT, 0)),
         ("HostStateLockUsable", host_state(SCREEN_LOCK, ACCESS_SHOWN | ACCESS_INPUT)),
         ("HostStateDesktop", host_state(SCREEN_DESKTOP, ACCESS_SHOWN | ACCESS_INPUT)),
+        ("HostStateUnsure", host_state(SCREEN_DESKTOP, ACCESS_SHOWN | ACCESS_INPUT | ACCESS_UNSURE)),
         ("HostTypeMac", host_type(HOST_TYPES["mac"])),
         ("HostTypeWindows", host_type(HOST_TYPES["windows"])),
         ("HostTypeLinux", host_type(HOST_TYPES["linux"])),
