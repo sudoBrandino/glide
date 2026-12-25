@@ -1440,6 +1440,10 @@ mod tests {
 
     #[test]
     fn listens_on_ipv4_and_ipv6_with_one_port() {
+        // On somebody's own PC, Windows would ask whether this program may listen on the network.
+        if cfg!(windows) && std::env::var_os("CI").is_none() {
+            return;
+        }
         let v4 = listen("0.0.0.0:0").unwrap();
         let port = v4.local_addr().unwrap().port();
         if std::net::TcpListener::bind("[::1]:0").is_err() {
