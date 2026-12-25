@@ -205,8 +205,9 @@ Reference bytes: `AuthResult{1}` = `08 01`, `PairConfirm{1}` = `0a 01`, `PairRev
   no pin under it, a `listen:PORT` pin is used and copied to the address. Optional, next to the key:
   `network_names` and `found_at` (Mac: `networkNames`, `foundAt`), where else to dial a computer whose
   address changed ([WINDOWS_HOST.md](WINDOWS_HOST.md#when-a-computers-address-changes)). They are hints for
-  dialing only: the key pinned for `target` must match there too, and rule 1 applies. Tray *Forget host
-  (unpair)…* or `--forget-host` removes it.
+  dialing only: the key pinned for `target` must match there too, and rule 1 applies. `port`: where the computer
+  answers, for an address without a port. Pins with the same key are the several addresses of one computer (rule 5).
+  Tray *Forget host (unpair)…* or `--forget-host` removes them all.
 
 Rules:
 
@@ -218,7 +219,8 @@ Rules:
    closing its setup dialog, from *Forget host*, or from the tray's *Allow the Mac to pair*; one
    successful pairing closes it. Outside it, an unpinned inbound connection is closed after msg2
    with no prompt.
-2. Viewer pair request bit = no pin for this target, **or** the host answered AuthResult 1 earlier
+   A known computer needs no pairing there, see rule 5.
+2. Viewer pair request bit = no pin for this target (and rule 5 doesn't apply), **or** the host answered AuthResult 1 earlier
    in this process (it forgot us): then pairing runs again, still requiring the pinned host key.
 3. Host, after msg3: pair request → pairing (§2.4) if the window is open (else 2, or 5 if busy).
    No pair request → paired key: continue (`ClientHello` → `ServerHello`); unknown key: AuthResult 1.
@@ -226,6 +228,28 @@ Rules:
    session; ordinary LAN sessions are replaced as before).
 4. Paired viewers pipeline `ClientHello` right after msg3. `ServerHello` (as before) means
    accepted; there is no AuthResult 0 on this path.
+5. **A pin stands for the computer, not for the address.** Two computers pair once:
+   - If nothing is pinned for the target and msg2 proves the key of a known computer, the
+     viewer goes on as with a pinned key: no pair request, no code. Known are the computers in the viewer's list of
+     saved connections, that is the keys pinned for the target of an entry. It then keeps a copy of that pin for the new
+     target, and tells the person in one line which computer it is ("This is Studio, already paired."), with the name
+     saved in the viewer. If that computer answers AuthResult 1, they pair again (rule 2).
+   - If the address of an entry is changed, the computer that it led to before is known at the new target too, until a
+     computer has answered there (the entry keeps `moved_from`, on a Mac `movedFrom`). If another computer pairs
+     there, the one from before is forgotten, unless another entry is that computer.
+   - A pin without an entry counts for its own target only, for example a computer that was used without saving it, or
+     one that an older version left behind.
+   - A target that has a pin accepts only that key (rule 1), also if the other key is pinned elsewhere.
+   - Unpairing, and removing the last saved entry of a computer, forgets its key at every target, together with its
+     cards (§12.3). So pairing again after a changed key can't bring the old key back through another address.
+   - Only for connections that the viewer dialed. One that comes in counts only with the pin of its target, and managed
+     sessions (§6) only with the key that Glide Cloud named.
+
+   The rule is in one place for each language: `mac/Sources/GlideCore/Pins.swift` and `windows/src/pins.rs`.
+
+A viewer may try several addresses of a paired computer at the same time (the pinned ones and the cards of §12.1).
+Each attempt stops after msg2 until its key has matched the pin. One of them then goes on to msg3, and the others are
+closed, so no one but the paired computer learns who the viewer is, and the computer gets one session.
 
 ### 2.4 Pairing
 
@@ -469,7 +493,7 @@ dimensions separately.
 | `0x43` | CursorShapeRef | `u32 shape_id` — switch to a previously sent shape |
 | `0x44` | InputCaps | `u32 flags` — which §3.6 input messages the host accepts (only to clients with caps bit 12) |
 | `0x45` | — | reserved for §3.6 |
-| `0x46` | HostState | `u8 screen`, `u8 access` — the host shows a screen the viewer can't see or use, see §3.7 (only to clients with caps bit 21) |
+| `0x46` | HostState | `u8 screen`, `u8 access` — what the host's screen shows, see §3.7 (only to clients with caps bit 21) |
 | `0x47` | HostType | `u8 type` — what kind of computer the host is, see §3.8 |
 | `0x48` | AwayServer | where the host can be reached from anywhere — see §3.9 |
 | `0x49` | HostApp | `u8 how`, `str version` — the host's Glide and who updates it, see §3.11 |
@@ -1033,8 +1057,8 @@ Windows that is the **secure desktop**: administrator (UAC) prompts and the lock
 screens. Without this message the viewer sees a picture that has stopped, and no reason.
 
 **Capability.** ClientHello `codec_caps` bit **21** = `HOST_STATE`. A host sends `0x46` only to
-viewers that set it. An older host ignores the bit and never sends the message, so a viewer must not
-conclude anything from its absence.
+viewers that set it. An older host ignores the bit and never sends the message, and one that can't tell
+what its screen shows stays silent too, so a viewer must not conclude anything from its absence.
 
 `HostState` (`0x46`, H→C): `u8 screen`, `u8 access`.
 
@@ -1050,13 +1074,23 @@ conclude anything from its absence.
 |----|----|
 | 0 | the stream shows this screen |
 | 1 | the viewer's input reaches this screen |
+| 2 | (v1.29) only with `screen` 0: the host said before what its screen shows, and can't tell any more |
 
 Rules:
-- The state at `ServerHello` is `{0, 3}`: the desktop, shown and controllable. The host sends
-  `HostState` when the state differs from what the viewer was last told, so a session that starts
-  while the PC is locked gets one right after `ServerHello`.
-- `screen` 0 always comes with `access` 3, and a viewer treats `screen` 0 with any other `access` as
-  `{0, 3}`: a normal desktop never locks input out.
+- Until it hears something else, a viewer goes on as with `{0, 3}`: the desktop, shown and controllable.
+- **At the start (v1.29).** A host that can tell what its screen shows says so in every session, right after
+  `ServerHello`, also when that is `{0, 3}`, and from then on whenever it changes. Before v1.29 it said only
+  what differed from `{0, 3}`.
+- A host can tell only if it has a definite answer: who is at the screen, and whether it is locked. No
+  answer, or a desktop that isn't known to report its lock, is none. Where somebody at the computer has
+  to allow the session first ([LINUX_HOST.md](LINUX_HOST.md#what-each-desktop-allows)), it says nothing until
+  they have. A host that can't tell sends nothing, and starts to when it can.
+- A host that has told and can't any more sends `{0, 7}`. That takes back what it said last: the viewer goes
+  on as at the start, with everything usable. The next definite answer ends it.
+- A viewer that must be certain that it sees the desktop, to keep a picture of it for example, needs a
+  `screen` 0 without bit 2 as the last `HostState` of this connection.
+- `screen` 0 always comes with `access` 3 or 7, and for what can be seen and used a viewer treats `screen` 0
+  with any `access` as `{0, 3}`: a normal desktop never locks input out.
 - `access` bit 1 without bit 0 is forbidden: nobody answers a prompt they can't see. A host never
   sends it, and a viewer treats it as `access` 0.
 - `screen` 4 always comes with `access` 0, and a viewer treats any other `access` as 0. A paired
@@ -1094,6 +1128,7 @@ Reference encodings (`docs/display-vectors.json`):
 HostState {administrator prompt, no access}   46 01 00
 HostState {lock screen, seen and controlled}  46 02 03
 HostState {desktop}                           46 00 03
+HostState {it can't tell any more}            46 00 07
 ```
 
 ## 3.8 Host type (v1.14)
@@ -3652,6 +3687,10 @@ What the viewer does when the connection ends within 10 minutes of status 0:
 The viewer keeps the cards of the latest `PowerCaps` of an authenticated session under the same key as the pinned
 host key (§2.3), and deletes them with it. An empty list deletes them. The host never sends cards in a relayed
 session.
+
+Their addresses have a second use: the viewer tries the ones in its own networks first when it connects
+([The direct way comes first](WINDOWS_HOST.md#the-direct-way-comes-first)). A host whose power commands are turned
+off sends no cards, and is then reached at the saved addresses only.
 
 **When.** The viewer can wake a computer when it has cards for it, and one of the viewer's own networks contains the
 address of one of them. A network with a prefix longer than 30 bits doesn't count. The person can ask for it in the

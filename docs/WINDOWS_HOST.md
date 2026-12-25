@@ -260,8 +260,9 @@ just added has a neutral icon.
 | Add | **Add…**, Connection → Add Computer… (⌘N) | Name, address, port (blank: Glide finds it), group, favorite. At the top are the computers nearby that wait to be paired; a click fills in the form |
 | Edit | **Edit…**, right-click | Same form. A blank name becomes the address; names are unique (case-insensitive) |
 | Duplicate | **Duplicate**, right-click | A copy named "NAME (copy)", never used |
-| Remove | **Remove…**, Delete key, right-click | Asks first. Also forgets the computer's pinned key and the display you last chose on it, unless another saved connection uses the same address |
-| Unpair | **Unpair…**, right-click | Asks first. Forgets the computer's pinned key and the display you last chose on it; the next connection pairs again with a 6-digit code |
+| Remove | **Remove…**, Delete key, right-click | Asks first. Also forgets the computer's pinned key and the display you last chose on it, unless another saved connection is the same computer |
+| Combine | right-click, if two entries are the same computer | Asks first. Keeps the other entry, and this one's address as another way to the computer |
+| Unpair | **Unpair…**, right-click | Asks first. Forgets the computer's pinned key, for every address it was reached at, and the display you last chose on it; the next connection pairs again with a 6-digit code |
 
 These follow the same rules as the computer list in the Windows Glide window. An address that doesn't
 parse, or a connection whose `platform` this viewer doesn't know, is listed but can't be opened.
@@ -583,6 +584,32 @@ has no name for the computer: `.local` names don't cross into another subnet, an
 knows its computers. A computer with letters outside A to Z in its name has no `.local` name here. The
 first session after this update is what fills in the names. For this Glide announces nothing and scans nothing.
 
+### You pair two computers once
+
+What you pair with is the computer, not its address. If you add it again under another address (its VPN address,
+its name, a new address from the router), Glide knows it by its key, connects without a code and says so: "This is
+Studio, already paired." Both entries stay in the list, and their menu offers to combine them. A computer
+with another key still pairs with the code, and an address where another computer answers than the paired one still
+gives a warning. Unpairing forgets the computer at all its addresses.
+
+## The direct way comes first
+
+Two computers in the same local network talk to each other directly, also if the saved address is that of a VPN or
+Tailscale, and also while a VPN is on. There is nothing to set:
+
+- In a session, the host tells the viewer the addresses of its network cards (it does that for waking, too). The viewer
+  keeps them with the pin.
+- When it connects, the viewer looks which of them, and of the computer's other known addresses, lie in a network
+  that it is in itself right now. VPNs don't count. It tries those first, and the usual way 0.3 seconds later.
+  The first one where the computer proves its pinned key is used, for the video too.
+- Somewhere else, no known address fits, and Glide connects as always without waiting. If the usual way fails, it also
+  tries the other addresses the computer is paired under.
+- On an iPhone or iPad, a running session moves over as well when a direct way appears, for example when you come
+  home. On the other systems, the next connection takes it.
+
+It needs one session first, with a host from 1.0 on that has its power commands turned on, and an IPv4 network. A
+VPN that blocks the local network, or a Wi-Fi that keeps its devices apart (many guest networks do), leaves only the usual way.
+
 ## Saved connections
 
 `viewer.json` keeps a list of saved connections:
@@ -615,7 +642,7 @@ first session after this update is what fills in the names. For this Glide annou
 `platform` names the host's OS (`"windows"` or `"mac"`); it decides under which
 port the key of an address without one is kept (7421 for Windows, 7420 for a Mac). Connections added in the computer
 list are `"windows"`, whatever answers there; editing one keeps its platform. `port` of an entry in `pinnedHosts` is
-where the computer was found, if the address has no port. Older files without `startFullScreen` read as off. `address` is `HOST[:PORT]` in one string. The
+where the computer was found, if the address has no port. Several entries there with the same key are one computer. Older files without `startFullScreen` read as off. `address` is `HOST[:PORT]` in one string. The
 fields match the saved computers in Windows Glide's `config.json` (`id`, `name`,
 `platform`, `address`, `group`, `favorite`, `last_connected`), so both connection lists behave
 the same way.

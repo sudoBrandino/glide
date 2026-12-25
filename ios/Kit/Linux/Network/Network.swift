@@ -50,9 +50,12 @@ public enum NWProtocolTCP {
     public struct Metadata { public var availableSendBuffer: UInt32 = 0 }
 }
 
+public enum NWInterface { public enum InterfaceType { case other, wifi, cellular, wiredEthernet, loopback } }
+
 public final class NWParameters {
     public enum ServiceClass { case bestEffort, interactiveVideo }
     public var serviceClass = ServiceClass.bestEffort
+    public var prohibitedInterfaceTypes: [NWInterface.InterfaceType]?
     public init(tls: Never?, tcp: NWProtocolTCP.Options) {}
 }
 

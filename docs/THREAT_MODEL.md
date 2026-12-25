@@ -42,6 +42,9 @@ derived from the handshake (Short Authentication String). From then on:
 
 - the viewer refuses a host whose key differs from the pin, **before** it sends its own identity
   (`HOST KEY CHANGED`);
+- a pin stands for the computer, not for one address of it: at an address without a pin, the viewer accepts the key of
+  a paired computer in its list, without a new code, and says which computer it is. Any other key needs the code, and an address with a pin still accepts only that key. Unpairing forgets the computer at
+  all its addresses (PROTOCOL.md §2.3, rule 5);
 - the host refuses a viewer whose key it hasn't pinned (AuthResult 1);
 - nothing secret comes from a human: there's no password to guess, online or offline, and a
   recorded handshake gives an attacker nothing to work with.
@@ -51,6 +54,14 @@ The pairing commitment (§2.4) stops a man in the middle from grinding keys unti
 Pairing works the same in both directions: Mac host with a Windows viewer, and Windows host
 (`glide-host.exe`) with a Mac viewer. In the reverse direction, the Windows host asks in a
 dialog, or on the console where the user types the code, which the host then compares itself.
+
+**One paired computer in the place of another.** Whoever controls a computer that you have paired with, and the network
+too, can let it answer at an address that you type for the first time and mean for another computer. No code is asked
+then, because you have trusted that computer before. The line "This is Studio, already paired." shows the name that
+you gave it, not one it sends. It can't take the place of a computer that you have already paired with at that
+address. After an entry's address was edited, the computer it led to needs no code at the new one either. Once a different
+computer has paired there, the first is forgotten, unless another entry is that computer. So the computers known everywhere are
+the ones in the list, and unpairing or removing one ends that. A key without an entry counts at its own address only.
 
 **Pairing races.** An attacker on the LAN can see that the window is open (msg2 says so) and can
 ask to pair first. It can't pass the code comparison, but it could keep raising prompts whose
@@ -161,6 +172,10 @@ security step.** Decline any pairing prompt you didn't start.
   is sent only after the host key matched its pin.
 - A host tells its paired viewers the hardware and IP addresses of its network cards (at most four), inside the
   encrypted session and not in managed ones. The viewer keeps them until the pairing is removed.
+- To take the direct way, a viewer connects to such an address if it lies in a network that the viewer is in, also
+  while a VPN is on, and then around the VPN. In another network with the same address range, a stranger's computer
+  can have that address. It sees that a Glide viewer tried, with one-time keys. It doesn't learn the viewer's name
+  or key: they are sent only after the pinned key was proven.
 - While the pairing window is open (two minutes at most), the host announces its name, port and local
   addresses to the local network (`_glide._tcp`), so anyone there can see that it waits to be paired. It
   announces no version and no key, and nothing at any other time. A viewer treats the names it finds as a

@@ -97,6 +97,8 @@ public final class SessionLink: @unchecked Sendable {
         public var maxFps: Int
         public var muted: Bool
         public var udp: Bool
+        /// The networks this device is in.
+        public var networks: @Sendable () -> [WakeNetwork] = { Wake.networks() }
 
         public init(target: ViewerTarget, connectionID: String? = nil, label: String, identity: Curve25519.KeyAgreement.PrivateKey, deviceName: String,
                     words: DeviceWords, host: HostType = .unknown, maxFps: Int = 60, muted: Bool = false, udp: Bool = true) {
@@ -148,6 +150,20 @@ public final class SessionLink: @unchecked Sendable {
     private var videoOnUdp = false
     private var pending: SecureChannel.ViewerConnected?
     private var pairAgain = false
+    /// Other ways to the computer, tried beside its address (`DirectWay`).
+    private var race: WayRace?
+    /// The address failed while those still run: how to report it if they fail too.
+    private var addressFailure: (() -> Void)?
+    /// The way of this connection, if it isn't the address.
+    private var way: DirectWay.Way?
+    /// Ways that led nowhere from the present network.
+    private var noWay: Set<String> = []
+    /// A way proved the key and the session then failed: from now on only the address.
+    private var addressOnly = false
+    /// The session that a direct one takes over from. The host ends it when the new one is accepted.
+    private var before: SecureChannel?
+    /// "This is Studio, already paired": a new address of a computer that is known.
+    private var knownAs: String?
     /// ClientHello was sent: only now may the host send anything but the answer to the pairing.
     private var helloSent = false
     private var backoff = ReconnectBackoff()
@@ -229,6 +245,9 @@ public final class SessionLink: @unchecked Sendable {
     public func networkChanged(online: Bool) {
         queue.async {
             self.online = online
+            self.noWay = []
+            self.addressOnly = false
+            self.lookForDirectWay(after: 1)
             guard online, !self.over, self.state.phase == .idle, self.retry != nil else { return }
             self.backoff.reset()
             self.connect()
@@ -464,9 +483,27 @@ public final class SessionLink: @unchecked Sendable {
         state.pairing = nil
         state.overlay.busy(title: SessionCardText.connecting(state.label))
         publish()
+        let known = pairAgain || addressOnly ? nil : try? store.load()
+        let direct = known.map { directWays($0) } ?? []
+        let others = (known?.otherAddresses(of: target) ?? []) + (known.map(names) ?? [])
+        way = nil
+        addressFailure = nil
+        let lanes = direct.map { WayRace.Lane($0) } + others.filter { o in !direct.contains { $0.target == o } }.map { WayRace.Lane(.init($0), after: DirectWay.othersAfter) }
+        if !lanes.isEmpty, let pin = known?.pinnedKey(for: target) { startRace(lanes, pin) }
+        guard direct.isEmpty else {
+            _ = after(DirectWay.headStart) { [weak self] in if let self, gen == self.generation { self.dial(gen) } }
+            return
+        }
+        dial(gen)
+    }
+
+    /// The address itself.
+    private func dial(_ gen: Int) {
+        let target = setup.target
+        guard state.phase == .connecting, channel == nil else { return }
         guard let port = NWEndpoint.Port(rawValue: target.port) else { stop("\(target.port) isn't a port."); return }
         let conn = NWConnection(host: NWEndpoint.Host(target.host), port: port, using: SecureChannel.tcpParameters())
-        attach(conn, gen)
+        attach(SecureChannel(connection: conn, queue: queue), gen)
         conn.stateUpdateHandler = { [weak self] st in
             guard let self, gen == self.generation, self.state.phase == .connecting else { return }
             switch st {
@@ -503,8 +540,85 @@ public final class SessionLink: @unchecked Sendable {
         }
     }
 
-    private func attach(_ conn: NWConnection, _ gen: Int) {
-        let ch = SecureChannel(connection: conn, queue: queue)
+    // MARK: Other ways to the same computer (`DirectWay`)
+
+    private func directWays(_ c: ViewerConfig) -> [DirectWay.Way] {
+        DirectWay.ways(to: setup.target, in: c, networks: setup.networks()).filter { !noWay.contains($0.target.pinKey) }
+    }
+
+    /// Its names in the local network, for when the router gave it a new address (`FindAgain`).
+    private func names(_ c: ViewerConfig) -> [ViewerTarget] {
+        let f = FindAgain.candidates([], target: setup.target, pin: c.pinnedHosts[setup.target.pinKey], skipBefore: true)
+        return Array(f.all.dropFirst(f.saved + 1))
+    }
+
+    private func startRace(_ lanes: [WayRace.Lane], _ pin: Data) {
+        race?.cancel()
+        let r = WayRace(lanes, queue: queue, identity: setup.identity, name: setup.deviceName, pin: pin, log: log)
+        race = r
+        r.onFailed = { [weak self] in _ = self?.noWay.insert($0.target.pinKey) }
+        r.start(won: { [weak self, weak r] w in
+            guard let self, let r, self.race === r else { w.channel.close(); return }
+            self.take(w)
+        }, lost: { [weak self, weak r] in
+            guard let self, let r, self.race === r else { return }
+            self.race = nil
+            guard let report = self.addressFailure else { return }
+            self.addressFailure = nil
+            self.noWay = []  // nothing answers at all: the next attempt tries everything again
+            report()
+        })
+    }
+
+    /// The address didn't work. The other ways go on, and only when they fail too, `report` says why.
+    private func addressFailed(_ why: String, _ report: @escaping () -> Void) {
+        guard let race else { return report() }
+        drop(why, keepsRace: true)
+        state.phase = .connecting
+        addressFailure = report
+        race.hurry()
+    }
+
+    /// Goes on over a way that has proved the pinned key, also in the middle of a session.
+    private func take(_ w: WayRace.Winner) {
+        race = nil
+        addressFailure = nil
+        var old: SecureChannel?
+        if state.phase == .streaming {
+            write(.releaseAll)
+            old = channel
+            old?.onMessage = nil
+            old?.onClose = nil
+            channel = nil
+        }
+        drop("going on through \(w.way.target.display)")
+        before = old
+        let gen = generation, ch = w.channel
+        way = w.way
+        attach(ch, gen)
+        state.phase = .handshaking
+        publish()
+        arm(5) { "\($0.state.label) didn't answer in time." }
+        w.finish { [weak self] r in
+            guard let self, gen == self.generation, self.state.phase == .handshaking else { return }
+            self.shaken(r, ch)
+        }
+    }
+
+    /// In a session that came another way: is there a direct one from here?
+    private func lookForDirectWay(after s: TimeInterval) {
+        guard state.phase == .streaming, way?.interface == nil else { return }
+        let gen = generation
+        _ = after(s) { [weak self] in
+            guard let self, gen == self.generation, self.state.phase == .streaming, self.race == nil, !self.addressOnly, self.visible else { return }
+            guard self.copying == nil, !self.typing.isOn else { return self.lookForDirectWay(after: 3) }
+            guard let c = try? self.store.load(), let pin = c.pinnedKey(for: self.setup.target) else { return }
+            let ways = self.directWays(c)
+            if !ways.isEmpty { self.startRace(ways.map { WayRace.Lane($0) }, pin) }
+        }
+    }
+
+    private func attach(_ ch: SecureChannel, _ gen: Int) {
         ch.maxRecordBytes = SecureChannel.preAuthMaxRecord
         channel = ch
         helloSent = false
@@ -519,6 +633,7 @@ public final class SessionLink: @unchecked Sendable {
         videoOnUdp = false
         if setup.udp {
             let u = UdpViewer(queue: queue) { [weak ch] m in ch?.send(ClientMessage.udp(m).encoded) }
+            u.interface = way?.interface
             u.log = { [weak self] in self?.log($0) }
             u.onReceived = { [meter] in meter.received(bytes: $0) }
             u.onFrame = { [weak self] d in if gen == self?.generation { self?.received(d) } }
@@ -548,24 +663,22 @@ public final class SessionLink: @unchecked Sendable {
         state.phase = .handshaking
         publish()
         arm(5) { "\($0.state.label) didn't answer in time." }
-        let pin = pinnedKey()
-        guard case let .success(pinned) = pin else {
+        guard let saved = try? store.load() else {
             // Without the pins there is no telling whether this is the paired computer.
             stop("The saved computers can't be read, so the connection can't be checked.")
             return
         }
-        ch.performHandshake(identity: setup.identity, name: setup.deviceName, pinned: pinned, requestPairing: pairAgain, requireOpenPairingWindow: true) { [weak self] r in
+        ch.performHandshake(identity: setup.identity, name: setup.deviceName, pinned: saved.pinnedKey(for: setup.target), requestPairing: pairAgain, requireOpenPairingWindow: true, known: saved.knownKeys(for: setup.target)) { [weak self] r in
             guard let self, gen == self.generation, self.state.phase == .handshaking else { return }
             self.shaken(r, ch)
         }
     }
 
-    private func pinnedKey() -> Result<Data?, Error> { Result { try store.load().pinnedKey(for: setup.target) } }
-
     private func shaken(_ r: Result<SecureChannel.ViewerConnected, Error>, _ ch: SecureChannel) {
         switch r {
         case let .failure(e):
             log("handshake: \(e)")
+            guard race == nil else { return addressFailed("\(e)") { [weak self] in self?.shaken(r, ch) } }
             switch e {
             case let SecureChannel.ViewerFailure.hostKeyChanged(_, presented):
                 state.keyChanged = true
@@ -580,6 +693,13 @@ public final class SessionLink: @unchecked Sendable {
             default: failed("\(state.label) and this \(setup.words.device) couldn't agree on a secure connection.")
             }
         case let .success(c):
+            race?.cancel()
+            race = nil
+            if c.known {
+                let target = setup.target
+                if let e = store.update({ self.knownAs = $0.recognize(target, key: c.hostKey) }) { log("\(e)") }
+                log("\(target.display) is a computer that is paired already")
+            }
             if c.pairing {
                 state.phase = .pairing
                 pending = c
@@ -599,7 +719,8 @@ public final class SessionLink: @unchecked Sendable {
         sentSize = s
         helloSent = true
         // The Mac viewer's, without what this app has nothing for: a host then sends nothing about it.
-        var caps = ViewerHello.caps(clipboard: false, files: false, udp: udp != nil).subtracting([.streams, .power, .gamepads, .pointerInput, .secureScreens])
+        // Of power, it only keeps the addresses of the network cards (`DirectWay`).
+        var caps = ViewerHello.caps(clipboard: false, files: false, udp: udp != nil).subtracting([.streams, .gamepads, .pointerInput, .secureScreens])
         if sound?.playsOpus != true { caps.remove(.audioOpus) }
         ch.send(ClientMessage.hello(version: GlideHandshake.version, caps: caps, viewW: UInt16(clamping: s.w), viewH: UInt16(clamping: s.h),
                                     mode: .fast, maxFps: UInt8(clamping: setup.maxFps), name: setup.deviceName).encoded)
@@ -670,6 +791,10 @@ public final class SessionLink: @unchecked Sendable {
             if let e = store.update({ $0.markSystem(t, id: self.setup.connectionID, target: self.setup.target) }) { log("\(e)") }
             publish()
         case let .hostState(s): screenChanged(s.effective)
+        case let .powerCaps(p):
+            let target = setup.target
+            guard let c = try? store.load(), c.wakeCards(for: target) != p.cards else { return }
+            if let e = store.update({ $0.setWakeCards(p.cards, for: target) }) { log("\(e)") }
         case let .inputCaps(c):
             input.caps = c
             state.caps = c
@@ -772,16 +897,28 @@ public final class SessionLink: @unchecked Sendable {
         gotPicture = false
         silence.start(now)
         let target = setup.target, id = setup.connectionID, hostName = state.hostName
+        // Another way than the address says nothing about where that one leads.
+        let peer = way == nil ? channel?.connection.currentPath?.remoteEndpoint.flatMap(Self.address) : nil
         if let e = store.update({ c in
             c.markConnected(id: id, target: target, at: Date())
-            if let key = c.pinnedKey(for: target) { c.renamePin(target, key: key, name: hostName) }
+            if let key = c.pinnedKey(for: target) {
+                c.renamePin(target, key: key, name: hostName)
+                c.rememberPlace(target, key: key, hostName: hostName, dns: nil, peer: peer)
+            }
         }) { log("\(e)") }
+        before?.close()  // the host has ended it by now
+        before = nil
+        if let knownAs {
+            onNotice(ViewerStatusText.known(knownAs))
+            self.knownAs = nil
+        }
         log("streaming \(cfg.width)x\(cfg.height) \(cfg.codec)")
         onCursor(.standard)
         if state.muted { write(.audioEnable(false)) }
         tellSize()  // it may have changed since ClientHello
         publish()
         ping()
+        lookForDirectWay(after: 1.5)
     }
 
     private func screenChanged(_ s: HostScreenState) {
@@ -911,6 +1048,10 @@ public final class SessionLink: @unchecked Sendable {
     /// This attempt or session is over; the next one follows by itself.
     private func failed(_ why: String, retryAfter: TimeInterval? = nil) {
         guard !over, state.phase != .stopped else { return }
+        if way != nil, state.phase != .streaming { addressOnly = true }
+        if race != nil, state.phase == .connecting || state.phase == .handshaking {
+            return addressFailed(why) { [weak self] in self?.failed(why, retryAfter: retryAfter) }
+        }
         drop(why)
         guard visible else {
             // In the background nothing is tried again; coming back does.
@@ -940,9 +1081,17 @@ public final class SessionLink: @unchecked Sendable {
     }
 
     /// `last`: what the other side should still hear.
-    private func drop(_ why: String, last: ClientMessage? = nil) {
+    private func drop(_ why: String, last: ClientMessage? = nil, keepsRace: Bool = false) {
         log("over: \(why)")
         generation += 1
+        if !keepsRace {
+            race?.cancel()
+            race = nil
+            addressFailure = nil
+        }
+        way = nil
+        before?.close()
+        before = nil
         for w in [retry, deadline, clipOff] { w?.cancel() }
         retry = nil
         deadline = nil

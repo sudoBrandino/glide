@@ -51,6 +51,7 @@ pub mod connections;
 pub mod copied;
 pub mod crypto;
 pub mod decoding;
+pub mod direct_way;
 pub mod dispatch;
 pub mod displays;
 pub mod drops;
@@ -84,6 +85,7 @@ mod paste_mock_tests;
 #[cfg_attr(not(any(windows, all(target_os = "linux", feature = "linux-desktop"))), allow(dead_code))]
 mod pace;
 pub mod peers;
+pub mod pins;
 pub mod pointer;
 pub mod power;
 pub mod protocol;

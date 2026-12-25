@@ -145,10 +145,7 @@ extension ViewerConfig {
             return .failure(ConnectionDraftError(.name, "That connection no longer exists"))
         }
         return validate(draft, editing: id).map { v in
-            connections[i].name = v.name
-            connections[i].address = v.address
-            connections[i].group = v.group
-            connections[i].favorite = v.favorite
+            change(i) { ($0.name, $0.address, $0.group, $0.favorite) = (v.name, v.address, v.group, v.favorite) }
         }
     }
 
@@ -171,17 +168,12 @@ extension ViewerConfig {
         return copy.id
     }
 
-    /// Deletes a connection. Its pinned host key and remembered display are forgotten unless another
-    /// saved connection still uses the same address.
+    /// Deletes a connection. Its computer is forgotten unless another saved connection is the same one.
     public mutating func removeConnection(id: String) -> RemovedConnection? {
         guard let pos = connections.firstIndex(where: { $0.id == id }) else { return nil }
         let s = connections.remove(at: pos)
         var out = RemovedConnection(name: s.name, unpaired: false)
-        if let key = s.target?.pinKey, !connections.contains(where: { $0.target?.pinKey == key }) {
-            out.unpaired = pinnedHosts.removeValue(forKey: key) != nil
-            wake[key] = nil
-            lastDisplays[key] = nil
-        }
+        out.unpaired = forgetUnused(s)
         return out
     }
 

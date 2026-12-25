@@ -8,18 +8,27 @@ let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent().del
 
 /// `tools/mock_host.py` on a free port, with its own key and list of paired viewers.
 final class MockHost: @unchecked Sendable {
-    let port: UInt16
+    private(set) var port: UInt16
     let folder: URL
     private var process: Process?
     private let lock = NSLock()
     private var output = ""
     private let options: [String]
 
-    init(_ options: [String] = []) throws {
+    init(_ options: [String] = [], port: UInt16? = nil) throws {
         self.options = options
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("glide-kit-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        port = UInt16.random(in: 20_000..<30_000)
+        self.port = port ?? UInt16.random(in: 20_000..<30_000)
+        for _ in 0..<3 where port == nil {
+            do {
+                try run()
+                return
+            } catch Failure.didNotStart(let log) where log.contains("already in use") {
+                self.port = UInt16.random(in: 20_000..<30_000)
+                clearLog()
+            }
+        }
         try run()
     }
 
@@ -41,7 +50,7 @@ final class MockHost: @unchecked Sendable {
         }
         try p.run()
         process = p
-        guard until(10, { self.log.contains("listening") }) else { throw Failure.didNotStart(log) }
+        guard until(10, { self.log.contains("listening") || !p.isRunning }), log.contains("listening") else { throw Failure.didNotStart(log) }
     }
 
     func stop() {
@@ -121,11 +130,13 @@ final class Client: @unchecked Sendable {
     var cursors: [SessionLink.Cursor] { lock.withLock { arrow } }
 
     init(_ host: MockHost, identity: Curve25519.KeyAgreement.PrivateKey = .init(), screen: CGSize = CGSize(width: 1179, height: 2556), store: ComputerStore? = nil, opus: Bool = true,
+         at address: String = "127.0.0.1", networks: @escaping @Sendable () -> [WakeNetwork] = { [] },
          onPhase: @escaping (SessionLink, LinkState.Phase) -> Void = { _, _ in }) {
         self.store = store ?? ComputerStore(directory: host.folder.appendingPathComponent("viewer-\(UUID().uuidString)"))
-        target = ViewerTarget(host: "127.0.0.1", port: host.port)
-        link = SessionLink(.init(target: target, label: "Desk", identity: identity, deviceName: "Test phone", words: DeviceWords(device: "iPhone")),
-                           store: self.store, screen: screen)
+        target = ViewerTarget(host: address, port: host.port)
+        var setup = SessionLink.Setup(target: target, label: "Desk", identity: identity, deviceName: "Test phone", words: DeviceWords(device: "iPhone"))
+        setup.networks = networks
+        link = SessionLink(setup, store: self.store, screen: screen)
         link.onState = { [weak self] s in
             guard let self else { return }
             let isNew = self.lock.withLock { () -> Bool in

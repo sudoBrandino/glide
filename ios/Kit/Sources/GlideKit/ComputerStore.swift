@@ -21,13 +21,11 @@ public final class ComputerStore: @unchecked Sendable {
         } catch { return error }
     }
 
-    /// Saves a computer. Its pin is kept when only the name changes, and forgotten with the address.
+    /// Saves a computer. At a new address, the same computer needs no new pairing.
     public func save(_ c: SavedConnection) -> Error? {
         update { cfg in
             guard let i = cfg.connections.firstIndex(where: { $0.id == c.id }) else { cfg.connections.append(c); return }
-            let old = cfg.connections[i].target
-            cfg.connections[i] = c
-            if let old, old.pinKey != c.target?.pinKey { Self.forgetIfUnused(old, &cfg) }
+            cfg.change(i) { $0 = c }
         }
     }
 
@@ -40,26 +38,23 @@ public final class ComputerStore: @unchecked Sendable {
         let e = update { cfg in
             guard let t = new.target, let i = cfg.connections.firstIndex(where: { $0.target?.pinKey == t.pinKey }) else { cfg.connections.append(new); return }
             if !announced {
-                if new.name != t.host { cfg.connections[i].name = new.name }
-                cfg.connections[i].system = new.system
-                cfg.connections[i].platform = new.platform
+                cfg.change(i) {
+                    if new.name != t.host { $0.name = new.name }
+                    ($0.system, $0.platform) = (new.system, new.platform)
+                }
             }
             out = cfg.connections[i]
         }
         return e.map { .failure($0) } ?? .success(out)
     }
 
-    /// Removes a computer and, if no other entry has its address, its key.
+    /// Removes a computer and, if no other entry is the same one, its key.
     public func remove(id: String) -> Error? {
         update { cfg in
-            let t = cfg.connections.first { $0.id == id }?.target
+            let c = cfg.connections.first { $0.id == id }
             cfg.remove(id: id)
-            if let t { Self.forgetIfUnused(t, &cfg) }
+            if let c { cfg.forgetUnused(c) }
         }
-    }
-
-    private static func forgetIfUnused(_ t: ViewerTarget, _ cfg: inout ViewerConfig) {
-        if !cfg.connections.contains(where: { $0.target?.pinKey == t.pinKey }) { cfg.forget(t) }
     }
 }
 

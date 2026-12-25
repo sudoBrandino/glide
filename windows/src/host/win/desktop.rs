@@ -166,6 +166,11 @@ pub(super) fn locked() -> bool {
     lock_state() == Some(true)
 }
 
+/// Whether Windows says if this session is locked.
+pub fn says_locked() -> bool {
+    lock_state().is_some()
+}
+
 /// None: Windows doesn't say whether this session is locked.
 fn lock_state() -> Option<bool> {
     match session()?.SessionFlags as u32 {

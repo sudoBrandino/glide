@@ -100,6 +100,10 @@ pub(crate) trait Platform: Send + Sync {
     fn lan_allowed(&self) -> bool {
         true
     }
+    /// The networks this computer is in.
+    fn networks(&self) -> Vec<crate::power::Network> {
+        crate::power::networks()
+    }
     /// Paired computers may be called through a meeting point. Not where an organization manages this one.
     fn elsewhere_allowed(&self) -> bool {
         true
@@ -333,6 +337,8 @@ pub(crate) struct Shared {
     pub(crate) inbound_pairing: Mutex<peers::PairingWindow>,
     /// Set by the session thread when this connection paired (toast on connect).
     pub(crate) just_paired: Mutex<Option<String>>,
+    /// The address turned out to be a computer that is paired already: what to say about it, once.
+    pub(crate) just_known: Mutex<Option<String>>,
     /// Pin-store key of the target (`config::pin_target`).
     pub(crate) pin_target: String,
     /// Pin-store key tried when `pin_target` has none (`config::pin_fallback`).
@@ -509,6 +515,7 @@ impl Shared {
                 w
             }),
             just_paired: Mutex::new(None),
+            just_known: Mutex::new(None),
             pin_target: connector.pin_target.clone(),
             pin_fallback: connector.pin_fallback.clone(),
             sender: Mutex::new(None),
@@ -1187,11 +1194,16 @@ pub(crate) fn session_thread(mut s: Session) {
 
         // Trust state for this attempt: the pinned host key (if paired) and our identity.
         let may_pair = s.platform.pairing_allowed();
+        let (pinned, known) = {
+            let st = s.platform.store().lock().unwrap();
+            (st.config.pinned_key_or(&shared.pin_target, shared.pin_fallback.as_deref()), st.config.known_keys(&shared.pin_target))
+        };
         let auth = Auth {
             identity: connector.identity.clone(),
             name: hello_name(&connector.hello),
             target: shared.pin_target.clone(),
-            pinned: s.platform.store().lock().unwrap().config.pinned_key_or(&shared.pin_target, shared.pin_fallback.as_deref()),
+            pinned,
+            known,
             request_pairing: shared.repair.load(Ordering::Relaxed) && may_pair,
             pairing: s.platform.pairing(),
             inbound_pairing: {
@@ -1353,6 +1365,12 @@ pub(crate) fn session_thread(mut s: Session) {
                 }
             }
         }
+        if conn.known {
+            let mut name = None;
+            s.platform.store().lock().unwrap().update(|c| name = c.recognize(&shared.pin_target, &conn.host_key, conn.peer().map(|p| p.port())));
+            crate::viewer_log!("{} is a computer that is already paired", shared.pin_target);
+            *shared.just_known.lock().unwrap() = name.map(|n| crate::pins::known_line(&n));
+        }
         if conn.paired && !s.platform.pairing_allowed() {
             // The organization turned pairing off while the codes were being compared.
             crate::viewer_log!("pairing was turned off by your organization while pairing; not pinning");
@@ -1387,7 +1405,7 @@ pub(crate) fn session_thread(mut s: Session) {
         *last_refused.borrow_mut() = None;
         let sk = SkSetup { usable: sk_usable(s, &connector.hello, None), usb: usb_usable(s, &hello, None), host_label: sk_host_label(s) };
         let place = if inbound { None } else { PlaceLookup::start(s, &conn) };
-        if let Some(peer) = conn.peer().filter(|_| !inbound && conn.away().is_none()) {
+        if let Some(peer) = Place::of(s).usual_peer(&conn).filter(|_| !inbound && conn.away().is_none()) {
             s.platform.store().lock().unwrap().remember_host(&shared.pin_target, &conn.host_key, Some(peer.port()), None);
         }
         let reason = run_connection(s, conn, sk);
@@ -1481,7 +1499,8 @@ fn cached_tailscale<'a>(s: &Session, cache: &'a mut Option<(Instant, Option<crat
 /// through its meeting point too, if there is one.
 ///
 /// Where the computer was found the last time comes before the saved address, its names on the
-/// network after it (`find_again`): only the saved address's own failure is reported.
+/// network after it (`find_again`): only the saved address's own failure is reported. A direct way in
+/// this network gets a moment before all of them (`direct_way`).
 fn dial(
     s: &Session,
     addr: &str,
@@ -1497,7 +1516,24 @@ fn dial(
     let place = Place::of(s);
     let port = auth.pinned.map(|_| place.port.unwrap_or(protocol::DEFAULT_PORT));
     let candidates = place.candidates(crate::tailscale::resolve_dial(addr, port, ts, s.connector.prefer_tailscale).candidates, auth);
-    let home = {
+    let ways = if auth.request_pairing {
+        Vec::new()
+    } else {
+        let st = s.platform.store().lock().unwrap();
+        crate::direct_way::ways(&st.config, &shared.pin_target, shared.pin_fallback.as_deref(), &candidates, &s.platform.networks())
+    };
+    let direct = {
+        let (auth, hello, answered) = (auth.clone(), hello.clone(), answered.clone());
+        move |w, turn: &crate::net::Turn| {
+            let stream = crate::direct_way::connect(w)?;
+            let mut conn = Connection::from_stream_in_turn(stream, &auth, &hello, turn)?;
+            answered.store(true, Ordering::Relaxed);
+            crate::viewer_log!("connected directly at {} from {}", w.to, w.from);
+            conn.came_directly(w);
+            Ok(conn)
+        }
+    };
+    let usual = {
         let (auth, hello, skip_substitute, answered) = (auth.clone(), hello.clone(), skip_substitute.clone(), answered.clone());
         let addr = addr.to_string();
         move |turn: &crate::net::Turn| {
@@ -1518,10 +1554,14 @@ fn dial(
                 handshake(s)
             });
             match saved {
-                Err(e) if worth_looking(&e) && !turn.is_over() => try_names(target, &place.names, auth.pinned, timeout.min(NAME_TIMEOUT), &mut handshake).unwrap_or(Err(e)),
+                Err(e) if worth_looking(&e) && !turn.is_over() => try_names(target, &place.names, &place.others, auth.pinned, timeout.min(NAME_TIMEOUT), &mut handshake).unwrap_or(Err(e)),
                 other => other,
             }
         }
+    };
+    let home = move |turn: &Arc<crate::net::Turn>| {
+        let (a, b) = (turn.clone(), turn.clone());
+        crate::direct_way::race(ways, turn, move |w| direct(w, &a), move || usual(&b))
     };
     let given_up = || shared.quit.load(Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed);
     elsewhere.dial(s.platform.store(), s.platform.elsewhere_allowed(), shared.pin_fallback.as_deref(), auth, hello, given_up, home)
@@ -1533,13 +1573,23 @@ struct Place {
     names: Vec<String>,
     found_at: Option<String>,
     port: Option<u16>,
+    /// The other addresses it is paired under.
+    others: Vec<String>,
 }
 
 impl Place {
     fn of(s: &Session) -> Place {
         let st = s.platform.store().lock().unwrap();
         let pin = st.config.pinned_hosts.get(&s.shared.pin_target);
-        pin.map(|p| Place { names: p.network_names.clone(), found_at: p.found_at.clone(), port: p.port }).unwrap_or_default()
+        let others = st.config.other_addresses(&s.shared.pin_target, s.shared.pin_fallback.as_deref());
+        pin.map(|p| Place { names: p.network_names.clone(), found_at: p.found_at.clone(), port: p.port, others }).unwrap_or_default()
+    }
+
+    /// Where `conn` leads, if that says something about the saved address: not over a direct way, nor at another
+    /// address that the computer is paired under.
+    fn usual_peer(&self, conn: &Connection) -> Option<std::net::SocketAddr> {
+        let other = |p: &std::net::SocketAddr| self.others.iter().any(|o| crate::find_again::ip_of(o) == Some(crate::peers::canonical(p.ip())));
+        conn.peer().filter(|p| !conn.direct() && !other(p))
     }
 
     /// `candidates` with the last known place just before the saved address (the last one).
@@ -1566,12 +1616,12 @@ struct PlaceLookup {
 impl PlaceLookup {
     fn start(s: &Session, conn: &Connection) -> Option<PlaceLookup> {
         let target = &s.shared.pin_target;
-        let peer = conn.peer()?;
         if !crate::find_again::applies(target) {
             return None;
         }
         let before = Place::of(s);
-        let found_at = crate::find_again::found_at(target, Some(peer), before.found_at.as_deref());
+        let peer = before.usual_peer(conn);
+        let found_at = crate::find_again::found_at(target, peer, before.found_at.as_deref());
         // Its own name at once; what DNS said before stays until the lookup is done.
         let mut names = before.names;
         for n in crate::find_again::names(&conn.host_name, None) {
@@ -1579,9 +1629,8 @@ impl PlaceLookup {
             names.push(n);
         }
         s.platform.store().lock().unwrap().remember_place(target, &conn.host_key, names, found_at.clone());
-        let ip = crate::peers::canonical(peer.ip());
         let (tx, dns) = std::sync::mpsc::channel();
-        if crate::find_again::applies(&crate::tailscale::format_host_port(&ip.to_string(), peer.port())) {
+        if let Some(ip) = peer.map(|p| crate::peers::canonical(p.ip())).filter(|ip| crate::find_again::applies(&crate::tailscale::format_host_port(&ip.to_string(), 1))) {
             let _ = std::thread::Builder::new().name("glide-name".into()).spawn(move || tx.send(crate::find_again::reverse_lookup(ip)));
         }
         Some(PlaceLookup { dns, host_name: conn.host_name.clone(), key: conn.host_key, found_at })
@@ -2347,6 +2396,7 @@ mod tests {
         usb: AtomicBool,
         lan: AtomicBool,
         managed: Mutex<Option<ManagedRun>>,
+        networks: Mutex<Vec<crate::power::Network>>,
     }
 
     struct Beside(Arc<Mutex<Vec<String>>>);
@@ -2409,6 +2459,9 @@ mod tests {
         fn lan_allowed(&self) -> bool {
             self.lan.load(Ordering::SeqCst)
         }
+        fn networks(&self) -> Vec<crate::power::Network> {
+            self.networks.lock().unwrap().clone()
+        }
         fn idle_line(&self) -> String {
             "LAN is off".into()
         }
@@ -2459,6 +2512,7 @@ mod tests {
                 usb: AtomicBool::new(false),
                 lan: AtomicBool::new(true),
                 managed: Mutex::new(None),
+                networks: Mutex::default(),
             });
             let hello = ClientMsg::ClientHello {
                 version: 2,
@@ -2618,6 +2672,82 @@ mod tests {
         r.quit();
     }
 
+    /// The saved address is the one in the VPN. In the computer's own network, the session goes there directly, and
+    /// nothing is asked at that address from anywhere else.
+    #[test]
+    fn the_direct_way_comes_first() {
+        let vpn = TcpListener::bind("127.77.8.1:0").unwrap();
+        let saved = vpn.local_addr().unwrap().to_string();
+        let lan = TcpListener::bind(("127.77.1.20", vpn.local_addr().unwrap().port())).unwrap();
+        lan.set_nonblocking(true).unwrap();
+        let (host_id, viewer_id) = (Identity::generate(), Identity::generate());
+        let saved_in = |dir: &std::path::Path| {
+            let mut store = Store::open(Some(dir.into())).0;
+            store.pin_host(&saved, &host_id.public(), "fake").unwrap();
+            let card = crate::power::Card { mac: [2, 0, 0, 0, 0, 1], kind: crate::power::CARD_WIRED, wake: crate::power::WAKE_ON, ip: [127, 77, 1, 20].into() };
+            store.update(|c| power::save_cards(c, &saved, &[card]));
+        };
+        let mut cfg = HostCfg::new(host_id.clone());
+        cfg.paired = vec![viewer_id.public()];
+        let net = |ip: [u8; 4], tunnel| crate::power::Network { ip: ip.into(), prefix: 24, tunnel };
+        let tunnel = net([127, 77, 8, 2], true);
+
+        for (networks, direct) in [([tunnel, net([127, 77, 1, 9], false)], true), ([tunnel, net([127, 77, 2, 9], false)], false)] {
+            let dir = crate::cloud::store::temp_dir("viewer-direct");
+            saved_in(&dir);
+            let mut r = Rig::on(vpn.try_clone().unwrap(), &saved, host_id.clone(), viewer_id.clone(), dir, false);
+            *r.desk.networks.lock().unwrap() = networks.to_vec();
+            r.start();
+            let (s, peer) = if direct {
+                let mut got = None;
+                r.until("the direct way", |_| {
+                    got = lan.accept().ok();
+                    got.is_some()
+                });
+                got.unwrap()
+            } else {
+                r.host.accept().unwrap()
+            };
+            s.set_nonblocking(false).unwrap();
+            assert_eq!(peer.ip().to_string() == "127.77.1.9", direct, "from its own address there: {peer}");
+            let out = serve_with(s, &cfg, |s, _, _| {
+                r.until("connected", |r| r.seen().iter().any(|e| e == "connected"));
+                thread::sleep(Duration::from_millis(400));
+                // The other way round, a busy machine may need the usual way's try as well.
+                assert!(direct || lan.accept().is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock));
+                assert_eq!(r.desk.store.lock().unwrap().config.pinned_hosts[&saved].found_at, None, "it would be tried first everywhere");
+                r.shared.quit();
+                drop(s);
+            });
+            assert!(matches!(out, Outcome::Streaming { paired_now: false, .. }), "{out:?}");
+            r.quit();
+        }
+    }
+
+    /// One pairing per computer: at another address its key is known, and it says so.
+    #[test]
+    fn a_known_computer_at_a_new_address_needs_no_pairing() {
+        let host = TcpListener::bind("127.77.4.1:0").unwrap();
+        let new = host.local_addr().unwrap().to_string();
+        let (host_id, viewer_id) = (Identity::generate(), Identity::generate());
+        let dir = crate::cloud::store::temp_dir("viewer-known");
+        let mut store = Store::open(Some(dir.clone())).0;
+        store.pin_host("10.0.0.5:7420", &host_id.public(), "studio.local").unwrap();
+        store.update(|c| c.connections.push(crate::connections::SavedConnection { id: "c1".into(), name: "Studio".into(), address: "10.0.0.5".into(), ..Default::default() }));
+        let mut r = Rig::on(host, &new, host_id.clone(), viewer_id, dir, false);
+        r.start();
+        let out = serve_with(r.host.accept().unwrap().0, &r.cfg(true), |s, _, _| {
+            r.until("connected", |r| r.seen().iter().any(|e| e == "connected"));
+            assert_eq!(r.desk.store.lock().unwrap().config.pinned_key(&new), Some(host_id.public()));
+            assert_eq!(r.shared.just_known.lock().unwrap().as_deref(), Some("This is Studio, already paired."));
+            assert!(r.shared.just_paired.lock().unwrap().is_none());
+            r.shared.quit();
+            drop(s);
+        });
+        assert!(matches!(out, Outcome::Streaming { paired_now: false, .. }), "{out:?}");
+        r.quit();
+    }
+
     #[test]
     fn a_session_runs_ends_and_comes_back() {
         let mut r = Rig::new(true, false);
@@ -2736,7 +2866,12 @@ mod tests {
             let state = |step, percent| HostMsg::UpdateState { step, percent, version: "0.9.9".into() };
             send(&mut s, &mut seal, &[state(protocol::UpdateStep::Downloading, 40), state(protocol::UpdateStep::Restarting, 100)]);
             r.until("it restarts", |r| r.shared.host_app.lock().unwrap().restarting());
-            assert_eq!(toasts(&r), ["Updating Glide on fake: 40 %", "Glide restarts on fake. You’ll be connected again in a moment."]);
+            let mut said = Vec::new();
+            r.until("it says both", |r| {
+                said.extend(toasts(r));
+                said.len() >= 2
+            });
+            assert_eq!(said, ["Updating Glide on fake: 40 %", "Glide restarts on fake. You’ll be connected again in a moment."]);
             s.shutdown(Shutdown::Write).unwrap();
             let asked = rest(&mut s, &mut open).into_iter().filter(|m| matches!(m, ClientMsg::UpdateHost)).count();
             assert_eq!(asked, 1, "only after the host said what it has");
@@ -2923,6 +3058,37 @@ mod tests {
                 }
             });
         }
+        r.quit();
+    }
+
+    /// §3.7 (v1.29): a host says it also when it shows its desktop, and when it can't tell any more. A Mac's lock
+    /// screen can be seen and used.
+    #[test]
+    fn a_screen_that_takes_input_changes_nothing() {
+        let mut r = Rig::new(true, false);
+        r.start();
+        let (s, _) = r.host.accept().unwrap();
+        serve_with(s, &r.cfg(true), |mut s, mut seal, mut open| {
+            let mut buf = Vec::new();
+            send(&mut s, &mut seal, &[HostMsg::HostType(protocol::HostType::Mac)]);
+            for (n, (screen, access, says)) in [(0, 3, None), (2, 3, Some("The Mac is showing its lock or sign-in screen. Unlock it here as you would there.")), (0, 7, None), (0, 3, None)].into_iter().enumerate() {
+                send(&mut s, &mut seal, &[HostMsg::HostState { screen, access }]);
+                r.until("it hears of the screen", |r| r.seen().iter().any(|s| s == "connected") && r.seen().iter().filter(|s| *s == "host screen").count() > n);
+                assert_eq!((r.card(), r.status()), (None, None));
+                let note = r.shared.host_screen.lock().unwrap().note(Some(protocol::HostType::Mac), true);
+                assert_eq!(note.as_deref(), says);
+                let key = ClientMsg::Key { hid_usage: 4 + n as u16, down: true };
+                r.shared.send(key.clone());
+                // Nothing else is sent because of it.
+                loop {
+                    match ClientMsg::decode(&open.read_record(&mut s, &mut buf).unwrap()).unwrap() {
+                        // Pictures don't come here, so the viewer asks for one.
+                        ClientMsg::Ping { .. } | ClientMsg::RequestKeyframe => {}
+                        m => break assert_eq!(m, key),
+                    }
+                }
+            }
+        });
         r.quit();
     }
 

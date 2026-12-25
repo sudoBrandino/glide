@@ -12,6 +12,8 @@ final class AppModel: ObservableObject {
 
     @Published private(set) var computers: [SavedConnection] = []
     @Published private(set) var paired: Set<String> = []
+    /// Entries that are the same computer as another one: its name.
+    @Published private(set) var twins: [String: String] = [:]
     /// The file or the Keychain can't be read, or something wasn't saved.
     @Published var problem: String?
 
@@ -28,6 +30,7 @@ final class AppModel: ObservableObject {
                 $0.favorite != $1.favorite ? $0.favorite : ($0.lastConnected ?? "", $1.name.lowercased()) > ($1.lastConnected ?? "", $0.name.lowercased())
             }
             paired = Set(c.pinnedHosts.keys)
+            twins = c.connections.reduce(into: [:]) { t, s in t[s.id] = c.twin(of: s)?.name }
         } catch { problem = "The saved computers can't be read. \(ConfigFile.describe(error))" }
     }
 
@@ -42,6 +45,7 @@ final class AppModel: ObservableObject {
     }
     func save(_ c: SavedConnection) { report(store.save(c)) }
     func remove(_ c: SavedConnection) { report(store.remove(id: c.id)) }
+    func combine(_ c: SavedConnection) { report(store.update { $0.combine(id: c.id) }) }
     func unpair(_ c: SavedConnection) { if let t = c.target { report(store.update { $0.forget(t) }) } }
     func setFavorite(_ c: SavedConnection, _ on: Bool) {
         report(store.update { cfg in if let i = cfg.connections.firstIndex(where: { $0.id == c.id }) { cfg.connections[i].favorite = on } })

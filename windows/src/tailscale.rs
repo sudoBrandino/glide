@@ -917,6 +917,7 @@ pub fn peer_rows(status: &Status, cfg: &Config, filter: &str, lan_allowed: bool,
                 online: Some(p.online),
                 wakes: false,
                 system: crate::connections::system_name(p.os.id()),
+                twin: None,
             })
         })
         .collect()

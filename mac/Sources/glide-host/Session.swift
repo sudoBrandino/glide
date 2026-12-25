@@ -183,6 +183,9 @@ final class Session: @unchecked Sendable {
     /// Session queue: the viewer closed the connection in order.
     private var hungUp = false
     private var livenessTimer: DispatchSourceTimer?
+    /// Session queue: looks at what this Mac's screen shows, for viewers with caps bit 21 (PROTOCOL.md §3.7).
+    private var screenTimer: DispatchSourceTimer?
+    private var screenTold = HostScreenTold()
     /// Protocol only, as in GLIDE_HOST_TEST_MODE (no capture, input, display changes or status UI)
     /// for this session; set before `start()` (unit tests).
     var protocolOnly = false
@@ -628,6 +631,7 @@ final class Session: @unchecked Sendable {
         channel.close()
         statsTimer?.cancel()
         livenessTimer?.cancel(); livenessTimer = nil
+        screenTimer?.cancel(); screenTimer = nil
         timingEnabled = false
         updateViewerLatency(nil)
         Power.release(displayAssertion); displayAssertion = nil
@@ -671,6 +675,20 @@ final class Session: @unchecked Sendable {
         }
         connectionLog("session \(id): ended")
         if !filesOnly || f == nil { last() }
+    }
+
+    /// Tells the viewer what this Mac's screen shows: at once, and when that changes. Runs on the session queue.
+    private func watchScreen() {
+        guard screenTimer == nil, !ended else { return }
+        let t = DispatchSource.makeTimerSource(queue: channel.queue)
+        t.schedule(deadline: .now(), repeating: .milliseconds(250), leeway: .milliseconds(50))
+        t.setEventHandler { [weak self] in
+            guard let self, !self.ended, let s = self.screenTold.next(ScreenLock.shows) else { return }
+            log("session \(self.id): this Mac shows \(s == .desktop ? "the desktop" : s == .unsure ? "the desktop, and doesn't say whether it is locked" : "its lock screen")")
+            self.send(.hostState(s))
+        }
+        screenTimer = t
+        t.resume()
     }
 
     /// Watches an authenticated session for a viewer that went silent or stopped reading (see
@@ -1141,6 +1159,8 @@ final class Session: @unchecked Sendable {
                 if self.relaySessionId == nil, let h = self.handover { self.send(.awayServer(h.says)) }
                 // Only to a computer that connects directly: an organization updates its computers.
                 if self.relaySessionId == nil { AppUpdates.shared.joined(self, key: self.viewerKey) }
+                // Only to viewers with caps bit 21 (PROTOCOL.md §3.7), after HostType, which its words depend on.
+                if caps.contains(.hostState) { self.channel.queue.async { [weak self] in self?.watchScreen() } }
                 if let sharpCfg { self.send(.sharpLayerConfig(sharpCfg)) }
                 if let clip = self.clipboard {
                     // Only to viewers with caps bit 8 or 24 (PROTOCOL.md §5), and only after ServerHello.

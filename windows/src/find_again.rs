@@ -85,16 +85,14 @@ pub fn worth_looking(e: &ConnectError) -> bool {
     matches!(e, ConnectError::Resolve(_) | ConnectError::Io(_) | ConnectError::HostKeyChanged { .. })
 }
 
-/// Tries `names` with the port of `target`. Some: the computer with the pinned key answered (or its
+/// Tries `names` with the port of `target`, then the `others` that the computer is paired under. Some: the computer with the pinned key answered (or its
 /// verdict, `ConnectError::is_final`). None: not found; the caller reports what the saved address said.
-pub fn try_names<T>(target: &str, names: &[String], pinned: Option<[u8; 32]>, timeout: Duration, attempt: &mut impl FnMut(TcpStream) -> Result<T, ConnectError>) -> Option<Result<T, ConnectError>> {
+pub fn try_names<T>(target: &str, names: &[String], others: &[String], pinned: Option<[u8; 32]>, timeout: Duration, attempt: &mut impl FnMut(TcpStream) -> Result<T, ConnectError>) -> Option<Result<T, ConnectError>> {
     let pinned = pinned?;
-    if !applies(target) {
-        return None;
-    }
-    let port = crate::net::parse_addr(target).parse::<SocketAddr>().ok()?.port();
-    for name in names {
-        let Ok(stream) = tcp_connect(&format_host_port(name, port), timeout) else { continue };
+    let port = crate::net::parse_addr(target).parse::<SocketAddr>().ok().filter(|_| applies(target)).map(|a| a.port());
+    let names = port.into_iter().flat_map(|port| names.iter().map(move |n| format_host_port(n, port)));
+    for name in names.chain(others.iter().cloned()) {
+        let Ok(stream) = tcp_connect(&name, timeout) else { continue };
         match attempt(stream) {
             Ok(v) => {
                 crate::viewer_log!("{target} didn't answer; found the computer with the pinned key {} as {name}", fingerprint(&pinned));
@@ -204,16 +202,20 @@ mod tests {
             dialed += 1;
             Ok(7)
         };
-        assert!(try_names(&target, &here, None, NAME_TIMEOUT, &mut ok).is_none());
-        assert!(try_names(&target.replace("192.168.1.20", "8.8.8.8"), &here, Some([1; 32]), NAME_TIMEOUT, &mut ok).is_none());
-        assert!(matches!(try_names(&target, &here, Some([1; 32]), NAME_TIMEOUT, &mut ok), Some(Ok(7))));
+        assert!(try_names(&target, &here, &[], None, NAME_TIMEOUT, &mut ok).is_none());
+        assert!(try_names(&target.replace("192.168.1.20", "8.8.8.8"), &here, &[], Some([1; 32]), NAME_TIMEOUT, &mut ok).is_none());
+        assert!(matches!(try_names(&target, &here, &[], Some([1; 32]), NAME_TIMEOUT, &mut ok), Some(Ok(7))));
         assert_eq!(dialed, 1);
+        // An address that it is paired under as well, also where names don't help.
+        let also = vec![l.local_addr().unwrap().to_string()];
+        let mut ok = |_s: TcpStream| -> Result<u8, ConnectError> { Ok(8) };
+        assert!(matches!(try_names("studio.example.com:7420", &[], &also, Some([1; 32]), NAME_TIMEOUT, &mut ok), Some(Ok(8))));
         // Another computer under that name: not found, and no "key changed" for the user.
         let mut other = |_s: TcpStream| -> Result<u8, ConnectError> { Err(ConnectError::HostKeyChanged { pinned: [1; 32], presented: [2; 32] }) };
-        assert!(try_names(&target, &here, Some([1; 32]), NAME_TIMEOUT, &mut other).is_none());
+        assert!(try_names(&target, &here, &[], Some([1; 32]), NAME_TIMEOUT, &mut other).is_none());
         // The computer itself said no: that is the answer.
         let mut no = |_s: TcpStream| -> Result<u8, ConnectError> { Err(ConnectError::Rejected(1)) };
-        assert!(matches!(try_names(&target, &here, Some([1; 32]), NAME_TIMEOUT, &mut no), Some(Err(ConnectError::Rejected(1)))));
+        assert!(matches!(try_names(&target, &here, &[], Some([1; 32]), NAME_TIMEOUT, &mut no), Some(Err(ConnectError::Rejected(1)))));
     }
 
     #[test]

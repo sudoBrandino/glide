@@ -22,6 +22,9 @@ pub enum Action {
     /// Open the form for a saved computer ([`Computers::edit`]).
     Edit(String),
     Duplicate(String),
+    /// Keep only the other entry for the same computer (`Row::twin`): ask first, then do it.
+    AskCombine(String),
+    Combine(String),
     /// Ask first ([`Computers::ask`]), then `Remove` / `Unpair`.
     AskRemove(String),
     Remove(String),
@@ -826,6 +829,9 @@ impl Computers {
             v.push(item(icons::STAR, if r.favorite { "Take out of favorites" } else { "Favorite" }, "Alt+T", Action::Favorite { id: id(), on: !r.favorite }));
             v.push(item(icons::EDIT, "Edit…", "F2", Action::Edit(id())));
             v.push(item(icons::COPY, "Duplicate", "", Action::Duplicate(id())));
+            if r.twin.is_some() {
+                v.push(item(icons::COPY, "Combine…", "", Action::AskCombine(id())));
+            }
         }
         if r.paired && !is_org(r) {
             v.push(MenuItem { apart: is_saved(r), ..item(icons::UNPAIR, "Unpair…", "", Action::AskUnpair(id())) });
@@ -1212,7 +1218,7 @@ mod tests {
     use crate::ui::theme::{Contrast, DARK, LIGHT};
 
     fn row(id: &str, name: &str, address: &str) -> Row {
-        Row { id: id.into(), name: name.into(), address: address.into(), group: String::new(), status: "Paired".into(), paired: true, last_used: "2 hours ago".into(), active: false, favorite: false, supported: true, online: None, wakes: false, system: None }
+        Row { id: id.into(), name: name.into(), address: address.into(), group: String::new(), status: "Paired".into(), paired: true, last_used: "2 hours ago".into(), active: false, favorite: false, supported: true, online: None, wakes: false, system: None, twin: None }
     }
 
     fn rows() -> Vec<Row> {

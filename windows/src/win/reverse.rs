@@ -401,6 +401,7 @@ pub fn incoming(i: Incoming) -> Result<(Connection, IpAddr), ExitCode> {
         name: i.name,
         target: i.pin_target.to_string(),
         pinned: i.pinned,
+        known: Default::default(),
         request_pairing: false,
         pairing: Arc::new(NoPairing),
         inbound_pairing: Arc::new(|| false),

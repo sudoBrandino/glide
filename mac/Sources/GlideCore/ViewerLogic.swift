@@ -394,8 +394,11 @@ public enum ViewerStatusText {
 
     /// Before Unpair, for the connection's or Tailscale computer's address.
     public static func unpairing(_ address: String, type: HostType) -> String {
-        "This Mac forgets the key of \(address). The next connection pairs again and compares the 6-digit code. \(startPairing(type))."
+        "This Mac forgets the key of \(address), for every address that computer was reached at. The next connection pairs again and compares the 6-digit code. \(startPairing(type))."
     }
+
+    /// A new address turned out to be a computer that is paired already.
+    public static func known(_ name: String) -> String { name.isEmpty ? "This computer is already paired." : "This is \(name), already paired." }
 
     public static func hostKeyChanged(host: String, presented: Data, type: HostType) -> String {
         "HOST KEY CHANGED for \(host) (now \(GlideHandshake.fingerprint(presented))). This could be an impersonation attempt. "

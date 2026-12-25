@@ -657,6 +657,7 @@ pub fn host_rows(hosts: &[HostEntry], org: &str, filter: &str, now: SystemTime) 
                 online: Some(h.online),
                 wakes: false,
                 system: None,
+                twin: None,
             }
         })
         .collect()

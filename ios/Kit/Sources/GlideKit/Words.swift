@@ -16,6 +16,14 @@ public struct DeviceWords: Equatable, Sendable {
             + "Someone may be in between. If you reinstalled Glide on \(type.theOther), remove the pairing here and pair again."
     }
 
+    /// Before a computer is taken out of the list. `twin`: another entry for the same one.
+    public func removing(twin: String?) -> String {
+        if let twin { return "“\(twin)” is the same computer. It stays, and stays paired." }
+        return "This \(device) also forgets its key, for every address it was reached at. To connect again, you compare the six digits again."
+    }
+
+    public var unpairing: String { "This \(device) forgets its key, for every address it was reached at. To connect again, you compare the six digits again." }
+
     /// Nothing answers.
     public func unreachable(_ target: ViewerTarget, type: HostType) -> String {
         ViewerStatusText.portHint(target.port, type: type) + " " + Self.network
