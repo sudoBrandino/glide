@@ -3,7 +3,7 @@
 Drafts for the listing. Signing, the account, the seller's contact data and the upload are not part of this
 repository, and nothing personal belongs in this file.
 
-**Name:** open ("Glide Remote Desktop" is taken). Under the icon it says "Glide".
+**Name:** Glide: Remote Desktop ("Glide Remote Desktop" is taken). Under the icon it says "Glide".
 **Subtitle (30):** Your computers, from anywhere
 **Category:** Productivity; second: Utilities
 **Price:** free, no purchases
