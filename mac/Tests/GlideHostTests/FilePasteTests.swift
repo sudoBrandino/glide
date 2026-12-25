@@ -53,7 +53,7 @@ import Testing
 
         func fetches() -> [UInt32] { asked.now.compactMap { if case let .clipFetch(_, _, first, _) = $0 { return first } else { return nil } } }
         var pasted: [FilePaste.Event] { events.now.filter { if case .pasted = $0 { return true } else { return false } } }
-        var failures: [String] { events.now.compactMap { if case let .failed(s) = $0 { return s } else { return nil } } }
+        var failures: [String] { events.now.compactMap { switch $0 { case let .failed(s), let .broken(s): s; default: nil } } }
     }
 
     static func contents(_ seed: Int, _ n: Int) -> Data { Data((0..<n).map { UInt8(truncatingIfNeeded: ($0 &* 31) ^ ($0 >> 8) ^ (seed &* 101)) }) }
@@ -112,7 +112,7 @@ import Testing
         #expect(throws: FilePaste.Failure.verify) { try f.read(1) }
         #expect(try Self.all(try r.reader(l, "b")) == Self.contents(1, 10), "the next one is fetched anew")
         #expect(r.fetches() == [0, 1])
-        try await FilesGoOnTests.eventually("it is told once") { r.failures == ["Paste stopped: a file arrived damaged"] }
+        try await FilesGoOnTests.eventually("it is told once") { r.failures == ["Paste stopped: a file arrived damaged. If “a” was left behind, it isn't complete."] }
     }
 
     @Test func aFileThatChangedEndsInAnError() async throws {
@@ -167,7 +167,7 @@ import Testing
         #expect(throws: FilePaste.Failure.cancelled) { try Self.all(f) }
         #expect(throws: FilePaste.Failure.cancelled) { try r.reader(l, "b").read(1) }
         #expect(try Self.all(try r.reader(try r.listing(), "b")).count == 10)
-        #expect(r.failures.isEmpty)
+        #expect(r.failures == ["Paste cancelled. If “a” was left behind, it isn't complete."], "not an error, but Finder may leave the file")
     }
 
     @Test func switchedOffItGivesNothing() throws {

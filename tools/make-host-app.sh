@@ -75,10 +75,10 @@ cat > "$OUT/Contents/Info.plist" <<PLIST
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSLocalNetworkUsageDescription</key><string>Glide connects to the computers you control, and accepts connections from your paired devices while this Mac may be controlled. While you pair a new device, it can find this Mac by name, and while you add a computer, Glide looks for those that wait to be paired.</string>
-  <key>NSDesktopFolderUsageDescription</key><string>A computer that you paired is looking through this Mac's files, or sends some here. Settings, Sharing turns that off.</string>
-  <key>NSDocumentsFolderUsageDescription</key><string>A computer that you paired is looking through this Mac's files, or sends some here. Settings, Sharing turns that off.</string>
-  <key>NSDownloadsFolderUsageDescription</key><string>A computer that you paired is looking through this Mac's files, or sends some here. Settings, Sharing turns that off.</string>
-  <key>NSRemovableVolumesUsageDescription</key><string>A computer that you paired is looking through this Mac's files, or sends some here. Settings, Sharing turns that off.</string>
+  <key>NSDesktopFolderUsageDescription</key><string>A computer that you paired is looking through this Mac's files, pastes files that were copied here, or sends some here. Settings, Sharing turns that off.</string>
+  <key>NSDocumentsFolderUsageDescription</key><string>A computer that you paired is looking through this Mac's files, pastes files that were copied here, or sends some here. Settings, Sharing turns that off.</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>A computer that you paired is looking through this Mac's files, pastes files that were copied here, or sends some here. Settings, Sharing turns that off.</string>
+  <key>NSRemovableVolumesUsageDescription</key><string>A computer that you paired is looking through this Mac's files, pastes files that were copied here, or sends some here. Settings, Sharing turns that off.</string>
   <key>NSNetworkVolumesUsageDescription</key><string>Files that you copied on another computer appear to this Mac as a network volume. Glide needs this to paste them in the Finder.</string>
   <key>NSAppleEventsUsageDescription</key><string>A device you allowed to control this Mac can then sign out, restart or shut it down.</string>
   <key>NSBonjourServices</key><array><string>_glide._tcp</string></array>

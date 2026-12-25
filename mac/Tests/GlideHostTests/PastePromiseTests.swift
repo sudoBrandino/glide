@@ -55,7 +55,7 @@ import Testing
             rig = try PasteMountTests.Rig()
             rig.look.with { $0 = look }
             self.sync = sync
-            here = PasteHere(end, limits: FileLimits(), mount: { [rig] in let m = PasteMount($0, mark: Data(), system: rig.system); m.asksAfter = 0.1; return m }, notify: { [notified] t in notified.with { $0.append(t) } }) { [told] e in told.with { $0.append(e) } }
+            here = PasteHere(end, limits: FileLimits(), mount: { [rig] in let m = PasteMount($0, mark: Data(), system: rig.system); (m.asksAfter, m.checks, m.livesFor) = (0.1, 0.05, 0); return m }, notify: { [notified] t in notified.with { $0.append(t) } }) { [told] e in told.with { $0.append(e) } }
             here.paste.turn(on: true)
             rig.from.host.send = { [weak here, weak host = rig.from.host] m, _ in
                 here?.paste.handle(m)
@@ -125,6 +125,31 @@ import Testing
         h.rig.look.with { $0 = .mayNot }
         _ = read()
         #expect(try await wait { h.texts == [PasteHere.Trouble.notAllowed.text(.viewer)] && !there })
+    }
+
+    /// The pasteboard keeps the paths it got, and they lead nowhere once macOS gave the folder up.
+    @Test(arguments: [false, true]) func whenTheFolderGoesTheFilesAreOfferedAgain(_ mine: Bool) async throws {
+        defer { pb.releaseGlobally() }
+        let h = try Here(.viewer, .may, sync())
+        defer { h.end() }
+        h.copy()
+        #expect(try await wait { there })
+        let before = try #require(read().first?.path)
+        #expect(before.hasPrefix(h.rig.mounted.now[0]))
+        if mine {
+            pb.clearContents()
+            pb.setString("mine", forType: .string)
+        }
+        let n = pb.changeCount
+        h.rig.loseAll()
+        #expect(try await wait { h.rig.mounted.now.count == 2 })
+        if mine {
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(pb.string(forType: .string) == "mine" && pb.changeCount == n)
+        } else {
+            #expect(try await wait { pb.changeCount != n && there })
+            #expect(try #require(read().first?.path).hasPrefix(h.rig.mounted.now[1]))
+        }
     }
 
     @Test func itIsNeverSentOnToAnotherComputer() {

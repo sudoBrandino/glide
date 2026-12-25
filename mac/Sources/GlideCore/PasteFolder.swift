@@ -29,6 +29,8 @@ final class PasteFolder: NfsFiles, @unchecked Sendable {
     private var count = 0
     private var streams: [UInt64: Stream] = [:]
     private var ticking = false
+    /// How long a read waits (`Stream`). Tests are quicker.
+    var patience = Stream.patience, limit = Stream.limit, hold = Stream.hold
     /// The companion file (`._name`) of everything here. macOS takes it for the attributes of `name`, so a copy is marked
     /// as downloaded.
     private let mark: Data
@@ -112,14 +114,14 @@ final class PasteFolder: NfsFiles, @unchecked Sendable {
             used = FilePaste.now()
             if let b = e.bytes { return .bytes(Data(b.dropFirst(Int(clamping: offset)).prefix(count))) }
             guard let (l, item) = e.source else { return .no(.isDir) }
-            if let s = streams[id], s.usable { return .stream(s) }
+            if let s = streams[id], s.takes(offset) { return .stream(s) }
             streams[id] = nil
             if streams.count >= Self.streamsMax {
                 guard let old = streams.filter({ $0.value.idleSince != nil }).min(by: { $0.value.idleSince! < $1.value.idleSince! }) else { return .no(.tryLater) }
                 streams[old.key] = nil
                 old.value.stop()
             }
-            let s = Stream(size: e.node.size) { [paste] in paste.reader(l, item: item) }
+            let s = Stream(size: e.node.size, patience: patience, limit: limit, hold: hold) { [paste] in paste.reader(l, item: item) }
             streams[id] = s
             tick()
             return .stream(s)
@@ -159,37 +161,56 @@ final class PasteFolder: NfsFiles, @unchecked Sendable {
         static let order: TimeInterval = 0.3
         /// After this long the kernel is told to ask again, before it takes the whole folder for dead.
         static let patience: TimeInterval = 15
+        /// After this long in all it's an error, however often the kernel has asked again. It must come before macOS
+        /// gives up the whole folder (see the options in `PasteMount`), and every other paste with it.
+        static let limit: TimeInterval = 55
+        /// Finder tries once more right after an error. That hears the same at once, instead of waiting all over again.
+        static let hold: TimeInterval = 5
+        /// The kernel asks again after at most 30 s. Later than this it's somebody else who reads.
+        static let returns: TimeInterval = 35
 
         private struct Ask {
-            let offset: UInt64, count: Int, since: TimeInterval
+            /// `first`: when the kernel first asked for this.
+            let offset: UInt64, count: Int, since: TimeInterval, first: TimeInterval
             let done: @Sendable (Result<Data, NfsStatus>) -> Void
             var end: UInt64 { offset + UInt64(count) }
         }
 
         private let size: UInt64
+        private let patience: TimeInterval, limit: TimeInterval, hold: TimeInterval
         private let make: () -> FilePaste.Reader?
         private let cond = NSCondition()
         private var asks: [Ask] = []
+        /// What the kernel was told to ask for again, by offset: since when it waits, and when it was told.
+        private var later: [UInt64: (first: TimeInterval, at: TimeInterval)] = [:]
         private var used = FilePaste.now()
         /// Only the thread uses it, but anybody may stop it.
         private var reader: FilePaste.Reader?
         private var fetching = false, reading = false
         private var window = Data(), start: UInt64 = 0
-        private var over = false, failed = false
+        private var over = false
+        private var failedAt: TimeInterval?
+        private var failed: Bool { failedAt != nil }
 
-        init(size: UInt64, _ make: @escaping () -> FilePaste.Reader?) { self.size = size; self.make = make }
+        init(size: UInt64, patience: TimeInterval, limit: TimeInterval, hold: TimeInterval, _ make: @escaping () -> FilePaste.Reader?) {
+            self.size = size; self.patience = patience; self.limit = limit; self.hold = hold; self.make = make
+        }
 
         private func locked<R>(_ f: () -> R) -> R { cond.lock(); defer { cond.unlock() }; return f() }
 
-        /// Not after an error: another try starts from the beginning.
-        var usable: Bool { locked { !over && !failed } }
+        /// After an error another try starts from the beginning, but not at once (`hold`), and what the kernel was told to
+        /// ask for again hears of the error first.
+        func takes(_ offset: UInt64) -> Bool { locked { !over && (failedAt.map { FilePaste.now() - $0 < hold } ?? true || waits(offset) != nil) } }
+        /// With the lock held.
+        private func waits(_ offset: UInt64) -> TimeInterval? { later[offset].flatMap { FilePaste.now() - $0.at < Self.returns ? $0.first : nil } }
         /// Nil: a read waits, or the kernel was told to ask again for what is on its way. The connection may be lost.
-        var idleSince: TimeInterval? { locked { asks.isEmpty && !reading ? used : nil } }
+        var idleSince: TimeInterval? { locked { asks.isEmpty && !reading && !(failed && later.keys.contains { waits($0) != nil }) ? used : nil } }
 
         func read(_ offset: UInt64, _ count: Int, _ done: @escaping @Sendable (Result<Data, NfsStatus>) -> Void) {
             locked {
                 used = FilePaste.now()
-                asks.append(Ask(offset: offset, count: count, since: used, done: done))
+                asks.append(Ask(offset: offset, count: count, since: used, first: waits(offset) ?? used, done: done))
+                later[offset] = nil
                 // What is there is answered from there, also when the thread is through.
                 if !fetching, !over, !failed, offset < start || offset + UInt64(count) > end {
                     fetching = true
@@ -215,13 +236,20 @@ final class PasteFolder: NfsFiles, @unchecked Sendable {
         func answer() {
             let ready = locked { () -> [(Ask, Result<Data, NfsStatus>)] in
                 var ready: [(Ask, Result<Data, NfsStatus>)] = []
+                let now = FilePaste.now()
+                func isHere(_ a: Ask) -> Bool { a.offset >= start && a.end <= end }
+                if !over, !failed, asks.contains(where: { !isHere($0) && now - $0.first >= limit }) {
+                    failedAt = now
+                    reader?.giveUp()
+                }
                 asks.removeAll { a in
-                    if a.offset >= start, a.end <= end {
+                    if isHere(a) {
                         ready.append((a, .success(Data(window.dropFirst(Int(a.offset - start)).prefix(a.count)))))
                     } else if failed {
                         ready.append((a, .failure(.io)))
-                    } else if over || FilePaste.now() - a.since >= Self.patience {
+                    } else if over || now - a.since >= patience {
                         ready.append((a, .failure(.tryLater)))
+                        later[a.offset] = (a.first, now)
                     } else { return false }
                     return true
                 }
@@ -247,7 +275,7 @@ final class PasteFolder: NfsFiles, @unchecked Sendable {
                     continue
                 }
                 if reader == nil { reader = make() }
-                guard let r = reader else { failed = true; break }
+                guard let r = reader else { failedAt = FilePaste.now(); break }
                 let n = Int(min(to - end, 256 << 10))
                 reading = true
                 cond.unlock()
@@ -258,7 +286,7 @@ final class PasteFolder: NfsFiles, @unchecked Sendable {
                     window.append(d)
                     let extra = window.count - Self.keep
                     if extra > 0 { window = Data(window.dropFirst(extra)); start += UInt64(extra) }
-                } else { failed = true }
+                } else if !failed { failedAt = FilePaste.now() }
                 cond.unlock()
                 answer()
                 cond.lock()

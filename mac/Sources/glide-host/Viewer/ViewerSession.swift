@@ -812,8 +812,9 @@ final class ViewerSession: NSObject, KeySink {
     private func pasted(_ e: FilePaste.Event) {
         switch e {
         case .changed: break
-        case let .failed(why): filesNotice(.failed(why))
+        case let .failed(why), let .broken(why): filesNotice(.failed(why))
         case let .info(m): filesNotice(.info(m))
+        case .quiet: filesNotice(.info(FilePaste.quietText))
         case let .pasted(files, bytes, names):
             viewerLog("files: pasted here: \(FileOffers.fileText(files)) (\(FileOffers.byteText(bytes)))")
             HostStatus.shared.addTransfer(.init(incoming: true, files: files, bytes: bytes, items: [], ok: true, text: nil, date: Date()))

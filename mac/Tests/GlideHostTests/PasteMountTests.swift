@@ -12,6 +12,9 @@ import Testing
         /// What Glide's read in the folder finds, nil while macOS asks, and which files it read.
         let look = FilesGoOnTests.Box<PasteMount.Look?>(.may), reads = FilesGoOnTests.Box([String]())
         let asked = FilesGoOnTests.Box(0)
+        /// The folders that macOS gave up.
+        let lost = FilesGoOnTests.Box(Set<String>())
+        func loseAll() { lost.with { $0.formUnion(mounted.now) } }
 
         init(_ files: [(String, Int)] = [("a.txt", 5), ("Folder/b", 10)], works: Bool = true, change: @escaping @Sendable (FileMessage) -> FileMessage? = { $0 }) throws {
             from = try FilePasteTests.Rig(files, change: change)
@@ -23,7 +26,7 @@ import Testing
             }, mount: { [mounted] dir in mounted.with { $0.append(dir) }; return works }, read: { [look, reads] file in
                 reads.with { $0.append(file) }
                 while true { if let l = look.now { return l }; Thread.sleep(forTimeInterval: 0.01) }
-            }, parent: parent)
+            }, isMounted: { [lost] dir in !lost.now.contains(dir) }, parent: parent)
             mount = PasteMount(from.paste, mark: Data("a mark".utf8), system: system)
             mount.asksAfter = 0.1
         }
@@ -164,6 +167,53 @@ import Testing
         #expect(PasteMount.works, "that says nothing about this Mac")
     }
 
+    /// macOS gives the folder up when nobody answered for too long. Glide has to notice, or nothing can be pasted any more.
+    @Test func aFolderThatMacOSGaveUpIsReplaced() async throws {
+        let r = try Rig(), gone = FilesGoOnTests.Box(0)
+        (r.mount.checks, r.mount.livesFor) = (0.05, 0)
+        r.mount.gone = { gone.with { $0 += 1 } }
+        #expect(await r.ready())
+        try await Task.sleep(nanoseconds: 200_000_000)
+        #expect(gone.now == 0)
+        r.loseAll()
+        try await FilesGoOnTests.eventually("it is noticed") { gone.now == 1 && r.left.isEmpty }
+        #expect(await r.ready())
+        #expect(r.mounted.now.count == 2)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        #expect(gone.now == 1 && r.removed.now.count == 1, "the new one stays")
+    }
+
+    @Test(arguments: ["the next copy", "a paste", "a paste that can't read", "at once"]) func aFolderThatWentIsNoticedBy(_ how: String) async throws {
+        let r = try Rig(), gone = FilesGoOnTests.Box(0)
+        (r.mount.checks, r.mount.livesFor) = (how == "at once" ? 0.05 : 60, how == "at once" ? 60 : 0)
+        r.mount.gone = { gone.with { $0 += 1 } }
+        #expect(await r.ready())
+        let clip = try #require(r.from.paste.current), old = r.mounted.now[0]
+        switch how {
+        case "the next copy":
+            r.loseAll()
+            #expect(await r.ready())
+        case "a paste":
+            r.loseAll()
+            let path = try #require(try r.mount.files(clip, wait: 5).get().first).path
+            #expect(r.mounted.now.count == 2 && path.hasPrefix(r.mounted.now[1] + "/m/"), "not a path to nowhere")
+        case "a paste that can't read":
+            r.look.with { $0 = .broken }
+            r.mount.recheck { Issue.record("nobody said no") }
+            try await FilesGoOnTests.eventually("it is noticed") { gone.now == 1 }
+            r.look.with { $0 = .may }
+            #expect(await r.ready())
+        default:
+            r.loseAll()
+            try await FilesGoOnTests.eventually("it is noticed") { r.removed.now.count == 1 }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            #expect(gone.now == 0 && r.mounted.now.count == 1, "this doesn't go on for ever")
+            #expect(await r.ready(), "the next copy tries again")
+        }
+        #expect(r.mounted.now.count == 2)
+        try await FilesGoOnTests.eventually("the old one goes") { r.removed.now == [old] }
+    }
+
     /// The real read, on this Mac's own disk.
     @Test func whatTheReadSays() throws {
         let read = PasteMount.System.mac.read, f = "/tmp/gp-\(UInt32.random(in: 0 ... .max))"
@@ -198,7 +248,7 @@ import Testing
         try gone.run(); gone.waitUntilExit()
         let mine = "\(PasteMount.prefix)\(getpid()).x", others = "\(PasteMount.prefix)\(gone.processIdentifier).x"
         for d in [mine, others, "something else"] { try FileManager.default.createDirectory(at: r.parent.appendingPathComponent(d + "/m"), withIntermediateDirectories: true) }
-        PasteMount.tidy(.init(keeper: { [removed = r.removed] dir in { removed.with { $0.append(dir) } } }, mount: { _ in false }, read: { _ in .broken }, parent: r.parent))
+        PasteMount.tidy(.init(keeper: { [removed = r.removed] dir in { removed.with { $0.append(dir) } } }, mount: { _ in false }, read: { _ in .broken }, isMounted: { _ in false }, parent: r.parent))
         #expect(r.removed.now == [r.parent.path + "/" + others])
     }
 
