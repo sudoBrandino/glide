@@ -149,30 +149,33 @@ final class VideoView: NSView {
 
     /// Displays a decoded frame at once (no B-frames, no timing: every frame is shown on arrival).
     /// Called on the VideoToolbox output thread: `AVSampleBufferDisplayLayer` enqueue/flush are
-    /// thread-safe, so frames skip the main-queue hop.
-    func show(_ pb: CVPixelBuffer) {
+    /// thread-safe, so frames skip the main-queue hop. Returns whether the layer took it.
+    @discardableResult
+    func show(_ pb: CVPixelBuffer) -> Bool {
         // One lock across "this stream has a frame" and the enqueue, so `clearIfUnframed` can't
         // flush a frame that was just shown.
         formatLock.lock()
         defer { formatLock.unlock() }
         lastFrame = pb
         restorePolicy.frameShown()
-        enqueue(pb)
+        let taken = enqueue(pb)
         if dimmed && !holdDim {
             // A new stream's frame replaces the kept one: lift the scrim (the session normally
             // has already, when the stream started).
             DispatchQueue.main.async { [weak self] in self?.setDimmed(false) }
         }
+        return taken
     }
 
     /// `isNew`: a frame of this stream (not the kept frame of an earlier one shown again).
-    private func enqueue(_ pb: CVPixelBuffer, isNew: Bool = true) {
+    @discardableResult
+    private func enqueue(_ pb: CVPixelBuffer, isNew: Bool = true) -> Bool {
         if sampleLayer.status == .failed { sampleLayer.flush() }
-        guard sampleLayer.isReadyForMoreMediaData, let fd = formatDescription(for: pb) else { return }
+        guard sampleLayer.isReadyForMoreMediaData, let fd = formatDescription(for: pb) else { return false }
         var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp: .invalid)
         var sb: CMSampleBuffer?
         guard CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: pb, formatDescription: fd, sampleTiming: &timing, sampleBufferOut: &sb) == noErr,
-              let sb else { return }
+              let sb else { return false }
         if let arr = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true), CFArrayGetCount(arr) > 0 {
             let dict = unsafeBitCast(CFArrayGetValueAtIndex(arr, 0), to: CFMutableDictionary.self)
             let key: CFString = kCMSampleAttachmentKey_DisplayImmediately
@@ -181,6 +184,7 @@ final class VideoView: NSView {
         }
         sampleLayer.enqueue(sb)
         if isNew { streamHasFrame = true }
+        return true
     }
 
     @objc private func layerFailed() {

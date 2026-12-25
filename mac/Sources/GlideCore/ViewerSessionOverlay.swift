@@ -15,6 +15,8 @@ public enum SessionCardAction: String, CaseIterable, Equatable, Sendable {
     case reconnect
     /// While waiting to retry or after the session stopped: close the session window.
     case backToComputers
+    /// The protected connection to a PC is missing (PROTOCOL.md §10.5): use the session without it.
+    case continueWithout
 
     public var title: String {
         switch self {
@@ -22,17 +24,19 @@ public enum SessionCardAction: String, CaseIterable, Equatable, Sendable {
         case .reconnectNow: return "Reconnect Now"
         case .reconnect: return "Reconnect"
         case .backToComputers: return "Back to Computers"
+        case .continueWithout: return SecureScreensText.continueWithout
         }
     }
 
     /// The default button (Return, drawn in the accent color).
     public var isPrimary: Bool { self == .reconnectNow || self == .reconnect }
 
-    /// Return for the default button, Escape for the way out.
+    /// Return for the default button, Escape for the way out, and nothing for what must not be pressed by accident.
     public var keyEquivalent: String {
         switch self {
         case .reconnectNow, .reconnect: return "\r"
         case .cancel, .backToComputers: return "\u{1b}"
+        case .continueWithout: return ""
         }
     }
 }
@@ -50,6 +54,8 @@ public enum SessionCard: Equatable, Sendable {
     /// Still connected, but the host shows a screen the stream can't (PROTOCOL.md §3.7). No
     /// buttons: Return and Escape, pressed for the prompt on the PC, must not end the session.
     case hostScreen(title: String, detail: String)
+    /// Still connected, but the PC's protected part has something to say (§10.5).
+    case secureScreen(title: String, detail: String, canContinue: Bool)
 
     public var isVisible: Bool { self != .hidden }
 
@@ -62,14 +68,14 @@ public enum SessionCard: Equatable, Sendable {
     public var title: String {
         switch self {
         case .hidden: return ""
-        case let .busy(t, _, _), let .retrying(t, _, _), let .stopped(t, _), let .hostScreen(t, _): return t
+        case let .busy(t, _, _), let .retrying(t, _, _), let .stopped(t, _), let .hostScreen(t, _), let .secureScreen(t, _, _): return t
         }
     }
 
     public var detail: String {
         switch self {
         case .hidden: return ""
-        case let .busy(_, d, _), let .retrying(_, d, _), let .stopped(_, d), let .hostScreen(_, d): return d
+        case let .busy(_, d, _), let .retrying(_, d, _), let .stopped(_, d), let .hostScreen(_, d), let .secureScreen(_, d, _): return d
         }
     }
 
@@ -86,6 +92,7 @@ public enum SessionCard: Equatable, Sendable {
         case let .busy(_, _, cancel): return cancel ? [.cancel] : []
         case .retrying: return [.reconnectNow, .backToComputers]
         case .stopped: return [.reconnect, .backToComputers]
+        case let .secureScreen(_, _, can): return can ? [.continueWithout] : []
         }
     }
 
@@ -148,6 +155,12 @@ public struct ViewerSessionOverlay: Equatable, Sendable {
             : .hostScreen(title: HostScreenText.title(s.screen, on: host), detail: HostScreenText.detail(s.screen, on: host))
     }
 
+    /// What the PC's protected part says; nil: nothing (any more). It takes no other card away.
+    public mutating func secureScreen(_ t: SecureScreensText?) {
+        guard streaming else { return }
+        if let t { card = .secureScreen(title: t.title, detail: t.detail, canContinue: t.canContinue) } else if case .secureScreen = card { card = .hidden }
+    }
+
     /// The connection was dropped. `frameOnScreen`: the video view kept a frame (dimmed).
     public mutating func streamEnded(frameOnScreen: Bool) {
         streaming = false
@@ -192,8 +205,10 @@ public struct ViewerSessionOverlay: Equatable, Sendable {
     /// The picture stopped because the host shows another screen: it stays dimmed until the host
     /// says otherwise, whatever frames still arrive.
     public var dimsStoppedPicture: Bool {
-        if case .hostScreen = card { return true }
-        return false
+        switch card {
+        case .hostScreen, .secureScreen: return true
+        default: return false
+        }
     }
 
     /// The "keyboard released" pill: only while streaming (the card covers everything else).

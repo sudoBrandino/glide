@@ -8,7 +8,9 @@ import GlideCore
 protocol KeySink: AnyObject {
     /// True while keys should go to the host (streaming, and the viewer window is key).
     var capturingKeys: Bool { get }
-    func sendKey(usage: UInt16, down: Bool)
+    /// `capsLetter`: Caps Lock is on here, and this key gives a letter in this Mac's layout. `happened`: the
+    /// time of the key event (`NSEvent.timestamp`); nil: now.
+    func sendKey(usage: UInt16, down: Bool, capsLetter: Bool, happened: TimeInterval?)
     /// Caps Lock was switched on or off.
     func capsLock(_ on: Bool)
     /// A media key (HID Consumer usage). False: it stays with this Mac.
@@ -34,20 +36,32 @@ final class KeyCapture {
     private var tapSource: CFRunLoopSource?
     private var filter = ShortcutKeyFilter()
     private var layoutObserver: NSObjectProtocol?
+    /// The key codes that give a letter in the current layout.
+    private var letters = Set<UInt16>()
 
     init(remap: Bool) { self.remap = remap }
 
     deinit { stop() }
 
     /// The current shortcut keys for this keyboard layout (menus use the same characters).
-    static func currentBindings() -> ShortcutBindings {
+    static func currentBindings() -> ShortcutBindings { withCurrentLayout { ShortcutBindings.resolve(character: $0) } ?? .ansi }
+
+    /// The codes of the keys that type a letter, which Caps Lock changes.
+    private static func currentLetters() -> Set<UInt16> {
+        withCurrentLayout { character in
+            Set((0 ..< 0x40).filter { code in character(code).map { $0.count == 1 && $0.first!.isLetter } ?? false })
+        } ?? []
+    }
+
+    /// `use` gets what a key types in the current layout without modifiers. nil: macOS doesn't say.
+    private static func withCurrentLayout<T>(_ use: (_ character: (UInt16) -> String?) -> T) -> T? {
         guard let src = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
-              let ptr = TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData) else { return .ansi }
+              let ptr = TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData) else { return nil }
         let data = Unmanaged<CFData>.fromOpaque(ptr).takeUnretainedValue() as Data
         let kbType = UInt32(LMGetKbdType())
-        return data.withUnsafeBytes { raw -> ShortcutBindings in
-            guard let layout = raw.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else { return .ansi }
-            return ShortcutBindings.resolve { code in
+        return data.withUnsafeBytes { raw -> T? in
+            guard let layout = raw.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else { return nil }
+            return use { code in
                 var dead: UInt32 = 0
                 var chars = [UniChar](repeating: 0, count: 4)
                 var n = 0
@@ -61,10 +75,12 @@ final class KeyCapture {
 
     func start() {
         filter.bindings = KeyCapture.currentBindings()
+        letters = KeyCapture.currentLetters()
         if layoutObserver == nil {
             layoutObserver = DistributedNotificationCenter.default().addObserver(
                 forName: NSNotification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String), object: nil, queue: .main) { [weak self] _ in
                 self?.filter.bindings = KeyCapture.currentBindings()
+                self?.letters = KeyCapture.currentLetters()
             }
         }
         if monitor == nil {
@@ -135,43 +151,46 @@ final class KeyCapture {
     func mouseButton(_ button: UInt8, down: Bool) { deliver(filter.pointerButton(button, down: down)) }
 
     /// One key event. Returns true when it was consumed here (sent to the host, or a shortcut).
-    func handleKey(code: UInt16, type: CGEventType, flags: UInt64) -> Bool {
+    func handleKey(code: UInt16, type: CGEventType, flags: UInt64, happened: TimeInterval?) -> Bool {
         guard let sink else { return false }
         guard sink.capturingKeys else {
             // Whatever was held back or swallowed is moot once keys stay on this Mac.
             filter.reset()
             return false
         }
+        let caps = flags & CGEventFlags.maskAlphaShift.rawValue != 0
         switch type {
         case .keyDown:
-            deliver(filter.keyDown(code, flags: flags))
+            deliver(filter.keyDown(code, flags: flags), caps: caps, happened: happened)
             return true
         case .keyUp:
-            deliver(filter.keyUp(code))
+            deliver(filter.keyUp(code), caps: caps, happened: happened)
             return true
         case .flagsChanged:
             if code == MacKeymap.capsLockKeyCode {
                 // macOS reports Caps Lock once per press, with its new state.
-                deliver(filter.flush())
-                sink.capsLock(flags & CGEventFlags.maskAlphaShift.rawValue != 0)
+                deliver(filter.flush(), happened: happened)
+                sink.capsLock(caps)
                 return true
             }
             guard let down = MacKeymap.modifierIsDown(keyCode: code, flags: flags) else { return true }
-            deliver(filter.modifier(code, down: down))
+            deliver(filter.modifier(code, down: down), caps: caps, happened: happened)
             return true
         default:
             return false
         }
     }
 
-    private func deliver(_ out: [ShortcutKeyFilter.Output]) {
+    private func deliver(_ out: [ShortcutKeyFilter.Output], caps: Bool = false, happened: TimeInterval? = nil) {
         guard let sink else { return }
         for o in out {
             switch o {
             case let .send(code, down):
                 // Modifiers have no ISO variant.
                 let iso = HIDKeymap.modifier(forMacKeyCode: code) == nil && isISO
-                if let u = MacKeymap.hidUsage(forMacKeyCode: code, iso: iso, remap: remap) { sink.sendKey(usage: u, down: down) }
+                if let u = MacKeymap.hidUsage(forMacKeyCode: code, iso: iso, remap: remap) {
+                    sink.sendKey(usage: u, down: down, capsLetter: caps && letters.contains(code), happened: happened)
+                }
             case let .shortcut(s):
                 sink.shortcut(s)
             }
@@ -186,7 +205,7 @@ final class KeyCapture {
         case .flagsChanged: type = .flagsChanged
         default: return false
         }
-        return handleKey(code: e.keyCode, type: type, flags: UInt64(e.modifierFlags.rawValue))
+        return handleKey(code: e.keyCode, type: type, flags: UInt64(e.modifierFlags.rawValue), happened: e.timestamp)
     }
 
     /// From the tap callback (main run loop).
@@ -201,7 +220,8 @@ final class KeyCapture {
             return sink.mediaKey(usage: k.usage, down: k.down)
         }
         let code = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
-        return handleKey(code: code, type: type, flags: event.flags.rawValue)
+        // NSEvent knows the unit of the event's time.
+        return handleKey(code: code, type: type, flags: event.flags.rawValue, happened: NSEvent(cgEvent: event)?.timestamp)
     }
 }
 

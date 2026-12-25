@@ -7,6 +7,8 @@ import GlideCore
 final class SessionCardView: NSVisualEffectView {
     /// A card button was pressed (main thread).
     var onAction: ((SessionCardAction) -> Void)?
+    /// A click on the card itself.
+    var onClick: (() -> Void)?
 
     private let spinner = NSProgressIndicator()
     private let titleLabel = NSTextField(wrappingLabelWithString: "")
@@ -81,6 +83,7 @@ final class SessionCardView: NSVisualEffectView {
     /// Clicks on the card stay on the card (the video under it is idle anyway), and the pointer
     /// is the arrow here even if the video view last set the host's cursor.
     override func resetCursorRects() { addCursorRect(bounds, cursor: .arrow) }
+    override func mouseDown(with event: NSEvent) { onClick?() }
 
     func render(_ card: SessionCard) {
         guard card != shown else { return }

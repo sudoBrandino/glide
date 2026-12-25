@@ -186,8 +186,8 @@ public enum ViewerHello {
     /// asked for either way (PROTOCOL.md §5). `files`: whether file transfer is on (§6), and with it
     /// pasting files copied here on the other computer (§6.8). `udp`: whether the video may come over UDP (§9).
     /// `sharp`: this computer decodes and shows the 4:4:4 layer, so hybrid mode is asked for (§3.1). It lies
-    /// on HEVC 4:2:0, so not without `hevc`.
-    public static func caps(clipboard: Bool, files: Bool, udp: Bool, hevc: Bool = true, sharp: Bool = false) -> CodecCaps {
+    /// on HEVC 4:2:0, so not without `hevc`. `secureScreens`: see `SecureScreensRelease`.
+    public static func caps(clipboard: Bool, files: Bool, udp: Bool, hevc: Bool = true, sharp: Bool = false, secureScreens: Bool = SecureScreensRelease.offers(managed: false)) -> CodecCaps {
         var c: CodecCaps = [.h264, .audioPCM, .inputExt, .displays, .streams, .hostState, .clipboardPrivacy, .clipboardSwitch,
                             .power, .gamepads, .pointerInput]
         if hevc { c.insert(.hevc420) }
@@ -195,11 +195,12 @@ public enum ViewerHello {
         if files { c.formUnion([.files, .viewerFileClip]) }
         if udp { c.insert(.udpVideo) }
         if hevc, sharp { c.insert(.hevc444) }
+        if secureScreens { c.insert(.secureScreens) }
         return c
     }
 
-    public static func message(viewW: Int, viewH: Int, maxFps: Int, name: String, clipboard: Bool, files: Bool, udp: Bool, hevc: Bool = true, sharp: Bool = false) -> ClientMessage {
-        .hello(version: GlideHandshake.version, caps: caps(clipboard: clipboard, files: files, udp: udp, hevc: hevc, sharp: sharp), viewW: UInt16(clamping: max(viewW, 0)), viewH: UInt16(clamping: max(viewH, 0)),
+    public static func message(viewW: Int, viewH: Int, maxFps: Int, name: String, clipboard: Bool, files: Bool, udp: Bool, hevc: Bool = true, sharp: Bool = false, managed: Bool = false) -> ClientMessage {
+        .hello(version: GlideHandshake.version, caps: caps(clipboard: clipboard, files: files, udp: udp, hevc: hevc, sharp: sharp, secureScreens: SecureScreensRelease.offers(managed: managed)), viewW: UInt16(clamping: max(viewW, 0)), viewH: UInt16(clamping: max(viewH, 0)),
                mode: hevc && sharp ? .hybrid : .fast, maxFps: UInt8(clamping: max(maxFps, 1)), name: name)
     }
 }

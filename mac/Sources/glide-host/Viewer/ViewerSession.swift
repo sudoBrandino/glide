@@ -40,10 +40,15 @@ final class StreamGate: @unchecked Sendable {
     private var helloSent = false
     private var streaming = false
     private var visible = true
+    private var blocked = false
 
     func setVisible(_ value: Bool) { lock.withLock { visible = value } }
-    var acceptsFrames: Bool { lock.withLock { streaming && visible } }
-    func present(_ frame: () -> Void) { lock.withLock { if streaming && visible { frame() } } }
+    /// The PC's protected part hasn't said that the desktop is up (§10.5): this connection's picture may be a false
+    /// one. When this returns, none of it is drawn any more.
+    func setBlocked(_ value: Bool) { lock.withLock { blocked = value } }
+    var isBlocked: Bool { lock.withLock { blocked } }
+    var acceptsFrames: Bool { lock.withLock { streaming && visible && !blocked } }
+    func present(_ frame: () -> Void) { lock.withLock { if streaming && visible && !blocked { frame() } } }
 
     func openHello() { lock.lock(); helloSent = true; lock.unlock() }
 
@@ -74,6 +79,7 @@ final class StreamGate: @unchecked Sendable {
         lock.lock()
         helloSent = false
         streaming = false
+        blocked = false
         lock.unlock()
     }
 }
@@ -192,6 +198,14 @@ final class ViewerSession: NSObject, KeySink {
     private var scroll = ScrollAccumulator()
     /// Closed while input doesn't reach the PC's screen (PROTOCOL.md §3.7).
     private var inputGate = HostInputGate()
+    /// The PC's administrator prompts and lock screen (§10), one for each connection; nil where this Mac doesn't
+    /// offer it.
+    private var secure: SecureSession?
+    /// The window that the picture of a secure screen is in: the main one, or the first while that is closed.
+    private weak var secureWindow: SessionWindow?
+    /// What the PC said last about its screen, and what of it was applied.
+    private var hostState: HostScreenState?
+    private var appliedHostState: HostScreenState?
     /// The PC's input extensions (§3.6), and this Mac's lock keys.
     private var pcInput = ViewerInput()
     /// The relative mouse is on (⌃⌥⇧G). `updatePointerLock` applies it.
@@ -356,7 +370,11 @@ final class ViewerSession: NSObject, KeySink {
         for w in windows {
             var trouble: SessionCard?
             if case let .side(id) = w.pane, let t = panes.trouble(id, host: hostType) { trouble = .hostScreen(title: t.title, detail: t.detail) }
-            w.draw(overlay, trouble: trouble, live: panes.stream(of: w.pane) != nil)
+            if secure?.showsPicture == true, w !== secureWindow {
+                let t = SecureScreensText.elsewhere(pc: hostName.isEmpty ? label : hostName)
+                trouble = .hostScreen(title: t.title, detail: t.detail)
+            }
+            w.draw(overlay, trouble: trouble, live: panes.stream(of: w.pane) != nil, blocked: secureScreenShown)
             // The other computer says how its pointer looks only when that changes.
             if !panes.single, w.video.active { showCursor(in: w) }
         }
@@ -369,6 +387,8 @@ final class ViewerSession: NSObject, KeySink {
         switch a {
         case .reconnectNow, .reconnect:
             reconnect(nil)
+        case .continueWithout:
+            secure?.continueWithout()
         case .cancel, .backToComputers:
             let back = onBackToComputers
             close()
@@ -400,16 +420,28 @@ final class ViewerSession: NSObject, KeySink {
         if let p = shownTransfer { t += " — \(p)" }
         if !rttText.isEmpty { t += " — \(rttText)" }
         if keyboardReleased { t += " — keyboard released" }
-        for w in windows { w.window.title = displayName(w.pane).map { "\($0) — \(t)" } ?? t }
+        for w in windows {
+            // Only the window with the picture from the PC's protected part gets the lock.
+            let words = displayName(w.pane).map { "\($0) — \(t)" } ?? t
+            w.window.title = SecureScreensText.windowTitle(words, protected: secure?.showsPicture == true && w === secureWindow)
+        }
         renderControls()
     }
 
     // MARK: Session controls
 
+    /// The ordinary session may not be used now: the PC shows a secure screen, or nobody knows what it shows (§10.5).
+    /// For every display. Always false where this Mac doesn't offer that.
+    var secureScreenShown: Bool { main.feed?.gate.isBlocked ?? false }
+
+    /// Whether input for the ordinary session goes anywhere.
+    private var inputReachesScreen: Bool { inputGate.isOpen && !secureScreenShown }
+
     func menuState(for w: SessionWindow) -> SessionMenuState {
         var s = SessionMenuState(computer: hostName.isEmpty ? label : hostName, streaming: phase == .streaming)
         s.control = cloud?.permissions?.control ?? true
-        s.inputReachesScreen = inputGate.isOpen
+        s.inputReachesScreen = inputReachesScreen
+        s.secureScreens = phase == .streaming ? secure?.menuState : nil
         s.hostType = hostType
         s.displays = displays
         s.hostDisplay = hostDisplay
@@ -459,10 +491,11 @@ final class ViewerSession: NSObject, KeySink {
         case .showReceivedFiles: showReceivedFiles()
         case let .power(a): ask(power.chosen(a, on: computerName, hostType))
         case .togglePrivacyScreen: ask(power.choseHiding(on: computerName))
+        case .secureScreens: secure?.setUp(in: window)
         case .reconnect: reconnect(nil)
         // Not from inside the button or menu that asked for it: closing the window removes them.
         case .disconnect: DispatchQueue.main.async { [weak self] in self?.close() }
-        case let .sendShortcut(s): for e in s.events { sendKey(usage: e.usage, down: e.down) }  // held back like typed keys
+        case let .sendShortcut(s): for e in s.events { sendKey(usage: e.usage, down: e.down, capsLetter: false, happened: nil) }  // held back like typed keys
         case .resolution, .frameRate, .toggleClipboard, .toggleModifierMapping, .togglePinBar, .showComputers, .showSettings: onAppCommand?(c)
         }
     }
@@ -584,6 +617,11 @@ final class ViewerSession: NSObject, KeySink {
         s.onFiles = { [weak self] urls in if let urls { self?.files?.announce(urls) } else { self?.files?.withdraw() } }
         s.takesFiles = { [weak self] in self?.files?.takesCopied == true }
         s.mayAnnounceFiles = { [weak self] in self?.isKey == true && NSApp.isActive }
+        if secure != nil, let gate = main.feed?.gate {
+            // Nothing that is copied during a secure screen goes to the PC, now or later: as if this Mac was locked.
+            s.isLocked = { gate.isBlocked ? true : ScreenLock.answer }
+            s.isLockedMeanwhile = { gate.isBlocked ? true : ScreenLock.answer }
+        }
         clipSync = s
         s.start()
     }
@@ -1247,7 +1285,8 @@ final class ViewerSession: NSObject, KeySink {
                 showBusy("Pairing with \(label)…")
             } else {
                 phase = .authenticating
-                sendHello(ch)
+                sendHello(ch, hostKey: vc.hostKey)
+                if phase == .stopped { return }
             }
             ch.startReceiving()
         }
@@ -1268,12 +1307,25 @@ final class ViewerSession: NSObject, KeySink {
         }
     }
 
-    private func sendHello(_ ch: SecureChannel) {
+    /// `hostKey`: the one that this connection's handshake proved.
+    private func sendHello(_ ch: SecureChannel, hostKey: Data) {
         let px = viewSize(of: main), fps = maxFps()
         main.sentViewSize = px
         sentMaxFps = fps
+        secure = nil
+        if SecureScreensRelease.offers(managed: cloud != nil) {
+            do {
+                let s = try SecureSession(identity: identity, name: Host.current().localizedName ?? "Mac", pcKey: hostKey, address: target.pinKey, owner: self)
+                main.feed?.gate.setBlocked(!s.isNormalOpen)  // before the first picture; a stream that opens later asks (`startFeed`)
+                secure = s
+            } catch {
+                // It would look like a PC that was never set up, and a false prompt there like a real one.
+                stop(message: "Glide can't read which computers may show their administrator prompts and lock screen here (\(ViewerPaths.secureScreens.path)): \(error.localizedDescription)")
+                return
+            }
+        }
         main.feed?.gate.openHello()
-        var hello = ViewerHello.message(viewW: px.w, viewH: px.h, maxFps: fps, name: Host.current().localizedName ?? "Mac", clipboard: clip.on, files: files != nil, udp: main.feed?.udp != nil, hevc: MacVideo.decodesHEVC, sharp: mode == .hybrid)
+        var hello = ViewerHello.message(viewW: px.w, viewH: px.h, maxFps: fps, name: Host.current().localizedName ?? "Mac", clipboard: clip.on, files: files != nil, udp: main.feed?.udp != nil, hevc: MacVideo.decodesHEVC, sharp: mode == .hybrid, managed: cloud != nil)
         if case .hello(let v, var caps, let w, let h, let mode, let f, let n) = hello {
             if let p = cloud?.permissions { caps = ManagedPermissions.viewerCaps(caps, p) }
             clip.hello(caps)
@@ -1304,6 +1356,16 @@ final class ViewerSession: NSObject, KeySink {
     private func received(_ d: Data, gen: Int, channel ch: SecureChannel, feed: PictureFeed, feeds: PictureFeeds, sound: SoundPlayer, files: ViewerFiles?,
                           permissions: CloudPermissions?) {
         let gate = feed.gate, udp = feed.udp, log = feed.log
+        if SecureScreensRelease.offers(managed: cloud != nil), SecureOuter.isOuter(d) {
+            // The time counts here: the main thread may get to it late (§10.4).
+            let arrived = SecureSession.now
+            guard gate.isStreaming, let m = try? SecureOuter.decode(d) else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == gen, self.phase == .streaming else { return }
+                self.secure?.received(m, arrived: arrived)
+            }
+            return
+        }
         let m: HostMessage
         do { m = try HostMessage.decode(d) }
         catch WireError.unknownMessage { return }
@@ -1401,7 +1463,7 @@ final class ViewerSession: NSObject, KeySink {
                 phase = .authenticating
                 showBusy("Paired. Starting the stream…")
                 arm(gen, seconds: 5, what: "waiting for the host")
-                sendHello(ch)
+                sendHello(ch, hostKey: key)
                 return
             }
             let text = ViewerStatusText.authResult(code, host: label, type: adviceType)
@@ -1452,6 +1514,7 @@ final class ViewerSession: NSObject, KeySink {
             cursorBytes = 0
             inputGate = HostInputGate()
             hostSaysType = nil
+            (hostState, appliedHostState) = (nil, nil)
             startPads()
             sentScreen = nil
             backBy = nil
@@ -1459,6 +1522,11 @@ final class ViewerSession: NSObject, KeySink {
             overlay.streamStarted()
             applyOverlay()
             main.apply(cfg)
+            if let secure {
+                if secureScreenShown { clearPictures() }
+                secureWindow = windows.first
+                secure.start(over: (secureWindow ?? main).video, pc: name)
+            }
             if muted { send(.audioEnable(false)) }
             startPing()
             updateTitle()
@@ -1542,7 +1610,8 @@ final class ViewerSession: NSObject, KeySink {
             updateTitle()
         case let .hostState(state):
             guard phase == .streaming else { return }
-            hostScreenChanged(state.effective)
+            hostState = state
+            hostScreenChanged(secure?.sees(state) ?? state.effective)
         case let .inputCaps(c):
             guard phase == .streaming else { return }
             pcInput.caps = c
@@ -1625,6 +1694,7 @@ final class ViewerSession: NSObject, KeySink {
 
     /// The host shows an administrator prompt, its lock screen or the desktop again (§3.7).
     private func hostScreenChanged(_ s: HostScreenState) {
+        appliedHostState = s
         viewerLog("the host's screen: \(s.screen), shown \(s.access.contains(.shown)), input \(s.access.contains(.input))")
         if inputGate.setOpen(s.access.contains(.input)) {
             channel?.send(ClientMessage.releaseAll.encoded)
@@ -1637,6 +1707,7 @@ final class ViewerSession: NSObject, KeySink {
         updatePointerLock()
         syncLocks()
         overlay.hostScreenChanged(s, on: hostType)
+        overlay.secureScreen(secure?.card)
         applyOverlay()
         if let old = screenWords { hideToast(old) }
         screenWords = HostScreenText.shown(s, on: hostType, control: cloud?.permissions?.control ?? true)
@@ -1756,14 +1827,14 @@ final class ViewerSession: NSObject, KeySink {
 
     /// The menu, and a PC screen that takes no input, get the pointer back for as long as they last.
     private func updatePointerLock() {
-        let locked = relativeMouse && phase == .streaming && !menuOpen && inputGate.isOpen, front = self.front
+        let locked = relativeMouse && phase == .streaming && !menuOpen && inputReachesScreen, front = self.front
         for w in windows where w !== front { w.video.pointerLocked = false }
         front.video.pointerLocked = locked && front.video.active
     }
 
     /// Makes the PC's Caps Lock and Num Lock match this Mac.
     private func syncLocks() {
-        guard capturingKeys, inputGate.isOpen, let m = pcInput.locks(capsLock: NSEvent.modifierFlags.contains(.capsLock)) else { return }
+        guard capturingKeys, inputReachesScreen, let m = pcInput.locks(capsLock: NSEvent.modifierFlags.contains(.capsLock)) else { return }
         send(m)
     }
 
@@ -1847,6 +1918,7 @@ final class ViewerSession: NSObject, KeySink {
         }
         if !old.isEmpty, NSApp.isActive, !isKey { front.window.makeKeyAndOrderFront(nil) }
         askForStreams()
+        placeSecureView()
         updateTitle()
         applyOverlay()
     }
@@ -1888,6 +1960,7 @@ final class ViewerSession: NSObject, KeySink {
         // The tunnel of a session from anywhere carries the UDP of the main display only: an offer is declined.
         if carrier != nil { feed.udp?.tunnelPort = { _ in nil } }
         feed.udp?.onFrame = { [weak feed] d in feed?.handle(d, hostIP: nil) }
+        feed.gate.setBlocked(secureScreenShown)
         feeds[stream] = feed
         main.feed?.decoder.mayWait = false
     }
@@ -2119,7 +2192,11 @@ final class ViewerSession: NSObject, KeySink {
         stopCountdown()
         dismissPairingAlert()
         dismissPowerAlert()
-        if phase == .streaming { channel?.send(ClientMessage.releaseAll.encoded) }
+        // After a block the PC was told already.
+        if phase == .streaming, !secureScreenShown { channel?.send(ClientMessage.releaseAll.encoded) }
+        secure?.end()
+        (secure, secureWindow) = (nil, nil)
+        (hostState, appliedHostState) = (nil, nil)
         pads.restart(sending: nil)
         viewerPen = SessionPen()
         penDown = false
@@ -2294,6 +2371,7 @@ final class ViewerSession: NSObject, KeySink {
 
     private func send(_ m: ClientMessage) {
         guard phase == .streaming else { return }
+        if m.isInput, secureScreenShown { return }
         if let p = cloud?.permissions, !ManagedPermissions.viewerMaySend(m, p) { return }
         channel?.send(m.encoded)
     }
@@ -2304,7 +2382,8 @@ final class ViewerSession: NSObject, KeySink {
     }
 
     private func releaseAll() {
-        send(.releaseAll)
+        if !secureScreenShown { send(.releaseAll) }
+        secure?.forgetHeld()
         scroll.reset()
         keys.reset()
         inputGate.forgetHeld()
@@ -2317,7 +2396,7 @@ final class ViewerSession: NSObject, KeySink {
 
     func pen(_ p: PenState, onControls: Bool, in w: SessionWindow) -> Bool {
         guard phase == .streaming, panes.stream(of: w.pane) != nil else { return false }
-        let takes = pcInput.caps.contains(.pen) && inputGate.isOpen && !onControls && !menuOpen
+        let takes = pcInput.caps.contains(.pen) && inputReachesScreen && !onControls && !menuOpen && secure?.movedBy() != false
         let r = viewerPen.pen(p, in: w.pane, takes: takes, at: ProcessInfo.processInfo.systemUptime)
         sendPen(r.send)
         if viewerPen.held, penTimer == nil {
@@ -2355,7 +2434,7 @@ final class ViewerSession: NSObject, KeySink {
     }
 
     /// Controllers play on the other computer while the keyboard types there. Said again twice a second.
-    private func lookAtPads() { pads.focus(capturingKeys && inputGate.isOpen) }
+    private func lookAtPads() { pads.focus(capturingKeys && inputReachesScreen) }
 
     /// The keyboard is with one of its windows.
     var isKey: Bool { windows.contains { $0.window.isKeyWindow } }
@@ -2368,7 +2447,8 @@ final class ViewerSession: NSObject, KeySink {
             && (cloud?.permissions?.control ?? true)  // view-only managed session: keys stay on this Mac
     }
 
-    func sendKey(usage: UInt16, down: Bool) {
+    func sendKey(usage: UInt16, down: Bool, capsLetter: Bool, happened: TimeInterval?) {
+        if let secure, !secure.key(usage, down: down, capsLetter: capsLetter, happened: happened) { return }
         if usage == ViewerInput.numLockUsage, pcInput.caps.contains(.locks) {
             if inputGate.isOpen, pcInput.numLockKey(down: down) { syncLocks() }
             return
@@ -2377,17 +2457,17 @@ final class ViewerSession: NSObject, KeySink {
     }
 
     func capsLock(_ on: Bool) {
-        guard inputGate.isOpen else { return }
+        guard inputReachesScreen else { return }
         if let m = pcInput.locks(capsLock: on) {
             send(m)
         } else {  // an older Glide: a press switches it there too
-            sendKey(usage: 0x39, down: true)
-            sendKey(usage: 0x39, down: false)
+            sendKey(usage: 0x39, down: true, capsLetter: false, happened: nil)
+            sendKey(usage: 0x39, down: false, capsLetter: false, happened: nil)
         }
     }
 
     func mediaKey(usage: UInt16, down: Bool) -> Bool {
-        guard pcInput.caps.contains(.consumer), inputGate.isOpen else { return false }
+        guard pcInput.caps.contains(.consumer), inputReachesScreen else { return false }
         send(.keyExtra(.consumerKey(usage: usage, down: down)))
         return true
     }
@@ -2417,6 +2497,7 @@ final class ViewerSession: NSObject, KeySink {
     }
 
     func pointerMoved(x: Float, y: Float, in w: SessionWindow) {
+        if let secure, !secure.moved(x: x, y: y, in: w.video.videoRect) { return }
         if inputGate.isOpen, let stream = panes.stream(of: w.pane) { send(.mouseMove(x: x, y: y), stream: stream) }
     }
 
@@ -2437,12 +2518,12 @@ final class ViewerSession: NSObject, KeySink {
         guard !w.video.videoRect.contains(p) else { return false }
         let n = PointerMath.position(p, in: w.video.videoRect, scale: w.window.backingScaleFactor)
         guard let to = panes.position(from: w.pane, x: n.x, y: n.y) else { return false }
-        if inputGate.isOpen { send(.mouseMove(x: Float(to.x), y: Float(to.y)), stream: to.stream) }
+        if inputReachesScreen, secure?.movedBy() != false { send(.mouseMove(x: Float(to.x), y: Float(to.y)), stream: to.stream) }
         return true
     }
 
     func pointerMovedBy(dx: Double, dy: Double) {
-        guard inputGate.isOpen else { return }
+        guard inputGate.isOpen, secure?.movedBy() != false else { return }
         for m in pcInput.motion(dx: dx, dy: dy) { send(m) }
     }
 
@@ -2450,12 +2531,13 @@ final class ViewerSession: NSObject, KeySink {
         // Held-back Control/Option/Shift apply to the click (Shift-click, Ctrl-click); the filter
         // also tracks the button so modifiers pressed mid-drag reach the PC at once.
         keys.mouseButton(button, down: down)
+        if let secure, !secure.button(button, down: down) { return }
         if inputGate.button(button, down: down) { send(.mouseButton(button: button, down: down)) }
     }
 
     func scrolled(dx: Double, dy: Double, precise: Bool) {
         if capturingKeys { keys.flushModifiers() }
-        guard inputGate.isOpen else { return }
+        guard inputReachesScreen, secure?.movedBy() != false else { return }
         if let n = scroll.add(dx: dx, dy: dy, precise: precise) { send(pcInput.scroll(dx: n.dx, dy: n.dy, precise: precise)) }
     }
 
@@ -2578,4 +2660,78 @@ final class ViewerSession: NSObject, KeySink {
         onEnd = nil
         DispatchQueue.main.async { end?() }
     }
+}
+
+// MARK: Administrator prompts and lock screen (PROTOCOL.md §10)
+
+extension ViewerSession: SecureSessionOwner {
+    func secureSend(_ m: SecureOuter) {
+        guard phase == .streaming else { return }
+        channel?.send(m.encoded)
+    }
+
+    /// For every display: while the PC shows a secure screen, none of its ordinary pictures may be used (§10.5).
+    private func setBlocked(_ on: Bool) {
+        for w in [main] + sides.values { w.feed?.gate.setBlocked(on) }
+    }
+
+    /// The pictures that were there may be false ones too.
+    private func clearPictures() {
+        for w in [main] + sides.values {
+            w.video.active = false
+            w.video.endStream(keepLastFrame: false)
+        }
+    }
+
+    func secureBlocked() {
+        setBlocked(true)
+        channel?.send(ClientMessage.releaseAll.encoded)
+        scroll.reset()
+        inputGate.forgetHeld()
+        viewerPen.release()
+        penDown = false
+        clearPictures()
+        lookAtPads()
+        applyOverlay()
+    }
+
+    func secureUnblocked() {
+        clipSync?.look()  // what was copied until now stays here
+        setBlocked(false)
+        for w in [main] + sides.values {
+            guard let feed = w.feed, let cfg = w.config else { continue }
+            feed.decoder.reset(cfg)
+            requestKeyframe(for: w)
+        }
+        lookAtPads()
+        applyOverlay()
+        syncLocks()
+    }
+
+    func secureRelease(_ usage: UInt16) { channel?.send(ClientMessage.key(usage: usage, down: false).encoded) }
+
+    func secureChanged() {
+        guard phase == .streaming else { return }
+        if let state = hostState, let secure {
+            let s = secure.sees(state)
+            if s != appliedHostState { hostScreenChanged(s) }
+        }
+        overlay.secureScreen(secure?.card)
+        applyOverlay()
+        updateTitle()
+    }
+
+    /// The window with the protected picture was closed, or the main one is back.
+    private func placeSecureView() {
+        guard let secure, phase == .streaming, let w = windows.first, w !== secureWindow else { return }
+        secureWindow = w
+        secure.move(over: w.video)
+    }
+
+    /// A click on the status card.
+    func cardClicked() { secure?.showSignIn() }
+
+    func secureClickToCapture() -> Bool { clickToCapture() }
+    func securePointerSeen(at p: NSPoint?, dragging: Bool) -> Bool { secureWindow?.pointerSeen(at: p, dragging: dragging) ?? false }
+    func secureIsOverControls(_ p: NSPoint) -> Bool { secureWindow?.isOverControls(p) ?? false }
 }

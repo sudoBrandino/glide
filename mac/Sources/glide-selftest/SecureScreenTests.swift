@@ -17,10 +17,19 @@ func secureScreenTests(vectors path: String) {
     secureInputGateTests()
     secureSessionTests()
     securePairingTests()
+    secureLateTests()
+    secureShownTests()
     // What the viewer really sends.
-    if case let .hello(_, caps, _, _, _, _, _) = ViewerHello.message(viewW: 1920, viewH: 1080, maxFps: 60, name: "test", clipboard: true, files: true, udp: true) {
-        check(!SecureScreensRelease.offered && caps.rawValue & (1 << 23) == 0, "secure screens: not offered in this build")
-    } else { check(false, "secure screens: the viewer's hello") }
+    func offers(managed: Bool) -> Bool? {
+        guard case let .hello(_, caps, _, _, _, _, _) = ViewerHello.message(viewW: 1920, viewH: 1080, maxFps: 60, name: "test", clipboard: true, files: true, udp: true, managed: managed) else { return nil }
+        return caps.rawValue & (1 << 23) != 0
+    }
+    #if GLIDE_SECURE_SCREENS
+    check(offers(managed: false) == true, "secure screens: offered in a build for tests")
+    #else
+    check(!SecureScreensRelease.offered && offers(managed: false) == false, "secure screens: not offered in this build")
+    #endif
+    check(offers(managed: true) == false, "secure screens: never in a managed session")
 }
 
 // MARK: - Outer messages
@@ -392,6 +401,99 @@ private func secureInputGateTests() {
           && g.button(0, down: false, at: at(0, 0), now: 80.3) == .normal, "secure gate: the next one does")
     check(g.key(4, down: true, now: 80.4) == .drop && g.key(4, down: false, now: 80.5) == .drop && g.key(4, down: true, now: 81.5) == .normal
           && g.key(4, down: false, now: 81.6) == .normal, "secure gate: keys wait on the desktop too")
+}
+
+// MARK: - Events that this app gets to late
+
+private func secureLateTests() {
+    // Typed during the pause, while this app was busy for two seconds.
+    var g = SecureInputGate()
+    g.set(.secure(prompt: 5), now: 10)
+    g.tick(12, down: false)
+    check(g.isOpen(12), "secure late: the pause is over")
+    check(g.key(4, down: true, now: 10.5) == .drop && g.heldBack && g.key(4, down: false, now: 10.6) == .drop, "secure late: a key from the pause doesn't count afterwards")
+    check(g.key(4, down: true, now: 11.4) == .drop && g.key(4, down: false, now: 11.5) == .drop, "secure late: and starts it again")
+    check(g.key(4, down: true, now: 12.6) == .secure(prompt: 5, .keyPress(usage: 4, modifiers: [])), "secure late: a second after the last one")
+    _ = g.key(4, down: false, now: 12.7)
+    check(g.key(5, down: true, now: 12.65) != .drop, "secure late: events in another order than their times")
+
+    // Enter for the desktop, which arrives when a prompt is up and open already.
+    let r = Rig.atDesktop()
+    let before = r.now
+    r.prompt(5); r.pass(1.5)
+    _ = r.broker!.take()
+    check(!r.s.key(0x28, down: true, happened: before, now: r.now) && !r.s.key(0x28, down: false, happened: before + 0.05, now: r.now), "secure late: not for the normal session")
+    r.pump()
+    check(r.arrived().isEmpty, "secure late: Enter for something else never answers a prompt")
+    // A time from the future is now.
+    r.pass(1.1)
+    _ = r.s.key(0x1C, down: true, happened: r.now + 100, now: r.now); r.pump()
+    check(r.arrived() == [.keyPress(usage: 0x1C, modifiers: [])], "secure late: a time that hasn't come yet")
+    _ = r.s.key(0x1C, down: false, now: r.now)
+    r.pass(1.1); r.type(0x1D)
+    check(r.arrived() == [.keyPress(usage: 0x1D, modifiers: [])], "secure late: and it changes nothing for later ones")
+}
+
+// MARK: - What the window shows
+
+private func secureShownTests() {
+    let claimed = HostScreenState(screen: .lock, access: [.shown, .input])
+    // The ordinary Glide's word about the screen.
+    var r = Rig.atDesktop()
+    check(r.s.sees(claimed, r.now) == .desktop, "secure shown: with a stored key the ordinary Glide's word doesn't count")
+    r.reachable = false
+    r.s.closed(r.conn, now: r.now); r.pass(6)
+    check(r.s.sees(claimed, r.now) == .desktop, "secure shown: nor while the connection is missing")
+    r.s.continueWithout(now: r.now); r.pump()
+    check(r.s.sees(claimed, r.now) == HostScreenState(screen: .lock, access: []) && r.s.sees(.desktop, r.now) == .desktop, "secure shown: after Continue it can only take away")
+    r.s.forget(now: r.now); r.pump()
+    check(r.s.sees(claimed, r.now) == claimed, "secure shown: without a set-up it's as before")
+
+    // A screen without its picture.
+    r = .atDesktop()
+    let lock = SecureScreen(prompt: 5, kind: .lock, access: .control)
+    r.say(.screen(lock))
+    check(r.s.shows(r.now) == .screen(lock) && SecureScreensText.card(r.s.shows(r.now), pc: "desk") == nil, "secure shown: the first moment")
+    r.pass(2.1)
+    check(r.s.shows(r.now) == .waiting(lock) && SecureScreensText.card(r.s.shows(r.now), pc: "desk")?.detail.contains("someone may be typing") == true, "secure shown: then why there is no picture")
+    r.prompt(5, .lock)
+    check(r.s.shows(r.now) == .screen(lock), "secure shown: until it comes")
+
+    // The card in the window.
+    typealias T = SecureScreensText
+    var o = ViewerSessionOverlay()
+    let missing = T.card(.missing(.reconnecting, button: true), pc: "desk")
+    o.secureScreen(missing)
+    check(o.card == .hidden, "secure shown: no card without a stream")
+    o.streamStarted()
+    o.secureScreen(missing)
+    check(o.card.actions == [.continueWithout] && o.card.detail.contains(T.warning) && o.dimsStoppedPicture, "secure shown: the card with its button and warning")
+    check(SessionCardAction.continueWithout.keyEquivalent.isEmpty && !SessionCardAction.continueWithout.isPrimary, "secure shown: no key presses that button")
+    o.secureScreen(T.card(.missing(.reconnecting, button: false), pc: "desk"))
+    check(o.card.isVisible && o.card.actions.isEmpty, "secure shown: the card without it")
+    o.secureScreen(nil)
+    check(o.card == .hidden, "secure shown: gone")
+    o.hostScreenChanged(HostScreenState(screen: .lock, access: []))
+    let ordinary = o.card
+    o.secureScreen(nil)
+    check(o.card == ordinary && o.card.isVisible, "secure shown: the ordinary message stays")
+
+    // The menu.
+    var m = SessionMenuState(computer: "desk", streaming: true)
+    func inMenu() -> Bool { SessionMenu.build(m).contains { if case let .command(c, _, _, _) = $0 { return c == .secureScreens } else { return false } } }
+    check(!inMenu(), "secure shown: nothing in the menu for a PC that doesn't offer it")
+    m.secureScreens = false
+    check(inMenu(), "secure shown: in the menu")
+    m.control = false
+    check(!inMenu(), "secure shown: not for somebody who only watches")
+
+    // What stays here while the session is blocked.
+    // Chosen in Glide's menu, not typed.
+    check(!ClientMessage.powerCommand(action: 1).isInput && !ClientMessage.privacySwitch(on: 1).isInput, "secure screens: power and the privacy screen aren't input")
+    check(!ClientMessage.releaseAll.isInput && ClientMessage.key(usage: 4, down: true).isInput && ClientMessage.mouseMove(x: 0, y: 0).isInput, "secure shown: ReleaseAll isn't input")
+    check(SecureScreensText.windowTitle("🔒 PC 🔐🔓", protected: false) == " PC " && SecureScreensText.windowTitle("🔒 PC", protected: true) == "🔒  PC" && SecureScreensText.windowTitle("Büro 🖥", protected: false) == "Büro 🖥", "secure shown: only Glide puts a lock into a title")
+    let other = { (m: ClientMessage) in ClientMessage.stream(.data(stream: 1, inner: m.encoded)) }
+    check(other(.mouseMove(x: 0, y: 0)).isInput && !other(.requestKeyframe).isInput && !ClientMessage.stream(.focus(stream: 1)).isInput, "secure shown: input for another display is input")
 }
 
 // MARK: - The session

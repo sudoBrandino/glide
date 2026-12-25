@@ -10,6 +10,9 @@ public enum SecureScreensRelease {
     #else
     public static let offered = false
     #endif
+
+    /// What a session tells the PC. Never in a managed session (§10.1).
+    public static func offers(managed: Bool) -> Bool { offered && !managed }
 }
 
 /// Failed pairings with one PC's broker (docs/PROTOCOL.md §10.3 rule 5). Kept with the PC's normal
@@ -110,6 +113,9 @@ public final class SecureScreens {
         case normal(continued: Bool)
         case desktop
         case screen(SecureScreen)
+        /// This viewer may use the screen, but the PC sends no picture of it yet. It does that while somebody may
+        /// be typing there, or while the field isn't empty.
+        case waiting(SecureScreen)
         /// `button`: offer *Continue without it*.
         case missing(Missing, button: Bool)
         /// A gap that is still too short to show.
@@ -121,6 +127,8 @@ public final class SecureScreens {
     static let waits: [TimeInterval] = [0, 1, 2, 5]
     static let laterWaits: TimeInterval = 10
     static let lasted: TimeInterval = 60
+    /// So long without the first picture of a screen until the viewer says why.
+    static let noPicture: TimeInterval = 2
     /// The PC takes `ShowSignIn` only this often.
     static let signInAgain: TimeInterval = 2
     /// The PC refuses input with a challenge that it sent longer ago than this.
@@ -135,11 +143,15 @@ public final class SecureScreens {
     private var out: [Out] = []
     /// The PC sent `SecureCaps` with a version that this viewer knows.
     private var offered = false
+    /// Whether this PC can be set up.
+    public var isOffered: Bool { offered }
     /// The hint in `SecureCaps`: the set-up window is open.
     public private(set) var windowOpen = false
     private var otherVersion = false
     private var link: SecureLink?
     private var conn: UInt32 = 0
+    /// The inner connection that there is now.
+    public var connection: UInt32? { link == nil ? nil : conn }
     private var runningSince: TimeInterval = 0
     private var attempts = 0
     private var retryAt: TimeInterval?
@@ -154,11 +166,15 @@ public final class SecureScreens {
     public private(set) var gate = SecureInputGate()
     /// The newest one, and when it arrived.
     private var challenge: (Data, at: TimeInterval)?
+    /// When the bytes that are being read arrived.
+    private var arrived: TimeInterval = 0
     private var hasVideo = false
     /// A keyframe of the current prompt has arrived.
     private var hasKeyframe = false
     /// The current prompt's picture is on screen.
     private var drawn = false
+    /// When the current prompt came up.
+    private var promptSince: TimeInterval = 0
     /// The PC dropped input: the number that it waits for.
     private var dropped: UInt32?
     private var tooOld = 0
@@ -201,8 +217,10 @@ public final class SecureScreens {
         out.append(.changed)
     }
 
-    public func data(_ c: UInt32, _ bytes: Data, now: TimeInterval) {
+    /// `arrived`: when this computer got them, if that was earlier.
+    public func data(_ c: UInt32, _ bytes: Data, arrived: TimeInterval? = nil, now: TimeInterval) {
         guard c == conn, let link else { return }
+        self.arrived = min(arrived ?? now, now)
         do {
             for e in try link.receive(bytes, now: now) { event(e, now) }
         } catch let f as SecureLink.Failed {
@@ -320,29 +338,31 @@ public final class SecureScreens {
 
     // MARK: Input
 
-    /// Whether to send this in the normal session. Input for a secure screen is sent here.
-    public func key(_ usage: UInt16, down: Bool, capsLetter: Bool = false, now: TimeInterval) -> Bool {
+    /// Whether to send this in the normal session. Input for a secure screen is sent here. `happened`, here and
+    /// below: the time of the event, if this app got to it only later. The pause goes by that. Everything else
+    /// goes by `now`: an old event must not make a challenge look newer.
+    public func key(_ usage: UInt16, down: Bool, capsLetter: Bool = false, happened: TimeInterval? = nil, now: TimeInterval) -> Bool {
         // Not a key that is still held from before the clock.
         if down, !(0xE0 ... 0xE7).contains(usage), !gate.isDown(usage) { showSignIn(now: now) }
-        return route(now) { $0.key(usage, down: down, capsLetter: capsLetter, now: now) }
+        return route(happened, now) { $0.key(usage, down: down, capsLetter: capsLetter, now: $1) }
     }
 
-    public func button(_ b: UInt8, down: Bool, at p: SecureInputGate.Point, now: TimeInterval) -> Bool {
+    public func button(_ b: UInt8, down: Bool, at p: SecureInputGate.Point, happened: TimeInterval? = nil, now: TimeInterval) -> Bool {
         if down { showSignIn(now: now) }
-        return route(now) { $0.button(b, down: down, at: p, now: now) }
+        return route(happened, now) { $0.button(b, down: down, at: p, now: $1) }
     }
 
-    public func moved(to p: SecureInputGate.Point, now: TimeInterval) -> Bool {
-        route(now) { $0.moved(to: p, now: now) }
+    public func moved(to p: SecureInputGate.Point, happened: TimeInterval? = nil, now: TimeInterval) -> Bool {
+        route(happened, now) { $0.moved(to: p, now: $1) }
     }
 
-    public func wheel(_ dy: Double, at p: SecureInputGate.Point, now: TimeInterval) -> Bool {
-        route(now) { $0.wheel(dy, at: p, now: now) }
+    public func wheel(_ dy: Double, at p: SecureInputGate.Point, happened: TimeInterval? = nil, now: TimeInterval) -> Bool {
+        route(happened, now) { $0.wheel(dy, at: p, now: $1) }
     }
 
     public func secureAttention(now: TimeInterval) {
         guard screen?.kind == .lock else { return }
-        _ = route(now) { $0.secureAttention(now) }
+        _ = route(nil, now) { $0.secureAttention($1) }
     }
 
     /// The PC shows the clock of its lock screen, and the person wants the sign-in field: any new key press
@@ -357,12 +377,13 @@ public final class SecureScreens {
     /// The window lost the keyboard and the mouse.
     public func forgetHeld(now: TimeInterval) { gate.forgetHeld(now) }
 
-    private func route(_ now: TimeInterval, _ f: (inout SecureInputGate) -> SecureInputGate.Route) -> Bool {
+    private func route(_ happened: TimeInterval?, _ now: TimeInterval, _ f: (inout SecureInputGate, TimeInterval) -> SecureInputGate.Route) -> Bool {
         guard storedKey != nil, !continued else { return true }
-        sayDropSeen(now)
+        let event = min(happened ?? now, now)
+        sayDropSeen(event)
         let held = gate.heldBack
         defer { if held != gate.heldBack { out.append(.changed) } }
-        switch f(&gate) {
+        switch f(&gate, event) {
         case .drop: return false
         case .normal: return !blocked
         case let .secure(prompt, input):
@@ -408,12 +429,25 @@ public final class SecureScreens {
 
     public func shows(_ now: TimeInterval) -> Shows {
         guard storedKey != nil, !continued else { return .normal(continued: storedKey != nil && continued) }
-        if let screen, link?.isRunning == true { return screen.kind == .desktop ? .desktop : .screen(screen) }
+        if let screen, link?.isRunning == true {
+            if screen.kind == .desktop { return .desktop }
+            return screen.access != .none && !drawn && now - promptSince >= Self.noPicture ? .waiting(screen) : .screen(screen)
+        }
         if let halted { return .missing(halted, button: true) }
         let gap = now - gapSince
         if gap < Self.quietGap { return .shortGap }
         let why: Missing = otherVersion ? .versions : offered ? .reconnecting : .notOffered
         return .missing(why, button: gap >= Self.longGap)
+    }
+
+    /// What the PC's `HostState` (§3.7) means here. With a stored key it doesn't count, because the ordinary
+    /// Glide there says it. After *Continue without it* it may only take something away.
+    public func sees(_ state: HostScreenState, _ now: TimeInterval) -> HostScreenState {
+        switch shows(now) {
+        case .normal(continued: false): return state.effective
+        case .normal(continued: true): return state.screen == .desktop ? .desktop : HostScreenState(screen: state.screen, access: [])
+        default: return .desktop
+        }
     }
 
     // MARK: Inside
@@ -454,12 +488,12 @@ public final class SecureScreens {
     private func message(_ m: SecureFromBroker, _ now: TimeInterval) {
         switch m {
         case let .challenge(c):
-            challenge = (c, now)
+            challenge = (c, arrived)
             send(.alive(c))
         case let .screen(s):
             if s.prompt != screen?.prompt || s.kind != screen?.kind {
                 if screen.map({ $0.prompt != 0 }) ?? false, s.prompt != screen?.prompt { out.append(.clearPicture) }
-                if s.prompt != screen?.prompt { (hasKeyframe, drawn, tooOld, inputLost, waitUntil) = (false, false, 0, false, nil) }
+                if s.prompt != screen?.prompt { (hasKeyframe, drawn, promptSince, tooOld, inputLost, waitUntil) = (false, false, now, 0, false, nil) }
                 if s.kind != .desktop { couldNotLock = false }
             }
             screen = s
