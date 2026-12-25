@@ -730,6 +730,9 @@ final class Session: @unchecked Sendable {
                 if let copied = f.copied { clipboard?.onFiles = { urls in if let urls { copied.announce(urls) } else { copied.withdraw() } } }
                 HostStatus.shared.setFileProgress(sessionId: id) { f.progress }
                 HostStatus.shared.files(id: id, filesSend)
+            } else if let k = viewerKey {
+                // Nor does anything go on that was allowed before.
+                SessionFiles.kept.forget(FilePeer(key: k, user: grant?.user.id))
             }
             if caps.contains(.securityKeys) {
                 securityKeys = SessionSecurityKeys(sessionId: id, queue: channel.queue) { [weak self] m in self?.send(.securityKey(m)) }

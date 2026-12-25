@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 /// How long a transfer waits for the connection to come back.
 pub const KEEP_FOR: Duration = Duration::from_secs(30 * 60);
 
+/// How often it is asked whether the other side may still come back.
+const STILL_ALLOWED: Duration = Duration::from_secs(1);
+
 /// What a transfer that waits for the connection says.
 pub const PAUSED: &str = "File transfer paused: connection lost. It goes on when the connection is back";
 
@@ -50,6 +53,9 @@ struct Finished {
 /// Most finished transfers remembered.
 const FINISHED_MAX: usize = 16;
 
+/// May this other side still connect here?
+type AllowedFn = Arc<dyn Fn(&Who) -> bool + Send + Sync>;
+
 #[derive(Default)]
 struct Store {
     out: Vec<KeptOut>,
@@ -59,6 +65,7 @@ struct Store {
     last_id: u32,
     /// A thread waits for the time to run out.
     waiting: bool,
+    allowed: Option<AllowedFn>,
 }
 
 /// Shared by all sessions of a host, one after the other; a viewer has its own.
@@ -81,6 +88,11 @@ impl Kept {
 
     pub(super) fn deadline(&self) -> Instant {
         Instant::now() + self.keep_for
+    }
+
+    /// What is kept for somebody that `allowed` says no to ends within about a second. Set before anything is kept.
+    pub fn only_for(&self, allowed: impl Fn(&Who) -> bool + Send + Sync + 'static) {
+        self.inner.0.lock().unwrap().allowed = Some(Arc::new(allowed));
     }
 
     /// A number for the host's next transfer, without bit 31. Unique across sessions, so that a kept transfer
@@ -164,13 +176,7 @@ impl Kept {
     /// Ends what is kept for `who` (None = for everybody): half files are deleted. Returns the ids. Nobody
     /// is told.
     pub fn forget(&self, who: Option<&Who>) -> Vec<u32> {
-        let of = |w: &Who| who.is_none_or(|x| x == w);
-        let mut s = self.inner.0.lock().unwrap();
-        let out: Vec<_> = s.out.extract_if(.., |o| of(&o.who)).collect();
-        let inc: Vec<_> = s.inc.extract_if(.., |o| of(&o.who)).collect();
-        self.inner.1.notify_all();
-        drop(s); // deleting can take a moment
-        out.iter().map(|o| o.og.id).chain(inc.iter().map(|i| i.inc.id)).collect()
+        forget(&self.inner, who)
     }
 
     /// Sees to it that what is in `s` ends in time.
@@ -185,7 +191,17 @@ impl Kept {
     }
 }
 
-/// Ends what waited too long, until nothing is left.
+fn forget(inner: &(Mutex<Store>, Condvar), who: Option<&Who>) -> Vec<u32> {
+    let of = |w: &Who| who.is_none_or(|x| x == w);
+    let mut s = inner.0.lock().unwrap();
+    let out: Vec<_> = s.out.extract_if(.., |o| of(&o.who)).collect();
+    let inc: Vec<_> = s.inc.extract_if(.., |o| of(&o.who)).collect();
+    inner.1.notify_all();
+    drop(s); // deleting can take a moment
+    out.iter().map(|o| o.og.id).chain(inc.iter().map(|i| i.inc.id)).collect()
+}
+
+/// Ends what waited too long, or for somebody who may not come back, until nothing is left.
 fn run_out(inner: &(Mutex<Store>, Condvar)) {
     let mut s = inner.0.lock().unwrap();
     loop {
@@ -203,7 +219,19 @@ fn run_out(inner: &(Mutex<Store>, Condvar)) {
             s.waiting = false;
             return;
         };
-        s = inner.1.wait_timeout(s, next - now).unwrap().0;
+        let Some(allowed) = s.allowed.clone() else {
+            s = inner.1.wait_timeout(s, next - now).unwrap().0;
+            continue;
+        };
+        let whose: Vec<Who> = s.out.iter().map(|o| o.who.clone()).chain(s.inc.iter().map(|i| i.who.clone())).collect();
+        drop(s); // the answer can take a moment
+        for w in whose.iter().filter(|w| !allowed(w)) {
+            for id in forget(inner, Some(w)) {
+                eprintln!("files: transfer {id:#x} doesn't go on: that computer isn't paired any more");
+            }
+        }
+        s = inner.0.lock().unwrap();
+        s = inner.1.wait_timeout(s, STILL_ALLOWED.min(next - now)).unwrap().0;
     }
 }
 

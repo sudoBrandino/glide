@@ -1619,10 +1619,11 @@ both connections. Only the viewer asks. Without the bit it never sends `0x7E`, a
    file. Both keep it in memory only (quitting ends it), for at most **30 minutes**, and only for the same
    identity key of the other side; in a managed session also only for the same user.
 2. **What ends it.** Cancelling, disconnecting on purpose (either side), a pairing or permission that is
-   gone, and the 30 minutes. For the host also a new `FileOffer` from that viewer: the viewer sends
-   `FileResume` before any new offer. The receiver then deletes the partial file. A connection
-   that a newer one of the same viewer replaces was lost, not ended on purpose. A side that can't tell
-   whether the other one left on purpose takes it for lost.
+   gone, and the 30 minutes. A pairing that is removed ends it at once, also while nobody is connected.
+   For the host also a new `FileOffer` from that viewer: the viewer sends `FileResume` before any new
+   offer. The receiver then deletes the partial file. A connection that a newer one of the same viewer
+   replaces was lost, not ended on purpose. A side that can't tell whether the other one left on purpose
+   takes it for lost.
 3. **Asking.** Once it has the new connection's `FileCaps`, the viewer sends `FileResume` for each
    transfer it kept (at most one in each direction). For one it receives, `file_index` and `offset` are its
    position; for one it sends they are 0. An `offset` equal to the file's size is fine: only its `FileEnd`
@@ -1636,6 +1637,8 @@ both connections. Only the viewer asks. Without the bit it never sends `0x7E`, a
      host that is locked answers this for files that were copied on it: going on is a new request, and
      a locked host sends none of them (§6.7). A host may also answer it while it still sends something
      else, or while it is putting the last connection away.
+   - Status 1: files aren't allowed in that direction any more. Going on is a new request, so the host
+     goes by the settings and permissions of now.
    - Any other status (11 if it isn't kept, for example after a restart): the transfer is over on both sides.
    - A position that doesn't fit the offer, or that is beyond what was sent, ends the transfer: the host
      answers with status 9, the viewer sends `FileCancel` (reason 9).

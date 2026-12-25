@@ -72,9 +72,10 @@ import Testing
         func names(_ at: String) -> [String] { ((try? FileManager.default.contentsOfDirectory(atPath: url(at).path)) ?? []).sorted() }
         func halfFiles(_ at: String) -> Int { names("\(at)/\(FileIncoming.stagingName)").count }
 
-        func connect(_ cut: Break, caps: UInt32 = FilesGoOnTests.caps, to: FilePeer = FilesGoOnTests.host) -> Session {
-            let h = FileTransferEngine(config: .init(downloadDir: url("host"), hostRole: true, mark: { _ in }, kept: hosts))
+        func connect(_ cut: Break, caps: UInt32 = FilesGoOnTests.caps, to: FilePeer = FilesGoOnTests.host, hostFiles: Bool = true) -> Session {
+            let h = FileTransferEngine(config: .init(downloadDir: url("host"), receive: hostFiles, hostRole: true, mark: { _ in }, kept: hosts))
             h.peerLimits = FileLimits(maxTotalBytes: .max, maxFiles: .max)
+            h.config.send = hostFiles
             h.withheldCopied = { [isLocked] in isLocked.now ? FilesGoOnTests.locked : nil }
             h.onEvent = { [hostSaid] e in hostSaid.with { $0.append(e) } }
             h.identify(FilesGoOnTests.viewer)
@@ -217,6 +218,36 @@ import Testing
         try await r.done(false)
         try await Self.eventually("everything is there") { r.arrived("viewer") }
         await r.hangUp(s, lost: false)
+    }
+
+    /// Going on is a new request, so what is allowed now counts.
+    @Test(arguments: [true, false]) func whatWasTurnedOffMeanwhileDoesNotGoOn(toHost: Bool) async throws {
+        let r = try Rig()
+        var s = r.connect(.after(2_000_000))
+        r.send(s, toHost)
+        try await r.lose(s)
+        s = r.connect(.never, hostFiles: false)
+        try await r.over()
+        try await Self.eventually("nothing is kept") { r.halfFiles("viewer") + r.halfFiles("host") == 0 && r.hosts.isEmpty }
+        #expect(s.data.now == 0)
+        // Nor when it is on again.
+        await r.hangUp(s, lost: true)
+        s = r.connect(.never)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        #expect(s.data.now == 0)
+        await r.hangUp(s, lost: false)
+    }
+
+    /// `Server.endSessions(of:)`, when a pairing is removed.
+    @Test func anUnpairedComputerLeavesNoHalfFile() async throws {
+        let r = try Rig()
+        let s = r.connect(.after(2_000_000))
+        r.send(s, true)
+        try await r.lose(s)
+        r.hosts.forget(FilePeer(key: Data(repeating: 8, count: 32)))
+        #expect(r.halfFiles("host") == 1, "somebody else's pairing")
+        r.hosts.forget(Self.viewer)
+        #expect(r.halfFiles("host") == 0 && r.hosts.isEmpty)
     }
 
     /// The host was started again, or is an older one now, or nobody comes back.

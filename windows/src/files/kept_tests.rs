@@ -80,13 +80,19 @@ impl Rig {
     }
 
     fn connect_as(&self, cut: Break, caps: u32, host_is: Who) -> Session {
+        self.connect_with(cut, caps, host_is, true)
+    }
+
+    /// `on`: the host sends and receives files.
+    fn connect_with(&self, cut: Break, caps: u32, host_is: Who, on: bool) -> Session {
         let tx = self.host_said.0.clone();
-        let host = Service::start_with(config(&self.dir.join("host"), true), self.kept.clone(), move |n| drop(tx.send(n)));
+        let cfg = ServiceConfig { receive: on, ..config(&self.dir.join("host"), true) };
+        let host = Service::start_with(cfg, self.kept.clone(), move |n| drop(tx.send(n)));
         let locked = self.locked.clone();
         host.set_locked(Arc::new(move || locked.load(Ordering::SeqCst)));
         let line = Arc::new(Line::default());
         host.connected_to(wire(&line, cut, self.viewer.clone(), true), None, Some(VIEWER));
-        host.set_peer_caps(FILE_CAPS_RECEIVE, Limits::default());
+        host.set_peer_caps(if on { FILE_CAPS_RECEIVE } else { 0 }, Limits::default());
         self.viewer.connected_to(wire(&line, cut, host.clone(), false), None, Some(host_is));
         self.viewer.on_message(FileMsg::Caps { flags: caps, max_total_bytes: 8 << 30, max_files: 10_000 });
         Session { host, line }
@@ -307,6 +313,45 @@ fn a_locked_host_keeps_its_files_until_it_is_unlocked() {
     r.done(false);
     eventually("everything is there", || r.arrived("viewer"));
     r.hang_up(s, false);
+}
+
+/// Going on is a new request, so what is allowed now counts.
+#[test]
+fn what_was_turned_off_meanwhile_does_not_go_on() {
+    for to_host in [true, false] {
+        let r = Rig::new(&format!("off-{to_host}"));
+        let s = r.connect(Break::After(2_000_000));
+        r.send(&s, to_host);
+        r.lose(s);
+        let s = r.connect_with(Break::Never, CAPS, HOST, false);
+        r.says("it is over", |n| *n == Notice::Failed(LOST.into()));
+        eventually("nothing is kept", || r.half_files("viewer") + r.half_files("host") == 0 && !r.kept.any() && !r.viewer.busy());
+        assert_eq!(s.line.data.load(Ordering::SeqCst), 0);
+        // Nor when it is on again.
+        r.hang_up(s, true);
+        let s = r.connect(Break::Never);
+        std::thread::sleep(ASK_AGAIN * 3);
+        assert_eq!(s.line.data.load(Ordering::SeqCst), 0);
+        r.hang_up(s, false);
+    }
+}
+
+#[test]
+fn an_unpaired_computer_leaves_no_half_file() {
+    for to_host in [true, false] {
+        let r = Rig::new(&format!("unpaired-{to_host}"));
+        let paired = Arc::new(AtomicBool::new(true));
+        let p = paired.clone();
+        r.kept.only_for(move |w| *w != VIEWER || p.load(Ordering::SeqCst));
+        let s = r.connect(Break::After(2_000_000));
+        r.send(&s, to_host);
+        r.lose(s);
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(r.kept.any(), "a paired one may come back");
+        assert_eq!(r.half_files("host"), to_host as usize);
+        paired.store(false, Ordering::SeqCst);
+        eventually("nothing is kept for it", || !r.kept.any() && r.half_files("host") == 0);
+    }
 }
 
 #[test]

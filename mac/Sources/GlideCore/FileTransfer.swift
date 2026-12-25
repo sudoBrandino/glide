@@ -598,6 +598,8 @@ public final class FileTransferEngine: @unchecked Sendable {
         public var downloadDir: URL
         public var limits: FileLimits
         public var receive: Bool
+        /// Files may go to the other side. (Whoever calls `sendItems` asks for itself.)
+        public var send = true
         /// Our transfer ids get bit 31 (the host).
         public var hostRole: Bool
         /// Quarantine hook (tests); nil: `Quarantine` (files through their descriptor).
@@ -1042,7 +1044,12 @@ public final class FileTransferEngine: @unchecked Sendable {
             guard let k = kept.takeOut(who, where: { $0.id == id && $0.offer.fingerprint == offer }) else {
                 return answer(kept.others(who) ? FileStatus.later : FileStatus.nothing, "", 0, 0)
             }
-            // Going on is a new request: a locked Mac keeps what was copied on it.
+            // Going on is a new request, so what is allowed now counts.
+            guard config.send else {
+                answer(FileStatus.declined, "", 0, 0)
+                return kept.over(k)
+            }
+            // A locked Mac keeps what was copied on it.
             if k.copied, let why = withheldCopied.map({ $0() }) ?? "" {
                 kept.put(k, epoch: kept.epoch)
                 return answer(FileStatus.later, why, 0, 0)

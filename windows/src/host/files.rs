@@ -144,6 +144,8 @@ impl SessionFiles {
         let to_viewer = dir.to_viewer() && clip.enabled;
         let flags = if receive { FILE_CAPS_RECEIVE } else { 0 } | if to_viewer { FILE_CAPS_SEND } else { 0 };
         if s.caps & CAP_FILES == 0 || !o.enabled || flags == 0 {
+            // Nor does anything go on that was allowed before.
+            kept.forget(Some(&s.who));
             return None;
         }
         let tx = tx.clone();

@@ -2052,7 +2052,7 @@ fn out_worker(sh: &Arc<Shared>) {
     loop {
         // Wait for work: connected, caps known, queue non-empty. None = ask the host about the kept
         // transfer, before anything new is offered.
-        let (work, line, peer_limits, can_go_on) = {
+        let (work, line, peer_limits, can_go_on, may_send) = {
             let mut st = sh.st.lock().unwrap();
             loop {
                 if st.stopped {
@@ -2061,21 +2061,22 @@ fn out_worker(sh: &Arc<Shared>) {
                 let mut again = None;
                 if let Some(Peer { send, session, caps: Some((_, l)), who }) = st.peer.as_ref() {
                     let line = Line { send: send.clone(), session: session.clone(), who: who.clone(), gen: st.gen };
-                    let (l, can) = (*l, st.peer.as_ref().unwrap().can(FILE_CAPS_RESUME | FILE_CAPS_RECEIVE));
+                    let peer = st.peer.as_ref().unwrap();
+                    let (l, can, may) = (*l, peer.can(FILE_CAPS_RESUME | FILE_CAPS_RECEIVE), peer.can(FILE_CAPS_RECEIVE));
                     let waits = !host_role && who.as_ref().is_some_and(|w| sh.kept.has_out(w));
                     let now = Instant::now();
                     match st.ask_out {
                         Some(t) if waits && t <= now => {
                             st.ask_out = None;
                             st.out_cancel = false;
-                            break (None, line, l, can);
+                            break (None, line, l, can, may);
                         }
                         Some(t) if waits => again = Some(t - now),
                         _ if waits => {}
                         _ => {
                             if let Some(next) = st.queue.pop_front() {
                                 st.out_cancel = false;
-                                break (Some(next), line, l, can);
+                                break (Some(next), line, l, can, may);
                             }
                         }
                     }
@@ -2090,7 +2091,7 @@ fn out_worker(sh: &Arc<Shared>) {
         };
         match work {
             Some(Work::Send(paths, locked)) => send_new(sh, line, paths, locked, peer_limits),
-            Some(Work::GoOn { id, offer, index, offset }) => go_on_as_asked(sh, line, id, offer, index, offset),
+            Some(Work::GoOn { id, offer, index, offset }) => go_on_as_asked(sh, line, may_send, id, offer, index, offset),
             None => {
                 let Some(k) = line.who.as_ref().and_then(|w| sh.kept.take_out(w, |_| true)) else { continue };
                 if !can_go_on {
@@ -2139,8 +2140,9 @@ fn send_new(sh: &Arc<Shared>, line: Line, paths: Vec<PathBuf>, locked: Option<Lo
     }
 }
 
-/// Host: the viewer is back and wants transfer `id` to go on (§6.9).
-fn go_on_as_asked(sh: &Arc<Shared>, line: Line, id: u32, offer: [u8; 32], index: u32, offset: u64) {
+/// Host: the viewer is back and wants transfer `id` to go on (§6.9). That is a new request, so what counts is what
+/// is allowed now. `may_send`: files may go to this viewer.
+fn go_on_as_asked(sh: &Arc<Shared>, line: Line, may_send: bool, id: u32, offer: [u8; 32], index: u32, offset: u64) {
     let answer = |s: u8, detail: &str| {
         let _ = (line.send)(&FileMsg::ResumeAt { id, status: s, detail: detail.into(), index: 0, offset: 0 }, false);
     };
@@ -2148,8 +2150,12 @@ fn go_on_as_asked(sh: &Arc<Shared>, line: Line, id: u32, offer: [u8; 32], index:
     let Some(mut k) = line.who.as_ref().and_then(|w| sh.kept.take_out(w, same)) else {
         return answer(status::NOTHING, "");
     };
+    if !may_send {
+        kept::over_out(k);
+        return answer(status::DECLINED, "");
+    }
     let locked = sh.locked.lock().unwrap().clone().filter(|_| k.copied);
-    // Going on is a new request: a locked computer keeps what was copied on it.
+    // A locked computer keeps what was copied on it.
     if k.copied && locked.as_ref().is_none_or(|l| l()) {
         sh.kept.put_out(k).into_iter().for_each(kept::over_out);
         return answer(status::LATER, LOCKED);

@@ -67,6 +67,7 @@ final class SessionFiles: @unchecked Sendable {
         self.capsFlags = flags | (peer != nil ? FileMessage.capsResume : 0)
         self.allowSend = allowSend
         engine = FileTransferEngine(config: .init(downloadDir: config.downloadDir, limits: config.limits, receive: config.receive, hostRole: true, kept: Self.kept))
+        engine.config.send = allowSend
         copied = flags & FileMessage.capsClip != 0 ? FileClipHost(limits: config.limits) : nil
         engine.send = { [weak e = engine] m, bulk in send(m, bulk ? { e?.kick() } : nil) }
         engine.canSendBulk = { backlog() < SessionFiles.bulkBacklogLimit }
