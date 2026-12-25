@@ -37,6 +37,8 @@ final class SessionFiles: @unchecked Sendable {
     let capsFlags: UInt32
     /// Mac -> viewer allowed (managed sessions: files `to_viewer` or `both`).
     let allowSend: Bool
+    /// Clipboard sync is on here (Settings → Sharing). Copied files are what is on the clipboard.
+    let clipboardOn: Bool
     /// Everything sent and received, however it ended (managed sessions: the audit event).
     /// `partial`: only a part of that one file was sent.
     var onAudit: ((_ sent: Bool, _ count: Int, _ bytes: UInt64, _ names: [String], _ partial: Bool) -> Void)?
@@ -58,7 +60,7 @@ final class SessionFiles: @unchecked Sendable {
 
     /// `send(message, onSent)`: `onSent` (chunks and clip listings) runs once the bytes left the send queue.
     /// `peer`: whose transfers these are, for the next session. nil = none goes on.
-    init(sessionId: Int, viewerName: String, config: HostFileConfig, peer: FilePeer? = nil, capsFlags: UInt32? = nil, allowSend: Bool = true,
+    init(sessionId: Int, viewerName: String, config: HostFileConfig, peer: FilePeer? = nil, capsFlags: UInt32? = nil, allowSend: Bool = true, clipboardOn: Bool = true,
          send: @escaping (FileMessage, (() -> Void)?) -> Void, backlog: @escaping () -> Int) {
         self.sessionId = sessionId
         self.viewerName = viewerName
@@ -66,8 +68,10 @@ final class SessionFiles: @unchecked Sendable {
         let flags = capsFlags ?? ((config.receive ? FileMessage.capsReceive : 0) | FileMessage.capsSend)
         self.capsFlags = flags | (peer != nil ? FileMessage.capsResume : 0)
         self.allowSend = allowSend
+        self.clipboardOn = clipboardOn
         engine = FileTransferEngine(config: .init(downloadDir: config.downloadDir, limits: config.limits, receive: config.receive, hostRole: true, kept: Self.kept))
         engine.config.send = allowSend
+        engine.config.sendCopied = clipboardOn
         copied = flags & FileMessage.capsClip != 0 ? FileClipHost(limits: config.limits) : nil
         engine.send = { [weak e = engine] m, bulk in send(m, bulk ? { e?.kick() } : nil) }
         engine.canSendBulk = { backlog() < SessionFiles.bulkBacklogLimit }
@@ -140,11 +144,17 @@ final class SessionFiles: @unchecked Sendable {
     }
 
     private static let locked = "The other computer is locked"
+    static let clipboardOff = "Clipboard sync is turned off on the other computer, so it doesn't send copied files"
 
     /// The viewer asked for the files copied in Finder.
     func pull() {
         guard allowSend else {
             engine.send(.pullResult(status: FileStatus.declined, detail: "This session doesn't allow files to the viewer"), false)
+            return
+        }
+        guard clipboardOn else {
+            log("pull: clipboard sync is off on this Mac (Settings → Sharing), the copied files weren't sent")
+            engine.send(.pullResult(status: FileStatus.declined, detail: Self.clipboardOff), false)
             return
         }
         DispatchQueue.main.async { [self] in

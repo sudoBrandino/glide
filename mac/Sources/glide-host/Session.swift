@@ -717,7 +717,7 @@ final class Session: @unchecked Sendable {
                 fc.receive = fc.receive && filesRecv
                 let paste = caps.contains(.fileClip) && clipboard != nil  // §6.7
                 let f = SessionFiles(sessionId: id, viewerName: name, config: fc, peer: viewerKey.map { FilePeer(key: $0, user: grant?.user.id) },
-                                     capsFlags: ManagedPermissions.hostFileCapsFlags(perms, receiveSetting: settings.files.receive, copiedFiles: paste), allowSend: filesSend,
+                                     capsFlags: ManagedPermissions.hostFileCapsFlags(perms, receiveSetting: settings.files.receive, copiedFiles: paste), allowSend: filesSend, clipboardOn: settings.clipboardEnabled,
                                      send: { m, onSent in
                                          if let p = perms, !ManagedPermissions.hostMaySend(.file(m), p) { onSent?(); return }
                                          ch.send(HostMessage.file(m).encoded, completion: onSent.map { f in { _ in f() } })

@@ -47,6 +47,18 @@ import Testing
         #expect(try await ViewerClipboardTests.wait { sent.all.contains { if case .offer = $0 { true } else { false } } })
     }
 
+    /// Files that somebody copied are what is on the clipboard.
+    @Test func copiedFilesStayWhileClipboardSyncIsOff() async throws {
+        let sent = Sent()
+        let files = SessionFiles(sessionId: 0, viewerName: "test", config: HostFileConfig(), clipboardOn: false, send: { m, _ in sent.add(m) }, backlog: { 0 })
+        defer { files.stop() }
+        files.isLocked = { Issue.record("nothing else is looked at"); return true }
+        files.handle(.pull)
+        #expect(try await ViewerClipboardTests.wait { !sent.all.isEmpty })
+        guard sent.all.count == 1, case let .pullResult(status, detail) = sent.all[0] else { Issue.record("\(sent.all)"); return }
+        #expect(status == FileStatus.declined && detail == SessionFiles.clipboardOff)
+    }
+
     /// A session whose viewer pastes: two files were copied, the first larger than what is sent
     /// without an acknowledgement.
     private final class Paste {

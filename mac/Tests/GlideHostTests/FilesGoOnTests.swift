@@ -72,10 +72,10 @@ import Testing
         func names(_ at: String) -> [String] { ((try? FileManager.default.contentsOfDirectory(atPath: url(at).path)) ?? []).sorted() }
         func halfFiles(_ at: String) -> Int { names("\(at)/\(FileIncoming.stagingName)").count }
 
-        func connect(_ cut: Break, caps: UInt32 = FilesGoOnTests.caps, to: FilePeer = FilesGoOnTests.host, hostFiles: Bool = true) -> Session {
+        func connect(_ cut: Break, caps: UInt32 = FilesGoOnTests.caps, to: FilePeer = FilesGoOnTests.host, hostFiles: Bool = true, clipboard: Bool = true) -> Session {
             let h = FileTransferEngine(config: .init(downloadDir: url("host"), receive: hostFiles, hostRole: true, mark: { _ in }, kept: hosts))
             h.peerLimits = FileLimits(maxTotalBytes: .max, maxFiles: .max)
-            h.config.send = hostFiles
+            h.config.send = hostFiles; h.config.sendCopied = clipboard
             h.withheldCopied = { [isLocked] in isLocked.now ? FilesGoOnTests.locked : nil }
             h.onEvent = { [hostSaid] e in hostSaid.with { $0.append(e) } }
             h.identify(FilesGoOnTests.viewer)
@@ -235,6 +235,20 @@ import Testing
         s = r.connect(.never)
         try await Task.sleep(nanoseconds: 200_000_000)
         #expect(s.data.now == 0)
+        await r.hangUp(s, lost: false)
+    }
+
+    /// A viewer's own files have nothing to do with the clipboard here.
+    @Test(arguments: [true, false]) func withoutClipboardSyncNoCopiedFileGoesOn(toHost: Bool) async throws {
+        let r = try Rig()
+        var s = r.connect(.after(2_000_000))
+        r.send(s, toHost)
+        try await r.lose(s)
+        s = r.connect(.never, clipboard: false)
+        if toHost { try await r.done(true) } else {
+            try await r.over()
+            #expect(s.data.now == 0 && r.halfFiles("viewer") == 0)
+        }
         await r.hangUp(s, lost: false)
     }
 
