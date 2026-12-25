@@ -357,13 +357,14 @@ jobs:
       - &mingw
         name: Install MinGW-w64
         # Usually 20 seconds, but now and then the download hangs for up to half an hour: give up on
-        # it early and start again. Only the download is ever cut short, not the installation.
+        # it early and start again, without the server near GitHub's machine. apt leaves that one only
+        # after an error, not when it is slow. Only the download is ever cut short, not the installation.
         run: |
           fetch() {
             sudo timeout -k 5 60 apt-get update -qq &&
               sudo timeout -k 5 90 apt-get install -y -qq --download-only gcc-mingw-w64-x86-64
           }
-          fetch || fetch || fetch
+          fetch || { sudo sed -i '/priority:1$/d' /etc/apt/apt-mirrors.txt; fetch; } || fetch
           sudo apt-get install -y -qq gcc-mingw-w64-x86-64
       - &rust
         name: Install Rust (the version in windows/rust-toolchain.toml)

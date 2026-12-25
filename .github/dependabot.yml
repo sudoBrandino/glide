@@ -5,6 +5,9 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    ignore:
+      # egui's own font reader: another version than egui's would be in Glide twice. Update them together.
+      - dependency-name: skrifa
     groups:
       cargo-minor-and-patch:
         update-types: [minor, patch]
