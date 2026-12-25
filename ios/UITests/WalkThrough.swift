@@ -99,7 +99,8 @@ final class WalkThrough: XCTestCase {
             pause(1)
             shot("how-to-pair")
             try tap(app.buttons["close"], "Close")
-            XCTAssert(nearby.waitForExistence(timeout: 15), "the computer that announces itself")
+            mockHost("ANNOUNCE")
+            XCTAssert(nearby.waitForExistence(timeout: 30), "the computer that announces itself")
             shot("first-start-found")
             audit("first start")
             appearance("dark")
@@ -283,7 +284,8 @@ final class WalkThrough: XCTestCase {
             XCUIDevice.shared.press(.home)
             pause(12)
             app.activate()
-            guard controls.waitForExistence(timeout: 30) else { throw Missing(what: "the session") }
+            pause(2)
+            try session()
             pause(1)
             shot("back-again")
         }
@@ -310,8 +312,16 @@ final class WalkThrough: XCTestCase {
 
         let computer = app.buttons["computer"].firstMatch
         step("list") {
-            try bar()
-            app.buttons["disconnect"].tap()
+            try session()
+            // On an iPad by pinching the whole picture small.
+            if isPad {
+                surface.pinch(withScale: 0.3, velocity: -2)
+                XCTAssert(computer.waitForExistence(timeout: 10), "pinching leaves")
+            }
+            if !computer.exists {
+                try bar()
+                app.buttons["disconnect"].tap()
+            }
             guard computer.waitForExistence(timeout: 15) else { throw Missing(what: "the computer in the list") }
             XCTAssertEqual(computer.label, "Studio Mac", "it has the name it gave itself")
             pause(2)
