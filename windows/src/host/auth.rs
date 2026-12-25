@@ -991,10 +991,16 @@ pub fn serve_until(
         };
         let (ctx, on_authed) = (ctx.clone(), on_authed.clone());
         thread::spawn(move || {
+            #[cfg(target_os = "linux")]
+            let local = stream.local_addr();
             let r = accept(stream, peer, &ctx);
             // Released on every exit, a panic included (else 16 bad peers would block the listener).
             drop(slot);
             if let Ok(a) = r {
+                #[cfg(target_os = "linux")]
+                if let Ok(local) = local {
+                    crate::linux::host_command::came_in(peer, local);
+                }
                 super::log(&format!(
                     "conn {}: “{}” ({}) authenticated from {} (caps {:#x}, view {}x{}, mode {}, fps {})",
                     a.conn_id,

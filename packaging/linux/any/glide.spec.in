@@ -1,0 +1,88 @@
+# tools/build-linux-packages.sh fills in the names between @. The files are built already.
+Name: @NAME@
+Version: @VERSION@
+Release: 1
+Summary: @SUMMARY@
+License: MIT
+URL: https://getglide.dev
+Vendor: Glide
+ExclusiveArch: x86_64
+# rpm would ask for all four FFmpegs that Glide is built for. One is enough.
+AutoReqProv: no
+Requires: libc.so.6(GLIBC_@GLIBC@)(64bit)
+Requires: libgcc_s.so.1()(64bit)
+Requires: fuse3
+Requires: libdbus-1.so.3()(64bit)
+Requires: libpipewire-0.3.so.0()(64bit)
+Requires: libxkbcommon.so.0()(64bit)
+Requires: ((libavcodec.so.63()(64bit) and libswscale.so.10()(64bit)) or (libavcodec.so.62()(64bit) and libswscale.so.9()(64bit)) or (libavcodec.so.61()(64bit) and libswscale.so.8()(64bit)) or (libavcodec.so.60()(64bit) and libswscale.so.7()(64bit)))
+# Fedora's own FFmpeg makes and reads H.264 with it.
+Recommends: openh264
+Recommends: avahi-tools
+Recommends: libnotify
+Recommends: polkit
+Recommends: wireplumber
+Recommends: xdg-utils
+Suggests: tailscale
+
+%global _binary_payload w19.zstdio
+%global _buildhost getglide.dev
+%global use_source_date_epoch_as_buildtime 1
+%global clamp_mtime_to_source_date_epoch 1
+%global _build_id_links none
+%global debug_package %{nil}
+%global __os_install_post %{nil}
+
+%description
+@TEXT@
+
+Nobody can connect to this computer until you allow it in Glide.
+
+%install
+mkdir -p %{buildroot}
+cp -a @STAGE@/. %{buildroot}
+install -Dm644 @ROOT@/LICENSE @ROOT@/THIRD_PARTY_NOTICES.txt -t %{buildroot}/usr/share/licenses/@NAME@
+
+%post
+if [ "$1" = 1 ]; then
+  cat <<'END'
+To control another computer:
+
+  glide connect ADDRESS
+
+Nobody can connect to this one. To let your other computers control it, run this as yourself, not as
+root:
+
+  glide host on
+END
+else
+  cat <<'END'
+A Glide host that is running keeps the old version until you log in again, or run this (it ends the
+current connection):
+
+  systemctl --user try-restart glide-host.service
+END
+fi
+
+%preun
+# Removed, not updated: whoever controls this computer can't stay. The user's switch (glide host on)
+# keeps its position.
+if [ "$1" = 0 ]; then
+  if [ -d /run/systemd/system ]; then
+    for user in $(systemctl list-units --plain --no-legend 'user@*.service' | sed -n 's/^user@\([0-9]*\)\.service.*/\1/p'); do
+      timeout 30 systemctl --quiet --user --machine="$user@" stop glide-host.service || true
+    done
+  fi
+fi
+
+%files
+%defattr(-,root,root,-)
+/usr/bin/glide
+%dir /usr/lib/glide
+/usr/lib/glide/*
+/usr/lib/systemd/user/glide-host.service
+/usr/share/applications/dev.brandino.glide.desktop
+/usr/share/icons/hicolor/scalable/apps/dev.brandino.glide.svg
+/usr/share/polkit-1/actions/dev.brandino.glide.policy
+%dir /usr/share/licenses/@NAME@
+%license /usr/share/licenses/@NAME@/*

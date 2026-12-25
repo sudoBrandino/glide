@@ -8,13 +8,15 @@ use crate::away::settings::{self as away, Away, News};
 use crate::host::trust::{config_dir, HostConfig, CONFIG_FILE};
 use crate::host_main::typed_answer;
 use crate::ipc::{AgentStatus, HostSession, Msg, Role, VERSION};
+use crate::peers::canonical;
 use std::io::{BufRead, IsTerminal, Write};
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-const SERVICE: &str = "glide-host.service";
+pub const SERVICE: &str = "glide-host.service";
 
 pub const USAGE: &str = "usage: glide host [status]
        glide host on | off
@@ -69,7 +71,7 @@ pub fn main(args: &[String]) -> ExitCode {
     }
 }
 
-fn systemctl(args: &[&str]) -> Result<(), String> {
+pub fn systemctl(args: &[&str]) -> Result<(), String> {
     let out = Command::new("systemctl").arg("--user").args(args).stdin(Stdio::null()).output().map_err(|e| format!("can't run systemctl: {e}"))?;
     if out.status.success() {
         return Ok(());
@@ -77,18 +79,18 @@ fn systemctl(args: &[&str]) -> Result<(), String> {
     Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
 }
 
-fn is_on() -> bool {
+pub fn is_on() -> bool {
     systemctl(&["is-enabled", "--quiet", SERVICE]).is_ok()
 }
 
-fn is_running() -> bool {
+pub fn is_running() -> bool {
     systemctl(&["is-active", "--quiet", SERVICE]).is_ok()
 }
 
 /// A host runs that systemd didn't start: `glide --host-agent`, in a terminal or a script. Only asked
 /// while the service isn't running: a host that starts in this very moment would find the lock taken.
 /// Err = that can't be found out, which must never be told as "nobody can control this computer".
-fn runs_by_hand(dir: Option<&Path>) -> Result<bool, String> {
+pub fn runs_by_hand(dir: Option<&Path>) -> Result<bool, String> {
     let lock = dir.ok_or("$HOME is not set")?.join("host-agent.lock");
     let unknown = |e: String| format!("Glide can't find out whether a host that was started by hand still runs: {e}");
     match lock.try_exists() {
@@ -111,7 +113,7 @@ fn on() -> Result<(), String> {
     if status.is_err() && !is_running() {
         return Err(format!("Glide is turned on, but it can't start. The reason is in: journalctl --user -u {SERVICE} -n 20"));
     }
-    say!("Paired computers can now control this one, also after you log in again.");
+    say!("Paired computers can now control this one, also after you log in again.\n{}", super::restart::outlook());
     let port = match status {
         Ok(s) => {
             say!("{}", address(&s));
@@ -119,8 +121,12 @@ fn on() -> Result<(), String> {
         }
         Err(_) => config()?.port.unwrap_or(crate::host::DEFAULT_PORT),
     };
-    if std::fs::read_to_string("/etc/ufw/ufw.conf").is_ok_and(|c| ufw_on(&c)) {
-        say!("\nThe firewall of this computer blocks incoming connections. Allow Glide once, only from\nprivate networks and Tailscale:\n\n  {}", ufw_command(port));
+    if let Some(f) = firewall().filter(|f| !f.lets_in(port) && let_in() != Some(port)) {
+        say!("\nThe firewall of this computer may block incoming connections. Allow Glide once, only from\nprivate networks and Tailscale:\n\n  {}", allow_command(f.name, port));
+    }
+    #[cfg(feature = "linux-desktop")]
+    if let Some(why) = super::h264::cant_send() {
+        say!("\n{why}");
     }
     if let Some(n) = desktop_notes() {
         say!("\n{n}");
@@ -201,6 +207,9 @@ fn status() -> Result<(), String> {
         }
     }
     say!("Paired computers: {}", config()?.paired_viewers.len());
+    if on {
+        say!("{}", super::restart::outlook());
+    }
     let a = away::load(&away_file()?)?;
     if let Some(n) = news(&a) {
         say!("\n{n}");
@@ -303,16 +312,197 @@ fn address(s: &AgentStatus) -> String {
     format!("“{}” is at {}", s.name, at.join(", or "))
 }
 
+/// A firewall that is on here.
+pub struct Firewall {
+    pub name: &'static str,
+    /// What firewalld lets in, where this account may look. With ufw only root can see that.
+    zones: Option<Vec<Zone>>,
+}
+
+/// One of firewalld's zones that a network of this computer is in.
+#[derive(Debug, Default, PartialEq)]
+struct Zone {
+    ports: Vec<(u16, u16)>,
+    rules: Vec<String>,
+}
+
+impl Firewall {
+    #[cfg(all(test, feature = "linux-desktop"))]
+    pub fn ufw() -> Firewall {
+        Firewall { name: "ufw", zones: None }
+    }
+
+    /// Others certainly get in on this port, from all private networks.
+    pub fn lets_in(&self, port: u16) -> bool {
+        self.zones.as_ref().is_some_and(|z| z.iter().all(|z| z.lets_in(port)))
+    }
+}
+
+impl Zone {
+    fn lets_in(&self, port: u16) -> bool {
+        let ours = |net| self.rules.iter().any(|r| r.contains(&format!("source address=\"{net}\" port port=\"{port}\" protocol=\"tcp\" accept")));
+        self.ports.iter().any(|&(from, to)| (from..=to).contains(&port)) || NETWORKS.split(' ').all(ours)
+    }
+}
+
+/// The firewall that may keep others out. Asks firewalld, which takes a moment, but never makes it ask
+/// for a password.
+pub fn firewall() -> Option<Firewall> {
+    if ufw() {
+        return Some(Firewall { name: "ufw", zones: None });
+    }
+    let hidden = Firewall { name: "firewalld", zones: None };
+    match firewalld() {
+        Firewalld::Off => return None,
+        Firewalld::Hidden => return Some(hidden),
+        Firewalld::Open => {}
+    }
+    let out = Command::new("firewall-cmd").arg("--list-all-zones").env("LC_ALL", "C").stdin(Stdio::null()).output().ok()?;
+    match out.status.code() {
+        Some(0) => Some(Firewall { name: "firewalld", zones: Some(zones(&String::from_utf8_lossy(&out.stdout))) }),
+        // Its number for "not running".
+        Some(252) => None,
+        _ => Some(hidden),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Firewalld {
+    Off,
+    /// It runs, but this account may not look. `firewall-cmd` would then have the desktop ask for an
+    /// administrator's password, even for `--state`. So on Fedora Server and small installations.
+    Hidden,
+    Open,
+}
+
+fn firewalld() -> Firewalld {
+    if !["/usr/bin/firewall-cmd", "/usr/sbin/firewall-cmd"].iter().any(|p| Path::new(p).exists()) {
+        return Firewalld::Off;
+    }
+    firewalld_by(|cmd, args| {
+        Command::new(cmd).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    })
+}
+
+/// `ok` runs a command. systemd and polkit answer these without a question to anybody.
+fn firewalld_by(ok: impl Fn(&str, &[&str]) -> bool) -> Firewalld {
+    let me = std::process::id().to_string();
+    if !ok("systemctl", &["is-active", "-q", "firewalld.service"]) {
+        Firewalld::Off
+    } else if ok("pkcheck", &["--action-id", "org.fedoraproject.FirewallD1.config.info", "--process", &me]) {
+        Firewalld::Open
+    } else {
+        Firewalld::Hidden
+    }
+}
+
+/// Those that count in `firewall-cmd --list-all-zones`: in use, or the default one, which also gets every
+/// network that isn't in any other. Not those that let everything in (Docker, virtual machines).
+fn zones(all: &str) -> Vec<Zone> {
+    let mut out = Vec::new();
+    let mut zone: Option<Zone> = None;
+    for l in all.lines() {
+        if !l.is_empty() && !l.starts_with([' ', '\t']) {
+            out.extend(zone.take());
+            let marks = l.split_once('(').map_or("", |(_, m)| m.trim_end_matches(')'));
+            zone = marks.split(", ").any(|m| m == "active" || m == "default").then(Zone::default);
+        }
+        let Some(z) = &mut zone else { continue };
+        match l.trim().split_once(": ") {
+            Some(("target", "ACCEPT")) => zone = None,
+            Some(("ports", list)) => z.ports = list.split(' ').filter_map(|p| p.strip_suffix("/tcp")).filter_map(range).collect(),
+            _ if l.trim().starts_with("rule ") => z.rules.push(l.trim().into()),
+            _ => {}
+        }
+    }
+    out.extend(zone);
+    out
+}
+
+fn range(s: &str) -> Option<(u16, u16)> {
+    let (from, to) = s.split_once('-').unwrap_or((s, s));
+    Some((from.parse().ok()?, to.parse().ok()?))
+}
+
+/// ufw is on. Whether it lets Glide in is only root's to know.
+fn ufw() -> bool {
+    std::fs::read_to_string("/etc/ufw/ufw.conf").is_ok_and(|c| ufw_on(&c))
+}
+
 fn ufw_on(conf: &str) -> bool {
     conf.lines().any(|l| l.trim().strip_prefix("ENABLED=").is_some_and(|v| v.trim_matches('"').eq_ignore_ascii_case("yes")))
 }
 
 /// Private networks (IPv4, IPv6 link-local and unique local) and Tailscale's own range.
-fn ufw_command(port: u16) -> String {
-    format!(
-        "for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fe80::/10 fc00::/7; do\n    \
-         sudo ufw allow proto tcp from $net to any port {port} comment Glide; done"
-    )
+const NETWORKS: &str = "10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fe80::/10 fc00::/7";
+
+/// What lets Glide through, for a terminal: the package's script, or what it does.
+pub fn allow_command(firewall: &str, port: u16) -> String {
+    if roots(ALLOW_SCRIPT) {
+        return format!("sudo {ALLOW_SCRIPT} {port}");
+    }
+    let each = if firewall == "ufw" {
+        format!("sudo ufw allow proto tcp from $net to any port {port} comment Glide; done")
+    } else {
+        format!("case $net in *:*) f=ipv6 ;; *) f=ipv4 ;; esac\n    sudo firewall-cmd -q --permanent --add-rich-rule=\"rule family=$f source address=$net port port={port} protocol=tcp accept\"; done\n  sudo firewall-cmd --reload")
+    };
+    format!("for net in {NETWORKS}; do\n    {each}")
+}
+
+/// The package's own script, which does the same as administrator and nothing else, and what lets polkit
+/// ask for the password for it. No other copy will do: polkit goes by this path.
+pub const ALLOW_SCRIPT: &str = "/usr/lib/glide/allow-firewall";
+const ALLOW_POLICY: &str = "/usr/share/polkit-1/actions/dev.brandino.glide.policy";
+
+/// It is there and nobody but root can change it.
+fn roots(file: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(file).is_ok_and(|m| m.is_file() && m.uid() == 0 && m.mode() & 0o022 == 0)
+}
+
+/// Glide can offer to do it.
+pub fn can_allow(port: u16) -> bool {
+    port >= 1024 && roots(ALLOW_SCRIPT) && roots(ALLOW_POLICY) && Path::new("/usr/bin/pkexec").exists()
+}
+
+/// Notes the port that the firewall lets others in on, as far as Glide can know: it was told to, or
+/// somebody came in.
+const LET_IN: &str = "firewall-allowed";
+
+pub fn let_in() -> Option<u16> {
+    std::fs::read_to_string(config_dir()?.join(LET_IN)).ok()?.trim().parse().ok()
+}
+
+pub fn remember_let_in(port: u16) {
+    if let Some(d) = config_dir() {
+        let _ = std::fs::write(d.join(LET_IN), port.to_string());
+    }
+}
+
+/// A paired computer has connected from `peer` to `local`. That counts where the firewall doesn't say what it
+/// lets in: ufw, and firewalld when this account may not look.
+pub fn came_in(peer: IpAddr, local: SocketAddr) {
+    let port = local.port();
+    if !through_firewall(peer, local.ip()) || let_in() == Some(port) {
+        return;
+    }
+    if ufw() {
+        remember_let_in(port);
+    } else {
+        // Not on this thread: the connection waits for it.
+        std::thread::spawn(move || {
+            if firewalld() == Firewalld::Hidden {
+                remember_let_in(port);
+            }
+        });
+    }
+}
+
+/// Whether that says something about the firewall. This computer itself doesn't pass it, and Tailscale puts
+/// rules of its own before those of ufw.
+fn through_firewall(peer: IpAddr, local: IpAddr) -> bool {
+    let (peer, local) = (canonical(peer), canonical(local));
+    !peer.is_loopback() && peer != local && !crate::tailscale::is_tailscale_peer_ip(peer)
 }
 
 #[allow(clippy::large_enum_variant)] // a handful in the whole run of a command
@@ -559,6 +749,61 @@ mod tests {
     fn firewall() {
         assert!(ufw_on("# x\nENABLED=yes\nLOGLEVEL=low\n"));
         assert!(!ufw_on("ENABLED=no\n") && !ufw_on("#ENABLED=yes\n") && !ufw_on(""));
-        assert!(ufw_command(7500).contains("port 7500 ") && !ufw_command(7500).contains("0.0.0.0/0"));
+        for (f, tool) in [("ufw", "ufw allow"), ("firewalld", "firewall-cmd")] {
+            let c = allow_command(f, 7500);
+            assert!(c.contains(tool) && c.contains("7500 ") && c.contains(NETWORKS) && !c.contains("0.0.0.0/0") && !c.contains(" /0"), "{c}");
+        }
+        // The script does what the command does, and polkit knows it by its path.
+        let script = include_str!("../../../packaging/linux/allow-firewall");
+        assert!(script.contains(&format!("nets=({NETWORKS})\n")));
+        assert!(include_str!("../../../packaging/linux/dev.brandino.glide.policy").contains(&format!(">{ALLOW_SCRIPT}<")));
+        assert!(!can_allow(80));
+    }
+
+    #[test]
+    fn what_firewalld_lets_in() {
+        // As firewalld 2.5 prints it.
+        let zone = |head: &str, target: &str, ports: &str, rules: &[String]| format!("{head}\n  target: {target}\n  ingress-priority: 0\n  interfaces: \n  services: dhcpv6-client ssh\n  ports: {ports}\n  protocols: \n  forward: yes\n  rich rules: \n{}\n", rules.iter().map(|r| format!("\t{r}\n")).collect::<String>());
+        let all = |list: &[String]| Firewall { name: "firewalld", zones: Some(zones(&list.join(""))) };
+        let rules = |port: u16| -> Vec<String> { NETWORKS.split(' ').map(|n| format!("rule family=\"ipv4\" source address=\"{n}\" port port=\"{port}\" protocol=\"tcp\" accept")).collect() };
+        let workstation = zone("FedoraWorkstation (default, active)", "default", "1025-65535/udp 1025-65535/tcp", &[]);
+        let public = zone("public (active)", "default", "", &[]);
+        let unused = zone("block", "%%REJECT%%", "", &[]);
+        let docker = zone("docker (active)", "ACCEPT", "", &[]);
+        assert!(all(&[unused.clone(), workstation.clone(), docker.clone()]).lets_in(7422));
+        assert!(!all(std::slice::from_ref(&workstation)).lets_in(1024));
+        assert!(!all(&[workstation.clone(), public.clone()]).lets_in(7422), "a network in a stricter zone");
+        assert!(!all(&[zone("public (default)", "default", "7422/udp 7000/tcp", &[])]).lets_in(7422));
+        assert!(all(&[zone("public (default)", "default", "7422/tcp", &[])]).lets_in(7422));
+        // Glide's own rules, all of them.
+        assert!(all(&[zone("public (default, active)", "default", "", &rules(7422))]).lets_in(7422));
+        assert!(!all(&[zone("public (default, active)", "default", "", &rules(7000))]).lets_in(7422));
+        assert!(!all(&[zone("public (default, active)", "default", "", &rules(7422)[1..])]).lets_in(7422));
+        assert!(!Firewall { name: "ufw", zones: None }.lets_in(7422), "nobody knows");
+    }
+
+    #[test]
+    fn firewalld_is_never_made_to_ask_for_a_password() {
+        let with = |runs: bool, may: bool| {
+            firewalld_by(|cmd, args| match cmd {
+                "systemctl" => runs && args.contains(&"firewalld.service"),
+                // Without -u: that one would ask.
+                "pkcheck" => may && !args.iter().any(|a| *a == "-u" || *a == "--allow-user-interaction"),
+                _ => panic!("{cmd} can ask for a password"),
+            })
+        };
+        assert_eq!(with(false, true), Firewalld::Off);
+        assert_eq!(with(true, false), Firewalld::Hidden);
+        assert_eq!(with(true, true), Firewalld::Open);
+    }
+
+    #[test]
+    fn who_came_through_the_firewall() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let from = |peer, local| through_firewall(ip(peer), ip(local));
+        assert!(from("192.168.1.20", "192.168.1.9") && from("::ffff:10.0.0.2", "::ffff:10.0.0.9") && from("fe80::1", "fe80::2"));
+        assert!(!from("127.0.0.1", "127.0.0.1") && !from("::1", "::1") && !from("::ffff:127.0.0.1", "::ffff:127.0.0.1"));
+        assert!(!from("192.168.1.9", "::ffff:192.168.1.9"), "this computer itself");
+        assert!(!from("100.101.1.2", "100.64.0.9") && !from("fd7a:115c:a1e0::2", "fd7a:115c:a1e0::9"), "past ufw");
     }
 }

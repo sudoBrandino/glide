@@ -75,7 +75,7 @@ On Arch Linux or Omarchy, `makepkg -si` in `packaging/linux/arch` builds and ins
 package ([LINUX_HOST.md](LINUX_HOST.md)). For development, without the package:
 
 ```sh
-sudo pacman -S --needed dbus ffmpeg libpipewire libxkbcommon clang pkgconf rust
+sudo pacman -S --needed ffmpeg fuse3 libpipewire libxkbcommon dbus clang pkgconf rust
 cd windows
 cargo test --features linux-desktop --lib -- host:: linux:: test_input::
 cargo run --features linux-desktop --bin Glide -- --host-agent   # the host in this terminal

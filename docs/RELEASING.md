@@ -17,7 +17,9 @@ Pushing a tag `vX.Y.Z` runs [`.github/workflows/release.yml`](../.github/workflo
 | `windows` | Windows, `release` environment | `Glide-X.Y.Z-windows-x64.zip` with the three exes and `Glide-X.Y.Z-windows-x64.msi`, signed when a Windows signer is set up (none is today) |
 | `windows-files` | Windows | nothing: unpacks the finished zip and MSI and checks that nothing unreleased is in them and no program was built for tests (`windows/tests/release-files.ps1`; `windows-msix` does the same for its package). `publish` waits for it |
 | `windows-msix` | Windows | `Glide_x64.msix` for the Microsoft Store, unsigned, as the separate workflow artifact `release-windows-msix`; not part of the GitHub Release ([Microsoft Store](#microsoft-store-msix)) |
-| `publish` | Ubuntu | downloads `release-mac` and `release-windows` by name and checks that they hold exactly the five packages of this version (`tools/release.sh verify`, nothing missing or extra), then `SHA256SUMS`, the Homebrew cask, release notes, the same check of the final set (`verify-final`), build provenance attestation, a **draft** GitHub Release |
+| `linux` | Ubuntu, Arch container | `Glide-X.Y.Z-arch-linux-x64.pkg.tar.zst` ([the Linux packages](#the-linux-packages)): no secrets, not signed |
+| `linux-any`, `linux-any-test` | Ubuntu, containers | `Glide-X.Y.Z-linux-x64.deb` and `.rpm`, then installs, starts and removes them on each of the systems they are for: no secrets, not signed |
+| `publish` | Ubuntu | downloads `release-mac`, `release-windows`, `release-linux` and `release-linux-any` by name and checks that they hold exactly the eight packages of this version (`tools/release.sh verify`, nothing missing or extra), then `SHA256SUMS`, the Homebrew cask, release notes, the same check of the final set (`verify-final`), build provenance attestation, a **draft** GitHub Release |
 
 | `update-list` | Ubuntu | starts [`update-list.yml`](../.github/workflows/update-list.yml), which signs `glide-update.txt` and adds it to the draft. Skipped unless the key is on GitHub: normally the maintainer signs on their own computer ([The update key](#the-update-key)). Never for release candidates |
 
@@ -87,6 +89,57 @@ The `UpgradeCode` in `Glide.wxs` must never change: it is how every Glide MSI fi
 an earlier one (`MajorUpgrade`), and how admins' detection rules recognize it. MSI versions are
 numeric, so a pre-release suffix (`0.5.0-rc.1`) is dropped from the MSI's ProductVersion; the file
 name keeps it.
+
+## The Linux packages
+
+Three, all with the same files. They are only in the GitHub release: there is no AUR package and no package
+server. They have no signature of their own, like the Windows files; `SHA256SUMS` and the attestation cover them.
+
+### Omarchy and Arch
+
+One pacman package, built from the tag with
+[`packaging/linux/arch/PKGBUILD`](../packaging/linux/arch/PKGBUILD).
+
+- **Built with Omarchy's versions.** Omarchy's stable mirror is a few weeks behind Arch, and a program built with
+  Arch's newest C library may not start there. The other way round works. The job (`tools/linux-repos.sh`)
+  brings its container to the versions on Omarchy's mirror, builds, installs and starts the package there, and
+  then does the same with Arch's versions. The packages on that mirror carry Arch's signatures, which pacman
+  checks.
+- **If a mirror is down,** the job fails and nothing is published. Later, choose **Re-run failed jobs** on the run's page.
+  That repeats only this job and what waits for it: the finished Mac and Windows files stay, and nothing has to be
+  approved again.
+- **Tied to one FFmpeg.** The package names the version of `libavcodec` it was built with, so pacman refuses an
+  update to the next one instead of breaking Glide
+  ([what users see](LINUX_HOST.md#when-a-system-update-stops)).
+
+### Ubuntu, Debian and Fedora
+
+`tools/build-linux-packages.sh` makes the `.deb` and the `.rpm` on Ubuntu 24.04, the oldest of these systems: a
+program needs the C library it was built with, or a newer one.
+
+- **One package for four versions of FFmpeg.** The systems have FFmpeg 6, 7, 8 and 9, and a program built for one
+  doesn't start with another. So the package has Glide once for each, as a library in `/usr/lib/glide`, and
+  `/usr/bin/glide` is a small program that starts the one that fits
+  ([`starter.rs`](../packaging/linux/any/starter.rs)). `tools/linux-ffmpeg-libs.sh` builds the four FFmpegs from
+  ffmpeg.org's archives, with their checksums in the script. They have no codecs, are only there to build
+  against, and aren't in the packages.
+- **The same commit gives the same bytes,** with the same Rust and the same Ubuntu packages.
+- **Tried on every system it is for,** in a clean container, by `tools/test-linux-package.sh`: it installs with the
+  system's own packages, starts with the system's own FFmpeg, updates, and leaves nothing behind.
+
+A new version of one of these systems needs a line in the matrix of `linux-any-test`. If it has a new FFmpeg, it
+also needs that in `tools/linux-ffmpeg-libs.sh`, in `build-linux-packages.sh`, in the dependencies of both
+packages, and in `starter.rs`.
+
+### A new FFmpeg on Arch
+
+Once a week, [`linux-ffmpeg.yml`](../.github/workflows/linux-ffmpeg.yml) compares the latest release's package with
+the FFmpeg in Arch's test repository, on Arch and on Omarchy (`tools/check-linux-ffmpeg.sh`). A warning means that
+the next one is on its way. Red means that the package no longer installs on Arch or Omarchy.
+
+Then publish a normal release, a patch release if there is nothing else in it. A published release is never
+rebuilt: its checksums and attestation stay what they were. If Arch and Omarchy have different versions at
+that moment, the package fits Omarchy; `install.sh` tells Arch users so, and how to build Glide themselves.
 
 ## Microsoft Store (MSIX)
 

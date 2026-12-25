@@ -17,6 +17,7 @@ mod win;
 mod window;
 
 use super::decode::{self, Choice, Kind};
+use super::h264;
 use crate::config::Store;
 use crate::displays::{self, DisplayState};
 use crate::hotkeys::Action;
@@ -193,6 +194,8 @@ struct Desk {
     hevc: AtomicBool,
     lan_allowed: bool,
     pairing_allowed: bool,
+    /// Why no picture can be shown on this computer: then it doesn't connect at all.
+    blind: Option<String>,
 }
 
 impl Platform for Desk {
@@ -236,6 +239,9 @@ impl Platform for Desk {
     }
     fn lan_allowed(&self) -> bool {
         self.lan_allowed
+    }
+    fn managed_status(&self) -> Option<String> {
+        self.blind.clone()
     }
     fn pairing_allowed(&self) -> bool {
         self.pairing_allowed
@@ -341,9 +347,12 @@ impl Extras for Beside {
 /// connecting goes; `connector.hello` needs only a name.
 pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), String> {
     decode::read_test_hook();
-    let choosing = std::thread::spawn(|| decode::choose_here(&Kind::ALL));
+    let choosing = std::thread::spawn(|| {
+        let choice = decode::choose_here(&Kind::ALL);
+        (choice, if choice.kind.is_card() { None } else { h264::cant_show() })
+    });
     let window = Window::open(&format!("{} — Glide", o.label))?;
-    let choice = choosing.join().map_err(|_| "looking for a decoder failed")?;
+    let (choice, blind) = choosing.join().map_err(|_| "looking for a decoder failed")?;
 
     let (tx, news) = mpsc::channel();
     let wake = Arc::new(Wake::new().map_err(|e| e.to_string())?);
@@ -403,6 +412,7 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
         hevc: AtomicBool::new(choice.hevc),
         lan_allowed: o.lan_allowed,
         pairing_allowed: o.pairing_allowed,
+        blind,
     });
 
     let source = Source { shared: shared.clone(), pane: Pane::Main };
@@ -428,6 +438,8 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
         typing: Typing::default(),
         to_type: None,
         wheel: WheelState::default(),
+        met: false,
+        told_shortcuts: false,
         focus: Focus::default(),
         released: Cell::new(false),
         ours: 0,
@@ -518,6 +530,10 @@ struct View {
     /// The clipboard is being read for it: in which window it was chosen, over which connection.
     to_type: Option<(u32, u64)>,
     wheel: WheelState,
+    /// It was connected once: there may be a picture.
+    met: bool,
+    /// It was said that the desktop keeps its shortcuts.
+    told_shortcuts: bool,
     focus: Focus,
     /// The host was told to let go of everything.
     released: Cell<bool>,
@@ -563,9 +579,6 @@ impl View {
 
     /// `wins`: the main window comes first, and is always there.
     fn run(&mut self, wins: &mut Vec<Win>, news: &mpsc::Receiver<News>, wake: &Wake) -> Result<(), String> {
-        if !wins[0].window.keep_shortcuts(true) {
-            crate::viewer_log!("this desktop doesn't hand over its shortcuts; keys it uses itself stay here");
-        }
         loop {
             let now = Instant::now();
             let mut until = [self.keyboard.repeat_in(now), self.focus.due_in(now), self.typing.due_in(now)].into_iter().flatten().fold(TICK, Duration::min);
@@ -769,7 +782,10 @@ impl View {
             w.bar.pin(self.pinned, Instant::now());
         }
         w.bar.microphone(self.desk.microphone.as_ref().and_then(|m| m.sign()));
-        w.window.keep_shortcuts(self.keyboard.captured && w.question.is_none());
+        // Not before there is a computer they could go to: GNOME asks the user, on top of the question about pairing.
+        if !w.window.keep_shortcuts(self.met && self.keyboard.captured && w.question.is_none()) && !std::mem::replace(&mut self.told_shortcuts, true) {
+            crate::viewer_log!("this desktop doesn't hand over its shortcuts; keys it uses itself stay here");
+        }
         w.look_at_bar(self.held != 0);
         self.point(w);
         if self.live() {
@@ -1640,6 +1656,7 @@ impl View {
             E::Title | E::Displays => {}
             E::Panes => self.changed = true,
             E::Connected => {
+                self.met = true;
                 look();
                 wins.iter_mut().for_each(|w| w.pointed = None);
                 self.meet_host(wins);

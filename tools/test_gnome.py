@@ -694,6 +694,23 @@ class Tests:
         wait("the mock host", lambda: "listening" in log())
         return mock, self.d.start("viewer", self.glide, "connect", f"127.0.0.1:{self.mock_port}", env={"GLIDE_PAIR_CONFIRM": "yes", "GLIDE_CONFIG_DIR": f"{self.d.dir}/viewer"}), log
 
+    def test_shortcuts_are_asked_for_once_connected(self):
+        """GNOME's question would cover the one about pairing."""
+        asked = lambda: self.d.eval("Main.modalCount") != "0"
+        mock, v, log = self.viewer()
+        try:
+            wait("GNOME's question", lambda: "connected" in log() and asked(), 20)
+            self.end(v)
+            wait("the question gone", lambda: not asked())
+            self.end(mock)
+            v = self.d.start("viewer", self.glide, "connect", f"127.0.0.1:{self.mock_port}", env={"GLIDE_CONFIG_DIR": f"{self.d.dir}/viewer"})
+            wait("the viewer's window", lambda: self.d.eval("global.display.focus_window?.get_title() ?? ''") != '""', 20)
+            time.sleep(3)
+            assert v.poll() is None and not asked(), "asked although nothing is connected"
+        finally:
+            self.end(mock)
+            self.end(v)
+
     def test_marked_text_goes_from_a_window_in_the_background(self):
         """The viewer: GNOME gives the clipboard only to the window in front."""
         mock, v, log = self.viewer("--clip-text", "marked", "--clip-concealed")

@@ -193,8 +193,14 @@ jobs:
             tools/release.sh tools/signing-preflight.sh tools/version.sh tools/build-env.sh tools/mac-sign.sh \
             tools/make-host-app.sh tools/notarize.sh tools/fill-mdm-profiles.sh \
             tools/check.sh tools/pr-map.sh tools/test-release-verify.sh tools/test-mac-sign.sh \
+            tools/test-install-linux.sh tools/linux-repos.sh tools/check-linux-ffmpeg.sh \
+            tools/build-linux-packages.sh tools/linux-ffmpeg-libs.sh tools/test-linux-package.sh \
+            packaging/linux/any/postinst packaging/linux/any/prerm \
+            tools/test-linux-firewall.sh packaging/linux/allow-firewall \
             packaging/macos/uninstall.sh packaging/macos/scripts/host/{common.sh,preinstall,postinstall}
           tools/test-release-verify.sh  # the release's exact package inventory
+          tools/test-install-linux.sh   # install.sh on Linux, with stand-ins for pacman, apt and dnf
+          tools/test-linux-firewall.sh  # what may run as administrator on Linux, with stand-ins for the firewalls
           # shellcheck disable=SC2016  # the PowerShell is single-quoted on purpose
           for PS_FILE in install.ps1 packaging/windows/build-msi.ps1 packaging/windows/build-msix.ps1 \
               windows/tests/planted-dlls.ps1 windows/tests/repair-unelevated.ps1 windows/tests/release-files.ps1 \
@@ -346,6 +352,8 @@ jobs:
           pacman -U --noconfirm /tmp/out/glide-remote-desktop-*.pkg.tar.zst
           pacman -Ql glide-remote-desktop
           test -f /usr/lib/systemd/user/glide-host.service
+          test "$(stat -c %U:%a /usr/lib/glide/allow-firewall)" = root:755
+          test -f /usr/share/polkit-1/actions/dev.brandino.glide.policy
           # Tied to this FFmpeg: pacman must refuse the next one until Glide is built for it.
           pacman -Qi glide-remote-desktop | grep -E 'libavcodec\.so=[0-9]+-64'
           glide --version | grep -F "$(cat ../../../VERSION)"

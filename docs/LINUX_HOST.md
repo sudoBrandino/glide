@@ -11,23 +11,52 @@ and not on a real graphics card.
 
 ## Install
 
-The releases have no finished package for Linux yet, so you build it on the PC from the latest release's
-source. Rust and clang are downloaded if they are missing.
+**The finished package comes with Glide 1.0.** As long as the
+[latest release](https://github.com/sudoBrandino/glide/releases/latest) is older than that,
+[build Glide yourself](#build-it-yourself). That takes a few commands and some minutes.
+
+From 1.0 on, there is a package for x86_64 PCs. Run this in a terminal, as yourself and not with `sudo`:
 
 ```sh
-sudo pacman -S --needed git base-devel
-git clone https://github.com/sudoBrandino/glide.git
-cd glide
-git checkout "$(git describe --tags --abbrev=0 --match 'v*' --exclude '*-*' origin/main)"
-cd packaging/linux/arch
-makepkg -si
+curl -fsSL https://raw.githubusercontent.com/sudoBrandino/glide/main/install.sh | bash
 ```
 
-The `git checkout` line picks the latest release. To try unfinished work on purpose, use
-`git checkout main && git pull` instead of it: nobody has tested that state as a whole.
+It downloads the package from the latest release, checks it against the release's `SHA256SUMS`, and hands
+it to pacman, apt or dnf, which asks for your password and shows what it will do before it does it. Nothing
+starts and nothing listens after that.
+
+| System | Package | Tried with |
+|---|---|---|
+| Omarchy 4.6 or later, Arch Linux | `Glide-X.Y.Z-arch-linux-x64.pkg.tar.zst` | installing, starting and using it |
+| Ubuntu 24.04 and 26.04, Debian 13 | `Glide-X.Y.Z-linux-x64.deb` | installing, starting and removing it |
+| Fedora 44 and 45 | `Glide-X.Y.Z-linux-x64.rpm` | installing, starting and removing it |
+
+Each release is checked that way on each of these systems. The desktops of Ubuntu 24.04 (GNOME 46, Plasma 5.27)
+and Debian 13 (GNOME 48, Plasma 6.3) haven't been tried with Glide.
+
+By hand, it is the same three steps. Download the package for your system and `SHA256SUMS` from
+[the latest release](https://github.com/sudoBrandino/glide/releases/latest) into the same folder, then there:
+
+```sh
+sha256sum -c SHA256SUMS --ignore-missing
+sudo pacman -U ./Glide-*-arch-linux-x64.pkg.tar.zst   # Omarchy, Arch
+sudo apt install ./Glide-*-linux-x64.deb              # Ubuntu, Debian
+sudo dnf install ./Glide-*-linux-x64.rpm              # Fedora
+```
 
 The package is called `glide-remote-desktop`. Arch's own `glide` package is something else (a media
 player). Both have a program named `glide`, so pacman offers to remove that one first.
+
+### Fedora and H.264
+
+Glide sends and shows H.264 video. Fedora's own FFmpeg does that with a small extra package, `openh264`, which
+comes from Cisco and is installed along with Glide. If it is missing, Glide says so when you connect. Then run this, and sign out and in again:
+
+```sh
+sudo dnf install openh264
+```
+
+The FFmpeg of [RPM Fusion](https://rpmfusion.org) works too, and encodes with less data for the same picture.
 
 ## Let other computers in
 
@@ -41,9 +70,9 @@ not with `sudo`.
    ```
 
    It prints the PC's address, such as `192.168.1.9:7422`.
-2. **Open the firewall.** Omarchy blocks incoming connections. When the firewall is on, `glide host on`
-   prints the command that lets Glide through, only from private networks and Tailscale. It asks for your
-   password. You need it once.
+2. **Open the firewall.** Omarchy blocks incoming connections, and so do some others. When the firewall (ufw or
+   firewalld) is on and may block Glide, `glide host on` prints the command that lets Glide through, only from
+   private networks and Tailscale. It asks for your password. You need it once.
 3. **Pair the other computer.**
 
    ```sh
@@ -52,10 +81,10 @@ not with `sudo`.
 
    Then add the PC's address in Glide on the other computer and connect within 2
    minutes. That computer shows six digits. Type them on the PC, and confirm on the other computer.
-   The PC doesn't show the digits itself, so pairing over the network needs
-   somebody who sees both screens.
+   The PC doesn't show the digits itself, so pairing over the network needs somebody who sees both screens.
    For those 2 minutes the PC announces its name in the local network, so that a device can offer it. That
-   needs Avahi (`avahi-publish-service`). Without it, only typing the address works.
+   needs Avahi, which comes with the packages for Ubuntu, Debian and Fedora. On Arch, install `avahi` and turn it on:
+   `sudo systemctl enable --now avahi-daemon`. Without it, only typing the address works.
 
 After that, the paired computer connects whenever you are logged in.
 
@@ -70,7 +99,7 @@ After that, the paired computer connects whenever you are logged in.
 | `glide host anywhere`, `glide host anywhere off` | Shows which server that is, or turns it off |
 
 From Glide 0.9.8 on, the picture travels over UDP, from this PC's port 7422, so a lost packet doesn't hold up
-the ones after it. That needs no firewall rule of its own: this PC sends first, and ufw lets the answers in.
+the ones after it. That needs no firewall rule of its own: this PC sends first, and the firewall lets the answers in.
 Where UDP doesn't get through, the picture uses the TCP connection. To keep everything on TCP, set
 `"udp": {"enabled": false}` in `~/.config/glide/host.json` and restart the host with
 `systemctl --user try-restart glide-host`.
@@ -105,7 +134,8 @@ connection as the picture:
   executable. Linux has no mark for downloaded files, so nothing warns you when you open one.
 - **Into any folder of this PC:** copy files or folders on the Mac or PC you sit at, then paste them in the file
   manager here. Only a paste gets the contents. Needs clipboard sync, Glide 0.9.9 or later on both computers, and
-  the package `fuse3`, which comes with Glide.
+  the package `fuse3`, which comes with Glide. Not on GNOME, which doesn't let Glide do that: send the files there
+  instead.
 - **From this PC:** copy them in the file manager here, then paste them on a Mac (macOS 15 or later) or a Windows PC
   in any folder.
 - **In a window on a Mac:** paired computers can open the folders of this PC without its screen, get files and put files
@@ -141,6 +171,35 @@ PC has a single display; otherwise it is a mouse. The same goes for touch and pe
 GNOME and KDE.
 [What works with which computer](USER_GUIDE.md#game-controllers-touch-and-pen).
 
+### After a restart
+
+Glide starts with your desktop. So after a restart nobody can connect until
+
+1. the disk is unlocked, if it is encrypted, and
+2. somebody is signed in.
+
+Both happen at the PC itself: Glide doesn't run yet and can't show either screen. `glide host`
+says which of the two your PC asks for, as far as Glide can tell without administrator rights.
+
+**What we recommend:** don't shut the PC down when you leave, let it sleep. After sleep everything is as it was,
+nobody has to type a disk password, and the lock screen can be unlocked from the other computer. Glide can
+[wake a sleeping PC](USER_GUIDE.md#wake-a-sleeping-computer) over the network if its network card and its firmware
+(BIOS) settings allow that. Try it once before you rely on it.
+
+Two other ways exist. Both give up protection, so Glide doesn't set them up for you:
+
+| Way | What it gives up |
+|---|---|
+| **The disk unlocks by itself:** the security chip (TPM) does it, or on Omarchy **Setup → Security → Passwordless Login** | Whoever takes the whole PC can start it up to the sign-in screen, or to your desktop if it also signs in by itself. With Omarchy's switch the key lies on the disk's unencrypted part, so whoever has the PC can read everything on it. Omarchy doesn't lock after sleep any more either |
+| **The PC signs you in by itself** (automatic login) | **Your desktop is open to anyone who sits at the PC after a restart,** with your files and everything you are signed in to. We don't recommend it as a way to reach your PC, unless nobody else can get to it |
+
+Omarchy signs you in by itself when the disk is encrypted, because the disk password already was the question. That is
+fine as long as the disk asks for it.
+
+If the PC has to restart while you are away, and its disk is encrypted, Debian, Ubuntu and Arch can also ask for
+the disk password over SSH (`dropbear-initramfs`, or a hook for `mkinitcpio`). That takes some knowledge, and it only
+unlocks the disk: somebody still has to sign in.
+
 ### Power and hiding the screen
 
 The computer that controls this PC can lock it, put it to sleep, log out, restart and shut it down, and make its
@@ -162,8 +221,8 @@ for every computer. On Linux:
 
 ## Control another computer
 
-This needs Glide 0.9.8 or later on this PC. Allow it on the other computer first: in Glide's settings on a
-Mac or a Windows PC, or [as above](#let-other-computers-in) on Linux. Then, in a terminal here:
+Allow it on the other computer first: in Glide's settings on a Mac or a Windows PC, or
+[as above](#let-other-computers-in) on Linux. Then, in a terminal here:
 
 ```sh
 glide connect ADDRESS
@@ -173,8 +232,7 @@ The address is the other computer's name or IP address. Glide finds out by itsel
 PC or a Linux PC answers there; add `:PORT` only if Glide uses another port there. If both computers are on Tailscale, Glide uses that by itself.
 
 In the same network you don't need the address: start pairing on the other computer, run `glide connect` alone,
-and choose from the list. This uses Avahi (`avahi-daemon` and `avahi-browse`; the package is `avahi-utils` on Debian
-and Ubuntu, `avahi` on Arch).
+and choose from the list. This uses Avahi, too ([above](#let-other-computers-in)).
 
 **The first time,** let the other computer accept a new one: **Glide → Pair New Viewer…** on a Mac,
 **This computer → Pair a computer** on a Windows PC, `glide host pair` on Linux. Both sides then show, or
@@ -215,7 +273,7 @@ and Macs can't take a microphone yet.
 files copied here** in the menu. The other computer saves them. On a Windows PC or a Mac (macOS 15 or later) you can also
 paste files you copied here straight into any folder; clipboard sync has to be on. Hyprland and Sway don't pass on drags from
 programs that run under Xwayland: copy there instead. To get files, copy them there and paste them here in any
-folder of the file manager, with clipboard sync on. Or press Ctrl+Alt+Shift+V: then they land in the folder `Glide` in your Downloads folder, readable only by you, and Glide
+folder of the file manager, with clipboard sync on (not on GNOME). Or press Ctrl+Alt+Shift+V: then they land in the folder `Glide` in your Downloads folder, readable only by you, and Glide
 never opens them or makes them executable. Nothing is overwritten. In `~/.config/glide/config.json`, `"file_transfer": false` turns
 all of this off, `"file_receive": false` only lets you send, and `"download_dir"` names another folder.
 
@@ -228,8 +286,8 @@ Glide also runs on GNOME and KDE Plasma 6, with their Wayland sessions. X11 sess
 `glide host` says so if your desktop doesn't work with Glide.
 
 **What this was tested with:** Ubuntu 26.04 with GNOME 50.1 and with KDE Plasma 6.6, in a virtual machine and
-with test programs on the other side. On Fedora 45 only GNOME 51.2, without a screen: picture, input and
-clipboard. No computer with a real graphics card was tested, and no older version.
+with test programs on the other side. The same on Fedora 45 with KDE Plasma 6.8; there GNOME 51.2 only without a
+screen: picture, input and clipboard. No computer with a real graphics card was tested, and no older version.
 
 ### Install it on Ubuntu or Fedora
 
@@ -318,52 +376,101 @@ accounts. Do this only where you trust everybody who can reach it. Glide never c
 
 ### Controlling another computer from GNOME or KDE
 
-It works as [above](#control-another-computer), with three differences on GNOME:
+It works as [above](#control-another-computer), with four differences on GNOME:
 
 - The first time, GNOME asks whether Glide may take over shortcuts. Allow it, so that the Super key and
   Alt+Tab go to the other computer. **Super+Esc** gives them back to GNOME.
 - What was copied on one computer can be pasted on the other as soon as Glide's window is active again: GNOME
   shows its clipboard only to the active window.
+- Files copied on the other computer can't be pasted in the file manager here. Press Ctrl+Alt+Shift+V instead: they
+  land in the folder `Glide` in your Downloads folder.
 - If a password manager on this computer ends right after you copied a password, GNOME keeps the text but not the
   mark that it is a secret, and Glide sends it like any other text once its window is active. So leave the password
   manager open, or turn **Clipboard sync** off.
 
 ## Update
 
+Glide never looks for updates itself. The [releases page](https://github.com/sudoBrandino/glide/releases)
+has them, and with a GitHub account, **Watch → Custom → Releases** there sends you a message for each one. To
+update, run the same command as for [installing](#install) (from 1.0 on; before that, [build the newer
+release](#build-it-yourself)). If you have the latest release, it says so and changes nothing. `glide update` says
+which version you have. A computer that controls this one can't update it.
+
+A host that is running keeps the old version until you log in again or run
+`systemctl --user try-restart glide-host`, which ends the current connection.
+
+### When a system update stops
+
+This is about Omarchy and Arch. The packages for the other systems work with several versions of FFmpeg.
+
+Each Arch package is built for one version of FFmpeg, which changes about once a year. If your system is about
+to get the next one, pacman stops the whole update instead of leaving you a Glide that doesn't start:
+
+```
+error: failed to prepare transaction (could not satisfy dependencies)
+:: installing ffmpeg (…) breaks dependency 'libavcodec.so=63-64' required by glide-remote-desktop
+```
+
+Nothing has changed at that point, and Glide keeps working. Either wait with the update until there is a newer
+Glide, or remove Glide, update, and install it again. Your settings and pairings stay, and so does the switch
+that lets other computers in:
+
 ```sh
+sudo pacman -R glide-remote-desktop
+sudo pacman -Syu
+```
+
+On Omarchy, use its own update instead of the second line. Then install Glide as [above](#install). If there is
+no Glide for your FFmpeg yet, `install.sh` tells you, and you can [build it yourself](#build-it-yourself). Don't
+remove Glide while you are connected to this PC with it: the connection ends, and you need somebody at the
+PC to go on.
+
+## Build it yourself
+
+On Omarchy and Arch, for a release without a finished package (before 1.0), or an FFmpeg that no release fits
+yet. Rust and clang are downloaded if they are missing.
+
+```sh
+sudo pacman -S --needed git base-devel
+git clone https://github.com/sudoBrandino/glide.git
 cd glide
-git fetch --tags
 git checkout "$(git describe --tags --abbrev=0 --match 'v*' --exclude '*-*' origin/main)"
 cd packaging/linux/arch
 makepkg -si
 ```
 
-Your package manager installs new versions, so Glide doesn't look for any itself. `glide update` says which
-version you have, and a computer that controls this one can't update it.
-
-A host that is running keeps the old version until you log in again or run
-`systemctl --user try-restart glide-host`, which ends the current connection.
-
-**When a system update stops** with *breaks dependency 'libavcodec.so=…' required by
-glide-remote-desktop*, Arch has a new FFmpeg and Glide has to be built again for it. Remove Glide,
-update, and install it again. The settings, the pairings and the switch stay as they are:
-
-```sh
-sudo pacman -R glide-remote-desktop
-# update the system, then in glide/packaging/linux/arch:
-makepkg -sif
-```
+The `git checkout` line picks the latest release. For a newer one later, run `git fetch --tags` and then the last
+three lines again; to build the same one again for a new FFmpeg, `makepkg -sif`. To try unfinished work on
+purpose, use `git checkout main && git pull` instead of the `git checkout` line: nobody has tested that state
+as a whole.
 
 ## Remove
 
 ```sh
 glide host off
-sudo pacman -Rs glide-remote-desktop
+sudo pacman -Rs glide-remote-desktop    # Ubuntu, Debian: sudo apt purge …; Fedora: sudo dnf remove …
 rm -r ~/.config/glide     # optional: also forget the settings, this PC's key and the pairings
 ```
 
-The firewall rules stay. `sudo ufw status numbered` lists them with the comment *Glide*, and
-`sudo ufw delete NUMBER` removes one.
+The firewall rules stay, also after the package is gone: one for each private network, six in all.
+`sudo ufw status` lists them with the comment *Glide*. This takes them out again (with another
+number, if you changed the port):
+
+```sh
+for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fe80::/10 fc00::/7; do
+    sudo ufw delete allow proto tcp from $net to any port 7422; done
+```
+
+With firewalld (Fedora), `sudo firewall-cmd --list-all-zones` lists them as rich rules with the port 7422, and
+this takes them out of all zones:
+
+```sh
+for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fe80::/10 fc00::/7; do
+    case $net in *:*) f=ipv6 ;; *) f=ipv4 ;; esac
+    for zone in $(firewall-cmd --get-zones); do sudo firewall-cmd -q --permanent --zone=$zone \
+        --remove-rich-rule="rule family=$f source address=$net port port=7422 protocol=tcp accept"; done; done
+sudo firewall-cmd --reload
+```
 
 ## What works, and what doesn't yet
 
@@ -382,7 +489,7 @@ When this PC is controlled:
   text mode, and X11.
 - **The mouse pointer** moves without the picture's delay, except over apps that draw a pointer of their
   own (some games and design programs) and with a Hyprcursor-only theme: there it is part of the picture.
-- **After a restart** nobody can connect until someone has unlocked the disk and logged in at the PC.
+- **After a restart** nobody can connect until somebody is signed in at the PC ([more](#after-a-restart)).
 - **Passwords you copy** are kept from the other computer only when the password manager marks them as
   secret.
 - **On GNOME,** if Glide is stopped by force while a password from the other computer is on the clipboard, it
@@ -396,7 +503,7 @@ When it controls another computer:
   answered from here.
 - **The picture** is decoded by the graphics card if it can, which hasn't been tested on a real one yet.
   Without that, the processor does it, and Glide asks for at most 1920 pixels across and 60 frames a second.
-- **Not yet:** a list of your computers and a settings window, sharp text mode, the relative mouse for games,
-  security keys and USB devices.
+- **Not yet:** a list of your computers and a settings window, sharp text mode, the relative
+  mouse for games, security keys and USB devices.
 - **After you close the window,** Glide keeps running as long as what you copied on the other computer is on
   the clipboard: on Wayland it would be gone otherwise. Ctrl+C in the terminal ends it.

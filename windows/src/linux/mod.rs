@@ -5,6 +5,8 @@
 pub mod decode;
 #[cfg(feature = "linux-desktop")]
 pub mod frame;
+#[cfg(feature = "linux-desktop")]
+pub mod h264;
 pub mod host_command;
 pub mod nearby;
 pub mod notify;
@@ -13,6 +15,7 @@ pub mod promised;
 pub(crate) mod pipe;
 #[cfg(feature = "linux-desktop")]
 pub(crate) mod sign;
+pub mod restart;
 pub mod socket;
 pub mod stopped;
 #[cfg(feature = "linux-desktop")]
