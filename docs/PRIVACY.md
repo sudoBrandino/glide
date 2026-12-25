@@ -33,6 +33,7 @@ and there is no broadcast discovery. With `--tailscale-only`, Glide never announ
 | Wake packets with the address of the network card | your own network, for every device in it to see | when you press **Wake**, or connect to a computer that doesn't answer | don't connect |
 | Keyboard and mouse input, clipboard (if on), files you transfer, the viewer's screen size | the host you connect to | while a session runs | disconnect |
 | With text from the clipboard: its look (fonts, colors, tables, links), and the picture of it that a program such as Excel offers. Glide first takes out the address of the page it was copied from, pictures in it, links to files, scripts, and the author and title of a document. For text that a password manager marks, no look is sent | the other computer | when you copy formatted text while the clipboard is synced, both ways | turn off clipboard sync |
+| The text on your clipboard, typed there like on a keyboard. Also if a password manager marks it, or clipboard sync is off | the host you connect to | only when you choose **Type the clipboard**, once for each time | don't choose it. Any key or click stops it |
 | The handshake: public keys and the viewer's name. The 6-digit code you compare is worked out on each computer, not sent | the other computer | when you connect or pair | don't connect |
 | A lookup of the computer's address in DNS, to learn its name | your network's DNS (usually your router); for a `.local` name the computers in your local network | after connecting to a computer with a private address such as 192.168.1.20 | save the computer by its name or its Tailscale address |
 | A lookup of that name, and the start of a handshake (one-time keys, not the viewer's name) | the same, and the computer that answers to the name | when a paired computer doesn't answer at its saved private address, or another one does | as above, or remove the computer |
@@ -153,7 +154,7 @@ development):
   that one session instead of a pairing, and records who, which host, when, the permissions, the
   approval, the duration and the bytes in each direction;
 - during a managed session, audit events from Glide: who ended the session; error codes and short
-  messages; for each clipboard transfer its direction, kind (text or image) and size, never its
+  messages; for each clipboard transfer, also when the clipboard is typed, its direction, kind (text or image) and size, never its
   contents; for file transfers the number, the total size and, on purpose, the **names** of the files or
   of the folders they were sent in, so that the organization can see what was exchanged (it
   can turn names off with its `audit_file_names` setting). These events wait in memory until they are

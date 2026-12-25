@@ -44,9 +44,10 @@ use crate::view_size::{Poll, StreamResolution};
 use crate::viewer::microphone::{Here, Microphone};
 use crate::viewer::panes::Pane;
 use crate::viewer::pointer::Do;
+use crate::viewer::typing::{self, Typing};
 use crate::viewer::{joysticks, pads, power};
 use crate::viewer::session::{self, Extras, Platform, RenderCmd, Session, Shared, SkSetup, Source, Start};
-use ask::{Question, Request};
+use ask::{Command, Question, Request};
 use files::Files;
 use focus::Focus;
 use focused_clipboard::{Focused, Windows};
@@ -108,6 +109,8 @@ enum News {
     File(Notice),
     /// To say in the window in use.
     Note(String),
+    /// The clipboard's text, or why there is none, to type from this window (`Win::id`) over this connection.
+    Type(u32, u64, Result<typing::Text, String>),
     /// This computer's microphone went on or off for the other one, or somebody listens now; and what to say.
     Microphone(Option<String>),
 }
@@ -422,6 +425,8 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
         pads: pads.clone(),
         playing: None,
 
+        typing: Typing::default(),
+        to_type: None,
         wheel: WheelState::default(),
         focus: Focus::default(),
         released: Cell::new(false),
@@ -509,6 +514,9 @@ struct View {
     /// What the controllers' thread was last told about the keyboard, and when.
     playing: Option<(bool, Instant)>,
 
+    typing: Typing,
+    /// The clipboard is being read for it: in which window it was chosen, over which connection.
+    to_type: Option<(u32, u64)>,
     wheel: WheelState,
     focus: Focus,
     /// The host was told to let go of everything.
@@ -560,7 +568,7 @@ impl View {
         }
         loop {
             let now = Instant::now();
-            let mut until = [self.keyboard.repeat_in(now), self.focus.due_in(now)].into_iter().flatten().fold(TICK, Duration::min);
+            let mut until = [self.keyboard.repeat_in(now), self.focus.due_in(now), self.typing.due_in(now)].into_iter().flatten().fold(TICK, Duration::min);
             for w in &mut *wins {
                 let due = [self.check_size(w, now), w.question.as_ref().and_then(|q| q.due_in(now)), w.menu.as_ref().and_then(|m| m.due_in(now)), w.touch.due_in(now)];
                 until = due.into_iter().flatten().fold(until, Duration::min);
@@ -585,6 +593,7 @@ impl View {
                 self.look_at_menu(w)?;
                 self.look_at_touch(w)?;
             }
+            self.type_on(wins);
             self.let_all_go(wins)?;
             self.look_at_pads(wins);
             for w in &mut *wins {
@@ -623,6 +632,48 @@ impl View {
         }
     }
 
+    /// What is due of the text that is being typed there.
+    fn type_on(&mut self, wins: &[Win]) {
+        if !self.typing.is_on() {
+            return;
+        }
+        let window = wins.iter().find(|w| Some(w.id) == self.focus.window && !w.taken()).map(|w| w.id as isize);
+        let here = typing::Now { window, takes: self.shared.takes_typed_text() == Some(true), connection: self.shared.connection() };
+        match self.typing.step(here, Instant::now()) {
+            typing::Next::Wait => {}
+            typing::Next::Send(m) => self.send(m),
+            typing::Next::Stopped => self.note(typing::STOPPED),
+        }
+    }
+
+    /// Whether a key or a button only stopped the typing.
+    fn stops_typing(&mut self, what: u32, down: bool) -> bool {
+        if down {
+            self.to_type = None;
+        }
+        let p = self.typing.press(what, down, Instant::now());
+        if p == typing::Press::Stops {
+            self.note(typing::STOPPED);
+        }
+        p != typing::Press::Passes
+    }
+
+    /// Reads the clipboard for it. The app that it was copied in may take its time, so on another thread.
+    fn type_clipboard(&mut self, w: &Win) {
+        let Some(connection) = self.shared.connection().filter(|_| self.shared.takes_typed_text() == Some(true)) else { return };
+        self.to_type = Some((w.id, connection));
+        let (id, post, windows) = (w.id, self.post.clone(), self.desk.windows.clone());
+        std::thread::spawn(move || {
+            let text = open_clipboard(&windows).and_then(|b| clipboard::text_on(b.as_ref()));
+            post.send(News::Type(id, connection, text.map_err(|e| format!("Can’t read the clipboard: {e}")).and_then(|t| typing::Text::new(&t))));
+        });
+    }
+
+    fn start_typing(&mut self, text: typing::Text, window: u32, connection: u64) {
+        self.typing.start(text, window as isize, connection, Instant::now());
+        self.note(typing::STARTED);
+    }
+
     /// Controllers play on the other computer while a window has the keyboard. Their thread wants to hear
     /// that the windows are alive, too.
     fn look_at_pads(&mut self, wins: &[Win]) {
@@ -656,6 +707,12 @@ impl View {
             Event::Pen(_, at) => Some(at),
             _ => w.moment.iter().find(|f| f.phase == Phase::Down).map(|f| f.at),
         };
+        if at.is_some() && !matches!(e, Event::Pen(p, _) if !p.touches()) {
+            self.to_type = None;
+            if self.typing.stop() {
+                self.note(typing::STOPPED);
+            }
+        }
         let ours = at.is_some_and(|at| self.is_ours(w, at));
         let (place, video) = {
             let stage = w.window.stage();
@@ -894,6 +951,7 @@ impl View {
             microphone: self.desk.microphone.as_ref().and_then(|m| m.switch()),
             audio_muted: self.sound.as_ref().map(|s| session::Sound::muted(&**s)),
             clipboard_on: self.desk.clipboards.lock().unwrap().sharing.on,
+            types_clipboard: sh.takes_typed_text(),
             fullscreen: w.bar.look.fullscreen,
             keyboard_released: !self.keyboard.captured,
             bar_pinned: self.pinned,
@@ -1037,6 +1095,7 @@ impl View {
             Cmd::Disconnect => self.pause(true),
             Cmd::Connect => self.pause(false),
             Cmd::ToggleClipboard => self.switch_clipboard(w),
+            Cmd::TypeClipboard => self.type_clipboard(w),
             Cmd::SendFiles => {
                 let windows = self.desk.windows.clone();
                 self.send_files(move |f| f.send_copied(&windows));
@@ -1093,7 +1152,7 @@ impl View {
                 let on = *self.shared.host_type.lock().unwrap();
                 let (question, chosen) = self.shared.power.lock().unwrap().chosen(c, &host, on);
                 match question {
-                    Some(q) => self.ask_in_window(w, Question::before(chosen, q, self.focus.window == Some(w.id), Instant::now())),
+                    Some(q) => self.ask_in_window(w, Question::before(Command::Power(chosen), q, self.focus.window == Some(w.id), Instant::now())),
                     None => self.power(chosen),
                 }
             }
@@ -1203,7 +1262,10 @@ impl View {
     fn look_at_question(&mut self, w: &mut Win) -> Result<(), String> {
         let (size, scale) = w.room();
         // The connection it is about.
-        let stands = |c| self.live() && self.shared.power.lock().unwrap().stands(c);
+        let stands = |c: &Command| match c {
+            Command::Power(c) => self.live() && self.shared.power.lock().unwrap().stands(*c),
+            Command::Type(_, connection) => self.shared.connection() == Some(*connection),
+        };
         let over = w.question.as_ref().is_some_and(|q| q.over(stands));
         let Some(q) = &mut w.question else { return Ok(()) };
         // The other computer may have ended it: that isn't the user's no.
@@ -1221,8 +1283,10 @@ impl View {
         let locks = self.keyboard.on_focus(self.focus.window.is_some());
         self.send(locks);
         w.look = true;
-        if let Some(c) = command.filter(|_| answer == Some(true)) {
-            self.power(c);
+        match command.filter(|_| answer == Some(true)) {
+            Some(Command::Power(c)) => self.power(c),
+            Some(Command::Type(text, connection)) => self.start_typing(text, w.id, connection),
+            None => {}
         }
         Ok(())
     }
@@ -1324,6 +1388,7 @@ impl View {
     /// The keyboard came to a window, or left it. From one of Glide's windows to the next a finger stays
     /// down and controllers play on; held keys and buttons are let go of.
     fn on_focus(&mut self, w: &mut Win, on: bool) {
+        self.typing.forget_held();
         let held = self.held != 0 || self.keyboard.holds();
         let ends = if on { self.focus.came(w.id, held) } else { self.focus.went(w.id, held, Instant::now()) };
         if ends {
@@ -1372,6 +1437,14 @@ impl View {
             }
         }
         if self.for_menu(w, e)? {
+            return Ok(());
+        }
+        let pressed = match e {
+            Event::Key(key, down) if self.focus.window == Some(w.id) => Some((key.code, down)),
+            Event::Button(b, down) => Some((u32::MAX - u32::from(b), down)),
+            _ => None,
+        };
+        if pressed.is_some_and(|(what, down)| self.stops_typing(what, down)) {
             return Ok(());
         }
         match e {
@@ -1528,6 +1601,22 @@ impl View {
                 self.ask_pairing(&mut wins[i], r);
             }
             News::Note(text) => self.note(&text),
+            News::Type(id, connection, text) => {
+                // Not if something was pressed since, or another text was chosen.
+                if self.to_type.take_if(|t| *t == (id, connection)).is_none() || self.shared.connection() != Some(connection) {
+                    return Ok(());
+                }
+                let Some(w) = wins.iter_mut().find(|w| w.id == id && !w.taken()) else { return Ok(()) };
+                let host = self.shared.host_name.lock().unwrap().clone();
+                match text.map(|t| (t.question(&host), t)) {
+                    Err(why) => self.note(&why),
+                    Ok((None, t)) => self.start_typing(t, id, connection),
+                    Ok((Some(q), t)) => {
+                        let focused = self.focus.window == Some(id);
+                        self.ask_in_window(w, Question::before(Command::Type(t, connection), q, focused, Instant::now()));
+                    }
+                }
+            }
             News::Microphone(note) => {
                 // (`look_after` shows it in every window.)
                 if let Some(t) = note {
@@ -1583,7 +1672,7 @@ impl View {
                 let asked = self.shared.power.lock().unwrap().not_locked(&host);
                 if let Some((q, chosen)) = asked.filter(|_| wins[i].question.is_none()) {
                     let focused = self.focus.window == Some(wins[i].id);
-                    self.ask_in_window(&mut wins[i], Question::before(chosen, q, focused, Instant::now()));
+                    self.ask_in_window(&mut wins[i], Question::before(Command::Power(chosen), q, focused, Instant::now()));
                 }
             }
             E::NotLocked => {} // the note says it

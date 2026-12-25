@@ -62,6 +62,20 @@ import Testing
         #expect(ViewerInput.mediaKey(subtype: 7, data1: 16 << 16 | 0x0A00) == nil)
     }
 
+    @Test func theMenuOffersTypingOnlyWhereItWorks() {
+        var s = SessionMenuState(computer: "Gaming PC", streaming: true)
+        func offered() -> SessionMenuItem? {
+            SessionMenu.build(s).first { if case .command(.typeClipboard, _, _, _) = $0 { return true } else { return false } }
+        }
+        #expect(offered() == nil, "an older Glide, or not allowed")
+        for now in [true, false] {
+            s.typesClipboard = now
+            #expect(offered() == .command(.typeClipboard, "Type the Clipboard", enabled: now))
+        }
+        s.control = false
+        #expect(offered() == nil)
+    }
+
     @Test func theMenuOffersTheRelativeMouseOnlyWhereItWorks() {
         var s = SessionMenuState(computer: "Gaming PC", streaming: true)
         func offered() -> SessionMenuItem? {

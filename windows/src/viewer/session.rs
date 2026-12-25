@@ -13,7 +13,7 @@ use crate::menu_model;
 use crate::identity::Identity;
 use crate::net::{Auth, ClockSync, Closed, ConnectError, Connection, NetEvent, PairingUi, Sender};
 use crate::peers;
-use crate::protocol::{self, AudioConfig, ClientMsg, HostMsg, HostType, Mode, VideoConfig, ViewerScreen, AUDIO_CODEC_OFF, FRAME_FLAG_KEYFRAME, FRAME_FLAG_REFRESH, FRAME_FLAG_SHARP};
+use crate::protocol::{self, AudioConfig, ClientMsg, HostMsg, HostType, Mode, VideoConfig, ViewerScreen, AUDIO_CODEC_OFF, FRAME_FLAG_KEYFRAME, FRAME_FLAG_REFRESH, FRAME_FLAG_SHARP, INPUT_CAPS_TEXT};
 use crate::render_queue::RenderQueue;
 use crate::session_log::{self, Arrival, AudioState, AudioTotals, LocalClose, SessionLog, SessionStats};
 use crate::ui::session::Bar;
@@ -756,6 +756,20 @@ impl Shared {
     }
 
     /// The host said what its screen shows (§3.7), or (None) a new connection starts at the desktop.
+    /// Which connection there is now.
+    pub(crate) fn connection(&self) -> Option<u64> {
+        let live = self.sender.lock().unwrap().is_some();
+        live.then(|| self.power.lock().unwrap().connection())
+    }
+
+    /// Whether this computer's text could be typed there now (`viewer::typing`), if this session may do it. None: the
+    /// other computer takes no typed text.
+    pub(crate) fn takes_typed_text(&self) -> Option<bool> {
+        let text = self.input_caps.load(Ordering::Relaxed) & INPUT_CAPS_TEXT != 0;
+        // Not at a lock screen or a question for an administrator, whoever could answer it from here.
+        (text && self.sender.lock().unwrap().is_some()).then(|| *self.host_screen.lock().unwrap() == HostScreen::DESKTOP)
+    }
+
     fn set_host_screen(&self, now: Option<HostScreen>, tx: &RenderQueue<RenderCmd>) {
         let queue = |c| self.input_tx.get().map(|q| q.send(c));
         let mut screen = self.host_screen.lock().unwrap();

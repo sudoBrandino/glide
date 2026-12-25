@@ -289,6 +289,7 @@ Everything you can adjust during a session is in one **Controls** menu. Open it:
 | Mute Sound | See [Sound](#sound). Only with a computer that sends sound |
 | Use Your Microphone on … | See [Microphone](#microphone). Only with a computer that can take one: Linux, for now |
 | Clipboard Sync | See [Clipboard](#clipboard). Not with a computer that has none, or if your organization doesn't allow it |
+| Type the Clipboard | For fields that take no paste: see [Clipboard](#clipboard). Only with a computer that takes typed text |
 | Stats Overlay | Frame rate, decode time, delay, bandwidth, picture size and codec, top left |
 | Enter / Exit Full Screen, Release Keyboard | As the shortcuts below |
 | Input → Relative Mouse (Games, 3D) | See [Relative mouse](#relative-mouse). Only with a PC that takes it |
@@ -416,6 +417,15 @@ after 0.9.8 on both computers; otherwise plain text arrives. Pictures inside a t
   records the direction, the kind and the size, never the content.
 
 This needs Glide 0.9.7 or later on both computers. For files, see the next section.
+
+**Where pasting doesn't work,** choose **Type the Clipboard** in the Controls menu (on a PC: **Type the clipboard** in
+Glide's menu). Glide types the text of this computer's clipboard on the other one. Click into the field there first.
+
+- Any key or click stops it. So does switching to another window, and a lock screen or an administrator prompt there.
+- If the text has line breaks or tabs, Glide asks first: Return can send a message or run a command.
+- Up to 5000 characters, without fonts and colors. It works with clipboard sync off too, and with a password from a password manager.
+- The other computer needs a version after 0.9.8. On a Linux computer it works with Hyprland and similar desktops, not
+  yet with GNOME and KDE, and only for characters that its keyboard layout has.
 
 ### File transfer
 

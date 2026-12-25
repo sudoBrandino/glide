@@ -5,7 +5,7 @@ import PackageDescription
 // needs: the same files, through the symbolic link Core/GlideCore. On Linux, for `swift test` only,
 // stand-ins replace the Apple modules that part imports (Linux/).
 let coreFiles = [
-    "AnnexB", "Bytes", "Channel", "Cloud/CloudText", "Cloud/CloudTypes", "Cloud/JSONValue", "ClipboardFormatted", "ClipboardLogic", "ConfigFile", "Crypto", "DialPolicy", "DisplayModePolicy", "Displays", "FileNames",
+    "AnnexB", "Bytes", "Channel", "Cloud/CloudText", "Cloud/CloudTypes", "Cloud/JSONValue", "ClipboardFormatted", "ClipboardLogic", "ClipboardTyping", "ConfigFile", "Crypto", "DialPolicy", "DisplayModePolicy", "Displays", "FileNames",
     "FindAgain", "HIDKeymap", "HostInputGate", "InputLogic", "JitterBuffer", "LogText", "MediaRecovery", "Messages", "Noise", "Pads", "Pairing", "Power",
     "SecureInputGate", "SecureLink", "SecureOuter", "SecureScreens", "SecureScreensText", "SecureWire", "SecurityKeys", "SessionLog", "SoundMessages",
     "SessionStats", "StreamLimits", "Streams", "Tailscale", "TouchPen", "UdpVideo", "UdpVideoReceiver", "UdpViewer", "UpdateWire", "USBDriverIndex", "USBIP", "USBRedirect", "Version", "VideoBacklog", "ViewSize",

@@ -11,6 +11,7 @@ use crate::ui::prompt::{Answer, Mark, Middle, Prompt, Shown, WIDTH};
 use crate::ui::session::Picture;
 use crate::ui::widgets::Kind;
 use crate::viewer::power::Chosen;
+use crate::viewer::typing;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -27,7 +28,14 @@ pub struct Request {
 enum About {
     Pairing(Request),
     /// Something in the menu.
-    Command(Chosen),
+    Command(Command),
+}
+
+/// What happens after a yes.
+pub enum Command {
+    Power(Chosen),
+    /// This text is typed there, over this connection.
+    Type(typing::Text, u64),
 }
 
 /// A question while it is on the screen.
@@ -90,7 +98,7 @@ impl Question {
     }
 
     /// Before `c` is done.
-    pub fn before(c: Chosen, q: crate::viewer::power::Question, focused: bool, now: Instant) -> Question {
+    pub fn before(c: Command, q: crate::viewer::power::Question, focused: bool, now: Instant) -> Question {
         let p = Prompt {
             heading: q.title,
             text: q.text,
@@ -110,18 +118,18 @@ impl Question {
     }
 
     /// What a yes is for; None: pairing, which has its answer already.
-    pub fn command(&self) -> Option<Chosen> {
-        match &self.about {
+    pub fn command(self) -> Option<Command> {
+        match self.about {
             About::Pairing(_) => None,
-            About::Command(c) => Some(*c),
+            About::Command(c) => Some(c),
         }
     }
 
     /// Nobody waits for the answer any more. `stands`: the connection it was chosen for does.
-    pub fn over(&self, stands: impl Fn(Chosen) -> bool) -> bool {
+    pub fn over(&self, stands: impl Fn(&Command) -> bool) -> bool {
         match &self.about {
             About::Pairing(r) => r.cancel.load(Ordering::SeqCst),
-            About::Command(c) => !stands(*c),
+            About::Command(c) => !stands(c),
         }
     }
 

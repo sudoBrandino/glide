@@ -539,7 +539,8 @@ admin).
 Reported by clients through `POST /v1/audit`, attributed to the reporting device, accepted only
 for a session that device is part of (or none): `session.file_sent`, `session.file_received`
 (`count`, `bytes`, `names?`, `names_omitted?`, `partial?`), `session.clipboard` (`direction`,
-`kind`: `text`|`image`, `bytes`; never contents), `session.local_end` (`by`:
+`kind`: `text`|`image`, `bytes`; never contents; also when a viewer types its clipboard, §3.6 of
+[PROTOCOL.md](PROTOCOL.md)), `session.local_end` (`by`:
 `host_user`|`viewer_user`), `session.power` (`action`: `lock`|`sleep`|`sign_out`|`restart`|`shut_down`,
 a command the host accepted), `session.privacy_screen` (`on`; when it ended, also `reason`:
 `viewer`|`taken_back`|`not_allowed`|`not_locked`|`locked`|`failed`), `client.error` (`code`, `message`).

@@ -162,6 +162,11 @@ impl HostPower {
         })
     }
 
+    /// Which connection there is, or was last.
+    pub fn connection(&self) -> u64 {
+        self.connection
+    }
+
     /// The connection is still the one this was chosen for.
     pub fn stands(&self, c: Chosen) -> bool {
         c.connection == self.connection

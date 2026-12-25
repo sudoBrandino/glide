@@ -224,6 +224,9 @@ final class ViewerSession: NSObject, KeySink {
     /// How the main window's display is set, and this Mac's as the host knows it: only one that isn't a Mac is told (§3.3).
     private var hostDisplay: HostDisplay?
     private var sentScreen: ViewerScreen?
+    /// The clipboard, typed there as if by hand (§3.6).
+    private var typing = ClipboardTyping()
+    private var typingTimer: Timer?
     /// Power commands and the privacy screen of the other computer (§12).
     private var power = HostPower()
     private var powerAlert: NSAlert?
@@ -468,6 +471,7 @@ final class ViewerSession: NSObject, KeySink {
         s.microphone = phase == .streaming ? microphone?.isOn : nil
         s.microphoneSign = microphone?.sign
         s.clipboard = clip.checked(streaming: phase == .streaming, allowed: clipboardAllowed)
+        s.typesClipboard = typesClipboard
         s.files = phase == .streaming ? files?.state : nil
         if PromisedDrop.isBusy(self) { s.files?.busy = true }
         if onShowFiles == nil { s.files?.shows = false }
@@ -492,6 +496,7 @@ final class ViewerSession: NSObject, KeySink {
         case .toggleStats: toggleStats()
         case .toggleMute: toggleMute()
         case .toggleMicrophone: microphone?.toggle()
+        case .typeClipboard: typeClipboard()
         case .toggleFullScreen: toggleFullScreen()
         case .toggleKeyboard: setKeyboardReleased(!keyboardReleased)
         case .toggleRelativeMouse: toggleRelativeMouse()
@@ -656,6 +661,59 @@ final class ViewerSession: NSObject, KeySink {
         clipSync?.stop()
         clipSync = nil
     }
+
+    // MARK: Typing the clipboard (PROTOCOL.md §3.6)
+
+    /// Whether it could be typed on the other computer now. nil: not with this one, or not in this session: an
+    /// organization decides about input and about the clipboard.
+    private var typesClipboard: Bool? {
+        guard phase == .streaming, pcInput.caps.contains(.text), cloud?.permissions?.control ?? true, clipboardDirections.send else { return nil }
+        // Not at a lock screen or a question for an administrator, whoever could answer it from here.
+        return (hostState?.screen ?? .desktop) == .desktop && !secureScreenShown
+    }
+
+    private func typeClipboard() {
+        guard typesClipboard == true, mayAsk else { return }
+        let text: ClipboardTyping.Text
+        // Also one that is marked secret: it was just chosen to be typed.
+        do { text = try ClipboardTyping.Text(NSPasteboard.general.string(forType: .string) ?? "") } catch {
+            toast.show((error as? ClipboardTyping.Refused)?.why ?? "\(error)", seconds: 5)
+            return
+        }
+        let gen = generation, w = front
+        let start = { [weak self, weak w] in
+            guard let self, let w, gen == self.generation, self.typesClipboard == true else { return }
+            if let sid = self.cloud?.sessionId { ManagedViewer.shared.audit?.clipboard(sessionId: sid, toHost: true, image: false, bytes: text.bytes) }
+            self.setKeyboardReleased(false)
+            self.typing.start(text, window: w.window.windowNumber, connection: gen, at: ProcessInfo.processInfo.systemUptime)
+            self.toast.show(ClipboardTyping.started, seconds: 3)
+            self.typingTimer?.invalidate()
+            let t = Timer(timeInterval: ClipboardTyping.pace, repeats: true) { [weak self] _ in self?.typeOn() }
+            RunLoop.main.add(t, forMode: .common)
+            self.typingTimer = t
+        }
+        guard let q = text.question(on: computerName) else { return start() }
+        ask(title: q.title, text: q.text, yes: q.yes, then: start)
+    }
+
+    /// What is due of it.
+    private func typeOn() {
+        let window = capturingKeys ? windows.first { $0.window.isKeyWindow }?.window.windowNumber : nil
+        switch typing.step(.init(window: window, takes: typesClipboard == true, connection: phase == .streaming ? generation : nil), at: ProcessInfo.processInfo.systemUptime) {
+        case .wait: break
+        case let .send(m): m.forEach(send)
+        case .stopped: toast.show(ClipboardTyping.stopped, seconds: 4)
+        }
+        if !typing.isOn { typingTimer?.invalidate(); typingTimer = nil }
+    }
+
+    private func stopsTyping(_ what: Int, down: Bool) -> Bool {
+        let p = typing.press(what, down: down, at: ProcessInfo.processInfo.systemUptime)
+        if p == .stops { toast.show(ClipboardTyping.stopped, seconds: 4) }
+        return p != .passes
+    }
+
+    func stopsTyping(_ key: UInt16, down: Bool) -> Bool { stopsTyping(Int(key), down: down) }
 
     // MARK: Microphone (PROTOCOL.md §14)
 
@@ -1814,20 +1872,27 @@ final class ViewerSession: NSObject, KeySink {
             if let m = power.confirmed(c.chosen) { send(m) }
             return
         }
+        ask(title: q.title, text: q.text, yes: q.yes, danger: q.danger, byComputer: byComputer) { [weak self] in
+            if let self, let m = self.power.confirmed(c.chosen) { self.send(m) }
+        }
+    }
+
+    /// Only while `mayAsk`.
+    private func ask(title: String, text: String, yes: String, danger: Bool = false, byComputer: Bool = false, then act: @escaping () -> Void) {
         releaseAll()
         let a = NSAlert()
-        a.messageText = q.title
-        a.informativeText = q.text
-        let yes = a.addButton(withTitle: q.yes)
-        yes.hasDestructiveAction = q.danger
-        if q.danger || byComputer { yes.keyEquivalent = "" }  // Return, meant for the other computer, must not say yes
-        if byComputer { Self.enableLater(yes) }
+        a.messageText = title
+        a.informativeText = text
+        let does = a.addButton(withTitle: yes)
+        does.hasDestructiveAction = danger
+        if danger || byComputer { does.keyEquivalent = "" }  // Return, meant for the other computer, must not say yes
+        if byComputer { Self.enableLater(does) }
         a.addButton(withTitle: "Cancel")
         (powerAlert, computerAsked) = (a, byComputer)
         a.beginSheetModal(for: window) { [weak self] r in
             guard let self, self.powerAlert === a else { return }
             self.powerAlert = nil
-            if r == .alertFirstButtonReturn, let m = self.power.confirmed(c.chosen) { self.send(m) }
+            if r == .alertFirstButtonReturn { act() }
         }
     }
 
@@ -2550,6 +2615,7 @@ final class ViewerSession: NSObject, KeySink {
 
     func pen(_ p: PenState, onControls: Bool, in w: SessionWindow) -> Bool {
         guard phase == .streaming, panes.stream(of: w.pane) != nil else { return false }
+        if p.touches, typing.stop() { toast.show(ClipboardTyping.stopped, seconds: 4) }
         let takes = pcInput.caps.contains(.pen) && inputReachesScreen && !onControls && !menuOpen && secure?.movedBy() != false
         let r = viewerPen.pen(p, in: w.pane, takes: takes, at: ProcessInfo.processInfo.systemUptime)
         sendPen(r.send)
@@ -2621,6 +2687,7 @@ final class ViewerSession: NSObject, KeySink {
     }
 
     func mediaKey(usage: UInt16, down: Bool) -> Bool {
+        if stopsTyping(0x20000 + Int(usage), down: down) { return true }
         guard pcInput.caps.contains(.consumer), inputReachesScreen else { return false }
         send(.keyExtra(.consumerKey(usage: usage, down: down)))
         return true
@@ -2682,6 +2749,7 @@ final class ViewerSession: NSObject, KeySink {
     }
 
     func mouseButton(_ button: UInt8, down: Bool) {
+        if stopsTyping(0x10000 + Int(button), down: down) { return }
         // Held-back Control/Option/Shift apply to the click (Shift-click, Ctrl-click); the filter
         // also tracks the button so modifiers pressed mid-drag reach the PC at once.
         keys.mouseButton(button, down: down)
@@ -2704,6 +2772,7 @@ final class ViewerSession: NSObject, KeySink {
     // MARK: Window
 
     func windowResignedKey() {
+        typing.forgetHeld()
         DispatchQueue.main.async { [weak self] in  // the next key window isn't known yet
             guard let self else { return }
             self.tellTurns()

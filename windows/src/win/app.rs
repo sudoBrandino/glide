@@ -45,6 +45,7 @@ use crate::viewer::session::{
     ManagedRun, Platform, RenderCmd, Session, Shared, SkSetup, Sound, Source, Start, FINISH_LIMIT,
 };
 pub use crate::viewer::session::{Connector, Target};
+use crate::viewer::typing::{self, Typing};
 use crate::viewer::pads;
 use crate::viewer::pointer::Do;
 use std::cell::{Cell, RefCell};
@@ -145,6 +146,8 @@ const DESKTOP_TIMER: usize = 0x41;
 const DESKTOP_TICK_MS: u32 = 500;
 /// What is due for fingers and the pen.
 const TOUCH_TIMER: usize = 0x42;
+/// What is due of a text that is being typed on the other computer.
+const TYPE_TIMER: usize = 0x43;
 /// How far two fingers move for one notch of the protocol, in logical units. As a touchpad on Linux.
 const TOUCH_NOTCH: f64 = 48.0;
 /// A DESKTOP_TIMER gap this long: the UI thread stalled past `LowLevelHooksTimeout` (≤ 1 s).
@@ -241,6 +244,7 @@ struct UiState {
     last_latency_log: Option<Instant>,
     /// The pictures a second that the host was last asked for, while the processor decodes (`check_pace`).
     asked_fps: u8,
+    typing: Typing,
 }
 
 thread_local! {
@@ -1848,6 +1852,13 @@ fn look_at_pads() {
 fn on_pointer(hwnd: HWND, msg: u32, wparam: WPARAM) -> bool {
     let Some(input) = touch::read(hwnd, msg, wparam) else { return false };
     let scale = touch::scale(hwnd);
+    let touches = match &input {
+        touch::Input::Fingers(f) => f.iter().any(|f| f.phase == Phase::Down),
+        touch::Input::Pen(p) => p.iter().any(|(p, _)| p.touches()),
+    };
+    if touches && STATE.with(|s| s.borrow_mut().typing.stop()) {
+        toast(typing::STOPPED);
+    }
     let first = match &input {
         touch::Input::Fingers(f) => f.iter().find(|f| f.phase == Phase::Down).map(|f| f.at),
         touch::Input::Pen(p) => p.last().filter(|(p, _)| p.in_range()).map(|(_, at)| *at),
@@ -1918,6 +1929,10 @@ fn act_touched(hwnd: HWND, todo: Vec<Do>) {
 
 /// Translate one key event (from the LL hook or WM_KEY*). Returns true if consumed.
 fn handle_key(hwnd: HWND, vk: u32, scan: u32, extended: bool, down: bool) -> bool {
+    // The same number for the hook and for the window's messages, which name some keys differently.
+    if stops_typing(if scan & 0xFF != 0 { (scan & 0xFF) | u32::from(extended) << 8 } else { vk << 16 }, down) {
+        return true;
+    }
     // AltGr produces a fake LCtrl with scancode 0x21D: drop it (RAlt is sent on its own). The
     // fallback path (WM_KEYDOWN) can't see that bit and sends the fake down as a real LCtrl; if
     // the up then arrives through the hook, release that LCtrl instead of leaving it stuck.
@@ -2205,6 +2220,7 @@ fn set_focus_state(hwnd: HWND, active: bool) {
         }
         set_relative(from, false);
     }
+    STATE.with(|s| s.borrow_mut().typing.forget_held());
     look_at_pads();
     files::set_keyboard(active);
     if active {
@@ -2360,6 +2376,17 @@ fn bar_button(hwnd: HWND, part: Option<Part>) {
 }
 
 fn button(hwnd: HWND, lparam: LPARAM, b: u8, down: bool) {
+    if stops_typing(u32::MAX - u32::from(b), down) {
+        // Its release belongs to it, wherever it happens.
+        unsafe {
+            if down {
+                SetCapture(hwnd);
+            } else if STATE.with(|s| s.borrow().buttons_down == 0) {
+                let _ = ReleaseCapture();
+            }
+        }
+        return;
+    }
     // Connection bar: a press on the tab is ours (left opens the menu); so is its release.
     let (x, y) = lparam_xy(lparam);
     let nothing_held = STATE.with(|s| s.borrow().buttons_down == 0);
@@ -2941,6 +2968,7 @@ fn menu_state(hwnd: HWND, popup: bool) -> menu_model::MenuState {
             microphone: ui().microphone.as_ref().and_then(|m| m.switch()),
             audio_muted: ui().audio.as_ref().map(|a| a.muted()),
             clipboard_on: clipboard::is_active(),
+            types_clipboard: may_type(),
             hud: s.hud_on,
             fullscreen: views::is_fullscreen(hwnd),
             keyboard_released: s.kb_released,
@@ -3022,6 +3050,7 @@ fn run_menu_cmd(hwnd: HWND, c: Cmd) {
             }
         }
         Cmd::ToggleClipboard => toggle_clipboard(hwnd),
+        Cmd::TypeClipboard => type_clipboard(hwnd),
         Cmd::ToggleHud => do_action(hwnd, Action::ToggleHud),
         Cmd::LatencyTest => do_action(hwnd, Action::LatencyTest),
         Cmd::ToggleFullscreen => do_action(hwnd, Action::ToggleFullscreen),
@@ -3102,12 +3131,74 @@ fn run_menu_cmd(hwnd: HWND, c: Cmd) {
     }
 }
 
+fn wants(hwnd: HWND, q: crate::viewer::power::Question) -> bool {
+    let kind = if q.danger { Kind::Danger } else { Kind::Primary };
+    prompt::confirm(Some(hwnd), Mark::Attention, &q.title, &q.text, (q.yes, kind), "Cancel")
+}
+
+/// Whether the clipboard could be typed on the other computer now. None: not with this one, or not in this session:
+/// an organization decides about input and about the clipboard.
+fn may_type() -> Option<bool> {
+    let allowed = super::managed::active().is_none_or(|a| {
+        let p = a.permissions.effective();
+        p.control && p.clipboard.to_host()
+    });
+    if allowed { ui().shared.takes_typed_text() } else { None }
+}
+
+/// Menu → Type the clipboard.
+fn type_clipboard(hwnd: HWND) {
+    let sh = &ui().shared;
+    let Some(connection) = sh.connection().filter(|_| may_type() == Some(true)) else { return };
+    let text = match clipboard::text(hwnd).map_err(String::from).and_then(|t| typing::Text::new(&t)) {
+        Ok(t) => t,
+        Err(why) => return toast(why),
+    };
+    let host = sh.host_name.lock().unwrap().clone();
+    if text.question(&host).is_some_and(|q| !wants(hwnd, q)) || sh.connection() != Some(connection) {
+        return;
+    }
+    super::managed::audit(|q, session| q.clipboard(session, true, false, text.bytes()));
+    STATE.with(|s| s.borrow_mut().typing.start(text, hwnd.0 as isize, connection, Instant::now()));
+    toast(typing::STARTED);
+    type_on(hwnd);
+}
+
+/// What is due of it.
+fn type_on(hwnd: HWND) {
+    // A lock screen can take the keyboard without a word to the window.
+    // SAFETY: no arguments.
+    let in_front = unsafe { GetForegroundWindow() };
+    let window = STATE.with(|s| s.borrow().focused).filter(|w| *w == in_front && !MENU_OPEN.load(Ordering::Relaxed)).map(|w| w.0 as isize);
+    let here = typing::Now { window, takes: may_type() == Some(true), connection: ui().shared.connection() };
+    let next = STATE.with(|s| s.borrow_mut().typing.step(here, Instant::now()));
+    match next {
+        typing::Next::Wait => {}
+        typing::Next::Send(m) => m.into_iter().for_each(send),
+        typing::Next::Stopped => toast(typing::STOPPED),
+    }
+    let due = STATE.with(|s| s.borrow().typing.due_in(Instant::now()));
+    // SAFETY: a timer of this window, on its thread.
+    unsafe {
+        match due {
+            Some(d) => drop(SetTimer(Some(hwnd), TYPE_TIMER, (d.as_millis() as u32).max(10), None)),
+            None => drop(KillTimer(Some(hwnd), TYPE_TIMER)),
+        }
+    }
+}
+
+/// Whether a key or a button only stopped the typing.
+fn stops_typing(what: u32, down: bool) -> bool {
+    let p = STATE.with(|s| s.borrow_mut().typing.press(what, down, Instant::now()));
+    if p == typing::Press::Stops {
+        toast(typing::STOPPED);
+    }
+    p != typing::Press::Passes
+}
+
 /// Something on the other computer, once the person said yes.
 fn power(hwnd: HWND, question: Option<crate::viewer::power::Question>, chosen: crate::viewer::power::Chosen) {
-    let yes = question.is_none_or(|q| {
-        let kind = if q.danger { Kind::Danger } else { Kind::Primary };
-        prompt::confirm(Some(hwnd), Mark::Attention, &q.title, &q.text, (q.yes, kind), "Cancel")
-    });
+    let yes = question.is_none_or(|q| wants(hwnd, q));
     // The connection it was asked for may have been lost meanwhile.
     let m = if yes && connected() { ui().shared.power.lock().unwrap().confirmed(chosen) } else { None };
     if let Some(m) = m {
@@ -3501,6 +3592,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             views::with(hwnd, |v| v.touch.tick(Instant::now(), &mut todo));
             act_touched(hwnd, todo);
             set_touch_timer(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == TYPE_TIMER => {
+            type_on(hwnd);
             LRESULT(0)
         }
         WM_APP_INPUTCAPS => {

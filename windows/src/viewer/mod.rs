@@ -12,3 +12,4 @@ pub mod panes;
 pub mod pointer;
 pub mod power;
 pub mod session;
+pub mod typing;

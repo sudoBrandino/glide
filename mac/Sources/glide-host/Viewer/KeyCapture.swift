@@ -8,6 +8,8 @@ import GlideCore
 protocol KeySink: AnyObject {
     /// True while keys should go to the host (streaming, and the viewer window is key).
     var capturingKeys: Bool { get }
+    /// Any key (its Mac key code), before it does anything. True: it only stopped the typing of the clipboard.
+    func stopsTyping(_ key: UInt16, down: Bool) -> Bool
     /// `capsLetter`: Caps Lock is on here, and this key gives a letter in this Mac's layout. `happened`: the
     /// time of the key event (`NSEvent.timestamp`); nil: now.
     func sendKey(usage: UInt16, down: Bool, capsLetter: Bool, happened: TimeInterval?)
@@ -161,19 +163,23 @@ final class KeyCapture {
         let caps = flags & CGEventFlags.maskAlphaShift.rawValue != 0
         switch type {
         case .keyDown:
+            if sink.stopsTyping(code, down: true) { return true }
             deliver(filter.keyDown(code, flags: flags), caps: caps, happened: happened)
             return true
         case .keyUp:
+            if sink.stopsTyping(code, down: false) { return true }
             deliver(filter.keyUp(code), caps: caps, happened: happened)
             return true
         case .flagsChanged:
             if code == MacKeymap.capsLockKeyCode {
-                // macOS reports Caps Lock once per press, with its new state.
+                // macOS reports Caps Lock once per press, with its new state, which the PC has to know in any case.
+                for down in [true, false] { _ = sink.stopsTyping(code, down: down) }
                 deliver(filter.flush(), happened: happened)
                 sink.capsLock(caps)
                 return true
             }
             guard let down = MacKeymap.modifierIsDown(keyCode: code, flags: flags) else { return true }
+            if sink.stopsTyping(code, down: down) { return true }
             deliver(filter.modifier(code, down: down), caps: caps, happened: happened)
             return true
         default:
