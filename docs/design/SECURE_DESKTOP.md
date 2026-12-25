@@ -402,8 +402,11 @@ Two permissions, for each Mac and each Windows account, both off:
 - **Answer administrator prompts**
 - **Use the lock screen.** The password or PIN is still needed. This doesn't include the first.
 
-**Turning it on**, at the PC: *This computer → Administrator prompts and lock screen → Set up…*
-Windows asks for an administrator. Then `glide-secure.exe` opens its set-up window:
+**In the settings,** *This computer → Administrator prompts and lock screen* lists the computers that are allowed for this
+account, each with *Remove*, which needs no administrator. If the services don't answer or can't read the list,
+it says so instead of showing an empty one. While they are off it says only that, because the list can have old entries.
+
+**Turning it on**, at the PC: *Set up…* there. Windows asks for an administrator. Then `glide-secure.exe` opens its set-up window:
 
 - **On a desktop of its own**, like Windows' own prompts. Only administrators and SYSTEM may open that
   desktop, and administrators own it. Its name is random, and `glide-secure.exe` checks owner and access

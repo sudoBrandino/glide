@@ -38,7 +38,9 @@ mod probe {
     use glide::secure::store::List;
     use glide::secure::win::io::{find, who, Access, Conn, Handle, Stop};
     use glide::secure::watch::PastClock;
+    use glide::secure::settings::State;
     use glide::secure::win::line::measured;
+    use glide::secure::win::settings;
     use glide::secure::win::start::past_the_clock;
     use glide::secure::win::{no_reports, BROKER_SID, PIPE_A, PIPE_C, PIPE_CLIENT, SYSTEM_SID};
     use glide::secure::wire::{Access as May, Input, ToBroker, ToViewer, MOD_SHIFT};
@@ -128,6 +130,15 @@ mod probe {
             // How two pictures differ, each by its folder and its number there, or `last` for the last one.
             ["pictures", folder, n, other, m] => pictures((folder, n.parse().ok()), (other, m.parse().ok())),
             ["status"] => ask(Ask::Status),
+            // What Glide's settings show, and their *Remove*.
+            ["settings"] => match settings::state() {
+                Ok(State::On { set_up, viewers }) => {
+                    say(format!("on, set-up open: {set_up}"));
+                    viewers.iter().for_each(|v| say(format!("{}: {:?}", v.name, v.may)));
+                }
+                s => say(format!("{s:?}")),
+            },
+            ["settings-remove", n] => say(format!("{:?}", settings::remove(public(n)))),
             ["remove", n] => ask(Ask::Remove(public(n))),
             ["remove-all"] => ask(Ask::RemoveAll),
             ["anonymous"] => anonymous(),

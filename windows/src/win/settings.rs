@@ -242,6 +242,12 @@ impl Window {
     fn follow(&self) {
         let (Some(host), false) = (&self.host, self.window.get().is_invalid()) else { return };
         host.poll();
+        #[cfg(feature = "secure-screens")]
+        if let Some((text, problem)) = host.secure.poll() {
+            if let Ok(mut v) = self.view.try_borrow_mut() {
+                v.say(text, problem);
+            }
+        }
         let (facts, signin) = (host.facts(), signin(true));
         // Drawing it? The next tick is soon.
         let Ok(mut v) = self.view.try_borrow_mut() else { return };
@@ -305,6 +311,19 @@ impl Window {
                     self.view.borrow_mut().ask("Repair Windows Firewall?".into(), text, "Continue", Action::RepairNow);
                 }
             }
+            #[cfg(feature = "secure-screens")]
+            Action::AllowSecure => self.host(|x| {
+                x.secure.set_up(h);
+                Ok(())
+            }),
+            #[cfg(feature = "secure-screens")]
+            Action::RemoveSecure(key) => self.host(|x| {
+                x.secure.remove(&key);
+                Ok(())
+            }),
+            // No release shows what asks for it.
+            #[cfg(not(feature = "secure-screens"))]
+            Action::AllowSecure | Action::RemoveSecure(_) => {}
             Action::RepairNow => self.host(|x| {
                 x.check_firewall(h, true);
                 Ok(())

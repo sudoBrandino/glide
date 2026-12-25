@@ -28,10 +28,8 @@ pub fn folder() -> Result<PathBuf> {
     Ok(program()?.with_file_name("Data"))
 }
 
-/// This program's own path. An error if it isn't in the one folder it may run from: any other could be one that
-/// users can write to.
-pub fn program() -> Result<PathBuf> {
-    let exe = std::env::current_exe().map_err(|e| format!("own path: {e}"))?;
+/// Where the installer puts the program. Only administrators can write there.
+pub fn home() -> Result<PathBuf> {
     let (mut buf, mut len) = ([0u16; 260], 520u32);
     let (key, name) = (wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion"), wide("ProgramFilesDir"));
     // From the registry: an environment variable can be set for one service.
@@ -39,7 +37,14 @@ pub fn program() -> Result<PathBuf> {
     ok(unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()), RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, None, Some(buf.as_mut_ptr().cast()), Some(&mut len)) })
         .map_err(|e| format!("Program Files: {e}"))?;
     let text = String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)]);
-    let right = Path::new(&text).join("Glide Secure");
+    Ok(Path::new(&text).join("Glide Secure"))
+}
+
+/// This program's own path. An error if it isn't in the one folder it may run from: any other could be one that
+/// users can write to.
+pub fn program() -> Result<PathBuf> {
+    let exe = std::env::current_exe().map_err(|e| format!("own path: {e}"))?;
+    let right = home()?;
     let own = exe.parent().unwrap_or(Path::new(""));
     if !own.as_os_str().eq_ignore_ascii_case(right.as_os_str()) {
         return Err(format!("it runs from {}, not from {}", own.display(), right.display()));

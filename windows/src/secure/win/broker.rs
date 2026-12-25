@@ -78,14 +78,14 @@ struct Lists<'a> {
 }
 
 impl Lists<'_> {
-    /// A list that can't be read allows nobody.
-    fn read(&mut self) -> List {
+    /// None: it can't be read, and allows nobody.
+    fn read(&mut self) -> Option<List> {
         let list = files::read(self.folder, files::LIST, MAX_LIST).and_then(|f| f.map_or(Ok(List::default()), |f| List::decode(&f).map_err(String::from)));
         self.again = list.is_err().then(|| Instant::now() + READ_AGAIN);
         match list {
             Ok(list) => {
                 self.said.clear();
-                list
+                Some(list)
             }
             Err(e) => {
                 // Once for each reason.
@@ -93,7 +93,7 @@ impl Lists<'_> {
                     log(BROKER, &format!("The list of allowed computers can't be read, so none is allowed: {e}"));
                     self.said = e;
                 }
-                List::default()
+                None
             }
         }
     }
