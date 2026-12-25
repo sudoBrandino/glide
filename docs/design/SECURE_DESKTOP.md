@@ -796,17 +796,34 @@ Glide.
   A new helper hasn't seen what was pressed before it started. The one before says until when it has watched, and the
   service passes that on. If Windows' last input is later than that, or if there was no helper, it can be somebody
   who is typing: the minute counts from it, and then the field is cleared as well. A prompt doesn't get Escape for
-  that. Input from before the lock screen or the prompt came up can't be in its field. The first three seconds don't
-  count either: the keys of Windows+L come up again, and the viewer's mouse still moves on the desktop. Otherwise
-  nearly everyone who locks the PC and goes to the Mac would wait for a minute. If no other viewer comes, there is no helper that could clear the field later, and the
+  that. Nobody waits for input from the first three seconds of a lock screen or a prompt: the keys of Windows+L come up
+  again, and the viewer's mouse still moves on the desktop. Otherwise nearly everyone who locks the PC and goes to the
+  Mac would wait for a minute. But it can be letters, so the helper clears the field once before the first picture, on
+  the lock screen with the round and without Escape, which can bring back its clock *(Windows 11: stage 3)*. Input from
+  before a prompt came up can't be in its field. On the lock screen that is cleared too: Windows says when the program
+  began by the PC's clock, and after that was set back, the lock screen looks newer than it is. *Known limit:* a prompt
+  looks newer then as well, and there it isn't cleared.
+
+  A viewer's Enter doesn't say that letters typed at the PC are gone: whoever typed them can have moved on to the eye,
+  and Enter then only shows them. So the next viewer doesn't wait, but the field is cleared for it. If Windows doesn't
+  say which desktop is on the screen, what is pressed counts as well.
+
+  If no other viewer comes, there is no helper that could clear the field later, and the
   letters stay with the person who is there. When they stay for this reason, or because Windows didn't take the keys,
   the event log says so.
 
   The service keeps what it remembers with its notes for locking again, so a restart doesn't lose it.
 
   *Known limit:* while the viewer keeps moving the pointer, Windows' time of the last input is nearly always the
-  viewer's own, so single keys that somebody presses at the PC can be missed. So can those from the first three seconds
-  of a lock screen or a prompt that had no helper yet. In both cases the next key counts.
+  viewer's own, so single keys that somebody presses at the PC can be missed. The next key without that counts. Clearing
+  the field after every viewer that has moved the pointer would close this, but it has its own cost: the keys for that
+  would go to each prompt and lock screen that a viewer only looked at, and could take letters from somebody who is
+  typing there. That viewer sees the screen anyway.
+
+  **A viewer that is connected sees what somebody types at the PC,** like everything else on that screen: dots, and the
+  letters if it opens the eye beside the field. At a prompt that can be the password of another administrator. All of the
+  above is only about the next viewer. The set-up window says so for each of the two permissions, and the line at the
+  top of the screen names whoever is connected.
 - **What is typed doesn't stay in memory.** The three programs wipe every block of memory that they free, and the
   buffers of their pipes after each message. When one of them crashes, it ends itself before Windows can write a
   report with its memory. The installer also puts `glide-secure.exe` on Windows' list of programs that are left out of

@@ -1400,6 +1400,27 @@ try {
         Check 'and they finish their password' (Wait-For { ((Peek-Probe $v) -match ' screen ' | Select-Object -Last 1) -match 'screen Desktop Control None' }) (Peek-Probe $v)
         if (-not $v.Process.HasExited) { $v.Process.Kill() }
     }
+    # What they pressed in the first three seconds of the lock screen makes nobody wait: it can be Windows+L coming up. But
+    # if it was letters, they go before the first picture. When the PC's clock is set back, the lock screen looks that new.
+    Start-Sleep 5
+    rundll32.exe user32.dll,LockWorkStation
+    Wait-Until $isLocked
+    Start-Sleep 4
+    $null = Probe-System 'attention'
+    Start-Sleep 2
+    Type-AtThePc 'wwwwwwwwwwww'
+    Remove-Item "$work\pics\*.h264" -Force -ErrorAction SilentlyContinue
+    $since = [Diagnostics.Stopwatch]::StartNew()
+    Set-Date (Get-Date).AddMinutes(-2) | Out-Null
+    $v = Start-Probe admin 'viewer', '1', '60', "$work\pics"
+    try { $good = Wait-For { (& $shown) -and (Peek-Probe $v) -match 'frame' } 30 } finally { Set-Date (Get-Date).AddMinutes(2) | Out-Null }
+    Check 'letters from the first moments of the lock screen make nobody wait' $good "$([int]$since.Elapsed.TotalSeconds) s: $(Peek-Probe $v)"
+    Start-Sleep 2
+    $r = Compare-Picture $empty "$work\pics" 1
+    Check 'but the first picture shows an empty field' ($r[1] -lt 200) $r[0]
+    Type-AtThePc "$secret`$"
+    Check 'and the password typed after that unlocks the PC' (Wait-For { ((Peek-Probe $v) -match ' screen ' | Select-Object -Last 1) -match 'screen Desktop Control None' }) (Peek-Probe $v)
+    if (-not $v.Process.HasExited) { $v.Process.Kill() }
     # No viewer has sent anything, so Glide doesn't lock it now.
     rundll32.exe user32.dll,LockWorkStation
     Wait-Until $isLocked

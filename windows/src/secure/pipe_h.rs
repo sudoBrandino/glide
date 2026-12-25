@@ -35,13 +35,12 @@ pub enum FromHelper {
 /// What is in the field when a viewer comes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Before {
-    /// Nothing: Windows has made it anew.
-    Nothing,
     /// What this helper has typed itself, and knows.
     Known,
     /// Something that an earlier helper couldn't clear, or nobody knows.
     LeftOver,
-    /// Nothing of a viewer's. But no helper has watched since then, so somebody at the PC can have begun to type.
+    /// Nothing of a viewer's, or Windows has made it anew. But no helper has watched since then, so somebody at the PC can
+    /// have begun to type.
     Unwatched(Tick),
 }
 
@@ -184,7 +183,6 @@ impl ToHelper {
             ToHelper::Clear { n, before } => {
                 let m = Put::new(6).u32(n);
                 match before {
-                    Before::Nothing => m.bytes(&[0]),
                     Before::Known => m.bytes(&[1]),
                     Before::LeftOver => m.bytes(&[2]),
                     Before::Unwatched(since) => m.bytes(&[3]).u64(since),
@@ -208,7 +206,6 @@ impl ToHelper {
             6 => ToHelper::Clear {
                 n: t.u32(),
                 before: match t.u8() {
-                    0 => Before::Nothing,
                     1 => Before::Known,
                     2 => Before::LeftOver,
                     3 => Before::Unwatched(t.u64()),
@@ -248,7 +245,7 @@ mod tests {
         }
         assert_eq!(Text::new("no room").to_string(), "no room");
         assert_eq!(Text::new(&"é".repeat(300)).to_string(), "é".repeat(100));
-        for m in [ToHelper::Show(0), ToHelper::Show(9), ToHelper::Taken, ToHelper::DropSeen, ToHelper::Clear { n: 1, before: Before::Nothing }, ToHelper::Clear { n: u32::MAX, before: Before::Known }, ToHelper::Clear { n: 3, before: Before::LeftOver }, ToHelper::Clear { n: 4, before: Before::Unwatched(Tick::MAX) }, ToHelper::End(4), ToHelper::Code(None), ToHelper::Code(Some((Text::new("Studio Mac"), 973_429))), ToHelper::Viewer(Text::new("Studio Mac")), ToHelper::Input { prompt: 9, at: 7, input: Input::KeyPress { usage: 4, modifiers: 8 } }] {
+        for m in [ToHelper::Show(0), ToHelper::Show(9), ToHelper::Taken, ToHelper::DropSeen, ToHelper::Clear { n: 1, before: Before::Unwatched(0) }, ToHelper::Clear { n: u32::MAX, before: Before::Known }, ToHelper::Clear { n: 3, before: Before::LeftOver }, ToHelper::Clear { n: 4, before: Before::Unwatched(Tick::MAX) }, ToHelper::End(4), ToHelper::Code(None), ToHelper::Code(Some((Text::new("Studio Mac"), 973_429))), ToHelper::Viewer(Text::new("Studio Mac")), ToHelper::Input { prompt: 9, at: 7, input: Input::KeyPress { usage: 4, modifiers: 8 } }] {
             assert_eq!(ToHelper::decode(&m.encode()), Ok(m));
         }
         for m in [

@@ -650,7 +650,8 @@ impl Service {
             match &self.helper {
                 Some(h) if h.session == session => {
                     if h.showing == Some(0) && h.field.dirty() {
-                        self.ask(Before::Nothing);
+                        // Somebody at the PC can have begun a new password since this look.
+                        self.ask(Before::Unwatched(at));
                     }
                 }
                 _ => drop(self.left_over.remove(&session)),
@@ -745,7 +746,7 @@ impl Service {
     fn ask(&mut self, before: Before) {
         let Some(h) = &mut self.helper else { return };
         self.asked = self.asked.wrapping_add(1);
-        h.field = Field { asked: self.asked, clean: None, before: before != Before::Nothing && h.field.dirty(), typed: false };
+        h.field = Field { asked: self.asked, clean: None, before: !matches!(before, Before::Unwatched(_)) && h.field.dirty(), typed: false };
         self.to_helper.push(ToHelper::Clear { n: self.asked, before });
     }
 
@@ -1570,7 +1571,7 @@ pub(crate) mod tests {
             look(&mut s, &f, t);
             assert_eq!(s.take_to_helper(), [ToHelper::Show(0)], "a key can still be on its way");
             look(&mut s, &f, t);
-            assert_eq!(says_clean(&mut s, true, t), Before::Nothing);
+            assert_eq!(says_clean(&mut s, true, t), Before::Unwatched(t), "what comes after this look is news");
             look(&mut s, &f, t);
             assert_eq!(s.take_to_helper(), [], "once");
             s.helper_gone();

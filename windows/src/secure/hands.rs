@@ -208,8 +208,9 @@ impl Hands {
                     self.tabs = if self.moved { self.tabs } else { 0 };
                     (self.typed, self.emptied) = (now.program, false);
                 } else if ENTER.contains(&usage) && plain && !self.moved {
-                    // It takes everything in the field, whoever typed it.
-                    (self.typed, self.here, self.theirs) = (None, None, None);
+                    // It takes everything in the field, whoever typed it. But if somebody at the PC did, they can have gone
+                    // on to the eye, and then it only shows theirs. So the next one doesn't wait, but the field is cleared.
+                    (self.typed, self.here) = (None, None);
                 } else if !ENTER.contains(&usage) {
                     // Enter on the eye beside the field only shows what is in it.
                     self.moved |= !matches!(usage, HOME | END) || !plain;
@@ -279,6 +280,12 @@ impl Hands {
             self.before = None;
             if last > now.began.saturating_add(COMES_UP) {
                 self.pressed_here(last, now.program);
+            } else if now.lock || last >= now.began {
+                // Not worth a minute, but what is there goes before the first picture. On the lock screen always: after
+                // the PC's clock was set back it looks newer than it is. Not with Escape, which can bring its clock back:
+                // this comes for nearly everyone who locks the PC and goes to the Mac.
+                self.theirs = Some(now.program);
+                (self.moved, self.round) = (now.lock, now.lock);
             }
         }
         if let Some(program) = now.program {
@@ -348,8 +355,8 @@ impl Hands {
     }
 
     /// The helper before this one left nothing, or there was none. But nobody has watched since: `last`, the last input there
-    /// as Windows says, can be somebody's at the PC who is typing now. If the lock screen or the prompt came later than
-    /// that, it can't be in there.
+    /// as Windows says, can be somebody's at the PC who is typing now. If the prompt came later than that, it can't be in
+    /// there.
     pub fn nobody_watched(&mut self, last: Tick) {
         self.empty();
         self.before = Some(last);
@@ -883,11 +890,16 @@ mod tests {
         send(&mut h, A, Now { program: Some((71, 1)), ..now(T) });
         h.pressed_here(T, P);
         assert_eq!(step(&mut h, T, true), (false, false, true));
-        // Sent off with a viewer's Enter.
-        let mut h = hands();
-        h.pressed_here(T, P);
-        send(&mut h, ENTER_KEY, now(T));
-        assert_eq!(step(&mut h, T, true), (false, false, false));
+        // A viewer's Enter sent it off, or only pressed the eye that they had gone on to: nobody waits, but it goes.
+        for lock in [true, false] {
+            let mut h = hands();
+            h.pressed_here(T, P);
+            send(&mut h, ENTER_KEY, now(T));
+            assert_eq!(step(&mut h, T, lock), (true, lock, lock));
+            if lock {
+                assert_eq!(step(&mut h, T, lock), (true, false, false));
+            }
+        }
     }
 
     #[test]
@@ -912,9 +924,19 @@ mod tests {
             for t in [start_at, start_at + waits.saturating_sub(1)].into_iter().filter(|_| waits > 0) {
                 assert_eq!((h.clear(&at(t), |_| false), h.more_to_clear()), (vec![], true), "{what}");
             }
+            // Theirs doesn't stay there for the viewer, however long ago it was. Also what seems to be from before the lock
+            // screen: the PC's clock can have been set back since it came up.
             let events = h.clear(&at(start_at + waits), |_| false);
-            // Theirs doesn't stay there for the viewer, however long ago it was.
-            assert_eq!(events.is_empty(), last <= T + COMES_UP, "{what}");
+            assert!(!events.is_empty(), "{what}");
+            h.cleared(true, true);
+            assert_eq!(h.more_to_clear(), waits > 0 || last > T + COMES_UP, "{what}: without a wait it is one step");
+            assert_eq!(events.contains(&Event::Key(hid_to_key(ESCAPE).unwrap(), true)), last > T + COMES_UP, "{what}");
+            // At a prompt only what can be in there, and never with Escape.
+            let mut h = start(last);
+            let events = h.clear(&Now { lock: false, ..at(start_at + waits) }, |_| false);
+            assert_eq!(events, if last < T { vec![] } else { keys(EMPTY) }, "{what}");
+            h.cleared(true, false);
+            assert!(!h.more_to_clear(), "{what}");
         }
         // They go on.
         let mut h = start(T + 5000);

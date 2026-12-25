@@ -109,9 +109,9 @@ pub struct Page {
 }
 
 const LOCK: &str = "Use the lock screen";
-const LOCK_MEANS: &str = "It sees the lock screen and can type there. The password or PIN is still needed. When it disconnects, this PC locks again.";
+const LOCK_MEANS: &str = "It can type on the lock screen, and it sees everything there, also what you type. The password or PIN is still needed. When it disconnects, this PC locks again.";
 const PROMPTS: &str = "Answer administrator prompts";
-const PROMPTS_MEANS: &str = "Whoever uses that computer can then install software and change anything on this PC. That makes them an administrator of this PC.";
+const PROMPTS_MEANS: &str = "Whoever uses that computer can then install software and change anything on this PC. That makes them an administrator of this PC. It also sees what somebody here types into a prompt.";
 
 impl Default for Pages {
     fn default() -> Pages {

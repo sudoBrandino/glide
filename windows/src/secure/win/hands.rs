@@ -48,7 +48,7 @@ impl Hands {
     }
 
     /// Whether somebody at the PC has pressed something on this desktop since the last question. `here`: it gets the
-    /// input now. What was pressed before it came doesn't count.
+    /// input now, or can get it. What was pressed before it came doesn't count.
     pub fn at_the_pc(&mut self, here: bool) -> bool {
         let (mut last, mut p) = (LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 }, POINT::default());
         self.watched = tick();

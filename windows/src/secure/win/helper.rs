@@ -326,7 +326,7 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
             _ => hands.release(),
         }
         rules.menu(&look, at).into_iter().for_each(|w| hands.close(w));
-        if hands.at_the_pc(look.winlogon == Some(true)) {
+        if hands.at_the_pc(look.may_be_here()) {
             rules.pressed_here(at, helper.process());
         }
         if clearing && !rules.more_to_clear() && helper.prompt().is_some() {
@@ -354,7 +354,7 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
                         let yes = eyes.answers(front);
                         let look = eyes.look();
                         helper.look(&look, tick());
-                        if hands.at_the_pc(look.winlogon == Some(true)) {
+                        if hands.at_the_pc(look.may_be_here()) {
                             rules.pressed_here(tick(), helper.process());
                         }
                         if redraw.answered(yes, helper.prompt().map(|p| p.0), tick()) && !rules.more_to_clear() {
@@ -440,7 +440,6 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
                 ToHelper::DropSeen => rules.seen(),
                 ToHelper::Clear { n, before } => {
                     match before {
-                        Before::Nothing => rules.empty(),
                         Before::Known => {}
                         Before::LeftOver => rules.left_over(hands.last_input()),
                         Before::Unwatched(since) => match hands.last_input() {
@@ -480,7 +479,7 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
 fn give<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut Hands, rules: &mut Rules, line: bool, prompt: u64, at: Tick, input: Input) -> bool {
     let look = eyes.look();
     let view = helper.look(&look, tick());
-    if hands.at_the_pc(look.winlogon == Some(true)) {
+    if hands.at_the_pc(look.may_be_here()) {
         rules.pressed_here(tick(), helper.process());
     }
     let (pid, front) = match view {
@@ -511,7 +510,7 @@ fn clear<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut
         let look = eyes.look();
         let view = helper.look(&look, tick());
         let here = look.winlogon == Some(true);
-        if hands.at_the_pc(here) {
+        if hands.at_the_pc(look.may_be_here()) {
             rules.pressed_here(tick(), helper.process());
         }
         // Otherwise input would go nowhere: Windows gives none to a desktop from a program on another.
