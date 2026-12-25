@@ -1364,9 +1364,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             let name = CloudText.deviceName(sentName)
             phase = .streaming
             if let key = currentPin() {
-                // A managed session goes on only with what the same signed-in user's left. Without a user the
-                // session's own id: that matches nothing.
-                files?.identify(FilePeer(key: key, user: cloud.map { ManagedViewer.shared.user?.id ?? $0.sessionId }))
+                // A managed session goes on only with what the same signed-in user's left. Without a user a
+                // name of its own: that matches nothing.
+                files?.identify(FilePeer(key: key, user: cloud.map { _ in ManagedViewer.shared.user?.id ?? UUID().uuidString }))
             }
             deadlineWork?.cancel()
             streamStart = ProcessInfo.processInfo.systemUptime
