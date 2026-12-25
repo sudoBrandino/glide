@@ -12,12 +12,15 @@ test=${3:-testWalkThrough}
 if [ "$test" = testLargestText ]; then xcrun simctl ui "$1" content_size accessibility-extra-extra-extra-large; fi
 code=0
 # The walk asks for light or dark in a file: the simulator takes it only from outside.
-rm -f out/appearance
+rm -f out/appearance out/host-signal
+host=${TEST_RUNNER_HOST:-:0}; port=${host##*:}
 (while :; do
+  # Its host falls silent, or goes on.
+  if [ -f out/host-signal ]; then pkill "-$(tr -cd A-Z < out/host-signal)" -f "mock_host.py .*--port $port " || true; rm -f out/host-signal; fi
   if [ -f out/appearance ]; then xcrun simctl ui "$1" appearance "$(cat out/appearance)" || true; rm -f out/appearance; fi
   sleep 0.3
 done) &
-trap 'kill %1 2> /dev/null || true' EXIT
+trap 'kill %1 2> /dev/null || true; pkill -CONT -f "mock_host.py .*--port $port " || true' EXIT
 xcodebuild test-without-building -project ios/Glide.xcodeproj -scheme Glide -derivedDataPath out/dd \
   -destination "id=$1" -only-testing:"GlideUITests/WalkThrough/$test" -parallel-testing-enabled NO > "$log" 2>&1 || code=$?
 grep -E "error:|AUDIT|Test Case.*(passed|failed)|crash" "$log" | sort -u | head -80 || true
