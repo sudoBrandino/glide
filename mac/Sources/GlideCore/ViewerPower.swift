@@ -102,6 +102,9 @@ public struct HostPower: Sendable {
         return notLocked(on: name)
     }
 
+    /// That question still has to be asked.
+    public var saysNotLocked: Bool { openThere && caps?.has(.lock) == true }
+
     /// The question went away without an answer.
     public mutating func notLockedLater() { openThere = true }
 

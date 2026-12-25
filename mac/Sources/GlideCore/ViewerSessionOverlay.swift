@@ -39,6 +39,10 @@ public enum SessionCardAction: String, CaseIterable, Equatable, Sendable {
         case .continueWithout: return ""
         }
     }
+
+    /// `late`: somebody may still be typing a password for a screen that has gone (`KeyboardTurns`). Then no key presses a
+    /// button, only a click does.
+    public func key(late: Bool) -> String { late ? "" : keyEquivalent }
 }
 
 /// The status card over the session's video.

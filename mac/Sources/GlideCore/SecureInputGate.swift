@@ -5,7 +5,8 @@ import Foundation
 ///
 /// **The quiet pause** is one second in a row in which no key and no button is down on this
 /// computer. A key pressed during it isn't sent and starts it again: whoever types on doesn't
-/// notice that the screen has changed.
+/// notice that the screen has changed. It runs only while the keyboard is with this session: someone who comes back from
+/// another program may not have seen what changed meanwhile.
 public struct SecureInputGate: Sendable {
     public static let quiet: TimeInterval = 1
     static let lateRelease: TimeInterval = 0.5
@@ -45,6 +46,8 @@ public struct SecureInputGate: Sendable {
     /// When the latest pause was over. What was pressed before that, and arrives only now because this app was
     /// busy, was typed during the pause.
     private var openedAt: TimeInterval = -.infinity
+    /// The keyboard is with a window of this session.
+    private var here = true
     /// The normal pointer waits only until every button was up once.
     private var pointerWaits = true
     private var keys = Set<UInt16>()
@@ -80,9 +83,16 @@ public struct SecureInputGate: Sendable {
         pressed = nil
     }
 
+    /// A window of this session got the keyboard, or the last one that had it lost it. On the desktop it goes on at once,
+    /// unless the pause hadn't passed yet.
+    public mutating func keyboard(here: Bool, now: TimeInterval) {
+        self.here = here
+        if case .secure = mode, here { restart(now) } else if waitingSince != nil { restart(now) }
+    }
+
     /// Whether the pause has passed.
     public mutating func isOpen(_ now: TimeInterval) -> Bool {
-        guard mode != .blocked else { return false }
+        guard mode != .blocked, here || waitingSince == nil else { return false }
         if let t = waitingSince, allUp, now - max(t, lastUp) >= Self.quiet {
             openedAt = max(t, lastUp) + Self.quiet
             waitingSince = nil

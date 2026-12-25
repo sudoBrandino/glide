@@ -50,6 +50,8 @@ protocol SecureSessionOwner: AnyObject {
     /// What is shown changed.
     func secureChanged()
     func secureClickToCapture() -> Bool
+    /// Whether the window with this view can be seen.
+    func secureIsSeen(_ v: NSView) -> Bool
     /// `p` in the coordinates of the ordinary picture, as in `VideoViewInput`.
     func securePointerSeen(at p: NSPoint?, dragging: Bool) -> Bool
     func secureIsOverControls(_ p: NSPoint) -> Bool
@@ -61,7 +63,14 @@ final class SecureSession: NSObject, VideoViewInput {
     private let pcKey: Data
     private let address: String
     private weak var owner: SecureSessionOwner?
-    private var pc = ""
+    private final class Names {
+        /// As the ordinary Glide there says it.
+        var pc = ""
+        /// What the PC was called at its set-up: in the lock frame only this counts.
+        var atSetUp: String?
+    }
+    private let names: Names
+    private var pc: String { names.pc }
     private let view = SecureView()
     private weak var ordinary: VideoView?
     private var decoder: VideoDecoder?
@@ -87,11 +96,17 @@ final class SecureSession: NSObject, VideoViewInput {
         self.pcKey = pcKey
         self.address = address
         self.owner = owner
+        let names = Names()
+        self.names = names
         screens = SecureScreens(identity: identity, name: name, storedKey: store.broker(pcKey: pcKey, address: address), limit: store.limit(pcKey: pcKey), now: Self.now) { key in
-            guard let e = SecureStore.update({ $0.setUp(key, pcKey: pcKey, address: address, at: Date()) }) else { return true }
+            guard let e = SecureStore.update({ $0.setUp(key, pcKey: pcKey, address: address, name: names.pc, at: Date()) }) else {
+                names.atSetUp = SecureScreensText.short(names.pc)
+                return true
+            }
             viewerLog("secure screens: the PC's key couldn't be saved (\(e))")
             return false
         }
+        names.atSetUp = screens.storedKey.flatMap { store.name(broker: $0) }
         super.init()
         view.picture.input = self
         view.onClick = { [weak self] in self?.showSignIn() }
@@ -111,15 +126,17 @@ final class SecureSession: NSObject, VideoViewInput {
         default: return false
         }
     }
+    /// *Continue without it* is offered: it isn't known when this ends.
+    var offersToContinue: Bool { card?.canContinue == true }
     /// The card over the picture.
     var card: SecureScreensText? { SecureScreensText.card(shows, pc: pc) }
 
     func sees(_ s: HostScreenState) -> HostScreenState { screens.sees(s, Self.now) }
 
     /// The connection streams.
-    func start(over ordinary: VideoView, pc: String) {
-        self.pc = pc
-        view.pc = pc
+    func start(over ordinary: VideoView, pc: String, hasKeyboard: Bool) {
+        names.pc = pc
+        keyboard(here: hasKeyboard)
         view.autoresizingMask = [.width, .height]
         move(over: ordinary)
         if screens.storedKey != nil { startTimer() }
@@ -181,6 +198,7 @@ final class SecureSession: NSObject, VideoViewInput {
 
     private func tick() {
         let now = Self.now
+        screens.seen(owner?.secureIsSeen(view) ?? false, now: now)
         screens.tick(now, down: screens.storedKey != nil && Self.somethingIsDown(since: lastTick, now))
         lastTick = now
         pump()
@@ -191,11 +209,16 @@ final class SecureSession: NSObject, VideoViewInput {
     /// busy meanwhile, and the event still waits for it.
     private static func somethingIsDown(since last: TimeInterval, _ now: TimeInterval) -> Bool {
         if NSEvent.pressedMouseButtons != 0 { return true }
+        for t in [CGEventType.flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        where CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: t) <= now - last { return true }
+        return keyIsDown(since: last, now)
+    }
+
+    /// The same for keys alone, and without Caps Lock, which counts as down for as long as it is on.
+    static func keyIsDown(since last: TimeInterval, _ now: TimeInterval) -> Bool {
         let source = CGEventSourceStateID.hidSystemState
-        for t in [CGEventType.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
-        where CGEventSource.secondsSinceLastEventType(source, eventType: t) <= now - last { return true }
-        // Without Caps Lock, which counts as down for as long as it is on.
-        return (0 ..< 128).contains { $0 != Int(MacKeymap.capsLockKeyCode) && CGEventSource.keyState(source, key: CGKeyCode($0)) }
+        return CGEventSource.secondsSinceLastEventType(source, eventType: .keyDown) <= now - last
+            || (0 ..< 128).contains { $0 != Int(MacKeymap.capsLockKeyCode) && CGEventSource.keyState(source, key: CGKeyCode($0)) }
     }
 
     // MARK: What `SecureScreens` says
@@ -292,10 +315,12 @@ final class SecureSession: NSObject, VideoViewInput {
 
     private func show(_ pb: CVPixelBuffer, prompt: UInt64, id: UInt32) {
         guard !ended, let s = screens.screen, s.prompt == prompt, s.kind != .desktop, s.access != .none else { return }
-        view.setPicture(s)
+        view.setPicture(s, of: names.atSetUp ?? "")
         guard view.picture.show(pb) else { return }
         view.picture.active = s.access == .control
-        screens.shown(prompt: prompt, id: id, now: Self.now)
+        let now = Self.now
+        screens.seen(owner?.secureIsSeen(view) ?? false, now: now)
+        screens.shown(prompt: prompt, id: id, now: now)
         pump()
         refresh()
     }
@@ -316,7 +341,7 @@ final class SecureSession: NSObject, VideoViewInput {
         let new = screens.shows(Self.now)
         // Covers the ordinary picture completely for as long as it isn't allowed.
         view.isHidden = screens.isNormalOpen
-        view.setNotice(view.showsPicture ? SecureScreensText.notice(screens, pc: pc) : nil)
+        view.setNotice(view.showsPicture ? SecureScreensText.notice(screens, pc: names.atSetUp ?? "the PC") : nil)
         sheet?.update(screens.pairing)
         let state = (new, menuState, view.showsPicture)
         guard force || state.0 != shows || state.1 != lastMenu || state.2 != lastPicture else { return }
@@ -367,6 +392,9 @@ final class SecureSession: NSObject, VideoViewInput {
         screens.showSignIn(now: Self.now)
         pump()
     }
+
+    /// A window of the session got the keyboard, or none has it any more.
+    func keyboard(here: Bool) { screens.keyboard(here: here, now: Self.now) }
 
     func forgetHeld() {
         screens.forgetHeld(now: Self.now)
@@ -437,10 +465,11 @@ final class SecureView: NSView {
     private let rim = NSView()
     private let lock = NSImageView()
     private let title = NSTextField(labelWithString: "")
+    /// Beside what Glide says, so that it can't push that out.
+    private let name = NSTextField(labelWithString: "")
     private let notice = NSTextField(labelWithString: "")
     private let noticeBox = NSView()
     private(set) var showsPicture = false
-    var pc = ""
     var onClick: (() -> Void)?
 
     private static let bar: CGFloat = 32, side: CGFloat = 10, line: CGFloat = 4
@@ -462,6 +491,9 @@ final class SecureView: NSView {
         title.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
         title.textColor = .white
         title.lineBreakMode = .byTruncatingTail
+        name.font = NSFont.systemFont(ofSize: 13)
+        name.textColor = NSColor.white.withAlphaComponent(0.7)
+        name.lineBreakMode = .byTruncatingTail
         noticeBox.wantsLayer = true
         noticeBox.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.82).cgColor
         noticeBox.layer?.cornerRadius = 8
@@ -470,17 +502,17 @@ final class SecureView: NSView {
         notice.textColor = .white
         notice.lineBreakMode = .byTruncatingTail
         noticeBox.addSubview(notice)
-        for v in [rim, picture, lock, title, noticeBox] as [NSView] { addSubview(v) }
+        for v in [rim, picture, lock, title, name, noticeBox] as [NSView] { addSubview(v) }
         setPicture(nil)
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
     /// nil: no picture, and no frame either.
-    func setPicture(_ s: SecureScreen?) {
+    func setPicture(_ s: SecureScreen?, of pc: String = "") {
         showsPicture = s != nil
-        if let s { title.stringValue = SecureScreensText.frame(s, pc: pc) }
-        for v in [rim, picture, lock, title] as [NSView] { v.isHidden = s == nil }
+        if let s { (title.stringValue, name.stringValue) = (SecureScreensText.frame(s), pc) }
+        for v in [rim, picture, lock, title, name] as [NSView] { v.isHidden = s == nil }
         if s == nil { setNotice(nil) }
         needsLayout = true
     }
@@ -501,10 +533,14 @@ final class SecureView: NSView {
         let r = PointerMath.fitRect(content: picture.videoSize, in: room)
         picture.frame = r.isEmpty ? room : r
         rim.frame = picture.frame.insetBy(dx: -Self.line, dy: -Self.line)
+        // The name gets what is left.
         let t = title.fittingSize, w = min(t.width, bounds.width - 60)
-        let x = (bounds.width - w - 20) / 2, y = picture.frame.minY - Self.line - (Self.bar - Self.line) / 2
+        let own = name.stringValue.isEmpty ? 0 : max(min(name.fittingSize.width, bounds.width - w - 80), 0)
+        let gap: CGFloat = own > 0 ? 12 : 0
+        let x = (bounds.width - w - 20 - gap - own) / 2, y = picture.frame.minY - Self.line - (Self.bar - Self.line) / 2
         lock.frame = NSRect(x: x, y: y - 9, width: 16, height: 18)
         title.frame = NSRect(x: x + 20, y: y - t.height / 2, width: w, height: t.height)
+        name.frame = NSRect(x: x + 20 + w + gap, y: y - t.height / 2, width: own, height: t.height)
         let n = notice.fittingSize, nw = min(n.width, max(picture.frame.width - 44, 40))
         noticeBox.frame = NSRect(x: picture.frame.midX - nw / 2 - 12, y: picture.frame.minY + 10, width: nw + 24, height: n.height + 12)
         notice.frame = NSRect(x: 12, y: 6, width: nw, height: n.height)

@@ -9,7 +9,7 @@ func secureStoreTests() {
     let (broker, pc, home, tail, date) = (key(1), key(2), "192.168.1.5:7421", "100.64.0.5:7421", Date(timeIntervalSince1970: 1_800_000_000))
     var s = SecureScreensStore()
     check(s.broker(pcKey: pc, address: home) == nil && !s.forget(pcKey: pc, address: home), "secure store: starts empty")
-    s.setUp(broker, pcKey: pc, address: home, at: date)
+    s.setUp(broker, pcKey: pc, address: home, name: "desk", at: date)
     check(s.broker(pcKey: pc, address: home) == broker && s.broker(pcKey: pc, address: tail) == broker, "secure store: found by the PC's key at any address")
     check(s.broker(pcKey: key(9), address: tail) == nil, "secure store: not for another PC")
 
@@ -23,12 +23,22 @@ func secureStoreTests() {
     t = s
     t.forget(pcKey: key(4), address: home)
     check(t.broker(pcKey: key(4), address: home) == nil && t.broker(pcKey: pc, address: tail) == broker, "secure store: Forget for a PC with a borrowed address keeps the first one")
-    t.setUp(key(5), pcKey: key(4), address: home, at: date)
+    t.setUp(key(5), pcKey: key(4), address: home, name: "desk", at: date)
     check(t.broker(pcKey: key(4), address: home) == key(5) && t.broker(pcKey: pc, address: home) == broker && t.pcs.count == 2, "secure store: the key counts before the address")
     t.forget(pcKey: pc, address: tail)
     check(t.broker(pcKey: pc, address: tail) == nil && t.pcs.count == 1, "secure store: Forget")
-    t.setUp(key(5), pcKey: key(4), address: tail, at: date)
+    t.setUp(key(5), pcKey: key(4), address: tail, name: "desk", at: date)
     check(t.pcs.count == 1 && t.pcs[0].addresses == [home, tail], "secure store: set up again with the same broker")
+
+    // The name in the lock frame is the one from the set-up.
+    var named = s
+    let long = "Office\u{202E}\n🔒 of the whole family on the second floor"
+    named.setUp(key(6), pcKey: key(7), address: "10.0.0.9:7421", name: long, at: date)
+    check(named.name(broker: key(6)) == "Office of the whole family on…" && named.name(broker: broker) == "desk" && named.name(broker: key(8)) == nil, "secure store: the name from the set-up, short and without what changes the text around it")
+    named.seen(key(6), pcKey: key(3), address: home)
+    check(named.name(broker: key(6)) == "Office of the whole family on…", "secure store: nothing changes it later")
+    let old = try! JSONDecoder().decode(SecureScreensStore.self, from: Data(#"{"pcs":[{"broker":"\#(broker.hex)","pcKeys":[],"addresses":["a"],"since":""}]}"#.utf8))
+    check(old.broker(pcKey: pc, address: "a") == broker && old.name(broker: broker) == nil, "secure store: one without a name")
 
     // Failed attempts belong to the PC's ordinary key and stay after Forget.
     var l = SecurePairingLimit()

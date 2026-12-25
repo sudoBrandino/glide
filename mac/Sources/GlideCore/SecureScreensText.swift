@@ -38,6 +38,21 @@ public struct SecureScreensText: Equatable, Sendable {
         return protected ? "🔒 " + clean : clean
     }
 
+    /// A computer's name for a place where Glide itself speaks: it can be long, and have in it what changes the text around it.
+    public static func short(_ name: String) -> String {
+        let clean = name.unicodeScalars.filter {
+            switch $0.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator, .privateUse, .surrogate, .unassigned: return false
+            default: return true
+            }
+        }
+        let s = windowTitle(String(String.UnicodeScalarView(clean)), protected: false).trimmingCharacters(in: .whitespaces)
+        return s.count > 30 ? s.prefix(29).trimmingCharacters(in: .whitespaces) + "…" : s
+    }
+
+    /// One line in the window that the person looks at, while the question itself has to wait (`KeyboardTurns`).
+    public static func notLocked(pc: String) -> String { "“\(short(pc))” is NOT locked. Glide asks what to do as soon as you have finished here." }
+
     /// In the session's other windows, while one of them shows the protected picture.
     public static func elsewhere(pc: String) -> SecureScreensText {
         SecureScreensText(title: "\(pc) is showing a protected screen", detail: "It is in the window with the green frame. The other displays come back when it closes.")
@@ -92,12 +107,12 @@ public struct SecureScreensText: Equatable, Sendable {
                           detail: "This Mac then shows them only as an ordinary picture, or not at all, and can no longer tell a false one from a real one. The computer stays in the list. Do this only if you know why the protected part of Glide changed or is gone there.")
     }
 
-    /// Above the picture of a secure screen, in the lock frame.
-    public static func frame(_ s: SecureScreen, pc: String) -> String {
+    /// Above the picture of a secure screen, in the lock frame. The PC's name isn't in it, and has a place of its own.
+    public static func frame(_ s: SecureScreen) -> String {
         switch s.kind {
-        case .prompt: return "Administrator prompt of \(pc), protected by Glide"
-        case .lock: return "Lock screen of \(pc), protected by Glide"
-        default: return "Screen of \(pc), protected by Glide"
+        case .prompt: return "Administrator prompt, protected by Glide"
+        case .lock: return "Lock screen, protected by Glide"
+        default: return "Screen of the PC, protected by Glide"
         }
     }
 

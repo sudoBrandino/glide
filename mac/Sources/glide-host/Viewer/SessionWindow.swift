@@ -268,10 +268,10 @@ final class SessionWindow: NSObject, VideoViewInput {
     /// reach the card's buttons). `trouble`: what this display alone has to say, while there is nothing
     /// else. `live`: it has a picture of its own now. `blocked`: the other computer shows a secure screen, on
     /// whichever display, so no ordinary picture takes input (PROTOCOL.md §10.5).
-    func draw(_ overlay: ViewerSessionOverlay, trouble: SessionCard?, live: Bool, blocked: Bool) {
+    func draw(_ overlay: ViewerSessionOverlay, trouble: SessionCard?, live: Bool, blocked: Bool, late: Bool) {
         let cardWasVisible = !card.isHidden
         let shown = overlay.card.isVisible ? overlay.card : trouble ?? .hidden
-        card.render(shown)
+        card.render(shown, late: late)
         let stopped = overlay.dimsStoppedPicture || shown.isVisible && overlay.streaming
         video.setDimmed(overlay.dimsLastFrame || stopped || overlay.streaming && !live, hold: stopped)
         let pillUp = overlay.showsKeyboardPill && !shown.isVisible
@@ -298,7 +298,7 @@ final class SessionWindow: NSObject, VideoViewInput {
         statsView.render(stats)
     }
 
-    private var isSeen: Bool { owner?.countsAsSeen == true || window.occlusionState.contains(.visible) }
+    var isSeen: Bool { owner?.countsAsSeen == true || window.occlusionState.contains(.visible) }
 
     /// A new connection, or its picture is new.
     func start(_ feed: PictureFeed) {
@@ -425,6 +425,7 @@ final class SessionWindow: NSObject, VideoViewInput {
 extension SessionWindow: NSWindowDelegate {
     func windowDidResignKey(_ notification: Notification) { owner?.windowResignedKey() }
     func windowDidBecomeKey(_ notification: Notification) { owner?.windowBecameKey(self) }
+    func windowDidEndSheet(_ notification: Notification) { owner?.sheetEnded() }
     func windowDidEnterFullScreen(_ notification: Notification) { owner?.fullScreenChanged(self) }
     func windowDidExitFullScreen(_ notification: Notification) { owner?.fullScreenChanged(self) }
     func windowDidFailToEnterFullScreen(_ window: NSWindow) { owner?.nextFullScreen() }

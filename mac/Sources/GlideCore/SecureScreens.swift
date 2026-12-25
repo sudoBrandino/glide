@@ -173,6 +173,10 @@ public final class SecureScreens {
     private var hasKeyframe = false
     /// The current prompt's picture is on screen.
     private var drawn = false
+    /// Its window can be seen, at least in part.
+    private var visible = true
+    /// The first picture of this prompt was drawn while nobody could see it.
+    private var unseen: UInt32?
     /// When the current prompt came up.
     private var promptSince: TimeInterval = 0
     /// The PC dropped input: the number that it waits for.
@@ -182,6 +186,10 @@ public final class SecureScreens {
     public var isTooSlow: Bool { tooOld >= 2 }
     /// Some input didn't arrive: clear the field and type it again.
     public private(set) var inputLost = false
+    /// Something was typed for this screen, and no Enter has sent it off.
+    private var unfinished = false
+    /// The protected connection ended while a screen was up that takes input, and that screen isn't back yet.
+    private var cutOff = false
     /// Too many tries without an unlock: until then the PC takes no keys or clicks from here.
     private var waitUntil: TimeInterval?
     /// How long that still is, in seconds.
@@ -342,8 +350,10 @@ public final class SecureScreens {
     /// below: the time of the event, if this app got to it only later. The pause goes by that. Everything else
     /// goes by `now`: an old event must not make a challenge look newer.
     public func key(_ usage: UInt16, down: Bool, capsLetter: Bool = false, happened: TimeInterval? = nil, now: TimeInterval) -> Bool {
+        let letter = down && !(0xE0 ... 0xE7).contains(usage)
         // Not a key that is still held from before the clock.
-        if down, !(0xE0 ... 0xE7).contains(usage), !gate.isDown(usage) { showSignIn(now: now) }
+        if letter, !gate.isDown(usage) { showSignIn(now: now) }
+        if letter, cutOff { unfinished = true }
         return route(happened, now) { $0.key(usage, down: down, capsLetter: capsLetter, now: $1) }
     }
 
@@ -374,6 +384,9 @@ public final class SecureScreens {
         send(.showSignIn)
     }
 
+    /// A window of this session got the keyboard, or it went elsewhere.
+    public func keyboard(here: Bool, now: TimeInterval) { gate.keyboard(here: here, now: now) }
+
     /// The window lost the keyboard and the mouse.
     public func forgetHeld(now: TimeInterval) { gate.forgetHeld(now) }
 
@@ -401,6 +414,7 @@ public final class SecureScreens {
                 return false
             }
             inputLost = false
+            if case let .keyPress(usage, _) = input { unfinished = usage != 0x28 && usage != 0x58 }
             send(.input(challenge: challenge.0, prompt: prompt, input))
             return false
         }
@@ -411,8 +425,17 @@ public final class SecureScreens {
     /// The first picture of this prompt is on screen. Later ones don't matter.
     public func shown(prompt: UInt64, id: UInt32, now: TimeInterval) {
         guard let screen, screen.prompt == prompt, prompt != 0, hasKeyframe, !drawn else { return }
-        drawn = true
+        guard visible else { return unseen = id }
+        (drawn, unseen) = (true, nil)
         send(.shown(prompt: prompt, id: id))
+        update(now)
+    }
+
+    /// Whether the window with the picture can be seen. While it can't, nothing counts as drawn, and no input goes there.
+    public func seen(_ yes: Bool, now: TimeInterval) {
+        guard yes != visible else { return }
+        visible = yes
+        if yes, let unseen, let screen { shown(prompt: screen.prompt, id: unseen, now: now) }
         update(now)
     }
 
@@ -493,10 +516,19 @@ public final class SecureScreens {
         case let .screen(s):
             if s.prompt != screen?.prompt || s.kind != screen?.kind {
                 if screen.map({ $0.prompt != 0 }) ?? false, s.prompt != screen?.prompt { out.append(.clearPicture) }
-                if s.prompt != screen?.prompt { (hasKeyframe, drawn, promptSince, tooOld, inputLost, waitUntil) = (false, false, now, 0, false, nil) }
+                if s.prompt != screen?.prompt {
+                    (hasKeyframe, drawn, unseen, promptSince, tooOld, inputLost, waitUntil) = (false, false, nil, now, 0, false, nil)
+                    if !cutOff { unfinished = false }
+                }
                 if s.kind != .desktop { couldNotLock = false }
             }
             screen = s
+            if s.kind == .desktop {
+                (cutOff, unfinished) = (false, false)
+            } else if cutOff, s.access == .control {
+                // The PC clears the field before the first picture. Whatever was typed until now isn't there any more.
+                (inputLost, cutOff, unfinished) = (unfinished, false, false)
+            }
             update(now)
             out.append(.changed)
         case let .screenVideo(w, h):
@@ -537,9 +569,11 @@ public final class SecureScreens {
         if let tell { out.append(.close(conn, tell)) }
         if let screen {
             if screen.prompt != 0 { out.append(.clearPicture) }
+            if screen.kind != .desktop, screen.access == .control { (cutOff, unfinished) = (true, unfinished || inputLost) }
             gapSince = now
             if now - runningSince >= Self.lasted { attempts = 0 }
         }
+        unseen = nil
         (screen, challenge, hasVideo, hasKeyframe, drawn, dropped, inputLost, tooOld, waitUntil, waitLeft) = (nil, nil, false, false, false, nil, false, 0, nil, nil)
         signInAsked = nil
         switch end {
@@ -570,7 +604,7 @@ public final class SecureScreens {
             blocked = block
             out.append(block ? .blocked : .unblocked)
         }
-        if let s, s.kind != .desktop, s.access == .control, drawn {
+        if let s, s.kind != .desktop, s.access == .control, drawn, visible {
             gate.set(.secure(prompt: s.prompt), now: now)
         } else {
             gate.set(s?.kind == .desktop ? .normal : .blocked, now: now)

@@ -228,7 +228,7 @@ final class ViewerSession: NSObject, KeySink {
     /// It is up because of what the computer said, not because of a choice here.
     private var computerAsked = false
     /// Whose turn it is for the keyboard, in all sessions.
-    private static let turns = KeyboardTurns<ObjectIdentifier>()
+    private static let turns = SessionTurns.shared
     /// Wakes the computer while it doesn't answer (§12.3). Only after the person asked to connect.
     private var waker: Waker?
     private var wakeTimer: Timer?
@@ -330,6 +330,8 @@ final class ViewerSession: NSObject, KeySink {
         NotificationCenter.default.addObserver(self, selector: #selector(managedPolicyChanged(_:)),
                                                name: ManagedViewer.changed, object: nil)
         let workspace = NSWorkspace.shared.notificationCenter
+        // Another window than before can have the keyboard now.
+        NotificationCenter.default.addObserver(self, selector: #selector(tellTurns), name: NSApplication.didBecomeActiveNotification, object: nil)
         workspace.addObserver(self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
         workspace.addObserver(self, selector: #selector(woke(_:)), name: NSWorkspace.screensDidWakeNotification, object: nil)
         workspace.addObserver(self, selector: #selector(woke(_:)), name: NSWorkspace.didWakeNotification, object: nil)
@@ -372,6 +374,8 @@ final class ViewerSession: NSObject, KeySink {
 
     /// Draws `overlay` in every window, and what a display alone has to say.
     private func applyOverlay() {
+        let late = !Self.turns.isFree(for: self)
+        if late { Self.turns.ask(self, "card") { [weak self] in self?.applyOverlay() } }
         for w in windows {
             var trouble: SessionCard?
             if case let .side(id) = w.pane, let t = panes.trouble(id, host: hostType) { trouble = .hostScreen(title: t.title, detail: t.detail) }
@@ -379,7 +383,7 @@ final class ViewerSession: NSObject, KeySink {
                 let t = SecureScreensText.elsewhere(pc: hostName.isEmpty ? label : hostName)
                 trouble = .hostScreen(title: t.title, detail: t.detail)
             }
-            w.draw(overlay, trouble: trouble, live: panes.stream(of: w.pane) != nil, blocked: secureScreenShown)
+            w.draw(overlay, trouble: trouble, live: panes.stream(of: w.pane) != nil, blocked: secureScreenShown, late: late)
             // The other computer says how its pointer looks only when that changes.
             if !panes.single, w.video.active { showCursor(in: w) }
         }
@@ -1286,7 +1290,6 @@ final class ViewerSession: NSObject, KeySink {
             }
             if vc.pairing {
                 phase = .pairing
-                tellTurns(settled: true)  // a new beginning, with a question of its own
                 pendingPair = vc
                 showBusy("Pairing with \(label)…")
             } else {
@@ -1330,7 +1333,7 @@ final class ViewerSession: NSObject, KeySink {
                 return
             }
         }
-        tellTurns(settled: true)
+        tellTurns()
         main.feed?.gate.openHello()
         var hello = ViewerHello.message(viewW: px.w, viewH: px.h, maxFps: fps, name: Host.current().localizedName ?? "Mac", clipboard: clip.on, files: files != nil, udp: main.feed?.udp != nil, hevc: MacVideo.decodesHEVC, sharp: mode == .hybrid, managed: cloud != nil)
         if case .hello(let v, var caps, let w, let h, let mode, let f, let n) = hello {
@@ -1532,7 +1535,7 @@ final class ViewerSession: NSObject, KeySink {
             if let secure {
                 if secureScreenShown { clearPictures() }
                 secureWindow = windows.first
-                secure.start(over: (secureWindow ?? main).video, pc: name)
+                secure.start(over: (secureWindow ?? main).video, pc: name, hasKeyboard: isKey)
             }
             if muted { send(.audioEnable(false)) }
             startPing()
@@ -1727,9 +1730,10 @@ final class ViewerSession: NSObject, KeySink {
     private var computerName: String { hostName.isEmpty ? label : hostName }
 
     /// Asks first where something can get lost or go wrong, then sends it.
-    private func ask(_ c: (question: PowerQuestion?, chosen: HostPower.Chosen)) {
-        if let a = powerAlert, a.window.sheetParent == nil { powerAlert = nil }  // it went with its window
-        guard phase == .streaming, powerAlert == nil, window.attachedSheet == nil else { return }
+    /// `byComputer`: it comes because of what the computer said. Then no key answers it with yes, and its button works only
+    /// after a second, as when pairing.
+    private func ask(_ c: (question: PowerQuestion?, chosen: HostPower.Chosen), byComputer: Bool = false) {
+        guard mayAsk else { return }
         guard let q = c.question else {
             if let m = power.confirmed(c.chosen) { send(m) }
             return
@@ -1740,9 +1744,10 @@ final class ViewerSession: NSObject, KeySink {
         a.informativeText = q.text
         let yes = a.addButton(withTitle: q.yes)
         yes.hasDestructiveAction = q.danger
-        if q.danger { yes.keyEquivalent = "" }  // Return, meant for the other computer, must not say yes
+        if q.danger || byComputer { yes.keyEquivalent = "" }  // Return, meant for the other computer, must not say yes
+        if byComputer { Self.enableLater(yes) }
         a.addButton(withTitle: "Cancel")
-        (powerAlert, computerAsked) = (a, false)
+        (powerAlert, computerAsked) = (a, byComputer)
         a.beginSheetModal(for: window) { [weak self] r in
             guard let self, self.powerAlert === a else { return }
             self.powerAlert = nil
@@ -1750,15 +1755,35 @@ final class ViewerSession: NSObject, KeySink {
         }
     }
 
-    /// The computer says that it isn't locked: not the person's own question, so it waits for its turn.
+    private var mayAsk: Bool {
+        if let a = powerAlert, a.window.sheetParent == nil { powerAlert = nil }  // it went with its window
+        return phase == .streaming && powerAlert == nil && window.attachedSheet == nil
+    }
+
+    private static func enableLater(_ b: NSButton) {
+        b.isEnabled = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { b.isEnabled = true }
+    }
+
+    /// The computer says that it isn't locked: not the person's own question, so it waits for its turn, and for another
+    /// question that is up (`sheetEnded`). Meanwhile the window that they look at says it, without taking the keyboard.
     private func askNotLocked() {
         if secure?.showsLockScreen == true { power.isLocked() }  // the protected part knows better
         let gen = generation
-        Self.turns.ask(ObjectIdentifier(self), "not locked") { [weak self] in
-            guard let self, gen == self.generation, self.phase == .streaming, let q = self.power.notLockedNow(on: self.computerName) else { return }
-            let own = self.powerAlert
-            self.ask(q)
-            if self.powerAlert !== own { self.computerAsked = true }
+        Self.turns.ask(self, "not locked") { [weak self] in
+            guard let self, gen == self.generation, self.mayAsk, let q = self.power.notLockedNow(on: self.computerName) else { return }
+            self.ask(q, byComputer: true)
+        }
+        guard power.saysNotLocked else { return }
+        let key = NSApplication.shared.keyWindow, at = (key?.sheetParent ?? key)?.delegate as? SessionWindow ?? front
+        at.toast.show(SecureScreensText.notLocked(pc: computerName), seconds: 10)
+    }
+
+    /// A question in one of its windows was answered, or went away.
+    func sheetEnded() {
+        // After what the answer does.
+        DispatchQueue.main.async { [weak self] in
+            if let self, self.power.saysNotLocked { self.askNotLocked() }
         }
     }
 
@@ -2029,7 +2054,7 @@ final class ViewerSession: NSObject, KeySink {
     /// waits for its turn.
     private func followIntoFullScreen(_ w: SessionWindow) {
         guard case let .side(id) = w.pane else { return }
-        Self.turns.ask(ObjectIdentifier(self), "full screen \(id)") { [weak self, weak w] in
+        Self.turns.ask(self, "full screen \(id)") { [weak self, weak w] in
             guard let self, let w, self.sides[id] === w else { return }
             // The person can have left full screen, or gone to another window, while it waited.
             let used = self.fullScreenFront ?? self.front
@@ -2070,7 +2095,7 @@ final class ViewerSession: NSObject, KeySink {
             fullScreenJobs.removeFirst()
             let w = job.window
             guard w.isFullScreen != job.on, windows.contains(where: { $0 === w }) else { continue }
-            if !job.byPerson, !Self.turns.isFree(for: ObjectIdentifier(self)) {
+            if !job.byPerson, !Self.turns.isFree(for: self) {
                 followIntoFullScreen(w)  // a protected screen came while it was in this queue
                 continue
             }
@@ -2246,7 +2271,7 @@ final class ViewerSession: NSObject, KeySink {
             w.config = nil
             w.video.active = false
         }
-        Self.turns.lost(ObjectIdentifier(self))
+        tellTurns()  // the person may still be typing: it waits for that, whatever comes next
         resetCursor()
         overlay.streamEnded(frameOnScreen: kept)
         sound?.end()
@@ -2278,7 +2303,6 @@ final class ViewerSession: NSObject, KeySink {
     private func stop(message: String?, left: Bool = false) {
         drop(message ?? "ended on this Mac", left: left)
         phase = .stopped
-        tellTurns(settled: true)
         stopWaking()
         backBy = nil
         if let message { viewerLog(message) }
@@ -2356,7 +2380,7 @@ final class ViewerSession: NSObject, KeySink {
     // MARK: Pairing prompt (PROTOCOL.md §2.4)
 
     private func askToPair(_ gen: Int, code: String, hostKey: Data, channel ch: SecureChannel) {
-        Self.turns.ask(ObjectIdentifier(self), "pairing") { [weak self] in
+        Self.turns.ask(self, "pairing") { [weak self] in
             guard let self, gen == self.generation, self.phase == .pairing, self.pairingAlert == nil else { return }
             self.showPairing(gen, code: code, hostKey: hostKey, channel: ch)
         }
@@ -2378,7 +2402,7 @@ final class ViewerSession: NSObject, KeySink {
         cancel.keyEquivalent = "\r"
         let pair = alert.addButton(withTitle: "Codes Match — Pair")
         pair.keyEquivalent = ""
-        pair.isEnabled = false
+        Self.enableLater(pair)  // no accidental Return-through
         pairingAlert = alert
         alert.beginSheetModal(for: window) { [weak self] response in
             guard let self, self.pairingAlert === alert else { return }
@@ -2393,8 +2417,6 @@ final class ViewerSession: NSObject, KeySink {
                 self.stop(message: "Pairing cancelled on this Mac.")
             }
         }
-        // The confirm button only becomes usable after 1 s (no accidental Return-through).
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { pair.isEnabled = true }
         if !NSApp.isActive { NSApp.requestUserAttention(.criticalRequest) }
     }
 
@@ -2409,8 +2431,13 @@ final class ViewerSession: NSObject, KeySink {
         a.messageText = title
         a.informativeText = text
         a.alertStyle = .critical
-        Self.turns.ask(ObjectIdentifier(self), "alert") { [weak self] in
-            if let self, !self.closing { a.beginSheetModal(for: self.window, completionHandler: nil) }
+        // It comes because of what a computer did: no key that was meant for something else may take it away unread.
+        let ok = a.addButton(withTitle: "OK")
+        ok.keyEquivalent = ""
+        Self.turns.ask(self, "alert") { [weak self] in
+            guard let self, !self.closing else { return }
+            Self.enableLater(ok)
+            a.beginSheetModal(for: self.window, completionHandler: nil)
         }
     }
 
@@ -2597,7 +2624,11 @@ final class ViewerSession: NSObject, KeySink {
     // MARK: Window
 
     func windowResignedKey() {
-        DispatchQueue.main.async { [weak self] in self?.tellTurns() }  // the next key window isn't known yet
+        DispatchQueue.main.async { [weak self] in  // the next key window isn't known yet
+            guard let self else { return }
+            self.tellTurns()
+            if !self.isKey { self.secure?.keyboard(here: false) }
+        }
         guard !panes.single else { return keyboardLeft() }
         // The next key window isn't known yet. Going to another window of this session lets go of nothing.
         DispatchQueue.main.async { [weak self] in
@@ -2614,6 +2645,9 @@ final class ViewerSession: NSObject, KeySink {
 
     func windowBecameKey(_ w: SessionWindow) {
         tellTurns()
+        secure?.keyboard(here: true)
+        // macOS can choose this window itself, while somebody types on: then its card gets no keys either.
+        if !Self.turns.isFree(for: self) { applyOverlay() }
         if panes.front != w.pane {
             panes.focus(w.pane)
             updatePointerLock()
@@ -2705,7 +2739,7 @@ final class ViewerSession: NSObject, KeySink {
         penTimer = nil
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
-        Self.turns.forget(ObjectIdentifier(self))
+        Self.turns.forget(self)
         let end = onEnd
         onEnd = nil
         DispatchQueue.main.async { end?() }
@@ -2733,11 +2767,15 @@ extension ViewerSession: SecureSessionOwner {
         }
     }
 
-    /// Whenever a protected screen comes or goes here, and the keyboard. `settled`: a new connection says what counts now,
-    /// or there won't be one.
-    private func tellTurns(settled: Bool = false) {
-        Self.turns.set(ObjectIdentifier(self), shown: secureScreenShown, keys: isKey, settled: settled)
+    /// Whenever a protected screen comes or goes here, and the keyboard. A question on one of its windows is part of it.
+    @objc private func tellTurns() {
+        let app = NSApplication.shared, key = app.keyWindow
+        let has = windows.contains { $0.window === key || $0.window === key?.sheetParent }
+        // Once *Continue without it* is offered, it can take any time: nobody else waits for that.
+        Self.turns.set(self, shown: secureScreenShown, holds: secure?.offersToContinue != true, keys: app.isActive && key != nil ? has : nil)
     }
+
+    func secureIsSeen(_ v: NSView) -> Bool { windows.first { $0.window === v.window }?.isSeen ?? false }
 
     /// The pictures that were there may be false ones too.
     private func clearPictures() {
@@ -2777,6 +2815,7 @@ extension ViewerSession: SecureSessionOwner {
 
     func secureChanged() {
         guard phase == .streaming else { return }
+        tellTurns()
         if secure?.showsLockScreen == true { power.isLocked() }
         if let state = hostState, let secure {
             let s = secure.sees(state)

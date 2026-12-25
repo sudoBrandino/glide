@@ -401,6 +401,24 @@ private func secureInputGateTests() {
           && g.button(0, down: false, at: at(0, 0), now: 80.3) == .normal, "secure gate: the next one does")
     check(g.key(4, down: true, now: 80.4) == .drop && g.key(4, down: false, now: 80.5) == .drop && g.key(4, down: true, now: 81.5) == .normal
           && g.key(4, down: false, now: 81.6) == .normal, "secure gate: keys wait on the desktop too")
+
+    // They come back from another program: the screen can have changed meanwhile.
+    g.set(.secure(prompt: 9), now: 90)
+    check(g.key(4, down: true, now: 91.1) == .secure(prompt: 9, .keyPress(usage: 4, modifiers: [])) && g.key(4, down: false, now: 91.2) == .drop, "secure gate: open")
+    g.keyboard(here: false, now: 92); g.set(.secure(prompt: 10), now: 93)
+    check(!g.isOpen(99), "secure gate: the pause doesn't pass while the keyboard is elsewhere")
+    g.keyboard(here: true, now: 100)
+    check(g.key(4, down: true, now: 100.5) == .drop && g.key(4, down: false, now: 100.6) == .drop && g.heldBack && !g.isOpen(101.5) && g.isOpen(101.6), "secure gate: only from then on")
+    g.keyboard(here: false, now: 103); g.keyboard(here: true, now: 104)
+    check(!g.isOpen(104.9) && g.isOpen(105), "secure gate: the same screen, and a second all the same")
+    g.keyboard(here: true, now: 106)
+    check(!g.isOpen(106.9) && g.isOpen(107), "secure gate: another window of the session too")
+    g.keyboard(here: false, now: 108); g.set(.normal, now: 109)
+    check(!g.isOpen(115), "secure gate: the desktop came back meanwhile: they may type on")
+    g.keyboard(here: true, now: 116)
+    check(g.key(4, down: true, now: 116.5) == .drop && g.key(4, down: false, now: 116.6) == .drop && g.isOpen(117.6), "secure gate: a second there as well")
+    g.keyboard(here: false, now: 118); g.keyboard(here: true, now: 119)
+    check(g.key(4, down: true, now: 119) == .normal && g.key(4, down: false, now: 119.1) == .normal, "secure gate: but not each time on the desktop")
 }
 
 // MARK: - Events that this app gets to late
@@ -495,67 +513,124 @@ private func secureShownTests() {
     let other = { (m: ClientMessage) in ClientMessage.stream(.data(stream: 1, inner: m.encoded)) }
     check(other(.mouseMove(x: 0, y: 0)).isInput && !other(.requestKeyframe).isInput && !ClientMessage.stream(.focus(stream: 1)).isInput, "secure shown: input for another display is input")
     keyboardTurnTests()
+    secureUnseenTests()
 }
 
 /// Nothing that another computer causes takes the keyboard from somebody who types on a protected screen.
 private func keyboardTurnTests() {
+    let quiet = SecureInputGate.quiet
     let t = KeyboardTurns<Int>()
+    var now: TimeInterval = 100
     var up: [String] = []
     func ask(_ s: Int, _ what: String, _ text: String? = nil) { t.ask(s, what) { up.append(text ?? "\(s) \(what)") } }
     func take() -> [String] { defer { up = [] }; return up }
+    func set(_ s: Int, _ shown: Bool, holds: Bool = true, keys: Bool?) { t.set(s, shown: shown, holds: holds, keys: keys, now: now) }
+    func pass(_ time: TimeInterval, typed: Bool = false) { for _ in 0 ..< Int((time * 10).rounded()) { now += 0.1; t.look(now, typed: typed) } }
 
     ask(1, "question")
     check(take() == ["1 question"], "keyboard: at once without a protected screen")
-    t.set(1, shown: true, keys: true)
+    set(1, true, keys: true)
     ask(1, "question"); ask(1, "alert"); ask(2, "pairing")
-    check(take() == [] && !t.isFree(for: 1) && !t.isFree(for: 2), "keyboard: nothing comes up, in no session")
+    pass(5)
+    check(take() == [] && !t.isFree(for: 1) && !t.isFree(for: 2) && !t.isPausing, "keyboard: nothing comes up, in no session")
     ask(1, "question", "newer")
-    t.set(1, shown: true, keys: true)
+    set(1, true, keys: true)
     check(take() == [], "keyboard: still nothing")
-    t.set(1, shown: true, keys: false)
-    check(take() == ["2 pairing"] && !t.isFree(for: 1), "keyboard: the person went to another session: that one may ask, this one not")
-    t.set(2, shown: true, keys: true)
-    t.set(1, shown: false, keys: true)
+    set(1, true, keys: false)
+    check(take() == [], "keyboard: another window has it now, and macOS can have chosen that")
+    pass(quiet + 0.1)
+    check(take() == ["2 pairing"] && !t.isFree(for: 1), "keyboard: after a second that one may ask, the protected one not")
+    set(2, true, keys: true)
+    set(1, false, keys: false)
+    pass(5)
     check(take() == [] && !t.isFree(for: 1), "keyboard: gone here, but somebody types on the other one")
-    t.set(2, shown: false, keys: true)
-    check(take() == ["1 alert", "newer"], "keyboard: then in turn, each once, and the latest of a kind")
+    set(2, false, keys: true)
+    check(take() == [] && t.isPausing, "keyboard: gone there too, and they may not have noticed")
+    pass(quiet + 0.1)
+    check(take() == ["1 alert", "newer"] && !t.isPausing, "keyboard: then in turn, each once, and the latest of a kind")
+
+    // They type on. That has no limit, but a click in Glide ends it.
+    let gone: [(String, () -> Void)] = [
+        ("the screen goes", { set(1, false, keys: true) }),
+        ("the connection goes, and the next one shows none", { set(1, false, keys: true); set(1, false, keys: nil) }),
+        ("the session is over", { t.forget(1, now: now) }),
+        ("*Continue without it* is offered", { set(1, true, holds: false, keys: true) }),
+    ]
+    for (what, end) in gone {
+        for click in [false, true] {
+            set(1, true, keys: true)
+            ask(2, "question")
+            let before = now
+            now += 0.2
+            end()
+            pass(30, typed: true)
+            check(take() == [] && !t.isFree(for: 2) && !t.isFree(for: 1), "keyboard: \(what), and they type on")
+            if click {
+                t.clicked(at: before)
+                check(take() == [], "keyboard: \(what): a click from before that was meant for something else")
+                t.clicked(at: now)
+            } else {
+                pass(quiet - 0.2)
+                check(take() == [], "keyboard: \(what): not yet")
+                pass(0.4)
+            }
+            check(take() == ["2 question"] && t.isFree(for: 2) && t.isFree(for: 1) == !what.hasPrefix("*"), "keyboard: \(what), and then they have stopped")
+        }
+    }
+    set(1, false, keys: false)
+    t.clicked(at: now + 1)
+    check(!t.isPausing, "keyboard: at rest")
+
+    // What this computer was too busy to see while it looked nowhere: a key since then counts.
+    set(1, true, keys: true)
+    set(1, false, keys: true)
+    ask(1, "question")
+    now += 5
+    t.look(now, typed: true)
+    check(take() == [], "keyboard: pressed while Glide was busy")
+    pass(quiet + 0.1)
+    check(take() == ["1 question"], "keyboard: and then nothing any more")
+
+    // Glide isn't in front: it is still the turn of whoever had the keyboard last.
+    set(1, true, keys: true)
+    set(1, true, keys: nil)
+    set(2, false, keys: nil)
+    ask(2, "question")
+    pass(5)
+    check(take() == [] && !t.isPausing, "keyboard: they are in another program and come back to the protected screen")
+    set(1, false, keys: nil)
+    pass(quiet + 0.1)
+    check(take() == ["2 question"], "keyboard: it has gone meanwhile")
+    set(1, true, keys: nil)
+    check(!t.isFree(for: 2), "keyboard: it comes while they are away, in the session where they were")
+    set(1, true, keys: false); set(2, false, keys: true)
+    pass(quiet + 0.1)
+    check(t.isFree(for: 2) && !t.isFree(for: 1), "keyboard: they come back to another one")
+    set(1, false, keys: false)
+
+    // A protected screen where nobody was holds nobody up, and coming back to one ends the pause.
+    check(!t.isPausing && t.isFree(for: 1), "keyboard: nobody was there")
+    set(1, true, keys: true); set(1, false, keys: true); set(1, true, keys: true)
+    check(!t.isPausing && !t.isFree(for: 2), "keyboard: it is back")
 
     // What comes up can bring a protected screen with it, or ask for more.
-    t.set(1, shown: true, keys: true)
-    t.ask(2, "first") { up.append("first"); t.set(3, shown: true, keys: true); t.ask(2, "more") { up.append("more") } }
+    t.ask(2, "first") { up.append("first"); set(3, true, keys: true); t.ask(2, "more") { up.append("more") } }
     ask(2, "second")
-    t.set(1, shown: false, keys: false)
+    set(1, false, keys: false)
+    t.clicked(at: now + 1)
     check(take() == ["first"], "keyboard: the rest waits again")
-    t.set(3, shown: false, keys: false)
+    set(3, false, keys: false)
+    pass(quiet + 0.1)
     check(take() == ["2 second", "more"], "keyboard: and comes after that")
-
-    t.set(1, shown: true, keys: true)
+    set(1, true, keys: true)
     ask(1, "question"); ask(2, "question")
-    t.forget(1)
+    t.forget(1, now: now)
+    pass(quiet + 0.1)
     check(take() == ["2 question"] && t.isFree(for: 1), "keyboard: a session that is over asks nothing and holds nothing up")
 
-    // A connection that ends doesn't take the protected screen away.
-    t.lost(1)
-    ask(1, "question")
-    check(take() == ["1 question"], "keyboard: nothing was protected there")
-    t.set(1, shown: true, keys: true)
-    ask(1, "question"); ask(2, "question")
-    t.lost(1)
-    t.set(1, shown: false, keys: true)
-    check(take() == [] && !t.isFree(for: 1) && !t.isFree(for: 2), "keyboard: the connection is lost, and the person may still be typing")
-    t.set(1, shown: false, keys: false)
-    check(take() == ["2 question"] && !t.isFree(for: 1), "keyboard: they went to another session")
-    t.set(1, shown: true, keys: true)
-    t.set(1, shown: false, keys: true)
-    check(take() == ["1 question"], "keyboard: the new connection showed a protected screen, and that is gone")
-    for settle in [{ t.set(1, shown: false, keys: true, settled: true) }, { t.forget(1) }] {
-        t.set(1, shown: true, keys: true)
-        t.lost(1)
-        ask(2, "question")
-        check(take() == [], "keyboard: lost again")
-        settle()
-        check(take() == ["2 question"] && t.isFree(for: 1), "keyboard: a new connection without one, or none any more")
-    }
+    for a in SessionCardAction.allCases { check(a.key(late: true) == "" && a.key(late: false) == a.keyEquivalent, "keyboard: no key presses “\(a.title)” while they may be typing") }
+    let line = SecureScreensText.notLocked(pc: "a" + String(repeating: "b", count: 200))
+    check(line.hasPrefix("“abb") && line.contains("…” is NOT locked."), "keyboard: the line with a long name still says it")
 
     // "It is NOT locked" after it had to wait.
     func open() -> HostPower {
@@ -566,7 +641,8 @@ private func keyboardTurnTests() {
         return p
     }
     var p = open()
-    check(p.notLockedNow(on: "PC")?.question?.title == "“PC” is NOT locked" && p.notLockedNow(on: "PC") == nil, "keyboard: “not locked” is asked once")
+    check(p.saysNotLocked && !HostPower().saysNotLocked, "keyboard: “not locked” is still to be asked")
+    check(p.notLockedNow(on: "PC")?.question?.title == "“PC” is NOT locked" && !p.saysNotLocked && p.notLockedNow(on: "PC") == nil, "keyboard: “not locked” is asked once")
     p.notLockedLater()
     check(p.notLockedNow(on: "PC") != nil, "keyboard: and again after it was taken away")
     let ends: [(String, (inout HostPower) -> Void)] = [
@@ -862,6 +938,76 @@ private func secureSessionTests() {
 }
 
 // MARK: - Pairing
+
+/// What the person can't see, and what doesn't arrive.
+private func secureUnseenTests() {
+    func shown(_ r: Rig) -> [SecureToBroker] { (r.broker?.take() ?? []).filter { if case .shown = $0 { return true } else { return false } } }
+    var r = Rig.atDesktop()
+    r.s.seen(false, now: r.now)
+    r.prompt(5)
+    r.pass(5)
+    check(shown(r).isEmpty && r.type(4) == [false, false] && r.arrived().isEmpty, "secure unseen: a picture in a window that is covered doesn't count")
+    r.s.seen(true, now: r.now); r.pump()
+    check(shown(r) == [.shown(prompt: 5, id: 1)], "secure unseen: it does once the window can be seen")
+    r.type(4)
+    check(r.arrived().isEmpty, "secure unseen: the pause begins then")
+    r.pass(1.1); r.type(4)
+    check(r.arrived() == [.keyPress(usage: 4, modifiers: [])], "secure unseen: after that keys go there")
+    r.s.seen(false, now: r.now); r.type(5); r.pass(3); r.type(5)
+    check(r.arrived().isEmpty, "secure unseen: covered again, no key goes there")
+    r.s.seen(true, now: r.now); r.pump(); r.type(5)
+    check(shown(r).isEmpty && r.arrived().isEmpty, "secure unseen: shown was said once")
+    r.pass(1.1); r.type(5)
+    check(r.arrived().count == 1, "secure unseen: and a second later it goes on")
+    // Another prompt comes while nobody sees the first.
+    r = .atDesktop()
+    r.s.seen(false, now: r.now)
+    r.prompt(5)
+    r.say(.screen(SecureScreen(prompt: 6, kind: .prompt, access: .control)))
+    r.s.seen(true, now: r.now); r.pump()
+    check(shown(r).isEmpty, "secure unseen: an old picture doesn't count for a new prompt")
+
+    // From the desktop to another program: a prompt comes up there, and the next key is for the desktop.
+    r = .atDesktop()
+    r.s.keyboard(here: false, now: r.now)
+    r.prompt(5)
+    r.pass(5)
+    r.s.keyboard(here: true, now: r.now)
+    r.type(0x28)
+    check(r.arrived().isEmpty, "secure unseen: the first key after coming back doesn't answer it")
+    r.pass(1.1); r.type(4)
+    check(r.arrived().count == 1, "secure unseen: after a second they have seen it")
+
+    // The protected connection ends in the middle of a password, and the same screen comes back with an empty field.
+    func lost(_ r: Rig) -> Bool { SecureScreensText.notice(r.s, pc: "PC")?.contains("type it again") == true }
+    func again(_ r: Rig, _ meanwhile: () -> Void = {}) {
+        r.s.closed(r.conn, now: r.now)
+        r.broker = nil
+        r.pump()
+        meanwhile()
+        for _ in 0 ..< 100 where r.broker?.finished != true { r.pass(0.1) }
+    }
+    for (what, before, meanwhile, says) in [
+        ("in the middle", [4, 5], [], true), ("after Enter", [4, 5, 0x28], [], false), ("before anything", [], [], false),
+        ("after Enter, and more while it was gone", [4, 0x28], [6], true), ("only while it was gone", [], [6], true), ("only Shift", [], [0xE1], false),
+    ] as [(String, [UInt16], [UInt16], Bool)] {
+        r = .atPrompt(5)
+        for k in before { r.type(k) }
+        check(!lost(r), "secure unseen: \(what): all arrived")
+        again(r) { for k in meanwhile { r.type(k) } }
+        r.say(.screen(SecureScreen(prompt: 0, kind: .lock, access: .none)))
+        r.prompt(5)
+        check(lost(r) == says, "secure unseen: \(what): \(says ? "it says that letters are missing" : "nothing is missing")")
+        r.pass(1.1); r.type(4)
+        check(!lost(r), "secure unseen: \(what): until they type again")
+    }
+    r = .atPrompt(5)
+    r.type(4)
+    again(r)
+    r.say(.screen(.desktop)); r.pass(2)
+    r.prompt(7)
+    check(!lost(r), "secure unseen: that screen is over")
+}
 
 private func securePairingTests() {
     func pairing(_ r: Rig) {
