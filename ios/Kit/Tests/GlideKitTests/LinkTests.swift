@@ -23,6 +23,16 @@ final class PairingTests: XCTestCase {
         XCTAssertTrue(host.log.contains("view=1704x786"), host.log)
     }
 
+    /// A PC's administrator prompts and lock screen are only for the Mac so far, also in a build that has them.
+    func testAsksForNoProtectedScreens() throws {
+        let host = try MockHost(["--pair", "60", "--pair-confirm", "yes"])
+        XCTAssertTrue(Client(host).pair(), host.log)
+        let said = try XCTUnwrap(host.log.components(separatedBy: "caps=0b").dropFirst().first?.prefix { "01".contains($0) })
+        let caps = CodecCaps(rawValue: try XCTUnwrap(UInt32(said, radix: 2)))
+        XCTAssertFalse(caps.contains(.secureScreens))
+        XCTAssertTrue(caps.contains(.hostState), "it says that such a screen is up: \(said)")
+    }
+
     func testDeclinedHere() throws {
         let host = try MockHost(["--pair", "60", "--pair-confirm", "yes"])
         let c = Client(host)
