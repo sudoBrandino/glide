@@ -769,11 +769,13 @@ struct SettingsView: View {
     }
 
     @ViewBuilder private var connectionSections: some View {
-            Section {
-                note(connectionStatus)
-                if let g = m.status.managed, !g.lanAllowed {
-                    Text("LAN connections are \(g.lanOffReason ?? "off"). These settings apply again if that changes.")
-                        .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            if !connectionStatus.isEmpty || m.status.managed?.lanAllowed == false {
+                Section {
+                    if !connectionStatus.isEmpty { note(connectionStatus) }
+                    if let g = m.status.managed, !g.lanAllowed {
+                        Text("LAN connections are \(g.lanOffReason ?? "off"). These settings apply again if that changes.")
+                            .font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
             Section {
