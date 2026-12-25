@@ -1,7 +1,7 @@
 //! Windows-only host pipeline: DXGI Desktop Duplication of the primary output (`capture`), HDR
 //! desktops tone-mapped to SDR on the GPU (`tonemap`), GPU scaling + BGRA→NV12 with the D3D11
 //! video processor (`convert`), a Media Foundation H.264/HEVC
-//! encoder MFT (`encoder`), SendInput (`inject`), cursor polling (`cursor`), the link to the Glide
+//! encoder MFT (`encoder`), HEVC 4:4:4 on NVIDIA cards (`nvenc`) with a color conversion of its own (`yuv`), SendInput (`inject`), cursor polling (`cursor`), the link to the Glide
 //! app that shows its prompts and status (`agent_link`), file transfer (`files`), the monitors' modes (`fit`), what the screen shows (`desktop`),
 //! ending a screen saver (`saver`), sleep and shutting down (`power`), the privacy screen (`curtain`) and the per-session loop (`session`).
 //!
@@ -22,13 +22,17 @@ pub mod encoder;
 pub mod files;
 pub mod fit;
 pub mod inject;
+pub mod nvenc;
 pub mod pads;
 pub mod pointer;
 pub mod power;
 pub mod saver;
 pub mod session;
+#[cfg(test)]
+mod sharp_tests;
 pub mod sound;
 pub mod tonemap;
+pub mod yuv;
 
 /// Per-monitor DPI awareness (v2), so every coordinate and size is in physical pixels.
 pub fn set_dpi_awareness() {

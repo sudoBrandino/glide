@@ -15,6 +15,10 @@ struct Totals {
     sent: u64,
     over_udp: u64,
     bytes: u64,
+    /// Hybrid mode's sharp pictures, their size and how long they took.
+    sharp: u64,
+    sharp_bytes: u64,
+    sharp_us: u64,
 }
 
 /// Counts for one session, on its video thread.
@@ -61,6 +65,13 @@ impl VideoLog {
         self.now.bytes += bytes as u64;
     }
 
+    /// A sharp picture of `bytes` was made in `us`. `sent` counts it too.
+    pub fn sharpened(&mut self, bytes: usize, us: u64) {
+        self.now.sharp += 1;
+        self.now.sharp_bytes += bytes as u64;
+        self.now.sharp_us += us;
+    }
+
     /// `EVERY` has passed since the last line.
     pub fn due(&self, now: u64) -> bool {
         now.saturating_sub(self.last.t) >= EVERY.as_micros() as u64
@@ -94,10 +105,14 @@ fn line(label: &str, a: &Totals, b: &Totals, delay: &Histogram, video: &str) -> 
         (u, n) if u == n => "UDP".to_string(),
         (u, n) => format!("{:.0}% of the frames over UDP", 100.0 * u as f64 / n as f64),
     };
+    let sharp = match since(|t| t.sharp) {
+        0 => String::new(),
+        n => format!(", {n} sharp pictures ({} KB and {:.1} ms on average)", since(|t| t.sharp_bytes) / n / 1000, since(|t| t.sharp_us) as f64 / n as f64 / 1000.0),
+    };
     let ms = |p| delay.percentile(p).map_or("–".to_string(), |v| format!("{:.1}", v / 1000.0));
     format!(
         "{label} {}: {path}, {video}, {:.1} fps captured, {:.1} encoded, {:.1} sent, {:.1} Mbps; captured to encoded p50/p95 ms: {}/{}; \
-         pictures skipped {} ({} because the connection was behind), screen changes merged before capture {}",
+         pictures skipped {} ({} because the connection was behind), screen changes merged before capture {}{sharp}",
         duration(us),
         per_s(since(|t| t.captured)),
         per_s(since(|t| t.encoded)),
@@ -143,11 +158,14 @@ mod tests {
         let p = l.period(61_000_000, video);
         assert!(p.starts_with("video 1 min 0 s: UDP, 1920x1080 HEVC, 15.0 fps captured, 13.3 encoded, 13.3 sent, 1.1 Mbps; captured to encoded p50/p95 ms: 8."), "{p}");
         assert!(p.ends_with("pictures skipped 100 (50 because the connection was behind), screen changes merged before capture 1"), "{p}");
+        l.sharpened(300_000, 5_000);
+        l.sharpened(500_000, 7_100);
         // A still screen: a keyframe of the old picture says nothing about delay.
         l.encoded(2_000_000, 90_000_000);
         l.sent(60_000, false);
         let p = l.period(121_000_000, video);
         assert!(p.starts_with("video 1 min 0 s: TCP, 1920x1080 HEVC, 0.0 fps captured, 0.0 encoded, 0.0 sent, 0.0 Mbps; captured to encoded p50/p95 ms: –/–; pictures skipped 0 "), "{p}");
+        assert!(p.ends_with(" capture 0, 2 sharp pictures (400 KB and 6.0 ms on average)"), "{p}");
         assert!(l.period(181_000_000, video).starts_with("video 1 min 0 s: nothing sent, "));
         let t = l.total(201_000_000, video);
         assert!(t.starts_with("video total 3 min 20 s: 100% of the frames over UDP, 1920x1080 HEVC, 4.5 fps captured, 4.0 encoded, 4.0 sent, "), "{t}");

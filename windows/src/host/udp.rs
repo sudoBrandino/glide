@@ -278,9 +278,10 @@ impl SessionUdp {
         Some(Control::Path(VideoPath { udp: true, epoch, first_seq: 0 }).encode())
     }
 
-    pub fn send(&mut self, frame: Vec<u8>, keyframe: bool) {
+    /// `keyframe`: of the base layer. `independent`: a sharp picture, which no later frame needs.
+    pub fn send(&mut self, frame: Vec<u8>, keyframe: bool, independent: bool) {
         // Not taken by a path that has just failed, too: its own event says why, and comes first.
-        if !self.path.as_ref().is_some_and(|p| p.send(frame, keyframe)) {
+        if !self.path.as_ref().is_some_and(|p| p.send(frame, keyframe, independent)) {
             self.broken = Some("it took no more frames");
         }
     }

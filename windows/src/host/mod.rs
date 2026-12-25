@@ -60,6 +60,7 @@ pub mod privacy;
 pub mod screen;
 pub mod session;
 pub mod share;
+pub mod sharp;
 pub mod stream;
 pub mod trust;
 #[cfg(target_os = "linux")]

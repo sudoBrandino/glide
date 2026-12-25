@@ -380,6 +380,29 @@ Baseline's pictures were about 23% larger at 1920×1080. There the capture is at
 still too much, it goes to 30 fps, then to 1280 px. An Intel Mac's processor is slower, and none was measured:
 `glide-host --encode-bench 2 --matrix --h264 --processor --sizes 1920x1080,1280x720 --inflight 1 --ll off` does it.
 
+### A Windows PC with an NVIDIA card
+
+Made-up pictures of colored text, scrolling, on an RTX 5070 Ti (driver 621.47) with nothing else running.
+Milliseconds from the captured picture to its encoded data, median / 95th percentile
+(`cargo test --release --lib measure_hybrid -- --ignored --nocapture`):
+
+| | Fast mode | Hybrid mode, while it moves | One sharp picture | Sharp mode |
+|---|---|---|---|---|
+| 2560×1440, 60 Hz | 3.8 / 4.1 | 3.8 / 3.9 | 11.8 / 12.2 | 7.0 / 7.2 |
+| 2560×1440, 120 Hz | 3.7 / 3.9 | 3.8 / 3.9 | 11.5 / 11.8 | 4.1 / 5.3 |
+| 3840×2160, 60 Hz | 4.1 / 4.3 | 4.1 / 4.3 | 16.4 / 17.6 | 6.6 / 9.1 |
+| 3840×2160, 120 Hz | 4.1 / 4.3 | 4.1 / 4.4 | 16.6 / 17.8 | 5.6 / 7.4 |
+
+At 60 Hz the card runs at a lower clock, so single pictures can take longer than at 120 Hz. The time of a sharp
+picture includes 3 to 5 ms to open its encoder, which is closed again right after: graphics cards for consumers have
+a limited number of encoder sessions, and other displays and programs need them too. A change that comes in that
+moment waits until the sharp picture is done.
+
+What a game loses next to it (`measure_game`: a program that keeps the card at 100 %, compared with itself right
+before and after each run): 1 to 4 % in fast mode and in hybrid mode, with no difference between the two beyond the
+noise of about 2 %. Sharp mode costs the same, except 7 % at 3840×2160 and 120 Hz. Capturing the screen isn't part of
+these numbers.
+
 ### Backlog after a display change
 
 A live session (4K fast mode, link around 20 Mbps) logged `net 3920 ms` after a monitor left the

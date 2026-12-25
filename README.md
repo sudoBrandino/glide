@@ -134,7 +134,7 @@ PC with an NVIDIA GPU. It works well there and has had little testing elsewhere.
 | **Control a Mac from Windows** | Works | Mac: macOS 14 or later, Apple silicon or (from 0.9.9) Intel<br>PC: Windows 10 or 11 (x64). A GPU that decodes HEVC and Microsoft's HEVC Video Extensions make the picture sharper; up to version 0.9.8 Glide needs both |
 | **Full-color sharp text** | Works | A Mac with Apple silicon, a recent NVIDIA or Intel GPU in the PC, and Microsoft's HEVC Video Extensions. Otherwise Glide sends the fast video only |
 | **Mac without a monitor** | Works, new | Passes its self-test on real hardware; still being checked in everyday sessions |
-| **Control a PC from a Mac** | Preview | Picture, sound, keyboard, mouse, clipboard and files. No full-color sharp text yet. Tested on one Mac and one PC. [Details](docs/WINDOWS_HOST.md) |
+| **Control a PC from a Mac** | Preview | Picture, sound, keyboard, mouse, clipboard and files. Full-color sharp text after version 0.9.8, if the PC has an NVIDIA graphics card. Tested on one Mac and one PC. [Details](docs/WINDOWS_HOST.md) |
 | **Control a Linux PC** | Early preview | [Omarchy](https://omarchy.org), or GNOME and KDE Plasma, and you build Glide yourself. So far tried only in a virtual machine. [Details](docs/LINUX_HOST.md) |
 | **Away from home** | With [Tailscale](docs/TAILSCALE.md), or new: [your own small server](meet/README.md) | Glide finds your Tailscale devices by itself. The server only introduces your computers, and carries encrypted data where they can't connect directly. There is no public one. Not yet tried between real home networks |
 

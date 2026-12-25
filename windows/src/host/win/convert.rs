@@ -13,6 +13,24 @@ const RING: usize = 3;
 /// Most inputs the encoder may hold while `convert` writes the next texture of the ring.
 pub const MAX_IN_FLIGHT: usize = RING - 1;
 
+/// What the encoder reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// 4:2:0.
+    Nv12,
+    /// Only scaled and turned, for `yuv`.
+    Bgra,
+}
+
+impl Target {
+    fn format(self) -> DXGI_FORMAT {
+        match self {
+            Target::Nv12 => DXGI_FORMAT_NV12,
+            Target::Bgra => DXGI_FORMAT_B8G8R8A8_UNORM,
+        }
+    }
+}
+
 pub struct Converter {
     vdev: ID3D11VideoDevice,
     vctx: ID3D11VideoContext,
@@ -39,6 +57,7 @@ impl Converter {
         out_w: u32,
         out_h: u32,
         rotation: DXGI_MODE_ROTATION,
+        to: Target,
     ) -> Result<Converter> {
         unsafe {
             let vdev: ID3D11VideoDevice = device.cast()?;
@@ -56,8 +75,8 @@ impl Converter {
             };
             let venum = vdev.CreateVideoProcessorEnumerator(&cd)?;
             let fmt_ok = |f: DXGI_FORMAT, flag: u32| venum.CheckVideoProcessorFormat(f).map(|s| s & flag != 0).unwrap_or(false);
-            if !fmt_ok(DXGI_FORMAT_NV12, D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32) {
-                return Err(windows::core::Error::new(windows::Win32::Foundation::E_NOTIMPL, "video processor can't output NV12"));
+            if !fmt_ok(to.format(), D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32) {
+                return Err(windows::core::Error::new(windows::Win32::Foundation::E_NOTIMPL, format!("video processor can't output {to:?}")));
             }
             let vp = vdev.CreateVideoProcessor(&venum, 0)?;
             let mut outputs = Vec::with_capacity(RING);
@@ -67,7 +86,7 @@ impl Converter {
                     Height: out_h,
                     MipLevels: 1,
                     ArraySize: 1,
-                    Format: DXGI_FORMAT_NV12,
+                    Format: to.format(),
                     SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                     Usage: D3D11_USAGE_DEFAULT,
                     // Shader resource too: some encoder MFTs read their input through a view.
@@ -89,11 +108,18 @@ impl Converter {
             // Color: full-range sRGB in, BT.709 limited-range YCbCr out (VideoConfig color 0).
             if let Ok(v1) = vctx.cast::<ID3D11VideoContext1>() {
                 v1.VideoProcessorSetStreamColorSpace1(&vp, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-                v1.VideoProcessorSetOutputColorSpace1(&vp, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+                let space = match to {
+                    Target::Nv12 => DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                    Target::Bgra => DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                };
+                v1.VideoProcessorSetOutputColorSpace1(&vp, space);
             } else {
                 // D3D11_VIDEO_PROCESSOR_COLOR_SPACE bits: Usage:1 RGB_Range:1 YCbCr_Matrix:1 xvYCC:1 Nominal_Range:2
                 let input = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 }; // RGB 0-255
-                let output = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: (1 << 2) | (1 << 4) }; // BT.709, 16-235
+                let output = match to {
+                    Target::Nv12 => D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: (1 << 2) | (1 << 4) }, // BT.709, 16-235
+                    Target::Bgra => input,
+                };
                 vctx.VideoProcessorSetStreamColorSpace(&vp, 0, &input);
                 vctx.VideoProcessorSetOutputColorSpace(&vp, &output);
             }

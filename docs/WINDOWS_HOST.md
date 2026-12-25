@@ -72,7 +72,7 @@ lock screen.
 | File transfer (§6), both ways | yes | yes |
 | Files copied on the PC, pasted on the viewer (§6.7) | yes | not yet: they're fetched into the download folder |
 | Files copied on the viewer, pasted on the PC (§6.8) | yes | yes |
-| Hybrid mode (§3.1): full-color sharp text once the picture settles | not yet | yes, where the Mac decodes HEVC 4:4:4 in hardware |
+| Hybrid and sharp mode ([§3.1](PROTOCOL.md)): full-color sharp text | on NVIDIA cards that encode HEVC 4:4:4, with driver 531 or newer; otherwise fast mode | hybrid mode, where the Mac decodes HEVC 4:4:4 in hardware |
 | Power commands, waking the PC and hiding its screen (§12) | yes | yes |
 | Dial-out from the host (§0) | not yet: the host only listens | not yet: the viewer only dials |
 
@@ -141,7 +141,9 @@ Glide brings no display driver of its own; [why, and what there is](design/FITTE
 - **Game controllers** need the ViGEmBus driver, which Glide uses if it is there but doesn't install
   ([why](design/CONTROLLERS.md#windows-vigembus-but-only-if-its-there)). Up to four, all as Xbox controllers.
 - **Touch and pen,** like the mouse, don't reach the windows of programs that run as administrator.
-- Whole frames are encoded when the screen changes (no dirty-rect patches yet).
+- **Full color** needs an NVIDIA card on the display that is streamed. With AMD and Intel graphics the stream is
+  4:2:0: colored text is a little soft. On a rotated display every change counts as a change of the whole
+  picture, so text gets sharp only once the screen is still.
 - Cursor shapes are scaled to encoded pixels, as the Mac host does.
 - **HDR:** with Windows HDR on, the host captures the desktop in HDR and tone-maps it to the SDR
   stream: windows, text and other SDR content look as they do on the PC at its "SDR content

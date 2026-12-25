@@ -229,6 +229,14 @@ identically:
 - The sharp buffers are re-tagged as BT.709 so VT applies only the matrix. Both layers then decode
   to the same RGB on the viewer.
 
+**Windows and Linux hosts.** `windows/src/host/sharp.rs` makes the same decisions there, without
+anything platform-specific: it turns changed areas into rects, keeps them with their picture while it
+is in the encoder, and says when a sharp picture is due. `host/session.rs` asks the platform's
+`Pipeline` for it (`sharpen`, `sharpened`). It differs from the Mac in one point: small changes that
+never add up to 3% are sharpened too, once the screen has been quiet for 2 s and 10 s after the last
+sharp frame. A blinking caret still never triggers one. On Windows, Media Foundation encodes the base
+layer and NVENC the sharp one (`host/win/nvenc.rs`); one shader converts for both (`host/win/yuv.rs`).
+
 ### Cursor, input and power
 
 - **Cursor:** the cursor is never part of the video. `CursorMonitor` sends `CursorShape` (BGRA

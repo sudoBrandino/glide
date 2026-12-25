@@ -2,7 +2,7 @@
 //! bitrate, Annex-B checks/normalization for encoder output, and cursor bitmap conversion
 //! (GDI color/monochrome cursors → BGRA straight alpha, top-down, ≤ 256 px).
 
-use crate::protocol::{Codec, VideoConfig, CAP_HEVC_420};
+use crate::protocol::{Codec, Mode, VideoConfig, CAP_HEVC_420};
 use std::borrow::Cow;
 
 /// Widest encoded frame the host produces (hardware encoders handle 4K at 60 fps).
@@ -71,12 +71,15 @@ pub fn choose_codec(codec_caps: u32, hevc_available: bool) -> Codec {
 
 /// Default bitrate: about 0.13 bits per pixel per frame at 60 fps (≈ 29 Mbps at 2560x1440),
 /// HEVC 25 % less, clamped to 6–80 Mbps. `fps` scales it sublinearly.
-pub fn default_bitrate_kbps(w: u32, h: u32, fps: u32, codec: Codec) -> u32 {
+pub fn default_bitrate_kbps(w: u32, h: u32, fps: u32, codec: Codec, mode: Mode) -> u32 {
     let fps = fps.clamp(10, 240) as f64;
     let pixels = (w as f64) * (h as f64);
     let mut kbps = pixels * 60.0 * 0.13 / 1000.0 * (fps / 60.0).sqrt();
     if codec == Codec::Hevc {
         kbps *= 0.75;
+    }
+    if mode == Mode::Sharp {
+        kbps *= 1.5; // four times the color samples, which compress better than brightness
     }
     (kbps as u32).clamp(6_000, 80_000)
 }
@@ -128,8 +131,8 @@ pub fn next_frame_due(due: std::time::Instant, start: std::time::Instant, period
 }
 
 /// The VideoConfig for an encoded stream. `scale` = the monitor's DPI scale (1.0 = 96 dpi).
-pub fn video_config(w: u32, h: u32, codec: Codec, scale: f32) -> VideoConfig {
-    VideoConfig { width: w as u16, height: h as u16, codec, chroma: 0, color: 0, scale: if scale.is_finite() && scale > 0.0 { scale } else { 1.0 } }
+pub fn video_config(w: u32, h: u32, codec: Codec, mode: Mode, scale: f32) -> VideoConfig {
+    VideoConfig { width: w as u16, height: h as u16, codec, chroma: (mode == Mode::Sharp).into(), color: 0, scale: if scale.is_finite() && scale > 0.0 { scale } else { 1.0 } }
 }
 
 /// Calls `f` for each non-empty NAL unit (start code removed) until `f` returns `false`.
@@ -663,15 +666,17 @@ mod tests {
         assert_eq!(choose_codec(CAP_HEVC_420 | CAP_H264_420, false), Codec::H264);
         assert_eq!(choose_codec(CAP_H264_420 | CAP_HEVC_444, true), Codec::H264);
         assert_eq!(choose_codec(0, true), Codec::H264);
-        let b = default_bitrate_kbps(2560, 1440, 60, Codec::H264);
+        let b = default_bitrate_kbps(2560, 1440, 60, Codec::H264, Mode::Fast);
         assert!((20_000..=40_000).contains(&b), "{b}");
-        assert!(default_bitrate_kbps(2560, 1440, 60, Codec::Hevc) < b);
-        assert_eq!(default_bitrate_kbps(320, 200, 30, Codec::H264), 6_000);
-        assert_eq!(default_bitrate_kbps(3840, 2160, 240, Codec::H264), 80_000);
-        let c = video_config(1920, 1080, Codec::Hevc, f32::NAN);
+        let hevc = default_bitrate_kbps(2560, 1440, 60, Codec::Hevc, Mode::Hybrid);
+        assert!(hevc < b && hevc < default_bitrate_kbps(2560, 1440, 60, Codec::Hevc, Mode::Sharp));
+        assert_eq!(default_bitrate_kbps(320, 200, 30, Codec::H264, Mode::Fast), 6_000);
+        assert_eq!(default_bitrate_kbps(3840, 2160, 240, Codec::H264, Mode::Fast), 80_000);
+        assert_eq!(video_config(1920, 1080, Codec::Hevc, Mode::Sharp, 1.0).chroma, 1);
+        let c = video_config(1920, 1080, Codec::Hevc, Mode::Hybrid, f32::NAN);
         assert_eq!(c.scale, 1.0);
         // VideoConfig {1920x1080 HEVC 4:2:0 BT.709 scale 1.5}
-        let e = HostMsg::VideoConfig(video_config(1920, 1080, Codec::Hevc, 1.5)).encode();
+        let e = HostMsg::VideoConfig(video_config(1920, 1080, Codec::Hevc, Mode::Fast, 1.5)).encode();
         assert_eq!(crate::util::hex(&e), "03800738040100000000c03f");
     }
 
