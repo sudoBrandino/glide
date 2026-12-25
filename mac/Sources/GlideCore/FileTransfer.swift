@@ -1311,8 +1311,11 @@ public final class FileTransferEngine: @unchecked Sendable {
         guard let who else { return answer(FileStatus.nothing, "", 0, 0) }
         if ours(id) {
             guard out == nil else { return answer(FileStatus.later, "", 0, 0) }
-            guard let k = kept.takeOut(who, where: { $0.id == id && $0.offer.fingerprint == offer }) else {
-                return answer(kept.others(who) ? FileStatus.later : FileStatus.nothing, "", 0, 0)
+            let k: KeptTransfers.Out
+            switch kept.find(out: who, id: id, offer: offer) {
+            case let .it(found): k = found
+            case .later: return answer(FileStatus.later, "", 0, 0)
+            case .nothing: return answer(FileStatus.nothing, "", 0, 0)
             }
             // Going on is a new request, so what is allowed now counts.
             guard config.send, config.sendCopied || !k.copied || k.og.may != nil else {
@@ -1334,8 +1337,11 @@ public final class FileTransferEngine: @unchecked Sendable {
                 send(.done(id: id, files: UInt32(n)), false)
                 return
             }
-            guard let k = kept.takeIn(who, where: { $0.id == id && $0.fingerprint == offer }) else {
-                return answer(kept.others(who) ? FileStatus.later : FileStatus.nothing, "", 0, 0)
+            let k: KeptTransfers.In
+            switch kept.find(in: who, id: id, offer: offer) {
+            case let .it(found): k = found
+            case .later: return answer(FileStatus.later, "", 0, 0)
+            case .nothing: return answer(FileStatus.nothing, "", 0, 0)
             }
             guard inc == nil, config.receive else {
                 answer(FileStatus.declined, "", 0, 0)
