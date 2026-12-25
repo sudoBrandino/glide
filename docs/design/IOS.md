@@ -159,8 +159,8 @@ Dynamic Type in all lists, reduced motion respected.
 ## App Store content
 
 Privacy manifest without tracking and without collected data, texts for the local network
-permission, the icon from `brand/`, draft texts in `ios/AppStore.md`. There is no signing, no account and no
-upload in the repository.
+permission, the icon from `brand/`, draft texts in `ios/AppStore.md`. Xcode Cloud signs and uploads
+([ios/README.md](../../ios/README.md#testflight)); the repository has no account, team or key in it.
 
 ## Tests
 

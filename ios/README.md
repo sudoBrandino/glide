@@ -20,6 +20,14 @@ The logic alone, on a Mac or on Linux: `cd ios/Kit && swift test`.
 On a Mac that deletes `ios/Kit/Package.resolved`, because the package needs other packages only on Linux. Don't commit
 that: `git checkout ios/Kit/Package.resolved` brings it back. CI fails without the file.
 
+## TestFlight
+
+Xcode Cloud builds, signs and numbers what goes to TestFlight; no key or password is in this repository or with its
+maintainers. Such a build is started by hand and never by a pull request. Build only from the public `main`: the
+source of every build that somebody gets has to be public.
+
+The version is the one in `VERSION`, the build number is Xcode Cloud's. **Settings** in the app shows both.
+
 ## Test
 
 `.github/workflows/ios.yml` builds the app and runs `UITests` on an iPhone and an iPad simulator against
