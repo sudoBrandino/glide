@@ -362,18 +362,15 @@ class Tests:
         self.end(p)
         wait("GNOME left alone after the session", lambda: not self.d.awake)
 
-    def test_awake_ends_with_a_silent_viewer(self):
+    def test_a_silent_viewer_loses_its_session(self):
         """Its connection stays open: only the silence tells."""
         p, _ = self.connected()
         wait("GNOME kept awake", lambda: self.d.awake)
         p.send_signal(signal.SIGSTOP)
         t = time.monotonic()
-        wait("GNOME left alone", lambda: not self.d.awake, 40)
-        assert time.monotonic() - t > 25, "too soon for a short hiccup"
-        p.send_signal(signal.SIGCONT)
-        wait("GNOME kept awake for the viewer that is back", lambda: self.d.awake)
+        wait("the session's end", lambda: not self.d.awake, 25)
+        assert time.monotonic() - t > 12, "too soon for a short hiccup"
         self.end(p)
-        wait("GNOME left alone after the session", lambda: not self.d.awake)
 
     def test_awake_ends_with_a_killed_host(self):
         p, _ = self.connected()

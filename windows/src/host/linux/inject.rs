@@ -37,8 +37,6 @@ pub const NOTCH: f64 = 15.0;
 /// momentum from what came in the last 200 ms before the end (Chrome; GTK 150). The viewer's has
 /// been in what it sent, so the end has to come later than that.
 const SCROLL_OVER: Duration = Duration::from_millis(250);
-/// Shift, Ctrl, Alt and Super, left and right (HID usages).
-const MODIFIERS: std::ops::RangeInclusive<u16> = 0xE0..=0xE7;
 /// A lost connection is tried again at most this often.
 const RETRY: Duration = Duration::from_secs(1);
 /// A new touchscreen or pen is in use by then.
@@ -366,13 +364,10 @@ impl InputSink for Injector {
         }
     }
 
-    /// Programs repeat a held key until they are told that it was released. If the viewer comes back
-    /// with the key still held, its own repeat presses it again. Mouse buttons and the keys that type
-    /// nothing stay as they are: they do no harm meanwhile, and a drag would end in the wrong place.
+    /// Programs repeat a held key until they are told that it was released.
     fn viewer_silent(&mut self) {
         self.active.silent(Instant::now());
-        let types = |r: &Release| matches!(r, Release::Key(usage) if !MODIFIERS.contains(usage));
-        let keys: Vec<Release> = self.held.all().into_iter().filter(types).collect();
+        let keys = self.held.typing();
         if !keys.is_empty() {
             log(&format!("input: nothing from the viewer for {} s; releasing {}", VIEWER_SILENT.as_secs(), describe(&keys)));
             keys.into_iter().for_each(|r| self.release(r));

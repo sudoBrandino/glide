@@ -234,6 +234,9 @@ pub struct Held {
     pending_buttons: BTreeSet<u8>,
 }
 
+/// USB HID usages of Ctrl, Shift, Alt and Super.
+pub const MODIFIERS: std::ops::RangeInclusive<u16> = 0xE0..=0xE7;
+
 /// A release to inject.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Release {
@@ -292,6 +295,12 @@ impl Held {
     /// button-up (a Ctrl-drag stays a copy).
     pub fn all(&self) -> Vec<Release> {
         self.buttons.iter().map(|&b| Release::Button(b)).chain(self.keys.iter().map(|&k| Release::Key(k))).collect()
+    }
+    /// The held keys that type or act by themselves, for a viewer that has fallen silent: no
+    /// modifiers and no mouse buttons, because a drag would end in the wrong place. If the viewer
+    /// comes back with such a key still held, its own repeat presses it again.
+    pub fn typing(&self) -> Vec<Release> {
+        self.keys.iter().filter(|k| !MODIFIERS.contains(k) && !self.pending_keys.contains(k)).map(|&k| Release::Key(k)).collect()
     }
     /// Releases that couldn't be injected yet, buttons first.
     pub fn pending(&self) -> Vec<Release> {
@@ -812,6 +821,15 @@ mod tests {
         }
         assert!(h.is_empty() && !h.has_pending());
         assert!(!h.button(0, false));
+    }
+
+    #[test]
+    fn only_keys_that_type_are_let_go_early() {
+        let mut h = Held::default();
+        [0xE1, 0x04, 0x05].map(|k| h.key(k, true));
+        h.button(0, true);
+        h.released(Release::Key(0x05), false);
+        assert_eq!(h.typing(), [Release::Key(0x04)], "Shift and the button stay, and a refused release isn't tried again here");
     }
 
     #[test]

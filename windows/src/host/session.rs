@@ -148,7 +148,7 @@ pub trait InputSink: Send {
     /// Asked every `SCREEN_EVERY`: repeats releases that didn't get through, if there are any.
     fn retry_due(&mut self) {}
     /// Nothing has come from the viewer for `VIEWER_SILENT`; asked again and again while that lasts.
-    /// For a computer that repeats held keys by itself: they would go on typing.
+    /// Releases the keys that would go on typing or acting (`Held::typing`).
     fn viewer_silent(&mut self) {}
     /// The session is over: releases everything the viewer held.
     fn finish(&mut self);
@@ -234,6 +234,9 @@ const VIEW_DEBOUNCE: Duration = Duration::from_millis(350);
 /// The viewer's connection may be gone when nothing has come for this long: viewers send a Ping at
 /// least once a second.
 pub const VIEWER_SILENT: Duration = Duration::from_secs(2);
+/// After this long the connection is over, as on a Mac: a viewer whose network is gone would
+/// otherwise keep its session, and what it holds, for as long as the system takes to notice.
+pub const VIEWER_LOST: Duration = crate::net::STREAM_READ_TIMEOUT;
 /// How often the loop checks what the screen shows.
 const SCREEN_EVERY: Duration = Duration::from_millis(250);
 /// How often the loop looks for displays that were plugged in, unplugged or rearranged.
@@ -560,10 +563,15 @@ fn receive<I: InputSink, C: ClipboardTask>(
             Ok(Some(pt)) => pt,
             // Read timeout: check the stop flag; framing progress is kept.
             Ok(None) => {
-                if reader.silent_for() >= VIEWER_SILENT {
+                let silent = reader.silent_for();
+                if silent >= VIEWER_SILENT {
                     input.lock().unwrap_or_else(|e| e.into_inner()).viewer_silent();
                 }
-                continue;
+                if silent < VIEWER_LOST {
+                    continue;
+                }
+                *control.end.lock().unwrap() = Some(Closed::Lost(format!("nothing from the viewer for {} s", VIEWER_LOST.as_secs())));
+                break;
             }
             Err(e) => {
                 if !stop.load(Ordering::SeqCst) {
@@ -2703,6 +2711,33 @@ mod tests {
         assert!(start.elapsed() > VIEWER_SILENT * 2, "too soon after the last bytes");
         v.stop.store(true, Ordering::SeqCst);
         v.join();
+    }
+
+    /// As a computer that is gone, against one that only pings and one whose large file arrives
+    /// slowly and holds its pings off.
+    #[test]
+    fn only_a_viewer_that_is_gone_loses_its_session() {
+        let desks: Vec<Fake> = (0..3).map(|_| Fake::default()).collect();
+        let mut v: Vec<Viewer> = desks.iter().map(|d| Viewer::new(d, CAP_H264_420)).collect();
+        for v in &mut v {
+            v.config();
+        }
+        let start = Instant::now();
+        let large = ClientMsg::Clipboard(ClipboardData { seq: 1, text: Some("x".repeat(100_000)), png: None });
+        let large = v[2].sealer.seal(&large.encode());
+        let mut parts = large.chunks(100);
+        while start.elapsed() < VIEWER_LOST + Duration::from_secs(2) {
+            v[1].send(ClientMsg::Ping { client_time_us: 1 });
+            v[2].s.write_all(parts.next().unwrap()).unwrap();
+            thread::sleep(Duration::from_millis(500));
+            assert!(start.elapsed() >= VIEWER_LOST || !desks[0].desk().finished, "ended after {:?}", start.elapsed());
+        }
+        assert!(desks[0].desk().finished, "the session of a viewer that is gone goes on");
+        for i in [1, 2] {
+            assert!(!desks[i].desk().finished, "viewer {i} was there");
+            v[i].stop.store(true, Ordering::SeqCst);
+        }
+        v.into_iter().for_each(|mut v| v.join());
     }
 
     #[test]
