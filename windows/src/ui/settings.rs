@@ -6,7 +6,7 @@ use super::computers::Tone;
 use super::icons::{self, Icon};
 use super::theme::{Palette, Type, H_CONTROL, R_CARD};
 use super::widgets::{self as w, Ask, Button, Field as TextField, Kind};
-use crate::settings::{mode_help, mode_label, stream_resolution_help, Draft, Field, PairedRow, MODES};
+use crate::settings::{mode_help, ADDON_HELP, mode_label, stream_resolution_help, Draft, Field, PairedRow, MODES};
 use crate::view_size::StreamResolution;
 use egui::accesskit::Role;
 use egui::{pos2, vec2, Align2, Color32, Context, Id, Key, Modifiers, Rect, ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetInfo};
@@ -62,6 +62,8 @@ pub enum Action {
     /// Forget a Mac's key (after asking).
     Unpair(String),
     Reset,
+    /// Show Microsoft's add-on for HEVC in the Store.
+    GetAddon,
     /// Whether this computer can be controlled.
     Allow(bool),
     /// Let a new computer pair for two minutes, or stop.
@@ -158,6 +160,8 @@ pub struct Facts {
     pub signin: Managed,
     /// This PC decodes HEVC 4:4:4.
     pub has444: bool,
+    /// Its graphics card decodes HEVC, but Windows lacks the add-on for it.
+    pub addon_missing: bool,
     /// The connection in use has an address (else this PC only waits).
     pub has_host: bool,
     /// USB sharing is turned off by an organization.
@@ -554,6 +558,12 @@ impl Settings {
         let at = all.iter().position(|r| *r == v.stream_resolution).unwrap_or(0);
         if let Some(i) = card.choose("size", "Picture size", &all.map(|r| r.label()), at, stream_resolution_help(v.stream_resolution)) {
             v.stream_resolution = all[i];
+        }
+        if self.facts.addon_missing {
+            card.line();
+            if card.button("addon", "This PC can show a sharper picture", ADDON_HELP, "Get it", true) {
+                out.push(Action::GetAddon);
+            }
         }
         card.end();
         p.title("Sound");
@@ -1019,6 +1029,9 @@ mod tests {
                     for (what, place) in [("this", Place::ThisComputer), ("general", Place::General), ("picture", Place::Picture), ("input", Place::Input), ("sharing", Place::Sharing)] {
                         show(what, size, view(place));
                     }
+                    let mut v = view(Place::Picture);
+                    (v.facts.has444, v.facts.addon_missing) = (false, true);
+                    show("addon", size, v);
                     show("advanced", (880.0, 1240.0), view(Place::Advanced));
                     let mut v = view(Place::Advanced);
                     v.draft.listen_port = "99999".into();
@@ -1047,6 +1060,21 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// Only where the add-on would help, and it is a way to it, not a change.
+    #[test]
+    fn the_way_to_a_sharper_picture() {
+        let presses = |missing| {
+            let mut w = Window::new(DARK, (880.0, 680.0), 1.0);
+            let mut v = view(Place::Picture);
+            v.facts.addon_missing = missing;
+            w.settle(|ui| drop(v.ui(ui)));
+            // Everywhere down the right edge, where its button is.
+            (90..460).step_by(16).flat_map(|y| click(&mut w, &mut v, pos2(800.0, y as f32))).filter(|a| *a == Action::GetAddon).count()
+        };
+        assert!(presses(true) > 0);
+        assert_eq!(presses(false), 0);
     }
 
     #[test]

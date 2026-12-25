@@ -235,7 +235,6 @@ pub(crate) struct Shared {
     pub(crate) host_name: Mutex<String>,
     /// Current stream mode (`Mode as u8`); changed by Ctrl+Alt+Shift+M, used for (re)connects.
     pub(crate) mode: AtomicU8,
-    pub(crate) has444: bool,
     /// Ask the host to pair again even though a key is pinned (it said it doesn't know us).
     pub(crate) repair: AtomicBool,
     /// Ctrl+Alt+Shift+D: the current connection was dropped on purpose; reconnect immediately.
@@ -335,7 +334,6 @@ pub(crate) struct Start {
     /// The Mac's saved name or address, for the paused status line.
     pub(crate) connect_label: String,
     pub(crate) mode: Mode,
-    pub(crate) has444: bool,
     pub(crate) paused: bool,
     pub(crate) view_override: Option<(u16, u16)>,
 }
@@ -353,7 +351,6 @@ impl Shared {
         Shared {
             host_name: Mutex::new(start.host_label),
             mode: AtomicU8::new(start.mode as u8),
-            has444: start.has444,
             repair: AtomicBool::new(false),
             reconnect: AtomicBool::new(false),
             local_close: Mutex::new(None),
@@ -1951,7 +1948,7 @@ mod tests {
                 prefer_tailscale: false,
                 incoming: None,
             };
-            let start = Start { host_label: "Studio".into(), connect_label: "Studio".into(), mode: Mode::from_u8(0), has444: false, paused, view_override: None };
+            let start = Start { host_label: "Studio".into(), connect_label: "Studio".into(), mode: Mode::from_u8(0), paused, view_override: None };
             let shared = Arc::new(Shared::new(&connector, start));
             start_input_thread(shared.clone(), || {});
             let (tx, drawn) = RenderQueue::channel();
