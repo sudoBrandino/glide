@@ -75,7 +75,11 @@ final class SessionFiles: @unchecked Sendable {
         engine.peerLimits = FileLimits(maxTotalBytes: .max, maxFiles: .max)
         engine.onEvent = { [weak self] e in self?.on(e) }
         if let peer { engine.identify(peer) }
-        engine.withheldCopied = { [weak self] in self?.withheldCopied() ?? Self.locked }
+        engine.withheldCopied = { [weak self] in
+            // Its nil means that they may be sent, so `self?.` won't do.
+            guard let self else { return Self.locked }
+            return self.withheldCopied()
+        }
         if let c = copied {
             c.send = { [weak c] m, bulk in
                 if case let .clipListing(clip, _, _, _, _) = m {

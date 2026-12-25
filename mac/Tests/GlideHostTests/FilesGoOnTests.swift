@@ -310,8 +310,10 @@ import Testing
         try FileManager.default.setAttributes([.modificationDate: Date() + 5], ofItemAtPath: r.url("from/folder/big.bin").path)
         s = r.connect(.never)
         try await r.says("it failed") { if case .failed = $0 { return true } else { return false } }
-        try await Self.eventually("the half file is gone") { r.halfFiles("viewer") + r.halfFiles("host") == 0 }
-        #expect(!r.names("host").contains("folder") && !r.names("viewer").contains("folder"))
+        // The folder gets its new name right after the half file is gone.
+        try await Self.eventually("the half file is gone, and no folder looks complete") {
+            r.halfFiles("viewer") + r.halfFiles("host") == 0 && !r.names("host").contains("folder") && !r.names("viewer").contains("folder")
+        }
         await r.hangUp(s, lost: false)
     }
 
