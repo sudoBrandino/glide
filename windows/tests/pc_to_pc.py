@@ -9,7 +9,7 @@ desktop, and the viewer
 
   python pc_to_pc.py path/to/Glide.exe      (a build with --features test-hooks)
 """
-import ctypes, json, os, queue, re, socket, subprocess, sys, tempfile, threading, time
+import ctypes, faulthandler, json, os, queue, re, socket, subprocess, sys, tempfile, threading, time
 from ctypes import wintypes
 
 SAMPLE, TYPED = "one computer to the other", " hello #1 @2?!"
@@ -94,6 +94,7 @@ def pair(folder, host):
 
 def front():
     """The window that takes the keys. Says every key, and the clipboard and its text when they change."""
+    faulthandler.dump_traceback_later(8, file=sys.stdout)  # where it hangs, if it does
     import tkinter as tk
     r, said = tk.Tk(), None
     r.title(TITLE)
@@ -114,13 +115,50 @@ def front():
         try:
             now = f"now {r.clipboard_get()!r} {t.get('1.0', 'end-1c')!r}"
         except tk.TclError:
-            now = said  # another program has the clipboard open
+            now = said or "another program has the clipboard open"
         if now != said:
             print(now, flush=True)
         said = now
         r.after(100, look)
     look()
+    faulthandler.cancel_dump_traceback_later()
     r.mainloop()
+
+
+def say_windows(user):
+    """What is in front, who has the clipboard, and every window that doesn't answer: one can hold up other programs."""
+    k, u, i, found = ctypes.WinDLL("kernel32"), wintypes.UINT, ctypes.c_int, []
+    k.OpenProcess.restype, k.OpenProcess.argtypes = wintypes.HANDLE, [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    each = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user.EnumWindows.argtypes = [each, wintypes.LPARAM]
+    user.FindWindowExW.restype = user.GetOpenClipboardWindow.restype = user.GetClipboardOwner.restype = wintypes.HWND
+    user.FindWindowExW.argtypes = [wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user.InternalGetWindowText.argtypes = user.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, i]
+    user.SendMessageTimeoutW.argtypes = [wintypes.HWND, u, wintypes.WPARAM, wintypes.LPARAM, u, u, ctypes.c_void_p]
+
+    def about(h):
+        if not h:
+            return "none"
+        pid, n, exe, cls, title = wintypes.DWORD(), wintypes.DWORD(500), *(ctypes.create_unicode_buffer(500) for _ in range(3))
+        user.GetWindowThreadProcessId(h, ctypes.byref(pid))
+        user.GetClassNameW(h, cls, 500)
+        user.InternalGetWindowText(h, title, 500)
+        if p := k.OpenProcess(0x1000, False, pid):
+            k.QueryFullProcessImageNameW(p, 0, exe, ctypes.byref(n))
+            k.CloseHandle(p)
+        return f"{os.path.basename(exe.value) or '?'} ({pid.value}), {cls.value!r}, {title.value!r}"
+
+    print("  in front:", about(user.GetForegroundWindow()))
+    print("  the clipboard: open in", about(user.GetOpenClipboardWindow()), "- filled by", about(user.GetClipboardOwner()))
+    user.EnumWindows(each(lambda h, _: found.append(h) or True), 0)
+    h = None
+    while h := user.FindWindowExW(-3, h, None, None):  # those that only take messages
+        found.append(h)
+    silent = [h for h in found if not user.SendMessageTimeoutW(h, 0, 0, 0, 0, 300, None) and user.IsWindow(h)]
+    print(f"  {len(silent)} of {len(found)} windows don't answer", *map(about, silent), sep="\n    ", flush=True)
 
 
 def share_of(bmp, color):
@@ -167,8 +205,17 @@ def keys(folder):
     try:
         if not check(v.wait_for(r"connected to .*\(\d+x\d+"), "the viewer's window connects without pairing again"):
             return
-        viewer, ours = until(lambda: user.FindWindowW("GlideViewer", None)), until(lambda: user.FindWindowW(None, TITLE))
-        if not check(viewer and ours and until(in_front), "the window that takes the keys is in front"):
+        viewer, began = until(lambda: user.FindWindowW("GlideViewer", None)), time.monotonic()
+        # It says its first line once it is there. The first start on a new machine takes 1 to 2 s.
+        ready = until(lambda: any(l.startswith("now ") for l in window.lines))
+        print(f"the window that takes the keys was there after {time.monotonic() - began:.1f} s more")
+        ours = user.FindWindowW(None, TITLE)
+        if not all([check(viewer, "the viewer has a window"), check(ours and ready, "the window that takes the keys is there"),
+                    check(ours and until(in_front), "it is in front")]):
+            say_windows(user)
+            if not ready:
+                v.p.kill()
+                print("  the viewer is ended. Does the other window come now?", bool(until(lambda: any(l.startswith("now ") for l in window.lines), 5)))
             return
         check(until(copied), "Ctrl+C on the viewer's side copies on the host's side")
         press(KEYS["END"])
