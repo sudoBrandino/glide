@@ -1,0 +1,277 @@
+import GlideCore
+import GlideKit
+import SwiftUI
+import UIKit
+
+/// A computer's screen, a few words under it, and at most one blue thing to do.
+struct ScreenPage<Words: View, Buttons: View>: View {
+    var picture: UIImage?
+    /// Nothing there now: without color, and dark.
+    var isGone = false
+    @ViewBuilder var words: Words
+    @ViewBuilder var buttons: Buttons
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        GeometryReader { g in
+            let side = g.size.width > g.size.height && g.size.height < 500
+            ScrollView {
+                if side {
+                    HStack(alignment: .center, spacing: 28) {
+                        screen.frame(width: g.size.width * 0.5)
+                        words.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.trailing, 24)
+                    .frame(minHeight: g.size.height)
+                } else {
+                    VStack(alignment: .leading, spacing: 20) {
+                        // Where the list and the session have it, too: a little above the middle.
+                        let wide = min(g.size.width, g.size.height * 0.5 * shape)
+                        screen.frame(width: wide).frame(maxWidth: .infinity).padding(.top, max(g.size.height * 0.42 - wide / shape / 2, 24))
+                        words.padding(.horizontal, 24).frame(maxWidth: max(wide, 560), alignment: .leading).frame(maxWidth: .infinity)
+                    }
+                    .padding(.bottom, 24)
+                }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .safeAreaInset(edge: .bottom) {
+            HStack(spacing: 12) { buttons }.padding(.horizontal, 20).padding(.vertical, 12).background(Theme.page.opacity(typeSize.isAccessibilitySize ? 1 : 0))
+        }
+        .foregroundStyle(Theme.ink)
+        .background(Theme.page.ignoresSafeArea())
+    }
+
+    private var shape: CGFloat { picture.map { max($0.size.width, 1) / max($0.size.height, 1) } ?? 1.6 }
+
+    @ViewBuilder private var screen: some View {
+        if let picture {
+            Image(uiImage: picture).resizable().aspectRatio(contentMode: .fit).saturation(isGone ? 0 : 1).opacity(isGone ? 0.45 : 1).accessibilityHidden(true)
+        } else { Ribbons().aspectRatio(1.6, contentMode: .fit).opacity(isGone ? 0.6 : 1) }
+    }
+}
+
+/// The wallpaper of a screen that Glide hasn't seen: the ribbons of the logo, larger than the screen.
+struct Ribbons: View {
+    var body: some View {
+        GeometryReader { g in
+            GlideMark(frame: Theme.ribbonFrame, blade: Theme.ribbonBlade)
+                .frame(width: g.size.width * 1.12, height: g.size.width * 1.12)
+                .position(x: g.size.width * 0.52, y: g.size.height * 0.5)
+        }
+        .background(Theme.ribbonBack)
+        .clipped()
+        .accessibilityHidden(true)
+    }
+}
+
+/// The round button at the lower left of a page.
+struct RoundButton: View {
+    var title: String
+    var symbol: String
+    var act: () -> Void
+    var body: some View {
+        Button(action: act) { Image(systemName: symbol).font(.system(size: 17, weight: .semibold)).frame(width: 50, height: 50).background(Theme.quiet, in: Circle()).contentShape(Circle()) }
+            .buttonStyle(.plain)
+            .accessibilityLabel(title)
+            .accessibilityShowsLargeContentViewer { Label(title, systemImage: symbol) }
+    }
+}
+
+/// The words of a button at the bottom. Blue only for the one thing to do.
+struct PillButton: ButtonStyle {
+    var isBlue = true
+    var fills = false
+    @Environment(\.isEnabled) private var enabled
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.body.weight(.semibold)).multilineTextAlignment(.center)
+            .padding(.horizontal, 22).padding(.vertical, 8)
+            .frame(maxWidth: fills ? .infinity : nil, minHeight: 50)
+            .background(isBlue ? Theme.accent : Theme.quiet, in: Capsule())
+            .foregroundStyle(isBlue ? .white : Theme.ink)
+            .opacity(!enabled ? 0.4 : configuration.isPressed ? 0.7 : 1)
+            .contentShape(Capsule())
+    }
+}
+
+/// Connecting, lost, refused, or a screen of the other computer that can't be shown.
+struct StatusPage: View {
+    @ObservedObject var model: SessionModel
+    var words: PageWords
+    @State private var showsHelp = false
+    @State private var asksToPairAgain = false
+
+    private var isBusy: Bool { model.state.overlay.card.showsSpinner }
+
+    var body: some View {
+        ScreenPage(picture: model.still, isGone: model.state.trouble != nil || model.state.overlay.streaming) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(words.title).font(.title.weight(.bold)).accessibilityAddTraits(.isHeader)
+                if !words.detail.isEmpty { Text(words.detail).font(.body).foregroundStyle(Theme.faint) }
+                if words.hasHelp { Button { showsHelp = true } label: { Text("More help").underline() }.buttonStyle(.plain).font(.body.weight(.medium)).frame(minHeight: 44) }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        } buttons: {
+            RoundButton(title: "Back to Computers", symbol: "xmark") { model.close() }.keyboardShortcut(.cancelAction)
+            Spacer()
+            action
+        }
+        .sheet(isPresented: $showsHelp) { HelpSheet(title: "Still no answer?", lines: AppModel.shared.words.help(model.state, target: model.target)) }
+        .confirmationDialog("Pair with \(model.state.label) again?", isPresented: $asksToPairAgain, titleVisibility: .visible) {
+            Button("Forget the Old Key and Pair", role: .destructive) { model.link.pairAnew() }
+        } message: {
+            Text("Only do this if you know why the key changed, for example because Glide was installed again there. Compare the six digits carefully.")
+        }
+    }
+
+    @ViewBuilder private var action: some View {
+        switch words.action {
+        case .tryNow, .tryAgain:
+            Button { model.link.reconnect() } label: {
+                // Its width stays while it tries.
+                Text(words.action == .tryNow ? "Try now" : "Try again").opacity(isBusy ? 0 : 1).overlay { if isBusy { ProgressView().tint(.white) } }
+            }
+            .buttonStyle(PillButton()).allowsHitTesting(!isBusy).keyboardShortcut(.defaultAction)
+            .accessibilityIdentifier("try-now")
+            .accessibilityValue(isBusy ? "Trying" : "")
+        case .allowInSettings:
+            if let url = URL(string: UIApplication.openSettingsURLString) { Button("Open Settings") { UIApplication.shared.open(url) }.buttonStyle(PillButton()) }
+        case .pairAgain: Button("Pair again…") { asksToPairAgain = true }.buttonStyle(PillButton(isBlue: false))
+        case nil: if isBusy { ProgressView().frame(width: 50, height: 50) }
+        }
+    }
+}
+
+/// Six digits over the whole screen, one question, two answers. "Yes" waits a second, and Return means no.
+struct PairingPage: View {
+    @ObservedObject var model: SessionModel
+    var prompt: PairingPrompt
+    @State private var ready = false
+    @Environment(\.dynamicTypeSize) private var typeSize
+    private var words: (title: String, yes: String, no: String) { AppModel.shared.words.pairing(model.state.label, type: model.state.host) }
+    private var digits: [String] {
+        let d = prompt.code.filter(\.isNumber)
+        return [String(d.prefix(3)), String(d.dropFirst(3))]
+    }
+
+    var body: some View {
+        GeometryReader { g in
+            let wide = g.size.width > g.size.height
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(words.title).font(.title2.weight(.bold)).fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.isHeader)
+                        .padding(.top, wide ? 20 : 44)
+                    Spacer(minLength: 16)
+                    // As large as the screen lets them be: they are read from an arm's length, next to the other screen.
+                    let size = wide ? min(g.size.width / 4.6, g.size.height * 0.42) : min(g.size.width / 2.05, g.size.height * 0.27)
+                    (wide ? AnyLayout(HStackLayout(spacing: size * 0.35)) : AnyLayout(VStackLayout(alignment: .leading, spacing: -size * 0.12))) {
+                        ForEach(digits, id: \.self) { Text($0) }
+                    }
+                    .font(.system(size: size, weight: .semibold).monospacedDigit())
+                    .lineLimit(1).minimumScaleFactor(0.5)
+                    .frame(maxWidth: .infinity, alignment: wide ? .center : .leading)
+                    .accessibilityElement()
+                    .accessibilityLabel(prompt.code.filter(\.isNumber).map(String.init).joined(separator: " "))
+                    .accessibilityAddTraits(.isStaticText)
+                    .accessibilityIdentifier("pairing-code")
+                    Spacer(minLength: 16)
+                }
+                .padding(.horizontal, 24)
+                .frame(minHeight: g.size.height)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .safeAreaInset(edge: .bottom) { buttons.frame(maxWidth: 560).padding(.horizontal, 20).padding(.vertical, 12).frame(maxWidth: .infinity).background(Theme.page) }
+        .foregroundStyle(Theme.ink)
+        .background(Theme.page.ignoresSafeArea())
+        .task {
+            try? await Task.sleep(for: .seconds(1))
+            ready = true
+        }
+    }
+
+    @ViewBuilder private var buttons: some View {
+        if prompt.waiting {
+            HStack(spacing: 12) {
+                RoundButton(title: "Cancel", symbol: "xmark") { model.close() }
+                ProgressView()
+                Text("Now confirm it on \(model.state.host.theOther).").font(.body).foregroundStyle(Theme.faint)
+                Spacer()
+            }
+        } else {
+            (typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))) {
+                Button(words.no) { model.link.confirmPairing(false) }.buttonStyle(PillButton(isBlue: false, fills: true)).keyboardShortcut(.defaultAction)
+                Button(words.yes) { model.link.confirmPairing(true) }.buttonStyle(PillButton(fills: true)).disabled(!ready)
+            }
+        }
+    }
+}
+
+/// A few titles with a sentence each.
+struct HelpSheet: View {
+    var title: String
+    var lines: [(title: String, text: String)]
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    ForEach(lines, id: \.title) { l in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(l.title).font(.headline).accessibilityAddTraits(.isHeader)
+                            Text(l.text).foregroundStyle(Theme.faint)
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(24)
+            }
+            .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { CloseButton { dismiss() } } }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
+struct CloseButton: View {
+    var act: () -> Void
+    var body: some View { Button(action: act) { Image(systemName: "xmark") }.accessibilityLabel("Close").accessibilityIdentifier("close") }
+}
+
+/// What the fingers do, for the way of touching that is chosen now.
+struct GestureSheet: View {
+    var mode: TouchMode
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(TouchGesture.allCases, id: \.self) { g in
+                        let does = g.meaning(mode)
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 12) {
+                                Text(g.title).lineLimit(1)
+                                Spacer(minLength: 12)
+                                Text(does.title).foregroundStyle(Theme.faint).lineLimit(1)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(g.title)
+                                Text(does.title).foregroundStyle(Theme.faint)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("\(g.title): \(does.title)")
+                    }
+                } footer: { Text(TouchGesture.note(mode)).font(.footnote) }
+            }
+            .navigationTitle("Gestures").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { CloseButton { dismiss() } } }
+        }
+        .presentationDetents([.large])
+    }
+}

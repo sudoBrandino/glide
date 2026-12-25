@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreImage
 import CoreMedia
 import GlideCore
 import GlideKit
@@ -40,6 +41,14 @@ final class PictureLayer: @unchecked Sendable {
         }
     }
 
+    /// The last picture, for a page that has none. nil: there was none.
+    func still(width: CGFloat = 1200) -> CGImage? {
+        guard let pb = lock.withLock({ last }) else { return nil }
+        let i = CIImage(cvPixelBuffer: pb), k = min(width / max(i.extent.width, 1), 1)
+        let small = i.transformed(by: CGAffineTransform(scaleX: k, y: k))
+        return CIContext().createCGImage(small, from: small.extent)
+    }
+
     func clear() {
         lock.withLock {
             last = nil
@@ -74,7 +83,8 @@ final class PictureLayer: @unchecked Sendable {
 final class PictureView: UIView {
     nonisolated let picture = PictureLayer()
     private let pointer = CALayer()
-    private let shade = CALayer()
+    /// Around the pointer while a tap clicks there.
+    private let ring = CAShapeLayer()
     private var hot = CGPoint.zero
     private var pixels = CGSize(width: 1, height: 1)
     private var shapeVisible = true
@@ -84,11 +94,16 @@ final class PictureView: UIView {
         super.init(frame: frame)
         backgroundColor = .black
         isUserInteractionEnabled = false
-        shade.backgroundColor = UIColor.black.withAlphaComponent(0.55).cgColor
-        shade.isHidden = true
+        ring.path = UIBezierPath(ovalIn: CGRect(x: 0, y: 0, width: 44, height: 44)).cgPath
+        ring.bounds = CGRect(x: 0, y: 0, width: 44, height: 44)
+        ring.fillColor = UIColor.white.withAlphaComponent(0.14).cgColor
+        ring.strokeColor = UIColor.white.cgColor
+        ring.lineWidth = 2
+        (ring.shadowColor, ring.shadowOpacity, ring.shadowRadius, ring.shadowOffset) = (UIColor.black.cgColor, 0.6, 2, .zero)
+        ring.opacity = 0
         layer.addSublayer(picture.layer)
+        layer.addSublayer(ring)
         layer.addSublayer(pointer)
-        layer.addSublayer(shade)
         setStandardPointer()
         NotificationCenter.default.addObserver(self, selector: #selector(layerFailed), name: .AVSampleBufferDisplayLayerFailedToDecode, object: picture.layer)
     }
@@ -99,8 +114,6 @@ final class PictureView: UIView {
         guard picture.failed() else { return }
         DispatchQueue.main.async { self.picture.showAgain() }
     }
-
-    var isDimmed = false { didSet { quietly { shade.isHidden = !isDimmed } } }
 
     func setPointer(_ c: SessionLink.Cursor) {
         switch c {
@@ -140,14 +153,22 @@ final class PictureView: UIView {
     }
 
     /// `rect`: the picture. `at`: the pointer in it, 0...1; nil = don't draw one.
-    func place(_ rect: CGRect, content: CGSize, pointer at: CGPoint?) {
+    func place(_ rect: CGRect, content: CGSize, ring aims: Bool, pointer at: CGPoint?) {
+        // It comes at once and fades away.
+        let ringed = aims && at != nil
+        if ringed != (ring.opacity > 0) {
+            CATransaction.begin()
+            if ringed { CATransaction.setDisableActions(true) } else { CATransaction.setAnimationDuration(0.25) }
+            ring.opacity = ringed ? 1 : 0
+            CATransaction.commit()
+        }
         quietly {
             if picture.layer.frame != rect { picture.layer.frame = rect }
-            shade.frame = bounds
             guard let at, shapeVisible, content.width > 0 else { pointer.isHidden = true; return }
             // As large as on the other screen, but never too small to find.
             let k = max(rect.width / content.width, isStandard ? 0.75 : 22 / max(pixels.height, 1))
             pointer.isHidden = false
+            ring.position = CGPoint(x: rect.minX + at.x * rect.width, y: rect.minY + at.y * rect.height)
             pointer.frame = CGRect(x: rect.minX + at.x * rect.width - hot.x * k, y: rect.minY + at.y * rect.height - hot.y * k, width: pixels.width * k, height: pixels.height * k)
         }
     }

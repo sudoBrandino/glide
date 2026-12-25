@@ -11,6 +11,7 @@ final class SessionModel: ObservableObject {
     let link: SessionLink
     let controls: SessionControls
     let picture = PictureView()
+    let target: ViewerTarget
 
     @Published private(set) var state = LinkState()
     @Published private(set) var stats: SessionStats?
@@ -18,25 +19,27 @@ final class SessionModel: ObservableObject {
     @Published private(set) var latch = ModifierLatch()
     @Published private(set) var mode: TouchMode
     @Published private(set) var isZoomed = false
-    /// There is something to gain by zooming with one tap: an upright iPhone, or a zoomed picture.
-    @Published private(set) var offersZoom = false
     @Published private(set) var isBusyCopying = false
     /// The clipboard, to be typed there after a yes.
     @Published var toType: (text: ClipboardTyping.Text, question: ClipboardTyping.Question)?
     @Published var showsStats = false
-    @Published var showsPanel = false { didSet { if showsPanel, !oldValue { controls.releaseAll() } } }
-    @Published var showsKeyboard = false
-    /// What the fingers do. Comes by itself the first time.
+    /// The bar is out of its handle.
+    @Published var showsBar = false { didSet { barEnds?.cancel() } }
+    @Published var showsKeyboard = false { didSet { if showsKeyboard { showsBar = false } } }
+    /// The last picture of a session that is interrupted.
+    @Published private(set) var still: UIImage?
+    /// What the fingers do.
     @Published var showsHelp = false { didSet { if showsHelp, !oldValue { controls.releaseAll() } } }
     /// The mouse belongs to the other computer (iPad).
     @Published var isCaptured = false
     @Published private(set) var isOnMonitor = false
 
-    /// Where the button for the panel is, in the window.
-    var buttonFrame = CGRect.zero
-    /// The same for the zoom button and for the line with a button at the top; empty without them.
-    var zoomFrame = CGRect.zero
-    var barFrame = CGRect.zero
+    /// Where the handle or the bar is, in the window. The same for the line with a button at the top and the
+    /// shortcuts above the keyboard.
+    var controlFrame = CGRect.zero
+    var unlockFrame = CGRect.zero
+    var hintFrame = CGRect.zero
+    private var barEnds: DispatchWorkItem?
     /// The screen lays out again.
     var onLayout: () -> Void = {}
     var onClose: () -> Void = {}
@@ -50,6 +53,7 @@ final class SessionModel: ObservableObject {
         mode = Preferences.touchMode
         controls = SessionControls(mode: Preferences.touchMode)
         controls.host = setup.host
+        target = setup.target
         controls.remap = Preferences.swap
         link = SessionLink(setup, store: store, screen: UIScreen.main.nativeBounds.size)
         network = NetworkMonitor(self.link)
@@ -93,20 +97,18 @@ final class SessionModel: ObservableObject {
         controls.host = s.host
         controls.takesText = s.caps.contains(.text)
         if let v = s.video, v != was.video { controls.setContent(CGSize(width: Int(v.width), height: Int(v.height))) }
-        picture.isDimmed = s.overlay.dimsLastFrame || s.overlay.dimsStoppedPicture
+        if s.overlay.card.isVisible, still == nil, s.hasStreamed { takeStill() } else if !s.overlay.card.isVisible, still != nil { still = nil }
         UIApplication.shared.isIdleTimerDisabled = s.phase == .streaming
         if s.phase != .streaming {
             stats = nil
             isCaptured = false
             showsHelp = false
+            showsBar = false
             if was.phase == .streaming { controls.releaseAll() }
         } else if was.phase != .streaming {
             AppModel.shared.reload()
             UIAccessibility.post(notification: .announcement, argument: "Connected to \(s.name)")
-            if !Preferences.hintShown {
-                // Until it was read: a connection that breaks in the first seconds takes it away.
-                showsHelp = true
-            }
+            if !Preferences.barShown { showBarOnce() }
         }
         if s.pairing != nil, was.pairing == nil { UIAccessibility.post(notification: .screenChanged, argument: nil) }
         setPlaying(s.phase == .streaming && s.soundOffered && !s.muted)
@@ -127,7 +129,6 @@ final class SessionModel: ObservableObject {
     private func laidOut() {
         // Also called while the screen lays out: only what changed.
         if isZoomed != controls.viewport.isZoomed { isZoomed.toggle() }
-        if offersZoom != controls.offersZoom { offersZoom.toggle() }
         onLayout()
         // A monitor shows the whole picture.
         let z = isOnMonitor ? 1 : controls.viewport.zoom
@@ -152,9 +153,31 @@ final class SessionModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: w)
     }
 
-    func closeHelp() {
-        Preferences.hintShown = true
-        showsHelp = false
+    /// The first time the bar is there, and then slides into its handle: so one has seen where it went.
+    private func showBarOnce() {
+        showsBar = true
+        let w = DispatchWorkItem { [weak self] in
+            Preferences.barShown = true
+            // With VoiceOver nobody sees it slide away.
+            if !UIAccessibility.isVoiceOverRunning { self?.showsBar = false }
+        }
+        barEnds = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: w)
+    }
+
+    /// The picture is touched: the bar isn't needed any more.
+    func pictureTouched() {
+        guard showsBar else { return }
+        Preferences.barShown = true
+        showsBar = false
+    }
+
+    private func takeStill() {
+        let layer = picture.picture
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let image = layer.still() else { return }
+            DispatchQueue.main.async { if let self, self.state.overlay.card.isVisible { self.still = UIImage(cgImage: image) } }
+        }
     }
 
     func setMode(_ m: TouchMode) {
@@ -183,8 +206,13 @@ final class SessionModel: ObservableObject {
 
     func paste(_ text: String) {
         guard state.clipboard else { return }
-        showsPanel = false
         link.paste(text)
+    }
+
+    /// iOS asks whether Glide may read the clipboard: a menu can't have the system's own paste button.
+    func typeClipboard() {
+        guard let t = UIPasteboard.general.string, !t.isEmpty else { say("There is no text in the clipboard."); return }
+        typeOut(t)
     }
 
     /// For a field that takes no paste. Asks first if keys are pressed for it.
@@ -197,13 +225,11 @@ final class SessionModel: ObservableObject {
 
     func typeOut(_ text: ClipboardTyping.Text) {
         toType = nil
-        showsPanel = false
         link.type(text)
     }
 
     func copy() {
         guard !isBusyCopying else { return }
-        showsPanel = false
         isBusyCopying = true
         link.copy { [weak self] text, isPrivate in
             DispatchQueue.main.async {

@@ -38,7 +38,8 @@ final class SessionController: UIViewController {
         let c = SessionController(model)
         model.onClose = { [weak c] in
             c?.view.endEditing(true)
-            c?.dismiss(animated: true)
+            // Together with a sheet that may be open over it.
+            c?.presentingViewController?.dismiss(animated: true)
             AppModel.shared.reload()
         }
         root.present(c, animated: !UIAccessibility.isReduceMotionEnabled)
@@ -60,8 +61,8 @@ final class SessionController: UIViewController {
         model.$showsKeyboard.removeDuplicates().sink { [weak self] on in self?.surface.showKeyboard(on) }.store(in: &changes)
         model.$state.map(\.asksForPassword).removeDuplicates().sink { [weak self] on in self?.surface.typesSecret = on }.store(in: &changes)
         model.$isCaptured.removeDuplicates().sink { [weak self] _ in DispatchQueue.main.async { self?.setNeedsUpdateOfPrefersPointerLocked() } }.store(in: &changes)
-        model.$showsPanel.combineLatest(model.$showsHelp).map { $0 || $1 }.removeDuplicates().sink { [weak self] on in
-            // The panel gets the keys, then the picture again.
+        model.$showsHelp.removeDuplicates().sink { [weak self] on in
+            // The sheet gets the keys, then the picture again.
             DispatchQueue.main.async { if on { self?.view.endEditing(true) } else { self?.surface.takeKeys() } }
         }.store(in: &changes)
         model.$state.map(\.phase).removeDuplicates().sink { [weak self] p in if p == .paused { self?.endBackground() } }.store(in: &changes)

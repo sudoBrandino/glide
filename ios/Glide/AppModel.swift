@@ -83,10 +83,11 @@ enum Preferences {
         return n.isEmpty ? UIDevice.current.name : String(n.prefix(64))
     }
 
-    /// A phone starts as a trackpad: a finger covers too much of a small picture.
+    /// What this device starts with. On a phone a finger covers too much of a small picture to move things under it.
+    @MainActor static var ownMode: TouchMode { UIDevice.current.userInterfaceIdiom == .pad ? .direct : .pointer }
     @MainActor static var touchMode: TouchMode {
-        get { d.string(forKey: "touchMode").flatMap(TouchMode.init) ?? (UIDevice.current.userInterfaceIdiom == .pad ? .direct : .trackpad) }
-        set { d.set(newValue.rawValue, forKey: "touchMode") }
+        get { d.string(forKey: "touchMode").flatMap(TouchMode.init) ?? ownMode }
+        set { if newValue == ownMode { d.removeObject(forKey: "touchMode") } else { d.set(newValue.rawValue, forKey: "touchMode") } }
     }
     static var swap: Bool { d.bool(forKey: swapKey) }
     static var muted: Bool {
@@ -98,13 +99,14 @@ enum Preferences {
         get { d.bool(forKey: "usLettersSaid") }
         set { d.set(newValue, forKey: "usLettersSaid") }
     }
-    /// Where the session's button is, 0...1 of the screen.
-    static var button: CGPoint {
-        get { CGPoint(x: d.object(forKey: "buttonX") as? Double ?? 0, y: d.object(forKey: "buttonY") as? Double ?? 0.5) }
-        set { d.set(Double(newValue.x), forKey: "buttonX"); d.set(Double(newValue.y), forKey: "buttonY") }
+    /// Where the session's bar is. An iPad shows the whole picture, and its windows scroll at the right edge.
+    @MainActor static var handle: EdgeHandle {
+        get { EdgeHandle(isRight: d.object(forKey: "handleRight") as? Bool ?? (UIDevice.current.userInterfaceIdiom != .pad), y: d.object(forKey: "handleY") as? Double ?? 0.7) }
+        set { d.set(newValue.isRight, forKey: "handleRight"); d.set(Double(newValue.y), forKey: "handleY") }
     }
-    static var hintShown: Bool {
-        get { d.bool(forKey: "hintShown") }
-        set { d.set(newValue, forKey: "hintShown") }
+    /// The bar was open at the first session, and slid into its handle.
+    static var barShown: Bool {
+        get { d.bool(forKey: "barShown") }
+        set { d.set(newValue, forKey: "barShown") }
     }
 }

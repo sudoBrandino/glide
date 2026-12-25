@@ -67,7 +67,7 @@ final class SurfaceView: UIView {
         let c = model.controls
         guard model.picture.superview == self else { (model.picture.superview as? MonitorView)?.setNeedsLayout(); return }
         // Under the finger nobody needs a second pointer.
-        model.picture.place(c.viewport.rect, content: c.viewport.content, pointer: c.pointerIsUnderFinger || model.isCaptured || model.state.phase != .streaming ? nil : c.pointer.position)
+        model.picture.place(c.viewport.rect, content: c.viewport.content, ring: c.isAiming, pointer: c.pointerIsUnderFinger || model.isCaptured || model.state.phase != .streaming ? nil : c.pointer.position)
     }
 
     /// The picture comes back from the monitor.
@@ -112,6 +112,7 @@ final class SurfaceView: UIView {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         takeKeys()
+        model.pictureTouched()
         // A finger on the screen takes the pointer back.
         if model.isCaptured, touches.contains(where: { $0.type == .direct }) { model.isCaptured = false }
         mouse(touches, event, up: false)
@@ -175,7 +176,7 @@ final class SurfaceView: UIView {
     override var canBecomeFirstResponder: Bool { true }
 
     func takeKeys() {
-        guard !typing.isFirstResponder, !isFirstResponder, !model.showsPanel, !model.showsHelp else { return }
+        guard !typing.isFirstResponder, !isFirstResponder, !model.showsHelp else { return }
         becomeFirstResponder()
     }
 
