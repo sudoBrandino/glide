@@ -86,7 +86,7 @@ func runTrustCommand(_ args: inout [String]) -> Never {
     let secs = opened.split(separator: " ").last.map(String.init) ?? "120"
     print("Pairing window open for \(secs) s. Connect the viewer now (it retries by itself); it will show a 6-digit code.")
     guard isatty(STDIN_FILENO) == 1 else {
-        print("When the PC shows the code, confirm it here with:  glide-host --pair-code NNNNNN")
+        print("When the other device shows the code, confirm it here with:  glide-host --pair-code NNNNNN")
         print("(or click “Codes Match — Pair” in the alert on the Mac's screen)")
         exit(0)
     }
@@ -96,7 +96,7 @@ func runTrustCommand(_ args: inout [String]) -> Never {
         switch p.first {
         case "code" where p.count == 4:
             print("\nViewer “\(p[3])” wants to pair (viewer key \(p[2])).")
-            print("Type the 6-digit code shown on the PC (Enter alone declines): ", terminator: "")
+            print("Type the 6-digit code shown on the other device (Enter alone declines): ", terminator: "")
             fflush(stdout)
             let typed = readLine() ?? ""
             c.send("code \(typed.isEmpty ? "decline" : typed)")

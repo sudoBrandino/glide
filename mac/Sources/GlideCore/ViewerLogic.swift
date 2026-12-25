@@ -59,6 +59,10 @@ public enum MacKeymap {
         }
     }
 
+    /// Whether modifiers change places in a session: when that is wanted, but never for another Mac, whose
+    /// keys are the same.
+    public static func remaps(wanted: Bool, host: HostType) -> Bool { wanted && host != .mac }
+
     /// The usage to send for a Mac key code.
     public static func hidUsage(forMacKeyCode code: UInt16, iso: Bool = false, remap doRemap: Bool) -> UInt16? {
         guard let u = usage(forMacKeyCode: code, iso: iso) else { return nil }
@@ -364,7 +368,7 @@ public enum ViewerStatusText {
             return "Tailscale is unavailable on this Mac. Check Tailscale before connecting."
         }
         let route = peer == nil ? "" : "Online on Tailscale. "
-        if paired { return route + "Paired. Connect or test TCP port \(target.port)." }
+        if paired { return route + "Paired. Ready to connect." }
         if !mayPair { return route + "Your organization has turned off local pairing." }
         return route + startPairing(type) + ". Then connect and compare the codes."
     }

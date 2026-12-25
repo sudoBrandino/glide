@@ -67,8 +67,8 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     // Actions
     private let disconnectItem = NSMenuItem(title: "Disconnect Viewer", action: #selector(disconnect), keyEquivalent: "")
     private let pauseItem = NSMenuItem(title: "Pause", action: #selector(togglePause), keyEquivalent: "")
-    /// "Connect to PC (addr)" while a saved address isn't being dialed; "Stop Connecting to PC".
-    private let dialItem = NSMenuItem(title: "Connect to PC", action: #selector(toggleDial), keyEquivalent: "")
+    /// "Connect to (addr)" while a saved address isn't being dialed; "Stop Connecting to (addr)".
+    private let dialItem = NSMenuItem(title: "Connect", action: #selector(toggleDial), keyEquivalent: "")
     /// host.json `connect`, re-read on every refresh (the setup and Settings windows change it).
     var savedConnect: () -> String? = {
         ((try? ConfigFile.read(HostConfig.self, from: HostConfig.url)) ?? nil)?.connect
@@ -404,11 +404,11 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         let lanAllowed = s.managed?.lanAllowed ?? true
         if !lanAllowed {
             dialItem.isHidden = true
-        } else if s.dialTarget != nil && s.viewer == nil && !s.paused {
-            dialItem.title = "Stop Connecting to PC"
+        } else if let to = s.dialTarget, s.viewer == nil, !s.paused {
+            dialItem.title = "Stop Connecting to \(to)"
             dialItem.isHidden = false
-        } else if s.dialTarget == nil, s.viewer == nil, !s.paused, let pc = savedConnect() {
-            dialItem.title = "Connect to PC (\(pc))"
+        } else if s.dialTarget == nil, s.viewer == nil, !s.paused, let to = savedConnect() {
+            dialItem.title = "Connect to \(to)"
             dialItem.isHidden = false
         } else { dialItem.isHidden = true }
         pauseItem.title = s.paused ? (s.dialTarget != nil ? "Resume Dialing" : "Resume") : (s.dialTarget != nil ? "Pause Dialing" : "Pause (Refuse Connections)")
@@ -775,8 +775,8 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     @objc private func showSettings() { actions.showSettings() }
 
     @objc private func toggleDial() {
-        if HostStatus.shared.snapshot.dialTarget != nil { log("menu: stop connecting to the PC"); actions.stopDialing() }
-        else { log("menu: connect to the PC"); actions.connectNow() }
+        if HostStatus.shared.snapshot.dialTarget != nil { log("menu: stop connecting out"); actions.stopDialing() }
+        else { log("menu: connect out"); actions.connectNow() }
         refresh()
     }
 

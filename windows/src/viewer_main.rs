@@ -91,10 +91,10 @@ const USAGE: &str = "usage: Glide.exe --viewer [host[:port] [--no-listen] | --li
   --connection NAME  use a saved connection (name, id or address; see the Connections window)
                      and make it the default for later launches too
   --list-connections print the saved connections and exit
-  --tailscale        print local Tailscale status and discovered Mac peers, then exit
+  --tailscale        print local Tailscale status and the computers found there, then exit
                      (with a host: prefer Tailscale for this run)
   --no-tailscale     don't use Tailscale-first address resolution for this run
-  --firewall-status  print whether Windows Firewall lets the Mac reach this exe on the listen
+  --firewall-status  print whether Windows Firewall lets others reach this exe on the listen
                      port (allow=N block=N public=0|1 and a summary), then exit
   --mode M           fast = 4:2:0 only; sharp = 4:4:4 every frame; hybrid = 4:2:0 while moving +
                      4:4:4 refinement at rest. Default: config, else hybrid if this PC decodes
@@ -102,11 +102,11 @@ const USAGE: &str = "usage: Glide.exe --viewer [host[:port] [--no-listen] | --li
   --no-ctrl-as-cmd   don't map Ctrl->Cmd / Win->Control (also --ctrl-as-cmd to force it on)
   --no-clipboard     don't sync the clipboard (text + images) with the host (config: \"clipboard\")
   --forget-host      unpair: forget the host key pinned for the target, then exit (the next
-                     connection pairs again; the Mac must be in \"Pair New Viewer…\" mode)
-  --identity         print this viewer's key fingerprint (shown on the Mac while pairing) and exit
+                     connection pairs again; pairing must be allowed there)
+  --identity         print this viewer's key fingerprint (shown on the other computer while pairing) and exit
   --version          print the version and protocol version, then exit
   --no-udp           keep video on TCP (config udp_video)
-  --no-audio         don't stream the Mac's sound (config \"audio\"; Ctrl+Alt+Shift+A mutes)
+  --no-audio         don't stream the other computer's sound (config \"audio\"; Ctrl+Alt+Shift+A mutes)
   --audio-selftest [SECONDS]
                      headless: open the default output device and run the audio path on
                      digital silence (inaudible) for N seconds (default 3); print JSON
@@ -116,7 +116,7 @@ const USAGE: &str = "usage: Glide.exe --viewer [host[:port] [--no-listen] | --li
   --bench SECONDS    headless: connect, decode for N seconds, print one JSON line
   --probe            print decoder capabilities as JSON (no connection)
   --latency-test     start in latency test mode: read the host's block-code test pattern
-                     (glide-probe --pattern-only on the Mac) back from the decoded picture and
+                     (glide-probe --pattern-only on a Mac) back from the decoded picture and
                      report true glass-to-glass latency (Ctrl+Alt+Shift+L toggles; docs/LATENCY.md)
   --clipboard-selftest  exercise the Win32 clipboard path headlessly (no connection; run over SSH)
 
@@ -126,7 +126,7 @@ The viewer's key is identity.dpapi next to the config (only this Windows account
 Builds with the `test-hooks` feature only: GLIDE_PAIR_CONFIRM=yes|no answers the pairing prompt
 non-interactively (tests, --bench); release builds ignore it (pipe `y` into --bench instead).
 
-Viewer hotkeys (handled locally, never sent to the Mac; F11 / Alt+Enter also toggle fullscreen):";
+Viewer hotkeys (handled locally, never sent to the other computer; F11 / Alt+Enter also toggle fullscreen):";
 
 /// `--session org`: the organization's computers (managed mode), picked in this process.
 pub const ORG_SESSION: &str = "org";
@@ -578,7 +578,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         let probe = crate::tailscale::probe_for_cli();
         print!(
             "{}",
-            crate::tailscale::format_status_report(&probe, Some(&crate::tailscale::Os::MacOS), protocol::DEFAULT_PORT, |k| {
+            crate::tailscale::format_status_report(&probe, |k| {
                 store.config.pinned_key(k).is_some()
             })
         );
@@ -848,7 +848,8 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         TargetSpec::Listen(port) => Connection::listen(*port, &auth, &hello),
         TargetSpec::Connect(h) | TargetSpec::Both { host: h, .. } => {
             let probe = if prefer_tailscale && lan_ok { crate::tailscale::probe() } else { crate::tailscale::Probe::NotInstalled };
-            let r = crate::tailscale::resolve_dial(h, protocol::DEFAULT_PORT, probe.status(), prefer_tailscale);
+            let port = auth.pinned.map(|_| store.config.dial_port(&pin_target));
+            let r = crate::tailscale::resolve_dial(h, port, probe.status(), prefer_tailscale);
             Connection::connect_candidates(&r.candidates, &auth, &hello)
         }
     };
@@ -870,6 +871,10 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         if let Err(e) = store.pin_host(&pin_target, &conn.host_key, &conn.host_name) {
             crate::viewer_log!("warning: could not save the pairing; you may need to pair again next time ({e})");
         }
+    }
+    // For an address without a port, the next connection dials the one that answered now.
+    if let Some(peer) = conn.peer().filter(|_| !matches!(target, TargetSpec::Listen(_)) && conn.away().is_none()) {
+        store.remember_host(&pin_target, &conn.host_key, Some(peer.port()), None);
     }
     eprintln!(
         "connected to {} ({}x{} {} {}, scale {}), caps={:#05b}, mode={}",

@@ -269,6 +269,15 @@ impl HostType {
     pub fn is_mac(host: Option<HostType>) -> bool {
         matches!(host, None | Some(HostType::Mac))
     }
+    /// Its name in the config (`PinnedHost::system`), as for a saved computer's `platform`.
+    pub fn id(self) -> Option<&'static str> {
+        match self {
+            HostType::Mac => Some("mac"),
+            HostType::Windows => Some("windows"),
+            HostType::Linux => Some("linux"),
+            HostType::Unknown => None,
+        }
+    }
     /// The host in a sentence of the Windows viewer, where "the PC" could be this one.
     pub fn the(host: Option<HostType>) -> &'static str {
         match host {

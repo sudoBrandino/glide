@@ -162,7 +162,7 @@ public enum KeyNames {
 public enum HardwareKeys {
     /// ⌘ and ⌃ change places for a PC, as in the Mac app; a Mac gets them as they are.
     public static func usage(_ usage: UInt16, host: HostType, remap: Bool) -> UInt16 {
-        remap && host != .mac ? MacKeymap.remap(usage) : usage
+        MacKeymap.remaps(wanted: remap, host: host) ? MacKeymap.remap(usage) : usage
     }
 }
 

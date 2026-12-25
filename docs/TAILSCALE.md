@@ -1,8 +1,8 @@
 # Using Glide with Tailscale
 
-Glide has **Tailscale-native, Tailscale-first** support on both macOS and Windows with **zero hard dependency**:
+Glide has **Tailscale-native, Tailscale-first** support on macOS, Windows and Linux with **zero hard dependency**:
 
-- When Tailscale is installed and signed in, Glide discovers your tailnet address (MagicDNS name and `100.x` IP) and your macOS/Windows peers. A connection to a peer's tailnet name tries that peer's Tailscale IP first and falls back to the address you gave.
+- When Tailscale is installed and signed in, Glide discovers your tailnet address (MagicDNS name and `100.x` IP) and the Macs, Windows PCs and Linux computers in your tailnet. A connection to a peer's tailnet name tries that peer's Tailscale IP first and falls back to the address you gave.
 - When Tailscale is not installed or logged out, Glide degrades cleanly to normal LAN / manual addresses with no errors or prompts.
 - Glide's end-to-end **Noise XX + pinned-key trust model** is never weakened on Tailscale.
 
@@ -25,33 +25,33 @@ A target is treated as a Tailscale peer only when it is one of the peer's **Tail
 
 ### How dialing works
 
-Glide dials at most two addresses: the online peer's Tailscale IPv4 (only when the target names a peer as above and Tailscale-first is on), then the target exactly as you gave it. The Tailscale address gets a few seconds (3 s on Windows, 4 s on the Mac); any failure there before the other side gives a verdict (no answer, a handshake error, a different host key) falls through to the target, and only the target's own result is reported. A verdict that comes back over the Tailscale address is final: an AuthResult (unknown viewer, pairing closed, busy), or a pairing that reached the code prompt and was declined, cancelled or timed out. Both addresses lead to the same machine, so redialing the target would only show a second prompt and spend another of its failed-attempt slots (§2.5 in [PROTOCOL.md](PROTOCOL.md)). So "host key changed" is only ever raised for the address the key was pinned to. A Tailscale address that connected but failed before authenticating is skipped for the rest of that session. Name lookups are bounded by the dial timeout.
+Glide dials at most two addresses: the online peer's Tailscale IPv4 (only when the target names a peer as above and Tailscale-first is on), then the target exactly as you gave it. (A target without a port that isn't paired yet is tried on the ports of all three systems at once, at either address.) The Tailscale address gets a few seconds (3 s on Windows, 4 s on the Mac); any failure there before the other side gives a verdict (no answer, a handshake error, a different host key) falls through to the target, and only the target's own result is reported. A verdict that comes back over the Tailscale address is final: an AuthResult (unknown viewer, pairing closed, busy), or a pairing that reached the code prompt and was declined, cancelled or timed out. Both addresses lead to the same machine, so redialing the target would only show a second prompt and spend another of its failed-attempt slots (§2.5 in [PROTOCOL.md](PROTOCOL.md)). So "host key changed" is only ever raised for the address the key was pinned to. A Tailscale address that connected but failed before authenticating is skipped for the rest of that session. Name lookups are bounded by the dial timeout.
 
 ## Mac Host ↔ Windows Viewer (TCP 7420)
 
 ### Mac host (`Glide.app` with *Allow this computer to be controlled* on / `glide-host`)
 
 - **Settings & menu bar:** When Tailscale is running, Settings → This Computer and the menu bar show this Mac's **MagicDNS name** (e.g. `studio-mac.tail12345.ts.net`) and **Tailscale IPv4** (`100.x.y.z`) first, with LAN IPs shown as secondary fallback. Click the Tailscale address in the menu bar to copy it.
-- **Quick-fill Windows peers:** In **Set Up Glide**, online Windows peers on your tailnet appear as one-click buttons to fill the reverse-dial PC address.
+- **Quick-fill:** In **Set Up Glide**, online Windows and Linux computers in your tailnet appear as one-click buttons to fill the address for reverse connect.
 - **Tailscale-first dialing:** When the Mac dials the Windows viewer (reverse connect) by a tailnet name, it tries that peer's Tailscale IP first and falls back to the configured address (see *How dialing works*).
 - **Settings (Advanced tab):**
   - **Prefer Tailscale addresses** (`host.json`: `"tailscale": { "preferTailscale": true }`, default `true`)
   - **Listen on Tailscale only** (`host.json`: `"tailscale": { "bindOnly": true }`, default `false`) — binds the host listener exclusively to this Mac's Tailscale IPv4 (else IPv6) and refuses non-Tailscale inbound peers. Fails closed: while Tailscale is not running nothing listens. The bind address is checked on every probe, and the listener is rebuilt when Tailscale comes up, its address changes, or the listener fails. Takes effect on restart.
 - **CLI flags:**
   ```sh
-  glide-host --tailscale-status    # print Tailscale status and discovered Windows peers, then exit
+  glide-host --tailscale-status    # print Tailscale status and the computers found, then exit
   glide-host --tailscale-only      # listen only on this Mac's Tailscale IP
   glide-host --no-tailscale        # disable Tailscale-first preference for this run
   ```
 
 ### Windows viewer (`glide-client.exe`)
 
-- **Computer list:** Has a **Tailscale** group listing discovered macOS peers on your tailnet, showing MagicDNS name, Tailscale IP, online/offline status, direct vs. DERP relay path, and whether each Mac is already paired. Select a peer and click **Connect** to save and connect in one step.
+- **Computer list:** Has a **Tailscale** group listing the Macs, Windows PCs and Linux computers in your tailnet, showing the system, MagicDNS name, Tailscale IP, online/offline status, direct vs. DERP relay path, and whether each is already paired. Select a peer and click **Connect** to save and connect in one step.
 - **Setup dialog:** Displays **This PC's address** with your Tailscale MagicDNS name and IP first and LAN IP second. **Test** checks the address exactly as typed.
-- **Tailscale-first dialing with fallback:** By default (`"prefer_tailscale": true` in `config.json`), dialing a Mac by its tailnet name tries its Tailscale IP first and falls back to the name (see *How dialing works*). The saved address and its key pin are never rewritten.
+- **Tailscale-first dialing with fallback:** By default (`"prefer_tailscale": true` in `config.json`), dialing a computer by its tailnet name tries its Tailscale IP first and falls back to the name (see *How dialing works*). The saved address and its key pin are never rewritten.
 - **CLI flags:**
   ```powershell
-  glide-client.exe --tailscale                   # print Tailscale status and discovered Mac peers, then exit
+  glide-client.exe --tailscale                   # print Tailscale status and the computers found, then exit
   glide-client.exe studio-mac                    # a tailnet label works when MagicDNS resolves it
   glide-client.exe --tailscale studio-mac        # Tailscale-first for this run even if turned off in config
   glide-client.exe --no-tailscale 192.168.1.20   # no Tailscale lookup for this run
@@ -71,19 +71,19 @@ Glide dials at most two addresses: the online peer's Tailscale IPv4 (only when t
   ```
 - **CLI flags:**
   ```powershell
-  glide-host.exe --tailscale-status    # print Tailscale status and discovered Mac peers, then exit
+  glide-host.exe --tailscale-status    # print Tailscale status and the computers found, then exit
   glide-host.exe --tailscale-only      # bind only to this PC's Tailscale IPv4 (else IPv6); fails closed while it isn't running
   glide-host.exe --no-tailscale        # disable Tailscale-first display preference for this run
   ```
 
 ### Mac viewer (`Glide.app` / `glide-viewer`)
 
-- **Computer list:** Displays a **Tailscale** section with discovered Windows peers, showing online/offline state, direct vs. DERP relay indicator, MagicDNS + IP, and pairing status. Double-click or click **Connect** to connect immediately, or right-click to **Save to Connections…**, **Copy Address**, **Unpair…**, or **Refresh Tailscale**.
+- **Computer list:** Displays a **Tailscale** section with the Macs, Windows PCs and Linux computers in your tailnet, showing online/offline state, direct vs. DERP relay indicator, MagicDNS + IP, and pairing status. Double-click or click **Connect** to connect immediately, or right-click to **Save to Connections…**, **Copy Address**, **Unpair…**, or **Refresh Tailscale**.
 - **Settings (General tab):** Toggle **Prefer Tailscale when connecting** (`viewer.json`: `"preferTailscale": true`, default `true`).
 - **CLI flags:**
   ```sh
-  glide-viewer --tailscale                  # print Tailscale status and discovered Windows peers, then exit
-  glide-viewer gaming-pc                    # a tailnet label works when MagicDNS resolves it (port 7421)
+  glide-viewer --tailscale                  # print Tailscale status and the computers found, then exit
+  glide-viewer gaming-pc                    # a tailnet label works when MagicDNS resolves it
   glide-viewer --tailscale gaming-pc        # Tailscale-first for this run even if turned off in Settings
   glide-viewer --no-tailscale 192.168.1.50  # no Tailscale lookup for this run
   ```

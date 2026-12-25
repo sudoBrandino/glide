@@ -3,10 +3,10 @@
 Everything Glide does once it's installed, and every setting. To install it, start with
 [INSTALL.md](INSTALL.md); to build it yourself, see [BUILDING.md](BUILDING.md).
 
-The Mac being controlled is the *host*. The PC in front of you is the *viewer*. The other
-direction, a Mac controlling a PC, is a preview with its own page:
-[WINDOWS_HOST.md](WINDOWS_HOST.md). What you can adjust while you control a PC from a Mac is under
-[Session controls](WINDOWS_HOST.md#session-controls) there.
+The computer being controlled is the *host*. The one in front of you is the *viewer*. Mac, Windows and Linux can be
+either. This page grew around a Mac that is used from a Windows PC, and says so where a step belongs to one system.
+For the others, see [a Windows PC as the host, and the viewer on a Mac](WINDOWS_HOST.md), with its
+[Session controls](WINDOWS_HOST.md#session-controls), and [Linux](LINUX_HOST.md) (preview).
 
 - [Pairing and security](#security)
 - [Every display at once](#every-display-at-once)
@@ -56,7 +56,7 @@ the Mac.
 `Glide.app` (built by `tools/make-host-app.sh`, installed as a LaunchAgent by
 `tools/install-host.sh`) shows a menu-bar item while *Allow this computer to be controlled* is on: state icon (waiting / dialing / connected / paused /
 problem), viewer name + IP, stream mode, resolution, fps / Mbps / encode ms, and actions (Disconnect,
-Pause, Connect to PC / Stop Connecting to PC, Send Files to Viewer…, Recent Transfers, Pair New Viewer…, Paired Viewers ▸ name ▸ Remove…,
+Pause, Connect to *address* / Stop Connecting to *address*, Send Files to Viewer…, Recent Transfers, Pair New Viewer…, Paired Viewers ▸ name ▸ Remove…,
 Display Mode, Virtual Display, Open Glide, Settings… (⌘,), Open Log, Allow This Computer to Be Controlled (unchecking it
 turns hosting off), Restart, Quit Glide, which asks first and stops the agent until the next login).
 With the switch on and no window open, Glide runs in the menu bar only; opening a window brings back
@@ -68,7 +68,7 @@ key remapping, full screen, Tailscale preference, session shortcuts and the log 
 this computer to be controlled*, its status, permissions, addresses, Tailscale, paired viewers with
 Pair New Viewer… and the setup checklist (This Computer); display mode and virtual display
 (Display); clipboard, audio, power commands, hiding the screen and file transfer with the received-files folder (Sharing); and the
-PC's address for reverse connect, listening, Tailscale-only, the config folder and Reset Settings,
+address for reverse connect, listening, Tailscale-only, the config folder and Reset Settings,
 which keeps paired viewers, this Mac's key and the switch (Advanced).
 `glide-host --settings-preview OUT.png --tab NAME` renders a tab without a server.
 
@@ -370,7 +370,7 @@ falls back to TCP if UDP is blocked:
 
 | Side | Listens | Dials | Turn listening off |
 |---|---|---|---|
-| **Host** | On :7420 | The PC, once it knows its address: `glide-host --connect PC[:PORT]`, `connect` in `host.json`, or the setup window | `"listen": false` in `host.json` (only with a PC address) |
+| **Host** | On :7420 | The PC, once it knows its address: `glide-host --connect PC[:PORT]`, `connect` in `host.json`, or the setup window | `"listen": false` in `host.json` (only with an address to connect to) |
 | **Viewer** | On :7420 (`listen_port`) for a computer with reverse connect on ("Let the Mac send its screen to this PC"; off for computers you add) | The Mac, once it knows its address: a saved computer in Glide, or `Glide.exe --viewer MAC[:PORT]` | Turn reverse connect off in Edit, `--no-listen`, or `"accept_incoming": false` |
 
 The viewer with no Mac address (`Glide.exe --viewer --listen [PORT]`)
@@ -380,7 +380,7 @@ every disconnect, and there is one session at a time.
 **Example: a one-way firewall.** Say the Mac (192.168.1.50) is on a restricted network segment.
 The firewall lets the Mac reach the PC (192.168.1.60) but blocks the other direction. The setup is:
 
-- The host has `connect` set to `192.168.1.60:7420` (the setup window's PC address), and
+- The host has `connect` set to `192.168.1.60:7420` (the address in the setup window), and
   `"listen": false` so nothing listens on the Mac.
 - The viewer listens on 7420: `--listen 7420`, or the Mac saved with "Let the Mac send its screen
   to this PC" on (its dialing just fails).
@@ -425,7 +425,7 @@ only takes effect after the host restarts. The LaunchAgent restarts it on its ow
 | `pairedViewers` | Viewers allowed to connect: `name`, public `key`, `paired` date (see Pairing above) |
 | `salt`, `password` | v1 leftovers: no longer used (kept so a rollback to v1 still works) |
 | `connect` | The PC's address (`HOST[:PORT]`). If it is set, the host dials the viewer as well as listening |
-| `connectAtLaunch` | `false`: don't dial `connect` when the host starts; menu bar → Connect to PC dials it (default `true`; `--connect` always dials) |
+| `connectAtLaunch` | `false`: don't dial `connect` when the host starts; menu bar → Connect to *address* dials it (default `true`; `--connect` always dials) |
 | `listen` | `false`: don't listen while `connect` is set, so nothing on the Mac accepts connections (default `true`) |
 | `clipboard` | `{"enabled": true, "syncConcealed": false}`. `enabled: false` turns clipboard sync off; `syncConcealed: true` also syncs password-manager (concealed) pasteboard items to the viewer |
 | `audio` | `{"enabled": true}`. `false` doesn't send the Mac's sound (like `GLIDE_NO_AUDIO=1`) |

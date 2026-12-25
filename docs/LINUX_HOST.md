@@ -50,7 +50,7 @@ not with `sudo`.
    glide host pair
    ```
 
-   Then add the PC's address, with `:7422`, in Glide on the other computer and connect within 2
+   Then add the PC's address in Glide on the other computer and connect within 2
    minutes. That computer shows six digits. Type them on the PC, and confirm on the other computer.
    The PC doesn't show the digits itself, so pairing over the network needs
    somebody who sees both screens.
@@ -169,8 +169,8 @@ Mac or a Windows PC, or [as above](#let-other-computers-in) on Linux. Then, in a
 glide connect ADDRESS
 ```
 
-The address is the other computer's name or IP address. Only a Mac needs nothing more: add `:7421` for a
-Windows PC and `:7422` for a Linux PC. If both computers are on Tailscale, Glide uses that by itself.
+The address is the other computer's name or IP address. Glide finds out by itself whether a Mac, a Windows
+PC or a Linux PC answers there; add `:PORT` only if Glide uses another port there. If both computers are on Tailscale, Glide uses that by itself.
 
 **The first time,** let the other computer accept a new one: **Glide → Pair New Viewer…** on a Mac,
 **This computer → Pair a computer** on a Windows PC, `glide host pair` on Linux. Both sides then show, or

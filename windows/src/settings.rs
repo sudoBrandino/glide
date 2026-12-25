@@ -508,7 +508,7 @@ pub fn to_text(d: &Draft, has444: bool) -> String {
     line(format!("[{}]", Page::Picture.title()));
     line(format!("mode: {} ({})", mode_label(v.mode), mode_help(v.mode, has444)));
     line(format!("stream resolution: {} ({})", v.stream_resolution.label(), stream_resolution_help(v.stream_resolution)));
-    line(format!("remembered Mac displays: {}", v.remembered_displays));
+    line(format!("remembered displays: {}", v.remembered_displays));
     line(format!("[{}]", Page::Input.title()));
     line(format!("ctrl as command: {}; natural scrolling: {}; game controllers: {}", b(v.ctrl_as_cmd), b(v.natural_scrolling), b(v.controllers)));
     line(format!("[{}]", Page::Audio.title()));

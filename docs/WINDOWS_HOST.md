@@ -1,13 +1,14 @@
-# Controlling a Windows PC from a Mac
+# Using a Windows PC from another computer
 
-Glide was built for one direction: a Windows PC viewing a Mac. This document describes the
-reverse direction: a **Mac viewer** (the Glide app, or `glide-viewer` in Terminal; Swift, in `mac/`) controlling a **Windows
-host** (the host agent inside `Glide.exe`, Rust, in `windows/`).
+A Windows PC that runs Glide can be used from a Mac, another Windows PC or a Linux PC. This page describes the PC being
+used, its **host** (the host agent inside `Glide.exe`, Rust, in `windows/`), and the viewer on a **Mac** (the Glide
+app, or `glide-viewer` in Terminal; Swift, in `mac/`). The viewers on Windows and Linux have their own pages:
+[the Windows viewer](USER_GUIDE.md#the-windows-viewer) and [Linux](LINUX_HOST.md#control-another-computer). So far this
+has been tried with one Mac and one PC, not yet with two PCs.
 
-The wire protocol does not change. [`PROTOCOL.md`](PROTOCOL.md) defines its roles as *host* (the
+[`PROTOCOL.md`](PROTOCOL.md) defines its roles as *host* (the
 machine being controlled) and *viewer* (the machine in front of you). Those roles were written with
-a Mac host and a Windows viewer in mind, but nothing on the wire depends on the platform. The new
-programs implement the other side of each role: the Windows host is a Noise **responder** like the
+a Mac host and a Windows viewer in mind, but nothing on the wire depends on the platform. The Windows host is a Noise **responder** like the
 Mac host, and the Mac viewer is a Noise **initiator** like the Windows viewer.
 
 ## Set up both directions
@@ -203,7 +204,7 @@ The Windows host listens on **TCP 7421** by default, not 7420. With reverse conn
 computer, Glide's viewer side listens on 7420 for a Mac host that dials in (§0), so the two
 would otherwise collide. Such a call shows a notification ("*Studio* wants to connect") and opens
 the computer's window only when you click it, unless **Open automatically when this computer
-calls** is on for it. The Mac viewer uses 7421 when a target has no port. The firewall
+calls** is on for it. A viewer finds the port by itself when an address has none. The firewall
 rules are **Glide** (`Glide.exe`, TCP 7421) and, only while reverse connect is used, **Glide
 (reverse connect)** (`Glide.exe`, TCP 7420).
 
@@ -252,7 +253,7 @@ just added has a neutral icon.
 | Action | How | What it does |
 |---|---|---|
 | Connect | Return, double-click, **Connect** | Opens a session window; several can be open at once, and connecting to a computer that already has one brings it forward |
-| Add | **Add…**, Connection → Add Computer… (⌘N) | Name, address, port (blank = 7421; a Linux computer needs 7422), group, favorite |
+| Add | **Add…**, Connection → Add Computer… (⌘N) | Name, address, port (blank: Glide finds it), group, favorite |
 | Edit | **Edit…**, right-click | Same form. A blank name becomes the address; names are unique (case-insensitive) |
 | Duplicate | **Duplicate**, right-click | A copy named "NAME (copy)", never used |
 | Remove | **Remove…**, Delete key, right-click | Asks first. Also forgets the computer's pinned key and the display you last chose on it, unless another saved connection uses the same address |
@@ -607,9 +608,10 @@ first session after this update is what fills in the names. For this Glide annou
 }
 ```
 
-`platform` names the host's OS (`"windows"` or `"mac"`); the viewer uses it to choose the default
-port (7421 for Windows, 7420 for a Mac). Connections added in the computer list are
-`"windows"`; editing one keeps its platform. Older files without `startFullScreen` read as off. `address` is `HOST[:PORT]` in one string. The
+`platform` names the host's OS (`"windows"` or `"mac"`); it decides under which
+port the key of an address without one is kept (7421 for Windows, 7420 for a Mac). Connections added in the computer
+list are `"windows"`, whatever answers there; editing one keeps its platform. `port` of an entry in `pinnedHosts` is
+where the computer was found, if the address has no port. Older files without `startFullScreen` read as off. `address` is `HOST[:PORT]` in one string. The
 fields match the saved computers in Windows Glide's `config.json` (`id`, `name`,
 `platform`, `address`, `group`, `favorite`, `last_connected`), so both connection lists behave
 the same way.

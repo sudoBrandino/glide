@@ -53,15 +53,15 @@ pub fn machine_installed(exe: &Path, env: impl Fn(&str) -> Option<String>) -> bo
     })
 }
 
-/// Check what the user typed as the Mac's address: a host name or IP, optional `:port`.
+/// Check what the user typed as a computer's address: a host name or IP, optional `:port`.
 /// Returns the trimmed address (port kept as typed).
 pub fn normalize_address(input: &str) -> Result<String, String> {
     let a = input.trim();
     if a.is_empty() {
-        return Err("Enter the Mac's address (shown in its Glide setup window)".into());
+        return Err("Enter the other computer's address (Glide shows it there)".into());
     }
     if a.chars().any(|c| c.is_whitespace() || c == '/' || c == '\\') {
-        return Err(format!("“{a}” is not an address: use the IP address or name of the Mac, e.g. 192.168.1.20"));
+        return Err(format!("“{a}” is not an address: use the computer's name or IP address, e.g. 192.168.1.20"));
     }
     let addr = crate::net::parse_addr(a);
     if let Some((_, port)) = addr.rsplit_once(':') {
@@ -119,7 +119,7 @@ impl FirewallStatus {
         } else if self.allow > 0 {
             "Windows Firewall allows Glide."
         } else {
-            "Windows Firewall will block the Mac until you click Allow."
+            "Windows Firewall will block the other computer until you click Allow."
         };
         if self.public {
             format!("{base} This network is set to Public, where Windows blocks it anyway: set it to Private in Settings → Network.")

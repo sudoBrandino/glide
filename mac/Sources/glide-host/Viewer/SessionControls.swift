@@ -88,7 +88,7 @@ final class SessionTitlebarButton: NSTitlebarAccessoryViewController {
         button.controlSize = .regular
         button.target = self
         button.action = #selector(clicked)
-        button.toolTip = "Resolution, frame rate, shortcuts for the PC and more (\(ShortcutBindings.label(.openMenu)))"
+        button.toolTip = "Resolution, frame rate, shortcuts and more (\(ShortcutBindings.label(.openMenu)))"
         button.setAccessibilityLabel("Session controls")
         button.sizeToFit()
         let size = button.frame.size

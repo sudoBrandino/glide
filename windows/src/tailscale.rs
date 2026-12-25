@@ -90,22 +90,19 @@ impl Os {
         }
     }
 
-    /// Glide saved-connection platform string, or None for unsupported platforms.
-    pub fn glide_platform(&self) -> Option<&'static str> {
+    /// As `protocol::HostType::id`.
+    pub fn id(&self) -> &'static str {
         match self {
-            Os::MacOS => Some(crate::connections::PLATFORM_MAC),
-            Os::Windows => Some("windows"),
-            _ => None,
+            Os::MacOS => "mac",
+            Os::Windows => "windows",
+            Os::Linux => "linux",
+            _ => "",
         }
     }
 
-    /// Default Glide host port for this OS (7420 for Mac host, 7421 for Windows host).
-    pub fn default_host_port(&self) -> Option<u16> {
-        match self {
-            Os::MacOS => Some(crate::protocol::DEFAULT_PORT),
-            Os::Windows => Some(crate::host::DEFAULT_PORT),
-            _ => None,
-        }
+    /// Can Glide run there and be controlled?
+    pub fn has_host(&self) -> bool {
+        matches!(self, Os::MacOS | Os::Windows | Os::Linux)
     }
 
     pub fn display_name(&self) -> &str {
@@ -308,6 +305,13 @@ impl Status {
 
     /// Peers filtered and ranked: online before offline, direct before relay before unknown,
     /// then alphabetically by display name.
+    /// The peers that Glide can control, online ones first. Whether Glide runs there isn't known.
+    pub fn computers(&self, include_offline: bool, filter: &str) -> Vec<&Node> {
+        let mut v = self.ranked_peers(None, include_offline, filter);
+        v.retain(|p| p.os.has_host());
+        v
+    }
+
     pub fn ranked_peers(&self, os_filter: Option<&Os>, include_offline: bool, filter: &str) -> Vec<&Node> {
         let search = crate::connections::Search::new(filter);
         let tailnet = self.tailnet_name.as_deref().unwrap_or_default();
@@ -769,11 +773,15 @@ fn run_cli(exe: &Path, args: &[&str], timeout: Duration) -> Option<(i32, String,
 /// target itself is always the last candidate: it is what the user gave and what the key is
 /// pinned under, and the dialers fall back to it when the substitute fails in any way before
 /// authentication (only the target reports a changed host key). Otherwise just the target.
+/// `port` is for a target without one; None leaves it without, for `net::tcp_connect` to find.
 /// Mirrors GlideCore `Tailscale.resolveDial`.
-pub fn resolve_dial(target_addr: &str, default_port: u16, status: Option<&Status>, prefer_tailscale: bool) -> Resolution {
+pub fn resolve_dial(target_addr: &str, port: Option<u16>, status: Option<&Status>, prefer_tailscale: bool) -> Resolution {
     let (host, opt_port) = split_host_port(target_addr);
-    let port = opt_port.unwrap_or(default_port);
-    let canonical = format_host_port(&host, port);
+    let at = |h: &str| match opt_port.or(port) {
+        Some(p) => format_host_port(h, p),
+        None => h.trim().to_string(),
+    };
+    let canonical = at(&host);
     let peer = status
         .filter(|s| prefer_tailscale && s.is_running())
         .and_then(|s| s.find_peer(&host))
@@ -782,7 +790,7 @@ pub fn resolve_dial(target_addr: &str, default_port: u16, status: Option<&Status
     match peer {
         Some(p) => Resolution {
             canonical_target: canonical.clone(),
-            candidates: vec![format_host_port(p.ipv4().unwrap_or_default(), port), canonical],
+            candidates: vec![at(p.ipv4().unwrap_or_default()), canonical],
             peer: Some(p.clone()),
             uses_tailscale_first: true,
         },
@@ -822,7 +830,7 @@ pub fn picker_rows(cfg: &Config, status: Option<&Status>, filter: &str, favorite
     let search = crate::connections::Search::new(filter);
     let mut rows = crate::connections::saved_rows(cfg, "", favorites, now);
     let mut peers = HashMap::new();
-    for peer in st.ranked_peers(Some(&Os::MacOS), true, "") {
+    for peer in st.computers(true, "") {
         if let Some(addr) = peer.preferred_address(st.magic_dns_enabled) {
             peers.entry(crate::net::parse_addr(addr).to_ascii_lowercase()).or_insert(peer);
         }
@@ -844,7 +852,7 @@ pub fn picker_rows(cfg: &Config, status: Option<&Status>, filter: &str, favorite
     rows
 }
 
-/// Build Connections-window rows for discovered Mac hosts on Tailscale (`TS_ROW_PREFIX`).
+/// Build Connections-window rows for the computers on Tailscale (`TS_ROW_PREFIX`).
 /// Respects managed-mode `lan_allowed`.
 pub fn peer_rows(status: &Status, cfg: &Config, filter: &str, lan_allowed: bool, now: SystemTime) -> Vec<Row> {
     if !status.is_running() {
@@ -855,7 +863,7 @@ pub fn peer_rows(status: &Status, cfg: &Config, filter: &str, lan_allowed: bool,
         _ => "Tailscale".to_string(),
     };
     status
-        .ranked_peers(Some(&Os::MacOS), true, filter)
+        .computers(true, filter)
         .into_iter()
         .filter_map(|p| {
             let pref = p.preferred_address(status.magic_dns_enabled)?;
@@ -868,7 +876,7 @@ pub fn peer_rows(status: &Status, cfg: &Config, filter: &str, lan_allowed: bool,
             let status_text = if !lan_allowed {
                 "LAN turned off by policy".to_string()
             } else {
-                let mut parts = Vec::new();
+                let mut parts = vec![crate::connections::system_name(p.os.id()).unwrap_or(p.os.display_name()).to_string()];
                 if p.online {
                     let path = p.connection_kind().short_label();
                     if path.is_empty() {
@@ -908,6 +916,7 @@ pub fn peer_rows(status: &Status, cfg: &Config, filter: &str, lan_allowed: bool,
                 supported: lan_allowed,
                 online: Some(p.online),
                 wakes: false,
+                system: crate::connections::system_name(p.os.id()),
             })
         })
         .collect()
@@ -956,8 +965,6 @@ fn normalize_rfc3339(ts: &str) -> String {
 /// Format a human-readable status report for `--tailscale` / `--tailscale-status`.
 pub fn format_status_report(
     probe: &Probe,
-    prefer_os: Option<&Os>,
-    default_port: u16,
     is_paired: impl Fn(&str) -> bool,
 ) -> String {
     match probe {
@@ -976,11 +983,7 @@ pub fn format_status_report(
                 let tn_note = st.tailnet_name.as_deref().map(|t| format!(" · tailnet {t}")).unwrap_or_default();
                 lines.push(format!("Tailscale: connected as {addr}{ip_note}{tn_note}"));
             }
-            let peers = st.ranked_peers(prefer_os, true, "");
-            let heading = match prefer_os {
-                Some(os) => format!("{} peers", os.display_name()),
-                None => "Peers".into(),
-            };
+            let (peers, heading) = (st.computers(true, ""), "Computers");
             if peers.is_empty() {
                 lines.push(format!("{heading}: none found on this tailnet."));
             } else {
@@ -991,9 +994,7 @@ pub fn format_status_report(
                     let path = if p.online { p.connection_kind().short_label() } else { String::new() };
                     let addr = p.preferred_address(st.magic_dns_enabled).unwrap_or("?");
                     let ip_note = p.ipv4().filter(|ip| !ip.eq_ignore_ascii_case(addr)).map(|ip| format!(" ({ip})")).unwrap_or_default();
-                    let port = p.os.default_host_port().unwrap_or(default_port);
-                    let pin_key = format_host_port(addr, port).to_ascii_lowercase();
-                    let paired = if is_paired(&pin_key) { ", paired" } else { "" };
+                    let paired = if is_paired(&crate::net::parse_addr(addr).to_ascii_lowercase()) { ", paired" } else { "" };
                     let mut meta = vec![p.os.display_name().to_string(), state.to_string()];
                     if !path.is_empty() {
                         meta.push(path);
@@ -1208,8 +1209,8 @@ mod tests {
     fn tailscale_first_resolution_only_for_tailnet_names() {
         // At most the peer's Tailscale IPv4 ahead of the target, which stays last. Mirrors Swift.
         let st = parse_status_json(SAMPLE_STATUS).unwrap();
-        let dial = |h: &str| resolve_dial(h, 7420, Some(&st), true).candidates;
-        let r = resolve_dial("studio-mac", 7420, Some(&st), true);
+        let dial = |h: &str| resolve_dial(h, Some(7420), Some(&st), true).candidates;
+        let r = resolve_dial("studio-mac", Some(7420), Some(&st), true);
         assert!(r.uses_tailscale_first);
         assert_eq!(r.canonical_target, "studio-mac:7420");
         assert_eq!(r.candidates, ["100.64.0.10:7420", "studio-mac:7420"]);
@@ -1220,8 +1221,14 @@ mod tests {
         assert_eq!(dial("nas"), ["nas:7420"], "other tailnet's label never redirected");
         assert_eq!(dial("old-mac"), ["old-mac:7420"], "offline peer: target only");
         assert_eq!(dial("100.64.0.10"), ["100.64.0.10:7420"], "Tailscale IP unchanged");
-        assert_eq!(resolve_dial("studio-mac", 7420, Some(&st), false).candidates, ["studio-mac:7420"]);
-        assert_eq!(resolve_dial("studio-mac", 7420, None, true).candidates, ["studio-mac:7420"]);
+        assert_eq!(resolve_dial("studio-mac", Some(7420), Some(&st), false).candidates, ["studio-mac:7420"]);
+        assert_eq!(resolve_dial("studio-mac", Some(7420), None, true).candidates, ["studio-mac:7420"]);
+        // Not known yet: left open for `net::tcp_connect`, but a typed one stays.
+        let open = |h: &str| resolve_dial(h, None, Some(&st), true).candidates;
+        assert_eq!(open("studio-mac"), ["100.64.0.10", "studio-mac"]);
+        assert_eq!(open("studio-mac:7500"), ["100.64.0.10:7500", "studio-mac:7500"]);
+        assert_eq!(open("192.168.1.50"), ["192.168.1.50"]);
+        assert!(open("[fd7a:115c:a1e0::10]").iter().all(|a| !crate::net::has_port(a)));
     }
 
     /// Parity with the Mac selftest (`tailscaleResolutionCoverageTests`): an IPv6 Tailscale target
@@ -1230,14 +1237,14 @@ mod tests {
     #[test]
     fn resolution_edges_match_the_mac() {
         let st = parse_status_json(SAMPLE_STATUS).unwrap();
-        let dial = |s: &Status, h: &str| resolve_dial(h, 7420, Some(s), true).candidates;
+        let dial = |s: &Status, h: &str| resolve_dial(h, Some(7420), Some(s), true).candidates;
         assert_eq!(dial(&st, "[fd7a:115c:a1e0::10]:7420"), ["100.64.0.10:7420", "[fd7a:115c:a1e0::10]:7420"]);
         assert_eq!(dial(&st, "fd7a:115c:a1e0::10"), ["100.64.0.10:7420", "[fd7a:115c:a1e0::10]:7420"], "unbracketed, default port");
         assert_eq!(dial(&st, "STUDIO-MAC"), ["100.64.0.10:7420", "STUDIO-MAC:7420"], "names are case-insensitive; the target keeps its spelling");
 
         let mut v6only = st.clone();
         v6only.peers.iter_mut().find(|p| p.id == "nMac1").unwrap().tailscale_ips = vec!["fd7a:115c:a1e0::10".into()];
-        let r = resolve_dial("studio-mac", 7420, Some(&v6only), true);
+        let r = resolve_dial("studio-mac", Some(7420), Some(&v6only), true);
         assert_eq!((r.candidates, r.uses_tailscale_first), (vec!["studio-mac:7420".to_string()], false), "no IPv4 to put first");
 
         for state in [BackendState::Stopped, BackendState::NeedsLogin, BackendState::Starting] {
@@ -1322,9 +1329,9 @@ mod tests {
         let logged_out = Probe::NotRunning { state: BackendState::NeedsLogin, detail: Some("logged out".into()) };
         let err = host_bind_addrs(&logged_out, 7421).unwrap_err();
         assert!(err.contains("logged out"));
-        let report = format_status_report(&logged_out, None, 7420, |_| false);
+        let report = format_status_report(&logged_out, |_| false);
         assert!(report.contains("Logged out (needs login)"));
-        let absent = format_status_report(&Probe::NotInstalled, None, 7420, |_| false);
+        let absent = format_status_report(&Probe::NotInstalled, |_| false);
         assert!(absent.contains("not installed"));
     }
 
@@ -1342,15 +1349,22 @@ mod tests {
         );
         let now = UNIX_EPOCH + Duration::from_secs(crate::connections::parse_rfc3339("2026-12-05T14:00:00Z").unwrap() as u64);
         let rows = peer_rows(&st, &cfg, "", true, now);
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].id, "ts:nMac1");
-        assert!(rows[0].paired && rows[0].supported);
-        assert_eq!(rows[0].address, "studio-mac.tail9876.ts.net (100.64.0.10)");
-        assert_eq!(rows[0].status, "Online · direct · Paired with Studio Mac");
-        assert_eq!(peer_rows(&st, &cfg, "Example.com studio 100.64.0.10", true, now), rows[..1]);
+        let ids: Vec<_> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["ts:nShared", "ts:nLin1", "ts:nMac1", "ts:nMac2", "ts:nMac3"], "every system");
+        assert!(rows[2].paired && rows[2].supported);
+        assert_eq!(rows[2].address, "studio-mac.tail9876.ts.net (100.64.0.10)");
+        assert_eq!(rows[2].status, "Mac · Online · direct · Paired with Studio Mac");
+        assert_eq!(peer_rows(&st, &cfg, "Example.com studio 100.64.0.10", true, now), rows[2..3]);
         assert!(peer_rows(&st, &cfg, "studio 100.64.0.11", true, now).is_empty());
-        assert_eq!(rows[1].status, "Online · relay (sfo) · Not paired");
-        assert_eq!(rows[2].last_used, "2 hours ago");
+        assert_eq!(rows[1].status, "Linux · Online · direct · Not paired");
+        assert_eq!(rows[3].status, "Mac · Online · relay (sfo) · Not paired");
+        assert_eq!(rows[4].last_used, "2 hours ago");
+        let mut other = st.clone();
+        other.peers[0].os = Os::Windows;
+        other.peers[1].os = Os::Ios;
+        let of = |id: &str| peer_rows(&other, &cfg, "", true, now).into_iter().find(|r| r.id == format!("ts:{id}"));
+        assert!(of(&other.peers[0].id).unwrap().status.starts_with("Windows · "));
+        assert!(of(&other.peers[1].id).is_none(), "nothing to control on a phone");
 
         // Managed mode with LAN disabled marks Tailscale peers unsupported!
         let blocked = peer_rows(&st, &cfg, "", false, now);
@@ -1365,7 +1379,7 @@ mod tests {
         cfg.connections[0].favorite = true;
         let other = find_or_save_peer(&mut cfg, "Other port", "studio-mac.tail9876.ts.net:9000").unwrap();
         let rows = picker_rows(&cfg, Some(&st), "", false, UNIX_EPOCH);
-        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.len(), 6);
         assert_eq!(rows[0].id, id);
         assert!(rows[0].favorite && !rows[0].paired);
         assert_eq!(rows[0].name, "Work");
@@ -1386,12 +1400,12 @@ mod tests {
         let fallback = format_this_pc_summary(&Probe::NotInstalled, Some(Ipv4Addr::new(192, 168, 1, 20)), "GAMING-PC", None);
         assert_eq!(fallback, "192.168.1.20 (GAMING-PC)");
 
-        let report = format_status_report(&Probe::Running(Box::new(st)), Some(&Os::MacOS), 7420, |k| k == "studio-mac.tail9876.ts.net:7420");
+        let report = format_status_report(&Probe::Running(Box::new(st)), |k| k == "studio-mac.tail9876.ts.net:7420");
         assert!(report.contains("gaming-pc.tail9876.ts.net (100.64.0.20)"));
-        assert!(report.contains("studio-mac"));
+        assert!(report.contains("studio-mac") && report.contains("server"));
         assert!(report.contains("direct, paired"));
         assert!(report.contains("relay (sfo)"));
-        assert!(format_status_report(&Probe::NotInstalled, None, 7420, |_| false).contains("not installed"));
+        assert!(format_status_report(&Probe::NotInstalled, |_| false).contains("not installed"));
     }
 
     #[test]

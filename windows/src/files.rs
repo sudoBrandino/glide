@@ -3907,7 +3907,7 @@ pub(crate) mod tests {
             "files: cannot mark a file",
             "files: removed a stale",
             "failed: ",
-            "paste: the Mac listed",
+            "paste: the other computer listed",
             "paste: file 0 of clip 1 failed",
             "files: received 1 file",
             "files: the viewer saved 1 file",

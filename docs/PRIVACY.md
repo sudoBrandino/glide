@@ -39,6 +39,7 @@ and there is no broadcast discovery. With `--tailscale-only`, Glide never announ
 | A lookup of that name, and the start of a handshake (one-time keys, not the viewer's name) | the same, and the computer that answers to the name | when a paired computer doesn't answer at its saved private address, or another one does | as above, or remove the computer |
 | The computer's name, port and local addresses, as an announcement (Bonjour/mDNS) | everyone in the local network | while the pairing window is open | close the pairing window |
 | A plain TCP connection attempt, no data | the address you typed | when you press **Test** | don't press Test |
+| The same at the three ports Glide uses (7420, 7421, 7422), to learn which one answers | the address you gave without a port | when you connect to a computer you haven't paired with yet, or press **Test** | give the port, such as `192.168.1.20:7421` |
 
 Every session is encrypted end to end (Noise XX with ChaCha20-Poly1305) between the two computers.
 The computers involved are always ones you name: an address you type, a saved connection (also by the

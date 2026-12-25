@@ -72,7 +72,11 @@ public enum FindAgain {
     /// own failure is reported. After it: its names on the network.
     public static func candidates(_ resolved: [ViewerTarget], target: ViewerTarget, pin: PinnedHostEntry?, skipBefore: Bool) -> (all: [ViewerTarget], saved: Int) {
         var before = skipBefore ? [] : resolved.filter { $0 != target }
-        guard let pin, pin.keyData != nil, applies(target.host) else { return (before + [target], before.count) }
+        guard let pin, pin.keyData != nil else { return (before + [target], before.count) }
+        // It is paired, so its port is known.
+        let target = target.dialed(pin.port)
+        before = before.map { $0.dialed(pin.port) }
+        guard applies(target.host) else { return (before + [target], before.count) }
         if !skipBefore, let f = pin.foundAt.flatMap({ ViewerTarget.parse($0) }), f != target, applies(f.host) { before.append(f) }
         let names = (pin.networkNames ?? []).map { ViewerTarget(host: $0, port: target.port) }
         return (before + [target] + names, before.count)
@@ -97,4 +101,33 @@ public enum FindAgain {
         guard getnameinfo(a.pointee.ai_addr, a.pointee.ai_addrlen, &host, socklen_t(host.count), nil, 0, NI_NAMEREQD) == 0 else { return nil }
         return dnsName(String(cString: host))
     }
+}
+
+/// Which answer counts when an address has no port: those of all three systems are tried at once.
+public struct PortRace: Sendable {
+    /// In the order in which an answer counts: Windows, Linux, Mac. 7420 comes last because a Windows or
+    /// Linux computer's viewer can listen there too, for a Mac that connects to it.
+    public static let ports = [ViewerTarget.defaultPort, ViewerTarget.linuxDefaultPort, ViewerTarget.macDefaultPort]
+    /// How long an answer waits for one that comes before it.
+    public static let grace: TimeInterval = 0.3
+
+    public enum Result: Equatable, Sendable { case wait, found(UInt16), nobody }
+
+    private var waiting = ports
+    private var best: UInt16?
+
+    public init() {}
+
+    /// `port` took the connection, or didn't.
+    public mutating func heard(_ port: UInt16, answers: Bool) -> Result {
+        waiting.removeAll { $0 == port }
+        if answers, Self.rank(port) < best.map(Self.rank) ?? .max { best = port }
+        guard let best else { return waiting.isEmpty ? .nobody : .wait }
+        return waiting.contains { Self.rank($0) < Self.rank(best) } ? .wait : .found(best)
+    }
+
+    /// `grace` after the first answer.
+    public var settled: Result { best.map { .found($0) } ?? .nobody }
+
+    private static func rank(_ port: UInt16) -> Int { ports.firstIndex(of: port) ?? .max }
 }

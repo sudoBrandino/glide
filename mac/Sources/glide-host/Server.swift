@@ -419,7 +419,7 @@ final class Server: @unchecked Sendable {
     static func dialErrorText(_ e: NWError) -> String {
         if case let .posix(code) = e {
             switch code {
-            case .ECONNREFUSED: return "the PC answers, but Glide isn't waiting for this Mac there"
+            case .ECONNREFUSED: return "it answers, but Glide isn't waiting for this Mac there"
             case .ETIMEDOUT, .EHOSTUNREACH, .ENETUNREACH, .EHOSTDOWN: return "no answer (a firewall or the network may block it)"
             default: break
             }

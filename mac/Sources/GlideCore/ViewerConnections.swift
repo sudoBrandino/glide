@@ -9,7 +9,7 @@ import Foundation
 public let viewerConnectionMaxName = 64
 
 /// What the Add / Edit form produces, and what `ViewerConfig.validate` checks. `address` may carry
-/// a port (`HOST:PORT`); `port` is the separate Port field (blank = the platform's default).
+/// a port (`HOST:PORT`); `port` is the separate Port field (blank = found when connecting).
 public struct ConnectionDraft: Equatable, Sendable {
     public var name: String
     public var address: String
@@ -67,7 +67,7 @@ public struct RemovedConnection: Equatable, Sendable {
 public struct ConnectionRow: Equatable, Sendable {
     public var id: String
     public var name: String
-    /// The address as saved, plus the default port when it has none ("192.168.1.20:7421").
+    /// The address as saved.
     public var address: String
     public var group: String
     /// "Paired with GAMING-PC" / "Paired" / "Not paired yet" / "Not supported by this viewer".
@@ -237,7 +237,7 @@ extension ViewerConfig {
             } else {
                 status = "Not paired yet"
             }
-            return ConnectionRow(id: s.id, name: s.name, address: s.target?.display ?? s.address, group: s.group ?? "", status: status,
+            return ConnectionRow(id: s.id, name: s.name, address: s.target?.typed ?? s.address, group: s.group ?? "", status: status,
                                  paired: pin != nil, lastUsed: s.lastConnected.map { ViewerConfig.relativeTime($0, now: now) } ?? "Never",
                                  favorite: s.favorite, supported: supported)
         }

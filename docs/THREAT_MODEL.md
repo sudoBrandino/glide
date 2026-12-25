@@ -178,7 +178,8 @@ Glide is built for a **trusted LAN**. The cryptography doesn't depend on the net
 exposure does: the host listens on all interfaces (TCP 7420 on the Mac, 7421 for the Windows
 host), and its pre-auth defences limit load rather than prevent it. On Tailscale, `--tailscale-only`
 (host.json `tailscale.bindOnly` on the Mac, `tailscaleOnly` on Windows) binds the host to its
-Tailscale address only and listens on nothing while Tailscale is down ([TAILSCALE.md](TAILSCALE.md)). Don't forward the port to the internet. To reach a computer remotely,
+Tailscale address only and listens on nothing while Tailscale is down ([TAILSCALE.md](TAILSCALE.md)). A viewer that is given an address without a port looks for Glide on the three ports it uses;
+once paired, it goes only to the port it paired on, and the key decides there as always. Don't forward the port to the internet. To reach a computer remotely,
 use a VPN (WireGuard, Tailscale and so on) and treat it as part of the LAN, or a [meeting point](#meeting-point).
 
 ## Dial-out mode (host → viewer)

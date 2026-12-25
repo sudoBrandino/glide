@@ -131,7 +131,7 @@ func usage() -> Never {
                                              the answer is about Glide, not the terminal)
            glide-host --set-connect HOST[:PORT] (save the PC's address: the host dials it as well as listening;
                                                 "" forgets it)
-           glide-host --set-listen on|off      (off: nothing listens while a PC address is set; host.json "listen")
+           glide-host --set-listen on|off      (off: nothing listens while an address to connect to is set; host.json "listen")
            glide-host --login-item on|off|unregister|status (start this app at login (the switch above
                       does this too); off also removes install.sh's LaunchAgent, unregister only
                       the app's own login item)
@@ -211,7 +211,7 @@ if args.contains("--tailscale-status") {
         return nil
     }
     if ManagedPolicy(settings: cached, config: mc, appVersion: GlideVersion.version).lanAllowed {
-        print(Tailscale.formatStatusReport(probe: Tailscale.probe(allowUserPaths: true), preferOS: .windows), terminator: "")
+        print(Tailscale.formatStatusReport(probe: Tailscale.probe(allowUserPaths: true)), terminator: "")
     } else {
         print("LAN connections are turned off by policy, and Tailscale connections with them.")
     }
@@ -333,7 +333,7 @@ if let v = takeValue("--set-listen") {  // install.sh: "off" = host.json "listen
     guard v == "on" || v == "off" else { usage() }
     do {
         try HostConfig.update { $0.listen = v == "off" ? false : nil }
-        print(v == "off" ? "saved listen: false (nothing listens while a PC address is set)" : "listening (the default)")
+        print(v == "off" ? "saved listen: false (nothing listens while an address to connect to is set)" : "listening (the default)")
         exit(0)
     } catch {
         FileHandle.standardError.write(Data("error: \(HostConfig.notSavedText(error, what: "the listen setting"))\n".utf8))

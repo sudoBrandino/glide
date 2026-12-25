@@ -163,6 +163,15 @@ func tailscaleTests() throws {
     check(st.rankedPeers(os: .windows, filter: "100.64.0.21").map(\.id) == ["nWin2"], "tailscale: search matches IP")
     check(st.rankedPeers(os: .macOS).map(\.id) == ["nMac2"], "tailscale: OS filter macOS")
 
+    let all = st.computers()
+    check([.windows, .macOS, .linux].allSatisfy { os in all.contains { $0.os == os } } && all.count == 7 && st.computers(includeOffline: false).count == 6
+          && st.computers(filter: "nas").map(\.id) == ["nShared"], "tailscale: every system that Glide can control \(all.map(\.id))")
+    // The same pin as for the address saved without a port, whatever runs there.
+    check(all.allSatisfy { p in
+        let t = p.hostTarget(magicDNSEnabled: true)
+        return t?.portGiven == false && t?.pinKey == SavedConnection(name: "x", address: p.preferredAddress(magicDNSEnabled: true)!).target?.pinKey
+    }, "tailscale: a peer and its saved address are one computer")
+
     // 4. CLI path discovery: system paths only unless user paths are allowed (review M4)
     let app = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
     let env: [String: String] = ["PATH": "/usr/bin:/custom/bin", "GLIDE_TAILSCALE_CLI": "/opt/ts/tailscale"]
@@ -203,6 +212,8 @@ func tailscaleTests() throws {
     func t(_ h: String) -> ViewerTarget { ViewerTarget(host: h, port: 7421) }
     check(dial("gaming-pc") == [t("100.64.0.20"), t("gaming-pc")], "tailscale: bare label of this tailnet: Tailscale IPv4 first, then the label")
     check(dial("gaming-pc.tail9876.ts.net") == [t("100.64.0.20"), t("gaming-pc.tail9876.ts.net")], "tailscale: MagicDNS name: Tailscale IPv4 first")
+    let open = Tailscale.resolveDial(target: ViewerTarget.parse("gaming-pc")!, status: st).candidates
+    check(open.count == 2 && open.allSatisfy { !$0.portGiven }, "tailscale: an open port stays open")
     check(Tailscale.resolveDial(target: t("gaming-pc"), status: st).usesTailscaleFirst, "tailscale: usesTailscaleFirst set")
     check(dial("gaming-pc.local") == [t("gaming-pc.local")], "tailscale: .local target never redirected")
     check(dial("192.168.1.20") == [t("192.168.1.20")] && dial("203.0.113.5") == [t("203.0.113.5")], "tailscale: LAN/NAT address never redirected")
@@ -246,11 +257,10 @@ func tailscaleTests() throws {
     // 9. Status report formatting
     let report = Tailscale.formatStatusReport(
         probe: .running(st),
-        preferOS: .windows,
         pinnedCheck: { $0.host == "gaming-pc.tail9876.ts.net" }
     )
     check(report.contains("studio-mac.tail9876.ts.net (100.64.0.10)"), "tailscale: report contains self MagicDNS + IP")
-    check(report.contains("Windows peers (3 online / 4 total)"), "tailscale: report counts Windows peers")
+    check(report.contains("Computers ("), "tailscale: report lists the computers")
     check(report.contains("direct, paired") && report.contains("relay (ord)"), "tailscale: report shows direct/paired/relay")
     check(Tailscale.formatStatusReport(probe: .notInstalled).contains("not installed"), "tailscale: notInstalled report")
     check(Tailscale.formatStatusReport(probe: .notRunning(state: .needsLogin, detail: nil)).contains("Logged out"), "tailscale: notRunning report")

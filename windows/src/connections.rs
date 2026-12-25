@@ -1,4 +1,4 @@
-//! Saved connections: the Macs this viewer knows, managed in the Connections window (tray /
+//! Saved connections: the computers this viewer knows, managed in the Connections window (tray /
 //! Glide menu → Computers…) and picked with `--connection NAME`.
 //!
 //! Platform independent so the model is unit-tested off Windows; `win::connections` is the UI.
@@ -11,15 +11,28 @@
 //! by the Set up dialog, by hand, or by a viewer that predates this list becomes (or updates) a
 //! saved connection, so the two never drift apart.
 //!
-//! `platform` names what is on the other end. This viewer connects to Glide hosts on Macs
-//! (`PLATFORM_MAC`); other platforms are kept as-is in the file (so a newer viewer's entries survive a
+//! `platform` was meant to name what is on the other end; it is "mac" for every computer saved here,
+//! and what a computer runs is kept with its pin once it has said so (`PinnedHost::system`).
+//! Platforms this viewer doesn't know are kept as-is in the file (so a newer viewer's entries survive a
 //! round trip) but shown as unavailable and never activated.
 
 use crate::config::{pin_target, Config, TargetSpec};
 use serde::{Deserialize, Serialize};
 
-/// A Glide host on a Mac (the only platform this viewer can connect to).
+/// What a new entry's `platform` is: viewers before 1.0 use only entries that say this.
 pub const PLATFORM_MAC: &str = "mac";
+/// The platforms this viewer can connect to (`HostType::id`).
+const PLATFORMS: [&str; 3] = [PLATFORM_MAC, "windows", "linux"];
+
+/// A computer's system (`HostType::id`) in the list.
+pub fn system_name(id: &str) -> Option<&'static str> {
+    match id {
+        "mac" => Some("Mac"),
+        "windows" => Some("Windows"),
+        "linux" => Some("Linux"),
+        _ => None,
+    }
+}
 
 /// Longest name / group accepted (characters).
 pub const MAX_NAME: usize = 64;
@@ -34,7 +47,7 @@ pub struct SavedConnection {
     /// itself, as the host sent it.
     #[serde(deserialize_with = "crate::displays::de_name")]
     pub name: String,
-    /// What the other end is (`PLATFORM_MAC`). Unknown platforms are kept but can't be used here.
+    /// `PLATFORM_MAC`, whatever the other end is (see above). Unknown platforms are kept but can't be used here.
     pub platform: String,
     /// The Mac's address, `HOST[:PORT]`. Empty = no address: wait for the Mac to connect to this
     /// PC (listen only).
@@ -70,7 +83,7 @@ impl Default for SavedConnection {
 
 impl SavedConnection {
     pub fn is_supported(&self) -> bool {
-        self.platform == PLATFORM_MAC
+        PLATFORMS.contains(&self.platform.as_str())
     }
     /// The target this connection resolves to (same rules as `config::resolve_target`).
     pub fn target(&self, listen_port: u16) -> TargetSpec {
@@ -466,6 +479,8 @@ pub struct Row {
     pub online: Option<bool>,
     /// Something is known to wake it with (PROTOCOL.md §12.3).
     pub wakes: bool,
+    /// "Windows", if known and not said in `address`.
+    pub system: Option<&'static str>,
 }
 
 /// Every search word must match the same computer, but words may match different fields.
@@ -513,9 +528,15 @@ pub fn saved_rows(c: &Config, filter: &str, favorites_only: bool, now: std::time
                     None => "Not paired yet".into(),
                 }
             };
+            let system = pin.and_then(|p| system_name(p.system.as_deref()?));
+            let status = match system {
+                Some(system) => format!("{system} · {status}"),
+                None => status,
+            };
             Row {
                 id: s.id.clone(),
                 name: s.name.clone(),
+                system,
                 address: s.address_label(),
                 group: s.group.clone().unwrap_or_default(),
                 status,
@@ -666,7 +687,7 @@ mod tests {
         assert_eq!((c.host.as_deref(), c.accept_incoming), (Some("10.0.0.5"), false));
         assert!(!activate(&mut c, "c2").unwrap());
         assert!(activate(&mut c, "nope").is_err());
-        c.connections.push(SavedConnection { id: "c9".into(), name: "PC".into(), platform: "windows".into(), address: "1.2.3.4".into(), ..Default::default() });
+        c.connections.push(SavedConnection { id: "c9".into(), name: "PC".into(), platform: "other".into(), address: "1.2.3.4".into(), ..Default::default() });
         assert!(activate(&mut c, "c9").is_err());
         assert_eq!(c.active_connection.as_deref(), Some("c2"));
     }
@@ -894,7 +915,7 @@ mod tests {
         add(&mut c, &draft("B", "10.0.0.2")).unwrap();
         add(&mut c, &Draft { favorite: true, ..draft("C", "10.0.0.3") }).unwrap();
         c.connections[1].last_connected = Some("2026-05-01T00:00:00Z".into());
-        c.connections.push(SavedConnection { id: "c9".into(), name: "PC".into(), platform: "windows".into(), ..Default::default() });
+        c.connections.push(SavedConnection { id: "c9".into(), name: "PC".into(), platform: "other".into(), ..Default::default() });
         let q: Vec<_> = quick_list(&c, 10).into_iter().map(|(_, n, _)| n).collect();
         assert_eq!(q, ["C", "B", "A"]);
         assert_eq!(quick_list(&c, 1).len(), 1);
@@ -930,11 +951,28 @@ mod tests {
     }
 
     #[test]
+    fn a_paired_computer_shows_its_system() {
+        let mut c = Config::default();
+        add(&mut c, &draft("Desk", "10.0.0.9")).unwrap();
+        pin(&mut c, "10.0.0.9:7420", "DESK-1");
+        let status = |c: &Config| rows(c, "", SystemTime::now())[0].status.clone();
+        assert_eq!(status(&c), "Paired with DESK-1");
+        let system = |c: &Config| rows(c, "", SystemTime::now())[0].system;
+        assert_eq!(system(&c), None);
+        for (id, name) in [("mac", "Mac"), ("windows", "Windows"), ("linux", "Linux")] {
+            c.pinned_hosts.get_mut("10.0.0.9:7420").unwrap().system = Some(id.into());
+            assert_eq!((status(&c), system(&c)), (format!("{name} · Paired with DESK-1"), Some(name)));
+        }
+        c.pinned_hosts.get_mut("10.0.0.9:7420").unwrap().system = Some("plan9".into());
+        assert_eq!(status(&c), "Paired with DESK-1");
+    }
+
+    #[test]
     fn unknown_platform_round_trips() {
         let mut c = Config::default();
-        c.connections.push(SavedConnection { id: "c1".into(), name: "Gaming PC".into(), platform: "windows".into(), address: "10.0.0.9".into(), ..Default::default() });
+        c.connections.push(SavedConnection { id: "c1".into(), name: "Gaming PC".into(), platform: "other".into(), address: "10.0.0.9".into(), ..Default::default() });
         let back = crate::config::parse(&crate::config::to_json(&c)).config;
-        assert_eq!(back.connections[0].platform, "windows");
+        assert_eq!(back.connections[0].platform, "other");
         assert!(!rows(&back, "", SystemTime::now())[0].supported);
     }
 }

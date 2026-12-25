@@ -108,7 +108,7 @@ final class KeyCapture {
         guard tap == nil else { return }
         guard AXIsProcessTrusted() else {
             viewerLog("Accessibility permission not granted: system shortcuts (⌘Tab, ⌘Space, …) stay with this Mac. "
-                + "Grant it in System Settings → Privacy & Security → Accessibility to send them to the PC.")
+                + "Grant it in System Settings → Privacy & Security → Accessibility to send them to the other computer.")
             return
         }
         let types = [CGEventType.keyDown.rawValue, CGEventType.keyUp.rawValue, CGEventType.flagsChanged.rawValue, systemDefinedEvent]
@@ -125,7 +125,7 @@ final class KeyCapture {
         CGEvent.tapEnable(tap: t, enable: true)
         tap = t
         tapSource = src
-        viewerLog("keyboard event tap installed: system shortcuts go to the PC while the viewer is focused")
+        viewerLog("keyboard event tap installed: system shortcuts go to the other computer while the viewer is focused")
     }
 
     private var isISO: Bool {

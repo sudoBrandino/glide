@@ -293,7 +293,7 @@ final class PairingController: NSObject, @unchecked Sendable {
         guard let p else { return "error no viewer is waiting to pair (open the window with glide-host --pair, then connect the viewer)" }
         let ok = digits.count == 6 && UInt32(digits) == p.code
         answer(ok, via: "typed code", sessionId: p.sessionId)
-        return ok ? "ok confirmed — waiting for the PC to confirm too" : "error code mismatch — pairing declined (the PC may be talking to someone else)"
+        return ok ? "ok confirmed — waiting for the other device to confirm too" : "error code mismatch — pairing declined (the other device may be talking to someone else)"
     }
 
     /// The session ended or the viewer answered no / timed out: withdraw the question.
@@ -333,8 +333,8 @@ final class PairingController: NSObject, @unchecked Sendable {
         a.alertStyle = .warning
         // The viewer chose its own name: it goes in a field of its own, never in the title or the
         // instructions, so it can't pose as an instruction (THREAT_MODEL.md).
-        a.messageText = "A PC at \(address) asks to control this Mac"
-        a.informativeText = "If you started pairing on that PC, continue only if it shows exactly the same code. Confirm on the PC as well.\n\nPC name: \(name)\nViewer key: \(fingerprint)\n\nIf the PC shows a different code or none at all, click Cancel: another device on the network may be trying to pair, or intercepting the connection."
+        a.messageText = "A device at \(address) asks to control this Mac"
+        a.informativeText = "If you started pairing on that device, continue only if it shows exactly the same code. Confirm there as well.\n\nIts name: \(name)\nViewer key: \(fingerprint)\n\nIf it shows a different code or none at all, click Cancel: another device on the network may be trying to pair, or intercepting the connection."
         let label = NSTextField(labelWithString: GlideHandshake.sasText(code))
         label.font = .monospacedDigitSystemFont(ofSize: 36, weight: .semibold)
         label.alignment = .center

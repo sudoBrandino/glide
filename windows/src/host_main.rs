@@ -57,24 +57,25 @@ quit.";
 #[cfg(windows)]
 const USAGE: &str = "usage: Glide.exe --host-agent [options]   (also: glide-host.exe [options])
 
-Lets a Mac running Glide see and control this PC. The Glide app runs this for you while
+Lets another computer running Glide see and control this PC. The Glide app runs this for you while
 Settings → This computer → \"Allow this computer to be controlled\" is on.
 
   --port N          TCP port to listen on (default 7421; host.json \"port\")
   --bind ADDR       address to listen on (default all: 0.0.0.0 and [::]; host.json \"bind\")
   --tailscale-only  listen only on this PC's Tailscale IP(s) (host.json \"tailscaleOnly\")
   --no-tailscale    disable Tailscale-first status/display preference for this run
-  --tailscale-status print local Tailscale status and discovered Mac peers, then exit
-  --firewall-status print whether Windows Firewall lets a Mac reach this exe on its port
+  --tailscale-status print local Tailscale status and the computers found there, then exit
+  --firewall-status print whether Windows Firewall lets others reach this exe on its port
                     (allow=N block=N public=0|1 custom=0|1 and a summary), then exit
   --setup           ignored (Settings → This computer in the Glide app)
   --pair            open the pairing window for 2 minutes at start (also: type `pair`)
-  --name NAME       name shown on the Mac (default: the computer name; host.json \"name\")
+  --name NAME       name shown on the other computer (default: this one's; host.json \"name\")
   --bitrate KBPS    fixed video bitrate (default: automatic, ~30 Mbps at 1440p)
   --test-mode       handshake and ServerHello only: no screen capture, no input (diagnostics)
-  --allow-elevated  run even as administrator (paired Macs could then control elevated windows)
-  --paired          list paired Macs and exit
-  --unpair NAME|KEY remove a paired Mac (by name or 64-hex key) and exit
+  --allow-elevated  run even as administrator (paired computers could then control elevated
+                    windows)
+  --paired          list paired computers and exit
+  --unpair NAME|KEY remove a paired computer (by name or 64-hex key) and exit
   --identity        print this PC's key fingerprint and exit
   --version         print the version and exit
 
@@ -538,7 +539,7 @@ fn default_name() -> String {
 
 fn print_paired(list: &[crate::host::trust::PairedViewer]) {
     if list.is_empty() {
-        println!("{}", if cfg!(target_os = "linux") { "No paired computers. Pair one with: glide host pair" } else { "No paired Macs. Run `glide-host --pair` and connect from the Mac." });
+        println!("{}", if cfg!(target_os = "linux") { "No paired computers. Pair one with: glide host pair" } else { "No paired computers. Run `glide-host --pair` and connect from the other computer." });
     }
     for v in list {
         println!("{}  {}  paired {}  key {}", v.name, v.fingerprint(), v.paired, v.key);
@@ -564,7 +565,7 @@ impl Drop for SlotLease {
 }
 
 #[cfg(windows)]
-const ELEVATED_REFUSAL: &str = "the host agent was started as administrator (\"Run as administrator\", or a scheduled task set to \"Run with highest privileges\") and did not start. Running elevated would let paired Macs control administrator windows. Start Glide as a normal user, or add --allow-elevated to accept that.";
+const ELEVATED_REFUSAL: &str = "the host agent was started as administrator (\"Run as administrator\", or a scheduled task set to \"Run with highest privileges\") and did not start. Running elevated would let paired computers control administrator windows. Start Glide as a normal user, or add --allow-elevated to accept that.";
 
 /// Started with "Run as administrator" while UAC is on (a full token with a linked limited one).
 /// With UAC off every process is elevated and there is no UIPI boundary to lose, so that case is
@@ -759,7 +760,7 @@ fn start_link(late: Arc<std::sync::OnceLock<Late>>, updates: Arc<HostUpdates>, p
         open_pairing: Box::new(move || {
             if let Some(l) = l1.get() {
                 if l.ctx.local_pairing_allowed() && l.ctx.open_pairing(PAIRING_WINDOW) {
-                    log("pairing window open for 2 minutes (Pair a new device…): connect from the Mac now");
+                    log("pairing window open for 2 minutes (Pair a new device…): connect from the other computer now");
                 }
             }
         }),
@@ -858,7 +859,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         let probe = crate::tailscale::probe_for_cli();
         print!(
             "{}",
-            crate::tailscale::format_status_report(&probe, Some(&crate::tailscale::Os::MacOS), DEFAULT_PORT, |_| false)
+            crate::tailscale::format_status_report(&probe, |_| false)
         );
         return ExitCode::SUCCESS;
     }
@@ -910,7 +911,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             eprintln!("glide-host: {ELEVATED_REFUSAL}");
             return ExitCode::from(crate::ipc::AGENT_ELEVATED);
         }
-        log("warning: running as administrator (--allow-elevated): paired Macs can control elevated windows");
+        log("warning: running as administrator (--allow-elevated): paired computers can control elevated windows");
     }
     #[cfg(windows)]
     if !args.identity && control_forced_off() {
@@ -1306,7 +1307,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
                 ));
                 let lan_ip = if tailscale_only { None } else { crate::setup::local_ipv4_toward(None) };
                 let summary = crate::tailscale::format_this_pc_summary(&ts_probe, lan_ip, &host_name, Some(port));
-                log(&format!("connect from {}: {summary}", if cfg!(target_os = "linux") { "the other computer" } else { "your Mac" }));
+                log(&format!("connect from the other computer: {summary}"));
             }
             Err(e) if tailscale_only => lan.note_err(format!("{e}; retrying every minute")),
             Err(e) => {
@@ -1320,7 +1321,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             log(&if cfg!(target_os = "linux") {
                 "no paired computer yet: run `glide host pair` in a terminal, then connect from the other computer".into()
             } else {
-                format!("no paired Mac yet: choose Pair New Mac… in the tray menu{typed} (or start with --pair), then connect from the Mac")
+                format!("no paired computer yet: choose Pair a new device… in the tray menu{typed} (or start with --pair), then connect from the other computer")
             });
         }
     } else {
@@ -1375,7 +1376,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             "" => {}
             "pair" => {
                 if ctx.open_pairing(PAIRING_WINDOW) {
-                    log("pairing window open for 2 minutes: connect from the Mac now");
+                    log("pairing window open for 2 minutes: connect from the other computer now");
                 }
             }
             "stop" => ctx.close_pairing(),
@@ -1407,12 +1408,12 @@ pub fn main(argv: Vec<String>) -> ExitCode {
                 let probe = crate::tailscale::probe_for_cli();
                 print!(
                     "{}",
-                    crate::tailscale::format_status_report(&probe, Some(&crate::tailscale::Os::MacOS), DEFAULT_PORT, |_| false)
+                    crate::tailscale::format_status_report(&probe, |_| false)
                 );
             }
             "paired" => print_paired(&ctx.trust.list()),
             x if x.starts_with("unpair ") => match ctx.trust.remove(line.trim()[7..].trim()) {
-                Ok(r) if r.is_empty() => eprintln!("no paired Mac by that name or key"),
+                Ok(r) if r.is_empty() => eprintln!("no paired computer by that name or key"),
                 Ok(r) => r.iter().for_each(|v| log(&format!("unpaired {} ({})", v.name, v.fingerprint()))),
                 Err(e) => eprintln!("{e}"),
             },

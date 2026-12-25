@@ -534,7 +534,7 @@ final class Session: @unchecked Sendable {
         case .declinedByViewer:
             log("session \(id): pairing declined on the viewer")
             pc.window.release(id, paired: false)
-            pc.finished(sessionId: id, result: "failed declined on the PC")
+            pc.finished(sessionId: id, result: "failed declined on the other device")
             end()
         }
     }
