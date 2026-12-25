@@ -358,6 +358,28 @@ What changed because of it:
   Sharp mode keeps the native size and rate.
   `GLIDE_ADAPTIVE_WIDTH=0` turns it off.
 
+### H.264 on the processor
+
+A Mac without a video encoder in its graphics hardware, such as a virtual one, encodes H.264 on the
+processor. That encoder keeps pictures back: the first one came out after 10 went in on GitHub's virtual
+Intel Mac, and after 14 on an M3 Pro, whatever VideoToolbox setting we tried (`glide-host --encode-bench
+--held`). It refuses `MaxFrameDelayCount`, and low-latency rate control doesn't exist there. Only the
+Baseline profile keeps none. So Glide asks for each picture right away (`VTCompressionSessionCompleteFrames`),
+on a queue of its own and one at a time; then the first one comes out after 1.
+
+Time per picture, p50, on an M3 Pro's processor, full-screen text scrolling at 60 fps:
+
+| Size | High (used) | Baseline | Pictures a second with High |
+|---|---|---|---|
+| 1280×720 | 5.2 ms | 4.6 ms | 60 |
+| 1920×1080 | 15.5 ms | 10.8 ms | 60 |
+| 2560×1440 | 17.7 ms | | 50 |
+| 3840×2160 | 47.2 ms | | 19 |
+
+Baseline's pictures were about 23% larger at 1920×1080. There the capture is at most 1920 px wide; if that is
+still too much, it goes to 30 fps, then to 1280 px. An Intel Mac's processor is slower, and none was measured:
+`glide-host --encode-bench 2 --matrix --h264 --processor --sizes 1920x1080,1280x720 --inflight 1 --ll off` does it.
+
 ### Backlog after a display change
 
 A live session (4K fast mode, link around 20 Mbps) logged `net 3920 ms` after a monitor left the

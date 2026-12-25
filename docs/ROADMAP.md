@@ -21,6 +21,7 @@
 | Finder copy → Ctrl+V in Explorer (contents sent on paste) | done (§6.7) |
 | Multiple Mac displays: display picker (viewer menu, Ctrl+Alt+Shift+←/→, Mac menu bar), hot-plug fallback, remembered choice | done (§3.5) |
 | Native input: smooth touchpad scrolling, relative mouse for games/3D, lock-key sync, media keys | done (§3.6) |
+| Game controllers, touch and pen as what they are (controllers not yet on a Mac being controlled) | built, not yet tried with real devices (§3.10, §11, [design](design/CONTROLLERS.md)) |
 | Viewer UX | in progress |
 | Host UX: menu-bar item, automatic display mode, auth-gated session replacement | done |
 | Security v2: Noise XX, key pinning, pairing with a code confirmed on both screens | done (PROTOCOL.md §1–2) |
@@ -121,6 +122,8 @@ Next:
   ([DISPLAY_MANAGEMENT.md](DISPLAY_MANAGEMENT.md), [VIRTUAL_DISPLAY.md](VIRTUAL_DISPLAY.md)). The
   self-test passes on real hardware (macOS 27.3). It still needs a live session (lid close and
   open, restore and reconnect) before it can be marked done.
+- [ ] **A screen that fits the viewer on PCs and Hyprland**: built, with its own tests; still to be checked on a
+  real PC. GNOME, KDE and a PC without a monitor follow ([design](design/FITTED_SCREEN.md))
 - [x] **UDP video transport**, because TCP head-of-line blocking hurts on loss: NACK, pacing and rate
   control shipped in 0.9; FEC may follow. [Design](design/UDP_VIDEO.md), PROTOCOL.md §9
 - [x] Multi-monitor support and a display picker (PROTOCOL.md §3.5; one display at a time, no spanning)

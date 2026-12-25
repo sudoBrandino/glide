@@ -46,6 +46,7 @@
   --latency-test mode can check its instrumentation against ground truth.
 - Input extensions (§3.6, client caps bit 12): sends InputCaps (0x44) and logs Scroll (0x17),
   MouseDelta (0x18) and KeyExtra (0x19). --input-vectors writes docs/input-vectors.json.
+- Touch, pen (§3.10) and game controllers (§11): announced to viewers that ask, logged (glide_pads.py).
 - Security keys (§7, caps bit 17): codec and policy reference only (the mock never offers SkCaps);
   --sk-vectors writes docs/sk-vectors.json and --selftest checks it.
 - USB redirection (§8, caps bit 18; the Windows viewer and the Mac host implement it): codec and USB/IP stream-check reference only
@@ -90,6 +91,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import glide_noise as gn  # noqa: E402
 import glide_udp as gu  # noqa: E402
+import glide_pads as gpads  # noqa: E402
 T0 = time.monotonic_ns()
 
 
@@ -473,6 +475,7 @@ def selftest():
     file_selftest(check)
     display_selftest(check)
     input_selftest(check)
+    gpads.selftest(check)
     sk_selftest(check)
     usb_selftest(check)
     udp_selftest(check)
@@ -603,7 +606,7 @@ FILE_COMPONENT_MAX = 200
 HOST_ID_BIT = 0x80000000
 # status / reason codes (FileAnswer, FileCancel, FilePullResult)
 ST_OK, ST_DECLINED, ST_TOO_LARGE, ST_BAD_NAME, ST_BUSY, ST_NO_SPACE, ST_IO, ST_CANCELLED, ST_VERIFY, \
-    ST_PROTOCOL, ST_SOURCE_CHANGED, ST_NOTHING = range(12)
+    ST_PROTOCOL, ST_SOURCE_CHANGED, ST_NOTHING, ST_LATER, ST_NO_ACCESS = range(14)
 FORMAT_CHARS = set([0x061C, 0xFEFF] + list(range(0x200B, 0x2010)) + list(range(0x202A, 0x202F)) +
                    list(range(0x2060, 0x2065)) + list(range(0x2066, 0x206A)))
 RESERVED = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {f"{p}{d}" for p in ("COM", "LPT")
@@ -741,6 +744,62 @@ def file_clip_fetch(fetch, clip, first):
     return bytes([0x7D]) + struct.pack("<III", fetch, clip, first)
 
 
+def file_resume(tid, offer_sha, index, offset):
+    return bytes([0x7E]) + struct.pack("<I", tid) + offer_sha + struct.pack("<IQ", index, offset)
+
+
+def file_resume_at(tid, status, detail="", index=0, offset=0):
+    return bytes([0x7F]) + struct.pack("<IB", tid, status) + _fstr(detail) + struct.pack("<IQ", index, offset)
+
+
+def folder_open(request, folder, flags=0):
+    return bytes([0xF0]) + struct.pack("<IIB", request, folder, flags)
+
+
+def folder_listing(request, status, detail, more, entries):
+    """entries: (id, kind, size, mtime_ms, name)."""
+    out = bytes([0xF1]) + struct.pack("<IB", request, status) + _fstr(detail) + struct.pack("<BH", more, len(entries))
+    return out + b"".join(struct.pack("<IBQq", i, k, s, t) + _fstr(n) for i, k, s, t, n in entries)
+
+
+def files_get(request, ids):
+    return bytes([0xF2]) + struct.pack("<IH", request, len(ids)) + b"".join(struct.pack("<I", i) for i in ids)
+
+
+def files_result(request, status, detail="", ident=0):
+    return bytes([0xF3]) + struct.pack("<IB", request, status) + _fstr(detail) + struct.pack("<I", ident)
+
+
+def files_put(request, folder, transfer):
+    return bytes([0xF4]) + struct.pack("<III", request, folder, transfer)
+
+
+def folder_new(request, folder, name):
+    return bytes([0xF5]) + struct.pack("<II", request, folder) + _fstr(name)
+
+
+def files_hello(version, flags, name):
+    return bytes([0xF6]) + struct.pack("<HI", version, flags) + _fstr(name)
+
+
+def folder_vectors():
+    """Looking through files (§15), in the same file as the transfers."""
+    return [
+        ("FolderOpenStart", folder_open(1, 0)),
+        ("FolderOpenHidden", folder_open(2, 17, 1)),
+        ("FolderListing", folder_listing(2, ST_OK, "", 1, [
+            (18, 0, 0, 1700000000123, "Photos"), (19, 1, 5, -1, "a \u00fc.txt"), (20, 2, 0, 0, "l"), (21, 3, 9, 0, "m"),
+            (22, 4, 0, 0, "pipe"), (23, 5, 0, 0, "Documents")])),
+        ("FolderListingRefused", folder_listing(3, ST_NO_ACCESS, "no access", 0, [])),
+        ("FilesGet", files_get(4, [18, 19])),
+        ("FilesResult", files_result(4, ST_OK, "", 0x80000002)),
+        ("FilesResultRefused", files_result(0, 1, "off")),
+        ("FilesPut", files_put(5, 18, 3)),
+        ("FolderNew", folder_new(6, 18, "New folder")),
+        ("FilesHello", files_hello(2, 0, "PC")),
+    ]
+
+
 def file_decode(m):
     """File message (type byte included) -> (name, dict). Raises ValueError/struct.error on bad input."""
     t, b = m[0], m[1:]
@@ -807,6 +866,16 @@ def file_decode(m):
     if t == 0x7D:
         fetch, clip, first = struct.unpack("<III", b)
         return "clip_fetch", dict(id=fetch, clip=clip, first=first)
+    if t == 0x7E:
+        if len(b) != 48:
+            raise ValueError("bad FileResume length")
+        index, offset = struct.unpack_from("<IQ", b, 36)
+        return "resume", dict(id=struct.unpack_from("<I", b)[0], offer=b[4:36], index=index, offset=offset)
+    if t == 0x7F:
+        tid, st = struct.unpack_from("<IB", b)
+        detail, p = rstr(5)
+        index, offset = struct.unpack_from("<IQ", b, p)
+        return "resume_at", dict(id=tid, status=st, detail=detail, index=index, offset=offset)
     raise ValueError(f"not a file message: {t:#x}")
 
 
@@ -832,6 +901,9 @@ def file_vectors():
         ("FileClipListing", file_clip_listing(7, ST_OK, "skipped 1 link", [("Photos/a.jpg", 5, 1700000000123), ("b.txt", 0, -1)])),
         ("FileClipListingFailed", file_clip_listing(7, ST_NOTHING, "gone")),
         ("FileClipFetch", file_clip_fetch(0xC0000001, 7, 1)),
+        ("FileResume", file_resume(0x80000001, sha_hello, 1, 262144)),
+        ("FileResumeAt", file_resume_at(0x80000001, ST_OK, "", 1, 262144)),
+        ("FileResumeAtLater", file_resume_at(1, ST_LATER, "locked")),
     ]
 
 
@@ -914,7 +986,7 @@ def file_vectors_json():
     return ("{\n" + ' "comment": ' + j("Generated by tools/mock_host.py --file-vectors; checked by glide-selftest, "
                                           "cargo test and mock_host.py --selftest (docs/PROTOCOL.md §6). "
                                           "paths: out = sanitized components, null = refused.") + ",\n"
-            ' "messages": [\n' + rows({"name": n, "hex": b.hex()} for n, b in file_vectors()) + "\n ],\n"
+            ' "messages": [\n' + rows({"name": n, "hex": b.hex()} for n, b in file_vectors() + folder_vectors()) + "\n ],\n"
             ' "paths": [\n' + rows({"in": i, "out": o} for i, o in PATH_VECTORS) + "\n ],\n"
             ' "suffix": [\n' + rows({"name": n, "n": k, "dir": d, "out": o} for n, k, d, o in SUFFIX_VECTORS) + "\n ]\n}\n")
 
@@ -1052,6 +1124,37 @@ def display_vectors():
     ]
 
 
+def view_size(w, h, screen=None):
+    b = struct.pack("<BHH", 0x15, w, h)
+    return b if screen is None else b + struct.pack("<HHH", *screen)
+
+
+def view_size_decode(b):
+    """(view_w, view_h, screen) of a ViewSize; screen = (w, h, scale) with 0 for unknown, or None."""
+    if len(b) < 5 or 5 < len(b) < 11:
+        raise ValueError("ViewSize has 4 or 10 bytes")
+    w, h = struct.unpack_from("<HH", b, 1)
+    if len(b) == 5:
+        return w, h, None
+    sw, sh, scale = struct.unpack_from("<HHH", b, 5)
+    if not (320 <= sw <= 16384 and 200 <= sh <= 16384):
+        sw = sh = 0
+    return w, h, (sw, sh, scale if 50 <= scale <= 500 else 0)
+
+
+# (name, message) of ViewSize, §3.3.
+VIEW_SIZES = [
+    ("old", view_size(1600, 900)),
+    ("retina", view_size(1600, 900, (3024, 1964, 200))),
+    ("scale unknown", view_size(2560, 1440, (2560, 1440, 0))),
+    ("screen unknown", view_size(1280, 720, (0, 0, 125))),
+    ("out of limits", view_size(1280, 720, (319, 1080, 501))),
+    ("at the limits", view_size(1280, 720, (320, 16384, 500))),
+    ("bytes after it", view_size(1600, 900, (1920, 1080, 100)) + b"\x01\x02"),
+]
+VIEW_SIZES_BAD = [view_size(1600, 900, (1920, 1080, 100))[:n] for n in (1, 4, 6, 7, 10)]
+
+
 def ident(d, **kw):
     w = {k: d[k] for k in ("id", "vendor", "model", "serial", "name")}
     w.update(kw)
@@ -1082,9 +1185,11 @@ def display_vectors_json():
     j = lambda v: json.dumps(v, ensure_ascii=True)
     rows = lambda items: ",\n".join("  " + j(x) for x in items)
     return ("{\n" + ' "comment": ' + j("Generated by tools/mock_host.py --display-vectors; checked by glide-selftest, "
-                                          "cargo test and mock_host.py --selftest (docs/PROTOCOL.md §3.5, §3.7, §3.8). "
+                                          "cargo test and mock_host.py --selftest (docs/PROTOCOL.md §3.3, §3.5, §3.7, §3.8). "
                                           "match: remembered identity -> expected id (null = no match) in match_list.") + ",\n"
             ' "messages": [\n' + rows({"name": n, "hex": b.hex()} for n, b in display_vectors()) + "\n ],\n"
+            ' "view_sizes": [\n' + rows({"name": n, "hex": b.hex(), "view": view_size_decode(b)[:2], "screen": view_size_decode(b)[2]} for n, b in VIEW_SIZES) + "\n ],\n"
+            ' "view_sizes_malformed": ' + j([b.hex() for b in VIEW_SIZES_BAD]) + ",\n"
             ' "match_list": [\n' + rows(MATCH_LIST) + "\n ],\n"
             ' "match": [\n' + rows({"what": w, "want": i, "expect": e} for w, i, e in MATCH_VECTORS) + "\n ]\n}\n")
 
@@ -1105,6 +1210,10 @@ def display_selftest(check):
               "type": lambda: host_type(f["type"])}[kind]()
         check(re == b, f"{name} decode/encode roundtrip")
         check(all(_raises(lambda n=n: display_decode(b[:n])) for n in range(1, len(b))), f"{name} truncation rejected")
+    for name, b in VIEW_SIZES:
+        w, h, screen = view_size_decode(b)
+        check(view_size_decode(view_size(w, h, screen)) == (w, h, screen), f"ViewSize {name} roundtrip")
+    check(all(_raises(lambda b=b: view_size_decode(b)) for b in VIEW_SIZES_BAD), "ViewSize of another length rejected")
     bad = [(w, display_match(i, MATCH_LIST), e) for w, i, e in MATCH_VECTORS if display_match(i, MATCH_LIST) != e]
     for w, got, e in bad:
         print(f"    match {w!r}: got {got}, want {e}")
@@ -1161,6 +1270,8 @@ def file_selftest(check):
             "clip_list": lambda: file_clip_list(f["clip"]),
             "clip_listing": lambda: file_clip_listing(f["clip"], f["status"], f["detail"], f["files"]),
             "clip_fetch": lambda: file_clip_fetch(f["id"], f["clip"], f["first"]),
+            "resume": lambda: file_resume(f["id"], f["offer"], f["index"], f["offset"]),
+            "resume_at": lambda: file_resume_at(f["id"], f["status"], f["detail"], f["index"], f["offset"]),
         }[kind]()
         check(re == b, f"{name} decode/encode roundtrip")
     bad = 0
@@ -3734,8 +3845,12 @@ class Session:
                 if self.args.file_evil:
                     threading.Thread(target=self.file_evil, daemon=True).start()
             if caps & CAP_INPUT_EXT:
-                self.send_msg(input_caps(INPUT_CAPS_SCROLL | INPUT_CAPS_RELATIVE | INPUT_CAPS_LOCKS | INPUT_CAPS_CONSUMER))
+                pointers = gpads.INPUT_CAPS_TOUCH | gpads.INPUT_CAPS_PEN if caps & gpads.CAP_POINTER_INPUT else 0
+                self.send_msg(input_caps(INPUT_CAPS_SCROLL | INPUT_CAPS_RELATIVE | INPUT_CAPS_LOCKS | INPUT_CAPS_CONSUMER | pointers))
                 log(f"{self.addr}: input extensions negotiated (sent InputCaps)")
+            if caps & gpads.CAP_GAMEPADS:
+                self.send_msg(gpads.pad_caps(gpads.PADS_OK, 4, gpads.PAD_RUMBLE))
+                log(f"{self.addr}: game controllers negotiated (sent PadCaps)")
             # DisplayInfo (§3.3): pretend the Mac runs 1920x1080 Retina under "automatic".
             self.display_pref = 0
             self.send_display_info()
@@ -4556,9 +4671,15 @@ class Session:
                     log(f"{self.addr}: ConsumerKey usage=0x{f['usage']:02X} {'down' if f['down'] else 'up'}")
                 else:
                     log(f"{self.addr}: KeyExtra kind {f['kind']} (unknown, ignored)")
+            elif t in (gpads.TOUCH, gpads.PEN) or 0xD8 <= t <= 0xDF:
+                self.on_pad(m)
             elif t == 0x15:
-                vw, vh = struct.unpack("<HH", m[1:5])
-                log(f"{self.addr}: ViewSize {vw}x{vh}")
+                try:
+                    vw, vh, screen = view_size_decode(m)
+                except (ValueError, struct.error) as e:
+                    log(f"{self.addr}: bad ViewSize: {e}")
+                    continue
+                log(f"{self.addr}: ViewSize {vw}x{vh}" + (f", screen {screen[0]}x{screen[1]} at {screen[2]} %" if screen else ""))
             elif t == 0x16:
                 names16 = ["automatic", "crisp", "smooth", "retina", "manual"]
                 log(f"{self.addr}: SetDisplayPreference {names16[m[1]] if m[1] < 5 else m[1]}")
@@ -4609,6 +4730,21 @@ class Session:
                     log(f"{self.addr}: {e}")
             else:
                 log(f"{self.addr}: {names.get(t, hex(t))} {m[1:].hex()}")
+
+    def on_pad(self, m):
+        """Touch, Pen (§3.10) and game controllers (§11): logged; south shakes the controller."""
+        try:
+            kind, f = gpads.decode(m)
+        except ValueError as e:
+            log(f"{self.addr}: malformed message {m[0]:#x} dropped: {e}")
+            return
+        if kind == "attach":
+            self.send_msg(gpads.pad_result(f["pad"], 0 if f["pad"] < 4 else 1))
+        elif kind == "state":
+            on = f["held"] & gpads.buttons("south")
+            self.send_msg(gpads.pad_rumble(f["pad"], 65535 if on else 0, 0))
+        if not self.args.quiet_input:
+            log(f"{self.addr}: {kind} {f}")
 
 
 def main():

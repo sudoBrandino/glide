@@ -6,7 +6,7 @@ use crate::away::link::Link;
 use crate::away::settings::{self as away, Away, News};
 use crate::host::trust::{config_dir, HostConfig, CONFIG_FILE};
 use crate::host_main::typed_answer;
-use crate::ipc::{AgentStatus, Msg, Role, VERSION};
+use crate::ipc::{AgentStatus, HostSession, Msg, Role, VERSION};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
@@ -21,12 +21,14 @@ pub const USAGE: &str = "usage: glide host [status]
        glide host paired
        glide host unpair NAME|KEY
        glide host anywhere [LINK | off]
+       glide host files on | off
 
-  on      let paired computers see and control this one, now and whenever you log in
-  off     stop that; nothing listens any more
-  pair    pair another computer: confirm it here with the 6-digit code it shows
-  paired  list the paired computers
-  anywhere  reach paired computers away from home too, through the Glide server with this link";
+  on        let paired computers see and control this one, now and whenever you log in
+  off       stop that; nothing listens any more
+  pair      pair another computer: confirm it here with the 6-digit code it shows
+  paired    list the paired computers
+  anywhere  reach paired computers away from home too, through the Glide server with this link
+  files     whether paired computers can look through the folders here and copy files";
 
 /// `println!` that doesn't mind when nobody reads on (`glide host | head -1`).
 macro_rules! say {
@@ -47,6 +49,7 @@ pub fn main(args: &[String]) -> ExitCode {
         ["anywhere"] => anywhere(),
         ["anywhere", "off"] => anywhere_off(),
         ["anywhere", link] => anywhere_through(link),
+        ["files", on @ ("on" | "off")] => files(on == "on"),
         ["--help" | "-h"] => {
             say!("{USAGE}");
             Ok(())
@@ -142,6 +145,12 @@ fn off() -> Result<(), String> {
     Ok(())
 }
 
+fn files(on: bool) -> Result<(), String> {
+    crate::host::trust::set_files_shown(&config_dir().ok_or("$HOME is not set")?.join(CONFIG_FILE), on)?;
+    say!("{}", if on { "Paired computers can look through the folders here and copy files both ways." } else { "Paired computers can't look through the folders here any more." });
+    Ok(())
+}
+
 fn status() -> Result<(), String> {
     let (on, service) = (is_on(), is_running());
     let by_hand = !service && runs_by_hand(config_dir().as_deref())?;
@@ -163,7 +172,10 @@ fn status() -> Result<(), String> {
             if let Some(a) = &s.away {
                 say!("{}", a.text);
             }
-            if s.host_session != crate::ipc::HostSession::None {
+            for f in &s.files_open {
+                say!("{} is looking at files here.", f.name);
+            }
+            if !matches!(s.host_session, HostSession::None | HostSession::Files) {
                 say!("Somebody is connected right now.");
             }
         }
@@ -280,6 +292,7 @@ fn ufw_command(port: u16) -> String {
     )
 }
 
+#[allow(clippy::large_enum_variant)] // a handful in the whole run of a command
 enum Event {
     Agent(Arc<Conn>),
     Msg(Msg),

@@ -14,6 +14,7 @@ func runEncodeBench(seconds: Double) -> Never {
     // `--matrix`: per-size latency (LatencyBench.swift). Read here so main.swift stays untouched.
     let argv = CommandLine.arguments
     if argv.contains("--matrix") { runLatencyMatrix(seconds: seconds, args: argv) }
+    if argv.contains("--held") { runHeldPictures() }
     if argv.contains("--send-sim") { runSendSim(seconds: seconds, args: argv) }
     let w = 2560, h = 1440, fps = 60
     // A tall page of text, rendered once (BGRA), scrolled through per frame.

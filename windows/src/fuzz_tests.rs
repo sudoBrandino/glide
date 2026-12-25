@@ -249,8 +249,9 @@ fn tiny_png() -> Vec<u8> {
 /// One of every message either side sends, plus the reference encodings of PROTOCOL.md.
 fn message_corpus() -> Vec<Vec<u8>> {
     let mut v = transcripts().records;
-    for doc in [include_str!("../../docs/file-transfer-vectors.json"), include_str!("../../docs/display-vectors.json"), include_str!("../../docs/sk-vectors.json"), include_str!("../../docs/usb-vectors.json")] {
-        for m in json(doc)["messages"].as_array().unwrap() {
+    for doc in [include_str!("../../docs/file-transfer-vectors.json"), include_str!("../../docs/display-vectors.json"), include_str!("../../docs/sk-vectors.json"), include_str!("../../docs/usb-vectors.json"), include_str!("../../docs/pad-vectors.json")] {
+        let doc = json(doc);
+        for m in doc["messages"].as_array().into_iter().chain(doc["view_sizes"].as_array()).flatten() {
             v.push(unhex(m["hex"].as_str().unwrap()));
         }
     }

@@ -25,11 +25,6 @@ T="$(mktemp -d)"
 
 fails=0
 check() { local what="$1"; shift; if "$@"; then echo "ok   $what"; else echo "FAIL $what"; fails=$((fails + 1)); fi; }
-# install.sh declines Intel Macs with --yes, and pull requests are tested on one.
-mkdir "$T/bin"
-printf '#!/bin/bash\n[[ "$*" == "-n hw.optional.arm64" ]] && { echo 1; exit; }\nexec /usr/sbin/sysctl "$@"\n' > "$T/bin/sysctl"
-chmod +x "$T/bin/sysctl"
-export PATH="$T/bin:$PATH"
 
 # What macOS says about a plist: 0 off (without the user), 1 on, 2 turned off by the user, 3 unknown.
 cat > "$T/legacy.swift" <<'SWIFT'

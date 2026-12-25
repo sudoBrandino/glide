@@ -60,6 +60,15 @@ pub fn run(a: Authed, opts: &SessionOpts, stop: Arc<AtomicBool>) {
     crate::host::session::run(&Windows::new(), a, opts, stop);
 }
 
+/// A connection that is only for files.
+pub fn run_files(a: Authed, opts: &SessionOpts, stop: Arc<AtomicBool>) {
+    // SAFETY: no arguments that could be wrong. An error means that it is done already.
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+    }
+    crate::host::session::run_files(&Windows::new(), a, opts, stop);
+}
+
 /// One session on this PC.
 struct Windows {
     pointer: Arc<CursorShared>,
@@ -88,6 +97,10 @@ impl Platform for Windows {
 
     fn displays(&self) -> Option<Vec<MacDisplay>> {
         Some(self.displays.borrow_mut().list())
+    }
+
+    fn device(&self, display: Option<u32>) -> Option<String> {
+        self.displays.borrow().device(display?)
     }
 
     fn output(&self) -> Result<OutputInfo, String> {
@@ -126,6 +139,10 @@ impl Platform for Windows {
 
     fn files(&self) -> Option<Arc<dyn crate::host::files::FileDesk>> {
         Some(Arc::new(super::files::Desk))
+    }
+
+    fn pads(&self) -> Option<Arc<dyn crate::host::pads::PadDesk>> {
+        Some(Arc::new(super::pads::Bus))
     }
 
     fn sound(&self, out: crate::host::audio::AudioOut) -> Result<Option<super::sound::Sound>, String> {

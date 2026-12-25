@@ -4,6 +4,8 @@
 #[cfg(feature = "linux-desktop")]
 pub mod decode;
 pub mod host_command;
+pub mod notify;
+pub mod promised;
 pub mod socket;
 #[cfg(feature = "linux-desktop")]
 pub mod viewer;

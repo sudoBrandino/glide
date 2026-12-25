@@ -3,10 +3,10 @@
 
 mod ask;
 mod bar;
+mod contacts;
 mod files;
 mod keys;
 mod menu;
-mod pace;
 mod pane;
 mod picture;
 mod sound;
@@ -19,13 +19,14 @@ use crate::hotkeys::Action;
 use crate::files::Notice;
 use crate::hud;
 use crate::host::clipboard::ClipSync;
-use crate::host::linux::{clipboard::Clipboard, wl::Wake};
+use crate::host::linux::{clipboard::Clipboard, seat, wl::Wake};
 use crate::host::session::ClipboardTask;
 use crate::input::WheelState;
 use crate::menu_model::{self, Cmd, MenuState};
 use crate::net::{Connection, PairPrompt, PairingUi, Sender};
+use crate::pointer::Phase;
 use crate::protocol::{
-    ClientMsg, ClipboardPrivacy, HostMsg, HostType, Mode, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_DISPLAYS, CAP_FILES, CAP_H264_420, CAP_HEVC_420, CAP_HOST_STATE, CAP_INPUT_EXT, CAP_UDP_VIDEO, INPUT_CAPS_SCROLL, SCROLL_PRECISE,
+    ClientMsg, ClipboardPrivacy, HostMsg, HostType, Mode, ViewerScreen, CAP_AUDIO_PCM, CAP_CLIPBOARD, CAP_DISPLAYS, CAP_GAMEPADS, CAP_H264_420, CAP_HEVC_420, CAP_HOST_STATE, CAP_INPUT_EXT, CAP_POINTER_INPUT, CAP_UDP_VIDEO, INPUT_CAPS_SCROLL, SCROLL_PRECISE,
 };
 use crate::render_queue::RenderQueue;
 use crate::session_log::LocalClose;
@@ -33,13 +34,15 @@ use crate::util::now_us;
 use crate::ui::menu::Choice as Chosen;
 use crate::ui::session::Part;
 use crate::view_size::{self, Debounce, Poll, StreamResolution};
+use crate::viewer::pointer::{Do, Finger, Pointers};
+use crate::viewer::{joysticks, pads};
 use crate::viewer::session::{self, Extras, Platform, RenderCmd, Session, Shared, SkSetup, Start};
 use ask::{Question, Request};
 use bar::TopBar;
 use files::Files;
 use menu::OpenMenu;
 use keys::{Key, Keyboard, Outcome};
-use pace::{Level, Pace, Totals};
+use crate::pace::{self, Level, Pace, Totals};
 use picture::Screen;
 use sound::Sound;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -116,8 +119,9 @@ fn resolution(asked: StreamResolution, kind: Kind) -> StreamResolution {
 }
 
 /// The clipboard's bit stands for what Glide can do; the session drops it while sync is off.
-fn codec_caps(c: Choice, udp: bool, audio: bool, files: bool) -> u32 {
-    CAP_H264_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | if c.hevc { CAP_HEVC_420 } else { 0 } | if udp { CAP_UDP_VIDEO } else { 0 } | if audio { CAP_AUDIO_PCM } else { 0 } | if files { CAP_FILES } else { 0 }
+/// `files`: `Files::caps`.
+fn codec_caps(c: Choice, udp: bool, audio: bool, files: u32, pads: bool) -> u32 {
+    CAP_H264_420 | CAP_INPUT_EXT | CAP_POINTER_INPUT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | if c.hevc { CAP_HEVC_420 } else { 0 } | if udp { CAP_UDP_VIDEO } else { 0 } | if audio { CAP_AUDIO_PCM } else { 0 } | files | if pads { CAP_GAMEPADS } else { 0 }
 }
 
 /// The clipboards of the sessions so far. On Wayland, content copied on the other computer is on the
@@ -162,6 +166,7 @@ struct Desk {
     sound: Option<Arc<Sound>>,
     clipboards: Arc<Mutex<Clipboards>>,
     files: Option<Arc<Files>>,
+    pads: Option<Arc<pads::Running>>,
     /// The way to decode takes HEVC in time.
     hevc: AtomicBool,
     lan_allowed: bool,
@@ -187,14 +192,22 @@ impl Platform for Desk {
     fn clipboard_on(&self) -> bool {
         self.clipboards.lock().unwrap().sharing.on
     }
+    fn left(&self) {
+        if let Some(f) = &self.files {
+            f.left();
+        }
+    }
     fn sound(&self) -> Option<Arc<dyn session::Sound>> {
         self.sound.clone().map(|s| s as _)
     }
     fn connected(&self, conn: &Connection, _: SkSetup) -> Arc<dyn Extras> {
         if let Some(f) = &self.files {
-            f.connected(conn.sender.clone());
+            f.connected(conn.sender.clone(), conn.host_key);
         }
-        Arc::new(Beside { sender: conn.sender.clone(), clipboards: self.clipboards.clone(), files: self.files.clone() })
+        if let Some(p) = &self.pads {
+            p.connected();
+        }
+        Arc::new(Beside { pads: self.pads.clone(), sender: conn.sender.clone(), clipboards: self.clipboards.clone(), files: self.files.clone() })
     }
     fn lan_allowed(&self) -> bool {
         self.lan_allowed
@@ -241,6 +254,7 @@ struct Beside {
     sender: Sender,
     clipboards: Arc<Mutex<Clipboards>>,
     files: Option<Arc<Files>>,
+    pads: Option<Arc<pads::Running>>,
 }
 
 impl Extras for Beside {
@@ -252,6 +266,7 @@ impl Extras for Beside {
                 }
                 return;
             }
+            HostMsg::Pad(m) => return self.pads.iter().for_each(|p| p.host(m)),
             _ => self.clipboards.lock().unwrap(),
         };
         match m {
@@ -259,6 +274,9 @@ impl Extras for Beside {
             HostMsg::ClipboardCaps { formats, max_bytes } if all.current.is_none() => {
                 let mut sync = ClipSync::of_viewer(self.sender.clone(), Box::new(crate::host::linux::lock), formats, max_bytes, all.sharing.secrets);
                 sync.set_sharing(all.sharing.on, all.sharing.secrets);
+                if let Some(f) = &self.files {
+                    sync.with_files(f.copied.clone());
+                }
                 all.current = Clipboard::start(sync).inspect_err(|e| crate::viewer_log!("no clipboard sync: {e}")).ok();
             }
             HostMsg::Clipboard(d) => all.current.iter().for_each(|c| c.apply(d.clone(), ClipboardPrivacy::Ordinary)),
@@ -266,12 +284,16 @@ impl Extras for Beside {
             _ => {}
         }
     }
-    fn ready(&self) {}
+    fn ready(&self) {
+        self.pads.iter().for_each(|p| p.ready());
+    }
     fn ended(&self, _: bool) {
-        if let Some(f) = &self.files {
-            f.disconnected();
-        }
+        self.pads.iter().for_each(|p| p.disconnected());
+        // The clipboard first: a list of copied files may wait for it.
         self.clipboards.lock().unwrap().end();
+        if let Some(f) = &self.files {
+            f.lost();
+        }
     }
 }
 
@@ -289,15 +311,28 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
     let sound = o.audio.then(|| Sound::start(o.store.config.audio_muted).inspect_err(|e| crate::viewer_log!("no sound: {e}")).ok()).flatten().map(Arc::new);
 
     let heard = post.clone();
-    let files = Files::start(&o.store.config, move |n| heard.send(News::File(n)));
+    let mut switch = ClipboardSwitch { setting: o.clipboard, used: false, off: false };
+    let clipboards = Arc::new(Mutex::new(Clipboards { sharing: switch.now(), ..Clipboards::default() }));
+    let desks = clipboards.clone();
+    let settled = move || {
+        let look = desks.lock().unwrap().current.as_ref().map(|c| c.look());
+        look.is_some_and(|l| l.done())
+    };
+    let sync = clipboards.lock().unwrap().sharing.on;
+    let files = Files::start(&o.store.config, sync, settled, move |n| heard.send(News::File(n)));
 
+    if !seat::can_tell() {
+        crate::viewer_log!("no game controllers: systemd-logind can’t be asked who is at the screen");
+    }
+    let sticks = joysticks::source(seat::is_ours).inspect_err(|e| crate::viewer_log!("no game controllers: {e}")).ok();
+    let play = o.store.config.controllers;
     let top = window.refresh().unwrap_or(60).clamp(30, 240) as u8;
     let pace = pace(top, choice.kind);
     if let ClientMsg::ClientHello { codec_caps: caps, mode, max_fps, view_w, view_h, .. } = &mut connector.hello {
-        (*caps, *mode, *max_fps) = (codec_caps(choice, o.udp_video, sound.is_some(), files.is_some()), Mode::Fast as u8, pace.level().fps);
+        (*caps, *mode, *max_fps) = (codec_caps(choice, o.udp_video, sound.is_some(), files.as_ref().map_or(0, |f| f.caps()), sticks.is_some()), Mode::Fast as u8, pace.level().fps);
         (*view_w, *view_h) = asked_size(&window, o.store.config.stream_resolution(), choice.kind, &pace).unwrap_or((1920, 1080));
     }
-    let start = Start { host_label: o.label.clone(), connect_label: o.label.clone(), mode: Mode::Fast, has444: false, paused: false, view_override: None };
+    let start = Start { host_label: o.label.clone(), connect_label: o.label.clone(), mode: Mode::Fast, paused: false, view_override: None };
     let shared = Arc::new(Shared::new(&connector, start));
     let measuring = std::env::var_os("GLIDE_LATENCY").is_some();
     shared.hud_on.store(measuring || o.store.config.hud, Ordering::Relaxed);
@@ -306,11 +341,15 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
     }
     session::start_input_thread(shared.clone(), || {});
 
-    let mut switch = ClipboardSwitch { setting: o.clipboard, used: false, off: false };
-    let clipboards = Arc::new(Mutex::new(Clipboards { sharing: switch.now(), ..Clipboards::default() }));
     let config = &o.store.config;
     let (resolution, natural_scrolling, pinned, stats) = (config.stream_resolution(), config.natural_scrolling, config.bar_pinned, config.hud);
+    let (tx, rx) = RenderQueue::channel();
+    let pads = sticks.map(|(wake, source)| {
+        let (to, note) = (shared.clone(), tx.clone());
+        Arc::new(pads::start(play, wake, source, move |m| to.send(m), move |t| note.send(RenderCmd::Toast(t.into()))))
+    });
     let desk = Arc::new(Desk {
+        pads: pads.clone(),
         post: post.clone(),
         store: Mutex::new(o.store),
         pairing: Arc::new(Asking { post: post.clone(), shared: shared.clone(), cancel: Mutex::default() }),
@@ -322,7 +361,6 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
         pairing_allowed: o.pairing_allowed,
     });
 
-    let (tx, rx) = RenderQueue::channel();
     let busy = Arc::new(AtomicU64::new(0));
     let screen = Screen { stage: window.stage(), shm: window.shm.clone(), presentation: window.presentation.clone(), shared: shared.clone(), busy: busy.clone() };
     let posted = post.clone();
@@ -349,6 +387,10 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
         resolution,
         natural_scrolling,
         keyboard: Keyboard::new(o.ctrl_as_cmd),
+        pads: pads.clone(),
+        playing: None,
+        touch: Pointers::default(),
+        moment: Vec::new(),
         wheel: WheelState::default(),
         pointer: None,
         pointed: None,
@@ -374,9 +416,15 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
     let r = v.run(&mut window, &news, &wake);
 
     shared.quit();
+    if let Some(p) = pads {
+        p.stop();
+    }
     tx.send(RenderCmd::Quit);
-    let _ = painting.join();
     // The user is done with it, whatever is left to do.
+    window.close();
+    if !crate::util::join_within(painting, session::DRAWING_LIMIT) {
+        crate::viewer_log!("the graphics driver doesn't answer: closing without it");
+    }
     drop(window);
     shared.finish_work(session::FINISH_LIMIT);
     if let Some(f) = files {
@@ -395,6 +443,11 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
 fn asked_size(window: &Window, asked: StreamResolution, kind: Kind, pace: &Pace) -> Option<(u16, u16)> {
     let (w, h) = window.pixels();
     view_size::request(w, h, resolution(asked, kind)).map(|s| pace::at_most(s, pace.level().width))
+}
+
+/// The screen the window is on.
+fn own_screen(window: &Window, asked: StreamResolution) -> ViewerScreen {
+    window.screen().map_or_else(ViewerScreen::default, |(w, h, percent)| view_size::screen(w, h, percent, asked))
 }
 
 /// Clipboard sync as the setting says, and the switch in the menu.
@@ -442,6 +495,12 @@ struct View {
     resolution: StreamResolution,
     natural_scrolling: bool,
     keyboard: Keyboard,
+    pads: Option<Arc<pads::Running>>,
+    /// What the controllers' thread was last told about the keyboard, and when.
+    playing: Option<(bool, Instant)>,
+    touch: Pointers,
+    /// What the fingers did since the last whole moment.
+    moment: Vec<Finger>,
     wheel: WheelState,
     /// Where the pointer is in the window, while it is over it, and the position last sent.
     pointer: Option<(f64, f64)>,
@@ -498,7 +557,7 @@ impl View {
         let mut events = Vec::new();
         loop {
             let now = Instant::now();
-            let until = [self.keyboard.repeat_in(now), self.check_size(now), self.question.as_ref().and_then(|q| q.due_in(now)), self.menu.as_ref().and_then(|m| m.due_in(now))].into_iter().flatten().min().map_or(TICK, |d| d.min(TICK));
+            let until = [self.keyboard.repeat_in(now), self.check_size(now), self.question.as_ref().and_then(|q| q.due_in(now)), self.menu.as_ref().and_then(|m| m.due_in(now)), self.touch.due_in(now)].into_iter().flatten().min().map_or(TICK, |d| d.min(TICK));
             window.wait(until, wake, &mut events)?;
             for e in events.drain(..) {
                 if e == Event::Close {
@@ -516,6 +575,8 @@ impl View {
             }
             self.look_at_bar(window);
             self.point(window);
+            self.look_at_touch(window)?;
+            self.look_at_pads();
             let repeat = self.keyboard.repeat(Instant::now());
             self.key(window, repeat);
             self.look_at_stats();
@@ -532,6 +593,73 @@ impl View {
     /// Something of Glide's own has the keyboard and the pointer.
     fn taken(&self) -> bool {
         self.question.is_some() || self.menu.is_some()
+    }
+
+    /// Controllers play on the other computer while the window has the keyboard. Their thread wants to hear
+    /// that the window is alive, too.
+    fn look_at_pads(&mut self) {
+        let Some(p) = &self.pads else { return };
+        let on = self.focused && self.keyboard.captured && !self.taken();
+        if self.playing.is_none_or(|(was, told)| was != on || told.elapsed() >= pads::FOCUS_EVERY) {
+            self.playing = Some((on, Instant::now()));
+            p.focus(on);
+        }
+    }
+
+    /// What is due for fingers and the pen.
+    fn look_at_touch(&mut self, window: &mut Window) -> Result<(), String> {
+        let mut todo = vec![];
+        self.touch.tick(Instant::now(), &mut todo);
+        self.act_touched(window, todo)
+    }
+
+    /// Whether something of Glide's own is there.
+    fn is_ours(&mut self, window: &Window, at: (f64, f64)) -> bool {
+        // As if the pointer were there: the bar comes when its place is touched.
+        let pointer = self.pointer.replace(at);
+        self.look_at_bar(window);
+        self.pointer = pointer;
+        self.on_bar || self.taken() || !self.live() || window.stage().lock().unwrap().video_size.0 == 0
+    }
+
+    fn touched(&mut self, window: &mut Window, e: Event) -> Result<(), String> {
+        let at = match e {
+            Event::Pen(_, at) => Some(at),
+            _ => self.moment.iter().find(|f| f.phase == Phase::Down).map(|f| f.at),
+        };
+        let ours = at.is_some_and(|at| self.is_ours(window, at));
+        let (place, video) = {
+            let stage = window.stage();
+            let s = stage.lock().unwrap();
+            (s.place, s.video_size)
+        };
+        let on_video = |(x, y)| place.position(video, x, y);
+        let (now, mut todo) = (Instant::now(), vec![]);
+        match e {
+            Event::Pen(p, at) => self.touch.pen(p, at, ours, on_video, now, &mut todo),
+            _ => self.touch.touch(&std::mem::take(&mut self.moment), ours, on_video, now, &mut todo),
+        }
+        self.act_touched(window, todo)
+    }
+
+    fn act_touched(&mut self, window: &mut Window, todo: Vec<Do>) -> Result<(), String> {
+        for d in todo {
+            match d {
+                Do::Send(m) => self.send([m]),
+                Do::Point(at) => self.on_event(window, Event::Pointer(at))?,
+                Do::Button(b, down) => self.on_event(window, Event::Button(b, down))?,
+                // The page goes with the fingers, whatever the setting for wheels says.
+                Do::Drag(x, y) => self.scroll(-x, y),
+            }
+        }
+        Ok(())
+    }
+
+    /// Smooth scrolling, in logical units; right and up are positive.
+    fn scroll(&self, x: f64, y: f64) {
+        let (dx, dy) = ((x / SWIPE_NOTCH) as f32, (y / SWIPE_NOTCH) as f32);
+        let precise = self.keyboard.host_caps & INPUT_CAPS_SCROLL != 0;
+        self.send([if precise { ClientMsg::Scroll { flags: SCROLL_PRECISE, dx, dy } } else { ClientMsg::MouseWheel { dx, dy } }]);
     }
 
     /// Where the pointer is matters to the bar, and it goes by itself.
@@ -733,7 +861,8 @@ impl View {
         }
         if let Some(mode) = c.display_pref() {
             self.send([ClientMsg::SetDisplayPreference { mode }]);
-            return self.note(&format!("Mac display: {}", menu_model::display_pref_name(mode)));
+            let host = *self.shared.host_type.lock().unwrap();
+            return self.note(&menu_model::display_pref_note(host, mode));
         }
         if let Some(keys) = menu_model::mac_shortcut(c) {
             self.send([ClientMsg::ReleaseAll]);
@@ -936,6 +1065,8 @@ impl View {
             *self.shared.view.lock().unwrap() = (w, h, self.pace.level().fps);
         }
         self.size.observe(size, Instant::now());
+        *self.shared.screen.lock().unwrap() = own_screen(window, resolution(self.resolution, self.kind));
+        self.shared.tell_screen();
     }
 
     /// Asks for less when this computer can't keep up, and for more when it can.
@@ -972,6 +1103,9 @@ impl View {
             if let Some(c) = &all.current {
                 c.set_sharing(now.on, now.secrets);
             }
+            if let Some(f) = &self.desk.files {
+                f.switch(now.on);
+            }
         }
     }
 
@@ -986,8 +1120,7 @@ impl View {
             Poll::Wait(d) => Some(d),
             Poll::Send((view_w, view_h)) => {
                 crate::viewer_log!("view size: {view_w}x{view_h}");
-                *self.shared.sent_view.lock().unwrap() = (view_w, view_h);
-                self.send([ClientMsg::ViewSize { view_w, view_h }]);
+                self.shared.send_view((view_w, view_h));
                 None
             }
         }
@@ -995,7 +1128,24 @@ impl View {
 
     fn on_event(&mut self, window: &mut Window, e: Event) -> Result<(), String> {
         match e {
-            Event::Focus(on) => (self.focused, self.ours, self.held) = (on, 0, 0),
+            Event::Finger(f) => {
+                self.moment.push(f);
+                return Ok(());
+            }
+            Event::Touched | Event::Pen(..) => return self.touched(window, e),
+            Event::Focus(on) => {
+                (self.focused, self.ours, self.held) = (on, 0, 0);
+                if !on {
+                    self.let_go(window)?;
+                }
+                if let Some(f) = &self.desk.files {
+                    f.copied.set_keyboard(on);
+                    // Files copied meanwhile are announced now, if they are still on the clipboard.
+                    if let Some(c) = self.desk.clipboards.lock().unwrap().current.as_ref().filter(|_| on) {
+                        c.look();
+                    }
+                }
+            }
             Event::Pointer(at) => {
                 self.pointer = at;
                 self.look_at_bar(window);
@@ -1013,7 +1163,7 @@ impl View {
             return Ok(());
         }
         match e {
-            Event::Close => {}
+            Event::Close | Event::Finger(_) | Event::Touched | Event::Pen(..) => {}
             Event::Dropped => {
                 if let Some(d) = window.take_drop() {
                     self.send_files(|f| f.send_dropped(d.read()?));
@@ -1078,12 +1228,17 @@ impl View {
             Event::Swipe(x, y) => {
                 // The desktop has applied its own natural scrolling already.
                 let sign = if self.natural_scrolling { -1.0 } else { 1.0 };
-                let (dx, dy) = ((x * sign / SWIPE_NOTCH) as f32, (y * sign / SWIPE_NOTCH) as f32);
-                let precise = self.keyboard.host_caps & INPUT_CAPS_SCROLL != 0;
-                self.send([if precise { ClientMsg::Scroll { flags: SCROLL_PRECISE, dx, dy } } else { ClientMsg::MouseWheel { dx, dy } }]);
+                self.scroll(x * sign, y * sign);
             }
         }
         Ok(())
+    }
+
+    /// The host lets go of everything: what still touches means nothing until it was lifted.
+    fn let_go(&mut self, window: &mut Window) -> Result<(), String> {
+        let mut todo = vec![];
+        self.touch.release(&mut todo);
+        self.act_touched(window, todo)
     }
 
     fn key(&mut self, window: &mut Window, o: Outcome) {
@@ -1135,7 +1290,12 @@ impl View {
 
     fn on_news(&mut self, window: &mut Window, n: News) -> Result<(), String> {
         match n {
-            News::Session(e) => self.on_session(window, e),
+            News::Session(e) => {
+                if matches!(e, session::Event::Connected | session::Event::Disconnected) {
+                    self.let_go(window)?;
+                }
+                self.on_session(window, e);
+            }
             News::Decoder(c) => {
                 self.kind = c.kind;
                 self.desk.hevc.store(c.hevc, Ordering::Relaxed);
@@ -1203,6 +1363,8 @@ impl View {
         let release = self.keyboard.on_host(host.unwrap_or(HostType::Mac));
         self.send(release);
         self.keyboard.host_caps = self.shared.input_caps.load(Ordering::Relaxed);
+        self.touch.set_host(self.keyboard.host_caps);
+        self.pads.iter().for_each(|p| p.host_type(host));
         self.send(self.keyboard.lock_state());
     }
 }
@@ -1218,6 +1380,7 @@ fn pace(top: u8, kind: Kind) -> Pace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{CAP_FILES, CAP_VIEWER_FILE_CLIP};
 
     #[test]
     fn clipboard_sync_that_was_turned_off_is_off() {
@@ -1247,8 +1410,8 @@ mod tests {
     fn what_the_processor_asks_for() {
         let card = Choice { kind: Kind::Vulkan, hevc: true };
         let none = Choice { kind: Kind::Processor, hevc: false };
-        assert_eq!(codec_caps(card, true, true, true), CAP_FILES | CAP_H264_420 | CAP_HEVC_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | CAP_UDP_VIDEO | CAP_AUDIO_PCM);
-        assert_eq!(codec_caps(none, false, false, false), CAP_H264_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS);
+        assert_eq!(codec_caps(card, true, true, CAP_FILES | CAP_VIEWER_FILE_CLIP, true), CAP_GAMEPADS | CAP_POINTER_INPUT | CAP_FILES | CAP_VIEWER_FILE_CLIP | CAP_H264_420 | CAP_HEVC_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS | CAP_UDP_VIDEO | CAP_AUDIO_PCM);
+        assert_eq!(codec_caps(none, false, false, 0, false), CAP_POINTER_INPUT | CAP_H264_420 | CAP_INPUT_EXT | CAP_HOST_STATE | CAP_CLIPBOARD | CAP_DISPLAYS);
         assert_eq!(resolution(StreamResolution::Window, card.kind), StreamResolution::Window);
         for r in StreamResolution::ALL {
             assert_eq!(resolution(r, none.kind), StreamResolution::Max1920);

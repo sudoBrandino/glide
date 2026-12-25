@@ -387,6 +387,8 @@ pub enum LocalClose {
     ManagedSession,
     /// The organization turned LAN mode off.
     Policy,
+    /// This PC can't decode HEVC after all: the next connection asks for H.264.
+    Codec,
 }
 
 /// Why a session ended.
@@ -420,6 +422,7 @@ impl fmt::Display for End {
                 LocalClose::ForgetHost => "closed by the user (Forget host)",
                 LocalClose::ManagedSession => "closed by the user (starting a Glide Cloud session)",
                 LocalClose::Policy => "closed by this PC (LAN mode turned off by your organization)",
+                LocalClose::Codec => "closed by this PC (HEVC can't be decoded here; H.264 from now on)",
             },
             End::Net(c) => return c.fmt(f),
         })

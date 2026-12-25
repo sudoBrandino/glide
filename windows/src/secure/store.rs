@@ -114,6 +114,11 @@ impl List {
         self.0.iter().filter(move |e| e.account == account)
     }
 
+    /// For all accounts together.
+    pub fn count(&self) -> usize {
+        self.0.len()
+    }
+
     /// Takes a viewer, or every one, off the list of this account. It returns those that were on it.
     pub fn remove(&mut self, account: &str, viewer: Option<&Key>) -> Vec<Key> {
         let mut gone = vec![];
@@ -182,11 +187,11 @@ pub fn is_sid(s: &str) -> bool {
 
 pub const MAX_SID: usize = 184;
 
-fn hex(k: &Key) -> String {
+pub fn hex(k: &Key) -> String {
     k.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn unhex(s: &str) -> Option<Key> {
+pub fn unhex(s: &str) -> Option<Key> {
     let b = s.as_bytes();
     if b.len() != 64 || !b.iter().all(u8::is_ascii_hexdigit) {
         return None;

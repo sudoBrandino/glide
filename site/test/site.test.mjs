@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import worker, { latestVersion, respond } from '../src/worker.js';
+import worker, { latestVersion, onlyAppleSilicon, respond } from '../src/worker.js';
 import www from '../src/www.js';
 
 const site = join(import.meta.dirname, '..');
@@ -18,9 +18,18 @@ const redirect = (location) => async () => new Response(null, { status: 302, hea
 test('downloads go to the files of the latest release', () => {
   const to = (p, v) => respond(p, v).headers.get('Location');
   assert.equal(to('/download/windows', '0.9.2'), 'https://github.com/sudoBrandino/glide/releases/download/v0.9.2/Glide-0.9.2-windows-x64.zip');
-  assert.equal(to('/download/mac', '0.9.2'), 'https://github.com/sudoBrandino/glide/releases/download/v0.9.2/Glide-0.9.2-macos-arm64.dmg');
+  assert.equal(to('/download/mac', '0.9.9'), 'https://github.com/sudoBrandino/glide/releases/download/v0.9.9/Glide-0.9.9-macos-universal.dmg');
+  assert.equal(respond('/download/mac', '0.9.2', true).headers.get('Location'), 'https://github.com/sudoBrandino/glide/releases/download/v0.9.2/Glide-0.9.2-macos-arm64.dmg');
+  assert.ok(respond('/download/windows', '0.9.2', true).headers.get('Location').endsWith('windows-x64.zip'));
   assert.equal(to('/download/mac', null), 'https://github.com/sudoBrandino/glide/releases/latest');
   for (const p of ['/download/linux', '/download/', '/download/constructor', '/elsewhere/mac', '/']) assert.equal(respond(p, '0.9.2'), null);
+});
+
+test('the Mac download is the file the release has', async () => {
+  const github = (...has) => async (url) => new Response(null, { status: has.some((f) => url.endsWith(`/v0.9.8/Glide-0.9.8-${f}`)) ? 302 : 404 });
+  assert.equal(await onlyAppleSilicon('0.9.8', github('macos-arm64.dmg')), true);
+  assert.equal(await onlyAppleSilicon('0.9.8', github('macos-universal.dmg')), false);
+  assert.equal(await onlyAppleSilicon('0.9.8', async () => { throw new Error('offline'); }), false);
 });
 
 test('www goes to the one address, with its path', () => {
@@ -39,7 +48,7 @@ test('the version is read only from this repository’s release tag', async () =
 
 test('releases still contain the files we link to', () => {
   const check = readFileSync(join(repo, 'tools/test-release-verify.sh'), 'utf8');
-  for (const file of ['windows-x64.zip', 'macos-arm64.dmg']) assert.ok(check.includes(`Glide-$V-${file}`), file);
+  for (const file of ['windows-x64.zip', 'macos-universal.dmg']) assert.ok(check.includes(`Glide-$V-${file}`), file);
 });
 
 test('the clip answers byte ranges, which Safari needs to play it', async () => {

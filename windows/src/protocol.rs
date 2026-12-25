@@ -4,6 +4,9 @@
 
 use std::fmt;
 
+use crate::pads::PadMsg;
+use crate::pointer::{self, Contact, PenState};
+
 pub const PROTOCOL_VERSION: u16 = 2;
 pub const DEFAULT_PORT: u16 = 7420;
 
@@ -47,6 +50,10 @@ pub const CAP_VIEWER_FILE_CLIP: u32 = 1 << 22;
 /// The viewer sends `ClipboardSwitch` (§5). Where a negotiation asks for `CAP_CLIPBOARD`, this does too;
 /// `CAP_CLIPBOARD` then says whether sync starts on.
 pub const CAP_CLIPBOARD_SWITCH: u32 = 1 << 24;
+/// Game controllers (§11): the viewer understands `PadCaps` and lends its controllers.
+pub const CAP_GAMEPADS: u32 = 1 << 26;
+/// Touch and pen (§3.10): the viewer sends them to a host whose `InputCaps` has their bits.
+pub const CAP_POINTER_INPUT: u32 = 1 << 28;
 
 /// ClientHello bits 14–15 describe the viewer keyboard geometry when known.
 pub const CAP_KEYBOARD_ANSI: u32 = 1 << 14;
@@ -69,6 +76,9 @@ pub const MSG_SELECT_DISPLAY: u8 = 0x1A;
 pub const MSG_SCROLL: u8 = 0x17;
 pub const MSG_MOUSE_DELTA: u8 = 0x18;
 pub const MSG_KEY_EXTRA: u8 = 0x19;
+/// Touch and pen (§3.10), encoded and decoded by `crate::pointer`.
+pub const MSG_TOUCH: u8 = 0x1B;
+pub const MSG_PEN: u8 = 0x1C;
 pub const MSG_REQUEST_KEYFRAME: u8 = 0x20;
 pub const MSG_SET_MODE: u8 = 0x21;
 pub const MSG_PING: u8 = 0x30;
@@ -269,6 +279,10 @@ pub const MSG_FILE_CLIP_LIST: u8 = 0x7B;
 pub const MSG_FILE_CLIP_LISTING: u8 = 0x7C;
 /// C→H only (§6.7).
 pub const MSG_FILE_CLIP_FETCH: u8 = 0x7D;
+/// C→H only (§6.9).
+pub const MSG_FILE_RESUME: u8 = 0x7E;
+/// H→C only (§6.9).
+pub const MSG_FILE_RESUME_AT: u8 = 0x7F;
 /// Largest FileChunk payload.
 pub const FILE_CHUNK_MAX: usize = 256 << 10;
 /// A sender keeps at most this many chunk bytes unacknowledged (FileAck); protocol maximum.
@@ -284,6 +298,31 @@ pub const FILE_CAPS_SEND: u32 = 1 << 1;
 pub const FILE_CAPS_CLIP: u32 = 1 << 2;
 /// FileCaps.flags: the host can paste the viewer's copied files (§6.8).
 pub const FILE_CAPS_PASTE: u32 = 1 << 3;
+/// FileCaps.flags: the host goes on with a transfer after a lost connection (§6.9).
+pub const FILE_CAPS_RESUME: u32 = 1 << 4;
+/// FileCaps.flags: the viewer may look through the host's files (§15).
+pub const FILE_CAPS_FOLDERS: u32 = 1 << 5;
+
+// Looking through files (§15): 0xF0-0xF6.
+/// C→H only.
+pub const MSG_FOLDER_OPEN: u8 = 0xF0;
+/// H→C only.
+pub const MSG_FOLDER_LISTING: u8 = 0xF1;
+/// C→H only.
+pub const MSG_FILES_GET: u8 = 0xF2;
+/// H→C only.
+pub const MSG_FILES_RESULT: u8 = 0xF3;
+/// C→H only.
+pub const MSG_FILES_PUT: u8 = 0xF4;
+/// C→H only.
+pub const MSG_FOLDER_NEW: u8 = 0xF5;
+/// C→H only, in the place of ClientHello.
+pub const MSG_FILES_HELLO: u8 = 0xF6;
+/// FolderOpen.folder: the places to start from.
+pub const FOLDER_START: u32 = 0;
+/// FolderOpen.flags: hidden files too.
+pub const FOLDER_HIDDEN: u8 = 1 << 0;
+
 /// Host-chosen transfer ids have bit 31 set; viewer ids are 1..=0x7FFF_FFFF.
 pub const FILE_HOST_ID_BIT: u32 = 0x8000_0000;
 /// Fetches of copied files (§6.7) have bits 31 and 30 set. The viewer picks these ids, the host sends the data.
@@ -311,6 +350,20 @@ pub const MSG_USB_DATA: u8 = 0xA2;
 pub const MSG_USB_ACK: u8 = 0xA3;
 pub const MSG_USB_DETACH: u8 = 0xA4;
 
+// Game controllers (§11): 0xD8-0xDD, encoded and decoded by `crate::pads::PadMsg`.
+/// H→C only.
+pub const MSG_PAD_CAPS: u8 = 0xD8;
+/// C→H only.
+pub const MSG_PAD_ATTACH: u8 = 0xD9;
+/// C→H only.
+pub const MSG_PAD_STATE: u8 = 0xDA;
+/// C→H only.
+pub const MSG_PAD_DETACH: u8 = 0xDB;
+/// H→C only.
+pub const MSG_PAD_RUMBLE: u8 = 0xDC;
+/// H→C only.
+pub const MSG_PAD_RESULT: u8 = 0xDD;
+
 // AudioConfig codecs
 pub const AUDIO_CODEC_OFF: u8 = 0;
 pub const AUDIO_CODEC_PCM_S16: u8 = 1;
@@ -322,6 +375,9 @@ pub const INPUT_CAPS_SCROLL: u32 = 1 << 0;
 pub const INPUT_CAPS_RELATIVE: u32 = 1 << 1;
 pub const INPUT_CAPS_LOCKS: u32 = 1 << 2;
 pub const INPUT_CAPS_CONSUMER: u32 = 1 << 3;
+/// §3.10, only to viewers with `CAP_POINTER_INPUT`.
+pub const INPUT_CAPS_TOUCH: u32 = 1 << 5;
+pub const INPUT_CAPS_PEN: u32 = 1 << 6;
 /// Scroll flags bit0: touchpad / high-resolution wheel.
 pub const SCROLL_PRECISE: u8 = 1;
 /// KeyExtra kinds.
@@ -546,6 +602,11 @@ pub enum FileMsg {
     ClipListing { clip: u32, status: u8, detail: String, total_bytes: u64, files: Vec<FileEntry> },
     /// 0x7D, C→H: send the listed files from index `first` on, as transfer `id`.
     ClipFetch { id: u32, clip: u32, first: u32 },
+    /// 0x7E, C→H: go on with transfer `id`, whose offer has this SHA-256 (`FileMsg::fingerprint`).
+    /// `index` and `offset`: what the viewer has of a transfer it receives, 0 for one it sends.
+    Resume { id: u32, offer: [u8; 32], index: u32, offset: u64 },
+    /// 0x7F, H→C: answer to Resume; with `status` 0 the data goes on at `offset` of file `index`.
+    ResumeAt { id: u32, status: u8, detail: String, index: u32, offset: u64 },
 }
 
 impl fmt::Debug for FileMsg {
@@ -572,13 +633,23 @@ impl fmt::Debug for FileMsg {
                 write!(f, "ClipListing {{ clip: {clip}, status: {status}, total_bytes: {total_bytes}, files: {} }}", files.len())
             }
             FileMsg::ClipFetch { id, clip, first } => write!(f, "ClipFetch {{ id: {id:#x}, clip: {clip}, first: {first} }}"),
+            FileMsg::Resume { id, index, offset, .. } => write!(f, "Resume {{ id: {id:#x}, index: {index}, offset: {offset} }}"),
+            FileMsg::ResumeAt { id, status, index, offset, .. } => {
+                write!(f, "ResumeAt {{ id: {id:#x}, status: {status}, index: {index}, offset: {offset} }}")
+            }
         }
     }
 }
 
 impl FileMsg {
     pub fn is_file_type(t: u8) -> bool {
-        (MSG_FILE_CAPS..=MSG_FILE_CLIP_FETCH).contains(&t)
+        (MSG_FILE_CAPS..=MSG_FILE_RESUME_AT).contains(&t)
+    }
+
+    /// What `Resume` names an offer by: the SHA-256 of its message.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        use sha2::Digest;
+        sha2::Sha256::digest(self.encode()).into()
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -613,6 +684,10 @@ impl FileMsg {
                 w.finish()
             }
             FileMsg::ClipFetch { id, clip, first } => Writer::new(MSG_FILE_CLIP_FETCH).u32(*id).u32(*clip).u32(*first).finish(),
+            FileMsg::Resume { id, offer, index, offset } => Writer::new(MSG_FILE_RESUME).u32(*id).bytes(offer).u32(*index).u64(*offset).finish(),
+            FileMsg::ResumeAt { id, status, detail, index, offset } => {
+                Writer::new(MSG_FILE_RESUME_AT).u32(*id).u8(*status).str(detail).u32(*index).u64(*offset).finish()
+            }
         }
     }
 
@@ -647,6 +722,8 @@ impl FileMsg {
                 FileMsg::ClipListing { clip, status, detail, total_bytes, files: read_entries(t, r)? }
             }
             MSG_FILE_CLIP_FETCH => FileMsg::ClipFetch { id: r.u32()?, clip: r.u32()?, first: r.u32()? },
+            MSG_FILE_RESUME => FileMsg::Resume { id: r.u32()?, offer: r.take(32)?.try_into().unwrap(), index: r.u32()?, offset: r.u64()? },
+            MSG_FILE_RESUME_AT => FileMsg::ResumeAt { id: r.u32()?, status: r.u8()?, detail: r.str_lossy()?, index: r.u32()?, offset: r.u64()? },
             _ => return Err(DecodeError::BadLength(t)),
         })
     }
@@ -672,6 +749,148 @@ fn read_entries(t: u8, r: &mut Reader) -> Result<Vec<FileEntry>, DecodeError> {
         files.push(FileEntry { path, size: r.u64()?, mtime_ms: r.u64()? as i64 });
     }
     Ok(files)
+}
+
+/// What a `FolderEntry` is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderKind {
+    Folder,
+    File,
+    LinkToFolder,
+    LinkToFile,
+    /// Shown, but nothing can be done with it. Also every kind of a later version.
+    Other,
+    /// One of the places to start from.
+    Start,
+}
+
+impl FolderKind {
+    fn code(self) -> u8 {
+        self as u8
+    }
+
+    fn from_code(c: u8) -> FolderKind {
+        match c {
+            0 => FolderKind::Folder,
+            1 => FolderKind::File,
+            2 => FolderKind::LinkToFolder,
+            3 => FolderKind::LinkToFile,
+            5 => FolderKind::Start,
+            _ => FolderKind::Other,
+        }
+    }
+}
+
+/// One thing in a folder of the host (§15). `id` is the host's number for it, on this connection only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderEntry {
+    pub id: u32,
+    pub kind: FolderKind,
+    pub size: u64,
+    /// Modification time, ms since the Unix epoch (0 = unknown).
+    pub mtime_ms: i64,
+    /// For showing only: the viewer never sends it back.
+    pub name: String,
+}
+
+/// Messages for looking through the host's files (§15). `request` is the viewer's number for its question, which
+/// the answers repeat.
+#[derive(Clone, PartialEq, Eq)]
+pub enum FolderMsg {
+    /// 0xF0, C→H: what is in `folder` (`FOLDER_START`: the places to start from)?
+    Open { request: u32, folder: u32, flags: u8 },
+    /// 0xF1, H→C: a part of the answer. The last one has `more` false.
+    Listing { request: u32, status: u8, detail: String, more: bool, entries: Vec<FolderEntry> },
+    /// 0xF2, C→H: send these files and folders.
+    Get { request: u32, ids: Vec<u32> },
+    /// 0xF3, H→C: the answer to Get (`id`: the transfer that follows), Put and New (`id`: the new folder).
+    Result { request: u32, status: u8, detail: String, id: u32 },
+    /// 0xF4, C→H: the FileOffer with the id `transfer`, which follows, goes into `folder`.
+    Put { request: u32, folder: u32, transfer: u32 },
+    /// 0xF5, C→H: make a folder in `folder`.
+    New { request: u32, folder: u32, name: String },
+}
+
+impl fmt::Debug for FolderMsg {
+    /// What a log may hold (PRIVACY.md): no names, which a detail can have too.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FolderMsg::Open { request, folder, flags } => write!(f, "FolderOpen {{ request: {request}, folder: {folder}, flags: {flags:#x} }}"),
+            FolderMsg::Listing { request, status, more, entries, .. } => {
+                write!(f, "FolderListing {{ request: {request}, status: {status}, more: {more}, entries: {} }}", entries.len())
+            }
+            FolderMsg::Get { request, ids } => write!(f, "FilesGet {{ request: {request}, ids: {} }}", ids.len()),
+            FolderMsg::Result { request, status, id, .. } => write!(f, "FilesResult {{ request: {request}, status: {status}, id: {id:#x} }}"),
+            FolderMsg::Put { request, folder, transfer } => write!(f, "FilesPut {{ request: {request}, folder: {folder}, transfer: {transfer:#x} }}"),
+            FolderMsg::New { request, folder, .. } => write!(f, "FolderNew {{ request: {request}, folder: {folder} }}"),
+        }
+    }
+}
+
+impl FolderMsg {
+    pub fn is_folder_type(t: u8) -> bool {
+        (MSG_FOLDER_OPEN..=MSG_FOLDER_NEW).contains(&t)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            FolderMsg::Open { request, folder, flags } => Writer::new(MSG_FOLDER_OPEN).u32(*request).u32(*folder).u8(*flags).finish(),
+            FolderMsg::Listing { request, status, detail, more, entries } => {
+                let n = entries.len().min(u16::MAX as usize);
+                let mut w = Writer::new(MSG_FOLDER_LISTING);
+                w.u32(*request).u8(*status).str(detail).u8((*more).into()).u16(n as u16);
+                for e in &entries[..n] {
+                    w.u32(e.id).u8(e.kind.code()).u64(e.size).u64(e.mtime_ms as u64).str(&e.name);
+                }
+                w.finish()
+            }
+            FolderMsg::Get { request, ids } => {
+                let n = ids.len().min(u16::MAX as usize);
+                let mut w = Writer::new(MSG_FILES_GET);
+                w.u32(*request).u16(n as u16);
+                for id in &ids[..n] {
+                    w.u32(*id);
+                }
+                w.finish()
+            }
+            FolderMsg::Result { request, status, detail, id } => Writer::new(MSG_FILES_RESULT).u32(*request).u8(*status).str(detail).u32(*id).finish(),
+            FolderMsg::Put { request, folder, transfer } => Writer::new(MSG_FILES_PUT).u32(*request).u32(*folder).u32(*transfer).finish(),
+            FolderMsg::New { request, folder, name } => Writer::new(MSG_FOLDER_NEW).u32(*request).u32(*folder).str(name).finish(),
+        }
+    }
+
+    /// The type byte `t` is already read.
+    fn read(t: u8, r: &mut Reader) -> Result<FolderMsg, DecodeError> {
+        Ok(match t {
+            MSG_FOLDER_OPEN => FolderMsg::Open { request: r.u32()?, folder: r.u32()?, flags: r.u8()? },
+            MSG_FOLDER_LISTING => {
+                let (request, status, detail, more) = (r.u32()?, r.u8()?, r.str_lossy()?, r.u8()? != 0);
+                let n = r.u16()? as usize;
+                // Each entry is at least 23 bytes: don't trust `n` for the allocation.
+                if n > r.remaining() / 23 {
+                    return Err(DecodeError::BadLength(t));
+                }
+                let mut entries = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let (id, kind, size, mtime_ms) = (r.u32()?, FolderKind::from_code(r.u8()?), r.u64()?, r.u64()? as i64);
+                    entries.push(FolderEntry { id, kind, size, mtime_ms, name: r.str_lossy()? });
+                }
+                FolderMsg::Listing { request, status, detail, more, entries }
+            }
+            MSG_FILES_GET => {
+                let request = r.u32()?;
+                let n = r.u16()? as usize;
+                if n > r.remaining() / 4 {
+                    return Err(DecodeError::BadLength(t));
+                }
+                FolderMsg::Get { request, ids: (0..n).map(|_| r.u32()).collect::<Result<_, _>>()? }
+            }
+            MSG_FILES_RESULT => FolderMsg::Result { request: r.u32()?, status: r.u8()?, detail: r.str_lossy()?, id: r.u32()? },
+            MSG_FILES_PUT => FolderMsg::Put { request: r.u32()?, folder: r.u32()?, transfer: r.u32()? },
+            MSG_FOLDER_NEW => FolderMsg::New { request: r.u32()?, folder: r.u32()?, name: r.str_lossy()? },
+            _ => return Err(DecodeError::BadLength(t)),
+        })
+    }
 }
 
 /// "Unknown" marker for `FrameTiming` / `LatencyReport` fields.
@@ -724,6 +943,23 @@ pub struct LatencyReport {
     pub ground_truth_us: u32,
 }
 
+/// The screen the viewer's window is on, in physical pixels, and its scale in percent (§3.3).
+/// 0 = unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ViewerScreen {
+    pub w: u16,
+    pub h: u16,
+    pub scale: u16,
+}
+
+impl ViewerScreen {
+    /// What is out of its limits counts as unknown.
+    pub fn known(w: u16, h: u16, scale: u16) -> ViewerScreen {
+        let (w, h) = if (320..=16384).contains(&w) && (200..=16384).contains(&h) { (w, h) } else { (0, 0) };
+        ViewerScreen { w, h, scale: if (50..=500).contains(&scale) { scale } else { 0 } }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientMsg {
     ClientHello {
@@ -742,6 +978,8 @@ pub enum ClientMsg {
     ReleaseAll,
     /// Physical pixel size of the monitor the viewer presents on (sent when it changes).
     ViewSize { view_w: u16, view_h: u16 },
+    /// The same with the screen the viewer's window is on (§3.3).
+    ViewSizeOnScreen { view_w: u16, view_h: u16, screen: ViewerScreen },
     RequestKeyframe,
     SetMode { mode: u8, bitrate_kbps: u32, max_fps: u8 },
     Ping { client_time_us: u64 },
@@ -755,6 +993,10 @@ pub enum ClientMsg {
     PairConfirm { matched: bool },
     /// File transfer (§6).
     File(FileMsg),
+    /// Looking through the host's files (§15).
+    Folder(FolderMsg),
+    /// In the place of `ClientHello`: only the host's files, without the screen (§15).
+    FilesHello { version: u16, flags: u32, client_name: String },
     /// Ask the host for `FrameTiming` messages (§3.4). `flags` bit0 = enabled.
     LatencyEnable { flags: u8 },
     LatencyReport(LatencyReport),
@@ -776,6 +1018,12 @@ pub enum ClientMsg {
     ConsumerKey { usage: u16, down: bool },
     /// §3.9: the viewer's meeting point, for a host that said it has none.
     AwayServer(AwayServer),
+    /// §3.10: the fingers that changed.
+    Touch(Vec<Contact>),
+    /// §3.10: the pen's whole state.
+    Pen(PenState),
+    /// Game controllers (§11): `PadAttach`, `PadState`, `PadDetach`.
+    Pad(PadMsg),
 }
 
 /// One Mac display from DisplayList (§3.5). `id` is volatile (this connection only).
@@ -849,6 +1097,8 @@ pub enum HostMsg {
     AudioFrame { seq: u32, capture_time_us: u64, data: Vec<u8> },
     /// File transfer (§6).
     File(FileMsg),
+    /// Looking through the host's files (§15).
+    Folder(FolderMsg),
     FrameTiming(FrameTiming),
     /// Current Mac display preference (`DISPLAY_PREF_*`) and mode ("looks like" size in points,
     /// `hidpi` = Retina backing). Sent after ServerHello and whenever either changes.
@@ -872,6 +1122,8 @@ pub enum HostMsg {
     /// USB redirection (§8): `UsbCaps`, `UsbData`, `UsbAck`, `UsbDetach`. A §8 message too short
     /// for its fields decodes as `Unknown` (dropped, the session stays up, §8.6).
     Usb(crate::usb::UsbMsg),
+    /// Game controllers (§11): `PadCaps`, `PadRumble`, `PadResult`. A malformed one decodes as `Unknown`.
+    Pad(PadMsg),
     /// Unknown message type: ignored for forward compatibility.
     Unknown { msg_type: u8 },
 }
@@ -1063,6 +1315,7 @@ impl ClientMsg {
             ClientMsg::Key { hid_usage, down } => Writer::new(MSG_KEY).u16(*hid_usage).u8(*down as u8).finish(),
             ClientMsg::ReleaseAll => vec![MSG_RELEASE_ALL],
             ClientMsg::ViewSize { view_w, view_h } => Writer::new(MSG_VIEW_SIZE).u16(*view_w).u16(*view_h).finish(),
+            ClientMsg::ViewSizeOnScreen { view_w, view_h, screen: s } => Writer::new(MSG_VIEW_SIZE).u16(*view_w).u16(*view_h).u16(s.w).u16(s.h).u16(s.scale).finish(),
             ClientMsg::RequestKeyframe => vec![MSG_REQUEST_KEYFRAME],
             ClientMsg::SetMode { mode, bitrate_kbps, max_fps } => Writer::new(MSG_SET_MODE).u8(*mode).u32(*bitrate_kbps).u8(*max_fps).finish(),
             ClientMsg::Ping { client_time_us } => Writer::new(MSG_PING).u64(*client_time_us).finish(),
@@ -1078,6 +1331,8 @@ impl ClientMsg {
             ClientMsg::AudioEnable { enabled } => Writer::new(MSG_AUDIO_ENABLE).u8(*enabled as u8).finish(),
             ClientMsg::PairConfirm { matched } => Writer::new(MSG_PAIR_CONFIRM).u8(*matched as u8).finish(),
             ClientMsg::File(m) => m.encode(),
+            ClientMsg::Folder(m) => m.encode(),
+            ClientMsg::FilesHello { version, flags, client_name } => Writer::new(MSG_FILES_HELLO).u16(*version).u32(*flags).str(client_name).finish(),
             ClientMsg::LatencyEnable { flags } => Writer::new(MSG_LATENCY_ENABLE).u8(*flags).finish(),
             ClientMsg::LatencyReport(r) => Writer::new(MSG_LATENCY_REPORT)
                 .u16(r.samples)
@@ -1099,6 +1354,9 @@ impl ClientMsg {
             ClientMsg::MouseDelta { dx, dy } => Writer::new(MSG_MOUSE_DELTA).u16(*dx as u16).u16(*dy as u16).finish(),
             ClientMsg::LockState { locks } => Writer::new(MSG_KEY_EXTRA).u8(KEY_EXTRA_LOCKS).u8(*locks).finish(),
             ClientMsg::ConsumerKey { usage, down } => Writer::new(MSG_KEY_EXTRA).u8(KEY_EXTRA_CONSUMER).u16(*usage).u8(*down as u8).finish(),
+            ClientMsg::Touch(contacts) => pointer::encode_touch(contacts),
+            ClientMsg::Pen(p) => pointer::encode_pen(p),
+            ClientMsg::Pad(m) => m.encode(),
         }
     }
 
@@ -1121,7 +1379,14 @@ impl ClientMsg {
             MSG_MOUSE_WHEEL => ClientMsg::MouseWheel { dx: r.f32()?, dy: r.f32()? },
             MSG_KEY => ClientMsg::Key { hid_usage: r.u16()?, down: r.u8()? != 0 },
             MSG_RELEASE_ALL => ClientMsg::ReleaseAll,
-            MSG_VIEW_SIZE => ClientMsg::ViewSize { view_w: r.u16()?, view_h: r.u16()? },
+            MSG_VIEW_SIZE => {
+                let (view_w, view_h) = (r.u16()?, r.u16()?);
+                if r.remaining() == 0 {
+                    ClientMsg::ViewSize { view_w, view_h }
+                } else {
+                    ClientMsg::ViewSizeOnScreen { view_w, view_h, screen: ViewerScreen::known(r.u16()?, r.u16()?, r.u16()?) }
+                }
+            }
             MSG_REQUEST_KEYFRAME => ClientMsg::RequestKeyframe,
             MSG_SET_MODE => ClientMsg::SetMode { mode: r.u8()?, bitrate_kbps: r.u32()?, max_fps: r.u8()? },
             MSG_PING => ClientMsg::Ping { client_time_us: r.u64()? },
@@ -1134,6 +1399,8 @@ impl ClientMsg {
             MSG_AUDIO_ENABLE => ClientMsg::AudioEnable { enabled: r.u8()? != 0 },
             MSG_PAIR_CONFIRM => ClientMsg::PairConfirm { matched: r.u8()? != 0 },
             t if FileMsg::is_file_type(t) => ClientMsg::File(FileMsg::read(t, &mut r)?),
+            t if FolderMsg::is_folder_type(t) => ClientMsg::Folder(FolderMsg::read(t, &mut r)?),
+            MSG_FILES_HELLO => ClientMsg::FilesHello { version: r.u16()?, flags: r.u32()?, client_name: r.str()? },
             MSG_LATENCY_ENABLE => ClientMsg::LatencyEnable { flags: r.u8()? },
             MSG_LATENCY_REPORT => ClientMsg::LatencyReport(LatencyReport {
                 samples: r.u16()?,
@@ -1158,6 +1425,9 @@ impl ClientMsg {
             },
             t if crate::seckey::SkMsg::is_sk_type(t) => ClientMsg::Sk(crate::seckey::SkMsg::decode(buf)?),
             t if crate::usb::UsbMsg::is_usb_type(t) => ClientMsg::Usb(crate::usb::UsbMsg::decode(buf)?),
+            MSG_TOUCH => ClientMsg::Touch(pointer::decode_touch(body)?),
+            MSG_PEN => ClientMsg::Pen(pointer::decode_pen(body)?),
+            t if PadMsg::is_pad_type(t) => ClientMsg::Pad(PadMsg::decode(buf)?),
             _ => return Err(DecodeError::BadLength(t)),
         })
     }
@@ -1233,6 +1503,7 @@ impl HostMsg {
             }),
             MSG_AUDIO_FRAME => HostMsg::AudioFrame { seq: r.u32()?, capture_time_us: r.u64()?, data: r.rest().to_vec() },
             t if FileMsg::is_file_type(t) => HostMsg::File(FileMsg::read(t, &mut r)?),
+            t if FolderMsg::is_folder_type(t) => HostMsg::Folder(FolderMsg::read(t, &mut r)?),
             MSG_FRAME_TIMING => HostMsg::FrameTiming(FrameTiming {
                 frame_id: r.u32()?,
                 capture_us: r.u64()?,
@@ -1264,6 +1535,7 @@ impl HostMsg {
                 Ok(m) => HostMsg::Usb(m),
                 Err(_) => HostMsg::Unknown { msg_type: t }, // malformed: dropped (§8.6)
             },
+            t if PadMsg::is_pad_type(t) => PadMsg::decode(buf).map_or(HostMsg::Unknown { msg_type: t }, HostMsg::Pad),
             other => HostMsg::Unknown { msg_type: other },
         };
         Ok(msg)
@@ -1342,6 +1614,7 @@ impl HostMsg {
                 w.u32(*seq).u64(*capture_time_us).bytes(data).finish()
             }
             HostMsg::File(m) => m.encode(),
+            HostMsg::Folder(m) => m.encode(),
             HostMsg::FrameTiming(t) => Writer::new(MSG_FRAME_TIMING)
                 .u32(t.frame_id)
                 .u64(t.capture_us)
@@ -1373,6 +1646,7 @@ impl HostMsg {
             HostMsg::AwayServer(a) => a.encode(),
             HostMsg::Sk(m) => m.encode(),
             HostMsg::Usb(m) => m.encode(),
+            HostMsg::Pad(m) => m.encode(),
             HostMsg::Unknown { msg_type } => vec![*msg_type],
         }
     }
@@ -1646,6 +1920,22 @@ mod tests {
         assert_eq!(m.encode(), vec![0x15, 0x00, 0x0C, 0xC0, 0x06]);
         assert_eq!(ClientMsg::decode(&m.encode()).unwrap(), m);
         assert!(ClientMsg::decode(&[0x15, 0x00, 0x0C, 0xC0]).is_err());
+        // With the viewer's screen (§3.3).
+        let doc: serde_json::Value = serde_json::from_str(include_str!("../../docs/display-vectors.json")).unwrap();
+        for v in doc["view_sizes"].as_array().unwrap() {
+            let bytes = crate::util::unhex(v["hex"].as_str().unwrap());
+            let n = |v: &serde_json::Value| v.as_u64().unwrap() as u16;
+            let (view_w, view_h) = (n(&v["view"][0]), n(&v["view"][1]));
+            let want = match &v["screen"] {
+                serde_json::Value::Null => ClientMsg::ViewSize { view_w, view_h },
+                s => ClientMsg::ViewSizeOnScreen { view_w, view_h, screen: ViewerScreen { w: n(&s[0]), h: n(&s[1]), scale: n(&s[2]) } },
+            };
+            assert_eq!(ClientMsg::decode(&bytes).unwrap(), want, "{}", v["name"]);
+            assert_eq!(ClientMsg::decode(&want.encode()).unwrap(), want);
+        }
+        for bad in doc["view_sizes_malformed"].as_array().unwrap() {
+            assert!(ClientMsg::decode(&crate::util::unhex(bad.as_str().unwrap())).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -1745,11 +2035,116 @@ mod tests {
         assert_eq!(CAP_INPUT_EXT, 0x1000);
     }
 
+    /// docs/pad-vectors.json (§3.10, §11; also checked by glide-selftest and mock_host.py --selftest).
+    #[test]
+    fn touch_pen_and_pad_messages_match_reference_bytes() {
+        use crate::pads::{button, PadKind, PadState};
+        use crate::pointer::{Phase, PEN_BARREL, PEN_ERASER, PEN_IN_RANGE, PEN_NO_ROTATION, PEN_TOUCHES};
+        let v: serde_json::Value = serde_json::from_str(include_str!("../../docs/pad-vectors.json")).unwrap();
+        let hex = |m: &serde_json::Value| crate::util::unhex(m["hex"].as_str().unwrap());
+        let finger = |id, phase, x, y, pressure| Contact { id, phase, x, y, pressure };
+        let pen = |flags, x, y, pressure, tilt_x, tilt_y, rotation| PenState { flags, x, y, pressure, tilt_x, tilt_y, rotation };
+        let state = PadState { buttons: button::SOUTH | button::UP, right_trigger: 65535, left_x: -32768, left_y: 32767, ..Default::default() };
+        let right = PadState { buttons: button::GUIDE | button::TOUCHPAD, left_trigger: 1, right_x: -1, right_y: 256, ..Default::default() };
+        let c = |m| (Some(m), None);
+        let h = |m| (None, Some(m));
+        let cases: Vec<(&str, (Option<ClientMsg>, Option<HostMsg>))> = vec![
+            ("InputCapsTouchPen", h(HostMsg::InputCaps { flags: INPUT_CAPS_TOUCH | INPUT_CAPS_PEN })),
+            ("TouchDown", c(ClientMsg::Touch(vec![finger(1, Phase::Down, 0.5, 0.25, 0)]))),
+            ("TouchTwoFingers", c(ClientMsg::Touch(vec![finger(1, Phase::Moved, 0.5, 0.5, 0x8000), finger(7, Phase::Up, 1.0, 0.0, 0)]))),
+            ("TouchCancelled", c(ClientMsg::Touch(vec![finger(255, Phase::Cancelled, 0.0, 0.0, 0)]))),
+            ("PenTouches", c(ClientMsg::Pen(pen(PEN_IN_RANGE | PEN_TOUCHES, 0.5, 0.5, 0x8000, 30, -10, PEN_NO_ROTATION)))),
+            ("PenHoversWithBarrel", c(ClientMsg::Pen(pen(PEN_IN_RANGE | PEN_BARREL, 0.25, 0.75, 0, 0, 0, 90)))),
+            ("PenEraser", c(ClientMsg::Pen(pen(PEN_IN_RANGE | PEN_TOUCHES | PEN_ERASER, 0.25, 0.75, 65535, -90, 90, 359)))),
+            ("PenGone", c(ClientMsg::Pen(PenState::GONE))),
+            ("PadCaps", h(HostMsg::Pad(PadMsg::Caps { status: 0, max_pads: 4, features: 1 }))),
+            ("PadCapsMissing", h(HostMsg::Pad(PadMsg::Caps { status: 2, max_pads: 0, features: 0 }))),
+            ("PadAttach", c(ClientMsg::Pad(PadMsg::Attach { pad: 0, kind: PadKind::Xbox, features: 1 }))),
+            ("PadState", c(ClientMsg::Pad(PadMsg::State { pad: 0, state }))),
+            ("PadStateRightStick", c(ClientMsg::Pad(PadMsg::State { pad: 15, state: right }))),
+            ("PadDetach", c(ClientMsg::Pad(PadMsg::Detach { pad: 0 }))),
+            ("PadRumble", h(HostMsg::Pad(PadMsg::Rumble { pad: 0, strong: 65535, weak: 0x8000 }))),
+            ("PadResult", h(HostMsg::Pad(PadMsg::Result { pad: 0, result: 0 }))),
+        ];
+        let msgs = v["messages"].as_array().unwrap();
+        assert_eq!(cases.iter().map(|c| c.0).collect::<Vec<_>>(), msgs.iter().map(|m| m["name"].as_str().unwrap()).collect::<Vec<_>>());
+        for ((name, (client, host)), m) in cases.into_iter().zip(msgs) {
+            let want = hex(m);
+            if let Some(m) = client {
+                assert_eq!(m.encode(), want, "{name}");
+                assert_eq!(ClientMsg::decode(&want).unwrap(), m, "{name}");
+                assert!((1..want.len()).all(|n| ClientMsg::decode(&want[..n]).is_err()), "{name} truncated");
+            }
+            if let Some(m) = host {
+                assert_eq!(m.encode(), want, "{name}");
+                assert_eq!(HostMsg::decode(want).unwrap(), m, "{name}");
+            }
+        }
+        for m in v["malformed"].as_array().unwrap() {
+            assert!(ClientMsg::decode(&hex(m)).is_err(), "{}", m["name"]);
+        }
+        assert_eq!(HostMsg::decode(vec![MSG_PAD_RUMBLE, 0]).unwrap(), HostMsg::Unknown { msg_type: MSG_PAD_RUMBLE });
+        assert_eq!((CAP_GAMEPADS, CAP_POINTER_INPUT), (0x0400_0000, 0x1000_0000));
+    }
+
     /// docs/file-transfer-vectors.json "messages" (also checked by glide-selftest and mock_host.py).
     pub(crate) fn file_vector(name: &str) -> Vec<u8> {
         let v: serde_json::Value = serde_json::from_str(include_str!("../../docs/file-transfer-vectors.json")).unwrap();
         let m = v["messages"].as_array().unwrap().iter().find(|m| m["name"] == name).unwrap_or_else(|| panic!("no vector {name}"));
         crate::util::unhex(m["hex"].as_str().unwrap())
+    }
+
+    /// §15, from the same file.
+    #[test]
+    fn folder_messages_match_reference_bytes() {
+        let entry = |id, kind, size, mtime_ms, name: &str| FolderEntry { id, kind, size, mtime_ms, name: name.into() };
+        let cases = [
+            ("FolderOpenStart", FolderMsg::Open { request: 1, folder: FOLDER_START, flags: 0 }),
+            ("FolderOpenHidden", FolderMsg::Open { request: 2, folder: 17, flags: FOLDER_HIDDEN }),
+            (
+                "FolderListing",
+                FolderMsg::Listing {
+                    request: 2,
+                    status: 0,
+                    detail: String::new(),
+                    more: true,
+                    entries: vec![
+                        entry(18, FolderKind::Folder, 0, 1_700_000_000_123, "Photos"),
+                        entry(19, FolderKind::File, 5, -1, "a \u{fc}.txt"),
+                        entry(20, FolderKind::LinkToFolder, 0, 0, "l"),
+                        entry(21, FolderKind::LinkToFile, 9, 0, "m"),
+                        entry(22, FolderKind::Other, 0, 0, "pipe"),
+                        entry(23, FolderKind::Start, 0, 0, "Documents"),
+                    ],
+                },
+            ),
+            ("FolderListingRefused", FolderMsg::Listing { request: 3, status: 13, detail: "no access".into(), more: false, entries: vec![] }),
+            ("FilesGet", FolderMsg::Get { request: 4, ids: vec![18, 19] }),
+            ("FilesResult", FolderMsg::Result { request: 4, status: 0, detail: String::new(), id: 0x8000_0002 }),
+            ("FilesResultRefused", FolderMsg::Result { request: 0, status: 1, detail: "off".into(), id: 0 }),
+            ("FilesPut", FolderMsg::Put { request: 5, folder: 18, transfer: 3 }),
+            ("FolderNew", FolderMsg::New { request: 6, folder: 18, name: "New folder".into() }),
+        ];
+        for (name, m) in cases {
+            let want = file_vector(name);
+            assert_eq!(m.encode(), want, "{name}");
+            assert_eq!(ClientMsg::decode(&want).unwrap(), ClientMsg::Folder(m.clone()), "{name}");
+            assert_eq!(HostMsg::decode(want.clone()).unwrap(), HostMsg::Folder(m.clone()), "{name}");
+            for n in 1..want.len() {
+                assert!(HostMsg::decode(want[..n].to_vec()).is_err(), "{name}: {n} bytes of it");
+            }
+            let log = format!("{m:?}");
+            assert!(!log.contains("Photos") && !log.contains("New folder") && !log.contains("no access"), "{log}");
+        }
+        let hello = ClientMsg::FilesHello { version: 2, flags: 0, client_name: "PC".into() };
+        assert_eq!(hello.encode(), file_vector("FilesHello"));
+        assert_eq!(ClientMsg::decode(&file_vector("FilesHello")).unwrap(), hello);
+        // A kind of a later version is shown and can't be used.
+        let mut later = file_vector("FolderListing");
+        let at = later.windows(5).position(|w| w == [23, 0, 0, 0, 5]).unwrap();
+        later[at + 4] = 200;
+        let HostMsg::Folder(FolderMsg::Listing { entries, .. }) = HostMsg::decode(later).unwrap() else { panic!() };
+        assert_eq!(entries[5].kind, FolderKind::Other);
     }
 
     #[test]
@@ -1800,6 +2195,9 @@ mod tests {
             ),
             ("FileClipListingFailed", FileMsg::ClipListing { clip: 7, status: 11, detail: "gone".into(), total_bytes: 0, files: vec![] }),
             ("FileClipFetch", FileMsg::ClipFetch { id: 0xC000_0001, clip: 7, first: 1 }),
+            ("FileResume", FileMsg::Resume { id: 0x8000_0001, offer: sha, index: 1, offset: 262_144 }),
+            ("FileResumeAt", FileMsg::ResumeAt { id: 0x8000_0001, status: 0, detail: String::new(), index: 1, offset: 262_144 }),
+            ("FileResumeAtLater", FileMsg::ResumeAt { id: 1, status: 12, detail: "locked".into(), index: 0, offset: 0 }),
         ];
         for (name, m) in cases {
             let want = file_vector(name);

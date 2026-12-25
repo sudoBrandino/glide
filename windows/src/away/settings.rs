@@ -90,7 +90,7 @@ fn change(path: &Path, f: impl FnOnce(&mut Away) -> bool) -> Result<bool, String
         return Ok(false);
     }
     let text = serde_json::to_string_pretty(&a).map_err(|e| e.to_string())? + "\n";
-    crate::host::trust::replace_private(path, text.as_bytes())?;
+    crate::host::trust::replace_private(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(true)
 }
 

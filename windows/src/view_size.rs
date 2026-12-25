@@ -11,6 +11,7 @@
 //! The host rebuilds its virtual display for every new size, so a size is sent only once the
 //! window has kept it for `SETTLE` and no resize drag is going on (`Debounce`).
 
+use crate::protocol::ViewerScreen;
 use std::time::{Duration, Instant};
 
 /// Smallest request. The Mac host accepts 320 x 200 (`ViewSizeLimits`), but a desktop that small
@@ -90,6 +91,15 @@ pub fn request(w: u32, h: u32, res: StreamResolution) -> Option<(u16, u16)> {
     Some((fit(wf * scale, MIN_W, cap_w), fit(hf * scale, MIN_H, MAX_H)))
 }
 
+/// The screen the window is on, for a host that can fit its display to it (`w` x `h` physical pixels,
+/// its scale in percent; PROTOCOL.md §3.3). `res` limits it like the picture: things on it then still
+/// come out as large as on this screen.
+pub fn screen(w: u32, h: u32, percent: u32, res: StreamResolution) -> ViewerScreen {
+    let f = (res.max_width().unwrap_or(MAX_W) as f64 / w.max(1) as f64).min(1.0);
+    let px = |v: u32| (v as f64 * f).round().min(u16::MAX as f64) as u16;
+    ViewerScreen::known(px(w), px(h), px(percent))
+}
+
 /// What to do after `Debounce::poll`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Poll {
@@ -147,6 +157,20 @@ impl Debounce {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_screen_follows_the_stream_resolution() {
+        let of = |w, h, scale, res| {
+            let s = screen(w, h, scale, res);
+            (s.w, s.h, s.scale)
+        };
+        assert_eq!(of(3840, 2160, 200, StreamResolution::Window), (3840, 2160, 200));
+        assert_eq!(of(3840, 2160, 200, StreamResolution::Max1920), (1920, 1080, 100));
+        assert_eq!(of(1920, 1200, 125, StreamResolution::Max2560), (1920, 1200, 125));
+        // What can't be a screen isn't told, nor a strange scale.
+        assert_eq!(of(0, 0, 100, StreamResolution::Window), (0, 0, 100));
+        assert_eq!(of(1920, 1080, 0, StreamResolution::Window), (1920, 1080, 0));
+    }
 
     const W: StreamResolution = StreamResolution::Window;
 

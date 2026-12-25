@@ -28,10 +28,8 @@ pub fn folder() -> Result<PathBuf> {
     Ok(program()?.with_file_name("Data"))
 }
 
-/// This program's own path. An error if it isn't in the one folder it may run from: any other could be one that
-/// users can write to.
-pub fn program() -> Result<PathBuf> {
-    let exe = std::env::current_exe().map_err(|e| format!("own path: {e}"))?;
+/// Where the installer puts the program. Only administrators can write there.
+pub fn home() -> Result<PathBuf> {
     let (mut buf, mut len) = ([0u16; 260], 520u32);
     let (key, name) = (wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion"), wide("ProgramFilesDir"));
     // From the registry: an environment variable can be set for one service.
@@ -39,7 +37,14 @@ pub fn program() -> Result<PathBuf> {
     ok(unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()), RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, None, Some(buf.as_mut_ptr().cast()), Some(&mut len)) })
         .map_err(|e| format!("Program Files: {e}"))?;
     let text = String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)]);
-    let right = Path::new(&text).join("Glide Secure");
+    Ok(Path::new(&text).join("Glide Secure"))
+}
+
+/// This program's own path. An error if it isn't in the one folder it may run from: any other could be one that
+/// users can write to.
+pub fn program() -> Result<PathBuf> {
+    let exe = std::env::current_exe().map_err(|e| format!("own path: {e}"))?;
+    let right = home()?;
     let own = exe.parent().unwrap_or(Path::new(""));
     if !own.as_os_str().eq_ignore_ascii_case(right.as_os_str()) {
         return Err(format!("it runs from {}, not from {}", own.display(), right.display()));
@@ -115,6 +120,21 @@ pub fn read(folder: &Path, name: &str, max: usize) -> Result<Option<Vec<u8>>> {
         at += n as usize;
     }
     Ok(Some(bytes))
+}
+
+/// For one program at a time, until this is dropped. None: another one has it. Nobody but administrators and SYSTEM may open
+/// the file: whoever could read one that was left behind after a power cut could keep all others away.
+pub fn alone(path: &Path) -> Result<Option<Handle>> {
+    let access = Access::new("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)")?;
+    let (name, sa) = (wide(&path.to_string_lossy()), access.attributes());
+    // Windows deletes it, whatever ends this program.
+    let flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT;
+    // SAFETY: name and access list outlive the call.
+    match unsafe { CreateFileW(PCWSTR(name.as_ptr()), GENERIC_WRITE.0 | DELETE.0, FILE_SHARE_NONE, Some(&sa), OPEN_ALWAYS, flags, None) } {
+        Ok(h) => Ok(Some(Handle(h))),
+        Err(e) if is(&e, ERROR_SHARING_VIOLATION) => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
 }
 
 /// How long it waits for somebody who reads the old file.

@@ -125,6 +125,7 @@ impl Saver {
     }
 
     fn press(&self) -> Result<(), Error> {
+        crate::host::fit::keeper::note_remote_input();
         let key = |flags| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_F24, dwFlags: flags, ..Default::default() } } };
         // SAFETY: initialized INPUTs and their size.
         match unsafe { SendInput(&[key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)], std::mem::size_of::<INPUT>() as i32) } {

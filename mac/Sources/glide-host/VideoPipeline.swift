@@ -26,6 +26,8 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         /// Fast and hybrid modes: the frame rate `CaptureSizeGovernor` capped the capture at because the
         /// encoder couldn't keep up at `fps` (nil = `fps`). Kept across restarts.
         var adaptiveFps: Int? = nil
+        /// The processor encodes: start smaller, and step further down.
+        var onProcessor = false
 
         func changesOnlyRate(from old: Options) -> Bool {
             displayID == old.displayID && mode == old.mode && codec == old.codec &&
@@ -39,7 +41,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         }
 
         /// The width a start captures at most.
-        var effectiveMaxWidth: Int { min(maxWidth, adaptiveCap ?? .max) }
+        var effectiveMaxWidth: Int { min(maxWidth, adaptiveCap ?? .max, onProcessor ? CaptureSizeGovernor.processorWidth : .max) }
         /// The frame rate a start captures at (1...240).
         var effectiveFps: Int { max(1, min(fps, adaptiveFps ?? .max, 240)) }
         /// `fps` clamped to 1...240: what `CaptureSizeGovernor` steps down from.
@@ -138,7 +140,8 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private var encoding = 0
     private var sharpEncoding = false
     /// Base frames inside VideoToolbox at once (StreamTuning.inFlight, `GLIDE_INFLIGHT`).
-    private let maxInFlight = StreamTuning.inFlight(env: ProcessInfo.processInfo.environment["GLIDE_INFLIGHT"])
+    private var maxInFlight: Int { encoder?.oneAtATime == true ? 1 : allowedInFlight }
+    private let allowedInFlight = StreamTuning.inFlight(env: ProcessInfo.processInfo.environment["GLIDE_INFLIGHT"])
     /// Base encodes in flight that were submitted as forced keyframes.
     private var keyEncodesInFlight = 0
     /// With more than one frame in flight, a `lost` frame (it may be in the encoder's reference
@@ -414,10 +417,12 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         // Downscale very large displays (keep aspect), round to even; never below 2x2 (a tiny
         // ViewSize used to make this 0x0, ViewSizeLimits).
         var changedTarget = false
+        let onProcessor = options.codec == .h264 && MacVideo.processorEncodesH264
         let opts = optionsLock.withLock { () -> Options in
             var o = optionsValue
             o.displayID = display.displayID
-            let size = ViewSizeLimits.captureSize(pixelW: nativeW, pixelH: nativeH, maxWidth: o.maxWidth)
+            o.onProcessor = onProcessor
+            let size = ViewSizeLimits.captureSize(pixelW: nativeW, pixelH: nativeH, maxWidth: o.maxWidth, codec: o.codec)
             let scope = (display.displayID, size.w, size.h)
             changedTarget = governorTarget.map { $0 != scope } ?? false
             governorTarget = scope
@@ -432,7 +437,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             return o
         }
         if changedTarget { queue.sync { governor = nil } }
-        let (pw, ph) = ViewSizeLimits.captureSize(pixelW: nativeW, pixelH: nativeH, maxWidth: opts.effectiveMaxWidth)
+        let (pw, ph) = ViewSizeLimits.captureSize(pixelW: nativeW, pixelH: nativeH, maxWidth: opts.effectiveMaxWidth, codec: opts.codec)
         let target = mode.map { CaptureTarget(displayID: display.displayID, pointWidth: $0.width, pointHeight: $0.height,
                                               pixelWidth: $0.pixelWidth, pixelHeight: $0.pixelHeight, captureWidth: pw, captureHeight: ph) }
         let hybrid = opts.mode == .hybrid
@@ -611,7 +616,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         pendingAdaptive = nil
         guard opts.mode != .sharp, Self.adaptiveWidthEnabled else { governor = nil; return }
         if governor?.fps != opts.nominalFps {
-            governor = CaptureSizeGovernor(fps: opts.nominalFps)
+            governor = opts.onProcessor ? CaptureSizeGovernor.processor(fps: opts.nominalFps) : CaptureSizeGovernor(fps: opts.nominalFps)
         }
         governor?.adopt(cap: opts.adaptiveCap, fpsCap: opts.adaptiveFps)
         governor?.restarted(nowUs: hostTimeMicros())
@@ -649,7 +654,8 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     func wantedTarget() -> CaptureTarget? {
         let id = ActiveDisplay.current()
         guard let m = ActiveDisplay.mode(of: id) else { return nil }
-        let (pw, ph) = ViewSizeLimits.captureSize(pixelW: m.pixelWidth, pixelH: m.pixelHeight, maxWidth: options.effectiveMaxWidth)
+        let o = options
+        let (pw, ph) = ViewSizeLimits.captureSize(pixelW: m.pixelWidth, pixelH: m.pixelHeight, maxWidth: o.effectiveMaxWidth, codec: o.codec)
         return CaptureTarget(displayID: id, pointWidth: m.width, pointHeight: m.height, pixelWidth: m.pixelWidth, pixelHeight: m.pixelHeight,
                              captureWidth: pw, captureHeight: ph)
     }

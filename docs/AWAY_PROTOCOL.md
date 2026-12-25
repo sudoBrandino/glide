@@ -216,6 +216,9 @@ and §9.7's fallback puts the video back into the tunnel.
 - **The viewer** needs a pinned host key. It dials the known address first and rings only if that hasn't connected within
   700 ms, or has failed. Whichever connects first is used. A failed key check at the known address is reported only
   if the other way fails too.
+- **Files only.** A connection for files only (PROTOCOL.md §15.1) comes about in the same way, and its tunnel counts like any other. When a viewer
+  connects both for the screen and for files, it rings for the files 0.8 s later: a second ring ends a tunnel of the same viewer that
+  still waits for its first packet (§2).
 - **Limited to some networks.** A host that listens only on Tailscale or on one named address says "off" and never takes a server
   from a viewer. It uses one only if a person set it there.
 - **Handing over the link:** `AwayServer`, PROTOCOL.md §3.9. A link from another computer must be `https`, and a host uses it only while the

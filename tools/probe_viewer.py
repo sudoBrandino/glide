@@ -9,6 +9,7 @@ Steps, separated by spaces (_ stands for a space in texts):
   wait:SECONDS  copy:TEXT  secret:TEXT  copy-png:FILE  clear  sound:on|off  key:USAGE[+USAGE...]  down:USAGE  up:USAGE  move:X,Y
   button:N (0 left, 1 right, 2 middle)  press:N  release:N  wheel:DX,DY
   display:N (of the last list, 0 = automatic)
+  screen:W,H,SCALE (this viewer's screen, in pixels and percent)  mode:N (display mode, 0 automatic ... 4 don't change)
   with --files: send:PATH  pull (the files copied there)  paste (those it announced last)
 
 --files takes part in file transfers. What arrives is checked and reported, not saved. --wav FILE writes the received sound. Pairing shows the code and asks whether it matches; --yes answers
@@ -197,6 +198,9 @@ def main():
         elif t == 0x03:
             w, h, _, _, _, scale = struct.unpack("<HHBBBf", m[1:12])
             say("VideoConfig", w=w, h=h, scale=round(scale, 3), frames=seen["video"])
+        elif t == 0x05:
+            mode, w, h, _ = struct.unpack("<BHHB", m[1:7])
+            say("DisplayInfo", mode=mode, w=w, h=h, frames=seen["video"])
         elif t == 0x06:
             streamed, selected, n = struct.unpack("<IIB", m[1:10])
             at, displays[:], out = 10, [], []
@@ -311,6 +315,11 @@ def main():
             while not displays and not stop.wait(0.05):
                 pass
             v.send(bytes([0x1A]) + struct.pack("<I", displays[int(arg) - 1] if int(arg) else 0))
+        elif k == "screen":
+            w, h, scale = map(int, arg.split(","))
+            v.send(bytes([0x15]) + struct.pack("<5H", w, h, w, h, scale))
+        elif k == "mode":
+            v.send(bytes([0x16, int(arg)]))
         elif k == "move":
             v.send(bytes([0x10]) + struct.pack("<ff", *map(float, arg.split(","))))
         elif k in ("button", "press", "release"):

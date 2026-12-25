@@ -13,6 +13,7 @@
 
 use super::glide_app as app;
 use crate::firewall::{AppCheck, Repaired};
+use crate::ipc::HostSession;
 use crate::ui::computers::Tone;
 use crate::ui::settings::{Anywhere, Firewall, Host, Paired};
 use crate::win::firewall as fw;
@@ -32,6 +33,8 @@ pub struct ThisComputer {
     pending: RefCell<Option<mpsc::Receiver<Checked>>>,
     repairable: Cell<bool>,
     firewall: RefCell<(String, Tone)>,
+    #[cfg(feature = "secure-screens")]
+    pub secure: super::secure_screens::SecureScreens,
 }
 
 fn trust() -> Option<crate::host::trust::TrustStore> {
@@ -53,7 +56,7 @@ fn status(v: &app::View) -> ((String, Tone), String) {
         );
         ("This PC can’t be controlled", Tone::Idle)
     } else if let Some(s) = &v.status {
-        let session = s.cloud_session.is_some() || s.host_session != crate::ipc::HostSession::None;
+        let session = s.cloud_session.is_some() || matches!(s.host_session, HostSession::Direct | HostSession::Cloud);
         let head = if !s.lan_allowed {
             lines.push("Your organization has turned off direct connections.".into());
             if s.cloud_session.is_some() || s.cloud_status.is_some() { ("Ready through your organization", Tone::Good) } else { ("This PC can’t be reached", Tone::Attention) }
@@ -156,7 +159,14 @@ pub(super) fn anywhere(v: &app::View) -> Option<Anywhere> {
 
 impl ThisComputer {
     pub fn new() -> Option<ThisComputer> {
-        Some(ThisComputer { exe: std::env::current_exe().ok()?, pending: RefCell::default(), repairable: Cell::new(false), firewall: RefCell::default() })
+        Some(ThisComputer {
+            exe: std::env::current_exe().ok()?,
+            pending: RefCell::default(),
+            repairable: Cell::new(false),
+            firewall: RefCell::default(),
+            #[cfg(feature = "secure-screens")]
+            secure: Default::default(),
+        })
     }
 
     pub fn facts(&self) -> Host {
@@ -184,7 +194,13 @@ impl ThisComputer {
                 })
                 .collect(),
             anywhere: anywhere(&v),
+            #[cfg(feature = "secure-screens")]
+            secure: self.secure.facts(),
+            #[cfg(not(feature = "secure-screens"))]
+            secure: None,
             // While nothing listens there is nothing to let in.
+            files: trust().is_none_or(|t| crate::host::files::folders_on(&t.current())),
+            files_open: v.status.as_ref().map(|s| s.files_open.iter().map(|f| (f.id, f.name.clone())).collect()).unwrap_or_default(),
             firewall: (v.allow || app::firewall_ports().1.is_some()).then(|| Firewall { text, tone, busy, can_repair: self.repairable.get() }),
         }
     }
@@ -196,6 +212,12 @@ impl ThisComputer {
     /// Changes `away.json`. The host agent sees it within a few seconds.
     pub fn anywhere(&self, f: impl FnOnce(&std::path::Path) -> Result<(), String>) -> Result<(), String> {
         f(&crate::away::settings::path().ok_or("Glide has no folder for its settings.")?)
+    }
+
+    /// Whether paired computers may look through the folders here. The agent asks each time.
+    pub fn show_files(&self, on: bool) -> Result<(), String> {
+        let Some(dir) = crate::host::trust::config_dir() else { return Err("Glide’s settings folder can’t be found.".into()) };
+        crate::host::trust::set_files_shown(&dir.join(crate::host::trust::CONFIG_FILE), on)
     }
 
     /// End the access of the paired computer with this key.

@@ -18,13 +18,18 @@ on:
         description: "Optional decimal fuzz seed for reproduction"
         required: false
         type: string
+      without_mac:
+        description: "Everything but the Mac job, for any branch. Never counts as CI OK"
+        required: false
+        type: boolean
+        default: false
   schedule:
     - cron: "23 4 * * 1"
 
 concurrency:
-  group: ci-${{ github.ref }}
-  # Cancel superseded runs on pull requests; let every push to main finish.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.ref }}${{ inputs.without_mac && '-without-mac' || '' }}
+  # Cancel superseded runs on pull requests and without a Mac; let every push to main finish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || inputs.without_mac == true }}
 
 permissions:
   contents: read
@@ -48,6 +53,7 @@ jobs:
       mac: ${{ steps.areas.outputs.mac }}
       rust: ${{ steps.areas.outputs.rust }}
       msix: ${{ steps.areas.outputs.msix }}
+      secure_on: ${{ steps.areas.outputs.secure_on }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -65,6 +71,9 @@ jobs:
           # the pathspecs changed and 1 when something did; anything else (a
           # missing base commit, a git error) runs every job.
           mac=true rust=true msix=true
+          # Where the job `secure` runs: on the older Windows too when something of it changed. Only
+          # that machine has a mouse pointer.
+          secure_on='["windows-latest", "windows-2022"]'
           diff_rc() {
             local rc=0
             git diff --quiet "$BASE_SHA...HEAD" -- "$@" || rc=$?
@@ -89,7 +98,10 @@ jobs:
               msix_diff="$(diff_rc packaging/windows/msix/ packaging/windows/build-msix.ps1 \
                 tools/make_icon.py .github/workflows/ci.yml .github/workflows/release.yml \
                 windows/src/packaged.rs windows/src/win/packaged.rs)"
-              case "$all$changelog$not_windows$not_mac$msix_diff" in
+              secure_diff="$(diff_rc windows/src/secure/ windows/src/bin/glide-secure.rs \
+                windows/examples/secure-probe.rs windows/tests/secure-services.ps1 \
+                windows/assets/fonts/ .github/workflows/ci.yml)"
+              case "$all$changelog$not_windows$not_mac$msix_diff$secure_diff" in
                 *[!01]*)
                   echo "::warning::git diff failed; running every job" ;;
                 0*) ;;  # no changes at all: fail open
@@ -97,12 +109,13 @@ jobs:
                   if [ "$changelog$not_windows" = 00 ]; then mac=false; fi
                   if [ "$changelog$not_mac" = 00 ]; then rust=false; fi
                   if [ "$msix_diff" = 0 ]; then msix=false; fi
-                  if [ "$msix" = true ]; then rust=true; fi ;;
+                  if [ "$msix" = true ]; then rust=true; fi
+                  if [ "$secure_diff" = 0 ]; then secure_on='["windows-latest"]'; fi ;;
               esac
             fi
           fi
-          echo "mac=$mac rust=$rust msix=$msix"
-          { echo "mac=$mac"; echo "rust=$rust"; echo "msix=$msix"; } >> "$GITHUB_OUTPUT"
+          echo "mac=$mac rust=$rust msix=$msix secure_on=$secure_on"
+          { echo "mac=$mac"; echo "rust=$rust"; echo "msix=$msix"; echo "secure_on=$secure_on"; } >> "$GITHUB_OUTPUT"
       - name: Review map
         if: github.event_name == 'pull_request'
         env:
@@ -126,7 +139,9 @@ jobs:
       - run: |
           python -m pip install --only-binary=:all: --require-hashes -r tools/requirements.txt
       - name: Version consistency (VERSION, Cargo.toml, Version.swift) and changelog entry
-        run: tools/release.sh check
+        run: |
+          python3 tools/changelog.py --selftest
+          tools/release.sh check
       - name: Regenerate and compare
         run: |
           python3 tools/glide_noise.py                                # official Noise vectors
@@ -145,6 +160,8 @@ jobs:
           cmp "$RUNNER_TEMP/u.json" docs/usb-vectors.json
           python3 tools/glide_udp.py --vectors "$RUNNER_TEMP/p.json"         # §9 UDP video path
           cmp "$RUNNER_TEMP/p.json" docs/udp-vectors.json
+          python3 tools/glide_pads.py --vectors "$RUNNER_TEMP/g.json"        # §3.10 touch and pen, §11 game controllers
+          cmp "$RUNNER_TEMP/g.json" docs/pad-vectors.json
           python3 tools/glide_secure.py --vectors "$RUNNER_TEMP/q.json"      # §10 secure screens: inner connection
           cmp "$RUNNER_TEMP/q.json" docs/secure-vectors.json
           python3 tools/glide_away.py --vectors "$RUNNER_TEMP/a.json"        # AWAY_PROTOCOL.md: reaching a computer from anywhere
@@ -183,11 +200,10 @@ jobs:
       contents: read
     name: Mac host (Swift build + selftest)
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.mac != 'false' }}
+    if: ${{ !cancelled() && needs.changes.outputs.mac != 'false' && !inputs.without_mac }}
     # Pull requests build on Intel: GitHub is short of arm64 Macs, and a job that gets none within
     # about 15 minutes is cancelled. Same macOS, Xcode and Swift, and the code has no
-    # architecture-specific parts. Pushes to main and releases (release.yml) build on arm64, which
-    # is what Glide ships.
+    # architecture-specific parts except MacVideo.swift. Releases (release.yml) build for both.
     runs-on: ${{ github.event_name == 'pull_request' && 'macos-26-intel' || 'macos-latest' }}
     # A Mac that dies in the middle of a job counts as running until this is over (GitHub adds 10
     # minutes); ci-retry.yml then starts the job again. The slowest good run took 23 minutes.
@@ -231,7 +247,10 @@ jobs:
         # With Xcode, plain `swift test` finds swift-testing. The native-backend fallback needs the
         # Testing framework's location spelled out (Command Line Tools-only setups).
         run: |
-          if ! swift test; then
+          set -o pipefail
+          if ! swift test 2>&1 | tee "$RUNNER_TEMP/unit-tests.log"; then
+            # Built, ran and failed: building again would only use up the job's time.
+            if grep -q 'Test run with .* failed' "$RUNNER_TEMP/unit-tests.log"; then exit 1; fi
             echo "::warning::default build system failed; retrying with --build-system native"
             DEV="$(xcode-select -p)"
             F="$DEV/Library/Developer/Frameworks"; [ -d "$F" ] || F="$DEV/Platforms/MacOSX.platform/Developer/Library/Frameworks"
@@ -270,7 +289,7 @@ jobs:
     steps:
       - name: Install FFmpeg, PipeWire, xkbcommon, clang and Rust
         working-directory: /
-        run: pacman -Syu --noconfirm --needed ffmpeg libpipewire libxkbcommon clang pkgconf rust git
+        run: pacman -Syu --noconfirm --needed ffmpeg fuse3 libpipewire libxkbcommon clang pkgconf rust git
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -368,6 +387,10 @@ jobs:
         run: |
           python3 -m pip install --only-binary=:all: --require-hashes -r ../tools/requirements.txt
           cargo test --locked --lib paste_mock -- --ignored
+      - name: Files of the other computer in a mounted folder (Linux)
+        run: |
+          command -v fusermount3 || sudo apt-get install -y -qq fuse3
+          cargo test --locked --lib promised -- --ignored
       - name: cargo clippy (Linux, and the Windows target for src/win)
         # Lint levels are in Cargo.toml [lints]. `cargo fmt --check` isn't enforced yet: the tree
         # predates rustfmt and CONTRIBUTING asks to format only touched code.
@@ -600,6 +623,20 @@ jobs:
           $exe = cargo test --locked --lib --no-run --message-format=json | ConvertFrom-Json |
             Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable } | Select-Object -Last 1 -ExpandProperty executable
           tests\repair-unelevated.ps1 -TestExe $exe
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      # This machine has no graphics card and no HEVC add-on.
+      - name: A PC without HEVC gets a picture, and the right colors
+        timeout-minutes: 10
+        run: |
+          python -m pip install --only-binary=:all: --require-hashes -r ../tools/requirements.txt
+          cargo build --locked --features test-hooks --bin Glide
+          python tests/any_pc.py target/debug/Glide.exe
+      # Changes the monitor's mode for a moment, so it is ignored elsewhere.
+      - name: The monitor gets another mode, and everything comes back
+        timeout-minutes: 6
+        run: cargo test --locked --lib host::win::fit::tests::a_real_switch_and_back -- --ignored --nocapture
       # Shows a protected desktop for a moment, so it is ignored elsewhere.
       - name: Protected desktop is noticed, and capture and input recover
         timeout-minutes: 6
@@ -643,11 +680,16 @@ jobs:
   secure:
     permissions:
       contents: read
-    name: Secure screens (services, pipes and files on Windows)
+    name: Secure screens (services, pipes and files on ${{ matrix.os }})
     needs: [changes, cross-secure]
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.cross-secure.result == 'success' }}
-    runs-on: windows-latest
-    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Not known: `changes` failed, and then everything runs.
+        os: ${{ fromJSON(needs.changes.outputs.secure_on || '["windows-latest", "windows-2022"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -732,7 +774,9 @@ jobs:
   # skipped as not needed (a skipped job reports nothing, so it can't be required itself).
   ci-ok:
     permissions: {}
-    name: CI OK
+    # GitHub takes a check by its name, whichever run on that commit it comes from. So a run without the
+    # Mac job must not say "CI OK": the commit would look ready to merge.
+    name: ${{ inputs.without_mac && 'CI without a Mac (not enough to merge)' || 'CI OK' }}
     if: always()
     needs: [changes, vectors, mac, rust, cross, cross-secure, linux, windows, windows-release, planted, secure, msi, msix]
     runs-on: ubuntu-latest

@@ -63,18 +63,49 @@ lock screen.
 | `SetMode` frame-rate limit, `RequestKeyframe` (refresh the picture) | yes | yes |
 | Video over UDP on direct connections (§9), TCP as the fallback; from 0.9.8 on | yes | yes |
 | Choosing the display to stream (§3.5) | yes | yes |
+| A screen that fits the viewer (§3.3), after 0.9.8 | yes | yes |
 | Input extensions (§3.6): relative mouse, lock keys, media keys, scroll source | yes | yes |
+| Touch and pen (§3.10), after 0.9.8 | yes (Windows 10 1809 and later) | pen only: a Mac has no touchscreen |
+| Game controllers (§11), after 0.9.8 | yes, if ViGEmBus is installed | yes |
 | Sound (§3.2) | yes (WASAPI) | yes |
 | Clipboard (§5): text and images, both ways | yes | yes |
 | File transfer (§6), both ways | yes | yes |
 | Files copied on the PC, pasted on the viewer (§6.7) | yes | not yet: they're fetched into the download folder |
 | Files copied on the viewer, pasted on the PC (§6.8) | yes | yes |
-| Hybrid 4:4:4 sharp layer | not yet | not yet |
+| Hybrid mode (§3.1): full-color sharp text once the picture settles | not yet | yes, where the Mac decodes HEVC 4:4:4 in hardware |
 | Dial-out from the host (§0) | not yet: the host only listens | not yet: the viewer only dials |
 
 Capabilities the programs don't implement are simply not advertised (`codec_caps` bits, `InputCaps`,
 `ClipboardCaps`, `FileCaps`), so the existing negotiation keeps each side from sending what the
 other can't handle.
+
+## A screen that fits yours
+
+When you connect to a PC, Glide gives its monitor the resolution and text size that suit your screen best, and
+puts everything back when you leave. There is nothing to set. It needs this version of Glide on both
+computers.
+
+- **It only switches if that is clearly better,** for example 1920×1080 on a 4K monitor when you sit at a
+  1920×1080 laptop. The text size changes only if text would be much too small or too large for you. The
+  refresh rate stays if the monitor can do it at that resolution.
+- **It leaves the monitor alone** while somebody uses the PC, while a full-screen game or a presentation runs,
+  and when you may only watch. During a session it doesn't switch again by itself, unless you change to another
+  of the PC's displays.
+- **Afterwards** resolution, text size, HDR, the arrangement of the monitors and the places of windows are as
+  before. That happens 10 seconds after you left, so a short interruption changes nothing, or when a game has
+  ended. If Glide or the PC crashed, it happens at the next start. What somebody changed at the PC in the
+  meantime stays.
+- **To choose yourself,** open **Controls → Display Mode** on the Mac, or **Display mode** in the menu of the
+  Windows and Linux viewers: text at 100, 150 or 200 % (or the closest the PC's monitor can do), or *Don't
+  change it*. The choice holds for the session.
+- **To turn it off on the PC,** set `"display": {"mode": "manual"}` in `%APPDATA%\Glide\host.json` and restart
+  Glide there. The menu still works then.
+- **If a monitor shows no picture** after a switch, it gets its own resolution back after 6 seconds, and
+  Glide doesn't switch it by itself any more.
+
+**A PC without a monitor** has no picture to show: Windows only makes a desktop on something that looks like a
+monitor. A dummy plug for HDMI or DisplayPort helps (about 10 USD), and Glide fits it like any other monitor.
+Glide brings no display driver of its own; [why, and what there is](design/FITTED_SCREEN.md#a-pc-without-a-monitor-the-driver).
 
 ## Known limits on the Windows host
 
@@ -102,6 +133,9 @@ other can't handle.
   UAC turned off it starts as before.
 - **One display at a time:** the main one, or the one picked on the Mac
   ([Session controls](#session-controls)). Mirrored monitors count as one.
+- **Game controllers** need the ViGEmBus driver, which Glide uses if it is there but doesn't install
+  ([why](design/CONTROLLERS.md#windows-vigembus-but-only-if-its-there)). Up to four, all as Xbox controllers.
+- **Touch and pen,** like the mouse, don't reach the windows of programs that run as administrator.
 - Whole frames are encoded when the screen changes (no dirty-rect patches yet).
 - Cursor shapes are scaled to encoded pixels, as the Mac host does.
 - **HDR:** with Windows HDR on, the host captures the desktop in HDR and tone-maps it to the SDR
@@ -237,6 +271,7 @@ Everything you can adjust during a session is in one **Controls** menu. Open it:
 | Item | What it does |
 |---|---|
 | Display | Which of the PC's displays you see: **Automatic (Main Display)** or one of them. Only with a PC that has several, and Glide 0.9.7 or later on it |
+| Display Mode | How the other computer sets its own display for this session: see [A screen that fits yours](#a-screen-that-fits-yours). Only with one that can change it |
 | Stream Resolution | **Match This Mac's Display** (default), or at most 2560 or 1920 pixels wide. The window keeps its size |
 | Frame Rate | **Match This Mac's Display** (default), or at most 60 or 30 fps |
 | Send to PC | Start menu, Task View, Switch Windows, Task Manager, Screenshot, File Explorer. Sent as Windows shortcuts whatever the modifier mapping |
@@ -353,12 +388,16 @@ This needs Glide 0.9.7 or later on both computers. For files, see the next secti
 Files and folders go both ways over the session's encrypted connection.
 
 - **Mac → PC:** drag them from Finder onto the session, or choose **Files → Send Files to the PC…** in the
-  Controls menu. They land in `Downloads\Glide` on the PC.
+  Controls menu. They land in `Downloads\Glide` on the PC. Mails and attachments from Mail, and pictures from
+  Photos or a web page, can be dragged in the same way.
 - **Mac → PC, into any folder:** copy them in Finder (⌘C), click the session, and paste in the folder on the
   PC (⌘V or Ctrl+V in Explorer). See [Pasting Mac files on the PC](#pasting-mac-files-on-the-pc).
 - **PC → Mac:** copy them on the PC (Ctrl+C in Explorer), then press ⌃⌥⇧V in the session, or choose
   **Files → Get Files Copied on the PC**. They land in the folder chosen in Settings → Sharing,
   `~/Downloads/Glide` unless you change it. A notification shows them in Finder.
+- **The PC's files in a window,** also without its screen: right-click the PC in the list and choose **Show Files**, or
+  **Files → Show Files on the PC** in a session. What the PC's person sees and how to turn it off is in the
+  [user guide](USER_GUIDE.md#files-window).
 - The title bar and the connection bar show how far a transfer is. ⌃⌥⇧X cancels it.
 - Nothing is overwritten: a second `a.txt` becomes `a (2).txt`. Every file is checked after it arrives, and
   marked as downloaded from the internet. Glide never opens received files.
@@ -398,6 +437,9 @@ a Mac.
 
 This needs Glide 0.9.7 or later on both computers. Pasting Mac files on the PC needs 0.9.8 or later.
 
+A Windows PC or a Linux computer that controls this PC can paste its files here in the same way, by the same
+rules, with Glide 0.9.9 or later on it. There, Ctrl+Alt+Shift+X cancels.
+
 ### Relative mouse
 
 Normally the PC's pointer goes where the Mac's pointer is. Games and 3D programs that turn the view
@@ -405,6 +447,12 @@ with the mouse need its movement instead, or the view stops at the edge of the p
 to that: the Mac's pointer disappears and stays in the session, and only its movement is sent. Pointer
 speed is then the PC's setting, not the Mac's. ⌃⌥⇧G again, ⌃⌥⇧K or another window ends it. The Controls
 menu gives the pointer back while it is open.
+
+### Game controllers and drawing tablets
+
+A controller connected to the Mac works in games on the PC while the session has the keyboard. The pen of a
+graphics tablet arrives as a pen, with pressure and tilt.
+[More about both](USER_GUIDE.md#game-controllers-touch-and-pen).
 
 ### Lock keys and media keys
 
@@ -433,6 +481,8 @@ ordinary keys, and media keys stay with the Mac.
   [Session controls](#session-controls). Changes apply to running sessions at once.
 - **Exchange files with the other computer** (`files`, on by default): see [File transfer](#file-transfer).
   Applies from the next connection.
+- **Use game controllers on the other computer** (`controllers`, on by default): see
+  [Game controllers and drawing tablets](#game-controllers-and-drawing-tablets). Applies at once.
 - **Prefer Tailscale when connecting** (`preferTailscale`, on by default): see
   [TAILSCALE.md](TAILSCALE.md). `--tailscale` / `--no-tailscale` override it for one run.
 - **Session shortcuts:** the list above, for reference.

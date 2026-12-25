@@ -8,7 +8,7 @@ Glide has two parts:
 
 | Part | Runs on | Release file |
 |---|---|---|
-| **Host** (`Glide.app`) | The Mac you want to control: macOS 14 or later, Apple silicon | `Glide-<version>-macos-arm64.dmg` (or `.zip`) |
+| **Host** (`Glide.app`) | The Mac you want to control: macOS 14 or later, Apple silicon or Intel (up to 0.9.8: Apple silicon only) | `Glide-<version>-macos-universal.dmg` (or `.zip`) |
 | **Glide for Windows** (`Glide.exe`) | The Windows PC you control it from: Windows 10/11 x64 | `Glide-<version>-windows-x64.zip` (or the `.msi`) |
 
 To control a Windows PC from a Mac instead (preview), the same two downloads carry the other
@@ -45,7 +45,7 @@ reputation. Check a download yourself:
 on Windows, `Get-AuthenticodeSignature .\Glide.exe` should say `Valid` and name the signer. Releases without a
 Developer ID are signed ad hoc or with the project's own certificate, as described below.
 
-**Before you start:**
+## Before you start
 
 - Glide connects the two machines directly, with no relay server, on port 7420: TCP for everything, plus UDP for
   video (it falls back to TCP if UDP is blocked). The PC dials
@@ -55,12 +55,26 @@ Developer ID are signed ad hoc or with the project's own certificate, as describ
   automatically, shows your Tailscale MagicDNS name and IP first, lists your peers in the
   computer list, and falls back to LAN when Tailscale isn't running. See
   [`TAILSCALE.md`](TAILSCALE.md).
-- The PC needs a GPU that decodes HEVC in hardware, plus the "HEVC Video Extensions" from the
-  Microsoft Store.
-  Hybrid and sharp mode need HEVC 4:4:4 decoding, which recent NVIDIA and Intel GPUs have. On
-  other GPUs, Glide uses `fast` mode (4:2:0 only).
-- Intel Macs are not supported. The x86_64 host compiles, but Intel Macs have no hardware
-  HEVC 4:4:4 encoder, and the host doesn't fall back to fast mode on its own yet.
+- Any PC with Windows 10 or 11 (x64) gets a picture. Glide tries what the PC can decode and picks the
+  best. (Up to version 0.9.8, a PC needs HEVC: the first two rows.)
+
+  | The PC has | What you get |
+  |---|---|
+  | A recent NVIDIA or Intel GPU and the "HEVC Video Extensions" from the Microsoft Store | Everything: `hybrid` and `sharp` mode, with text in full color (HEVC 4:4:4) |
+  | Another GPU that decodes HEVC, and the HEVC Video Extensions | `fast` mode (4:2:0): colored text is a little softer |
+  | A GPU, but no HEVC Video Extensions | `fast` mode with H.264, which needs more bandwidth for the same picture |
+  | No GPU that decodes video, as in most virtual machines | The processor decodes H.264: at most 1920 pixels wide and 60 pictures a second, fewer if the processor is slow |
+
+  If the extensions would make your picture sharper, **Settings → Picture and sound** says so and has a button that
+  opens them in the Microsoft Store. Windows N editions also need Microsoft's Media Feature Pack
+  (Windows Settings → Optional features); without it they have no video decoder at all.
+- From version 0.9.9, Glide also runs on Intel Macs with macOS 14 or later: most Macs from 2018 on. No real
+  Intel Mac with a graphics encoder has been tried yet, only GitHub's virtual ones. Controlling a PC or a Mac from an Intel Mac works as from any Mac.
+  When an Intel Mac is the one being controlled, two things are different:
+  - `fast` mode only, so colored text is a little softer: Intel Macs have no encoder for full color (HEVC 4:4:4).
+  - Fewer pictures a second, or a smaller picture, on a large display, if the Mac's encoder can't keep up. Glide
+    adjusts that by itself.
+  - A virtual Mac without a graphics encoder sends at most 1920 pixels across, because the processor does the work.
 
 ## Quick install
 
@@ -69,7 +83,7 @@ window lists your computers.
 
 **Mac**
 
-1. Download `Glide-<version>-macos-arm64.dmg`, open it and drag **Glide** to
+1. Download `Glide-<version>-macos-universal.dmg`, open it and drag **Glide** to
    **Applications**.
 2. Open Glide from Applications. A notarized release (see *Signed builds* above) just opens.
    Otherwise, the first time macOS says it can't check it: open **System Settings → Privacy &
@@ -188,7 +202,7 @@ allow it, remove the quarantine flag that the browser added:
 
 ```sh
 cd ~/Downloads
-ditto -x -k Glide-<version>-macos-arm64.zip .      # or double-click the zip in Finder
+ditto -x -k Glide-<version>-macos-universal.zip .      # or double-click the zip in Finder
 xattr -dr com.apple.quarantine Glide.app
 mkdir -p ~/Applications
 mv Glide.app ~/Applications/
@@ -210,7 +224,7 @@ the rest of the guided setup:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sudoBrandino/glide/main/install.sh \
-  | bash -s -- --app ~/Downloads/Glide-<version>-macos-arm64.zip
+  | bash -s -- --app ~/Downloads/Glide-<version>-macos-universal.zip
 ```
 
 From a clone of the repository, `./install.sh --app …` does the same.
@@ -554,7 +568,8 @@ host rotates it at 10 MiB and keeps the previous one as `glide-host.log.1`); on 
 | A message about protocol v1, or "unsupported protocol version" | The other side runs an older build. Install the same release on both |
 | The viewer waits forever ("Waiting for host on port 7420…") | It has no Mac address, so it only listens. Edit the computer in Glide and enter the Mac's address, or give the Mac the PC's address (its setup window, or `--set-connect`) and check This computer's firewall check |
 | Can't connect to the Mac | Check the address and that port 7420 is reachable (`Test-NetConnection MAC-ADDRESS -Port 7420` in PowerShell), and the macOS firewall ([2.4](#24-mac-firewall)) |
-| No hybrid or sharp mode, or no picture at all | Install the HEVC Video Extensions. `Glide.exe --viewer --probe` prints what the GPU can decode |
+| No hybrid or sharp mode | See **Settings → Picture and sound**: if the HEVC Video Extensions are missing, there is a button to get them. Otherwise the GPU can't decode full color. `Glide.exe --viewer --probe` prints what the PC can decode |
+| No picture at all | Update Glide on the PC: up to version 0.9.8 it needs the HEVC Video Extensions. On a Windows N edition, install the Media Feature Pack |
 | Blurry picture | See *Blurry picture* in the user guide's [Troubleshooting](USER_GUIDE.md#troubleshooting) section |
 
 When you report a bug, include `glide-host --version`, `Glide.exe --version`, the Mac and

@@ -3,7 +3,6 @@
 //! is sent and applied, echo suppression and the privacy rules. The platform reads and writes the
 //! clipboard, and names each state of it with a marker that changes when the content does.
 
-use super::files::SessionFiles;
 use super::log;
 use crate::clipboard::{content_hash, data_hash, png_refusal, EchoGuard, LocalClip};
 use crate::lock::{Ask, Lock, Question, Sent, Watch};
@@ -106,6 +105,19 @@ pub fn secrets_gone(limit: Duration) {
     let _ = SECRETS.1.wait_timeout_while(SECRETS.0.lock().unwrap(), limit, |n| *n > 0);
 }
 
+/// Who tells the other computer about files copied here (§6.7, §6.8). Called on the clipboard's thread.
+pub trait CopiedFiles: Send + Sync {
+    /// The other computer can paste them.
+    fn announces(&self) -> bool;
+    fn announce(&self, paths: Vec<PathBuf>);
+    /// They are no longer on the clipboard.
+    fn withdraw(&self);
+    /// Clipboard sync has begun, and said so.
+    fn begin(&self) {}
+    /// Everything that was copied until now was reported.
+    fn look(&self) {}
+}
+
 /// Clipboard sync of one session.
 pub struct ClipSync {
     tx: Sender,
@@ -134,7 +146,7 @@ pub struct ClipSync {
     /// The user turned sync off meanwhile (`set_sharing`).
     off: bool,
     /// The session's files, with either direction of pasting (§6.7, §6.8) negotiated or not.
-    files: Option<Arc<SessionFiles>>,
+    files: Option<Arc<dyn CopiedFiles>>,
     /// The viewer was told about files that are still on the clipboard.
     announced: bool,
     /// Whether this computer is locked: then nothing that is copied here goes out, now or later.
@@ -226,13 +238,13 @@ impl ClipSync {
         }
     }
 
-    pub fn with_files(&mut self, files: Arc<SessionFiles>) {
+    pub fn with_files(&mut self, files: Arc<dyn CopiedFiles>) {
         self.files = Some(files);
     }
 
     /// The files, if those copied here are announced.
-    fn announces(&self) -> Option<&Arc<SessionFiles>> {
-        self.files.as_ref().filter(|f| self.to_viewer && f.announces())
+    fn announces(&self) -> Option<&Arc<dyn CopiedFiles>> {
+        self.files.as_ref().filter(|f| self.to_viewer && !self.off && f.announces())
     }
 
     fn transferred(&self, to_host: bool, image: bool, bytes: usize) {
@@ -258,7 +270,7 @@ impl ClipSync {
         let formats = CLIP_CAPS_TEXT | CLIP_CAPS_PNG | if self.privacy { CLIP_CAPS_PRIVACY } else { 0 } | if self.switch.is_some() { CLIP_CAPS_SWITCH } else { 0 };
         let _ = self.tx.send_plaintext(&HostMsg::ClipboardCaps { formats, max_bytes: CLIPBOARD_MAX_BYTES as u32 }.encode());
         if let Some(f) = &self.files {
-            f.begin(true);
+            f.begin();
         }
     }
 
@@ -283,6 +295,13 @@ impl ClipSync {
         self.guard.baseline(marker);
         self.stays_here();
         false
+    }
+
+    /// Every change until now was looked at.
+    pub fn up_to_date(&self) {
+        if let Some(f) = &self.files {
+            f.look();
+        }
     }
 
     /// Before something that can hold this thread up: until it is done, no change is noticed. None =
@@ -600,12 +619,17 @@ pub(crate) mod tests {
             self.records().into_iter().map(|r| HostMsg::decode(r).unwrap()).collect()
         }
 
+        /// What has arrived completely. A large record is written in pieces: the start of one stays for the next look.
         pub(crate) fn records(&mut self) -> Vec<Vec<u8>> {
-            let b = std::mem::take(&mut *self.wire.0.lock().unwrap());
-            let mut r = &b[..];
+            let mut wire = self.wire.0.lock().unwrap();
             let mut v = vec![];
-            while !r.is_empty() {
-                v.push(self.opener.read_record(&mut r, &mut Vec::new()).unwrap().to_vec());
+            while let Some(len) = wire.first_chunk::<4>() {
+                let end = 4 + u32::from_le_bytes(*len) as usize;
+                if wire.len() < end {
+                    break;
+                }
+                let record: Vec<u8> = wire.drain(..end).collect();
+                v.push(self.opener.read_record(&mut &record[..], &mut Vec::new()).unwrap());
             }
             v
         }
@@ -629,10 +653,10 @@ pub(crate) mod tests {
     pub(crate) fn with_files(c: &mut ClipSync) -> crate::host::files::Ending {
         use crate::host::files::*;
         let caps = crate::protocol::CAP_CLIPBOARD | crate::protocol::CAP_FILES | crate::protocol::CAP_FILE_CLIP;
-        let info = SessionInfo { id: 1, viewer: "test".into(), caps, perms: None, audit: None };
-        let f = SessionFiles::start(Arc::new(NoDesk), &FileOptions::default(), ClipOptions::default(), &c.tx, info).unwrap();
+        let info = SessionInfo { id: 1, viewer: "test".into(), caps, perms: None, audit: None, who: crate::files::kept::Who { key: [1; 32], user: None }, files_only: false };
+        let f = SessionFiles::start(Arc::new(NoDesk), &FileOptions::default(), ClipOptions::default(), &c.tx, info, Default::default(), Arc::new(crate::host::person::Nobody)).unwrap();
         c.with_files(f.clone());
-        Ending(Some(f))
+        Ending { files: Some(f), lost: Box::new(|| false) }
     }
 
     fn text(s: &str) -> LocalClip {
@@ -643,6 +667,21 @@ pub(crate) mod tests {
     }
     fn set(s: &str, concealed: bool) -> Option<Apply> {
         Some(Apply::Set { text: Some(s.into()), png: None, concealed })
+    }
+
+    #[test]
+    fn half_a_record_waits_for_the_rest() {
+        let (tx, mut p) = Peer::link();
+        for pt in [&b"first"[..], &[7; 100_000], b"last"] {
+            tx.send_plaintext(pt).unwrap();
+        }
+        let all = std::mem::take(&mut *p.wire.0.lock().unwrap());
+        let mut got = vec![];
+        for piece in all.chunks(30_001) {
+            p.wire.0.lock().unwrap().extend_from_slice(piece);
+            got.extend(p.records());
+        }
+        assert!(got == [b"first".to_vec(), vec![7; 100_000], b"last".to_vec()]);
     }
 
     #[test]
@@ -1264,23 +1303,23 @@ pub(crate) mod tests {
     #[test]
     fn a_clipboard_kept_to_itself_gives_no_files() {
         use crate::host::files::*;
-        use crate::protocol::{FileMsg, FILE_CAPS_RECEIVE};
+        use crate::protocol::FileMsg;
         let (c, mut p) = Peer::sync(true, false, true);
         let caps = crate::protocol::CAP_CLIPBOARD | crate::protocol::CAP_FILES | crate::protocol::CAP_FILE_CLIP;
         let start = |receive| {
-            let info = SessionInfo { id: 1, viewer: "test".into(), caps, perms: None, audit: None };
+            let info = SessionInfo { id: 1, viewer: "test".into(), caps, perms: None, audit: None, who: crate::files::kept::Who { key: [1; 32], user: None }, files_only: false };
             let clip = ClipOptions { enabled: false, ..ClipOptions::default() };
-            SessionFiles::start(Arc::new(NoDesk), &FileOptions { receive, ..FileOptions::default() }, clip, &c.tx, info)
+            SessionFiles::start(Arc::new(NoDesk), &FileOptions { receive, ..FileOptions::default() }, clip, &c.tx, info, Default::default(), Arc::new(crate::host::person::Nobody))
         };
         assert!(start(false).is_none(), "nothing left to do");
         let f = start(true).unwrap();
-        let _end = Ending(Some(f.clone()));
+        let _end = Ending { files: Some(f.clone()), lost: Box::new(|| false) };
         assert!(!f.announces());
         f.begin(false);
         f.on_message(FileMsg::Pull); // it asks anyway
         assert!(matches!(
             &p.got()[..],
-            [HostMsg::File(FileMsg::Caps { flags: FILE_CAPS_RECEIVE, .. }), HostMsg::File(FileMsg::PullResult { status: crate::files::status::DECLINED, .. })]
+            [HostMsg::File(FileMsg::Caps { flags: 0b1_0001, .. }), HostMsg::File(FileMsg::PullResult { status: crate::files::status::DECLINED, .. })]
         ));
     }
 
@@ -1291,7 +1330,7 @@ pub(crate) mod tests {
         let (mut c, mut p) = Peer::new(true, false, true);
         let _files = with_files(&mut c);
         c.start(1);
-        assert!(matches!(&p.got()[..], [HostMsg::ClipboardCaps { .. }, HostMsg::File(FileMsg::Caps { flags: 7, .. })]));
+        assert!(matches!(&p.got()[..], [HostMsg::ClipboardCaps { .. }, HostMsg::File(FileMsg::Caps { flags: 0b1_0111, .. })]));
         assert!(!c.changed_to_files(1, false), "copied before the session");
         assert!(c.changed(2, false));
         c.local(text("hi"), false, 2);

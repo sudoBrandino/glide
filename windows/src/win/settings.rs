@@ -26,6 +26,7 @@ use windows::core::{w, HRESULT, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// `GLIDE_SETTINGS_DUMP`: the next place.
@@ -98,13 +99,14 @@ pub fn show_at(owner: Option<HWND>, place: Place) {
     let store = super::app::store_snapshot();
     let signin = signin(host.is_some());
     let initial = Settings::from_config(&store.config, signin.on);
-    let (running, has444) = super::app::settings_running();
+    let (running, found) = super::app::settings_running();
     let default_dir = super::files::default_download_dir().display().to_string();
     let config_path = store.path();
     let facts = Facts {
         host: host.as_ref().map(|h| h.facts()),
         signin,
-        has444,
+        has444: found.sharp(),
+        addon_missing: found.addon_missing,
         has_host: store.config.host.as_deref().is_some_and(|h| !h.trim().is_empty()),
         usb_disabled: super::usb::policy().disabled,
         default_dir: default_dir.clone(),
@@ -242,6 +244,12 @@ impl Window {
     fn follow(&self) {
         let (Some(host), false) = (&self.host, self.window.get().is_invalid()) else { return };
         host.poll();
+        #[cfg(feature = "secure-screens")]
+        if let Some((text, problem)) = host.secure.poll() {
+            if let Ok(mut v) = self.view.try_borrow_mut() {
+                v.say(text, problem);
+            }
+        }
         let (facts, signin) = (host.facts(), signin(true));
         // Drawing it? The next tick is soon.
         let Ok(mut v) = self.view.try_borrow_mut() else { return };
@@ -279,6 +287,11 @@ impl Window {
                 self.view.borrow_mut().draft = d;
                 self.save();
             }
+            Action::GetAddon => {
+                let link = wide(crate::decoding::ADDON_LINK);
+                // SAFETY: the link ends with a zero and lives for the call.
+                unsafe { ShellExecuteW(Some(h), w!("open"), PCWSTR(link.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+            }
             Action::CopyViewerKey => {
                 let text = self.view.borrow().facts.fingerprint.clone();
                 self.copy(h, Action::CopyViewerKey, Some(text));
@@ -294,6 +307,8 @@ impl Window {
                 }
                 Ok(())
             }),
+            Action::ShowFiles(on) => self.host(|x| x.show_files(on)),
+            Action::EndFiles(id) => super::glide_app::end_files(id),
             Action::Pairing(open) => super::glide_app::pairing(open),
             Action::Remove(key) => self.host(|x| x.remove(&key)),
             Action::Anywhere(text) => match crate::away::link::Link::parse(&text) {
@@ -315,6 +330,19 @@ impl Window {
                     self.view.borrow_mut().ask("Repair Windows Firewall?".into(), text, "Continue", Action::RepairNow);
                 }
             }
+            #[cfg(feature = "secure-screens")]
+            Action::AllowSecure => self.host(|x| {
+                x.secure.set_up(h);
+                Ok(())
+            }),
+            #[cfg(feature = "secure-screens")]
+            Action::RemoveSecure(key) => self.host(|x| {
+                x.secure.remove(&key);
+                Ok(())
+            }),
+            // No release shows what asks for it.
+            #[cfg(not(feature = "secure-screens"))]
+            Action::AllowSecure | Action::RemoveSecure(_) => {}
             Action::RepairNow => self.host(|x| {
                 x.check_firewall(h, true);
                 Ok(())

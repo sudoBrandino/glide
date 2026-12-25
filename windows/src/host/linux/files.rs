@@ -1,29 +1,55 @@
 //! The Linux half of the host's file transfer (`host::files`): the files copied in a file manager, and
 //! where received ones go.
 
-use super::clipboard;
-use crate::host::files::{FileDesk, OnClipboard};
+use super::clipboard::{self, Placer};
+use crate::host::files::{FileDesk, OnClipboard, Promise};
+use crate::host::folders::Places;
+use crate::paste::Paste;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 pub struct Desk;
 
+/// Where Glide keeps settings and keys. The host's stay in ~/.config also when XDG_CONFIG_HOME names another
+/// folder (`host::trust::config_dir`), the viewer's go there (`config::config_dir`).
+fn own_folders(env: impl Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+    let home = env("HOME").filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".config/glide"));
+    crate::config::config_dir_from(env).into_iter().chain(home).collect()
+}
+
+impl Promise for Placer {
+    fn changed(&self) {
+        Placer::changed(self);
+    }
+    fn stop(&self) {
+        Placer::stop(self);
+    }
+}
+
 impl FileDesk for Desk {
     fn download_dir(&self, configured: Option<&str>) -> PathBuf {
         let home = home();
         match configured {
             Some(d) => in_home(&home, d),
-            None => {
-                let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
-                let dirs = config.unwrap_or_else(|| home.join(".config")).join("user-dirs.dirs");
-                downloads(&home, &std::fs::read_to_string(dirs).unwrap_or_default()).join("Glide")
-            }
+            None => user_dir(&home, &user_dirs(&home), "DOWNLOAD", "Downloads").join("Glide"),
         }
+    }
+
+    fn places(&self) -> Option<Places> {
+        let home = home();
+        let dirs = user_dirs(&home);
+        let of = |key: &str, name: &str| Some(user_dir(&home, &dirs, key, name));
+        let named = vec![("Home", Some(home.clone())), ("Desktop", of("DESKTOP", "Desktop")), ("Documents", of("DOCUMENTS", "Documents")), ("Downloads", of("DOWNLOAD", "Downloads"))];
+        Some(Places::new(named, own_folders(|k| std::env::var(k).ok())))
     }
 
     fn copied(&self) -> Result<OnClipboard, String> {
         clipboard::copied_files()
+    }
+
+    fn promise(&self, paste: Paste) -> Option<Result<Box<dyn Promise>, String>> {
+        Some(Placer::start(paste).map(|p| Box::new(p) as Box<dyn Promise>))
     }
 
     fn locked(&self) -> bool {
@@ -41,12 +67,19 @@ fn in_home(home: &Path, dir: &str) -> PathBuf {
     home.join(rest.map_or(dir, |r| r.trim_start_matches('/')))
 }
 
-/// The Downloads folder, whatever it is called here. `dirs`: xdg-user-dirs' file.
-fn downloads(home: &Path, dirs: &str) -> PathBuf {
-    let of = |l: &str| Some(l.trim().strip_prefix("XDG_DOWNLOAD_DIR=")?.trim_matches('"').trim_end_matches('/').to_string());
+/// xdg-user-dirs' file.
+fn user_dirs(home: &Path) -> String {
+    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
+    std::fs::read_to_string(config.unwrap_or_else(|| home.join(".config")).join("user-dirs.dirs")).unwrap_or_default()
+}
+
+/// The Downloads folder or another one, whatever it is called here. `dirs`: `user_dirs`.
+fn user_dir(home: &Path, dirs: &str, key: &str, name: &str) -> PathBuf {
+    let key = format!("XDG_{key}_DIR=");
+    let of = |l: &str| Some(l.trim().strip_prefix(&key)?.trim_matches('"').trim_end_matches('/').to_string());
     // The home folder itself means that there is none.
     let own = dirs.lines().rev().find_map(of).filter(|d| !d.is_empty()).map(|d| in_home(home, &d)).filter(|d| d != home);
-    own.unwrap_or_else(|| home.join("Downloads"))
+    own.unwrap_or_else(|| home.join(name))
 }
 
 /// What file managers offer copied files as; the first is the standard, the second GNOME's own.
@@ -92,6 +125,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn both_folders_with_keys_are_glides_own() {
+        let own = |v: &'static [(&'static str, &'static str)]| own_folders(move |k| v.iter().find(|p| p.0 == k).map(|p| p.1.to_string()));
+        let host = PathBuf::from("/h/.config/glide");
+        assert!(own(&[("HOME", "/h")]).contains(&host));
+        let moved = own(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "/x")]);
+        assert!(moved.contains(&host) && moved.contains(&"/x/glide".into()), "{moved:?}");
+        let named = own(&[("HOME", "/h"), ("GLIDE_CONFIG_DIR", "/g")]);
+        assert!(named.contains(&host) && named.contains(&"/g".into()), "{named:?}");
+        // What the host really uses is one of them.
+        let real = own_folders(|k| std::env::var(k).ok());
+        assert!(crate::host::trust::config_dir().is_none_or(|d| real.contains(&d)), "{real:?}");
+    }
+
+    #[test]
     fn lists_of_file_managers() {
         let p = |l: &str| listed(l.as_bytes());
         // Dolphin and the standard, Nautilus' own, and a cut instead of a copy.
@@ -107,7 +154,7 @@ mod tests {
     #[test]
     fn received_files_go_to_the_downloads_folder() {
         let home = Path::new("/h/me");
-        let d = |s: &str| downloads(home, s);
+        let d = |s: &str| user_dir(home, s, "DOWNLOAD", "Downloads");
         assert_eq!(d(""), Path::new("/h/me/Downloads"));
         assert_eq!(d("# made by xdg-user-dirs-update\nXDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"$HOME/Téléchargements\"\n"), Path::new("/h/me/Téléchargements"));
         assert_eq!(d("XDG_DOWNLOAD_DIR=\"/data/in/\""), Path::new("/data/in"));

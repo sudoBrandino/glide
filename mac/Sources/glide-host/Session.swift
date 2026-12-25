@@ -183,6 +183,16 @@ final class Session: @unchecked Sendable {
     }
     /// Set before `start()`; tests shorten it.
     var liveness = Liveness()
+    /// The same for a connection that is only for files: its viewer pings every 10 s (PROTOCOL.md §15.1).
+    var filesReadTimeout: TimeInterval = 60
+    /// This connection is only for files (§15.1): no picture, sound, input or clipboard. Session queue, set once.
+    private(set) var filesOnly = false
+    /// The switch "Show files to paired computers", as it is now.
+    var foldersOn: () -> Bool = { false }
+    /// Session queue: whom the person here sees while it is open.
+    private var visitor: FilesVisitor?
+    /// Session queue: the viewer closed the connection in order.
+    private var hungUp = false
     private var livenessTimer: DispatchSourceTimer?
     /// Protocol only, as in GLIDE_HOST_TEST_MODE (no capture, input, display changes or status UI)
     /// for this session; set before `start()` (unit tests).
@@ -276,8 +286,8 @@ final class Session: @unchecked Sendable {
             switch st {
             case .ready:
                 self.runHandshake()
-            case .failed(let e): self.connectionLog("session \(self.id): connection failed: \(e)"); self.end()
-            case .cancelled: self.end()
+            case .failed(let e): self.connectionLog("session \(self.id): connection failed: \(e)"); self.end(lost: true)
+            case .cancelled: self.end(lost: true)
             default: break
             }
         }
@@ -286,6 +296,7 @@ final class Session: @unchecked Sendable {
         armDeadline(Session.authTimeout * (channel.connection.state == .ready ? 2 : 1), what: "handshake")
         channel.onClose = { [weak self] err in
             guard let self, !self.ended else { return }
+            self.hungUp = err == nil
             if self.phase != .rejected {
                 if let err, !self.authed {
                     self.connectionLog("session \(self.id): closed during \(self.phase) from \(self.peer): \(err)")
@@ -296,7 +307,8 @@ final class Session: @unchecked Sendable {
                     self.connectionLog("session \(self.id): peer disconnected")
                 }
             }
-            self.end()
+            // After a refusal or a goodbye it was ended here.
+            self.end(lost: self.phase != .rejected)
         }
         if channel.connection.state == .ready {
             // Outbound (dialer) connection: already connected; re-arm on our queue and handshake now.
@@ -397,6 +409,8 @@ final class Session: @unchecked Sendable {
             log("session \(id): “\(name)” (\(fp)) answered busy: a managed session is running")
             refuseBusy()
         case .paired:
+            // The name that the person here saw when pairing, not what the viewer calls itself now.
+            clientName = TrustStore.shared.name(of: acc.viewerKey) ?? name
             phase = .awaitHello
         case .pair:
             phase = .pairing
@@ -532,6 +546,28 @@ final class Session: @unchecked Sendable {
         if DispatchQueue.getSpecific(key: Session.queueKey) == id { run() } else { channel.queue.async(execute: run) }
     }
 
+    /// Ends a connection that is only for files, and says why, so that the viewer doesn't come back by itself
+    /// (PROTOCOL.md §15.1). It is over within 2 s, also if the viewer reads nothing. Any thread.
+    func sayGoodbye(_ status: UInt8, _ why: String) {
+        let run = { [self] in
+            guard filesOnly, phase != .rejected, !ended else { return }
+            phase = .rejected
+            answered = true
+            channel.sendFinal(HostMessage.folder(.result(request: 0, status: status, detail: why, id: 0)).encoded, sendTimeout: 1.5) { [weak self] in
+                self?.end()
+            }
+        }
+        if DispatchQueue.getSpecific(key: Session.queueKey) == id { run() } else { channel.queue.async(execute: run) }
+    }
+
+    /// Runs `f` on the session queue in a moment, if the session is still there.
+    func soon(_ delay: TimeInterval, _ f: @escaping (Session) -> Void) {
+        channel.queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, !self.ended else { return }
+            f(self)
+        }
+    }
+
     /// Sends AuthResult(code), half-closes and drains briefly so the viewer reads it before the
     /// socket closes, and counts the failure (`charge`).
     private func reject(_ code: AuthCode, charge: Bool = true, result: String? = nil) {
@@ -551,12 +587,13 @@ final class Session: @unchecked Sendable {
     /// Ends the session; idempotent and callable from any thread. The teardown always runs on the
     /// session queue: right away when called there (callers on it may rely on `ended` afterwards),
     /// else asynchronously. So it never races the queue's own handlers or the stats timer, and
-    /// `onEnd` fires exactly once, on that queue.
-    func end() {
+    /// `onEnd` fires exactly once, on that queue. `lost`: nobody here ended it, so file transfers may go
+    /// on when the viewer is back (PROTOCOL.md §6.9).
+    func end(lost: Bool = false) {
         if DispatchQueue.getSpecific(key: Session.queueKey) == id {
-            endOnQueue()
+            endOnQueue(lost: lost)
         } else {
-            channel.queue.async { self.endOnQueue() }
+            channel.queue.async { self.endOnQueue(lost: lost) }
         }
     }
 
@@ -565,7 +602,10 @@ final class Session: @unchecked Sendable {
         if let files { files.stop(done) } else { done() }
     }
 
-    private func endOnQueue() {
+    /// So long a connection for files keeps its place after its end.
+    private static let filesPutAway: TimeInterval = 2
+
+    private func endOnQueue(lost: Bool) {
         let first = stateLock.withLock { () -> Bool in
             defer { endedValue = true }
             return !endedValue
@@ -595,17 +635,30 @@ final class Session: @unchecked Sendable {
             return (pipelineValue, clipboardValue, filesValue)
         }
         clip?.stop()
-        f?.stop()
+        // The place of a connection for files is free once its transfers are put away: the same viewer goes on with
+        // them in its next one.
+        let last: () -> Void = { [self] in onEnd?(self) }
+        if filesOnly, let f {
+            // But not later than this, whatever a disk does.
+            var left = false  // `channel.queue` only
+            let leave = { if !left { left = true; last() } }
+            channel.queue.asyncAfter(deadline: .now() + Self.filesPutAway, execute: leave)
+            f.stop(lost: lost) { [channel] in channel.queue.async(execute: leave) }
+        } else { f?.stop(lost: lost) }
         HostStatus.shared.clearFileProgress(sessionId: id)
+        if let v = visitor {
+            SessionFiles.visits.closed(v, lost: lost && !hungUp)
+            HostStatus.shared.update { s in s.filesOpen.removeAll { $0.id == v.id } }
+        }
         inputQueue.async { self.injector.releaseAll(final: true) }
         // Final: also cancels a capture start still in progress, and any later one (captureLoop).
         if let p { Task { await p.shutdown() } }
-        if authed && !testMode { DisplayModeController.shared.sessionEnded(id: id); HostStatus.shared.sessionEnded(id: id) }
+        if authed && !testMode && !filesOnly { DisplayModeController.shared.sessionEnded(id: id); HostStatus.shared.sessionEnded(id: id) }
         if authed, let summary = sessionLog.flush(now: ProcessInfo.processInfo.systemUptime, force: true) {
             log("session \(id): " + summary)
         }
         connectionLog("session \(id): ended")
-        onEnd?(self)
+        if !filesOnly || f == nil { last() }
     }
 
     /// Watches an authenticated session for a viewer that went silent or stopped reading (see
@@ -617,14 +670,16 @@ final class Session: @unchecked Sendable {
         t.schedule(deadline: .now() + every, repeating: every, leeway: .milliseconds(Int(min(every * 100, 250))))
         t.setEventHandler { [weak self] in
             guard let self, !self.ended, self.phase != .rejected else { return }
-            switch self.liveness.verdict(sinceLastReceive: self.channel.secondsSinceLastReceive, sendStall: self.channel.sendStallSeconds) {
+            var liveness = self.liveness
+            if self.filesOnly { liveness.readTimeout = self.filesReadTimeout }
+            switch liveness.verdict(sinceLastReceive: self.channel.secondsSinceLastReceive, sendStall: self.channel.sendStallSeconds) {
             case .alive: return
             case let .readTimedOut(s):
                 log("session \(self.id): nothing from “\(self.clientName)” at \(self.peer) for \(Int(s.rounded())) s; closing")
             case let .sendStalled(s):
                 log("session \(self.id): “\(self.clientName)” at \(self.peer) stopped reading (\(self.channel.bytesInFlight / 1024) KiB unsent for \(Int(s.rounded())) s); closing")
             }
-            self.end()
+            self.end(lost: true)
         }
         livenessTimer = t
         t.resume()
@@ -654,7 +709,7 @@ final class Session: @unchecked Sendable {
         if ended || phase == .rejected { return }
         let msg: ClientMessage
         do { msg = try ClientMessage.decode(d) } catch {
-            log("session \(id): bad message: \(error)")
+            peerLog("session \(id): bad message: \(error)")
             if !authed { end() }
             return
         }
@@ -668,22 +723,29 @@ final class Session: @unchecked Sendable {
                 return
             case (.awaitHello, .hello):
                 break
+            case (.awaitHello, .filesHello) where relaySessionId == nil:
+                filesOnly = true
             default:
                 log("session \(id): unexpected message type \(d.first ?? 0) during \(phase); closing")
                 end()
                 return
             }
-            guard case let .hello(version, caps, vw, vh, mode, maxFps, _) = msg else { return }
-            // 0 = not reported (stays "unknown"); anything else within sane limits (a 1x1 view used
-            // to end in a 0x0 capture).
-            let view = ViewSizeLimits.clamp(Int(vw), Int(vh))
-            let viewW = view?.w ?? 0, viewH = view?.h ?? 0
-            lastViewSize = view.map { ($0.w, $0.h) }
+            // From here on the viewer is in, whichever of the two it said. Nothing is asked of one and not of the other.
             authed = true
             phase = .streaming
             channel.maxRecordBytes = RecordCipher.maxRecord
             startLivenessWatchdog()
             PairingController.shared.backoff.succeeded(address)
+            guard case let .hello(version, caps, vw, vh, mode, maxFps, _) = msg else {
+                if hostTestMode { return end() }
+                onAuthenticated?(self)  // calls `runFiles` when it has a place
+                return
+            }
+            // 0 = not reported (stays "unknown"); anything else within sane limits (a 1x1 view used
+            // to end in a 0x0 capture).
+            let view = ViewSizeLimits.clamp(Int(vw), Int(vh))
+            let viewW = view?.w ?? 0, viewH = view?.h ?? 0
+            lastViewSize = view.map { ($0.w, $0.h) }
             let name = clientName
             let logName = grant?.user.logLabel ?? name
             if testMode {
@@ -729,8 +791,9 @@ final class Session: @unchecked Sendable {
                 var fc = settings.files
                 fc.receive = fc.receive && filesRecv
                 let paste = caps.contains(.fileClip) && clipboard != nil  // §6.7
-                let f = SessionFiles(sessionId: id, viewerName: name, config: fc,
-                                     capsFlags: ManagedPermissions.hostFileCapsFlags(perms, receiveSetting: settings.files.receive, copiedFiles: paste), allowSend: filesSend,
+                let f = SessionFiles(sessionId: id, viewerName: name, config: fc, peer: viewerKey.map { FilePeer(key: $0, user: grant?.user.id) },
+                                     capsFlags: ManagedPermissions.hostFileCapsFlags(perms, receiveSetting: settings.files.receive, copiedFiles: paste, showFolders: foldersOn()), allowSend: filesSend, clipboardOn: settings.clipboardEnabled,
+                                     folders: .init(alone: false, allowed: foldersOn, tell: tellFolders(perms)),
                                      send: { m, onSent in
                                          if let p = perms, !ManagedPermissions.hostMaySend(.file(m), p) { onSent?(); return }
                                          ch.send(HostMessage.file(m).encoded, completion: onSent.map { f in { _ in f() } })
@@ -743,6 +806,9 @@ final class Session: @unchecked Sendable {
                 if let copied = f.copied { clipboard?.onFiles = { urls in if let urls { copied.announce(urls) } else { copied.withdraw() } } }
                 HostStatus.shared.setFileProgress(sessionId: id) { f.progress }
                 HostStatus.shared.files(id: id, filesSend)
+            } else if let k = viewerKey {
+                // Nor does anything go on that was allowed before.
+                SessionFiles.forgetKept(FilePeer(key: k, user: grant?.user.id))
             }
             if caps.contains(.securityKeys) {
                 securityKeys = SessionSecurityKeys(sessionId: id, queue: channel.queue) { [weak self] m in self?.send(.securityKey(m)) }
@@ -767,6 +833,18 @@ final class Session: @unchecked Sendable {
             }
             return
         }
+        if filesOnly {
+            switch msg {
+            case let .ping(t): send(.pong(clientTimeUs: t, hostTimeUs: hostTimeMicros()))
+            case let .file(m): files?.handle(m)
+            case let .folder(m): files?.handle(m)
+            default:
+                // Nothing else has a meaning here, so the other side isn't what it says it is.
+                log("session \(id): message type \(d.first ?? 0) on a connection for files only; closing")
+                end()
+            }
+            return
+        }
         if testMode {  // never inject input or capture in test mode
             if case let .ping(t) = msg { send(.pong(clientTimeUs: t, hostTimeUs: hostTimeMicros())) }
             return
@@ -787,6 +865,8 @@ final class Session: @unchecked Sendable {
         case let .scroll(precise, dx, dy): inputQueue.async { self.injector.scroll(precise: precise, dx: dx, dy: dy) }
         case let .mouseDelta(dx, dy): Power.wakeDisplay(); inputQueue.async { self.injector.mouseDelta(dx: dx, dy: dy) }
         case let .keyExtra(k): Power.wakeDisplay(); inputQueue.async { self.injector.keyExtra(k) }
+        case let .pen(p): Power.wakeDisplay(); inputQueue.async { self.injector.pen(p) }
+        case .touch, .pad: break  // never offered (§3.10, §11.5)
         case .requestKeyframe:
             // A base keyframe still on its way (queued here or being taken by the network stack)
             // answers this request; the pipeline checks the ones it is encoding.
@@ -794,7 +874,7 @@ final class Session: @unchecked Sendable {
                 guard let self else { return false }
                 return self.videoLock.withLock { self.videoQueue.keyframeUnsent || (self.videoOnUdp && self.udp?.keyframeUnsent == true) }
             })
-        case let .viewSize(rawW, rawH):
+        case let .viewSize(rawW, rawH), let .viewSizeOnScreen(rawW, rawH, _):
             guard let view = ViewSizeLimits.clamp(Int(rawW), Int(rawH)) else {
                 peerLog("session \(id): ignoring ViewSize \(rawW)x\(rawH)")
                 return
@@ -873,9 +953,47 @@ final class Session: @unchecked Sendable {
             guard let p = DisplayModePreference(wire: m) else { peerLog("session \(id): unknown display preference \(m)"); return }
             DisplayModeController.shared.setSessionPreference(id: id, p) { [weak self] _ in self?.sendDisplayInfo() }
         case let .selectDisplay(d): selectDisplay(d, by: .selected)
-        case .hello, .pairConfirm: break
+        case let .folder(m): files?.handle(m)  // nothing unless FileCaps had the bit for it (§15)
+        case .hello, .filesHello, .pairConfirm: break
         }
     }
+
+    private func tellFolders(_ perms: CloudPermissions?) -> (FolderMessage, (() -> Void)?) -> Void {
+        { [channel] m, sent in
+            if let p = perms, !ManagedPermissions.hostMaySend(.folder(m), p) { sent?(); return }
+            channel.send(HostMessage.folder(m).encoded, completion: sent.map { f in { _ in f() } })
+        }
+    }
+
+    /// This connection, only for files, has a place (PROTOCOL.md §15.1): from now on the viewer can look through the
+    /// folders. Session queue.
+    func runFiles() {
+        guard filesOnly, !ended, phase == .streaming, files == nil, let key = viewerKey else { return }
+        let peer = FilePeer(key: key)
+        send(.serverHello(version: GlideHandshake.version, hostName: Host.current().localizedName ?? "Mac", config: VideoConfig(width: 0, height: 0, codec: .h264, chroma: .yuv420, scale: 1)))
+        send(.hostType(.mac))
+        guard foldersOn() else {
+            log("session \(id): “\(clientName)” wants to look through the files here: turned off")
+            SessionFiles.keptAlone.forget(peer)
+            return sayGoodbye(FileStatus.declined, HostFileWindow.off)
+        }
+        let ch = channel, v = FilesVisitor(id: id, key: key, name: clientName)
+        let f = SessionFiles(sessionId: id, viewerName: clientName, config: settings.files, peer: peer,
+                             capsFlags: (settings.files.receive ? FileMessage.capsReceive : 0) | FileMessage.capsFolders,
+                             folders: .init(alone: true, allowed: foldersOn, tell: tellFolders(nil)),
+                             send: { m, onSent in ch.send(HostMessage.file(m).encoded, completion: onSent.map { f in { _ in f() } }) },
+                             backlog: { ch.bytesInFlight })
+        files = f
+        visitor = v
+        log("session \(id): “\(clientName)” (\(GlideHandshake.fingerprint(key))) has the files of this computer open")
+        HostStatus.shared.update { $0.filesOpen.append(v) }
+        HostStatus.shared.setFileProgress(sessionId: id) { f.progress }
+        SessionFiles.visits.opened(v)
+        send(.file(f.caps))
+    }
+
+    /// Files are on their way on this connection.
+    var movesFiles: Bool { files?.moves ?? false }
 
     /// SkCaps (PROTOCOL.md §7.2): what this host offers now, sent first after ServerHello and the
     /// other caps (only if something is offered), then whenever the setting changes. Session queue.
@@ -948,13 +1066,13 @@ final class Session: @unchecked Sendable {
 
     /// `viewW`: clamped to `ViewSizeLimits`, 0 = unknown.
     private func startStreaming(caps: CodecCaps, mode: StreamMode, maxFps: UInt8, viewW: Int) {
-        let codec: Codec = caps.contains(.hevc420) || caps.intersection(.codecMask).isEmpty ? .hevc : .h264
-        supportsSharp = caps.contains(.hevc444)
+        let video = MacVideo.choose(caps: caps, encodes: MacVideo.encodes)
+        supportsSharp = video.sharp
         let m: StreamMode = supportsSharp ? mode : .fast
         let fps = maxFps > 0 ? min(Int(maxFps), settings.fps) : settings.fps
         // Never send more pixels than the viewer can show 1:1 (e.g. a 5K HiDPI desktop to a 4K monitor).
         let viewerW = lastViewSize?.0 ?? (viewW > 0 ? viewW : settings.maxWidth)
-        let p = VideoPipeline(options: .init(displayID: ActiveDisplay.current(), mode: m, codec: codec, fps: fps, bitrateKbps: settings.bitrateKbps, maxWidth: min(settings.maxWidth, viewerW)))
+        let p = VideoPipeline(options: .init(displayID: ActiveDisplay.current(), mode: m, codec: video.codec, fps: fps, bitrateKbps: settings.bitrateKbps, maxWidth: min(settings.maxWidth, viewerW)))
         pipeline = p
         let maxInFlight = settings.maxInFlightBytes
         videoLock.withLock { videoQueue = VideoSendQueue(maxChannelBytes: maxInFlight) }
@@ -1017,7 +1135,9 @@ final class Session: @unchecked Sendable {
                 if let f = self.files { self.send(.file(f.caps)) }
                 self.clipboard?.start()  // after FileCaps: it may announce copied files (§6.7)
                 // Only to viewers with caps bit 12 (PROTOCOL.md §3.6), after ServerHello.
-                if caps.contains(.inputExt) { self.send(.inputCaps(.all)) }
+                if caps.contains(.inputExt) { self.send(.inputCaps(.macHost(caps))) }
+                // Only to viewers with caps bit 26 (PROTOCOL.md §11.1): they say why a controller does nothing.
+                if caps.contains(.gamepads) { self.send(.pad(.macCaps)) }
                 // Only to viewers with caps bit 17 (PROTOCOL.md §7.2), after the other caps.
                 if caps.contains(.securityKeys) { self.channel.queue.async { [weak self] in self?.offerSecurityKeys(first: true) } }
                 // Only to viewers with caps bit 18 (PROTOCOL.md §8.1), after SkCaps; none without a controller.

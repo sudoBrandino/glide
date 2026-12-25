@@ -59,9 +59,48 @@ func fileTests(vectorsDir: URL) throws {
                                         files: [FileEntry(path: "Photos/a.jpg", size: 5, mtimeMs: 1_700_000_000_123), FileEntry(path: "b.txt", size: 0, mtimeMs: -1)]),
         "FileClipListingFailed": .clipListing(clip: 7, status: 11, detail: "gone", totalBytes: 0, files: []),
         "FileClipFetch": .clipFetch(id: 0xC000_0001, clip: 7, first: 1),
+        "FileResume": .resume(id: 0x8000_0001, offer: sha, index: 1, offset: 262_144),
+        "FileResumeAt": .resumeAt(id: 0x8000_0001, status: 0, detail: "", index: 1, offset: 262_144),
+        "FileResumeAtLater": .resumeAt(id: 1, status: 12, detail: "locked", index: 0, offset: 0),
     ]
-    check(cases.count == v.messages.count, "file vectors: one case per reference message")
-    for m in v.messages {
+    let folders: [String: FolderMessage] = [
+        "FolderOpenStart": .open(request: 1, folder: FolderMessage.start, flags: 0),
+        "FolderOpenHidden": .open(request: 2, folder: 17, flags: FolderMessage.hidden),
+        "FolderListing": .listing(request: 2, status: 0, detail: "", more: true, entries: [
+            FolderEntry(id: 18, kind: .folder, size: 0, mtimeMs: 1_700_000_000_123, name: "Photos"),
+            FolderEntry(id: 19, kind: .file, size: 5, mtimeMs: -1, name: "a \u{FC}.txt"),
+            FolderEntry(id: 20, kind: .linkToFolder, size: 0, mtimeMs: 0, name: "l"),
+            FolderEntry(id: 21, kind: .linkToFile, size: 9, mtimeMs: 0, name: "m"),
+            FolderEntry(id: 22, kind: .other, size: 0, mtimeMs: 0, name: "pipe"),
+            FolderEntry(id: 23, kind: .start, size: 0, mtimeMs: 0, name: "Documents"),
+        ]),
+        "FolderListingRefused": .listing(request: 3, status: FileStatus.noAccess, detail: "no access", more: false, entries: []),
+        "FilesGet": .get(request: 4, ids: [18, 19]),
+        "FilesResult": .result(request: 4, status: 0, detail: "", id: 0x8000_0002),
+        "FilesResultRefused": .result(request: 0, status: FileStatus.declined, detail: "off", id: 0),
+        "FilesPut": .put(request: 5, folder: 18, transfer: 3),
+        "FolderNew": .new(request: 6, folder: 18, name: "New folder"),
+    ]
+    let hello = v.messages.filter { $0.name == "FilesHello" }.compactMap { Data(hex: $0.hex) }
+    var same = hello.count == 1 && ClientMessage.filesHello(version: 2, flags: 0, name: "PC").encoded == hello[0]
+    if same, case .filesHello(2, 0, "PC")? = try? ClientMessage.decode(hello[0]) {} else { same = false }
+    check(same && (try? HostMessage.decode(hello[0])) == nil, "FilesHello matches reference bytes, and only a viewer sends it")
+    check(cases.count + folders.count + 1 == v.messages.count, "file vectors: one case per reference message")
+    for m in v.messages where folders[m.name] != nil {
+        let want = Data(hex: m.hex) ?? Data(), msg = folders[m.name]!
+        var ok = msg.encoded == want
+        if case let .folder(d)? = try? ClientMessage.decode(want) { ok = ok && d == msg } else { ok = false }
+        if case let .folder(d)? = try? HostMessage.decode(want) { ok = ok && d == msg } else { ok = false }
+        for n in 1..<max(want.count, 1) where (try? HostMessage.decode(want.prefix(n))) != nil { ok = false }
+        check(ok, "folder message \(m.name) matches reference bytes")
+    }
+    // A kind of a later version is shown and can't be used; a bogus count is refused without allocating.
+    var later = ByteWriter(); later.u8(0xF1); later.u32(1); later.u8(0); later.str(""); later.u8(0); later.u16(1)
+    let head = later.data
+    later.u32(9); later.u8(200); later.u64(0); later.u64(0); later.str("n")
+    if case let .folder(.listing(_, _, _, _, e))? = try? HostMessage.decode(later.data) { check(e.map(\.kind) == [.other], "a folder entry of an unknown kind") } else { check(false, "a folder entry of an unknown kind") }
+    check((try? HostMessage.decode(head + Data(count: 22))) == nil && (try? ClientMessage.decode(Data([0xF2, 1, 0, 0, 0, 0xFF, 0xFF, 1, 0, 0, 0]))) == nil, "folder messages with a bogus count are rejected")
+    for m in v.messages where folders[m.name] == nil && m.name != "FilesHello" {
         guard let want = Data(hex: m.hex), let msg = cases[m.name] else { check(false, "file vector \(m.name) known"); continue }
         var ok = msg.encoded == want && ClientMessage.file(msg).encoded == want && HostMessage.file(msg).encoded == want
         if case let .file(d)? = try? ClientMessage.decode(want) { ok = ok && d == msg } else { ok = false }
@@ -125,7 +164,7 @@ func fileTests(vectorsDir: URL) throws {
     let q = ["a (2).txt", "Photos (2)", "Photos (2)/sub", "Photos (2)/sub/x.jpg", "Photos (2)/empty"].allSatisfy { Quarantine.read(root.appendingPathComponent($0).path)?.hasPrefix("0081;") == true }
     check(q, "incoming: files and folders carry com.apple.quarantine")
     check(inc.saved.map(\.lastPathComponent) == ["a (2).txt", "Photos (2)"], "incoming: saved top-level items")
-    check(!listAll(root).contains { $0.hasSuffix(".part") }, "incoming: no temp files left")
+    check(!listAll(root).contains { $0.hasSuffix(".tmp") }, "incoming: no temp files left")
     check(!listAll(root).contains { $0.hasPrefix(FileIncoming.stagingName) }, "incoming: the staging folder is removed once empty")
     // Cut off mid-folder: the new folder is renamed "(incomplete)", never replacing anything;
     // a finished transfer keeps its names even if aborted afterwards.
@@ -161,13 +200,13 @@ func fileTests(vectorsDir: URL) throws {
     defer { try? FileManager.default.removeItem(at: root4) }
     let staging4 = root4.appendingPathComponent(FileIncoming.stagingName)
     try FileManager.default.createDirectory(at: staging4, withIntermediateDirectories: true)
-    let theirs = staging4.appendingPathComponent(String(format: ".glide-%08x-0-%016llx.part", 4, UInt64(0)))
+    let theirs = staging4.appendingPathComponent(String(format: ".glide-%08x-0-%016llx.tmp", 4, UInt64(0)))
     try Data("theirs".utf8).write(to: theirs)
     let inc4 = try FileIncoming(id: 4, root: root4, entries: [e("f.txt", 2)], rel: [["f.txt"]])
     inc4.tempToken = { 0 }
     check((try? inc4.chunk(index: 0, offset: 0, data: Data("hi".utf8))) == nil, "temp name: every try taken -> the file fails")
     inc4.abort()
-    check((try? Data(contentsOf: theirs)) == Data("theirs".utf8), "temp name: abort after a failed create leaves the other .part alone")
+    check((try? Data(contentsOf: theirs)) == Data("theirs".utf8), "temp name: abort after a failed create leaves the other one alone")
     var tokens: [UInt64] = [0, 1]
     inc4.tempToken = { tokens.isEmpty ? 2 : tokens.removeFirst() }
     try inc4.chunk(index: 0, offset: 0, data: Data("hi".utf8))
@@ -182,7 +221,7 @@ func fileTests(vectorsDir: URL) throws {
     let old = Date().addingTimeInterval(-7200)
     let staging5 = root5.appendingPathComponent(FileIncoming.stagingName)
     try FileManager.default.createDirectory(at: staging5, withIntermediateDirectories: true)
-    let stale = staging5.appendingPathComponent(".glide-00000009-0-00000000000000ab.part"), fresh = staging5.appendingPathComponent(".glide-0000000a-0-00000000000000ab.part")
+    let stale = staging5.appendingPathComponent(".glide-00000009-0-00000000000000ab.tmp"), fresh = staging5.appendingPathComponent(".glide-0000000a-0-00000000000000ab.tmp")
     let legacy = staging5.appendingPathComponent(".glide-0000000c-12.part"), notOurs = staging5.appendingPathComponent(".glide-my-notes.part")
     let other = staging5.appendingPathComponent("keep.part"), link = staging5.appendingPathComponent(".glide-0000000b-0-00000000000000ab.part")
     let target = root5.appendingPathComponent("target.txt")
@@ -332,10 +371,10 @@ func engineLoopback() throws {
     viewer.canSendBulk = { bulk += 1; return bulk <= 3 }
     viewer.sendItems([src.appendingPathComponent("huge.bin")])
     _ = waitFor("started") { hostEvents.contains { if case .started(true, _, _) = $0 { return true }; return false } }
-    _ = waitFor("partial file") { listAll(hostDl).contains { $0.hasSuffix(".part") } }
+    _ = waitFor("partial file") { listAll(hostDl).contains { $0.hasSuffix(".tmp") } }
     host.cancelAll()
     check(waitFor("viewer failed") { viewerEvents.contains(where: isFailed) }, "engine: receiver cancel reaches the sender")
-    check(waitFor("partial file removed") { !listAll(hostDl).contains { $0.hasSuffix(".part") } }
+    check(waitFor("partial file removed") { !listAll(hostDl).contains { $0.hasSuffix(".tmp") } }
           && !FileManager.default.fileExists(atPath: hostDl.appendingPathComponent("huge.bin").path),
           "engine: cancelled transfer leaves no partial file")
     check(!host.busy && !viewer.busy, "engine: idle after cancel")
@@ -429,12 +468,16 @@ func transferReportTests() throws {
     func run(_ urls: [URL], stall: Double = 60, _ end: (FileTransferEngine, UInt32) -> Void) -> (before: [Event], after: [Event], bytes: UInt64) {
         let e = FileTransferEngine(config: .init(downloadDir: base.appendingPathComponent("dl"), hostRole: true))
         let id = FileMessage.hostIdBit | 1
-        var events: [Event] = [], bytes: UInt64 = 0  // on e.queue
+        var events: [Event] = [], bytes: UInt64 = 0, offered = false  // on e.queue
         e.onEvent = { events.append($0) }
-        e.send = { m, _ in if case let .chunk(_, _, _, d) = m { bytes += UInt64(d.count) } }
+        e.send = { m, _ in
+            if case .offer = m { offered = true }
+            if case let .chunk(_, _, _, d) = m { bytes += UInt64(d.count) }
+        }
         e.stallTimeout = stall
         e.peerLimits = FileLimits(maxTotalBytes: .max, maxFiles: .max)
         e.sendItems(urls)
+        check(waitUntil { e.queue.sync { offered } }, "report: the files are read and offered")
         e.handle(.answer(id: id, status: FileStatus.ok, detail: ""))
         e.queue.sync {}
         let before = e.queue.sync { events }

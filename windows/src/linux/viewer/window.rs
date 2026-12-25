@@ -1,11 +1,14 @@
 //! A session's window on a Wayland desktop: its surfaces, and what the user does in it as events.
 
+use super::contacts::Contacts;
 use super::keys::Key;
 use super::picture::{lay, pixels, steps, Kept, Layer, Stage, LAYERS, MENU, QUESTION, SCALE_ONE};
 use crate::connbar::Rect;
 use crate::host::linux::clipboard;
 use crate::host::linux::wl::{self, ShmBuffer, Wake};
 use crate::ui::session::Picture;
+use crate::pointer::PenState;
+use crate::viewer::pointer::Finger;
 use crate::viewer::session::CursorImage;
 use std::io::PipeReader;
 use std::os::fd::AsFd;
@@ -59,6 +62,11 @@ pub enum Event {
     Wheel(i32, i32),
     /// A touchpad's, in logical units; right and up are positive.
     Swipe(f64, f64),
+    /// What a finger does, and that this was all that happened at one moment.
+    Finger(Finger),
+    Touched,
+    /// The pen's state and where it is; the state's own position isn't set.
+    Pen(PenState, (f64, f64)),
     /// Files were dropped on it: `Window::take_drop`.
     Dropped,
 }
@@ -155,13 +163,14 @@ impl Dropped {
     }
 }
 
-struct State {
+pub(super) struct State {
     /// Something dragged is over the window.
     dragged: Option<wl_data_offer::WlDataOffer>,
     dropped: Option<Dropped>,
     takes_files: bool,
     stage: Arc<Mutex<Stage>>,
-    events: Vec<Event>,
+    pub(super) events: Vec<Event>,
+    pub(super) contacts: Contacts,
     /// The desktop has given the window its first size.
     shown: bool,
     /// It has told the scale.
@@ -171,14 +180,14 @@ struct State {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
     pointer_shape: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
-    shapes: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
+    pub(super) shapes: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     /// Of the pointer's last entering; None while it is elsewhere.
     entered: Option<u32>,
     /// It came in: it has the look of the window it came from.
     look_lost: bool,
     scroll: Scroll,
     xkb: Option<xkb::State>,
-    outputs: Vec<(wl_output::WlOutput, i32)>,
+    outputs: Vec<Shown>,
     on_output: Option<wl_output::WlOutput>,
 }
 
@@ -270,6 +279,7 @@ impl Window {
         let cursor_surface = compositor.create_surface(&qh, ());
         let cursor_view = viewporter.get_viewport(&cursor_surface, &qh, ());
 
+        super::contacts::ask_for_pens(&globals, &seat, &qh);
         // Files can be dropped on it.
         if let Ok(m) = globals.bind::<wl_data_device_manager::WlDataDeviceManager, _, _>(&qh, 1..=3, ()) {
             m.get_data_device(&seat, &qh, ());
@@ -281,6 +291,7 @@ impl Window {
             takes_files: false,
             stage: Arc::new(Mutex::new(stage)),
             events: Vec::new(),
+            contacts: Contacts::default(),
             shown: false,
             scaled: fractional.is_none(),
             asked: None,
@@ -312,6 +323,13 @@ impl Window {
             m.create_inhibitor(&surface, &qh, ());
         }
         Ok(Window { q, st, shm, presentation, toplevel, surface, seat, inhibit, inhibitor: None, cursor_surface, cursor_view, cursor_pictures: [None, None], menu: [None, None], question: [None, None], _black: black })
+    }
+
+    /// Takes it off the screen. Its connection stays: the thread that draws may still use it.
+    pub fn close(&self) {
+        self.surface.attach(None, 0, 0);
+        self.surface.commit();
+        let _ = self.st.stage.lock().unwrap().conn.flush();
     }
 
     pub fn stage(&self) -> Arc<Mutex<Stage>> {
@@ -361,7 +379,16 @@ impl Window {
     /// How often the display shows a new picture, per second.
     pub fn refresh(&self) -> Option<u32> {
         let on = self.st.on_output.as_ref()?;
-        self.st.outputs.iter().find(|(o, _)| o == on).map(|(_, mhz)| (mhz + 500) / 1000).and_then(|hz| u32::try_from(hz).ok()).filter(|&hz| hz > 0)
+        self.st.outputs.iter().find(|o| o.output == *on).map(|o| (o.mhz + 500) / 1000).and_then(|hz| u32::try_from(hz).ok()).filter(|&hz| hz > 0)
+    }
+
+    /// The display the window is on: width and height in its pixels, and its scale in percent.
+    pub fn screen(&self) -> Option<(u32, u32, u32)> {
+        let on = self.st.on_output.as_ref()?;
+        let (w, h) = self.st.outputs.iter().find(|o| o.output == *on)?.pixels();
+        // In 120ths.
+        let scale = self.st.stage.lock().unwrap().scale;
+        Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?, (scale * 5 + 3) / 6))
     }
 
     pub fn set_title(&self, title: &str) {
@@ -421,10 +448,29 @@ impl Window {
     }
 }
 
-fn bind_outputs(globals: &GlobalList, qh: &QueueHandle<State>) -> Vec<(wl_output::WlOutput, i32)> {
+/// A display.
+struct Shown {
+    output: wl_output::WlOutput,
+    mode: (i32, i32),
+    mhz: i32,
+    /// Turned by a quarter.
+    turned: bool,
+}
+
+impl Shown {
+    fn new(output: wl_output::WlOutput) -> Shown {
+        Shown { output, mode: (0, 0), mhz: 0, turned: false }
+    }
+
+    fn pixels(&self) -> (i32, i32) {
+        if self.turned { (self.mode.1, self.mode.0) } else { self.mode }
+    }
+}
+
+fn bind_outputs(globals: &GlobalList, qh: &QueueHandle<State>) -> Vec<Shown> {
     let list = globals.contents().clone_list();
     let outputs = list.iter().filter(|g| g.interface == wl_output::WlOutput::interface().name);
-    outputs.map(|g| (globals.registry().bind(g.name, g.version.min(4), qh, ()), 0)).collect()
+    outputs.map(|g| Shown::new(globals.registry().bind(g.name, g.version.min(4), qh, ()))).collect()
 }
 
 impl State {
@@ -449,7 +495,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
         match ev {
             // Another display was plugged in.
             wl_registry::Event::Global { name, interface, version } if interface == wl_output::WlOutput::interface().name => {
-                s.outputs.push((r.bind(name, version.min(4), qh, ()), 0));
+                s.outputs.push(Shown::new(r.bind(name, version.min(4), qh, ())));
             }
             _ => {}
         }
@@ -458,10 +504,14 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
 
 impl Dispatch<wl_output::WlOutput, ()> for State {
     fn event(s: &mut Self, o: &wl_output::WlOutput, ev: wl_output::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let wl_output::Event::Mode { flags: WEnum::Value(f), refresh, .. } = ev {
-            if f.contains(wl_output::Mode::Current) {
-                s.outputs.iter_mut().filter(|(x, _)| x == o).for_each(|(_, hz)| *hz = refresh);
+        let Some(shown) = s.outputs.iter_mut().find(|x| x.output == *o) else { return };
+        match ev {
+            wl_output::Event::Mode { flags: WEnum::Value(f), width, height, refresh } if f.contains(wl_output::Mode::Current) => {
+                (shown.mode, shown.mhz) = ((width, height), refresh);
             }
+            // The odd ones are the quarter turns.
+            wl_output::Event::Geometry { transform: WEnum::Value(t), .. } => shown.turned = t as u32 % 2 == 1,
+            _ => {}
         }
     }
 }
@@ -531,12 +581,14 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
         }
         if let Some(k) = s.keyboard.take_if(|_| !keyboard) {
             k.release();
+            s.events.push(Event::Focus(false));
         }
         if pointer && s.pointer.is_none() {
             let p = seat.get_pointer(qh, ());
             s.pointer_shape = s.shapes.as_ref().map(|m| m.get_pointer(&p, qh, ()));
             s.pointer = Some(p);
         }
+        s.contacts.on_seat(seat, c.contains(wl_seat::Capability::Touch), qh);
         if let Some(p) = s.pointer.take_if(|_| !pointer) {
             if let Some(d) = s.pointer_shape.take() {
                 d.destroy();

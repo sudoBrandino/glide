@@ -455,6 +455,13 @@ final class SettingsModel: ObservableObject {
         saveSharing("the file transfer setting") { c in var s = c.files ?? FileSettings(); s.receive = on ? nil : false; c.files = s }
     }
 
+    /// host.json `files.folders` (PROTOCOL.md §15.5). Counts at once, also for a window that is open.
+    func setShowFiles(_ on: Bool) {
+        guard let c = save("the setting for this Mac's files", { c in var s = c.files ?? FileSettings(); s.folders = on ? nil : false; c.files = s }) else { return }
+        actions.sharingChanged(c)
+        notice = on ? "Saved. Paired computers can look through this Mac's files." : "Saved. Nobody can look through this Mac's files any more."
+    }
+
     /// host.json `securityKeys.enabled` (PROTOCOL.md §7.8). Unlike the rest of Sharing it applies
     /// at once: a connected PC is offered (or loses) the SSH agent with SkCaps.
     func setSecurityKeys(_ on: Bool) {
@@ -687,6 +694,8 @@ struct SettingsView: View {
                 toggle("Exchange files with the other computer", v?.files ?? true) { on in m.setViewer("the file transfer setting") { $0.files = on } }
                     .disabled(v == nil)
                 note("Drop files on the session to send them. What you receive is saved in the folder chosen under Sharing. Applies from the next connection.")
+                toggle("Use game controllers on the other computer", v?.controllers ?? true) { on in m.setViewer("the controller setting") { $0.controllers = on } }
+                    .disabled(v == nil)
                 toggle("Prefer Tailscale when connecting", v?.preferTailscale ?? false) { on in m.setViewer("the Tailscale preference") { $0.preferTailscale = on } }
                     .disabled(v == nil)
                 note("Resolve Tailscale MagicDNS names and prefer Tailscale addresses, with the LAN as fallback. Key pinning still applies.")
@@ -1055,6 +1064,8 @@ struct SettingsView: View {
                 toggle("Allow file transfer", files.enabled) { m.setFiles($0) }
                 toggle("Accept files sent from the viewer", files.receive) { m.setReceive($0) }
                     .disabled(!files.enabled)
+                toggle("Show files to paired computers", files.folders) { m.setShowFiles($0) }
+                    .disabled(!files.enabled)
                 LabeledContent("Save received files in") {
                     HStack {
                         Text(m.resolvedDownloadDir.path.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~"))
@@ -1070,7 +1081,7 @@ struct SettingsView: View {
             } header: {
                 Text("File transfer")
             } footer: {
-                note("Changes apply from the next connection.")
+                note("With “Show files to paired computers”, a paired computer can look through the folders and disks that you can open here, get files and put some there, also without this Mac's screen. You see it in the menu bar each time. That switch counts at once; the others apply from the next connection.")
             }
             Section {
                 toggle("Let a connected PC lend its security keys (SSH)", m.config.offersSecurityKeys) { m.setSecurityKeys($0) }

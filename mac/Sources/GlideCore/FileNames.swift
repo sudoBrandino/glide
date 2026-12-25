@@ -124,6 +124,10 @@ public enum FileStatus {
     public static let protocolError: UInt8 = 9
     public static let sourceChanged: UInt8 = 10
     public static let nothing: UInt8 = 11
+    /// Ask again after a few seconds (§6.9).
+    public static let later: UInt8 = 12
+    /// The operating system doesn't let the person signed in there have it (§15).
+    public static let noAccess: UInt8 = 13
 
     public static func text(_ s: UInt8) -> String {
         switch s {
@@ -139,6 +143,8 @@ public enum FileStatus {
         case protocolError: return "protocol error"
         case sourceChanged: return "a file changed while it was being sent"
         case nothing: return "nothing to send"
+        case later: return "not now"
+        case noAccess: return "no access"
         default: return "error"
         }
     }

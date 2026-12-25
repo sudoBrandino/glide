@@ -142,11 +142,8 @@ impl HostConfig {
     /// open on Windows). The temp file is removed on any failure; `path` is either the old file
     /// or the complete new one.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(d) = path.parent() {
-            std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
-        }
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())? + "\n";
-        replace_private(path, text.as_bytes())
+        replace_private(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     pub fn is_paired(&self, key: &[u8; 32]) -> bool {
@@ -168,17 +165,6 @@ impl HostConfig {
         self.paired_viewers.retain(|v| !hit(v));
         removed
     }
-}
-
-/// `HostConfig::save` for any small file in the folder.
-pub(crate) fn replace_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let said = |e: std::io::Error| format!("{}: {e}", path.display());
-    let tmp = write_new_private(path, bytes).map_err(said)?;
-    if let Err(e) = retry_sharing(|| std::fs::rename(&tmp, path)) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(said(e));
-    }
-    Ok(())
 }
 
 /// Writes and syncs `bytes` to a new file next to `path` with a unique name (never shared with
@@ -212,6 +198,17 @@ fn write_new_private(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
     }
 }
 
+/// Replaces `path` with `bytes` in one step, or leaves it as it is (`HostConfig::save`).
+pub(crate) fn replace_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let tmp = write_new_private(path, bytes)?;
+    retry_sharing(|| std::fs::rename(&tmp, path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
 /// Retries `op` a few times on a sharing violation or access denial (an antivirus scanner or
 /// backup tool briefly holding host.json open on Windows).
 fn retry_sharing<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
@@ -239,7 +236,8 @@ impl TrustStore {
         TrustStore { path, mem: Mutex::new(initial) }
     }
 
-    fn current(&self) -> HostConfig {
+    /// host.json as it is now.
+    pub fn current(&self) -> HostConfig {
         let mut g = self.mem.lock().unwrap();
         if let Some(p) = &self.path {
             match HostConfig::load(p) {
@@ -252,6 +250,11 @@ impl TrustStore {
 
     pub fn is_paired(&self, key: &[u8; 32]) -> bool {
         self.current().is_paired(key)
+    }
+
+    /// The name that this paired viewer had when the person here confirmed it. None: it isn't paired.
+    pub fn name_of(&self, key: &[u8; 32]) -> Option<String> {
+        self.current().paired_viewers.iter().find(|v| v.key_bytes().as_ref() == Some(key)).map(|v| display_name(&v.name))
     }
 
     pub fn list(&self) -> Vec<PairedViewer> {
@@ -298,6 +301,18 @@ impl TrustStore {
         *mem = c;
         Ok(r)
     }
+}
+
+/// Whether paired computers may look through the folders here: host.json `files.folders` (locked read-modify-write;
+/// everything else is kept).
+pub fn set_files_shown(path: &Path, on: bool) -> Result<(), String> {
+    TrustStore::new(Some(path.to_path_buf()), HostConfig::default()).update(|c| {
+        let f = c.extra.entry("files").or_insert_with(|| serde_json::json!({}));
+        let Some(f) = f.as_object_mut() else { return (Err("“files” in host.json isn’t what Glide expects there".to_string()), false) };
+        // Not written while it is what everybody has.
+        let changed = if on { f.remove("folders").is_some() } else { f.insert("folders".into(), false.into()) != Some(false.into()) };
+        (Ok(()), changed)
+    })?
 }
 
 /// Sets `allowControl` in host.json (locked read-modify-write; everything else is kept).
@@ -591,6 +606,20 @@ mod tests {
         assert_eq!(iso8601(UNIX_EPOCH), "1970-01-01T00:00:00Z");
         assert_eq!(iso8601(UNIX_EPOCH + Duration::from_secs(951_782_400)), "2000-02-29T00:00:00Z");
         assert_eq!(iso8601(UNIX_EPOCH + Duration::from_secs(1_794_780_000)), "2026-11-15T22:00:00Z");
+    }
+
+    #[test]
+    fn the_switch_for_files_and_what_was_told_keep_the_rest() {
+        let d = tmpdir("files-switch");
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join(CONFIG_FILE);
+        std::fs::write(&p, r#"{"port": 7500, "files": {"receive": false}}"#).unwrap();
+        let read = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        set_files_shown(&p, false).unwrap();
+        assert_eq!((&read()["files"], &read()["port"]), (&serde_json::json!({"receive": false, "folders": false}), &7500.into()));
+        set_files_shown(&p, true).unwrap();
+        assert_eq!(read()["files"], serde_json::json!({"receive": false}));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

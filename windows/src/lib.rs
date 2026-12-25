@@ -50,8 +50,10 @@ pub mod connbar;
 pub mod connections;
 pub mod copied;
 pub mod crypto;
+pub mod decoding;
 pub mod dispatch;
 pub mod displays;
+pub mod drops;
 pub mod files;
 pub mod find_again;
 pub mod firewall;
@@ -71,10 +73,14 @@ pub mod menu_model;
 pub mod net;
 pub mod noise;
 pub mod packaged;
+pub mod pads;
 pub mod paste;
 #[cfg(test)]
 mod paste_mock_tests;
+#[cfg_attr(not(any(windows, all(target_os = "linux", feature = "linux-desktop"))), allow(dead_code))]
+mod pace;
 pub mod peers;
+pub mod pointer;
 pub mod protocol;
 pub mod reverse;
 pub mod seckey;

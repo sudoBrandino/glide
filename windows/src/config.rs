@@ -113,6 +113,8 @@ pub struct Config {
     pub ctrl_as_cmd: bool,
     /// Invert the wheel / touchpad scroll direction sent to the Mac (menu → Input).
     pub natural_scrolling: bool,
+    /// Game controllers connected here work on the other computer (§11).
+    pub controllers: bool,
     /// Stats overlay (Ctrl+Alt+Shift+H).
     pub hud: bool,
     /// Connection bar always shown (menu → Pin connection bar).
@@ -208,6 +210,7 @@ impl Default for Config {
             stream_resolution: None,
             ctrl_as_cmd: true,
             natural_scrolling: false,
+            controllers: true,
             hud: false,
             bar_pinned: false,
             audio: true,
@@ -406,6 +409,7 @@ pub fn parse(text: &str) -> Loaded {
     field!(mode);
     field!(ctrl_as_cmd);
     field!(natural_scrolling);
+    field!(controllers);
     field!(hud);
     field!(bar_pinned);
     field!(audio);

@@ -4,97 +4,154 @@ import Foundation
 @testable import GlideCore
 import Network
 import Testing
+@testable import glide_host
 
-/// A whole call between two computers in this process (docs/design/AWAY.md): the real host agent, call,
-/// tunnel, and the Mac's own sockets, with a small meeting point in memory. With the real server:
-/// windows/src/away/end_to_end.rs.
-@Suite(.serialized) struct AwayCallTests {
-    /// Every socket is on 127.0.0.1 only, so macOS's firewall has nothing to ask.
-    @Test func throughTheServer() throws {
-        AwayUdp.onlyLoopback = true
-        defer { AwayUdp.onlyLoopback = false }
-        try call(directly: false)
-    }
-
-    /// With ports on this Mac's own address.
-    @Test(.enabled(if: VideoSocket.hasNetwork)) func directly() throws { try call(directly: true) }
-
-    @Test func datagramsOnLoopback() throws {
-        let queue = DispatchQueue(label: "test.away.udp"), got = DispatchSemaphore(value: 0)
-        nonisolated(unsafe) var all: [(AwayAddress, Data)] = []
-        let b = try #require(AwayUdp(v6: false, loopback: true, queue: queue) { all += $0; $0.forEach { _ in got.signal() } })
-        let a = try #require(AwayUdp(v6: false, loopback: true, queue: queue) { _ in })
-        defer { a.stop(); b.stop() }
-        let sent = (0..<20).map { Data(repeating: UInt8($0), count: 1200) }
-        let to = AwayAddress(ip: [127, 0, 0, 1], port: b.port)
-        for d in sent { a.send(d, to: to) }
-        for _ in sent { #expect(got.wait(timeout: .now() + 5) == .success) }
-        queue.sync {
-            #expect(all.map(\.1) == sent)
-            #expect(all.allSatisfy { $0.0 == AwayAddress(ip: [127, 0, 0, 1], port: a.port) })
+// Beside the other suites that use the process's one trust store, so never at the same time.
+extension SessionBusyTests {
+    /// A whole call between two computers in this process (docs/design/AWAY.md): the real host agent, call,
+    /// tunnel, and the Mac's own sockets, with a small meeting point in memory. With the real server:
+    /// windows/src/away/end_to_end.rs.
+    @Suite(.serialized) struct AwayCallTests {
+        /// Every socket is on 127.0.0.1 only, so macOS's firewall has nothing to ask.
+        @Test func throughTheServer() throws {
+            AwayUdp.onlyLoopback = true
+            defer { AwayUdp.onlyLoopback = false }
+            try call(directly: false)
         }
-    }
 
-    /// Through the server, so the goodbye has to get out before the host's connection to it closes.
-    @Test func turningItOffEndsTheCallOnBothSides() throws {
-        AwayUdp.onlyLoopback = true
-        defer { AwayUdp.onlyLoopback = false }
-        try call(directly: false, turnOff: true)
-    }
+        /// With ports on this Mac's own address.
+        @Test(.enabled(if: VideoSocket.hasNetwork)) func directly() throws { try call(directly: true) }
 
-    private func call(directly: Bool, turnOff: Bool = false) throws {
-        let meeting = SmallMeeting(), link = try #require(AwayLink("https://meet.example.org/#" + String(repeating: "A", count: 26)))
-        let factory: CloudWebSocketFactory = { _ in SmallMeeting.Socket(meeting) }
-        let host = Curve25519.KeyAgreement.PrivateKey(), viewer = Curve25519.KeyAgreement.PrivateKey()
-        let hosts = Ends(), viewers = Ends(), ready = DispatchSemaphore(value: 0)
-        let off = Flag()
-        let agent = AwayHost(own: host, hooks: .init(link: { off.isSet ? nil : link }, viewers: { [viewer.publicKey.rawRepresentation] }, session: { c, _ in hosts.add(c) },
-                                                     changed: { if $0 == .ready { ready.signal() } }, log: { _ in }), factory: factory)
-        defer { agent.stop() }
-        try #require(ready.wait(timeout: .now() + 10) == .success, "the host waits")
-        _ = AwayCall(link, own: viewer, host: host.publicKey.rawRepresentation, factory: factory) { r in
-            if case let .success(c) = r { viewers.add(c) }
-        }
-        let v = try #require(viewers.next()), h = try #require(hosts.next())
-        let there = try #require(SessionEnd(h)), here = try #require(SessionEnd(v))
-
-        // The host sends everything back.
-        Thread.detachNewThread {
-            while let d = there.read() { there.send(d) }
-            there.finish()
-        }
-        let sent = Data((0..<(3 << 20)).map { UInt8(truncatingIfNeeded: $0 &* 31 >> 5) })
-        Thread.detachNewThread { here.send(sent) }
-        var got = Data()
-        while got.count < sent.count, let d = here.read() { got += d }
-        #expect(got == sent, "\(got.count) of \(sent.count) bytes there and back")
-        #expect(meeting.bytes > 0)
-
-        if directly {
-            #expect(within(5) { v.direct != nil && h.direct != nil }, "directly between the two")
-            let a = try #require(VideoSocket(v)), b = try #require(VideoSocket(h))
-            var back = 0
-            for i in 0..<20 {
-                let m = Data([UdpVideo.marker, UInt8(i), 7])
-                a.send(m)
-                if b.read() == m { b.send(m) }
-                back += a.read() == m ? 1 : 0
+        @Test func datagramsOnLoopback() throws {
+            let queue = DispatchQueue(label: "test.away.udp"), got = DispatchSemaphore(value: 0)
+            nonisolated(unsafe) var all: [(AwayAddress, Data)] = []
+            let b = try #require(AwayUdp(v6: false, loopback: true, queue: queue) { all += $0; $0.forEach { _ in got.signal() } })
+            let a = try #require(AwayUdp(v6: false, loopback: true, queue: queue) { _ in })
+            defer { a.stop(); b.stop() }
+            let sent = (0..<20).map { Data(repeating: UInt8($0), count: 1200) }
+            let to = AwayAddress(ip: [127, 0, 0, 1], port: b.port)
+            for d in sent { a.send(d, to: to) }
+            for _ in sent { #expect(got.wait(timeout: .now() + 5) == .success) }
+            queue.sync {
+                #expect(all.map(\.1) == sent)
+                #expect(all.allSatisfy { $0.0 == AwayAddress(ip: [127, 0, 0, 1], port: a.port) })
             }
-            #expect(back >= 19, "\(back) of 20 video datagrams there and back")
-        } else {
-            #expect(v.direct == nil && h.direct == nil)
         }
-        let over = DispatchSemaphore(value: 0)
-        for c in [v, h] { c.onOver { over.signal() } }
-        if turnOff {
-            off.set()
-            agent.check()
-            for _ in 0..<2 { #expect(over.wait(timeout: .now() + 3) == .success, "over on both sides") }
-            return
+
+        /// Through the server, so the goodbye has to get out before the host's connection to it closes.
+        @Test func turningItOffEndsTheCallOnBothSides() throws {
+            AwayUdp.onlyLoopback = true
+            defer { AwayUdp.onlyLoopback = false }
+            try call(directly: false, turnOff: true)
         }
-        here.finish()
-        #expect(here.read() == nil, "the end arrives")
-        for _ in 0..<2 { #expect(over.wait(timeout: .now() + 10) == .success, "over on both sides") }
+
+        private func call(directly: Bool, turnOff: Bool = false) throws {
+            let meeting = SmallMeeting(), link = try #require(AwayLink("https://meet.example.org/#" + String(repeating: "A", count: 26)))
+            let factory: CloudWebSocketFactory = { _ in SmallMeeting.Socket(meeting) }
+            let host = Curve25519.KeyAgreement.PrivateKey(), viewer = Curve25519.KeyAgreement.PrivateKey()
+            let hosts = Ends(), viewers = Ends(), ready = DispatchSemaphore(value: 0)
+            let off = Flag()
+            let agent = AwayHost(own: host, hooks: .init(link: { off.isSet ? nil : link }, viewers: { [viewer.publicKey.rawRepresentation] }, session: { c, _ in hosts.add(c) },
+                                                         changed: { if $0 == .ready { ready.signal() } }, log: { _ in }), factory: factory)
+            defer { agent.stop() }
+            try #require(ready.wait(timeout: .now() + 10) == .success, "the host waits")
+            _ = AwayCall(link, own: viewer, host: host.publicKey.rawRepresentation, factory: factory) { r in
+                if case let .success(c) = r { viewers.add(c) }
+            }
+            let v = try #require(viewers.next()), h = try #require(hosts.next())
+            let there = try #require(SessionEnd(h)), here = try #require(SessionEnd(v))
+
+            // The host sends everything back.
+            Thread.detachNewThread {
+                while let d = there.read() { there.send(d) }
+                there.finish()
+            }
+            let sent = Data((0..<(3 << 20)).map { UInt8(truncatingIfNeeded: $0 &* 31 >> 5) })
+            Thread.detachNewThread { here.send(sent) }
+            var got = Data()
+            while got.count < sent.count, let d = here.read() { got += d }
+            #expect(got == sent, "\(got.count) of \(sent.count) bytes there and back")
+            #expect(meeting.bytes > 0)
+
+            if directly {
+                #expect(within(5) { v.direct != nil && h.direct != nil }, "directly between the two")
+                let a = try #require(VideoSocket(v)), b = try #require(VideoSocket(h))
+                var back = 0
+                for i in 0..<20 {
+                    let m = Data([UdpVideo.marker, UInt8(i), 7])
+                    a.send(m)
+                    if b.read() == m { b.send(m) }
+                    back += a.read() == m ? 1 : 0
+                }
+                #expect(back >= 19, "\(back) of 20 video datagrams there and back")
+            } else {
+                #expect(v.direct == nil && h.direct == nil)
+            }
+            let over = DispatchSemaphore(value: 0)
+            for c in [v, h] { c.onOver { over.signal() } }
+            if turnOff {
+                off.set()
+                agent.check()
+                for _ in 0..<2 { #expect(over.wait(timeout: .now() + 3) == .success, "over on both sides") }
+                return
+            }
+            here.finish()
+            #expect(here.read() == nil, "the end arrives")
+            for _ in 0..<2 { #expect(over.wait(timeout: .now() + 10) == .success, "over on both sides") }
+        }
+
+        /// The files window: nobody answers at the computer's address, so its connection comes through the server, to a real
+        /// session on the other side (PROTOCOL.md §15.1).
+        @Test @MainActor func onlyForFiles() async throws {
+            AwayUdp.onlyLoopback = true
+            defer { AwayUdp.onlyLoopback = false }
+            let tmp = FileManager.default.temporaryDirectory
+            setenv("GLIDE_HOST_CONFIG_DIR", tmp.appendingPathComponent("glide-host-tests-\(getpid())").path, 1)
+            setenv("GLIDE_VIEWER_DIR", tmp.appendingPathComponent("glide-viewer-tests-\(getpid())").path, 1)
+            let meeting = SmallMeeting(), text = "https://meet.example.org/#" + String(repeating: "A", count: 26)
+            let at = try #require(AwayLink(text)), factory: CloudWebSocketFactory = { _ in SmallMeeting.Socket(meeting) }
+            let host = Curve25519.KeyAgreement.PrivateKey(), viewer = Curve25519.KeyAgreement.PrivateKey(), hostKey = host.publicKey.rawRepresentation
+            SessionBusyTests.pair(viewer)
+            var settings = HostSettings(identity: host)
+            settings.files.downloadDir = tmp.appendingPathComponent("glide-away-files-\(UUID().uuidString)")
+            let ready = SessionBusyTests.Locked(false), sessions = SessionBusyTests.Locked<[Session]>([]), ended = SessionBusyTests.Locked(0)
+            let agent = AwayHost(own: host, hooks: .init(link: { at }, viewers: { [viewer.publicKey.rawRepresentation] }, session: { [settings] c, key in
+                let q = DispatchQueue(label: "test.away.files")
+                c.connect(sessionQueue: q) { conn in
+                    guard let conn else { return }
+                    let s = Session(id: 9900, connection: conn, settings: settings, queue: q)
+                    s.protocolOnly = true
+                    s.away = (c, key)
+                    s.foldersOn = { true }
+                    s.onAuthenticated = { if $0.filesOnly { $0.runFiles() } }
+                    s.onEnd = { _ in ended.with { $0 += 1 } }
+                    sessions.with { $0.append(s) }
+                    s.start()
+                }
+            }, changed: { r in if r == .ready { ready.with { $0 = true } } }, log: { _ in }), factory: factory)
+            defer { agent.stop() }
+            func until(_ what: String, _ f: () -> Bool) async throws {
+                for _ in 0..<1000 where !f() { try await Task.sleep(for: .milliseconds(10)) }
+                try #require(f(), "\(what)")
+            }
+            try await until("the host waits") { ready.get }
+
+            // Port 9 of this Mac: nothing listens there.
+            let to = ViewerTarget(host: "127.0.0.1", port: 9)
+            ViewerStore.update {
+                $0.pin(to, key: hostKey, name: "away-files-test", at: Date())
+                $0.setAway(to, key: hostKey, text)
+            }
+            let link = FilesLink(target: to, label: "away-files-test", identity: viewer, candidates: nil, sockets: factory)
+            link.start()
+            try await until("the files are open") { link.state == .open }
+            #expect(link.files?.state?.shows == true)
+            let s = try #require(sessions.get.first)
+            #expect(s.filesOnly && s.away != nil && meeting.bytes > 0)
+            #expect(sessions.get.count == 1, "one call was enough")
+            link.end()
+            try await until("the session is over") { ended.get == 1 }
+        }
     }
 }
 

@@ -76,6 +76,22 @@ Where UDP doesn't get through, the picture uses the TCP connection. To keep ever
 Settings, keys and pairings are in `~/.config/glide`, readable only by you. The log is
 `journalctl --user -u glide-host`; [what it contains and how to delete it](PRIVACY.md#linux-preview).
 
+### A screen that fits yours
+
+When another computer connects, Hyprland gets an extra screen without a monitor, exactly as large as the
+other computer's and with its text size. Your workspaces move there, and back when the other computer leaves.
+The monitor itself isn't changed: meanwhile it shows an empty workspace called *Glide*. This also works on a
+computer without any monitor.
+
+- It needs Hyprland 0.55 or later with its Lua configuration, as Omarchy has it, and this version of Glide on
+  both computers.
+- It doesn't happen while somebody uses this PC, and when the other computer may only watch.
+- **When you sit down at this PC** during a session and use its mouse or keyboard for a moment, your workspaces
+  come back to the monitor. The session goes on.
+- To choose another text size or none of it, use the display mode in the menu of the other computer. To turn it
+  off here, set `"display": {"mode": "manual"}` in `~/.config/glide/host.json` and restart the host with
+  `systemctl --user try-restart glide-host`. A PC without a monitor gets its screen anyway.
+
 ### Files
 
 This needs Glide 0.9.8 or later on this PC. Files and folders go both ways, over the same encrypted
@@ -85,7 +101,13 @@ connection as the picture:
   [Windows](WINDOWS_HOST.md#file-transfer). They land in the folder `Glide` in this PC's Downloads folder.
   Nothing is overwritten, every file is checked after it arrives, and Glide never opens one or makes it
   executable. Linux has no mark for downloaded files, so nothing warns you when you open one.
+- **Into any folder of this PC:** copy files or folders on the Mac or PC you sit at, then paste them in the file
+  manager here. Only a paste gets the contents. Needs clipboard sync, Glide 0.9.9 or later on both computers, and
+  the package `fuse3`, which comes with Glide.
 - **From this PC:** copy them in the file manager here, then paste them on a Windows PC, or press ⌃⌥⇧V on a Mac.
+- **In a window on a Mac:** paired computers can open the folders of this PC without its screen, get files and put files
+  there. A notification says who does, with a button to disconnect them (`notify-send` from `libnotify` shows it). Turn
+  it off with `glide host files off`. [More](USER_GUIDE.md#files-window).
 - **While this PC is locked,** nobody can fetch or paste the files copied here, whenever they were copied. A file
   that is on its way then still arrives, the next one isn't started. Text and pictures that a program copies
   here meanwhile aren't sent either, also not after unlocking. On other desktops than Hyprland, Glide can't
@@ -93,6 +115,26 @@ connection as the picture:
 - **To turn it off,** or to choose another folder, edit `~/.config/glide/host.json` and restart the host with
   `systemctl --user try-restart glide-host`: `"files": {"enabled": false}`, `"files": {"receive": false}` to
   send only, `"files": {"downloadDir": "~/Received"}`.
+
+### Game controllers, touch and pen
+
+This needs a version after 0.9.8. Controllers, fingers and pens of the computer you sit at can work here as
+what they are. Linux allows that only to root at first, so until you allow it, controllers do nothing here, and
+fingers and pens work as a mouse. To allow it, run this once:
+
+```sh
+sudo modprobe uinput && echo 'KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/70-glide-uinput.rules && sudo udevadm control --reload && sudo udevadm trigger --name-match=uinput
+```
+
+Then connect again.
+
+**What this allows:** every program of the person signed in at this PC's screen can then act as a keyboard, mouse or
+controller, not only Glide. Leave it out if you run programs you don't trust. To take it back, delete
+`/etc/udev/rules.d/70-glide-uinput.rules` and restart the PC.
+
+While another user is at this PC's screen, Glide sends nothing to these devices. On other desktops than Hyprland,
+touch and pen work only if this PC has a single display.
+[What works with which computer](USER_GUIDE.md#game-controllers-touch-and-pen).
 
 ## Control another computer
 
@@ -129,9 +171,10 @@ computer can be pasted on the other; **Clipboard sync** in the menu turns that o
 `--no-clipboard` for one connection. What a program copies on a computer while it is locked stays there.
 
 **Files and folders:** drag them from a file manager onto the window, or copy them and choose **Files → Send
-files copied here** in the menu. The other computer saves them. Hyprland and Sway don't pass on drags from
-programs that run under Xwayland: copy there instead. To get files, copy them there and press
-Ctrl+Alt+Shift+V here. They land in the folder `Glide` in your Downloads folder, readable only by you, and Glide
+files copied here** in the menu. The other computer saves them. On a Windows PC you can also paste files you
+copied here straight into any folder; clipboard sync has to be on. Hyprland and Sway don't pass on drags from
+programs that run under Xwayland: copy there instead. To get files, copy them there and paste them here in any
+folder of the file manager, with clipboard sync on. Or press Ctrl+Alt+Shift+V: then they land in the folder `Glide` in your Downloads folder, readable only by you, and Glide
 never opens them or makes them executable. Nothing is overwritten. In `~/.config/glide/config.json`, `"file_transfer": false` turns
 all of this off, `"file_receive": false` only lets you send, and `"download_dir"` names another folder.
 
@@ -176,8 +219,9 @@ The firewall rules stay. `sudo ufw status numbered` lists them with the comment 
 
 When this PC is controlled:
 
-- **Works:** picture, keyboard, mouse and cursor, clipboard, files, the PC's sound, choosing which monitor the
-  other computer sees, and showing it that the PC is locked.
+- **Works:** picture, keyboard, mouse and cursor, clipboard, files, the PC's sound,
+  [game controllers, touch and pen](#game-controllers-touch-and-pen) once you allow them, choosing which monitor the
+  other computer sees, a screen that fits it, and showing it that the PC is locked.
 - **Not yet:** the graphics card's video encoder (the processor encodes the picture, as H.264), sharp
   text mode, GNOME, KDE and X11.
 - **The mouse pointer** moves without the picture's delay, except over apps that draw a pointer of their
@@ -188,12 +232,12 @@ When this PC is controlled:
 
 When it controls another computer:
 
-- **Works:** picture, keyboard, mouse and cursor, sound, clipboard, files, choosing the display, full screen,
+- **Works:** picture, keyboard, mouse and cursor, game controllers, touch and pen, sound, clipboard, files, choosing the display, full screen,
   reconnecting by itself, and saying so while the other computer shows its lock screen or a prompt that can't be
   answered from here.
 - **The picture** is decoded by the graphics card if it can, which hasn't been tested on a real one yet.
   Without that, the processor does it, and Glide asks for at most 1920 pixels across and 60 frames a second.
-- **Not yet:** a list of your computers and a settings window, sharp text mode, pasting files copied on the
-  other computer directly into a folder, the relative mouse for games, security keys and USB devices.
+- **Not yet:** a list of your computers and a settings window, sharp text mode, the relative mouse for games,
+  security keys and USB devices.
 - **After you close the window,** Glide keeps running as long as what you copied on the other computer is on
   the clipboard: on Wayland it would be gone otherwise. Ctrl+C in the terminal ends it.

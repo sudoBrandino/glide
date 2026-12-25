@@ -26,6 +26,8 @@ final class InputInjector {
     private var deltas = DeltaAccumulator()
     private var scroller = ScrollConverter()
     private var scrollTimer: DispatchSourceTimer?
+    private var hostPen = HostPen()
+    private var penTimer: DispatchSourceTimer?
     /// GLIDE_KEYBOARD_TYPE=ansi|iso|jis: present injected keys as that keyboard type instead of
     /// the Mac's current one (decides the ISO key swap, see HIDKeymap).
     private var iso: Bool?
@@ -81,7 +83,10 @@ final class InputInjector {
     func setDisplay(_ id: CGDirectDisplayID) {
         // The last position belongs to the old display's rectangle; relative motion would continue
         // from there (off the new display, or clamped to its edge).
-        if displayID != id { lastPos = nil }
+        if displayID != id {
+            liftPen()  // its contact belongs to the old display, too
+            lastPos = nil
+        }
         displayID = id
         refreshDisplayBounds()
     }
@@ -222,6 +227,101 @@ final class InputInjector {
         }
     }
 
+    // MARK: Pen (§3.10)
+
+    /// The driver of a tablet makes mouse events that also say what the pen does, and one event when it comes near
+    /// and one when it leaves. So does this: programs without a use for a pen see a mouse.
+    func pen(_ p: PenState) {
+        guard !closed else { return }
+        post(hostPen.pen(p, at: ProcessInfo.processInfo.systemUptime))
+        guard hostPen.inRange else { liftPen(); return }
+        guard penTimer == nil else { return }
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + 0.25, repeating: 0.25)
+        t.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.post(self.hostPen.expire(at: ProcessInfo.processInfo.systemUptime))
+            if !self.hostPen.inRange { self.liftPen() }
+        }
+        penTimer = t
+        t.resume()
+    }
+
+    private func liftPen() {
+        post(hostPen.lift())
+        penTimer?.cancel()
+        penTimer = nil
+    }
+
+    /// Any number that no real tablet has: it ties the events of the pen together.
+    private static let penDevice: Int64 = 0x474C
+
+    private func post(_ steps: [HostPen.Step]) {
+        for s in steps {
+            switch s {
+            case let .near(eraser): Self.proximity(entering: true, eraser: eraser, at: currentPos, source)?.post(tap: .cghidEventTap)
+            case let .away(eraser): Self.proximity(entering: false, eraser: eraser, at: currentPos, source)?.post(tap: .cghidEventTap)
+            case let .hovers(p): postPen(p, .mouseMoved, nil)
+            case let .down(p, b):
+                clicks.interval = NSEvent.doubleClickInterval
+                _ = clicks.down(button: b, at: PointerMapping.point(x: p.x, y: p.y, in: bounds), time: ProcessInfo.processInfo.systemUptime)
+                postPen(p, b == 0 ? .leftMouseDown : b == 1 ? .rightMouseDown : .otherMouseDown, b)
+            case let .dragged(p, b): postPen(p, b == 0 ? .leftMouseDragged : b == 1 ? .rightMouseDragged : .otherMouseDragged, b)
+            case let .up(p, b): postPen(p, b == 0 ? .leftMouseUp : b == 1 ? .rightMouseUp : .otherMouseUp, b)
+            }
+        }
+    }
+
+    private func postPen(_ p: PenState, _ type: CGEventType, _ button: UInt8?) {
+        let at = PointerMapping.point(x: p.x, y: p.y, in: bounds), from = currentPos
+        lastPos = at
+        guard let e = Self.penEvent(p, type, button, at: at, source) else { return }
+        let d = deltas.add(dx: at.x - from.x, dy: at.y - from.y)
+        e.setIntegerValueField(.mouseEventDeltaX, value: d.dx)
+        e.setIntegerValueField(.mouseEventDeltaY, value: d.dy)
+        if let button {
+            e.setIntegerValueField(.mouseEventClickState, value: clicks.count(button: button))
+            if button >= 2 { e.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button)) }
+        }
+        post(e)
+    }
+
+    /// A mouse event with what the pen says.
+    static func penEvent(_ p: PenState, _ type: CGEventType, _ button: UInt8?, at: CGPoint, _ source: CGEventSource?) -> CGEvent? {
+        guard let e = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: at, mouseButton: cgButton(button ?? 0)) else { return nil }
+        let pressure = Double(p.pressure) / 65535
+        e.setIntegerValueField(.mouseEventSubtype, value: Int64(CGEventMouseSubtype.tabletPoint.rawValue))
+        e.setDoubleValueField(.mouseEventPressure, value: pressure)
+        e.setIntegerValueField(.tabletEventDeviceID, value: penDevice)
+        e.setIntegerValueField(.tabletEventPointX, value: Int64(p.x * 65535))
+        e.setIntegerValueField(.tabletEventPointY, value: Int64(p.y * 65535))
+        // As NSEvent.ButtonMask: the tip, the lower and the upper barrel button.
+        let buttons: Int64 = (p.touches ? 1 : 0) | (p.flags.contains(.barrel) ? 2 : 0) | (p.flags.contains(.barrel2) ? 4 : 0)
+        e.setIntegerValueField(.tabletEventPointButtons, value: buttons)
+        e.setDoubleValueField(.tabletEventPointPressure, value: pressure)
+        // Up is positive here.
+        e.setDoubleValueField(.tabletEventTiltX, value: Double(p.tiltX) / 90)
+        e.setDoubleValueField(.tabletEventTiltY, value: Double(p.tiltY) / -90)
+        e.setDoubleValueField(.tabletEventRotation, value: p.rotation == PenState.noRotation ? 0 : Double(p.rotation))
+        return e
+    }
+
+    static func proximity(entering: Bool, eraser: Bool, at: CGPoint, _ source: CGEventSource?) -> CGEvent? {
+        guard let e = CGEvent(source: source) else { return nil }
+        e.type = .tabletProximity
+        e.location = at
+        // Buttons, tilt, pressure and rotation (NX_TABLET_CAPABILITY_…MASK), besides the position and the numbers.
+        e.setIntegerValueField(.tabletProximityEventCapabilityMask, value: 0x7 | 0x40 | 0x80 | 0x100 | 0x400 | 0x2000)
+        e.setIntegerValueField(.tabletProximityEventDeviceID, value: penDevice)
+        e.setIntegerValueField(.tabletProximityEventPointerID, value: eraser ? 2 : 1)
+        e.setIntegerValueField(.tabletProximityEventSystemTabletID, value: 1)
+        e.setIntegerValueField(.tabletProximityEventPointerType, value: Int64(eraser ? NSEvent.PointingDeviceType.eraser.rawValue : NSEvent.PointingDeviceType.pen.rawValue))
+        // "An ordinary pen": what programs that look at the maker's own numbers expect.
+        e.setIntegerValueField(.tabletProximityEventVendorPointerType, value: eraser ? 0x080A : 0x0802)
+        e.setIntegerValueField(.tabletProximityEventEnterProximity, value: entering ? 1 : 0)
+        return e
+    }
+
     // MARK: Keyboard
 
     private func flag(for m: HIDKeymap.Modifier) -> CGEventFlags {
@@ -336,6 +436,7 @@ final class InputInjector {
     /// capitals, and ignores any later input.
     func releaseAll(final: Bool = false) {
         endScrollGesture()
+        liftPen()
         for b in heldButtons.sorted() { mouseButton(b, down: false) }
         for k in heldSystemKeys.sorted() { if let s = HIDKeymap.SystemKey(rawValue: k) { systemKey(s, down: false) } }
         // Before the key-ups, so a held Caps Lock key's flagsChanged doesn't post it on again.

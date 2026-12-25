@@ -143,7 +143,7 @@ final class ManagedHost: @unchecked Sendable {
     /// (§6.7: `busy` without prompting).
     private var isBusy: Bool {
         guard let server else { return true }
-        return server.current != nil || server.sessions.managedBusy || prompt != nil || relays.values.contains { !$0.finished }
+        return server.current != nil || server.sessions.managedBusy || server.sessions.filesMoving || prompt != nil || relays.values.contains { !$0.finished }
     }
 
     private func handleOffer(_ o: SessionOffer) {
@@ -197,6 +197,10 @@ final class ManagedHost: @unchecked Sendable {
         guard server.sessions.reserveManaged() else {
             answer(o, accept: false, reason: "busy")
             return
+        }
+        // Whoever only had the files open makes room.
+        for s in server.sessions.filesOpen {
+            s.sayGoodbye(FileStatus.cancelled, "somebody from the organization connected to that computer")
         }
         grants.add(g)
         // The relay opens only once the accept reached the hub. If it can't be sent (the hub is

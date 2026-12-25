@@ -203,6 +203,8 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
     /// Take the video over UDP where a direct path works (PROTOCOL.md §9; default on). For
     /// troubleshooting, like `GLIDE_UDP=0`: the video falls back to TCP on its own.
     public var udpVideo: Bool
+    /// This Mac's game controllers work on the computers it controls (PROTOCOL.md §11; default on).
+    public var controllers: Bool
     /// The display last chosen on a computer with several. Keyed by `ViewerTarget.pinKey`.
     public var lastDisplays: [String: DisplayIdentity]
 
@@ -210,15 +212,16 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
                 startFullScreen: Bool = false, preferTailscale: Bool = true, streamResolution: StreamResolution = .display,
                 maxFrameRate: FrameRateLimit = .display, pinConnectionBar: Bool = false, muteSound: Bool = false,
                 clipboard: Bool = true, clipboardSecrets: Bool = false, files: Bool = true, udpVideo: Bool = true,
+                controllers: Bool = true,
                 lastDisplays: [String: DisplayIdentity] = [:]) {
         self.connections = connections; self.pinnedHosts = pinnedHosts; self.remapModifiers = remapModifiers
         self.startFullScreen = startFullScreen; self.preferTailscale = preferTailscale
         self.streamResolution = streamResolution; self.maxFrameRate = maxFrameRate; self.pinConnectionBar = pinConnectionBar
-        self.muteSound = muteSound; self.clipboard = clipboard; self.clipboardSecrets = clipboardSecrets; self.files = files; self.udpVideo = udpVideo; self.lastDisplays = lastDisplays
+        self.muteSound = muteSound; self.clipboard = clipboard; self.clipboardSecrets = clipboardSecrets; self.files = files; self.udpVideo = udpVideo; self.controllers = controllers; self.lastDisplays = lastDisplays
     }
 
     enum CodingKeys: String, CodingKey, CaseIterable {
-        case connections, pinnedHosts, remapModifiers, startFullScreen, preferTailscale, streamResolution, maxFrameRate, pinConnectionBar, muteSound, clipboard, clipboardSecrets, files, udpVideo, lastDisplays
+        case connections, pinnedHosts, remapModifiers, startFullScreen, preferTailscale, streamResolution, maxFrameRate, pinConnectionBar, muteSound, clipboard, clipboardSecrets, files, udpVideo, controllers, lastDisplays
     }
 
     /// Missing keys get defaults; a value of the wrong type throws, so `ConfigFile` refuses to
@@ -239,6 +242,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         clipboardSecrets = try c.decodeIfPresent(Bool.self, forKey: .clipboardSecrets) ?? false
         files = try c.decodeIfPresent(Bool.self, forKey: .files) ?? true
         udpVideo = try c.decodeIfPresent(Bool.self, forKey: .udpVideo) ?? true
+        controllers = try c.decodeIfPresent(Bool.self, forKey: .controllers) ?? true
         lastDisplays = (try c.decodeIfPresent([String: DisplayIdentity].self, forKey: .lastDisplays) ?? [:]).mapValues {
             var d = $0
             d.name = CloudText.deviceName(d.name)
@@ -261,6 +265,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         try c.encode(clipboardSecrets, forKey: .clipboardSecrets)
         try c.encode(files, forKey: .files)
         try c.encode(udpVideo, forKey: .udpVideo)
+        try c.encode(controllers, forKey: .controllers)
         try c.encode(lastDisplays, forKey: .lastDisplays)
     }
 

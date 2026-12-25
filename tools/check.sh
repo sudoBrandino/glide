@@ -121,6 +121,8 @@ vector_check() {
   cmp "$t/u.json" docs/usb-vectors.json
   python3 tools/glide_udp.py --vectors "$t/p.json"
   cmp "$t/p.json" docs/udp-vectors.json
+  python3 tools/glide_pads.py --vectors "$t/g.json"
+  cmp "$t/g.json" docs/pad-vectors.json
   python3 tools/glide_udp.py --selftest >/dev/null
   python3 tools/glide_away.py --vectors "$t/a.json"
   cmp "$t/a.json" docs/away-vectors.json

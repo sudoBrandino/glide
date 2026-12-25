@@ -2,6 +2,7 @@
 """CI: runs a finished Glide.exe as the controlled PC and as the viewer, and checks what it offers on
 the wire: nothing of secure screens (docs/PROTOCOL.md §10), which no release may have yet. That is caps
 bit 23 in the viewer's ClientHello, and any message 0xC0-0xCF from the host to a viewer that sets it.
+The viewer must offer controllers, touch and pen (§11, §3.10; caps bits 26 and 28).
 
   python offered_caps.py path/to/Glide.exe
 
@@ -14,6 +15,7 @@ import glide_noise as gn  # noqa: E402
 import probe_viewer as pv  # noqa: E402
 
 SECURE_SCREENS = 1 << 23
+GAMEPADS, POINTER_INPUT = 1 << 26, 1 << 28
 H264, HOST_STATE = 1 << 2, 1 << 21
 
 
@@ -115,6 +117,8 @@ def main():
         sys.exit("the caps don't even have H.264, so they were read wrong")
     if caps & SECURE_SCREENS:
         sys.exit("the viewer offers secure screens (caps bit 23)")
+    if not caps & GAMEPADS or not caps & POINTER_INPUT:
+        sys.exit("the viewer doesn't offer controllers, touch and pen (caps bits 26 and 28)")
 
 
 if __name__ == "__main__":

@@ -2,8 +2,9 @@
 //! (`u8 type ‖ payload`, PROTOCOL.md §2.1) so it applies at the transport choke points: what the
 //! viewer sends and what it accepts, what the host sends and what it accepts.
 //!
-//! - `control: false`: no input messages (0x10–0x14, 0x17–0x19) and nothing the viewer pushes:
-//!   clipboard and file data toward the host are refused too (`effective`).
+//! - `control: false`: no input messages (0x10–0x14, 0x17–0x19, 0x1B–0x1C), no game controllers
+//!   (0xD8–0xDD, except taking one away) and nothing the viewer pushes: clipboard and file data toward the
+//!   host are refused too (`effective`).
 //! - `clipboard` / `files`: the data's direction (`to_host` = viewer → host). File messages
 //!   (0x71–0x77) belong to a transfer whose id says who sends the data (PROTOCOL.md §6.2: the
 //!   host's ids have bit 31 set), so every message of a forbidden transfer is refused, whichever
@@ -62,6 +63,17 @@ impl Permissions {
         }
     }
 
+    /// May files copied on the viewer's computer be pasted on the host (§6.8)?
+    pub fn allows_copied_files_to_host(self) -> bool {
+        self.effective().file_clip(Flow::FromViewer)
+    }
+
+    /// May the viewer look through the host's files (§15)?
+    pub fn folders(self) -> bool {
+        let p = self.effective();
+        p.control && p.files != Direction::Off
+    }
+
     /// One line for prompts and status: what the session allows, from the host's point of view.
     pub fn describe(self) -> String {
         let p = self.effective();
@@ -98,6 +110,9 @@ impl Permissions {
         if !p.file_clip(Flow::FromViewer) {
             c &= !CAP_VIEWER_FILE_CLIP;
         }
+        if !p.control {
+            c &= !(CAP_GAMEPADS | CAP_POINTER_INPUT);
+        }
         if !p.audio {
             c &= !(CAP_AUDIO_PCM | CAP_AUDIO_OPUS);
         }
@@ -115,10 +130,13 @@ impl Permissions {
         let Some(&ty) = pt.first() else { return false };
         let viewer = flow == Flow::FromViewer;
         match ty {
-            MSG_MOUSE_MOVE | MSG_MOUSE_BUTTON | MSG_MOUSE_WHEEL | MSG_KEY | MSG_RELEASE_ALL | MSG_SCROLL | MSG_MOUSE_DELTA | MSG_KEY_EXTRA if viewer => {
+            MSG_MOUSE_MOVE | MSG_MOUSE_BUTTON | MSG_MOUSE_WHEEL | MSG_KEY | MSG_RELEASE_ALL | MSG_SCROLL | MSG_MOUSE_DELTA | MSG_KEY_EXTRA | MSG_TOUCH | MSG_PEN if viewer => {
                 // ReleaseAll lets nothing new happen; it is always fine.
                 p.control || ty == MSG_RELEASE_ALL
             }
+            MSG_PAD_DETACH => viewer,
+            MSG_PAD_ATTACH | MSG_PAD_STATE => viewer && p.control,
+            MSG_PAD_CAPS | MSG_PAD_RUMBLE | MSG_PAD_RESULT => !viewer && p.control,
             // View only: the viewer never asks the host to change its display mode (§6.7); the
             // host still scales to the viewer's size (ViewSize is fine).
             MSG_SET_DISPLAY_PREFERENCE if viewer => p.control,
@@ -152,11 +170,25 @@ impl Permissions {
                     p.files.to_host()
                 }
             }
+            // Only the viewer asks, only the host answers (§6.9). The host can always say no.
+            MSG_FILE_RESUME | MSG_FILE_RESUME_AT => {
+                let Some(id) = pt.get(1..5) else { return false };
+                let to_viewer = u32::from_le_bytes([id[0], id[1], id[2], id[3]]) & FILE_HOST_ID_BIT != 0;
+                let granted = if to_viewer { p.files.to_viewer() } else { p.files.to_host() };
+                viewer == (ty == MSG_FILE_RESUME) && (granted || (!viewer && pt.get(5).is_some_and(|&s| s != 0)))
+            }
             MSG_FILE_PULL if viewer => p.files.to_viewer(),
             MSG_FILE_CLIP => p.file_clip(flow) || pt.get(5..9) == Some(&[0, 0, 0, 0][..]),
             MSG_FILE_CLIP_LISTING => p.file_clip(flow) || pt.get(5).is_some_and(|&s| s != 0),
             // Asking is for the files of the other side.
             MSG_FILE_CLIP_LIST | MSG_FILE_CLIP_FETCH => p.file_clip(if viewer { Flow::FromHost } else { Flow::FromViewer }),
+            // Looking through files (§15) needs control, and files in the direction it is about. The host can
+            // always say no.
+            MSG_FILES_HELLO | MSG_FOLDER_OPEN => viewer && p.folders(),
+            MSG_FILES_GET => viewer && p.folders() && p.files.to_viewer(),
+            MSG_FILES_PUT | MSG_FOLDER_NEW => viewer && p.folders() && p.files.to_host(),
+            MSG_FOLDER_LISTING => !viewer && p.folders(),
+            MSG_FILES_RESULT => !viewer && (p.folders() || pt.get(5).is_some_and(|&s| s != 0)),
             MSG_SK_CAPS..=MSG_SK_CLOSE => {
                 let granted = p.security_keys.kinds();
                 match ty {
@@ -195,7 +227,7 @@ pub fn filter(perms: Permissions, flow: Flow) -> PlainFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{ClientMsg, ClipboardData, FileMsg, HostMsg};
+    use crate::protocol::{ClientMsg, ClipboardData, FileMsg, FolderMsg, HostMsg};
 
     fn p(control: bool, clipboard: Direction, files: Direction, audio: bool) -> Permissions {
         Permissions { control, clipboard, files, audio, security_keys: Default::default() }
@@ -244,6 +276,31 @@ mod tests {
     }
 
     #[test]
+    fn controllers_touch_and_pen_need_control() {
+        use crate::pads::{PadKind, PadMsg};
+        use crate::pointer::{Contact, PenState, Phase};
+        let full = p(true, Direction::Off, Direction::Off, false);
+        let view = p(false, Direction::Both, Direction::Both, true);
+        let from_viewer = [
+            ClientMsg::Touch(vec![Contact { id: 0, phase: Phase::Down, x: 0.5, y: 0.5, pressure: 0 }]),
+            ClientMsg::Pen(PenState::GONE),
+            ClientMsg::Pad(PadMsg::Attach { pad: 0, kind: PadKind::Xbox, features: 0 }),
+            ClientMsg::Pad(PadMsg::State { pad: 0, state: Default::default() }),
+        ];
+        for m in from_viewer {
+            assert!(full.allows(Flow::FromViewer, &m.encode()) && !view.allows(Flow::FromViewer, &m.encode()), "{m:?}");
+        }
+        for m in [PadMsg::Caps { status: 0, max_pads: 4, features: 1 }, PadMsg::Rumble { pad: 0, strong: 1, weak: 1 }, PadMsg::Result { pad: 0, result: 0 }] {
+            let m = HostMsg::Pad(m).encode();
+            assert!(full.allows(Flow::FromHost, &m) && !view.allows(Flow::FromHost, &m), "{m:?}");
+            assert!(!full.allows(Flow::FromViewer, &m), "only a host says that: {m:?}");
+        }
+        assert!(view.allows(Flow::FromViewer, &ClientMsg::Pad(PadMsg::Detach { pad: 0 }).encode()), "it only ends something");
+        let caps = CAP_GAMEPADS | CAP_POINTER_INPUT | CAP_INPUT_EXT;
+        assert_eq!((full.filter_caps(caps), view.filter_caps(caps)), (caps, CAP_INPUT_EXT));
+    }
+
+    #[test]
     fn clipboard_directions_both_sides() {
         let to_host = p(true, Direction::ToHost, Direction::Off, false);
         assert!(to_host.allows(Flow::FromViewer, &ClientMsg::Clipboard(clip()).encode()));
@@ -285,6 +342,16 @@ mod tests {
         assert!(to_viewer.allows(Flow::FromHost, &h(FileMsg::PullResult { status: 0, detail: String::new() })));
         assert!(to_host.allows(Flow::FromHost, &h(FileMsg::PullResult { status: 11, detail: String::new() })));
         assert!(!to_host.allows(Flow::FromHost, &h(FileMsg::PullResult { status: 0, detail: String::new() })));
+        // Going on after a lost connection is judged like the transfer itself (§6.9).
+        let resume = |id| FileMsg::Resume { id, offer: [1; 32], index: 0, offset: 0 };
+        let at = |id, status| FileMsg::ResumeAt { id, status, detail: String::new(), index: 0, offset: 0 };
+        for (s, yes, no) in [(&to_host, viewer_id, host_id), (&to_viewer, host_id, viewer_id)] {
+            assert!(s.allows(Flow::FromViewer, &c(resume(yes))) && s.allows(Flow::FromHost, &h(at(yes, 0))));
+            assert!(!s.allows(Flow::FromViewer, &c(resume(no))) && !s.allows(Flow::FromHost, &h(at(no, 0))));
+            assert!(s.allows(Flow::FromHost, &h(at(no, 1))), "the host can always say no");
+            assert!(!s.allows(Flow::FromHost, &h(resume(yes))) && !s.allows(Flow::FromViewer, &c(at(yes, 0))), "the wrong side");
+        }
+        assert!(!to_host.allows(Flow::FromViewer, &[MSG_FILE_RESUME, 1, 0]), "truncated");
         // Off: not even FileCaps; truncated messages are refused.
         let off = p(true, Direction::Off, Direction::Off, false);
         assert!(!off.allows(Flow::FromHost, &h(FileMsg::Caps { flags: 3, max_total_bytes: 1, max_files: 1 })));
@@ -353,6 +420,31 @@ mod tests {
             assert!(s.allows(Flow::FromViewer, &clip(0)) && s.allows(Flow::FromViewer, &listing(11)), "{what}: nothing is given away");
             let chunk = c(FileMsg::Chunk { id, index: 0, offset: 0, data: vec![1] });
             assert_eq!(s.allows(Flow::FromViewer, &chunk), control && files.to_host(), "{what}");
+        }
+    }
+
+    #[test]
+    fn looking_through_files_needs_control_and_the_direction() {
+        let result = |status| HostMsg::Folder(FolderMsg::Result { request: 1, status, detail: String::new(), id: 0 }).encode();
+        let listing = HostMsg::Folder(FolderMsg::Listing { request: 1, status: 0, detail: String::new(), more: false, entries: vec![] }).encode();
+        for control in [true, false] {
+            for files in [Direction::Off, Direction::ToHost, Direction::ToViewer, Direction::Both] {
+                let (s, what) = (p(control, Direction::Both, files, true), format!("control {control}, files {files:?}"));
+                let any = control && files != Direction::Off;
+                let c = |m: FolderMsg| s.allows(Flow::FromViewer, &ClientMsg::Folder(m).encode());
+                assert_eq!(s.folders(), any, "{what}");
+                assert_eq!(s.allows(Flow::FromViewer, &ClientMsg::FilesHello { version: 2, flags: 0, client_name: "v".into() }.encode()), any, "{what}");
+                assert_eq!(c(FolderMsg::Open { request: 1, folder: 0, flags: 0 }), any, "{what}");
+                assert_eq!(c(FolderMsg::Get { request: 1, ids: vec![1] }), control && files.to_viewer(), "{what}");
+                assert_eq!(c(FolderMsg::Put { request: 1, folder: 1, transfer: 1 }), control && files.to_host(), "{what}");
+                assert_eq!(c(FolderMsg::New { request: 1, folder: 1, name: "n".into() }), control && files.to_host(), "{what}");
+                assert_eq!(s.allows(Flow::FromHost, &listing), any, "{what}");
+                assert_eq!(s.allows(Flow::FromHost, &result(0)), any, "{what}");
+                assert!(s.allows(Flow::FromHost, &result(1)), "{what}: the host can always say no");
+                // Each side sends only its own.
+                assert!(!s.allows(Flow::FromViewer, &listing) && !s.allows(Flow::FromViewer, &result(1)), "{what}");
+                assert!(!s.allows(Flow::FromHost, &ClientMsg::Folder(FolderMsg::Open { request: 1, folder: 0, flags: 0 }).encode()), "{what}");
+            }
         }
     }
 

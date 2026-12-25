@@ -21,8 +21,8 @@ use crate::protocol::{ClientMsg, ClipboardData, ClipboardPrivacy, CLIP_CAPS_PRIV
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::*;
@@ -31,12 +31,16 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Posted to the viewer window when a prepared incoming clipboard is ready to apply.
 pub const WM_APP_CLIPBOARD: u32 = WM_APP + 0x50;
+/// Posted to it when every change until then has to be looked at (`look`).
+pub const WM_APP_LOOK: u32 = WM_APP + 0x51;
 const READ_TIMER: usize = 0x50;
 const APPLY_TIMER: usize = 0x51;
 const SECRET_TIMER: usize = 0x52;
 const MAX_TRIES: u32 = 65;
 /// The same while Glide quits.
 const QUIT_TRIES: u32 = 33;
+/// How long `settled` waits. Another program can keep the clipboard open for `MAX_TRIES`.
+const LOOK_LIMIT: Duration = Duration::from_secs(5);
 /// How long the clipboard must be left alone before Glide reads what a program copied. Many programs
 /// copy in two steps, promising the content and then handing it over. Whoever asks for it in between
 /// makes the program wait for itself: it hangs for a second and reports that copying failed.
@@ -64,6 +68,12 @@ enum Job {
     Outgoing { clip: LocalClip, seq: u32, max_bytes: usize, generation: u32, privacy: ClipboardPrivacy },
     /// Something that isn't sent took the place of what was sent (generation).
     Unsent(u32),
+    /// Files were copied here (…, generation).
+    Files(Vec<PathBuf>, u32),
+    /// What the host copied took the place of what was copied here.
+    Replaced,
+    /// Every change until this question (`Clip::looks`) was handed on.
+    Looked(u64),
     /// (…, generation, order)
     Incoming(ClipboardData, ClipboardPrivacy, u32, u64),
 }
@@ -205,6 +215,10 @@ struct Clip {
     lock: Question,
     /// What `guard` holds as sent wasn't, because this PC locked.
     not_sent: AtomicBool,
+    /// How often somebody asked for every change until then to be looked at, and up to which of these
+    /// questions that is done.
+    looks: Mutex<(u64, u64)>,
+    looked: Condvar,
 }
 
 static CLIP: OnceLock<Clip> = OnceLock::new();
@@ -252,6 +266,7 @@ pub fn set_active(hwnd: HWND, on: bool) {
             let _ = RemoveClipboardFormatListener(hwnd);
             let _ = KillTimer(Some(hwnd), READ_TIMER);
             let _ = KillTimer(Some(hwnd), APPLY_TIMER);
+            UNREAD.set(false);
         }
     }
     super::files::switch_copied(on);
@@ -318,6 +333,8 @@ struct UiClip {
 }
 
 thread_local! {
+    /// The clipboard changed, and nobody has looked at it yet.
+    static UNREAD: Cell<bool> = const { Cell::new(false) };
     static UI: RefCell<UiClip> = RefCell::new(UiClip::default());
     /// The marker at which the clipboard holds a secret of the host's.
     static SECRET: Cell<Option<u64>> = const { Cell::new(None) };
@@ -344,6 +361,8 @@ fn init_on(hwnd: HWND, lock: Ask) {
         telling: Mutex::new(()),
         lock: Question::new(lock),
         not_sent: AtomicBool::new(false),
+        looks: Mutex::default(),
+        looked: Condvar::new(),
     };
     if CLIP.set(clip).is_err() {
         return;
@@ -467,6 +486,44 @@ pub fn files_copied() {
     c.files_order.store(c.order.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
 }
 
+/// Any thread: asks for every change until now to be looked at. Files that were copied while another window
+/// had the keyboard are announced then, if they are still on the clipboard. Returns the question's number.
+pub fn look() -> Option<u64> {
+    let c = CLIP.get()?;
+    let n = {
+        let mut l = c.looks.lock().unwrap();
+        l.0 += 1;
+        l.0
+    };
+    // SAFETY: the viewer's window, or none any more: then it fails.
+    let posted = unsafe { PostMessageW(Some(HWND(c.hwnd.load(Ordering::Relaxed) as *mut _)), WM_APP_LOOK, WPARAM(0), LPARAM(0)) };
+    posted.is_ok().then_some(n)
+}
+
+/// `look`, and waits until it was done; false = it takes too long, or sync ended. Not on the UI thread.
+pub fn settled() -> bool {
+    let (Some(c), Some(n)) = (CLIP.get(), look()) else { return false };
+    let end = Instant::now() + LOOK_LIMIT;
+    let mut l = c.looks.lock().unwrap();
+    while l.1 < n {
+        let left = end.saturating_duration_since(Instant::now());
+        // Without a connection nobody waits for the answer.
+        if left.is_zero() || !negotiated() {
+            return false;
+        }
+        l = c.looked.wait_timeout(l, left.min(Duration::from_millis(200))).unwrap().0;
+    }
+    true
+}
+
+/// UI thread: WM_APP_LOOK, and after every look at the clipboard.
+pub fn on_look() {
+    if let Some(c) = CLIP.get().filter(|_| !UNREAD.get()) {
+        let asked = c.looks.lock().unwrap().0;
+        let _ = c.jobs.lock().unwrap().send(Job::Looked(asked));
+    }
+}
+
 pub fn is_timer(id: usize) -> bool {
     matches!(id, READ_TIMER | APPLY_TIMER | SECRET_TIMER)
 }
@@ -494,8 +551,9 @@ pub fn on_clipboard_update(hwnd: HWND) {
         return; // our own write (or nothing new)
     }
     if unsafe { GetClipboardOwner() }.is_ok_and(super::paste::owns) {
-        // Files copied on the Mac: nothing to send, and they replaced what was synced last.
+        // Files copied on the host: nothing to send, and they replaced what was synced last.
         UI.with(|u| u.borrow_mut().guard.forget());
+        let _ = c.jobs.lock().unwrap().send(Job::Replaced);
         return;
     }
     if unsafe { GetClipboardOwner() }.ok().map(|o| o.0) == Some(hwnd.0) {
@@ -509,6 +567,7 @@ pub fn on_clipboard_update(hwnd: HWND) {
         let mut u = u.borrow_mut();
         (u.read_tries, u.lock_tries, u.noticed_locked) = (0, 0, locked);
     });
+    UNREAD.set(true);
     // SAFETY: this thread's window; a timer that is already running starts again.
     if unsafe { SetTimer(Some(hwnd), READ_TIMER, SETTLE_MS, None) } == 0 {
         read_and_send(hwnd);
@@ -535,8 +594,8 @@ fn unsent(c: &Clip, generation: u32) {
 }
 
 /// UI thread, before anything on the clipboard is looked at. False = this PC is locked, so what is there
-/// stays here for good, or it doesn't say, and is asked again in a moment.
-fn may_read(hwnd: HWND, c: &Clip, generation: u32) -> bool {
+/// stays here for good. None = it doesn't say, and is asked again in a moment.
+fn may_read(hwnd: HWND, c: &Clip, generation: u32) -> Option<bool> {
     let answer = if UI.with(|u| std::mem::take(&mut u.borrow_mut().noticed_locked)) { Lock::Locked } else { c.lock.now() };
     let again = UI.with(|u| {
         let mut u = u.borrow_mut();
@@ -552,7 +611,7 @@ fn may_read(hwnd: HWND, c: &Clip, generation: u32) -> bool {
     });
     // SAFETY: this thread's window.
     if again && unsafe { SetTimer(Some(hwnd), READ_TIMER, AGAIN.as_millis() as u32, None) } != 0 {
-        return false;
+        return None;
     }
     if answer != Lock::Open {
         if !UI.with(|u| std::mem::replace(&mut u.borrow_mut().said_locked, true)) {
@@ -560,21 +619,31 @@ fn may_read(hwnd: HWND, c: &Clip, generation: u32) -> bool {
         }
         unsent(c, generation);
     }
-    answer == Lock::Open
+    Some(answer == Lock::Open)
 }
 
 fn read_and_send(hwnd: HWND) {
-    let Some(c) = CLIP.get() else { return };
+    if read_now(hwnd) {
+        UNREAD.set(false);
+        on_look();
+    }
+}
+
+/// False = the timer asks again.
+fn read_now(hwnd: HWND) -> bool {
+    let Some(c) = CLIP.get() else { return true };
     if !is_active() {
-        return;
+        return true;
     }
     let Some((formats, max_bytes, generation)) = c.peer.lock().unwrap().as_ref().map(|p| (p.formats, p.max_bytes, p.generation))
     else {
-        return;
+        return true;
     };
-    if super::managed::active().is_some_and(|a| !a.permissions.effective().clipboard.to_host()) { return; }
-    if !may_read(hwnd, c, generation) {
-        return;
+    if super::managed::active().is_some_and(|a| !a.permissions.effective().clipboard.to_host()) { return true; }
+    match may_read(hwnd, c, generation) {
+        Some(true) => {}
+        Some(false) => return true,
+        None => return false,
     }
     if unsafe { OpenClipboard(Some(hwnd)) }.is_err() {
         let tries = UI.with(|u| {
@@ -582,14 +651,36 @@ fn read_and_send(hwnd: HWND) {
             u.read_tries += 1;
             u.read_tries
         });
-        if !retry(hwnd, READ_TIMER, tries, "read") {
+        let again = retry(hwnd, READ_TIMER, tries, "read");
+        if !again {
             unsent(c, generation);
         }
-        return;
+        return !again;
     }
     if unsafe { GetClipboardOwner() }.is_ok_and(|o| o == hwnd || super::paste::owns(o)) {
         unsafe { let _ = CloseClipboard(); }
-        return;
+        return true;
+    }
+    // SAFETY: the clipboard is open, and closed here.
+    if super::files::announces() && unsafe { c.formats.has_files() } {
+        let (paths, marker) = unsafe {
+            let secret = c.formats.private().is_some() && !SYNC_SECRETS.load(Ordering::Relaxed);
+            if secret {
+                eprintln!("clipboard: files marked private, not announced");
+            }
+            let paths = if secret { None } else { c.formats.files() };
+            let marker = GetClipboardSequenceNumber() as u64;
+            let _ = CloseClipboard();
+            (paths.unwrap_or_default(), marker)
+        };
+        UI.with(|u| u.borrow_mut().guard.baseline(marker));
+        if paths.is_empty() {
+            unsent(c, generation);
+        } else {
+            UI.with(|u| u.borrow_mut().guard.forget());
+            let _ = c.jobs.lock().unwrap().send(Job::Files(paths, generation));
+        }
+        return true;
     }
     let clip = unsafe { read_open_clipboard(c, formats, SYNC_SECRETS.load(Ordering::Relaxed), max_bytes) };
     let marker = unsafe { GetClipboardSequenceNumber() } as u64;
@@ -598,10 +689,14 @@ fn read_and_send(hwnd: HWND) {
     }
     let (clip, privacy) = match clip {
         Ok(Some(clip)) => clip,
-        Ok(None) => return unsent(c, generation),
+        Ok(None) => {
+            unsent(c, generation);
+            return true;
+        }
         Err(why) => {
             eprintln!("clipboard: {why}");
-            return unsent(c, generation);
+            unsent(c, generation);
+            return true;
         }
     };
     let hash = if privacy == ClipboardPrivacy::Concealed { !clip.hash() } else { clip.hash() };
@@ -613,10 +708,12 @@ fn read_and_send(hwnd: HWND) {
         if u.generation != generation { *u = UiClip { generation, ..Default::default() }; }
         u.guard.should_send(hash, marker)
     }) {
-        return; // same content as last sent/applied
+        // The same content as last sent or applied. No copied files, which make the guard forget.
+        return true;
     }
     let seq = next_seq(c);
     let _ = c.jobs.lock().unwrap().send(Job::Outgoing { clip, seq, max_bytes, generation, privacy });
+    true
 }
 
 fn next_seq(c: &Clip) -> u32 {
@@ -720,6 +817,7 @@ fn apply_pending(hwnd: HWND) {
         Err(why) => return eprintln!("clipboard <- host: seq {} not applied: {why}", p.seq),
     };
     UI.with(|u| u.borrow_mut().guard.did_apply(p.hash, marker));
+    let _ = c.jobs.lock().unwrap().send(Job::Replaced);
     SECRET.set((p.privacy == ClipboardPrivacy::Concealed).then_some(marker));
     unsafe {
         let _ = KillTimer(Some(hwnd), SECRET_TIMER); // what it was for is gone
@@ -781,14 +879,24 @@ fn worker(rx: mpsc::Receiver<Job>) {
         // Coalesce bursts: only the newest outgoing and newest incoming clipboard matter.
         let mut out = None;
         let mut inc = None;
+        // Copied files: None = nothing happened, Some(None) = something else is there now.
+        let mut files = None;
+        let mut looked = None;
         for job in std::iter::once(first).chain(std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(1)).ok())) {
             match job {
-                j @ (Job::Outgoing { .. } | Job::Unsent(_)) => out = Some(j),
+                j @ (Job::Outgoing { .. } | Job::Unsent(_)) => (out, files) = (Some(j), Some(None)),
+                // The host must not keep a secret that they replaced.
+                Job::Files(paths, generation) => (out, files) = (Some(Job::Unsent(generation)), Some(Some((paths, generation)))),
+                Job::Replaced => files = Some(None),
+                Job::Looked(n) => looked = Some(n),
                 Job::Incoming(d, privacy, generation, order) => inc = Some((d, privacy, generation, order)),
             }
         }
         let Some(c) = CLIP.get() else { return };
         let peer = |generation| c.peer.lock().unwrap().as_ref().filter(|p| p.generation == generation).map(|p| (p.sender.clone(), p.has_secret.clone()));
+        if files == Some(None) {
+            super::files::replaced_here();
+        }
         match out {
             Some(Job::Outgoing { clip, seq, max_bytes, generation, privacy }) => {
                 let data = clip.into_data(seq, max_bytes);
@@ -837,6 +945,16 @@ fn worker(rx: mpsc::Receiver<Job>) {
                 }
             }
             _ => {}
+        }
+        if let Some((paths, generation)) = files.flatten() {
+            if peer(generation).is_some() {
+                super::files::copied_here(paths);
+            }
+        }
+        if let Some(n) = looked {
+            super::files::look_here();
+            c.looks.lock().unwrap().1 = n;
+            c.looked.notify_all();
         }
         if let Some((d, privacy, generation, order)) = inc {
             match prepare_with_privacy(&d, privacy) {
@@ -1055,12 +1173,12 @@ mod tests {
     use super::*;
     use crate::host::clipboard::tests::Peer as Host;
     use crate::host::win::clipboard::tests::{text, App};
-    use std::time::Instant;
 
     unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
             WM_CLIPBOARDUPDATE => on_clipboard_update(hwnd),
             WM_APP_CLIPBOARD => on_app_clipboard(hwnd),
+            WM_APP_LOOK => on_look(),
             WM_TIMER if is_timer(wp.0) => on_timer(hwnd, wp.0),
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }

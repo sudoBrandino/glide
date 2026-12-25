@@ -264,6 +264,7 @@ func viewOnlyTests() {
     check(!ManagedPermissions.hostAdaptsDisplay(viewOnly) && ManagedPermissions.hostAdaptsDisplay(.full) && ManagedPermissions.hostAdaptsDisplay(nil),
           "view only: the viewer's size never changes this Mac's display mode (LAN and control sessions do)")
     check(ManagedPermissions.hostAccepts(.viewSize(w: 1920, h: 1080), viewOnly), "view only: ViewSize still accepted (scaling)")
+    check(ManagedPermissions.viewerMaySend(.viewSizeOnScreen(w: 1920, h: 1080, screen: ViewerScreen(w: 1920, h: 1080, scale: 100)), viewOnly), "view only: ... and may name the screen")
     check(!ManagedPermissions.hostAccepts(.setDisplayPreference(mode: 1), viewOnly) && !ManagedPermissions.viewerMaySend(.setDisplayPreference(mode: 1), viewOnly),
           "view only: no SetDisplayPreference either way")
 }

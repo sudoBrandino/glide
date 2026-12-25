@@ -37,12 +37,16 @@ public final class FileClipHost: @unchecked Sendable {
     /// Fetches open at once, and copies remembered so that a running paste goes on (§6.7).
     public static let maxFetches = 4
     public static let clipsKept = 4
+    /// The person is told again that a clip is being read, at the earliest after this many seconds.
+    static let toldEvery = 10
 
     private struct Clip {
         let id: UInt32
         let urls: [URL]
         /// Fixed when it is first asked for: every answer and every fetch sees the same files.
         var files: FileCollection?
+        /// When the person was last told that they are being read, and from which file on.
+        var told: (at: DispatchTime, from: Int)?
     }
 
     private final class Fetch {
@@ -82,6 +86,8 @@ public final class FileClipHost: @unchecked Sendable {
     /// Clips whose list is on its way out. Asking again gets no second copy: lists are long, and a
     /// viewer that reads slowly could make them pile up here.
     private var listing: Set<UInt32> = []
+    /// Asked for again meanwhile: the answer may have arrived before this Mac knows that it left.
+    private var askedAgain: Set<UInt32> = []
     /// What is on the clipboard now, and the copies whose paste was cancelled here (`Peer.host`).
     private var current: UInt32?
     private var cancelled: Set<UInt32> = []
@@ -147,7 +153,12 @@ public final class FileClipHost: @unchecked Sendable {
     public func kick() { queue.async { [self] in pump() } }
 
     /// The list of `clip` left the connection's send queue.
-    public func listingSent(_ clip: UInt32) { queue.async { [self] in listing.remove(clip) } }
+    public func listingSent(_ clip: UInt32) {
+        queue.async { [self] in
+            listing.remove(clip)
+            if askedAgain.remove(clip) != nil, !stopped { list(clip) }
+        }
+    }
 
     /// Cancel every fetch (the menu's Cancel File Transfer).
     public func cancelAll() {
@@ -195,7 +206,7 @@ public final class FileClipHost: @unchecked Sendable {
     }
 
     private func list(_ id: UInt32) {
-        guard listing.insert(id).inserted else { return }
+        guard listing.insert(id).inserted else { askedAgain.insert(id); return }
         // Asked again afterwards: a large folder takes a while to read, and its names stay here too.
         let answer = isLocked() ? nil : read(id)
         guard let answer, !isLocked() else {
@@ -257,11 +268,18 @@ public final class FileClipHost: @unchecked Sendable {
             refuse(FileStatus.declined, Self.locked)
             return onEvent(.info("this computer is locked, the copied files weren't sent"))
         }
-        guard let c = clips.first(where: { $0.id == clip }), let files = c.files, first < files.files.count else { return refuse(FileStatus.nothing, Self.gone) }
+        guard let at = clips.firstIndex(where: { $0.id == clip }), case let c = clips[at], let files = c.files, first < files.files.count else { return refuse(FileStatus.nothing, Self.gone) }
         if peer == .host, let (status, why) = withheld(c) { return refuse(status, why) }
         guard fetches.count < Self.maxFetches else { return refuse(FileStatus.busy, "too many pastes at once") }
         fetches.append(Fetch(id: id, files: files, first: first))
-        if peer == .host { onEvent(.started(files: files.files.count - first, bytes: Self.size(files.files[first...]))) }
+        // Once for all fetches of a paste, also when the other computer starts and cancels them again and again.
+        // But never less than what it reads: if it comes back for more, the person hears of the whole clip.
+        let told = c.told.flatMap { DispatchTime.now() < $0.at + .seconds(Self.toldEvery) ? $0.from : nil }
+        if peer == .host, told.map({ first < $0 }) ?? true {
+            let from = told == nil ? first : 0
+            clips[at].told = (.now(), from)
+            onEvent(.started(files: files.files.count - from, bytes: Self.size(files.files[from...])))
+        }
         publishProgress()
         pump()
     }

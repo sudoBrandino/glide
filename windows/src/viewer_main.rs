@@ -537,6 +537,10 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         crate::viewer_log::start();
     }
 
+    if gui {
+        config::config_dir().inspect(|d| crate::files::staging::start(d));
+    }
+
     // Persistent settings.
     let (mut store, warnings) = Store::open(config::config_dir());
     for w in &warnings {
@@ -645,14 +649,15 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     let connect_label = crate::signin::connect_label(&store.config, args.host.is_some() || args.listen.is_some(), &host);
     let ctrl_as_cmd = args.ctrl_as_cmd.unwrap_or(store.config.ctrl_as_cmd);
 
-    // Capabilities: HEVC 4:2:0 + H.264 always; HEVC 4:4:4 only if this machine can decode it.
-    #[allow(unused_mut)]
+    // Capabilities: the video this PC decodes, found by trying.
+    #[cfg(windows)]
+    let found = crate::win::decoders::found();
+    #[cfg(windows)]
+    let mut caps = found.caps();
+    #[cfg(not(windows))]
     let mut caps = protocol::CAP_HEVC_420 | protocol::CAP_H264_420;
     #[cfg(windows)]
     {
-        if crate::win::probe::hevc444_supported() {
-            caps |= protocol::CAP_HEVC_444;
-        }
         // Clipboard sync (§5) needs the viewer window; the headless bench never advertises it.
         // The GUI viewer drops the clipboard bit from each ClientHello while sync is switched off
         // (menu), and says that it can be switched during the session.
@@ -661,7 +666,8 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         }
         // File transfer (§6): GUI viewer only (drag & drop, hotkeys, notifications).
         if store.config.file_transfer && args.bench.is_none() {
-            caps |= protocol::CAP_FILES;
+            // Files copied here paste in any folder there (§6.8).
+            caps |= protocol::CAP_FILES | protocol::CAP_VIEWER_FILE_CLIP;
             // Files copied on the Mac paste in Explorer (§6.7).
             if store.config.file_receive {
                 caps |= protocol::CAP_FILE_CLIP;
@@ -676,6 +682,9 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             caps |= protocol::CAP_INPUT_EXT;
             // What its screen shows, where the stream or the input ends (§3.7).
             caps |= protocol::CAP_HOST_STATE;
+            // Controllers (§11), touch and pen (§3.10). Controllers can be turned on during a session, so this
+            // doesn't depend on the setting.
+            caps |= protocol::CAP_GAMEPADS | protocol::CAP_POINTER_INPUT;
         }
         // Security keys (§7): the GUI viewer, with config `security_keys` on, once a kind is
         // implemented (none yet: the bit stays clear). Managed sessions also filter it by grant.
@@ -702,7 +711,13 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     }
 
     #[cfg(windows)]
-    let (view_w, view_h, max_fps) = crate::win::display_info();
+    let (view_w, view_h, max_fps) = match crate::win::display_info() {
+        (w, h, fps) if found.on_processor() => {
+            let (w, h) = crate::pace::at_most((w, h), Some(crate::decoding::PROCESSOR_WIDTH));
+            (w, h, fps.min(60))
+        }
+        all => all,
+    };
     #[cfg(not(windows))]
     let (view_w, view_h, max_fps) = (3840u16, 2160u16, 120u8);
 
@@ -764,7 +779,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
                 ctrl_as_cmd,
                 mode,
                 host_label: host,
-                has444,
+                found,
                 audio: audio_on,
                 audio_muted: store.config.audio_muted,
                 latency_test: args.latency_test,

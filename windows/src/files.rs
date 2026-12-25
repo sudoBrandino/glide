@@ -12,7 +12,7 @@
 //!
 //! Received files are never opened or executed.
 
-use crate::protocol::{FileEntry, FileMsg, FILE_CAPS_RECEIVE, FILE_CAPS_SEND, FILE_CHUNK_MAX, FILE_HOST_ID_BIT, FILE_SEND_WINDOW, FILE_WINDOW};
+use crate::protocol::{FileEntry, FileMsg, FILE_CAPS_RECEIVE, FILE_CAPS_RESUME, FILE_CAPS_SEND, FILE_CHUNK_MAX, FILE_HOST_FETCH_ID_BIT, FILE_HOST_ID_BIT, FILE_SEND_WINDOW, FILE_WINDOW};
 use crate::copied::{LOCKED, LOCK_ASKED_EVERY};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use sha2::{Digest, Sha256};
@@ -22,6 +22,12 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub mod kept;
+pub mod staging;
+#[cfg(test)]
+mod kept_tests;
+use kept::{Kept, KeptIn, KeptOut, Who};
 
 /// Status / reason codes of FileAnswer, FileCancel and FilePullResult (§6).
 pub mod status {
@@ -37,6 +43,10 @@ pub mod status {
     pub const PROTOCOL: u8 = 9;
     pub const SOURCE_CHANGED: u8 = 10;
     pub const NOTHING: u8 = 11;
+    /// FileResumeAt: not now, ask again (§6.9).
+    pub const LATER: u8 = 12;
+    /// The operating system doesn't let the person signed in there have it (§15).
+    pub const NO_ACCESS: u8 = 13;
 
     pub fn text(s: u8) -> &'static str {
         match s {
@@ -52,6 +62,8 @@ pub mod status {
             PROTOCOL => "protocol error",
             SOURCE_CHANGED => "a file changed while it was being sent",
             NOTHING => "nothing to send",
+            LATER => "not now",
+            NO_ACCESS => "no access",
             _ => "error",
         }
     }
@@ -333,11 +345,14 @@ pub type MarkFn = fn(&Path, bool) -> io::Result<()>;
 /// receiver's own staging folder `<download folder>/<STAGING_DIR>`, then renamed into its final
 /// folder (same volume). Only the receiver writes there, so cleaning up can never remove a
 /// received or a user's file, whatever its name. The folder is removed again once empty.
+/// `.tmp`: OneDrive and iCloud Drive leave such files alone, and take the finished one when it gets its name.
 const STAGING_DIR: &str = ".glide-staging";
 const PART_PREFIX: &str = ".glide-";
-const PART_SUFFIX: &str = ".part";
+const PART_SUFFIX: &str = ".tmp";
+/// Until 0.9.8.
+const PART_SUFFIX_OLD: &str = ".part";
 /// Temp files untouched this long are leftovers of a crashed transfer (`Incoming::new` removes them).
-const STALE_PART_AGE: Duration = Duration::from_secs(10 * 60);
+const STALE_PART_AGE: Duration = Duration::from_secs(10 * 60 + kept::KEEP_FOR.as_secs());
 
 fn part_options() -> fs::OpenOptions {
     let mut o = fs::OpenOptions::new();
@@ -382,9 +397,35 @@ fn ensure_staging(root: &Path) -> io::Result<PathBuf> {
     }
     let m = fs::symlink_metadata(&d)?;
     if m.file_type().is_symlink() || !m.is_dir() {
-        return Err(io::Error::other(format!("{} is not a folder", d.display())));
+        return Err(io::Error::other(format!("{STAGING_DIR} is not a folder")));
+    }
+    // In a folder that others can write to, it could be theirs, and so would be what is in it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: no arguments, can't fail.
+        let me = unsafe { libc::geteuid() };
+        let seen = |m: &fs::Metadata| (m.uid(), m.gid(), m.mode() & 0o7777);
+        let mut m = m;
+        if m.uid() == me && m.mode() & 0o022 != 0 {
+            let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700));
+            m = fs::symlink_metadata(&d)?;
+        }
+        if !staging_is_safe(me, seen(&m), seen(&fs::metadata(root)?)) {
+            return Err(io::Error::other(format!("{STAGING_DIR} belongs to somebody else")));
+        }
     }
     Ok(d)
+}
+
+/// May parts be written in this staging folder? (owner, group, mode), also of the folder it is in.
+/// Only the user may be able to change it. A drive without permissions of its own (exFAT, NTFS, some network
+/// drives) gives every folder the same ones: there it may be as open as the folder that the files end up in,
+/// because whoever can change that one can change the finished files as well. Not in a folder like `/tmp`,
+/// where each user's things are safe from the others.
+#[cfg(unix)]
+fn staging_is_safe(me: u32, staging: (u32, u32, u32), root: (u32, u32, u32)) -> bool {
+    (staging.0 == me && staging.2 & 0o022 == 0) || (staging == root && root.2 & 0o1000 == 0)
 }
 
 /// Removes `root`'s staging folder if it is empty (it stays while anything is in it).
@@ -402,22 +443,11 @@ fn hide(p: &Path) {
     }
 }
 
-/// Creates the temp file for file `index` of transfer `id` in `root`'s staging folder. The
-/// random part keeps a leftover from a crashed session (transfer ids restart every session) from
-/// blocking it.
-fn create_part_staged(root: &Path, id: u32, index: u32) -> io::Result<(PathBuf, File)> {
-    // Twice: another transfer's cleanup may remove the (empty) folder in between.
-    match create_part(&ensure_staging(root)?, id, index) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => create_part(&ensure_staging(root)?, id, index),
-        r => r,
-    }
-}
-
 fn create_part(dir: &Path, id: u32, index: u32) -> io::Result<(PathBuf, File)> {
     for _ in 0..8 {
-        let mut r = [0u8; 8];
+        let mut r = [0u8; 4];
         getrandom::fill(&mut r).map_err(|e| io::Error::other(format!("OS RNG unavailable: {e}")))?;
-        let tmp = dir.join(format!("{PART_PREFIX}{id:08x}-{index}-{:016x}{PART_SUFFIX}", u64::from_le_bytes(r)));
+        let tmp = dir.join(format!("{PART_PREFIX}{id:08x}-{index}-{:08x}{:08x}{PART_SUFFIX}", staging::tag(), u32::from_le_bytes(r)));
         match part_options().open(&tmp) {
             Ok(f) => return Ok((tmp, f)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -427,10 +457,10 @@ fn create_part(dir: &Path, id: u32, index: u32) -> io::Result<(PathBuf, File)> {
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free temp file name"))
 }
 
-/// A temp file name this code generates: `.glide-<8 hex>-<index>-<16 hex>.part`, or the older
-/// `.glide-<8 hex>-<index>.part`. Anything else (e.g. a received file named `.glide-x.part`) is not.
+/// A temp file name this code generates: `.glide-<8 hex>-<index>-<16 hex>.tmp`, or an older one, with `.part` and
+/// without the last number. Anything else (e.g. a received file named `.glide-x.part`) is not.
 fn is_part_name(name: &str) -> bool {
-    let Some(mid) = name.strip_prefix(PART_PREFIX).and_then(|n| n.strip_suffix(PART_SUFFIX)) else { return false };
+    let Some(mid) = name.strip_prefix(PART_PREFIX).and_then(|n| n.strip_suffix(PART_SUFFIX).or_else(|| n.strip_suffix(PART_SUFFIX_OLD))) else { return false };
     let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
     let fields: Vec<&str> = mid.split('-').collect();
     let index_ok = |s: &str| !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit());
@@ -445,29 +475,26 @@ fn is_part_name(name: &str) -> bool {
 /// what a crash left behind. Nothing in `root` itself is ever touched. Then removes the staging
 /// folder if that left it empty.
 fn sweep_stale_parts(root: &Path, age: Duration) {
+    let now = SystemTime::now();
+    sweep(root, &|_, m| m.modified().ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|d| d >= age));
+}
+
+/// The same for the temp files that `stale` picks.
+fn sweep(root: &Path, stale: &dyn Fn(&str, &fs::Metadata) -> bool) {
     let dir = root.join(STAGING_DIR);
     // Not a real folder (a link or junction someone put there): not ours, never followed.
     if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
         return;
     }
-    sweep_parts_in(&dir, age);
-    remove_staging_if_empty(root);
-}
-
-fn sweep_parts_in(dir: &Path, age: Duration) {
-    let Ok(rd) = fs::read_dir(dir) else { return };
-    let now = SystemTime::now();
-    for e in rd.flatten() {
+    for e in fs::read_dir(&dir).into_iter().flatten().flatten() {
         let name = e.file_name();
-        if !name.to_str().is_some_and(is_part_name) {
-            continue;
-        }
+        let Some(name) = name.to_str().filter(|n| is_part_name(n)) else { continue };
         // DirEntry::metadata doesn't follow links.
-        let stale = e.metadata().is_ok_and(|m| m.is_file() && m.modified().ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|d| d >= age));
-        if stale && fs::remove_file(e.path()).is_ok() {
+        if e.metadata().is_ok_and(|m| m.is_file() && stale(name, &m)) && fs::remove_file(e.path()).is_ok() {
             eprintln!("files: removed a stale incomplete file");
         }
     }
+    remove_staging_if_empty(root);
 }
 
 /// `\\?\` form of `p` (absolute), so Win32 calls taking it aren't limited to MAX_PATH.
@@ -514,8 +541,26 @@ fn rename_noreplace(file: &File, _from: &Path, to: &Path) -> io::Result<()> {
 /// Renames the temp file to `to`, failing (AlreadyExists) instead of replacing anything.
 #[cfg(not(windows))]
 fn rename_noreplace(_file: &File, from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(r) = renameat2_noreplace(from, to) {
+        return r;
+    }
     fs::hard_link(from, to)?;
     fs::remove_file(from)
+}
+
+/// Also on a USB stick, which has no hard links. None = this file system or kernel doesn't know how.
+#[cfg(target_os = "linux")]
+fn renameat2_noreplace(from: &Path, to: &Path) -> Option<io::Result<()>> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
+    let (Ok(f), Ok(t)) = (c(from), c(to)) else { return Some(Err(io::ErrorKind::InvalidInput.into())) };
+    // SAFETY: both are NUL-terminated and outlive the call.
+    if unsafe { libc::renameat2(libc::AT_FDCWD, f.as_ptr(), libc::AT_FDCWD, t.as_ptr(), libc::RENAME_NOREPLACE) } == 0 {
+        return Some(Ok(()));
+    }
+    let e = io::Error::last_os_error();
+    (!matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS))).then_some(Err(e))
 }
 
 /// File types Explorer acts on just by listing or selecting them (icons or targets fetched from a
@@ -574,9 +619,13 @@ pub(crate) fn rename_dir_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     })
 }
 
-/// Renames `from` to `to` unless `to` exists (tests and bench builds only: not atomic).
+/// Renames `from` to `to` unless `to` exists.
 #[cfg(not(windows))]
 pub(crate) fn rename_dir_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(r) = renameat2_noreplace(from, to) {
+        return r;
+    }
     if fs::symlink_metadata(to).is_ok() {
         return Err(io::Error::from(io::ErrorKind::AlreadyExists));
     }
@@ -620,7 +669,21 @@ pub fn free_space(dir: &Path) -> Option<u64> {
         unsafe { GetDiskFreeSpaceExW(PCWSTR(w.as_ptr()), Some(&mut free), None, None) }.ok()?;
         Some(free)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut p = dir;
+        while !p.is_dir() {
+            p = p.parent()?;
+        }
+        let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+        // SAFETY: all zeros is a valid value of this plain struct.
+        let mut v: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: the path is NUL-terminated, and `v` is what the call fills.
+        // Some network and FUSE file systems say 0 of 0: unknown.
+        (unsafe { libc::statvfs(c.as_ptr(), &mut v) } == 0 && v.f_blocks > 0).then(|| v.f_bavail as u64 * v.f_frsize as u64)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = dir;
         None
@@ -670,6 +733,7 @@ struct Current {
 pub struct Incoming {
     pub id: u32,
     root: PathBuf,
+    staging: staging::Staging,
     entries: Vec<FileEntry>,
     rel: Vec<Vec<String>>,
     /// Top-level folder (as offered) → its folder on disk, while it is still incomplete.
@@ -691,6 +755,22 @@ pub struct Incoming {
     unsynced_since: Option<Instant>,
     sync_batch: usize,
     sync_age: Duration,
+    /// Completed files that `transferred` already told about (an earlier connection's).
+    told: usize,
+    /// `root` is a path through this folder, which stays open (§15.4).
+    target: Option<Target>,
+}
+
+/// An open folder that a transfer goes into.
+pub struct Target {
+    /// A path that leads to it whatever happens to its name.
+    pub dir: PathBuf,
+    /// Where the user finds it.
+    pub shown: PathBuf,
+    /// It is open for as long as this lives.
+    pub open: Box<dyn std::any::Any + Send>,
+    /// Asked before each file: why nothing more may go into it.
+    pub still: Box<dyn Fn() -> Result<(), &'static str> + Send>,
 }
 
 /// Files at least this big are flushed (and closed) on their own, before the rename.
@@ -699,6 +779,9 @@ const SYNC_NOW_BYTES: u64 = 1 << 20;
 const SYNC_BATCH: usize = 64;
 /// ...and the longest one waits (checked on each chunk and file end).
 const SYNC_MAX_AGE: Duration = Duration::from_secs(2);
+/// The longest of the waits, each twice the one before, for a folder that can't get its name yet. Only Windows refuses
+/// that for an open file.
+const RENAME_WAIT_MAX: Duration = Duration::from_millis(if cfg!(windows) { 3200 } else { 400 });
 /// Threads flushing a batch (FlushFileBuffers / fsync calls overlap).
 const SYNC_THREADS: usize = 8;
 
@@ -723,6 +806,7 @@ impl Incoming {
         Ok(Incoming {
             id,
             root: root.to_path_buf(),
+            staging: staging::Staging::new(root),
             entries,
             rel,
             tops: HashMap::new(),
@@ -737,7 +821,32 @@ impl Incoming {
             unsynced_since: None,
             sync_batch: SYNC_BATCH,
             sync_age: SYNC_MAX_AGE,
+            told: 0,
+            target: None,
         })
+    }
+
+    /// The folder it goes into and what is there now, as the user finds them.
+    fn shown(&self) -> (PathBuf, Vec<PathBuf>) {
+        let Some(t) = &self.target else { return (self.root.clone(), self.saved.clone()) };
+        (t.shown.clone(), self.saved.iter().map(|p| p.strip_prefix(&self.root).map_or_else(|_| p.clone(), |rest| t.shown.join(rest))).collect())
+    }
+
+    /// Where it is: the file that is next to complete, and how much of it is here (§6.9).
+    pub fn position(&self) -> (u32, u64) {
+        (self.next, self.cur.as_ref().map_or(0, |c| c.written))
+    }
+
+    /// What the other side calls this transfer by (§6.9).
+    fn fingerprint(&self) -> [u8; 32] {
+        FileMsg::Offer { id: self.id, total_bytes: self.total, files: self.entries.clone() }.fingerprint()
+    }
+
+    /// The connection is gone, but the transfer may go on: what is complete is flushed to disk.
+    fn pause(&mut self) {
+        if let Err((s, _)) = self.flush_saved(true) {
+            eprintln!("files: can't keep what has arrived: {}", status::text(s));
+        }
     }
 
     pub fn received(&self) -> u64 {
@@ -748,9 +857,6 @@ impl Incoming {
     }
     pub fn file_count(&self) -> u32 {
         self.entries.len() as u32
-    }
-    pub fn root(&self) -> &Path {
-        &self.root
     }
 
     fn dir_for(&mut self, index: usize) -> io::Result<PathBuf> {
@@ -802,8 +908,11 @@ impl Incoming {
     }
 
     fn open(&mut self, index: u32) -> Result<(), Fail> {
+        if let Some(t) = &self.target {
+            (t.still)().map_err(|why| (status::DECLINED, why.to_string()))?;
+        }
         let dir = self.dir_for(index as usize).map_err(|e| io_fail("cannot create folder", &e))?;
-        let (tmp, file) = create_part_staged(&self.root, self.id, index).map_err(|e| io_fail("cannot create file", &e))?;
+        let (tmp, file) = self.staging.part(self.id, index).map_err(|e| io_fail("cannot create file", &e))?;
         self.cur = Some(Current { tmp, dir, file, written: 0, hash: Sha256::new() });
         Ok(())
     }
@@ -876,12 +985,11 @@ impl Incoming {
             // renaming or deleting meanwhile).
             finalize(&file, &tmp, &dir, &name).map(|p| (p, (!big).then_some(file))).map_err(|err| io_fail("cannot save file", &err))
         })();
-        match &res {
-            Ok(_) => remove_staging_if_empty(&self.root),
-            Err(_) => {
-                let _ = fs::remove_file(&tmp);
-                remove_staging_if_empty(&self.root);
-            }
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        if res.is_err() || index as usize + 1 == self.entries.len() {
+            self.staging.done();
         }
         match res {
             Ok((p, mut small)) => {
@@ -924,7 +1032,7 @@ impl Incoming {
     }
 
     /// Every file of top-level folder `top` arrived: rename "<top> (incomplete)" to "<top>" (or
-    /// "<top> (2)" …), retrying briefly if something (a scanner) holds a handle inside. If it still
+    /// "<top> (2)" …), retrying a while if something (a scanner, OneDrive uploading) holds a handle inside. If it still
     /// fails the folder keeps its "(incomplete)" name: safe, if pessimistic. Returns `file` (a
     /// path inside it) moved along.
     fn complete_top(&mut self, top: &str, file: PathBuf) -> PathBuf {
@@ -944,7 +1052,7 @@ impl Incoming {
                 }
             });
             match r {
-                Some(Err(_)) if delay <= Duration::from_millis(400) => {
+                Some(Err(_)) if delay <= RENAME_WAIT_MAX => {
                     std::thread::sleep(delay);
                     delay *= 2;
                 }
@@ -970,15 +1078,16 @@ impl Incoming {
         self.next as usize == self.entries.len()
     }
 
-    /// What has arrived so far and stays on disk: the completed files.
-    fn transferred(&self) -> Option<Transferred> {
+    /// What has arrived since it was asked last, and stays on disk: the completed files.
+    fn transferred(&mut self) -> Option<Transferred> {
         let n = self.next as usize;
-        let names = if self.all_done() {
+        let from = std::mem::replace(&mut self.told, n);
+        let names = if self.all_done() && from == 0 {
             self.saved.iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect()
         } else {
-            top_names(self.rel[..n].iter().map(|r| r[0].as_str()))
+            top_names(self.rel[from..n].iter().map(|r| r[0].as_str()))
         };
-        (n > 0).then(|| Transferred { files: self.next, bytes: self.entries[..n].iter().map(|e| e.size).sum(), names, partial: false })
+        (n > from).then(|| Transferred { files: (n - from) as u32, bytes: self.entries[from..n].iter().map(|e| e.size).sum(), names, partial: false })
     }
 
     /// Stop: delete the partial file (completed files stay, flushed to disk). Folders whose
@@ -988,8 +1097,8 @@ impl Incoming {
         if let Some(c) = self.cur.take() {
             drop(c.file);
             let _ = fs::remove_file(&c.tmp);
-            remove_staging_if_empty(&self.root);
         }
+        self.staging.done();
         if let Err((s, _)) = self.flush_saved(true) {
             eprintln!("files: can't keep what has arrived: {}", status::text(s));
         }
@@ -1041,6 +1150,12 @@ fn mtime_ms(m: &fs::Metadata) -> i64 {
 /// Dropped/picked paths → the files to send, folders recursively with relative paths. Symlinks
 /// (and junctions) and special files are refused, never followed.
 pub fn collect(paths: &[PathBuf], limits: &Limits) -> Result<Collected, Fail> {
+    collect_from(paths.iter().map(|p| (p, None)), limits, &|_| true)
+}
+
+/// Each path with the name it is sent under, if that isn't its own. `enter`: may what is in this folder be sent? Else
+/// it is left out.
+fn collect_from<'a>(paths: impl Iterator<Item = (&'a PathBuf, Option<&'a String>)>, limits: &Limits, enter: &dyn Fn(&Path) -> bool) -> Result<Collected, Fail> {
     fn add(out: &mut Collected, abs: PathBuf, rel: String, m: &fs::Metadata, limits: &Limits) -> Result<(), Fail> {
         out.total += m.len();
         out.files.push(SourceFile { abs, entry: FileEntry { path: rel, size: m.len(), mtime_ms: mtime_ms(m) } });
@@ -1052,7 +1167,11 @@ pub fn collect(paths: &[PathBuf], limits: &Limits) -> Result<Collected, Fail> {
         }
         Ok(())
     }
-    fn walk(out: &mut Collected, dir: &Path, rel: &str, depth: usize, limits: &Limits) -> Result<(), Fail> {
+    fn walk(out: &mut Collected, dir: &Path, rel: &str, depth: usize, limits: &Limits, enter: &dyn Fn(&Path) -> bool) -> Result<(), Fail> {
+        if !enter(dir) {
+            out.skipped.push(format!("{rel} (not available)"));
+            return Ok(());
+        }
         let rd = match fs::read_dir(dir) {
             Ok(r) => r,
             Err(e) => {
@@ -1075,7 +1194,7 @@ pub fn collect(paths: &[PathBuf], limits: &Limits) -> Result<Collected, Fail> {
                 if depth + 1 >= MAX_DEPTH {
                     out.skipped.push(format!("{r} (too deeply nested)"));
                 } else {
-                    walk(out, &e.path(), &r, depth + 1, limits)?;
+                    walk(out, &e.path(), &r, depth + 1, limits, enter)?;
                 }
             } else if ft.is_file() {
                 add(out, e.path(), r, &m, limits)?;
@@ -1086,8 +1205,8 @@ pub fn collect(paths: &[PathBuf], limits: &Limits) -> Result<Collected, Fail> {
         Ok(())
     }
     let mut out = Collected::default();
-    for p in paths {
-        let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+    for (p, name) in paths {
+        let Some(name) = name.cloned().or_else(|| p.file_name().map(|n| n.to_string_lossy().into_owned())) else {
             out.skipped.push(format!("{} (no name)", p.display()));
             continue;
         };
@@ -1102,7 +1221,7 @@ pub fn collect(paths: &[PathBuf], limits: &Limits) -> Result<Collected, Fail> {
         if ft.is_symlink() {
             out.skipped.push(format!("{name} (link)"));
         } else if ft.is_dir() {
-            walk(&mut out, p, &name, 1, limits)?;
+            walk(&mut out, p, &name, 1, limits, enter)?;
         } else if ft.is_file() {
             add(&mut out, p.clone(), name, &m, limits)?;
         } else {
@@ -1151,30 +1270,43 @@ fn open_source_nofollow(p: &Path) -> io::Result<File> {
 pub struct Outgoing {
     pub id: u32,
     files: Arc<Vec<SourceFile>>,
-    /// Starts with this file.
+    /// Starts with this file (of this connection, §6.9).
     first: usize,
     /// §6.7, where the list may be older than the reading: the modification time must match the
     /// list too, before and after, and a changed or missing file is reported by its path alone.
     strict: bool,
+    /// It went on after a lost connection: the modification time must match the list here too.
+    resumed: bool,
     idx: usize,
     cur: Option<(File, Sha256, u64)>,
+    /// The other side has this much of file `idx` already: it is read, but not sent again.
+    skip: u64,
     /// Chunk bytes produced so far.
     pub sent: u64,
     pub total: u64,
     buf: Vec<u8>,
     /// `Notice::Audit` was given.
     reported: bool,
+    /// May this file, which is open now, be sent?
+    may: Option<MayFn>,
+    /// Kept for as long as this is.
+    _held: Held,
 }
 
 impl Outgoing {
     pub fn new(id: u32, c: Collected) -> Outgoing {
-        Outgoing { id, total: c.total, files: Arc::new(c.files), first: 0, strict: false, idx: 0, cur: None, sent: 0, buf: Vec::new(), reported: false }
+        Outgoing { id, total: c.total, files: Arc::new(c.files), first: 0, strict: false, resumed: false, idx: 0, cur: None, skip: 0, sent: 0, buf: Vec::new(), reported: false, may: None, _held: None }
     }
 
     /// The files of an earlier list from `first` on, exactly as they were then (§6.7).
     pub fn fetch(id: u32, files: Arc<Vec<SourceFile>>, first: usize) -> Outgoing {
         let total = files[first..].iter().map(|f| f.entry.size).sum();
-        Outgoing { id, total, files, first, strict: true, idx: first, cur: None, sent: 0, buf: Vec::new(), reported: false }
+        Outgoing { id, total, files, first, strict: true, resumed: false, idx: first, cur: None, skip: 0, sent: 0, buf: Vec::new(), reported: false, may: None, _held: None }
+    }
+
+    /// Of a `fetch`: how many files it asked for.
+    pub fn wanted(&self) -> u32 {
+        (self.files.len() - self.first) as u32
     }
 
     /// Of a `fetch`: how many files are out completely, and the bytes of the first `n` of them.
@@ -1192,10 +1324,86 @@ impl Outgoing {
         FileMsg::Offer { id: self.id, total_bytes: self.total, files: self.files.iter().map(|f| f.entry.clone()).collect() }
     }
 
+    /// Goes on at byte `offset` of file `index`, on a new connection (§6.9). False = that can't be: nothing
+    /// changes then.
+    fn go_on(&mut self, index: u32, offset: u64) -> bool {
+        let i = index as usize;
+        let fits = i < self.files.len() && offset <= self.files[i].entry.size || i == self.files.len() && offset == 0;
+        if !fits {
+            return false;
+        }
+        let at = self.files[..i].iter().map(|f| f.entry.size).sum::<u64>() + offset;
+        // Empty files don't move the bytes, so the files count too. The next one's start is as far as
+        // the end of this one.
+        if at > self.sent || i > self.idx {
+            return false;
+        }
+        (self.first, self.idx, self.cur, self.skip) = (i, i, None, offset);
+        (self.sent, self.resumed, self.reported) = (at, true, false);
+        true
+    }
+
+    /// No file is held open while it waits for a connection.
+    fn pause(&mut self) {
+        self.cur = None;
+    }
+
+    /// Opens the next file and checks that it is still the one in the list.
+    fn open(&mut self) -> Result<(), Fail> {
+        let f = &self.files[self.idx];
+        let file = match open_source_nofollow(&f.abs) {
+            Ok(file) => file,
+            Err(_) if self.strict && !fs::symlink_metadata(&f.abs).is_ok_and(|m| m.is_file()) => return Err(self.changed("is gone")),
+            Err(e) => return Err((status::IO, format!("cannot read '{}': {e}", f.entry.path))),
+        };
+        if !self.may.as_ref().map_or(Ok(true), |may| may(&file)).map_err(|why| (status::DECLINED, why.to_string()))? {
+            return Err((status::NO_ACCESS, format!("'{}' is not where it was", f.entry.path)));
+        }
+        if !file.metadata().is_ok_and(|m| m.len() == f.entry.size && self.same_time(&m)) {
+            return Err(self.changed("changed"));
+        }
+        self.cur = Some((file, Sha256::new(), 0));
+        Ok(())
+    }
+
+    fn changed(&self, what: &str) -> Fail {
+        let path = &self.files[self.idx].entry.path;
+        (status::SOURCE_CHANGED, if self.strict { path.clone() } else { format!("'{path}' {what}") })
+    }
+
+    fn same_time(&self, m: &fs::Metadata) -> bool {
+        !(self.strict || self.resumed) || mtime_ms(m) == self.files[self.idx].entry.mtime_ms
+    }
+
+    /// Reads a piece of what the other side has already, for the hash. True = call again.
+    fn catch_up(&mut self) -> Result<bool, Fail> {
+        if self.skip == 0 {
+            return Ok(false);
+        }
+        if self.cur.is_none() {
+            self.open()?;
+        }
+        let (file, hash, pos) = self.cur.as_mut().unwrap();
+        self.buf.resize((self.skip - *pos).min(1 << 20) as usize, 0);
+        match file.read(&mut self.buf) {
+            Ok(0) => return Err(self.changed("got shorter while being sent")),
+            Ok(n) => {
+                hash.update(&self.buf[..n]);
+                *pos += n as u64;
+                if *pos == self.skip {
+                    self.skip = 0;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err((status::IO, format!("cannot read '{}': {e}", self.files[self.idx].entry.path))),
+        }
+        Ok(self.skip > 0)
+    }
+
     /// What has been sent so far, whether or not the peer confirmed it: the files whose contents
     /// are out completely, and the one that was cut short.
     pub fn transferred(&self) -> Vec<Transferred> {
-        let at = self.cur.as_ref().map_or(0, |c| c.2);
+        let at = self.cur.as_ref().filter(|_| self.skip == 0).map_or(0, |c| c.2);
         // All of its bytes are out; only its `End` is missing.
         let whole = self.idx + self.files.get(self.idx).is_some_and(|f| at > 0 && at == f.entry.size) as usize;
         let of = |files: &[SourceFile], bytes, partial| Transferred {
@@ -1230,22 +1438,14 @@ impl Outgoing {
 
     /// The next Chunk or End message; None once every file has been sent.
     pub fn next_msg(&mut self) -> Result<Option<FileMsg>, Fail> {
-        let Some(f) = self.files.get(self.idx) else { return Ok(None) };
-        let size = f.entry.size;
-        let strict = self.strict;
-        let changed = |what: &str| (status::SOURCE_CHANGED, if strict { f.entry.path.clone() } else { format!("'{}' {what}", f.entry.path) });
-        let same_time = |m: &fs::Metadata| !strict || mtime_ms(m) == f.entry.mtime_ms;
-        if self.cur.is_none() {
-            let file = match open_source_nofollow(&f.abs) {
-                Ok(file) => file,
-                Err(_) if strict && !fs::symlink_metadata(&f.abs).is_ok_and(|m| m.is_file()) => return Err(changed("is gone")),
-                Err(e) => return Err((status::IO, format!("cannot read '{}': {e}", f.entry.path))),
-            };
-            if !file.metadata().is_ok_and(|m| m.len() == size && same_time(&m)) {
-                return Err(changed("changed"));
-            }
-            self.cur = Some((file, Sha256::new(), 0));
+        if self.idx >= self.files.len() {
+            return Ok(None);
         }
+        while self.catch_up()? {}
+        if self.cur.is_none() {
+            self.open()?;
+        }
+        let size = self.files[self.idx].entry.size;
         let (file, hash, pos) = self.cur.as_mut().unwrap();
         if *pos < size {
             let want = (size - *pos).min(FILE_CHUNK_MAX as u64) as usize;
@@ -1256,11 +1456,11 @@ impl Outgoing {
                     Ok(0) => break,
                     Ok(n) => got += n,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err((status::IO, format!("cannot read '{}': {e}", f.entry.path))),
+                    Err(e) => return Err((status::IO, format!("cannot read '{}': {e}", self.files[self.idx].entry.path))),
                 }
             }
             if got == 0 {
-                return Err(changed("got shorter while being sent"));
+                return Err(self.changed("got shorter while being sent"));
             }
             hash.update(&self.buf[..got]);
             self.buf.truncate(got);
@@ -1272,12 +1472,13 @@ impl Outgoing {
         }
         let mut one = [0u8; 1];
         if matches!(file.read(&mut one), Ok(n) if n > 0) {
-            return Err(changed("grew while being sent"));
+            return Err(self.changed("grew while being sent"));
         }
-        if !file.metadata().is_ok_and(|m| same_time(&m)) {
-            return Err(changed("changed while being sent"));
+        let (now, hash) = (file.metadata(), std::mem::take(hash));
+        if !now.is_ok_and(|m| self.same_time(&m)) {
+            return Err(self.changed("changed while being sent"));
         }
-        let sha256: [u8; 32] = std::mem::take(hash).finalize().into();
+        let sha256: [u8; 32] = hash.finalize().into();
         self.cur = None;
         let index = self.idx as u32;
         self.idx += 1;
@@ -1292,6 +1493,28 @@ pub type SendFn = Arc<dyn Fn(&FileMsg, bool) -> io::Result<()> + Send + Sync>;
 
 /// Whether this computer is locked, so that nobody may take what was copied on it.
 pub type LockedFn = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Whether an open file may be sent, or why nothing may be sent any more.
+pub type MayFn = Arc<dyn Fn(&File) -> Result<bool, &'static str> + Send + Sync>;
+
+/// What goes over because of the file window (§15.4). Host: what the viewer picked. Viewer: what goes into a folder
+/// of the host.
+pub struct Pick {
+    /// Each with the name that it has for the other side: a link's own, not its target's.
+    pub items: Vec<(PathBuf, String)>,
+    /// May what is in this folder be sent? Asked for each one on the way.
+    pub enter: Box<dyn Fn(&Path) -> bool + Send + Sync>,
+    /// Asked for each file once it is open.
+    pub may: MayFn,
+    /// Told right before the offer: a status, what to say, and the id of the transfer. Or why there is no offer.
+    pub tell: Box<dyn Fn(u8, String, u32) + Send + Sync>,
+}
+
+/// Opens the folder that an offer goes into, or says why not.
+pub type PutFn = Box<dyn FnOnce() -> Result<Target, Fail> + Send>;
+
+/// Answers to `FilesPut` that wait for their offer. A sender runs one transfer at a time.
+const PUTS_MAX: usize = 4;
 
 /// What a transfer that ended because of `LockedFn` says on this computer.
 pub const KEPT: &str = "This computer is locked, so the copied files weren\u{2019}t sent";
@@ -1318,11 +1541,16 @@ pub enum Notice {
     Sent { files: u32, bytes: u64 },
     /// For the audit log, not the user: what was sent or received in `session`, however the
     /// transfer ended and whatever the peer said about it.
-    Audit { session: Option<String>, sent: bool, what: Transferred },
+    /// `dir`: where files that arrived are now, as the user finds them.
+    Audit { session: Option<String>, sent: bool, what: Transferred, dir: Option<PathBuf> },
     /// A transfer started (incoming = from the peer).
     Started { incoming: bool, files: u32, bytes: u64 },
     Failed(String),
     Info(String),
+    /// The connection is gone; the transfers go on once it is back (§6.9).
+    Paused,
+    /// A transfer goes on after a lost connection.
+    GoesOn { incoming: bool, files: u32, bytes: u64 },
 }
 
 /// Live progress of an active transfer.
@@ -1349,6 +1577,12 @@ pub fn progress_line(p: &[Progress], host: &str) -> Option<String> {
 
 #[derive(Debug, Clone, PartialEq)]
 enum Phase {
+    /// Waits for `ResumeAt`.
+    Asked,
+    GoesOn(u32, u64),
+    Later,
+    /// The host has nothing to go on with.
+    Over,
     Offered,
     Sending,
     WaitDone,
@@ -1370,14 +1604,59 @@ struct Peer {
     /// The managed session this connection is (`Notice::Audit`).
     session: Option<String>,
     caps: Option<(u32, Limits)>,
+    /// None = nothing goes on after this connection is lost.
+    who: Option<Who>,
+}
+
+impl Peer {
+    /// Whose transfer to keep when the connection is lost (§6.9). A viewer asks only a host that can.
+    fn keeps(&self, host_role: bool) -> Option<Who> {
+        self.who.clone().filter(|_| host_role || self.can(FILE_CAPS_RESUME))
+    }
+
+    fn can(&self, flags: u32) -> bool {
+        self.caps.is_some_and(|(f, _)| f & flags == flags)
+    }
+}
+
+/// A temporary folder that files are sent from. It goes with the last one who holds it.
+type Held = Option<Arc<crate::drops::Folder>>;
+
+/// Files to send.
+struct Given {
+    paths: Vec<PathBuf>,
+    /// The other side asked for them (`send_copied`).
+    locked: Option<LockedFn>,
+    held: Held,
+    pick: Option<Pick>,
+}
+
+struct Fetching {
+    id: u64,
+    gen: u64,
+    who: Option<Who>,
+}
+
+/// What the outgoing worker does next.
+enum Work {
+    Send(Given),
+    /// Host: the viewer wants a transfer to go on.
+    GoOn { id: u32, offer: [u8; 32], index: u32, offset: u64 },
 }
 
 struct State {
     peer: Option<Peer>,
     /// Bumped on every connect/disconnect: work from an older connection is dropped.
     gen: u64,
-    /// With `LockedFn`: the other side asked for them (`send_copied`).
-    queue: VecDeque<(Vec<PathBuf>, Option<LockedFn>)>,
+    /// Everything up to this `gen` ended on purpose: nothing of it is kept.
+    ended: u64,
+    queue: VecDeque<Work>,
+    /// The connection was lost: the queue waits for this one, until then.
+    queue_for: Option<(Who, Instant)>,
+    /// Files that are still being fetched from another program, for the computer that was connected then.
+    fetching: Vec<Fetching>,
+    /// Viewer: when to ask about a kept transfer to the host. None = not on this connection (yet).
+    ask_out: Option<Instant>,
     out: Option<Out>,
     /// The user cancelled the outgoing transfer.
     out_cancel: bool,
@@ -1400,6 +1679,14 @@ enum IncJob {
     Overflow { id: u32 },
     /// Drop whatever is in progress (user cancel or disconnect); tell the peer if `notify`.
     Abort { notify: bool },
+    /// The connection is lost: keeps what is in progress, if it can go on (§6.9).
+    Lost,
+    /// Viewer: the host's caps are here, so ask about the kept transfer.
+    Ask { gen: u64 },
+    /// Viewer: the host's answer.
+    At { gen: u64, id: u32, status: u8, detail: String, index: u32, offset: u64 },
+    /// Host: the viewer wants its transfer to go on.
+    GoOn { gen: u64, id: u32, offer: [u8; 32] },
     Stop,
 }
 
@@ -1418,7 +1705,67 @@ struct Shared {
     /// (§6.4), so more than a couple means it ignores that; extra offers are dropped instead of
     /// queueing up to 32 MiB each.
     pending_offers: AtomicU32,
+    kept: Kept,
+    /// Whether this computer is locked now, for kept transfers of what was copied here.
+    locked: Mutex<Option<LockedFn>>,
+    /// Transfers that are about to be offered, and where they go.
+    puts: Mutex<VecDeque<(u32, PutFn)>>,
 }
+
+impl Shared {
+    fn host_role(&self) -> bool {
+        self.cfg.lock().unwrap().host_role
+    }
+
+    /// The connection `gen` is gone: keeps the transfer that ran on it, or ends it if the connection ended
+    /// on purpose or nothing goes on with this side.
+    fn keep_out(self: &Arc<Shared>, gen: u64, who: Option<Who>, mut og: Outgoing, copied: bool) {
+        let Some(who) = who else { return };
+        og.pause();
+        let old = {
+            // Under the lock, so that `disconnected` either sees it in the store or is seen here.
+            let st = self.st.lock().unwrap();
+            if gen <= st.ended {
+                return;
+            }
+            self.kept.put_out(KeptOut { who, og, copied, until: self.kept.deadline(), sh: self.clone() })
+        };
+        old.into_iter().for_each(kept::over_out);
+    }
+
+    fn keep_in(self: &Arc<Shared>, gen: u64, who: Option<Who>, mut inc: Incoming) {
+        let Some(who) = who else { return };
+        inc.pause();
+        let old = {
+            let st = self.st.lock().unwrap();
+            if gen <= st.ended {
+                drop(st);
+                return; // deletes the half file
+            }
+            self.kept.put_in(KeptIn { who, inc, until: self.kept.deadline(), sh: self.clone() })
+        };
+        old.into_iter().for_each(kept::over_in);
+    }
+
+    /// The connection `gen` went before `paths` were accepted: they are offered anew on the next one
+    /// to the same computer.
+    fn requeue(&self, gen: u64, who: Option<Who>, given: Given) {
+        let Some(who) = who.filter(|_| !self.host_role()) else { return };
+        let mut st = self.st.lock().unwrap();
+        let other = st.peer.as_ref().is_some_and(|p| p.who.as_ref() != Some(&who));
+        if gen <= st.ended || other {
+            return;
+        }
+        if st.peer.is_none() && st.queue_for.is_none() {
+            st.queue_for = Some((who, self.kept.deadline()));
+        }
+        st.queue.push_front(Work::Send(given));
+        self.cv.notify_all();
+    }
+}
+
+/// How long the viewer waits before it asks a host again that said "not now".
+const ASK_AGAIN: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(5) };
 
 /// Offers that may wait for the worker at once (one being validated, one queued).
 const MAX_PENDING_OFFERS: u32 = 2;
@@ -1435,20 +1782,28 @@ pub struct Service {
 
 impl Service {
     pub fn start(cfg: ServiceConfig, notify: impl Fn(Notice) + Send + Sync + 'static) -> Service {
+        Service::start_with(cfg, Kept::default(), notify)
+    }
+
+    /// `kept`: what earlier sessions of this host left there may go on.
+    pub fn start_with(cfg: ServiceConfig, kept: Kept, notify: impl Fn(Notice) + Send + Sync + 'static) -> Service {
         let (tx, rx) = mpsc::channel();
-        let next_id = if cfg.host_role { FILE_HOST_ID_BIT | 1 } else { 1 };
         let sh = Arc::new(Shared {
             peer: if cfg.host_role { "viewer" } else { "host" },
             st: Mutex::new(State {
                 peer: None,
                 gen: 0,
+                ended: 0,
                 queue: VecDeque::new(),
+                queue_for: None,
+                fetching: Vec::new(),
+                ask_out: None,
                 out: None,
                 out_cancel: false,
                 inc: None,
                 inc_id: 0,
                 inc_open: false,
-                next_id,
+                next_id: 1,
                 stopped: false,
             }),
             cv: Condvar::new(),
@@ -1458,6 +1813,9 @@ impl Service {
             queued: AtomicU64::new(0),
             overflowed: AtomicBool::new(false),
             pending_offers: AtomicU32::new(0),
+            kept,
+            locked: Mutex::new(None),
+            puts: Mutex::new(VecDeque::new()),
         });
         {
             let sh = sh.clone();
@@ -1479,28 +1837,95 @@ impl Service {
     }
 
     /// A new authenticated connection; file messages may flow once the peer's caps are known.
-    /// `session`: the managed session it is, if any.
+    /// `session`: the managed session it is, if any. Nothing goes on after it is lost.
     pub fn connected(&self, send: SendFn, session: Option<String>) {
-        let mut st = self.sh.st.lock().unwrap();
-        st.gen += 1;
-        st.peer = Some(Peer { send, session, caps: None });
-        self.sh.cv.notify_all();
+        self.connected_to(send, session, None);
     }
 
-    /// The connection is gone: active transfers end (partial files are deleted).
-    pub fn disconnected(&self) {
-        let (had_out, had_inc) = {
+    /// `connected`, to the computer `who`: what an earlier connection to it left goes on (§6.9), and
+    /// what this one leaves is kept.
+    pub fn connected_to(&self, send: SendFn, session: Option<String>, who: Option<Who>) {
+        let dropped = {
             let mut st = self.sh.st.lock().unwrap();
             st.gen += 1;
+            st.ask_out = None;
+            // What waits in the queue is for the computer it was for.
+            let waits = st.queue_for.take().is_some_and(|(w, until)| who.as_ref() == Some(&w) && until > Instant::now());
+            let dropped = !waits && !st.queue.is_empty();
+            if !waits {
+                st.queue.clear();
+            }
+            st.peer = Some(Peer { send, session, caps: None, who });
+            self.sh.cv.notify_all();
+            dropped
+        };
+        if dropped {
+            (self.sh.notify)(Notice::Failed(kept::LOST.into()));
+        }
+    }
+
+    /// Says whether this computer is locked now: then nothing goes on that was copied here (§6.9).
+    pub fn set_locked(&self, locked: LockedFn) {
+        *self.sh.locked.lock().unwrap() = Some(locked);
+    }
+
+    /// The connection ended on purpose, or for good: active and kept transfers end (partial files are
+    /// deleted).
+    pub fn disconnected(&self) {
+        let host_role = self.sh.host_role();
+        let (had, who) = {
+            let mut st = self.sh.st.lock().unwrap();
+            st.ended = st.gen;
+            st.gen += 1;
+            let who = st.peer.take().and_then(|p| p.who);
+            let had = st.out.is_some() || st.inc.is_some() || st.inc_open || (st.queue_for.is_some() && !st.queue.is_empty());
+            st.inc = None;
+            st.queue.clear();
+            st.queue_for = None;
+            st.fetching.iter_mut().for_each(|f| f.who = None); // that connection is over for them
+            self.sh.cv.notify_all();
+            (had, who)
+        };
+        self.sh.puts.lock().unwrap().clear();
+        let _ = self.sh.inc_tx.lock().unwrap().send(IncJob::Abort { notify: false });
+        // A viewer has one host at a time. A host's other viewers may still come back.
+        let kept = match (&who, host_role) {
+            (_, false) => self.sh.kept.forget(None),
+            (Some(w), true) => self.sh.kept.forget(Some(w)),
+            (None, true) => Vec::new(),
+        };
+        if had || !kept.is_empty() {
+            (self.sh.notify)(Notice::Failed(kept::LOST.into()));
+        }
+    }
+
+    /// The connection was lost: what runs is kept, if the other side can go on with it (§6.9). Else as
+    /// `disconnected`.
+    pub fn lost(&self) {
+        let host_role = self.sh.host_role();
+        let had = {
+            let mut st = self.sh.st.lock().unwrap();
+            let Some(who) = st.peer.as_ref().and_then(|p| p.keeps(host_role)) else {
+                drop(st);
+                return self.disconnected();
+            };
+            st.gen += 1;
             st.peer = None;
-            let r = (st.out.is_some(), st.inc.is_some());
+            st.ask_out = None;
+            if host_role {
+                st.queue.clear(); // the viewer asks again
+            } else if !st.queue.is_empty() {
+                st.queue_for = Some((who, self.sh.kept.deadline()));
+            }
+            let had = st.out.is_some() || st.inc.is_some() || !st.queue.is_empty();
             st.inc = None;
             self.sh.cv.notify_all();
-            r
+            had
         };
-        let _ = self.sh.inc_tx.lock().unwrap().send(IncJob::Abort { notify: false });
-        if had_out || had_inc {
-            (self.sh.notify)(Notice::Failed("File transfer interrupted: connection lost".into()));
+        self.sh.puts.lock().unwrap().clear();
+        let _ = self.sh.inc_tx.lock().unwrap().send(IncJob::Lost);
+        if had {
+            (self.sh.notify)(Notice::Paused);
         }
     }
 
@@ -1535,34 +1960,79 @@ impl Service {
     /// Queue files/folders to send to the peer. Somebody at this computer chose them, so they are sent
     /// even if it is locked meanwhile.
     pub fn send_paths(&self, paths: Vec<PathBuf>) {
-        self.send(paths, None);
+        self.send(Given { paths, locked: None, held: None, pick: None }, None);
+    }
+
+    /// Files are about to be fetched from another program, to be sent to the computer that is connected now.
+    /// Its number, for `fetched`.
+    pub fn fetching(&self) -> u64 {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let id = COUNT.fetch_add(1, Ordering::Relaxed);
+        let mut st = self.sh.st.lock().unwrap();
+        let (gen, who) = (st.gen, st.peer.as_ref().and_then(|p| p.who.clone()));
+        st.fetching.push(Fetching { id, gen, who });
+        id
+    }
+
+    /// They are in this temporary folder, which is deleted once it isn't needed any more; or why they aren't.
+    /// Nothing is sent if the user cancelled meanwhile, or if another computer is connected now.
+    pub fn fetched(&self, id: u64, got: Result<(Vec<PathBuf>, crate::drops::Folder), String>) {
+        let mut st = self.sh.st.lock().unwrap();
+        let Some(at) = st.fetching.iter().position(|f| f.id == id) else { return };
+        let f = st.fetching.remove(at);
+        drop(st);
+        match got {
+            Ok((paths, _)) if paths.is_empty() => (self.sh.notify)(Notice::Failed("Nothing to send".into())),
+            Ok((paths, folder)) => self.send(Given { paths, locked: None, held: Some(Arc::new(folder)), pick: None }, Some(f)),
+            Err(why) => (self.sh.notify)(Notice::Failed(format!("Files not sent: {why}"))),
+        }
     }
 
     /// Queue what was copied here, because the peer asked for it (§6.2). While this computer is locked,
     /// no further file of it is started.
     pub fn send_copied(&self, paths: Vec<PathBuf>, locked: LockedFn) {
-        self.send(paths, Some(locked));
+        self.send(Given { paths, locked: Some(locked), held: None, pick: None }, None);
     }
 
-    fn send(&self, paths: Vec<PathBuf>, locked: Option<LockedFn>) {
-        if paths.is_empty() {
+    /// Queue what was picked in the file window. While `locked` says so, no further file of it is started.
+    pub fn send_picked(&self, pick: Pick, locked: Option<LockedFn>) {
+        self.send(Given { paths: Vec::new(), locked, held: None, pick: Some(pick) }, None);
+    }
+
+    /// The offer `id`, which comes next, goes into the folder that `open` opens, and nowhere if it doesn't.
+    pub fn put(&self, id: u32, open: PutFn) {
+        let mut p = self.sh.puts.lock().unwrap();
+        p.retain(|(i, _)| *i != id);
+        if p.len() == PUTS_MAX {
+            p.pop_front();
+        }
+        p.push_back((id, open));
+    }
+
+    /// `only`: to the computer these files were fetched for.
+    fn send(&self, given: Given, only: Option<Fetching>) {
+        if given.paths.is_empty() && given.pick.is_none() {
             return;
         }
         let msg = {
             let mut st = self.sh.st.lock().unwrap();
-            match st.peer.as_ref().map(|p| p.caps) {
+            let same = |p: &&Peer| only.as_ref().is_none_or(|f| f.gen == st.gen || f.who.is_some() && f.who == p.who);
+            let why = match st.peer.as_ref().filter(same).map(|p| p.caps) {
                 None => Some("Not connected — files not sent".to_string()),
                 Some(None) | Some(Some((0, _))) => Some(format!("This {} doesn't support file transfer", self.sh.peer)),
                 Some(Some((f, _))) if f & FILE_CAPS_RECEIVE == 0 => Some(format!("This {} doesn't accept files", self.sh.peer)),
-                Some(_) => {
-                    st.queue.push_back((paths, locked));
-                    self.sh.cv.notify_all();
-                    None
-                }
-            }
+                Some(_) => None,
+            };
+            let Some(why) = why else {
+                st.queue.push_back(Work::Send(given));
+                self.sh.cv.notify_all();
+                return;
+            };
+            why
         };
-        if let Some(m) = msg {
-            (self.sh.notify)(Notice::Failed(m));
+        match given.pick {
+            Some(p) => (p.tell)(status::DECLINED, msg, 0),
+            None => (self.sh.notify)(Notice::Failed(msg)),
         }
     }
 
@@ -1583,22 +2053,35 @@ impl Service {
 
     /// Cancel everything (both directions and the queue). Returns true if anything was active.
     pub fn cancel_all(&self) -> bool {
-        let (any, inc) = {
+        let (any, inc, send) = {
             let mut st = self.sh.st.lock().unwrap();
-            let q = !st.queue.is_empty();
+            let q = !st.queue.is_empty() || !st.fetching.is_empty();
             st.queue.clear();
+            st.fetching.clear();
+            st.queue_for = None;
+            if st.peer.is_none() {
+                st.ended = st.gen; // what is on its way into the store ends too
+            }
+            let send = st.peer.as_ref().map(|p| p.send.clone());
             let out = st.out.is_some();
             if out {
                 st.out_cancel = true;
             }
             let inc = st.inc.is_some();
             self.sh.cv.notify_all();
-            (q || out || inc, inc)
+            (q || out || inc || st.inc_open, inc, send)
         };
+        // The host drops its half too, if it can hear it.
+        let kept = if self.sh.host_role() { Vec::new() } else { self.sh.kept.forget(None) };
+        for id in &kept {
+            if let Some(send) = &send {
+                let _ = send(&FileMsg::Cancel { id: *id, reason: status::CANCELLED, detail: "cancelled by the user".into() }, false);
+            }
+        }
         if inc {
             let _ = self.sh.inc_tx.lock().unwrap().send(IncJob::Abort { notify: true });
         }
-        any
+        any || !kept.is_empty()
     }
 
     /// Active transfers (outgoing first).
@@ -1614,9 +2097,10 @@ impl Service {
         v
     }
 
+    /// Something runs, or waits for the connection or another program.
     pub fn busy(&self) -> bool {
         let st = self.sh.st.lock().unwrap();
-        st.out.is_some() || st.inc.is_some() || !st.queue.is_empty()
+        !st.fetching.is_empty() || st.out.is_some() || st.inc.is_some() || st.inc_open || !st.queue.is_empty() || (!self.sh.host_role() && self.sh.kept.any())
     }
 
     /// A file message from the peer (receive thread; returns quickly).
@@ -1630,8 +2114,38 @@ impl Service {
                 if let Some(p) = st.peer.as_mut() {
                     p.caps = Some((flags, Limits { max_total_bytes, max_files }));
                 }
-                None
+                if !host_role {
+                    st.ask_out.get_or_insert_with(Instant::now);
+                }
+                (!host_role).then_some(IncJob::Ask { gen })
             }
+            // Only a viewer asks, only a host answers.
+            FileMsg::Resume { id, offer, index, offset } if host_role && id != 0 => {
+                if ours(id) {
+                    // One question at a time.
+                    if !st.queue.iter().any(|w| matches!(w, Work::GoOn { .. })) {
+                        st.queue.push_back(Work::GoOn { id, offer, index, offset });
+                    }
+                    None
+                } else {
+                    Some(IncJob::GoOn { gen, id, offer })
+                }
+            }
+            FileMsg::ResumeAt { id, status: s, detail, index, offset } if !host_role => {
+                if ours(id) {
+                    if let Some(o) = st.out.as_mut().filter(|o| o.id == id && o.phase == Phase::Asked) {
+                        o.phase = match s {
+                            status::OK => Phase::GoesOn(index, offset),
+                            status::LATER => Phase::Later,
+                            _ => Phase::Over,
+                        };
+                    }
+                    None
+                } else {
+                    Some(IncJob::At { gen, id, status: s, detail: peer_text(&detail), index, offset })
+                }
+            }
+            FileMsg::Resume { .. } | FileMsg::ResumeAt { .. } => None,
             FileMsg::Offer { id, total_bytes, files } => {
                 self.sh.overflowed.store(false, Ordering::Relaxed);
                 if self.sh.pending_offers.fetch_add(1, Ordering::Relaxed) >= MAX_PENDING_OFFERS {
@@ -1677,6 +2191,8 @@ impl Service {
             FileMsg::Cancel { id, reason, detail } => {
                 if let Some(o) = st.out.as_mut().filter(|o| o.id == id) {
                     o.phase = Phase::PeerCancelled(reason, peer_text(&detail));
+                } else if let Some(who) = st.peer.as_ref().and_then(|p| p.who.clone()) {
+                    self.sh.kept.take_out(&who, |o| o.id == id);
                 }
                 None
             }
@@ -1701,122 +2217,266 @@ impl Service {
     }
 }
 
+/// Why an outgoing transfer stopped.
+enum Stopped {
+    /// The connection went away.
+    Lost,
+    /// The host says "not now" (§6.9).
+    Later,
+    Failed(String),
+}
+
+/// How an outgoing transfer begins.
+enum Begin {
+    Offer,
+    /// Viewer: asks the host where to go on.
+    Ask,
+    /// Host: the viewer asked, and this is the answer.
+    GoOn { index: u32, offset: u64 },
+}
+
+/// The connection that an outgoing transfer runs on.
+struct Line {
+    send: SendFn,
+    session: Option<String>,
+    who: Option<Who>,
+    gen: u64,
+}
+
 /// Outgoing transfers, one at a time.
-fn out_worker(sh: &Shared) {
+fn out_worker(sh: &Arc<Shared>) {
+    let host_role = sh.host_role();
     loop {
-        // Wait for work: connected, caps known, queue non-empty.
-        let ((paths, locked), send, session, gen, peer_limits) = {
+        // Wait for work: connected, caps known, queue non-empty. None = ask the host about the kept
+        // transfer, before anything new is offered.
+        let (work, line, peer_limits, can_go_on, may_send) = {
             let mut st = sh.st.lock().unwrap();
             loop {
                 if st.stopped {
                     return;
                 }
-                if let (Some(Peer { send, session, caps: Some((_, l)) }), false) = (st.peer.as_ref(), st.queue.is_empty()) {
-                    let (send, session, l) = (send.clone(), session.clone(), *l);
-                    let next = st.queue.pop_front().unwrap();
-                    st.out_cancel = false;
-                    break (next, send, session, st.gen, l);
-                }
-                if !st.queue.is_empty() && st.peer.is_none() {
+                let mut again = None;
+                if let Some(Peer { send, session, caps: Some((_, l)), who }) = st.peer.as_ref() {
+                    let line = Line { send: send.clone(), session: session.clone(), who: who.clone(), gen: st.gen };
+                    let peer = st.peer.as_ref().unwrap();
+                    let (l, can, may) = (*l, peer.can(FILE_CAPS_RESUME | FILE_CAPS_RECEIVE), peer.can(FILE_CAPS_RECEIVE));
+                    let waits = !host_role && who.as_ref().is_some_and(|w| sh.kept.has_out(w));
+                    let now = Instant::now();
+                    match st.ask_out {
+                        Some(t) if waits && t <= now => {
+                            st.ask_out = None;
+                            st.out_cancel = false;
+                            break (None, line, l, can, may);
+                        }
+                        Some(t) if waits => again = Some(t - now),
+                        _ if waits => {}
+                        _ => {
+                            if let Some(next) = st.queue.pop_front() {
+                                st.out_cancel = false;
+                                break (Some(next), line, l, can, may);
+                            }
+                        }
+                    }
+                } else if st.peer.is_none() && st.queue_for.is_none() {
                     st.queue.clear();
                 }
-                st = sh.cv.wait(st).unwrap();
+                st = match again {
+                    Some(t) => sh.cv.wait_timeout(st, t).unwrap().0,
+                    None => sh.cv.wait(st).unwrap(),
+                };
             }
         };
-        let limits = sh.cfg.lock().unwrap().limits.min(peer_limits);
-        let c = match collect(&paths, &limits) {
-            Ok(c) => c,
-            Err((_, why)) => {
-                (sh.notify)(Notice::Failed(format!("Files not sent: {why}")));
-                continue;
+        match work {
+            Some(Work::Send(given)) => send_new(sh, line, given, peer_limits),
+            Some(Work::GoOn { id, offer, index, offset }) => go_on_as_asked(sh, line, may_send, id, offer, index, offset),
+            None => {
+                let Some(k) = line.who.as_ref().and_then(|w| sh.kept.take_out(w, |_| true)) else { continue };
+                if !can_go_on {
+                    kept::over_out(k);
+                } else {
+                    let until = k.until;
+                    run(sh, line, k.og, k.copied, None, Begin::Ask, Some(until));
+                }
             }
-        };
-        if !c.skipped.is_empty() {
-            eprintln!("files: skipped {} (links or special files)", count_files(c.skipped.len() as u32));
-            (sh.notify)(Notice::Info(format!("Skipped {} (links or special files): {}", count_files(c.skipped.len() as u32), c.skipped.join(", "))));
-        }
-        if c.files.is_empty() {
-            (sh.notify)(Notice::Failed("Nothing to send (only empty folders or links)".into()));
-            continue;
-        }
-        // It may have waited for another transfer. The names stay here too.
-        if locked.as_ref().is_some_and(|l| l()) {
-            let _ = send(&FileMsg::PullResult { status: status::DECLINED, detail: LOCKED.into() }, false);
-            (sh.notify)(Notice::Failed(KEPT.into()));
-            continue;
-        }
-        let id = {
-            let mut st = sh.st.lock().unwrap();
-            if st.gen != gen {
-                continue;
-            }
-            let id = st.next_id;
-            let host = id_is_hosts(id);
-            st.next_id = st.next_id.wrapping_add(1);
-            if st.next_id & !FILE_HOST_ID_BIT == 0 || id_is_hosts(st.next_id) != host {
-                st.next_id = if host { FILE_HOST_ID_BIT | 1 } else { 1 };
-            }
-            st.out = Some(Out { id, files: c.files.len() as u32, total: c.total, acked: 0, phase: Phase::Offered });
-            id
-        };
-        let mut og = Outgoing::new(id, c);
-        let (files, total) = (og.file_count(), og.total);
-        eprintln!("files: offering {} ({}) as transfer {id:#x}", count_files(files), human_bytes(total));
-        let result = run_outgoing(sh, &send, gen, &session, &mut og, locked.as_ref());
-        report_sent(sh, &session, &mut og); // if it ended before everything was sent
-        let mut st = sh.st.lock().unwrap();
-        st.out = None;
-        sh.cv.notify_all();
-        drop(st);
-        match result {
-            Ok(()) => (sh.notify)(Notice::Sent { files, bytes: total }),
-            Err(Some(why)) => (sh.notify)(Notice::Failed(why)),
-            Err(None) => {} // connection gone: disconnected() already told the user
         }
     }
+}
+
+/// Sends them as a new transfer.
+fn send_new(sh: &Arc<Shared>, line: Line, given: Given, peer_limits: Limits) {
+    let Given { paths, locked, held, pick } = &given;
+    let limits = sh.cfg.lock().unwrap().limits.min(peer_limits);
+    // The one who picked the files is told, not the one at this computer.
+    let failed = |s: u8, why: String, note: String| match pick {
+        Some(p) => (p.tell)(s, why, 0),
+        None => (sh.notify)(Notice::Failed(note)),
+    };
+    let c = match pick {
+        Some(p) => collect_from(p.items.iter().map(|(p, n)| (p, Some(n))), &limits, &p.enter),
+        None => collect(paths, &limits),
+    };
+    let c = match c {
+        Ok(c) => c,
+        Err((s, why)) => return failed(s, why.clone(), format!("Files not sent: {why}")),
+    };
+    let skipped = c.skipped.len() as u32;
+    if skipped > 0 {
+        eprintln!("files: skipped {} (links or special files)", count_files(skipped));
+    }
+    if skipped > 0 && pick.is_none() {
+        (sh.notify)(Notice::Info(format!("Skipped {} (links or special files): {}", count_files(c.skipped.len() as u32), c.skipped.join(", "))));
+    }
+    if c.files.is_empty() {
+        let why = "Nothing to send (only empty folders or links)";
+        return failed(status::NOTHING, why.into(), why.into());
+    }
+    // It may have waited for another transfer. The names stay here too.
+    if locked.as_ref().is_some_and(|l| l()) {
+        if pick.is_some() {
+            return failed(status::LATER, LOCKED.into(), String::new());
+        }
+        let _ = (line.send)(&FileMsg::PullResult { status: status::DECLINED, detail: LOCKED.into() }, false);
+        return (sh.notify)(Notice::Failed(KEPT.into()));
+    }
+    let id = if sh.host_role() {
+        FILE_HOST_ID_BIT | sh.kept.next_id()
+    } else {
+        let mut st = sh.st.lock().unwrap();
+        let id = st.next_id;
+        // The ids from there on are those of the host's fetches (§6.8).
+        st.next_id = if id >= FILE_HOST_FETCH_ID_BIT - 1 { 1 } else { id + 1 };
+        id
+    };
+    let og = Outgoing { _held: held.clone(), may: pick.as_ref().map(|p| p.may.clone()), ..Outgoing::new(id, c) };
+    if let Some(p) = pick {
+        let left_out = if skipped > 0 { format!("{} left out (links, special files, or not available)", count_files(skipped)) } else { String::new() };
+        (p.tell)(status::OK, left_out, id);
+    }
+    eprintln!("files: offering {} ({}) as transfer {id:#x}", count_files(og.file_count()), human_bytes(og.total));
+    let (gen, who, copied) = (line.gen, line.who.clone(), locked.is_some());
+    // The numbers of the file window were that connection's.
+    if !run(sh, line, og, copied, locked.clone(), Begin::Offer, None) && given.pick.is_none() {
+        sh.requeue(gen, who, given);
+    }
+}
+
+/// Host: the viewer is back and wants transfer `id` to go on (§6.9). That is a new request, so what counts is what
+/// is allowed now. `may_send`: files may go to this viewer.
+fn go_on_as_asked(sh: &Arc<Shared>, line: Line, may_send: bool, id: u32, offer: [u8; 32], index: u32, offset: u64) {
+    let answer = |s: u8, detail: &str| {
+        let _ = (line.send)(&FileMsg::ResumeAt { id, status: s, detail: detail.into(), index: 0, offset: 0 }, false);
+    };
+    let same = |o: &Outgoing| o.id == id && o.offer().fingerprint() == offer;
+    let Some(mut k) = line.who.as_ref().and_then(|w| sh.kept.take_out(w, same)) else {
+        return answer(status::NOTHING, "");
+    };
+    if !may_send {
+        kept::over_out(k);
+        return answer(status::DECLINED, "");
+    }
+    let locked = sh.locked.lock().unwrap().clone().filter(|_| k.copied);
+    // A locked computer keeps what was copied on it.
+    if k.copied && locked.as_ref().is_none_or(|l| l()) {
+        sh.kept.put_out(k).into_iter().for_each(kept::over_out);
+        return answer(status::LATER, LOCKED);
+    }
+    if !k.og.go_on(index, offset) {
+        return answer(status::PROTOCOL, "bad position");
+    }
+    run(sh, line, k.og, k.copied, locked, Begin::GoOn { index, offset }, None);
+}
+
+/// Runs one outgoing transfer until it is over, or keeps it if the connection is lost. `until`: it was kept
+/// until then. False = the connection was lost before the other side accepted it.
+fn run(sh: &Arc<Shared>, line: Line, mut og: Outgoing, copied: bool, locked: Option<LockedFn>, begin: Begin, until: Option<Instant>) -> bool {
+    let (files, total) = (og.file_count(), og.total);
+    {
+        let mut st = sh.st.lock().unwrap();
+        let phase = match begin {
+            Begin::Offer => Phase::Offered,
+            Begin::Ask => Phase::Asked,
+            Begin::GoOn { .. } => Phase::Sending,
+        };
+        st.out = Some(Out { id: og.id, files, total, acked: og.sent, phase });
+    }
+    let offered = matches!(begin, Begin::Offer);
+    let result = run_outgoing(sh, &line, &mut og, locked.as_ref(), begin);
+    report_sent(sh, &line.session, &mut og); // if it ended before everything was sent
+    let mut accepted = true;
+    let result = match result {
+        Ok(()) => Some(Notice::Sent { files, bytes: total }),
+        Err(Stopped::Failed(why)) => Some(Notice::Failed(why)),
+        Err(Stopped::Later) => {
+            let who = line.who.clone().unwrap(); // only a kept transfer is asked about
+            let k = KeptOut { who, og, copied, until: until.unwrap_or_else(|| sh.kept.deadline()), sh: sh.clone() };
+            sh.kept.put_out(k).into_iter().for_each(kept::over_out);
+            sh.st.lock().unwrap().ask_out = Some(Instant::now() + ASK_AGAIN);
+            None
+        }
+        // `lost` or `disconnected` told the user.
+        Err(Stopped::Lost) => {
+            // A send can fail before they are called: only they know whether it was on purpose.
+            let st = sh.st.lock().unwrap();
+            accepted = !offered || st.out.as_ref().is_some_and(|o| o.phase != Phase::Offered);
+            let (st, _) = sh.cv.wait_timeout_while(st, Duration::from_secs(60), |st| st.gen == line.gen && !st.stopped).unwrap();
+            let gone = st.gen != line.gen;
+            drop(st);
+            if gone && accepted {
+                sh.keep_out(line.gen, line.who.clone(), og, copied);
+            }
+            None
+        }
+    };
+    let mut st = sh.st.lock().unwrap();
+    st.out = None;
+    sh.cv.notify_all();
+    drop(st);
+    if let Some(n) = result {
+        (sh.notify)(n);
+    }
+    accepted
 }
 
 /// Reports what `og` has sent, once.
 fn report_sent(sh: &Shared, session: &Option<String>, og: &mut Outgoing) {
     if !std::mem::replace(&mut og.reported, true) {
         for what in og.transferred() {
-            (sh.notify)(Notice::Audit { session: session.clone(), sent: true, what });
+            (sh.notify)(Notice::Audit { session: session.clone(), sent: true, what, dir: None });
         }
     }
 }
 
-/// Offer → wait for the answer → stream chunks within the ack window → wait for Done.
-/// Err(None) = the connection went away. `locked`: see `Service::send_copied`.
-fn run_outgoing(sh: &Shared, send: &SendFn, gen: u64, session: &Option<String>, og: &mut Outgoing, locked: Option<&LockedFn>) -> Result<(), Option<String>> {
+/// Offer → wait for the answer → stream chunks within the ack window → wait for Done; or goes on in the
+/// middle (§6.9). `locked`: see `Service::send_copied`.
+fn run_outgoing(sh: &Shared, line: &Line, og: &mut Outgoing, locked: Option<&LockedFn>, begin: Begin) -> Result<(), Stopped> {
+    let Line { send, session, gen, .. } = line;
     let id = og.id;
     let lost = |e: io::Error| {
         eprintln!("files: send failed: {e}");
-        None
+        Stopped::Lost
     };
-    send(&og.offer(), false).map_err(lost)?;
+    let fail = |s: u8, why: String| {
+        let _ = send(&FileMsg::Cancel { id, reason: s, detail: why.clone() }, false);
+        Err(Stopped::Failed(format!("File transfer failed: {why}")))
+    };
     // Wait until `pred` holds for the current phase/acks; returns the phase.
-    let wait = |pred: &dyn Fn(&Out) -> bool, timeout: Duration| -> Result<Phase, Option<String>> {
+    let wait = |pred: &dyn Fn(&Out) -> bool, timeout: Duration| -> Result<Phase, Stopped> {
         let deadline = Instant::now() + timeout;
         let mut st = sh.st.lock().unwrap();
         loop {
-            if st.gen != gen {
-                return Err(None);
+            if st.gen != *gen {
+                return Err(Stopped::Lost);
             }
             if st.out_cancel {
                 drop(st);
                 let _ = send(&FileMsg::Cancel { id, reason: status::CANCELLED, detail: "cancelled by the user".into() }, false);
-                return Err(Some("File transfer cancelled".into()));
+                return Err(Stopped::Failed("File transfer cancelled".into()));
             }
             let o = st.out.as_ref().unwrap();
+            let why = |s: u8, d: &str| if d.is_empty() { status::text(s).to_string() } else { format!("{} — {d}", status::text(s)) };
             match &o.phase {
-                Phase::Declined(s, d) => {
-                    let d = if d.is_empty() { status::text(*s).to_string() } else { format!("{} — {d}", status::text(*s)) };
-                    return Err(Some(format!("Files not sent: the {} declined ({d})", sh.peer)));
-                }
-                Phase::PeerCancelled(s, d) => {
-                    let d = if d.is_empty() { status::text(*s).to_string() } else { format!("{} — {d}", status::text(*s)) };
-                    return Err(Some(format!("File transfer stopped by the {} ({d})", sh.peer)));
-                }
+                Phase::Declined(s, d) => return Err(Stopped::Failed(format!("Files not sent: the {} declined ({})", sh.peer, why(*s, d)))),
+                Phase::PeerCancelled(s, d) => return Err(Stopped::Failed(format!("File transfer stopped by the {} ({})", sh.peer, why(*s, d)))),
                 _ if pred(o) => return Ok(o.phase.clone()),
                 _ => {}
             }
@@ -1824,13 +2484,47 @@ fn run_outgoing(sh: &Shared, send: &SendFn, gen: u64, session: &Option<String>, 
             if now >= deadline {
                 drop(st);
                 let _ = send(&FileMsg::Cancel { id, reason: status::CANCELLED, detail: "timed out".into() }, false);
-                return Err(Some("File transfer timed out".into()));
+                return Err(Stopped::Failed("File transfer timed out".into()));
             }
             st = sh.cv.wait_timeout(st, (deadline - now).min(Duration::from_millis(500))).unwrap().0;
         }
     };
-    wait(&|o| o.phase != Phase::Offered, Duration::from_secs(60))?;
-    (sh.notify)(Notice::Started { incoming: false, files: og.file_count(), bytes: og.total });
+    let answered = Duration::from_secs(60);
+    match begin {
+        Begin::Offer => {
+            send(&og.offer(), false).map_err(lost)?;
+            wait(&|o| o.phase != Phase::Offered, answered)?;
+            (sh.notify)(Notice::Started { incoming: false, files: og.file_count(), bytes: og.total });
+        }
+        Begin::Ask => {
+            send(&FileMsg::Resume { id, offer: og.offer().fingerprint(), index: 0, offset: 0 }, false).map_err(lost)?;
+            match wait(&|o| o.phase != Phase::Asked, answered)? {
+                Phase::GoesOn(index, offset) => {
+                    if !og.go_on(index, offset) {
+                        return fail(status::PROTOCOL, "bad position".into());
+                    }
+                }
+                Phase::Later => return Err(Stopped::Later),
+                Phase::Over => return Err(Stopped::Failed(kept::LOST.into())),
+                _ => return Ok(()), // everything had arrived, and `FileDone` came right after the answer
+            }
+            let mut st = sh.st.lock().unwrap();
+            if let Some(o) = st.out.as_mut() {
+                o.acked = o.acked.max(og.sent);
+                if matches!(o.phase, Phase::GoesOn(..)) {
+                    o.phase = Phase::Sending;
+                }
+            }
+            drop(st);
+            eprintln!("files: transfer {id:#x} goes on");
+            (sh.notify)(Notice::GoesOn { incoming: false, files: og.file_count(), bytes: og.total });
+        }
+        Begin::GoOn { index, offset } => {
+            send(&FileMsg::ResumeAt { id, status: status::OK, detail: String::new(), index, offset }, false).map_err(lost)?;
+            eprintln!("files: transfer {id:#x} goes on");
+            (sh.notify)(Notice::GoesOn { incoming: false, files: og.file_count(), bytes: og.total });
+        }
+    }
     let mut open_at: Option<Instant> = None;
     loop {
         // Flow control: at most FILE_SEND_WINDOW unacknowledged (bounds what sits ahead of input).
@@ -1840,9 +2534,15 @@ fn run_outgoing(sh: &Shared, send: &SendFn, gen: u64, session: &Option<String>, 
         if let Some(locked) = locked.filter(|_| og.between_files() && open_at.is_none_or(|t| t.elapsed() >= LOCK_ASKED_EVERY)) {
             if locked() {
                 let _ = send(&FileMsg::Cancel { id, reason: status::DECLINED, detail: LOCKED.into() }, false);
-                return Err(Some(KEPT.into()));
+                return Err(Stopped::Failed(KEPT.into()));
             }
             open_at = Some(Instant::now());
+        }
+        // What the other side has already is only read, a piece at a time so that it can be cancelled.
+        match og.catch_up() {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err((s, why)) => return fail(s, why),
         }
         match og.next_msg() {
             Ok(Some(m)) => {
@@ -1854,10 +2554,7 @@ fn run_outgoing(sh: &Shared, send: &SendFn, gen: u64, session: &Option<String>, 
                 r.map_err(lost)?;
             }
             Ok(None) => break,
-            Err((s, why)) => {
-                let _ = send(&FileMsg::Cancel { id, reason: s, detail: why.clone() }, false);
-                return Err(Some(format!("File transfer failed: {why}")));
-            }
+            Err((s, why)) => return fail(s, why),
         }
     }
     // Everything is out: that counts whether or not the peer ever says it is done.
@@ -1882,10 +2579,13 @@ impl Drop for PendingOffer<'_> {
     }
 }
 
-fn in_worker(sh: &Shared, rx: mpsc::Receiver<IncJob>) {
+fn in_worker(sh: &Arc<Shared>, rx: mpsc::Receiver<IncJob>) {
     let mut cur: Option<(u64, Incoming)> = None;
     // The managed session `cur` belongs to.
     let mut session = None;
+    // Viewer: when to ask the host again about the kept transfer, on which connection.
+    let mut again: Option<(Instant, u64)> = None;
+    let mut told_why = 0;
     let peer_send = |gen: u64| -> Option<SendFn> {
         let st = sh.st.lock().unwrap();
         (st.gen == gen).then(|| st.peer.as_ref().map(|p| p.send.clone())).flatten()
@@ -1897,11 +2597,35 @@ fn in_worker(sh: &Shared, rx: mpsc::Receiver<IncJob>) {
         st.inc_open = p.is_some();
         sh.cv.notify_all();
     };
-    for job in rx {
+    // The other side of connection `gen`, if something may go on with it.
+    let peer_who = |gen: u64| {
+        let st = sh.st.lock().unwrap();
+        (st.gen == gen).then(|| st.peer.as_ref().and_then(|p| p.who.clone())).flatten()
+    };
+    let peer_session = || sh.st.lock().unwrap().peer.as_ref().and_then(|p| p.session.clone());
+    // Whose `cur` is.
+    let mut who: Option<Who> = None;
+    loop {
+        let job = match again {
+            None => rx.recv().ok(),
+            Some((at, gen)) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                Ok(j) => Some(j),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    again = None;
+                    Some(IncJob::Ask { gen })
+                }
+                Err(_) => None,
+            },
+        };
+        let Some(job) = job else { return };
         match job {
             IncJob::Offer { gen, id, total, files } => {
                 // Decrements when this job is done (any path out of this arm).
                 let _pending = PendingOffer(&sh.pending_offers);
+                let put = {
+                    let mut p = sh.puts.lock().unwrap();
+                    p.iter().position(|(i, _)| *i == id).and_then(|at| p.remove(at)).map(|(_, open)| open)
+                };
                 let Some(send) = peer_send(gen) else { continue };
                 let cfg = sh.cfg.lock().unwrap().clone();
                 let n = files.len() as u32;
@@ -1912,6 +2636,12 @@ fn in_worker(sh: &Shared, rx: mpsc::Receiver<IncJob>) {
                     }
                     let _ = send(&FileMsg::Answer { id, status: s, detail }, false);
                 };
+                let from = peer_who(gen);
+                if cfg.host_role {
+                    // The viewer would have asked for the old one first.
+                    from.as_ref().and_then(|w| sh.kept.take_in(w, |_| true)).into_iter().for_each(kept::over_in);
+                    from.iter().for_each(|w| sh.kept.offered(w, id));
+                }
                 if !cfg.receive {
                     answer(status::DECLINED, "receiving files is turned off on that computer".into());
                     continue;
@@ -1932,15 +2662,24 @@ fn in_worker(sh: &Shared, rx: mpsc::Receiver<IncJob>) {
                         continue;
                     }
                 };
-                if let Err((s, why)) = check_room(&cfg.download_dir, total, files.len(), &free_space) {
+                let target = match put.map(|open| open()).transpose() {
+                    Ok(t) => t,
+                    Err((s, why)) => {
+                        answer(s, why);
+                        continue;
+                    }
+                };
+                let dir = target.as_ref().map_or(&cfg.download_dir, |t| &t.dir).clone();
+                if let Err((s, why)) = check_room(&dir, total, files.len(), &free_space) {
                     answer(s, why.clone());
                     (sh.notify)(Notice::Failed(format!("Cannot receive files: {why}")));
                     continue;
                 }
-                match Incoming::new(id, &cfg.download_dir, files, rel, cfg.mark) {
-                    Ok(inc) => {
+                match Incoming::new(id, &dir, files, rel, cfg.mark) {
+                    Ok(mut inc) => {
+                        inc.target = target;
                         answer(status::OK, String::new());
-                        session = sh.st.lock().unwrap().peer.as_ref().and_then(|p| p.session.clone());
+                        (session, who) = (peer_session(), from);
                         set_progress(Some(Progress { incoming: true, files: n, done: 0, total }), id);
                         (sh.notify)(Notice::Started { incoming: true, files: n, bytes: total });
                         cur = Some((gen, inc));
@@ -1956,12 +2695,12 @@ fn in_worker(sh: &Shared, rx: mpsc::Receiver<IncJob>) {
                 sh.queued.fetch_sub(data.len() as u64, Ordering::Relaxed);
                 let Some((_, inc)) = cur.as_mut().filter(|(g, i)| *g == gen && i.id == id) else { continue };
                 let r = inc.chunk(index, offset, &data);
-                after_step(sh, &mut cur, &session, gen, id, r.map(|_| None), &peer_send, &set_progress);
+                after_step(sh, &mut cur, &session, &who, gen, id, r.map(|_| None), &peer_send, &set_progress);
             }
             IncJob::End { gen, id, index, sha256 } => {
                 let Some((_, inc)) = cur.as_mut().filter(|(g, i)| *g == gen && i.id == id) else { continue };
                 let r = inc.end(index, &sha256);
-                after_step(sh, &mut cur, &session, gen, id, r.map(Some), &peer_send, &set_progress);
+                after_step(sh, &mut cur, &session, &who, gen, id, r.map(Some), &peer_send, &set_progress);
             }
             IncJob::PeerCancel { id, reason, detail } => {
                 if cur.as_ref().is_some_and(|(_, i)| i.id == id) {
@@ -1969,12 +2708,15 @@ fn in_worker(sh: &Shared, rx: mpsc::Receiver<IncJob>) {
                     set_progress(None, 0);
                     let d = if detail.is_empty() { status::text(reason).to_string() } else { detail };
                     (sh.notify)(Notice::Failed(format!("The {} stopped sending files ({d})", sh.peer)));
+                } else {
+                    let gen = sh.st.lock().unwrap().gen;
+                    peer_who(gen).and_then(|w| sh.kept.take_in(&w, |i| i.id == id)).into_iter().for_each(kept::over_in);
                 }
             }
             IncJob::Overflow { id } => {
                 if let Some((gen, _)) = cur.as_ref().filter(|(_, i)| i.id == id) {
                     let gen = *gen;
-                    after_step(sh, &mut cur, &session, gen, id, Err((status::PROTOCOL, "the sender ignored flow control".into())), &peer_send, &set_progress);
+                    after_step(sh, &mut cur, &session, &who, gen, id, Err((status::PROTOCOL, "the sender ignored flow control".into())), &peer_send, &set_progress);
                 }
             }
             IncJob::Abort { notify } => {
@@ -1988,16 +2730,93 @@ fn in_worker(sh: &Shared, rx: mpsc::Receiver<IncJob>) {
                     set_progress(None, 0);
                 }
             }
+            IncJob::Lost => {
+                again = None;
+                let Some(gen) = cur.as_ref().map(|c| c.0) else { continue };
+                if let Some(inc) = end_incoming(sh, &mut cur, &session) {
+                    sh.keep_in(gen, who.take(), inc);
+                }
+                set_progress(None, 0);
+            }
+            IncJob::Ask { gen } => {
+                let (Some(send), Some(w)) = (peer_send(gen), peer_who(gen)) else { continue };
+                let can = sh.st.lock().unwrap().peer.as_ref().is_some_and(|p| p.can(FILE_CAPS_RESUME | FILE_CAPS_SEND));
+                if !can {
+                    sh.kept.take_in(&w, |_| true).into_iter().for_each(kept::over_in);
+                } else if cur.is_some() {
+                    again = Some((Instant::now() + ASK_AGAIN, gen)); // one at a time
+                } else if let Some((id, offer, (index, offset))) = sh.kept.with_in(&w, |i| (i.id, i.fingerprint(), i.position())) {
+                    let _ = send(&FileMsg::Resume { id, offer, index, offset }, false);
+                }
+            }
+            IncJob::At { gen, id, status: s, detail, index, offset } => {
+                let (Some(send), Some(w)) = (peer_send(gen), peer_who(gen)) else { continue };
+                if s == status::LATER {
+                    again = Some((Instant::now() + ASK_AGAIN, gen));
+                    // Said once for each connection.
+                    if std::mem::replace(&mut told_why, gen) != gen && !detail.is_empty() {
+                        (sh.notify)(Notice::Info(detail));
+                    }
+                    continue;
+                }
+                let Some(k) = sh.kept.take_in(&w, |i| i.id == id) else { continue };
+                if s != status::OK {
+                    kept::over_in(k);
+                } else if cur.is_some() || k.inc.position() != (index, offset) {
+                    let _ = send(&FileMsg::Cancel { id, reason: status::PROTOCOL, detail: "bad position".into() }, false);
+                    kept::over_in(k);
+                } else {
+                    (session, who) = (peer_session(), Some(w));
+                    go_on(sh, &k.inc, &set_progress);
+                    cur = Some((gen, k.inc));
+                }
+            }
+            IncJob::GoOn { gen, id, offer } => {
+                let Some(send) = peer_send(gen) else { continue };
+                let answer = |s: u8, index: u32, offset: u64| {
+                    let _ = send(&FileMsg::ResumeAt { id, status: s, detail: String::new(), index, offset }, false);
+                };
+                let Some(w) = peer_who(gen) else {
+                    answer(status::NOTHING, 0, 0);
+                    continue;
+                };
+                if let Some(files) = sh.kept.was_finished(&w, id, &offer) {
+                    answer(status::OK, files, 0);
+                    let _ = send(&FileMsg::Done { id, files }, false);
+                    continue;
+                }
+                match sh.kept.take_in(&w, |i| i.id == id && i.fingerprint() == offer) {
+                    None => answer(status::NOTHING, 0, 0),
+                    Some(k) if cur.is_some() || !sh.cfg.lock().unwrap().receive => {
+                        answer(status::DECLINED, 0, 0);
+                        kept::over_in(k);
+                    }
+                    Some(k) => {
+                        let (index, offset) = k.inc.position();
+                        answer(status::OK, index, offset);
+                        (session, who) = (peer_session(), Some(w));
+                        go_on(sh, &k.inc, &set_progress);
+                        cur = Some((gen, k.inc));
+                    }
+                }
+            }
             IncJob::Stop => return,
         }
     }
 }
 
-/// The incoming transfer is over: reports the files that arrived, all of them or not.
+/// An incoming transfer goes on after a lost connection.
+fn go_on(sh: &Shared, inc: &Incoming, set_progress: &dyn Fn(Option<Progress>, u32)) {
+    eprintln!("files: transfer {:#x} goes on", inc.id);
+    set_progress(Some(Progress { incoming: true, files: inc.file_count(), done: inc.received(), total: inc.total() }), inc.id);
+    (sh.notify)(Notice::GoesOn { incoming: true, files: inc.file_count(), bytes: inc.total() });
+}
+
+/// The incoming transfer is over, or its connection is: reports the files that arrived, all of them or not.
 fn end_incoming(sh: &Shared, cur: &mut Option<(u64, Incoming)>, session: &Option<String>) -> Option<Incoming> {
-    let (_, inc) = cur.take()?;
+    let (_, mut inc) = cur.take()?;
     if let Some(what) = inc.transferred() {
-        (sh.notify)(Notice::Audit { session: session.clone(), sent: false, what });
+        (sh.notify)(Notice::Audit { session: session.clone(), sent: false, what, dir: Some(inc.shown().0) });
     }
     Some(inc)
 }
@@ -2007,36 +2826,44 @@ fn after_step(
     sh: &Shared,
     cur: &mut Option<(u64, Incoming)>,
     session: &Option<String>,
+    who: &Option<Who>,
     gen: u64,
     id: u32,
     r: Result<Option<PathBuf>, Fail>,
     peer_send: &dyn Fn(u64) -> Option<SendFn>,
     set_progress: &dyn Fn(Option<Progress>, u32),
 ) {
-    let Some(send) = peer_send(gen) else {
-        end_incoming(sh, cur, session);
-        set_progress(None, 0);
-        return;
+    // None = the connection is gone. What arrived before counts; `Lost` or `Abort` follows.
+    let peer = peer_send(gen);
+    let send = |m: FileMsg| {
+        if let Some(send) = &peer {
+            let _ = send(&m, false);
+        }
     };
     let inc = &cur.as_ref().unwrap().1;
     match r {
         Ok(saved) => {
-            let _ = send(&FileMsg::Ack { id, bytes: inc.received() }, false);
+            send(FileMsg::Ack { id, bytes: inc.received() });
             if saved.is_some() {
                 eprintln!("files: saved a file");
             }
             if inc.all_done() {
-                let _ = send(&FileMsg::Done { id, files: inc.file_count() }, false);
+                // Before it is said: the answer to a `Resume` that comes if it gets lost.
+                if let Some(w) = who.as_ref().filter(|_| sh.host_role()) {
+                    sh.kept.finished(w.clone(), id, inc.fingerprint(), inc.file_count());
+                }
+                send(FileMsg::Done { id, files: inc.file_count() });
                 let inc = end_incoming(sh, cur, session).unwrap();
                 set_progress(None, 0);
-                (sh.notify)(Notice::Received { files: inc.file_count(), bytes: inc.total(), dir: inc.root().to_path_buf(), items: inc.saved.clone() });
-            } else {
+                let (dir, items) = inc.shown();
+                (sh.notify)(Notice::Received { files: inc.file_count(), bytes: inc.total(), dir, items });
+            } else if peer.is_some() {
                 set_progress(Some(Progress { incoming: true, files: inc.file_count(), done: inc.received(), total: inc.total() }), id);
             }
         }
         Err((s, why)) => {
             eprintln!("files: incoming {id:#x} failed: {}", status::text(s));
-            let _ = send(&FileMsg::Cancel { id, reason: s, detail: why.clone() }, false);
+            send(FileMsg::Cancel { id, reason: s, detail: why.clone() });
             end_incoming(sh, cur, session);
             set_progress(None, 0);
             (sh.notify)(Notice::Failed(format!("File transfer failed: {why}")));
@@ -2319,7 +3146,7 @@ pub(crate) mod tests {
         assert!(last == root.join("Photos (2)/X.JPG") || last == root.join("Photos (2)/X (2).JPG"), "{last:?}");
         assert_eq!(inc.saved, vec![root.join("a (2).txt"), root.join("Photos (2)")]);
         // No temp files left.
-        let parts = walk_names(&root).into_iter().filter(|n| n.ends_with(".part")).count();
+        let parts = walk_names(&root).into_iter().filter(|n| n.ends_with(PART_SUFFIX)).count();
         assert_eq!(parts, 0);
         fs::remove_dir_all(&root).unwrap();
     }
@@ -2382,6 +3209,31 @@ pub(crate) mod tests {
         }
         assert_eq!(fs::read(&received).unwrap(), b"a received file", "nothing outside the staging folder is removed");
         assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"abcd");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_staging_folder_that_others_can_change_is_not_used() {
+        let (me, other, group) = (1000, 1001, 100);
+        let ok = |staging, root| staging_is_safe(me, staging, root);
+        assert!(ok((me, group, 0o700), (0, 0, 0o1777)), "the user's own, also in /tmp");
+        assert!(!ok((other, group, 0o700), (0, 0, 0o1777)), "somebody else's in /tmp");
+        assert!(!ok((other, group, 0o777), (0, 0, 0o777)), "somebody else's in a folder open to all");
+        assert!(!ok((me, group, 0o770), (me, group, 0o700)), "the group could change it");
+        assert!(!ok((0, 0, 0o1777), (0, 0, 0o1777)));
+        // Drives without permissions: everything looks like the drive's own folder.
+        assert!(ok((0, 0, 0o777), (0, 0, 0o777)));
+        assert!(ok((me, group, 0o775), (me, group, 0o775)));
+
+        // One left open by an umask is closed before it is used.
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmpdir("staging-open");
+        let d = root.join(STAGING_DIR);
+        fs::create_dir(&d).unwrap();
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(ensure_staging(&root).unwrap(), d);
+        assert_eq!(fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700);
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -2559,13 +3411,10 @@ pub(crate) mod tests {
         assert_eq!(space_needed(0, 0), 64 << 20);
         assert_eq!(space_needed(1000, 2), 1000 + (64 << 20) + 8192);
         assert_eq!(space_needed(u64::MAX, 10_000), u64::MAX);
-        #[cfg(windows)]
-        {
-            let free = free_space(&std::env::temp_dir().join("glide-does-not-exist/sub")).expect("free space of the temp volume");
-            assert!(free > 0);
-        }
-        #[cfg(not(windows))]
-        assert_eq!(free_space(&std::env::temp_dir()), None);
+        #[cfg(any(windows, target_os = "linux"))]
+        assert!(free_space(&std::env::temp_dir().join("glide-does-not-exist/sub")).is_some(), "free space of the temp volume");
+        #[cfg(target_os = "linux")]
+        assert_eq!(free_space(Path::new("/proc")), None, "it has no size");
     }
 
     /// Paths past MAX_PATH (260) save like any other (the rename uses the `\\?\` form).
@@ -2661,7 +3510,7 @@ pub(crate) mod tests {
     }
 
     /// Two services back to back (viewer role ↔ host role) through the real wire encoding.
-    fn pair(a_dir: &Path, b_dir: &Path) -> (Service, Service, mpsc::Receiver<Notice>, mpsc::Receiver<Notice>) {
+    pub(crate) fn pair(a_dir: &Path, b_dir: &Path) -> (Service, Service, mpsc::Receiver<Notice>, mpsc::Receiver<Notice>) {
         let (atx, arx) = mpsc::channel();
         let (btx, brx) = mpsc::channel();
         let atx = Mutex::new(atx);
@@ -2709,7 +3558,7 @@ pub(crate) mod tests {
         (a, b, arx, brx)
     }
 
-    fn wait_for(rx: &mpsc::Receiver<Notice>, f: impl Fn(&Notice) -> bool) -> Notice {
+    pub(crate) fn wait_for(rx: &mpsc::Receiver<Notice>, f: impl Fn(&Notice) -> bool) -> Notice {
         let end = Instant::now() + Duration::from_secs(20);
         loop {
             let n = rx.recv_timeout(end.saturating_duration_since(Instant::now())).expect("notice timeout");
@@ -2721,7 +3570,7 @@ pub(crate) mod tests {
 
     /// Polls `cond` until it holds, failing after a generous deadline (cleanup runs on the
     /// engine's threads, after the notice that triggered it).
-    fn eventually(what: &str, cond: impl Fn() -> bool) {
+    pub(crate) fn eventually(what: &str, cond: impl Fn() -> bool) {
         let end = Instant::now() + Duration::from_secs(20);
         while !cond() {
             assert!(Instant::now() < end, "timed out waiting for: {what}");
@@ -2729,7 +3578,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn pseudo_random(n: usize, seed: u32) -> Vec<u8> {
+    pub(crate) fn pseudo_random(n: usize, seed: u32) -> Vec<u8> {
         let mut x = seed;
         (0..n)
             .map(|_| {
@@ -2786,6 +3635,40 @@ pub(crate) mod tests {
                 assert!(Instant::now() < end, "the host doesn't go on");
             }
         }
+    }
+
+    #[test]
+    fn files_that_arrived_are_told_when_the_rest_is_cancelled() {
+        let base = tmpdir("cancel-after-one");
+        let (src, dir) = (base.join("src"), base.join("in"));
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"first").unwrap();
+        fs::write(src.join("b.txt"), b"second").unwrap();
+        let t = ByHand::new(&dir);
+        t.viewer.send_paths(vec![src.join("a.txt"), src.join("b.txt")]);
+        loop {
+            let m = t.from_viewer.recv_timeout(Duration::from_secs(10)).unwrap();
+            let first = matches!(m, FileMsg::End { index: 0, .. });
+            t.host.on_message(m);
+            if first {
+                break;
+            }
+            while let Ok(m) = t.from_host.recv_timeout(Duration::from_millis(20)) {
+                t.viewer.on_message(m);
+            }
+        }
+        assert!(t.viewer.cancel_all());
+        while let Ok(m) = t.from_viewer.recv_timeout(Duration::from_millis(300)) {
+            if matches!(m, FileMsg::Cancel { .. }) {
+                t.host.on_message(m);
+            }
+        }
+        let n = wait_for(&t.host_says, |n| matches!(n, Notice::Audit { .. } | Notice::Received { .. }));
+        let what = Transferred { files: 1, bytes: 5, names: vec!["a.txt".into()], partial: false };
+        assert_eq!(n, Notice::Audit { session: None, sent: false, what, dir: Some(dir.clone()) });
+        wait_for(&t.host_says, |n| matches!(n, Notice::Failed(_)));
+        assert!(fs::read(dir.join("a.txt")).unwrap() == b"first" && !dir.join("b.txt").exists());
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]
@@ -2873,7 +3756,7 @@ pub(crate) mod tests {
         assert_eq!(fs::read(b_dir.join("Album/big.bin")).unwrap(), big);
         assert_eq!(fs::read(b_dir.join("Album/nested/small.txt")).unwrap(), b"small");
         assert_eq!(fs::read(b_dir.join("Album/empty.dat")).unwrap(), b"");
-        let Notice::Audit { session, sent, what } = wait_for(&arx, |n| matches!(n, Notice::Audit { .. })) else { unreachable!() };
+        let Notice::Audit { session, sent, what, .. } = wait_for(&arx, |n| matches!(n, Notice::Audit { .. })) else { unreachable!() };
         assert_eq!((session.as_deref(), sent), (Some("ses_a"), true));
         let names = vec!["Album".to_string(), "single.txt".to_string()];
         assert_eq!(what, Transferred { files: 4, bytes: big.len() as u64 + 5 + 3, names, partial: false }, "the transfer's own top-level names");
@@ -3098,7 +3981,7 @@ pub(crate) mod tests {
             let full = 3000 + if all { 0 } else { FILE_SEND_WINDOW - FILE_CHUNK_MAX as u64 };
             eventually("what the window allows is sent", || sent.load(Ordering::SeqCst) >= full);
             let whole = Transferred { files: 2, bytes: 3000, names: vec!["Set".into()], partial: false };
-            let audit = |what| Notice::Audit { session: Some("ses_1".into()), sent: true, what };
+            let audit = |what| Notice::Audit { session: Some("ses_1".into()), sent: true, what, dir: None };
             if all {
                 // Reported as soon as it is out, not when the peer gets round to confirming it.
                 assert_eq!(wait_for(&rx, |n| matches!(n, Notice::Audit { .. })), audit(whole.clone()));
@@ -3155,7 +4038,7 @@ pub(crate) mod tests {
                 a.disconnected();
             }
             let what = Transferred { files: 2, bytes: 5, names: vec!["one.txt".into(), "Dir".into()], partial: false };
-            assert_eq!(wait_for(&rx, |n| matches!(n, Notice::Audit { .. })), Notice::Audit { session: Some("ses_1".into()), sent: false, what });
+            assert_eq!(wait_for(&rx, |n| matches!(n, Notice::Audit { .. })), Notice::Audit { session: Some("ses_1".into()), sent: false, what, dir: Some(base.clone()) });
             a.settle(Duration::from_secs(20));
             assert!(!a.busy() && !rx.try_iter().any(|n| matches!(n, Notice::Audit { .. } | Notice::Received { .. })));
             fs::remove_dir_all(&base).unwrap();

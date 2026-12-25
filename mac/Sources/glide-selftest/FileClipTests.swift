@@ -80,12 +80,10 @@ func fileClipTests() throws {
     for _ in 0..<50 { host.handle(.clipList(clip: 1)) }
     host.queue.sync {}
     check(sync { got.count } == 1, "asking again while the list is on its way sends no second one")
-    host.listingSent(1)
-    host.handle(.clipList(clip: 1))
-    host.queue.sync {}
-    check(sync { got.count } == 2, "…and is answered once it left")
-    host.listingSent(1)
     sync { listingsLeave = true }
+    host.listingSent(1)
+    host.queue.sync {}
+    check(sync { got.count } == 2, "…and is answered once, when it left")
 
     clear()
     host.handle(.clipFetch(id: id(2), clip: 1, first: 0))

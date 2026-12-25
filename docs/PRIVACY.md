@@ -21,7 +21,7 @@ is no Glide account.
 
 | What | Sent to | When | How to stop it |
 |---|---|---|---|
-| Screen video, the sound the computer plays, cursor, clipboard (if on), files you transfer | the viewer you paired | while a session runs | end the session, or quit Glide |
+| Screen video, the sound the computer plays, cursor, clipboard (if on), files you transfer, the names, sizes and dates in the folders that the viewer opens | the viewer you paired | while a session runs | end the session, or quit Glide |
 | Keyboard and mouse input, clipboard (if on), files you transfer, the viewer's screen size | the host you connect to | while a session runs | disconnect |
 | The handshake: public keys and the viewer's name. The 6-digit code you compare is worked out on each computer, not sent | the other computer | when you connect or pair | don't connect |
 | A lookup of the computer's address in DNS, to learn its name | your network's DNS (usually your router); for a `.local` name the computers in your local network | after connecting to a computer with a private address such as 192.168.1.20 | save the computer by its name or its Tailscale address |
@@ -153,6 +153,14 @@ size, frame rate, delay, lost frames, sound dropouts), one when it ends with how
 the Mac the menu commands you chose: numbers and states only, never what is on the screen, what you type, clipboard contents, file names or window titles.
 Versions up to 0.9.5 did write the names of transferred files to these logs;
 [Deleting the logs](#deleting-the-logs) removes them.
+
+While Glide has fitted a PC's screen (also a Linux PC's) to the one of the computer that controls it, a file next to the settings
+(`display-restore.json`) says how to put everything back: the monitors with their names and modes, and
+where windows were, without their titles. Glide deletes it when that is done.
+
+Files that you drag onto a session from a program that has no file for them (a mail, a picture in Photos, the inside
+of a zip) are first written to a folder in your user account's temporary folder that only Glide uses. It is
+deleted once they are sent, or at the next start if Glide ended before that.
 
 Glide makes no crash reports of its own. If it crashes, its log may get the error message and where in the
 program it happened, and macOS or Windows may keep a crash report and send it to Apple or Microsoft,

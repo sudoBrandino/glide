@@ -70,17 +70,30 @@ security step.** Decline any pairing prompt you didn't start.
   everything a viewer would, and can send the viewer hostile video, cursor images, clipboard data
   and files. If the PC is compromised, the attacker holds a paired viewer key: full control of
   the Mac. Pairing authenticates *machines*, not the person at them.
-- **Files you copied and brought along into a session.** When a Mac controls a PC, files copied on the
-  Mac can be pasted on the PC (PROTOCOL.md §6.8). A compromised PC doesn't have to wait for a paste: it
+- **Files you copied and brought along into a session.** When you control a Windows or Linux PC, files copied on
+  your own computer can be pasted on it (PROTOCOL.md §6.8). A compromised PC doesn't have to wait for a paste: it
   can read every copy that was announced to it. A copy is announced only while the session window has the
   keyboard. Files copied while another window is in front wait until you return to the session, and are
   never announced if something else was copied by then. Once a copy is announced, the PC can ask for its
   list until the clipboard changes, also while another window is in front. A copy that it has listed
   stays readable after the clipboard has changed, so that a running paste can finish. That ends with
   Cancel, when clipboard sync goes off, with the session, or once four newer copies were announced. The PC
-  can't reach anything else on the Mac. Every read is shown in the session with its size and a Cancel
-  that holds until the next copy, and managed sessions record it. Turn off clipboard sync or file exchange on the
-  Mac before controlling a PC you don't trust.
+  can't reach anything else on your computer. Every read is shown in the session with its size and a Cancel
+  that holds until the next copy, and managed sessions record it. Turn off clipboard sync or file exchange on
+  your computer before controlling a PC you don't trust.
+- **The file window.** A computer paired with control can look through the folders of a computer that it may control, get files and
+  put files there, also without its screen ([PROTOCOL.md §15](PROTOCOL.md)). That is no more than it can do with the
+  keyboard, but it is less visible, and a file can be put where the system starts programs from. There is no list of
+  forbidden folders, because it would only look safe. Instead that computer shows who has its files open, with Disconnect, notes
+  every transfer in its log, shows a notification for each new window and for files that arrived (after three in 5 minutes, one for
+  the others together), and has a switch that counts at once. Notifications can be off, or missing on a Linux desktop: then only the sign says it. Locked, it shows
+  nothing.
+  Glide's own keys and settings are never listed, sent or replaced. The other way round, a compromised PC can only fill
+  the folder chosen on the viewer with what the viewer picked, under the names that were shown.
+- **Files offered on Linux.** There, copied files of the other computer are paths in a read-only file system of
+  Glide's under `$XDG_RUNTIME_DIR/glide`. The kernel lets only programs of the same user in, not even root. Any
+  program of that user can read them while they are offered, as it could read the clipboard, and a clipboard
+  manager that ignores the mark for secrets learns their names.
 - **What a clipboard history puts back.** What is copied on a locked computer isn't sent, also not after
   unlocking (PROTOCOL.md §5). If a clipboard manager there puts such an item on the clipboard again once
   the computer is unlocked, that is a new copy, and clipboard sync sends it.
@@ -161,7 +174,7 @@ model is in [design/AWAY.md](design/AWAY.md#threat-model)). Off until somebody s
   pairing over this path.
 - **The server is untrusted.** It can refuse, delay, or see what is listed under [What the server learns](design/AWAY.md#what-the-server-learns). It can't
   read, change or start a session, or use hosts to flood somebody else.
-- **What gets worse:** a stolen paired viewer can now reach the host from anywhere. *Remove* on the host ends that at once, and the host leaves a server that this viewer had given it.
+- **What gets worse:** a stolen paired viewer can now reach the host, and the files it may look through, from anywhere. *Remove* on the host ends that at once, and the host leaves a server that this viewer had given it.
 - **Handing the link over** (PROTOCOL.md §3.9). A paired viewer can give a host that has no server its own. The host then says so on its screen until
   somebody has seen it, with a button to turn it off, and no viewer can turn it on again. Turning it off ends every session that came this way. A host limited to Tailscale or to one address takes none from
   others. A host's link counts only for that host, so a compromised host can't send your viewers elsewhere for other
@@ -408,14 +421,44 @@ because the user approved something of Glide's.
   extensions running inside an ordinary Glide process still follow Windows' default search for what
   they load by name, which includes Glide's folder. Such a library would run with the user's own
   rights, which its author had already.
+- **Setting up administrator prompts and the lock screen** (not in any release yet,
+  [design](design/SECURE_DESKTOP.md)) runs `glide-secure.exe --setup` elevated, by its full path in
+  the machine's own Program Files folder. Only administrators can write there, so another program of
+  the user's can't replace it.
+  - **Residual: the prompt can be somebody else's.** Glide's programs aren't signed yet, so the prompt says
+    "Unknown publisher". Malware can show a prompt of its own that looks the same, just when the user clicks
+    *Set up…*, and whoever approves that one makes it an administrator. It may also be able to put its
+    own program behind Glide's request, through what Windows keeps for each user about starting
+    programs; that wasn't tested. It gains no more by that than with its own prompt. Signed
+    releases make the difference visible, for those who read the name.
 - **Always possible:** any program of the user's can show a UAC prompt of its own at any time. Read
   what the prompt names.
+
+## Game controllers, touch and pen
+
+They follow the same permission as keyboard and mouse: a view-only viewer sends none, and the host drops what comes
+anyway. A paired viewer that may control the host gains nothing by them that it couldn't do with the mouse.
+
+- **Linux: `/dev/uinput`.** Whoever can write to it can type and click as anybody at the computer, so only root
+  can at first, and Glide's package doesn't change that. The command in
+  [LINUX_HOST.md](LINUX_HOST.md#game-controllers-touch-and-pen) gives access to the person signed in at the screen.
+  **Residual:** all programs of that person get it, not only Glide, so one that runs in a sandbox with access to
+  devices, or that Wayland would keep from typing into other windows, can do that then. It is a choice, off by
+  default, and the guide says what it means.
+- **Another user at the screen.** A program keeps a device it has opened, even after the access was taken away. So
+  Glide asks before every write who is at the screen, and writes nothing for anybody else, or if that can't be told.
+  Between question and write there are microseconds in which the screen could change hands.
+- **Windows: ViGEmBus** is a kernel driver without a maintainer. Glide doesn't install it, so the risk is there only
+  where another program has brought it. Glide sends it fixed-size reports and takes back two motor strengths.
+- **The viewer's side.** Controllers are read only while a session wants them, and nothing is sent while the window
+  doesn't have the keyboard or the computer is locked. The host can only run a controller's motors, which stop after
+  2 seconds without a new message.
 
 ## Untrusted input, by side
 
 - **Host** (from any peer): handshake messages (≤ 1 KiB each), records (≤ 64 KiB until
   authenticated, ≤ 32 MiB after), input events (non-finite or absurd coordinates and wheel
-  deltas are dropped), clipboard (≤ 16 MiB, PNG header checked before decoding, ≤ 64 Mpx), file
+  deltas are dropped; at most 10 fingers, one pen and 16 controllers, whose messages have fixed sizes), clipboard (≤ 16 MiB, PNG header checked before decoding, ≤ 64 Mpx), file
   offers (names per §6.3, ≤ 8 GiB and 10 000 files by default, never overwriting, quarantined).
   With USB redirection: USB/IP replies (each matched to a pending request, IN data at
   most the request's length) and the descriptors a redirected device returns (device,

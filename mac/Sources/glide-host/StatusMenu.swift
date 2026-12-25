@@ -14,6 +14,8 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         /// Send files to the connected viewer; false if it can't take files.
         var sendFiles: ([URL]) -> Bool = { _ in false }
         var cancelFiles: () -> Void = {}
+        /// End a connection that is only for files.
+        var endFiles: (Int) -> Void = { _ in }
         /// Stream display `id` (0 = default) in the current session (PROTOCOL.md §3.5).
         var selectDisplay: (UInt32) -> Void = { _ in }
         /// The setup window (Setup.swift).
@@ -98,6 +100,9 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     private let virtualStatusItem = NSMenuItem()
     private let virtualKeepItem = NSMenuItem()
     // File transfer (§6)
+    /// Who has this Mac's files open without its screen: a line and a Disconnect for each.
+    private var visitorItems: [NSMenuItem] = []
+    private var shownVisitors: [FilesVisitor] = []
     private let sendFilesItem = NSMenuItem(title: "Send Files to Viewer…", action: #selector(sendFiles), keyEquivalent: "")
     private let fileProgressItem = NSMenuItem()
     private let cancelFilesItem = NSMenuItem(title: "Cancel File Transfer", action: #selector(cancelFiles), keyEquivalent: "")
@@ -270,7 +275,9 @@ final class StatusMenu: NSObject, NSMenuDelegate {
 
     func refresh(force: Bool = false) {
         let s = HostStatus.shared.snapshot
-        let phase = s.phase
+        // Somebody who only has the files open is connected as well.
+        let visited = s.viewer == nil && !s.paused && !s.filesOpen.isEmpty
+        let phase = visited ? .connected : s.phase
         if phase != lastIconPhase {
             lastIconPhase = phase
             statusItem?.button?.image = Self.icon(for: phase)
@@ -279,6 +286,8 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         if let u = s.viewer?.cloudUser {
             // Managed session: a persistent indicator of who is connected (ENTERPRISE.md §3.2).
             tip = "Glide — \(u.label) is connected"
+        } else if let v = s.filesOpen.first {
+            tip = "Glide — \(v.looks)" + (s.filesOpen.count > 1 ? ", and \(s.filesOpen.count - 1) more" : "")
         } else {
             tip = "Glide — \(Self.phaseTitle(phase))"
         }
@@ -380,6 +389,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         viewersItem.title = "Paired Viewers (\(s.pairedViewers.count))"
         rebuildViewers(s.pairedViewers, hostFingerprint: s.hostFingerprint)
 
+        rebuildVisitors(s.filesOpen)
         disconnectItem.isEnabled = s.viewer != nil
         disconnectItem.title = s.viewer?.cloudUser != nil ? "End Session" : "Disconnect Viewer"
         refreshFiles(s)
@@ -507,6 +517,28 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         let me = NSMenuItem(title: "This Mac's key: \(hostFingerprint ?? "?")", action: nil, keyEquivalent: "")
         me.isEnabled = false
         viewersMenu.addItem(me)
+    }
+
+    private func rebuildVisitors(_ now: [FilesVisitor]) {
+        guard now != shownVisitors else { return }
+        shownVisitors = now
+        for i in visitorItems { menu.removeItem(i) }
+        visitorItems = now.flatMap { v in
+            let who = NSMenuItem(title: v.looks, action: nil, keyEquivalent: "")
+            who.isEnabled = false
+            let end = NSMenuItem(title: "Disconnect “\(v.name)” from the Files", action: #selector(endFiles(_:)), keyEquivalent: "")
+            end.target = self
+            end.representedObject = v.id
+            return [who, end]
+        }
+        let at = menu.index(of: disconnectItem)
+        for (n, i) in visitorItems.enumerated() { menu.insertItem(i, at: at + n) }
+    }
+
+    @objc private func endFiles(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? Int else { return }
+        log("menu: disconnect a computer from the files")
+        actions.endFiles(id)
     }
 
     private func refreshFiles(_ s: HostStatus.Snapshot) {
