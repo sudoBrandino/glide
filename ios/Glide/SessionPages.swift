@@ -27,7 +27,10 @@ struct ScreenPage<Words: View, Buttons: View>: View {
                     VStack(alignment: .leading, spacing: 20) {
                         // Where the list and the session have it, too: a little above the middle.
                         let wide = min(g.size.width, g.size.height * 0.5 * shape)
-                        screen.frame(width: wide).frame(maxWidth: .infinity).padding(.top, max(g.size.height * 0.42 - wide / shape / 2, 24))
+                        // The largest text needs the room more than a wallpaper does.
+                        if picture != nil || !typeSize.isAccessibilitySize {
+                            screen.frame(width: wide).frame(maxWidth: .infinity).padding(.top, max(g.size.height * 0.42 - wide / shape / 2, 24))
+                        } else { Color.clear.frame(height: 8) }
                         words.padding(.horizontal, 24).frame(maxWidth: max(wide, 560), alignment: .leading).frame(maxWidth: .infinity)
                     }
                     .padding(.bottom, 24)
@@ -117,7 +120,7 @@ struct StatusPage: View {
             Spacer()
             action
         }
-        .sheet(isPresented: $showsHelp) { HelpSheet(title: "Still no answer?", lines: AppModel.shared.words.help(model.state, target: model.target)) }
+        .sheet(isPresented: $showsHelp) { HelpSheet(title: "Still no answer?", lines: AppModel.shared.words.help(model.state, target: model.target)).preferredColorScheme(model.state.hasStreamed ? .dark : nil) }
         .confirmationDialog("Pair with \(model.state.label) again?", isPresented: $asksToPairAgain, titleVisibility: .visible) {
             Button("Forget the Old Key and Pair", role: .destructive) { model.link.pairAnew() }
         } message: {
@@ -159,10 +162,15 @@ struct PairingPage: View {
         GeometryReader { g in
             let wide = g.size.width > g.size.height
             ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(words.title).font(.title2.weight(.bold)).fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.isHeader)
-                        .padding(.top, wide ? 20 : 44)
-                    Spacer(minLength: 16)
+                VStack(alignment: wide ? .center : .leading, spacing: 0) {
+                    // On a wide screen the question is right above the digits, on an upright phone at the top.
+                    if wide { Spacer(minLength: 8) }
+                    Text(words.title).font((g.size.height > 700 && g.size.width > 700 ? Font.largeTitle : .title2).weight(.bold)).multilineTextAlignment(wide ? .center : .leading)
+                        .fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.isHeader)
+                        // Larger, it would push the digits off the screen.
+                        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                        .padding(.top, wide ? 0 : 44)
+                    if !wide { Spacer(minLength: 16) }
                     // As large as the screen lets them be: they are read from an arm's length, next to the other screen.
                     let size = wide ? min(g.size.width / 4.6, g.size.height * 0.42) : min(g.size.width / 2.05, g.size.height * 0.27)
                     (wide ? AnyLayout(HStackLayout(spacing: size * 0.35)) : AnyLayout(VStackLayout(alignment: .leading, spacing: -size * 0.12))) {
@@ -213,6 +221,7 @@ struct HelpSheet: View {
     var title: String
     var lines: [(title: String, text: String)]
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         NavigationStack {
@@ -233,12 +242,14 @@ struct HelpSheet: View {
             .toolbar { ToolbarItem(placement: .topBarTrailing) { CloseButton { dismiss() } } }
         }
         .presentationDetents([.medium, .large])
+        // Not of glass: the words behind it would show through these.
+        .presentationBackground(scheme == .dark ? Color(white: 0.11) : .white)
     }
 }
 
 struct CloseButton: View {
     var act: () -> Void
-    var body: some View { Button(action: act) { Image(systemName: "xmark") }.accessibilityLabel("Close").accessibilityIdentifier("close") }
+    var body: some View { Button(action: act) { Image(systemName: "xmark") }.tint(Theme.ink).accessibilityLabel("Close").accessibilityIdentifier("close") }
 }
 
 /// What the fingers do, for the way of touching that is chosen now.

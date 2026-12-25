@@ -56,6 +56,8 @@ struct KeyRow: View {
             .padding(.horizontal, 6)
             .frame(width: g.size.width, height: KeyRow.height)
         }
+        // The system's keyboard ends below it, and behind it may be a white window.
+        .background(.thickMaterial)
         .foregroundStyle(Theme.ink)
         .frame(height: KeyRow.height)
         .dynamicTypeSize(...DynamicTypeSize.xLarge)

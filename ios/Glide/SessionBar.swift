@@ -23,9 +23,21 @@ struct SessionBar: View {
             }
         }
         .frame(width: size.width, height: size.height)
+        // Reckoned, not measured: while the bar shrinks into the handle, both are there, and one of them is scaled.
+        .background(GeometryReader { g in
+            let from = g.frame(in: .global).origin
+            Color.clear.onChange(of: area.offsetBy(dx: from.x, dy: from.y), initial: true) { _, r in model.controlFrame = r }
+        })
         .animation(still ? .easeOut(duration: 0.15) : .spring(duration: 0.32, bounce: 0.18), value: model.showsBar)
         .coordinateSpace(name: "bar")
         .environment(\.colorScheme, .dark)
+    }
+
+    /// What takes touches now, inside `size`.
+    private var area: CGRect {
+        let s = model.showsBar ? whole : EdgeHandle.touch
+        let c = model.showsBar ? middle : drag ?? place.center(EdgeHandle.touch, in: size)
+        return CGRect(x: c.x - s.width / 2, y: c.y - s.height / 2, width: s.width, height: s.height)
     }
 
     // MARK: The handle
@@ -40,7 +52,6 @@ struct SessionBar: View {
             .padding(place.isRight ? .trailing : .leading, 6)
             .frame(width: EdgeHandle.touch.width, height: EdgeHandle.touch.height, alignment: place.isRight ? .trailing : .leading)
             .contentShape(Rectangle())
-            .background(FrameReader { model.controlFrame = $0 })
             .onTapGesture { model.showsBar = true }
             .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .named("bar")).onChanged(dragged).onEnded(dropped))
             .position(drag ?? place.center(EdgeHandle.touch, in: size))
@@ -78,10 +89,11 @@ struct SessionBar: View {
     private var length: CGFloat { CGFloat(count) * Self.button + 8 + Self.button }
     private var count: Int { 2 + (model.offersPaste ? 1 : 0) + (model.offersDisplays ? 1 : 0) }
 
+    private var whole: CGSize { lies ? CGSize(width: length, height: Self.button) : CGSize(width: Self.button, height: length) }
+    private var middle: CGPoint { place.center(CGSize(width: whole.width + 2 * Self.margin, height: whole.height), in: size) }
+
     private var bar: some View {
-        let whole = lies ? CGSize(width: length, height: Self.button) : CGSize(width: Self.button, height: length)
-        let at = place.center(CGSize(width: whole.width + 2 * Self.margin, height: whole.height), in: size)
-        return (lies ? AnyLayout(HStackLayout(spacing: 8)) : AnyLayout(VStackLayout(spacing: 8))) {
+        (lies ? AnyLayout(HStackLayout(spacing: 8)) : AnyLayout(VStackLayout(spacing: 8))) {
             (lies ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))) {
                 BarButton(title: "Keyboard", symbol: "keyboard", isRight: place.isRight, side: Self.button) {
                     model.showsBar = false
@@ -97,8 +109,7 @@ struct SessionBar: View {
                 .accessibilityIdentifier("disconnect")
         }
         .foregroundStyle(.white)
-        .background(FrameReader { model.controlFrame = $0 })
-        .position(at)
+        .position(middle)
         .accessibilityAction(.escape) { model.showsBar = false }
     }
 
@@ -114,10 +125,11 @@ struct SessionBar: View {
     }
 }
 
-private struct BarBack<S: InsettableShape>: View {
+/// Under everything that lies on the picture: white words can be read on it, also over a white window.
+struct BarBack<S: InsettableShape>: View {
     var shape: S
     var body: some View {
-        shape.fill(.ultraThinMaterial).overlay(shape.fill(.black.opacity(0.45))).overlay(shape.strokeBorder(.white.opacity(0.16), lineWidth: 1))
+        shape.fill(.ultraThinMaterial).overlay(shape.fill(.black.opacity(0.55))).overlay(shape.strokeBorder(.white.opacity(0.16), lineWidth: 1))
     }
 }
 

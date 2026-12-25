@@ -57,7 +57,7 @@ struct SessionOverlay: View {
     }
 }
 
-private struct Dark: ViewModifier {
+struct Dark: ViewModifier {
     var isOn: Bool
     @Environment(\.colorScheme) private var scheme
     func body(content: Content) -> some View { content.environment(\.colorScheme, isOn ? .dark : scheme) }
@@ -76,7 +76,7 @@ private struct Toast: View {
         .foregroundStyle(.white)
         .padding(.horizontal, 16)
         .padding(.vertical, 11)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .background(BarBack(shape: RoundedRectangle(cornerRadius: 20, style: .continuous)))
         .frame(maxWidth: 480)
         .transition(.opacity.combined(with: .move(edge: .top)))
         .allowsHitTesting(false)
@@ -101,7 +101,7 @@ private struct UnlockBar: View {
         .font(.subheadline.weight(.medium))
         .foregroundStyle(.white)
         .padding(.leading, 16).padding([.trailing, .vertical], 8)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 30, style: .continuous))
+        .background(BarBack(shape: RoundedRectangle(cornerRadius: 30, style: .continuous)))
         .background(FrameReader { model.unlockFrame = $0 })
         .frame(maxWidth: 480)
         .transition(.opacity)
@@ -134,7 +134,7 @@ private struct HintStrip: View {
                 .font(.subheadline)
                 .padding(.horizontal, 8)
             }
-            .background(.ultraThinMaterial)
+            .background(BarBack(shape: Rectangle()))
             .background(FrameReader { model.hintFrame = $0 })
         }
         .foregroundStyle(.white)
@@ -151,7 +151,7 @@ private struct StatsView: View {
             .font(.caption.monospaced())
             .foregroundStyle(.white)
             .padding(10)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(BarBack(shape: RoundedRectangle(cornerRadius: 10, style: .continuous)))
             .frame(maxWidth: .infinity, alignment: .leading)
             .allowsHitTesting(false)
     }
