@@ -122,8 +122,10 @@ function Start-There([string[]]$Do) {
         # Its process, or None if it is over already.
         $found = @{ P = $null }
         $started = Wait-For {
+            # The file first: one that starts between the two looks would seem to be over.
+            $wrote = (Test-Path $out) -and (Get-Item $out).Length
             $found.P = Get-Process secure-probe -ErrorAction SilentlyContinue | Where-Object { Get-CimInstance Win32_Process -Filter "ProcessId=$($_.Id)" | Where-Object CommandLine -match $task } | Select-Object -First 1
-            $found.P -or ((Test-Path $out) -and (Get-Item $out).Length)
+            $found.P -or $wrote
         } 8
         $result = '0x{0:x}' -f (Get-ScheduledTaskInfo $task).LastTaskResult
         # One that is still to come doesn't start any more then.
