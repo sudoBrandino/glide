@@ -6,3 +6,4 @@
   behind a *»* button.
 - Mac: every computer in the list has the same plain display as its symbol. Windows PCs had an old monitor with a sad face.
 - Mac: in *Settings*, the choice for the virtual display is no longer cut off. What it does is explained under it.
+- Mac: *This Mac's key* says that it is shown when sharing is on, instead of "?".

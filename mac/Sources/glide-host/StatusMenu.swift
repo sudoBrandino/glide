@@ -522,7 +522,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             viewersMenu.addItem(item)
         }
         viewersMenu.addItem(.separator())
-        let me = NSMenuItem(title: "This Mac's key: \(hostFingerprint ?? "?")", action: nil, keyEquivalent: "")
+        let me = NSMenuItem(title: hostFingerprint.map { "This Mac's key: \($0)" } ?? "This Mac's key is shown when sharing is on", action: nil, keyEquivalent: "")
         me.isEnabled = false
         viewersMenu.addItem(me)
     }
