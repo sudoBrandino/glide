@@ -571,13 +571,18 @@ empty room. No setting. The privileged side does this, not the ordinary Glide:
 - *Idea for later:* leave out the lock when somebody at the PC has clearly unlocked it themselves: the Mac's last key,
   click or wish for the sign-in field is some minutes old, none of its letters are in the field, and the helper has
   seen several separate key presses at the PC since.
-- The note is a value under the service's own registry entry, in a key that Windows forgets when the PC restarts.
-  Only administrators and SYSTEM can write there. Beside it the service keeps where letters that a Mac typed can
+- The note is a value in `HKLM\SOFTWARE\Glide Secure\Again`, a key that Windows forgets when the PC restarts.
+  Only administrators and SYSTEM can write there. It isn't under the service's own registry entry, because an update
+  removes that and makes it anew. Beside it the service keeps where letters that a Mac typed can
   still be in a field ([Special cases](#special-cases)), before the helper gets the first one. If saving fails, it
   tries again every second.
 - It counts as ended when there was no sign of life for 30 seconds, whatever the reason: the Mac
   disconnected, or Glide was closed, ended or crashed. Only an answer to a recent challenge counts, so a
   program on the PC can neither fake signs of life nor save them up.
+- **When the service stops**, it locks at once what a Mac had unlocked, also if that Mac is still connected: after a
+  removal nobody would do it any more. It tries for up to 4 seconds, from the second try on also with disconnecting the
+  session. If the Mac had sent something off that Windows hasn't answered yet, it waits that long too. A stop doesn't
+  wait longer: a server that takes minutes to check a password can still unlock the PC after a removal.
 - The service starts `LockWorkStation` in that session with the user's own rights, so nothing of ours
   runs as SYSTEM on the normal desktop. Then it asks Windows whether the session is locked. A program
   of the user could have interfered. If three tries fail, see
@@ -597,17 +602,24 @@ file is ours or was swapped a moment before. For a firewall rule that is a known
 SYSTEM service it is too much. Someone who downloads the MSI themselves can check it first
 ([CODE_SIGNING.md](../CODE_SIGNING.md)). Once releases are signed, a one-click setup can come back.
 
-- The MSI uses Windows Installer's own service tables and no custom actions for this part. An update
-  keeps the services enabled if they were, the way the MSI already keeps its other choices.
+- The MSI uses Windows Installer's own service tables and no custom actions for this part
+  (`packaging/windows/wix/SecureScreens.wxs`, only with `build-msi.ps1 -SecureScreens`). An update
+  keeps the services enabled if they were, and starts them. How a service starts can't depend on a property there, so two
+  components hold the same program, and which one is installed depends on how the services started before.
+- An update doesn't wait until the services run: a damaged list, for example, must not keep Glide from being updated.
 - **Updates** come only with a new MSI. The services never download or replace anything. The MSI
   already refuses to go back to an older version.
-- Agent and service compare versions. If they don't fit, the feature is off and *This computer* says
-  why (R6).
+- **Two versions.** Glide in the user's own folder can update itself, the services only come with the MSI. So one can be
+  older than the other. What counts is the version of the language that agent and broker speak (`pipe_a::VERSION`), not
+  Glide's release number: most updates don't change it. If the two don't fit, the broker names its own version and passes
+  nothing on. The feature is off then, and *This computer* says which of the two is the old one and what to do; computers
+  that are allowed stay allowed. The Mac says it too. The head of a message, the version at its start and this one answer
+  stay the same in every version.
 - **Fixed folder.** `glide-secure.exe` always goes to `%ProgramFiles%\Glide Secure`, also if the
   administrator chose another folder for Glide (`INSTALLFOLDER`). A folder of their choice could be one
   that users can write to.
 - **Removal and upgrade only.** Once Glide is installed, the MSI allows only removing it and upgrading to
-  another version. Tested as a standard user.
+  another version. Repairing it and changing its features are refused, for administrators too.
 - **Key and list** are two files in `%ProgramFiles%\Glide Secure\Data`. The service creates both, with
   SYSTEM as owner: an owner can always change who has access, so it must never be the user who ran
   set-up. The folder has its own access list and inherits nothing: SYSTEM and administrators full
@@ -1104,16 +1116,16 @@ stays behind the build switch that keeps the feature out of releases.
 Left for the later parts by the security review of 2.3:
 - **2.5:** a Mac that gets no picture because somebody may be typing at the PC, or because the field isn't clean yet,
   has to say so. Now it only looks as if nothing happened.
-- **2.6:** an upgrade that deletes the service's registry entry deletes the notes under it: a PC that was unlocked from
-  away would stay open, and letters in a field would be forgotten. Either the notes go to a key of their own that
-  only administrators and SYSTEM can write, or the old version locks before it is removed.
-- **2.6:** the installer gives the event log a larger maximum size. With Windows' own, somebody with an allowed Mac can
-  push old lines out by connecting again and again.
-- **2.6:** who may read the event log must not depend on the order in which the installer writes the registry. If Windows
+- **2.6 (done):** an upgrade that deletes the service's registry entry deletes the notes under it: a PC that was unlocked
+  from away would stay open, and letters in a field would be forgotten. Now the notes have a key of their own, and the
+  service also locks before it stops.
+- **2.6 (done):** the event log holds 16 MB. With Windows' own maximum, somebody with an allowed Mac can push old lines out
+  by connecting again and again.
+- **2.6 (done):** who may read the event log must not depend on the order in which the installer writes the registry. If Windows
   notices a new log before the rule (`CustomSD`) is there, it never uses the rule, and every user can read who was there
   and when (measured on Server 2022: 0.3 s too late was enough every time). So the service sets the rule of the log
   directly each time it starts, as `wevtutil sl` does (this worked 80 times out of 80), and writes nothing there if that
-  fails. It doesn't rely on what Windows says the rule is: that may be the one in the registry, not the one in use. The
+  fails. The common log says so then. It doesn't rely on what Windows says the rule is: that may be the one in the registry, not the one in use. The
   test reads the log as a user who isn't an administrator.
 - **2.7:** the helper remembers letters in one program only. Half a password at a prompt is forgotten when the PC is
   locked in between, and the clock of that lock screen must not count as "the field has gone" for it.
