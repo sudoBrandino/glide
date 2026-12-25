@@ -811,7 +811,8 @@ Glide.
   that when nothing has been pressed for 2 seconds. If another key comes by then, somebody is typing a password there,
   and the minute counts. Input from before a prompt came up can't be in its field. On the lock screen that is cleared
   too: Windows says when the program began by the PC's clock, and after that was set back, the lock screen looks newer
-  than it is. *Known limit:* a prompt looks newer then as well, and there it isn't cleared.
+  than it is. *Known limit:* a prompt looks newer then as well, and there it isn't cleared. The helper asks for that once
+  for each program: if the clock is put right during those 2 seconds, nobody waits a minute because of it.
 
   A viewer's Enter doesn't say that letters typed at the PC are gone: whoever typed them can have moved on to the eye,
   and Enter then only shows them. So the next viewer doesn't wait, but the field is cleared for it. If Windows doesn't

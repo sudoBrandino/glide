@@ -161,6 +161,9 @@ pub struct Hands {
     theirs: Option<Option<Process>>,
     /// The last input from before this helper looked. The first program in front tells whether that can be in a field.
     before: Option<Tick>,
+    /// When the program in front began, by the first look at it. Each look reckons it from the PC's clock, and that can be
+    /// put right in between.
+    began: Option<(Process, Tick)>,
     /// The normal desktop had the input then, and since that nobody has typed: Windows makes the field anew.
     gone: Option<Tick>,
     /// The last input: on the helper's clock, and as Windows writes the time a process began.
@@ -308,8 +311,9 @@ impl Hands {
         if self.left_over && now.program.is_some() {
             (self.typed, self.moved, self.left_over, self.emptied) = (now.program, true, false, false);
         }
-        if let (Some(last), Some(_)) = (self.before, now.program) {
-            let at_first = last <= now.began.saturating_add(COMES_UP) && (now.lock || last >= now.began);
+        if let (Some(last), Some(program)) = (self.before, now.program) {
+            let (_, began) = *self.began.insert(self.began.filter(|b| b.0 == program).unwrap_or((program, now.began)));
+            let at_first = last <= began.saturating_add(COMES_UP) && (now.lock || last >= began);
             if at_first && now.at.saturating_sub(last) < NEXT_KEY {
                 // If they press another key by then, they are typing a password, and it waits for them.
                 if self.typed == now.program {
@@ -319,9 +323,9 @@ impl Hands {
                 return self.caps_back(now);
             }
             self.before = None;
-            if last > now.began.saturating_add(COMES_UP) {
+            if last > began.saturating_add(COMES_UP) {
                 self.pressed_here(last, now.program);
-            } else if now.lock || last >= now.began {
+            } else if now.lock || last >= began {
                 // Not worth a minute, but what is there goes before the first picture. On the lock screen always: after
                 // the PC's clock was set back it looks newer than it is. Not with Escape, which can bring its clock back:
                 // this comes for nearly everyone who locks the PC and goes to the Mac.
@@ -1000,6 +1004,18 @@ mod tests {
                 assert_eq!((h.clear(&at(t), |_| false), h.more_to_clear()), (vec![], true), "it is one");
             }
             assert_ne!(h.clear(&at(T + 2650 + THEIRS), |_| false), []);
+        }
+        // The PC's clock is put right while it waits for their next key. The lock screen is as old as before.
+        for (last, began, later, waits) in [(T + 2500, T, T - 60_000, false), (T + 5000, T, T + 60_000, true), (T + 2500, T, T + 60_000, false)] {
+            let mut h = start(last);
+            let at = |t, began| Now { began, ..at(t) };
+            assert_eq!(h.clear(&at(last + 100, began), |_| false), []);
+            assert_eq!(h.clear(&at(last + NEXT_KEY, later), |_| false).is_empty(), waits, "{began} {later}");
+            // That was about this lock screen, and says nothing about the next one.
+            let mut h = start(last);
+            assert_eq!(h.clear(&at(last + 100, began), |_| false), []);
+            let next = Now { program: Some((72, 1)), ..at(last + NEXT_KEY, last - COMES_UP - 1) };
+            assert_eq!(h.clear(&next, |_| false), [], "it is older, so somebody types there");
         }
         // They go on.
         let mut h = start(T + 5000);

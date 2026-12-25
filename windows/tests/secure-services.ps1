@@ -1423,10 +1423,23 @@ try {
     Start-Sleep 2
     Type-AtThePc 'wwwwwwwwwwww'
     Remove-Item "$work\pics\*.h264" -Force -ErrorAction SilentlyContinue
+    # Windows puts its clock right again within seconds, from the network or from the machine that it runs on. The helper
+    # must have seen the wrong one, so not meanwhile.
+    $right = @(Get-Service w32time, vmictimesync -ErrorAction SilentlyContinue | Where-Object Status -eq 'Running')
+    $right | Stop-Service -Force -ErrorAction SilentlyContinue  # the check below says if that wasn't enough
     $since = [Diagnostics.Stopwatch]::StartNew()
-    Set-Date (Get-Date).AddMinutes(-2) | Out-Null
+    $real = Get-Date
+    Set-Date $real.AddMinutes(-2) | Out-Null
     $v = Start-Probe admin 'viewer', '1', '60', "$work\pics"
-    try { $good = Wait-For { (& $shown) -and (Peek-Probe $v) -match 'frame' } 30 } finally { Set-Date (Get-Date).AddMinutes(2) | Out-Null }
+    try {
+        $good = Wait-For { (& $shown) -and (Peek-Probe $v) -match 'frame' } 30
+        $off = ($real + $since.Elapsed - (Get-Date)).TotalSeconds
+    } finally {
+        Set-Date ($real + $since.Elapsed) | Out-Null
+        $right | Start-Service
+    }
+    $by = Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-General'; Id = 1 } -MaxEvents 4 -ErrorAction SilentlyContinue | ForEach-Object Message
+    Check 'nothing else set the clock meanwhile' ([Math]::Abs($off - 120) -lt 5) "it is $off s behind, not 120. $by"
     Check 'letters from the first moments of the lock screen make nobody wait' $good "$([int]$since.Elapsed.TotalSeconds) s: $(Peek-Probe $v)"
     Start-Sleep 2
     $r = Compare-Picture $empty "$work\pics" 1
