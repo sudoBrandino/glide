@@ -63,7 +63,7 @@ jobs:
         id: areas
         env:
           EVENT: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           # The same areas as `tools/pr-map.sh --areas`, asked with pathspecs
           # instead of parsed file names: git's quoting of non-ASCII names
@@ -76,12 +76,19 @@ jobs:
           secure_on='["windows-latest", "windows-2022"]'
           diff_rc() {
             local rc=0
-            git diff --quiet "$BASE_SHA...HEAD" -- "$@" || rc=$?
+            git diff --quiet "$base" HEAD -- "$@" || rc=$?
             echo "$rc"
           }
           if [ "$EVENT" = pull_request ]; then
-            if [ -z "$BASE_SHA" ]; then
-              echo "::warning::no pull request base commit; running every job"
+            # What is checked out is GitHub's merge of the pull request into its base branch as that is
+            # now, so its first parent is what to compare with. The event's `base.sha` can be older, and
+            # then what others merged since counts as this pull request's.
+            base=
+            read -r _ first second more < <(git rev-list --parents -n 1 HEAD) || true
+            if [ -n "$HEAD_SHA" ] && [ "${second:-}" = "$HEAD_SHA" ] && [ -z "${more:-}" ]; then base="$first"; fi
+            echo "base=$base" >> "$GITHUB_OUTPUT"
+            if [ -z "$base" ]; then
+              echo "::warning::HEAD isn't the merge of this pull request; running every job"
             else
               # Markdown other than CHANGELOG.md (which the version check
               # reads), brand/, site/, the issue and discussion forms and ios/
@@ -119,8 +126,8 @@ jobs:
       - name: Review map
         if: github.event_name == 'pull_request'
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: tools/pr-map.sh "$BASE_SHA" >> "$GITHUB_STEP_SUMMARY" || echo "::warning::tools/pr-map.sh failed"
+          BASE: ${{ steps.areas.outputs.base }}
+        run: tools/pr-map.sh "$BASE" >> "$GITHUB_STEP_SUMMARY" || echo "::warning::tools/pr-map.sh failed"
 
   # Reference crypto vectors: the Python generator must reproduce the committed file exactly.
   vectors:
