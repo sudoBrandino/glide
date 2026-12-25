@@ -175,6 +175,9 @@ final class PictureView: UIView {
         quietly { pointer.contents = image.cgImage }
     }
 
+    /// `place` moves the picture there instead of putting it there.
+    var glides = false
+
     /// `rect`: the picture. `at`: the pointer in it, 0...1; nil = don't draw one.
     func place(_ rect: CGRect, content: CGSize, ring aims: Bool, pointer at: CGPoint?) {
         // It comes at once and fades away.
@@ -186,7 +189,19 @@ final class PictureView: UIView {
             CATransaction.commit()
         }
         quietly {
-            if picture.layer.frame != rect { picture.layer.frame = rect }
+            if picture.layer.frame != rect {
+                if glides {
+                    let from = picture.layer.presentation() ?? picture.layer
+                    let move = CASpringAnimation(perceptualDuration: 0.3, bounce: 0), size = CASpringAnimation(perceptualDuration: 0.3, bounce: 0)
+                    (move.keyPath, move.fromValue) = ("position", from.position)
+                    (size.keyPath, size.fromValue) = ("bounds", from.bounds)
+                    for a in [move, size] {
+                        a.duration = a.settlingDuration
+                        picture.layer.add(a, forKey: a.keyPath)
+                    }
+                }
+                picture.layer.frame = rect
+            }
             guard let at, shapeVisible, content.width > 0 else { pointer.isHidden = true; return }
             // As large as on the other screen, but never too small to find.
             let k = max(rect.width / content.width, isStandard ? 0.75 : 22 / max(pixels.height, 1))

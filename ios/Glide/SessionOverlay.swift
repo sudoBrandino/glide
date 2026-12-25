@@ -34,6 +34,7 @@ struct SessionOverlay: View {
         }
         .animation(.easeOut(duration: 0.2), value: model.state.phase)
         .animation(.easeOut(duration: 0.18), value: model.notice)
+        .animation(.easeOut(duration: 0.12), value: model.isLeaving)
         .sheet(isPresented: Binding(get: { model.showsHelp }, set: { if !$0 { model.showsHelp = false } })) { GestureSheet(mode: model.mode) }
     }
 
@@ -44,7 +45,7 @@ struct SessionOverlay: View {
             if let text = model.state.screenWords {
                 if model.offersUnlock { UnlockBar(model: model, text: text) } else { Toast(text: text, symbol: "lock") }
             }
-            if let text = model.notice { Toast(text: text) }
+            if model.isLeaving { Toast(text: "Let go to leave") } else if let text = model.notice { Toast(text: text) }
             if model.isBusyCopying { Toast(text: "Copying…") }
             Spacer(minLength: 0)
             if model.showsStats, let s = model.stats { StatsView(stats: s) }

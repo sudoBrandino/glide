@@ -38,6 +38,31 @@ public final class SessionControls {
     public var onLatch: () -> Void = {}
     public var onKeyboard: () -> Void = {}
     public var onHold: () -> Void = {}
+    /// `leaving` got ready, or not ready any more.
+    public var onLeaveReady: (Bool) -> Void = { _ in }
+    /// The fingers let go of a picture that didn't leave: it goes back to its place.
+    public var onStay: () -> Void = {}
+    /// The fingers let go of a picture that was ready to leave.
+    public var onLeave: () -> Void = {}
+
+    /// A picture that was already whole is pinched smaller: it follows the fingers.
+    public struct Leaving: Equatable, Sendable {
+        /// Where the picture is meanwhile.
+        public fileprivate(set) var rect: CGRect
+        /// How far the fingers are together, 1 = as they began.
+        public fileprivate(set) var scale: CGFloat = 1
+        /// Letting go now leaves.
+        public fileprivate(set) var isReady = false
+
+        /// Ready below the first, not any more above the second: a finger that trembles doesn't switch it to and fro.
+        static let ready: CGFloat = 0.6, notReady: CGFloat = 0.7
+        /// The picture doesn't get smaller than this.
+        static let least: CGFloat = 0.35
+    }
+    public private(set) var leaving: Leaving?
+    /// The picture was whole when this pinch began, and wasn't zoomed in since.
+    private var mayLeave = false
+    private var hasLeft = false
 
     private enum Rolling { case scroll(Fling), pan(Fling) }
     private var rolling: Rolling?
@@ -57,6 +82,7 @@ public final class SessionControls {
     public var mode: TouchMode { touch.mode }
     public func setMode(_ m: TouchMode) {
         perform(touch.cancel())
+        stay()
         touch.mode = m
         pointerIsUnderFinger = m == .direct
         isAiming = false
@@ -90,7 +116,6 @@ public final class SessionControls {
         onLayout()
     }
     public func toggleZoom() { change { $0.toggleZoom(at: mode != .direct ? $0.point(pointer.position) : CGPoint(x: $0.bounds.midX, y: $0.bounds.midY)) } }
-    public func zoom(by k: CGFloat, at p: CGPoint) { change { $0.zoom(by: k, at: p) } }
 
     private func change(_ body: (inout Viewport) -> Void) {
         let old = viewport
@@ -102,9 +127,64 @@ public final class SessionControls {
     // MARK: Touches
 
     public func began(_ t: [TouchEngine.Touch], _ now: TimeInterval) { perform(touch.began(t, now)); aim(now) }
-    public func moved(_ t: [TouchEngine.Touch], _ now: TimeInterval) { perform(touch.moved(t, now)); aim(now) }
-    public func ended(_ ids: [Int], _ now: TimeInterval) { perform(touch.ended(ids, now)); aim(now) }
-    public func cancelled() { perform(touch.cancel()); rolling = nil; aim(0) }
+    public func moved(_ t: [TouchEngine.Touch], _ now: TimeInterval) {
+        let was = touch.isPinching, actions = touch.moved(t, now)
+        if touch.isPinching, !was { pinchBegan() }
+        perform(actions)
+        aim(now)
+    }
+    public func ended(_ ids: [Int], _ now: TimeInterval) {
+        let was = touch.isPinching
+        perform(touch.ended(ids, now))
+        aim(now)
+        if was, !touch.isPinching { pinchEnded() }
+    }
+    public func cancelled() { perform(touch.cancel()); rolling = nil; aim(0); stay() }
+
+    // MARK: Pinching: zoom, and leaving
+
+    public func pinchBegan() { mayLeave = !isRemote && !viewport.isZoomed }
+
+    /// `p`: between the fingers. In trackpad mode the picture grows around the pointer instead.
+    public func pinch(by k: CGFloat, at p: CGPoint) {
+        guard !isRemote, k.isFinite, k > 0 else { return }
+        guard mayLeave, leaving != nil || k < 1 && !viewport.isZoomed else {
+            change { $0.zoom(by: k, at: mode == .trackpad ? $0.point(pointer.position) : p) }
+            // A trembling finger doesn't count as zooming in.
+            if viewport.zoom > 1.05 { mayLeave = false }
+            return
+        }
+        var l = leaving ?? Leaving(rect: viewport.rect)
+        let before = max(l.scale, Leaving.least)
+        l.scale = min(l.scale * k, 1)
+        let step = max(l.scale, Leaving.least) / before, was = l.isReady
+        l.rect = CGRect(x: p.x + (l.rect.minX - p.x) * step, y: p.y + (l.rect.minY - p.y) * step, width: l.rect.width * step, height: l.rect.height * step)
+        l.isReady = l.scale < (was ? Leaving.notReady : Leaving.ready)
+        leaving = l
+        onLayout()
+        if l.isReady != was { onLeaveReady(l.isReady) }
+        // Whole again: from here the same fingers zoom in.
+        if l.scale >= 1 {
+            stay()
+            mayLeave = true
+        }
+    }
+
+    public func pinchEnded() {
+        guard !hasLeft, let l = leaving, l.isReady else { return stay() }
+        // The picture stays where the fingers left it, while the screen closes.
+        (mayLeave, hasLeft) = (false, true)
+        onLeave()
+    }
+
+    /// The pinch is over, or the system took the fingers.
+    public func stay() {
+        mayLeave = false
+        guard let l = leaving, !hasLeft else { return }
+        leaving = nil
+        if l.isReady { onLeaveReady(false) }
+        onStay()
+    }
 
     /// The pointer has a ring: a tap now clicks there, not under the finger (`TouchMode.pointer`).
     public private(set) var isAiming = false
@@ -159,10 +239,12 @@ public final class SessionControls {
                 send(.button(b, down: down))
                 if !down { keyUsed() }
             case let .scroll(dx, dy): send(.scroll(dx: Double(dx), dy: Double(dy), precise: true))
-            case let .pan(dx, dy): if !isRemote { change { $0.pan(dx: dx, dy: dy) } }
-            case let .zoom(k, at):
-                guard !isRemote else { break }
-                change { $0.zoom(by: k, at: mode == .trackpad ? $0.point(pointer.position) : at) }
+            case let .pan(dx, dy):
+                if leaving != nil {
+                    leaving!.rect = leaving!.rect.offsetBy(dx: dx, dy: dy)
+                    onLayout()
+                } else if !isRemote { change { $0.pan(dx: dx, dy: dy) } }
+            case let .zoom(k, at): pinch(by: k, at: at)
             case let .flingScroll(vx, vy): roll(.scroll(Fling(vx: vx, vy: vy)))
             case let .flingPan(vx, vy): roll(.pan(Fling(vx: vx, vy: vy)))
             case .stopFling: rolling = nil
@@ -266,6 +348,7 @@ public final class SessionControls {
         rolling = nil
         _ = touch.cancel()
         aim(0)
+        stay()
         hardwareKeys = [:]
         held = nil
         mouseButtons = 0

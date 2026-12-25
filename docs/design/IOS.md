@@ -121,6 +121,7 @@ clicks under the finger, and one moving finger moves the pointer. *Use as a trac
 | Two fingers: tap | right-click | right-click | right-click |
 | Two fingers: move | scroll, with momentum | scroll, with momentum | scroll, with momentum |
 | Two fingers: pinch | zoom at the fingers | zoom at the fingers | zoom at the pointer |
+| Two fingers: pinch the whole picture small | leave | leave | leave |
 | Three fingers: tap | show or hide the keyboard | show or hide the keyboard | show or hide the keyboard |
 
 - While a tap clicks at the pointer on an iPhone, the pointer has a ring.
@@ -129,6 +130,9 @@ clicks under the finger, and one moving finger moves the pointer. *Use as a trac
   fingers moves the picture.
 - With direct touch a tap clicks at once. In trackpad mode the button stays down for 0.16 seconds, so
   a second touch can turn it into a drag.
+- **Pinching leaves only when the picture was whole as the fingers came down.** It gets smaller with the fingers. At
+  six tenths a tap can be felt and *Let go to leave* appears; back above seven tenths it doesn't leave any more. From a
+  zoomed picture it takes a second pinch, so zooming out never ends a session.
 - In trackpad mode the zoomed picture follows the pointer.
 - **An upright iPhone starts zoomed in,** because the whole desktop would be a strip with unreadable text: the
   picture fills the height, shows at least three tenths of its width, and starts at the other computer's

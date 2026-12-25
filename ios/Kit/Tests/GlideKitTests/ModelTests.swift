@@ -249,6 +249,80 @@ final class ViewportTests: XCTestCase {
         }
     }
 
+    /// Two fingers around the middle of the screen, this far apart, one step after the other.
+    private func pinch(_ c: SessionControls, _ apart: [CGFloat], lift: Bool = true) {
+        func at(_ d: CGFloat) -> [TouchEngine.Touch] { [.init(id: 1, point: CGPoint(x: 400 - d / 2, y: 200)), .init(id: 2, point: CGPoint(x: 400 + d / 2, y: 200))] }
+        c.began(at(apart[0]), 1)
+        for (i, d) in apart.dropFirst().enumerated() { c.moved(at(d), 1.1 + Double(i) / 60) }
+        if lift { c.ended([1, 2], 3) }
+    }
+
+    private func whole(_ mode: TouchMode) -> (SessionControls, () -> [String]) {
+        let c = SessionControls(mode: mode)
+        c.setContent(CGSize(width: 1600, height: 800))
+        c.setBounds(CGRect(x: 0, y: 0, width: 800, height: 400))
+        var said: [String] = []
+        c.onLeave = { said.append("leave") }
+        c.onStay = { said.append("stay") }
+        c.onLeaveReady = { said.append($0 ? "ready" : "not ready") }
+        c.send = { said.append("sent \($0)") }
+        return (c, { said })
+    }
+
+    func testPinchingTheWholePictureSmallLeaves() {
+        for mode in TouchMode.allCases {
+            let (c, said) = whole(mode)
+            pinch(c, [400, 380, 300, 200], lift: false)
+            XCTAssertEqual(c.leaving?.rect.width ?? 0, 400, accuracy: 0.01, "it is as small as the fingers make it")
+            XCTAssertEqual(c.leaving?.rect.midX ?? 0, 400, accuracy: 0.01)
+            XCTAssertFalse(c.viewport.isZoomed)
+            XCTAssertEqual(said(), ["ready"], "nothing goes to the other computer")
+            c.ended([2], 3)
+            XCTAssertEqual(said(), ["ready", "leave"])
+            c.ended([1], 3.1)
+            c.releaseAll()
+            XCTAssertNotNil(c.leaving, "it stays small while the screen closes")
+            XCTAssertEqual(said().filter { !$0.hasPrefix("sent") }, ["ready", "leave"], "once")
+        }
+    }
+
+    func testGoingBackBeforeLettingGoStays() {
+        let (c, said) = whole(.pointer)
+        pinch(c, [400, 380, 200, 270, 300])
+        XCTAssertEqual(said(), ["ready", "not ready", "stay"])
+        XCTAssertNil(c.leaving)
+
+        let (little, heard) = whole(.pointer)
+        pinch(little, [400, 380, 300])
+        XCTAssertEqual(heard(), ["stay"], "not small enough")
+
+        let (cut, seen) = whole(.pointer)
+        pinch(cut, [400, 380, 200], lift: false)
+        cut.cancelled()
+        XCTAssertEqual(seen(), ["ready", "not ready", "stay"], "the system took the fingers")
+    }
+
+    func testAZoomedPictureOnlyGetsWhole() {
+        let (c, said) = whole(.direct)
+        c.toggleZoom()
+        XCTAssertTrue(c.viewport.isZoomed)
+        pinch(c, [600, 500, 60])
+        XCTAssertFalse(c.viewport.isZoomed)
+        XCTAssertEqual(said(), [], "whole now, but still here")
+        pinch(c, [600, 580, 60])
+        XCTAssertEqual(said(), ["ready", "leave"], "the next pinch leaves")
+
+        let (both, heard) = whole(.direct)
+        pinch(both, [200, 300, 400, 200, 40])
+        XCTAssertEqual(heard(), [], "zoomed in and out again with the same fingers")
+        XCTAssertFalse(both.viewport.isZoomed)
+
+        let (far, seen) = whole(.trackpad)
+        far.isRemote = true
+        pinch(far, [400, 380, 100])
+        XCTAssertEqual(seen(), [], "the picture is on a monitor")
+    }
+
     func testStartsAtTheOtherPointer() {
         let c = SessionControls(mode: .trackpad), screen = CGRect(x: 0, y: 62, width: 402, height: 778)
         c.setContent(CGSize(width: 2560, height: 1600))

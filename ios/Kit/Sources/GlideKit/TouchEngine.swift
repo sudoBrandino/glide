@@ -117,6 +117,8 @@ public struct TouchEngine: Sendable {
         }
     }
 
+    public var isPinching: Bool { if case .pinching = state { true } else { false } }
+
     public mutating func tick(_ now: TimeInterval) -> [TouchAction] {
         switch state {
         case let .one(id, start, at, false) where now >= at + Self.holdTime:

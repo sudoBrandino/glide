@@ -31,6 +31,8 @@ final class SessionModel: ObservableObject {
     @Published var showsKeyboard = false { didSet { if showsKeyboard { showsBar = false } } }
     /// The last picture of a session that is interrupted.
     @Published private(set) var still: UIImage?
+    /// The picture is pinched so small that letting go leaves.
+    @Published private(set) var isLeaving = false
     /// What the fingers do.
     @Published var showsHelp = false { didSet { if showsHelp, !oldValue { controls.releaseAll() } } }
     /// The mouse belongs to the other computer (iPad).
@@ -89,6 +91,12 @@ final class SessionModel: ObservableObject {
         controls.onLayout = { [weak self] in self?.laidOut() }
         controls.onLatch = { [weak self] in if let self { self.latch = self.controls.latch } }
         controls.onKeyboard = { [weak self] in self?.showsKeyboard.toggle() }
+        controls.onLeaveReady = { [weak self] on in
+            self?.isLeaving = on
+            // One can feel where letting go begins to leave, and a little less that it doesn't any more.
+            UIImpactFeedbackGenerator(style: on ? .medium : .light).impactOccurred()
+        }
+        controls.onLeave = { [weak self] in self?.close() }
         controls.onHold = { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
     }
 
