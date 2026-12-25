@@ -773,28 +773,6 @@ jobs:
         timeout-minutes: 6
         run: cargo test --locked --lib a_screen_saver_with_a_password_locks -- --ignored --nocapture
 
-  # The MinGW exes, the ones releases ship: they take no library they are linked to from their own
-  # folder (#129).
-  planted:
-    permissions:
-      contents: read
-    name: Exes ignore planted libraries (MinGW build)
-    needs: [changes, cross]
-    if: ${{ !cancelled() && needs.changes.outputs.exes != 'false' && needs.cross.result == 'success' }}
-    runs-on: windows-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: glide-*-x64
-          path: out/windows
-          merge-multiple: true
-      - shell: pwsh
-        run: windows\tests\planted-dlls.ps1 -Dir out\windows
-
   # The services of secure screens, installed and attacked as a standard user. Not in releases yet.
   secure:
     permissions:
@@ -823,16 +801,17 @@ jobs:
       - shell: pwsh
         run: windows\tests\secure-services.ps1 -Dir out\secure -Part ${{ matrix.part }}
 
-  # The finished programs and the MSI made of them have nothing that isn't released yet. The release
-  # workflow asks the same of the files it publishes.
-  msi:
+  # The MinGW exes, the ones releases ship, and the packages made of them. One job, because each check
+  # takes about a minute and a machine of its own takes longer to come. A failed check doesn't stop the
+  # others.
+  packages:
     permissions:
       contents: read
-    name: Windows MSI (build, nothing unreleased in the files)
+    name: Windows packages (MSI, MSIX, exes ignore planted libraries)
     needs: [changes, cross]
     if: ${{ !cancelled() && needs.changes.outputs.exes != 'false' && needs.cross.result == 'success' }}
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     defaults:
       run:
         shell: pwsh
@@ -848,49 +827,36 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - run: |
+      - id: ready
+        run: |
           python -m pip install --only-binary=:all: --require-hashes -r tools/requirements.txt
+      # The finished programs and the MSI made of them have nothing that isn't released yet. The release
+      # workflow asks the same of the files it publishes.
       - name: Build the MSI
         run: packaging/windows/build-msi.ps1 -OutDir out -ExeDir out/windows
       - name: Nothing unreleased in the programs or the MSI
         run: windows/tests/release-files.ps1 -Exe (Get-ChildItem out/windows/*.exe).FullName -Msi (Get-Item out/Glide-*.msi).FullName
-
-  # Microsoft Store MSIX: pack Glide.exe from the MinGW cross-build (same binary as release.yml),
-  # validate manifest/resources/contents, sideload-test on a throwaway self-signed copy, and
-  # upload the unsigned Glide_x64.msix artifact.
-  msix:
-    permissions:
-      contents: read
-    name: Windows MSIX (pack, validate, sideload smoke)
-    needs: [changes, cross]
-    if: ${{ !cancelled() && needs.changes.outputs.msix != 'false' }}
-    runs-on: windows-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: glide-windows-x64
-          path: out/windows
+      # Microsoft Store MSIX: pack Glide.exe from the MinGW cross-build (same binary as release.yml),
+      # validate manifest/resources/contents, sideload-test on a throwaway self-signed copy, and
+      # upload the unsigned Glide_x64.msix artifact.
       - name: Pack, validate and sideload-test MSIX
-        shell: pwsh
+        id: msix
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && needs.changes.outputs.msix != 'false' }}
         run: packaging/windows/build-msix.ps1 -OutDir out -ExeDir out/windows -SideloadTest
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
       - name: Nothing unreleased in the package
-        shell: pwsh
-        run: |
-          python -m pip install --only-binary=:all: --require-hashes -r tools/requirements.txt
-          windows/tests/release-files.ps1 -Msix out/Glide_x64.msix
+        if: ${{ !cancelled() && steps.msix.outcome == 'success' }}
+        run: windows/tests/release-files.ps1 -Msix out/Glide_x64.msix
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.msix.outcome == 'success' }}
         with:
           name: glide-msix-x64
           path: out/Glide_x64.msix
           if-no-files-found: error
           retention-days: 14
+      # They take no library they are linked to from their own folder (#129). Last: it leaves files behind.
+      - name: Exes ignore planted libraries
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: windows\tests\planted-dlls.ps1 -Dir out\windows
 
   # The one status check to require in branch protection: passes when every job passed or was
   # skipped as not needed (a skipped job reports nothing, so it can't be required itself).
@@ -900,7 +866,7 @@ jobs:
     # Mac job must not say "CI OK": the commit would look ready to merge.
     name: ${{ inputs.without_mac && 'CI without a Mac (not enough to merge)' || 'CI OK' }}
     if: always()
-    needs: [changes, vectors, mac, rust, cross, cross-secure, cross-update, update, linux, linux-package, windows, windows-release, planted, secure, msi, msix]
+    needs: [changes, vectors, mac, rust, cross, cross-secure, cross-update, update, linux, linux-package, windows, windows-release, secure, packages]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

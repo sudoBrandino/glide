@@ -15,7 +15,7 @@ job `changes`, of what stands above the jobs, or of this file runs everything.
 
 An error is for the caller to turn into "run everything". Pushes to main never ask.
 """
-import subprocess, sys
+import json, subprocess, sys
 
 CI = ".github/workflows/ci.yml"
 THIS = "tools/ci_jobs.py"
@@ -81,8 +81,8 @@ RUNS = {
 }
 JOBS = {
     "mac": ["mac"], "rust": ["rust"], "linux": ["linux", "linux-package"], "windows": ["windows"],
-    "exes": ["cross", "windows-release", "cross-update", "update", "planted", "msi"],
-    "secure": ["cross-secure", "secure"], "secure_both": ["cross-secure", "secure"], "msix": ["msix"],
+    "exes": ["cross", "windows-release", "cross-update", "update", "packages"],
+    "secure": ["cross-secure", "secure"], "secure_both": ["cross-secure", "secure"], "msix": ["packages"],
 }
 GROUPS = [*SKIPS, *RUNS]
 
@@ -177,7 +177,7 @@ def selftest():
     assert rewritten(ci, ci.replace("CARGO_TERM_COLOR: always", "CARGO_TERM_COLOR: never")) == set(GROUPS)
     assert rewritten(ci, ci.replace("name: Changed areas", "name: Other")) == set(GROUPS)
     assert rewritten(ci, ci.replace("\n  mac:\n", "\n  mac2:\n")) == set(GROUPS)
-    for name, want in [("Mac host", "mac"), ("Windows exes", "exes msix"), ("Secure screens (services", "secure secure_both")]:
+    for name, want in [("Mac host", "mac"), ("Windows exes", "exes msix"), ("Windows packages", "exes msix"), ("Secure screens (services", "secure secure_both")]:
         assert name in ci
         assert rewritten(ci, ci.replace(f"name: {name}", "name: X")) == set(want.split()), name
     for g in GROUPS:
@@ -185,7 +185,7 @@ def selftest():
     for job, d in jobs.items():
         for g, of in JOBS.items():
             if job in of and g != "secure_both":
-                assert f"needs.changes.outputs.{g} != 'false'" in d["if"], f"{job} doesn't ask for {g}"
+                assert f"needs.changes.outputs.{g} != 'false'" in json.dumps(d), f"{job} doesn't ask for {g}"
     print("ci_jobs.py: all good")
 
 
