@@ -75,7 +75,7 @@ fn only_the_session(a: &Action) -> bool {
         Action::Clipboard(_, privacy) => *privacy == ClipboardPrivacy::Clear,
         Action::File(m) => matches!(m, FileMsg::Cancel { .. }) || matches!(m, FileMsg::Answer { status, .. } if *status != 0),
         Action::Pad(m) => matches!(m, crate::pads::PadMsg::Detach { .. }),
-        Action::DisplayPreference(_) | Action::Folder(_) => false,
+        Action::DisplayPreference(_) | Action::Folder(_) | Action::AwayServer(_) => false,
     }
 }
 

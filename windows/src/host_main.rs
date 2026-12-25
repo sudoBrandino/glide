@@ -674,6 +674,7 @@ struct Late {
     ctx: Arc<HostCtx>,
     lan: Arc<Lan>,
     cloud: Option<Arc<crate::cloud::host::HostCloud>>,
+    away: Option<Arc<crate::away::host::Agent>>,
     slot: Arc<SessionSlot>,
     local_address: String,
     explicit_bind: bool,
@@ -704,6 +705,7 @@ impl Late {
             } else {
                 crate::ipc::HostSession::None
             },
+            away: self.away.as_ref().and_then(|a| a.reach().in_words()),
             files_open: self.slot.files_open().into_iter().map(|(id, name)| crate::ipc::FilesOpen { id, name }).collect(),
             name: host_name.to_string(),
             key: self.fingerprint.clone(),
@@ -723,6 +725,11 @@ impl Late {
         std::process::exit(0);
     }
 }
+
+#[cfg(target_os = "linux")]
+use crate::linux::host_command::tell_about_server;
+#[cfg(not(target_os = "linux"))]
+fn tell_about_server(_: &crate::away::settings::News) {}
 
 /// The link to the app: status, prompts, and what the app asks for.
 #[cfg(any(windows, target_os = "linux"))]
@@ -865,6 +872,13 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         }
         for v in removed {
             println!("Removed {} ({}). A running glide-host ends its session within about a second.", v.name, v.fingerprint());
+        }
+        // Its server goes with it. A running glide-host would see that, too, but maybe none does.
+        let trust = TrustStore::new(Some(cfg_path.clone()), Default::default());
+        match cfg_path.parent().map(|d| crate::away::settings::check_giver(&d.join(crate::away::settings::FILE), |k| trust.is_paired(k))) {
+            Some(Ok(Some((server, from)))) => println!("“{from}” had given this computer its server, {server}. It isn't used any more."),
+            Some(Err(e)) => eprintln!("glide-host: {e}"),
+            _ => {}
         }
         return ExitCode::SUCCESS;
     }
@@ -1019,6 +1033,11 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         log("TEST MODE: no screen capture and no input injection");
     }
 
+    // Not on a managed computer: its organization decides how it is reached (docs/ENTERPRISE.md).
+    let handover = crate::away::settings::path().filter(|_| managed.is_none()).map(|path| {
+        let ctx = ctx.clone();
+        crate::away::settings::Handover { path, closed: tailscale_only || explicit_bind, paired: Arc::new(move |k| ctx.trust.is_paired(k)), tell: tell_about_server }
+    });
     crate::files::staging::start(&dir);
     let slot: Arc<SessionSlot> = ctx.slot.clone();
     {
@@ -1055,7 +1074,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         Arc::new(crate::host::person::Here::new(ctx.clone(), slot.clone(), tell, sign))
     };
     #[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop")))]
-    let opts = Arc::new(crate::host::session::SessionOpts { host_name: host_name.clone(), bitrate_kbps: args.bitrate, clipboard, audio, files, udp, pads, fit, slot: slot.clone(), person: person.clone() });
+    let opts = Arc::new(crate::host::session::SessionOpts { host_name: host_name.clone(), bitrate_kbps: args.bitrate, clipboard, audio, files, udp, pads, fit, slot: slot.clone(), person: person.clone(), handover: handover.clone() });
     // Runs one authenticated session (LAN or managed) in the slot. `authorized` is asked every
     // second while it runs (`watch_authorization`).
     let run_session: Arc<dyn Fn(Authed, Box<dyn Fn() -> bool + Send>) + Send + Sync> = {
@@ -1137,6 +1156,33 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         port,
         show_tailscale: prefer_tailscale || tailscale_only,
         ts_addr: Mutex::new(None),
+    });
+
+    // From anywhere, through a meeting point (docs/AWAY_PROTOCOL.md).
+    let away = handover.as_ref().and_then(|h| {
+        use crate::away::host::{Agent, Hooks};
+        let (h, ctx1, ctx2, on_authed) = (h.clone(), ctx.clone(), ctx.clone(), on_authed.clone());
+        #[cfg(any(windows, target_os = "linux"))]
+        let link = link.clone();
+        let hooks = Hooks {
+            link: Box::new(move || {
+                h.check();
+                h.link()
+            }),
+            viewers: Box::new(move || if ctx1.lan_allowed() { ctx1.trust.list().iter().filter_map(|v| v.key_bytes()).collect() } else { Vec::new() }),
+            session: Box::new(move |stream, tunnel, viewer| {
+                // A failed handshake is logged there.
+                if let Ok(mut a) = crate::host::auth::accept_away(stream, &viewer, &ctx2) {
+                    a.away = Some(tunnel);
+                    on_authed(a);
+                }
+            }),
+            changed: Box::new(move || {
+                #[cfg(any(windows, target_os = "linux"))]
+                link.push_status(true);
+            }),
+        };
+        Agent::start(Arc::new(ctx.identity.clone()), hooks).map_err(|e| log(&format!("away: {e}"))).ok()
     });
 
     // Managed mode: enroll, hub, approval prompts, relayed sessions.
@@ -1280,7 +1326,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     } else {
         crate::setup::local_ipv4_toward(None).map(|ip| ip.to_string()).unwrap_or_else(|| host_name.clone())
     };
-    let _ = late.set(Late { ctx: ctx.clone(), lan: lan.clone(), cloud: cloud.clone(), slot: slot.clone(), local_address, explicit_bind, fingerprint: fp.clone() });
+    let _ = late.set(Late { ctx: ctx.clone(), lan: lan.clone(), cloud: cloud.clone(), away: away.clone(), slot: slot.clone(), local_address, explicit_bind, fingerprint: fp.clone() });
     #[cfg(any(windows, target_os = "linux"))]
     link.push_status(true);
 
@@ -1321,6 +1367,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
                     }
                     None => println!("not managed (no Glide Cloud policy)"),
                 }
+                println!("from anywhere: {}", away.as_ref().and_then(|a| a.reach().in_words()).map_or_else(|| "off".into(), |w| w.text));
             }
             "tailscale" | "peers" if !ctx.lan_allowed() => println!("LAN connections are turned off by policy, and Tailscale connections with them."),
             "tailscale" | "peers" => {

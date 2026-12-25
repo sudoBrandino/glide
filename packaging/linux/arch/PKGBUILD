@@ -17,6 +17,7 @@ license=(MIT)
 # makepkg adds the versions these libraries have at build time. A program built for one FFmpeg
 # doesn't start with the next, and this way pacman says so instead of installing both.
 depends=(
+  ca-certificates
   dbus
   fuse3
   gcc-libs

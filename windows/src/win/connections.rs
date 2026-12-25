@@ -104,7 +104,11 @@ static SHARING: Mutex<(&str, Tone)> = Mutex::new(("", Tone::Idle));
 
 /// The agent's state changed: only that line does.
 pub(super) fn update_sharing(v: &super::glide_app::View) {
+    let news = super::this_computer::anywhere(v).filter(|a| a.unseen);
     let now = match (&v.status, v.allow) {
+        // Until somebody has read it there.
+        _ if news.as_ref().is_some_and(|a| a.server.is_none()) => ("No longer reachable from anywhere: read more", Tone::Attention),
+        _ if news.is_some() => ("Reachable from anywhere: read more", Tone::Attention),
         _ if v.firewall.is_some() => ("Windows Firewall needs attention", Tone::Attention),
         (_, false) => ("This PC can’t be controlled", Tone::Idle),
         (None, true) if v.agent_note.as_deref() == Some("Starting…") => ("Getting this PC ready…", Tone::Idle),

@@ -280,6 +280,11 @@ final class HostNotifier: NSObject, UNUserNotificationCenterDelegate, @unchecked
     static let shared = HostNotifier()
     static let category = "glide.files.received"
     static let revealAction = "reveal"
+    /// Another computer gave this Mac a server (HostAway.swift).
+    static let serverCategory = "glide.away.given"
+    /// That server isn't used any more.
+    static let serverGoneCategory = "glide.away.gone"
+    static let turnOffAction = "turn-off"
     /// A computer has the files here open without the screen, and can be disconnected; or beside it.
     static let openCategory = "glide.files.open", lookCategory = "glide.files.look"
     static let disconnectAction = "disconnect"
@@ -299,12 +304,31 @@ final class HostNotifier: NSObject, UNUserNotificationCenterDelegate, @unchecked
         let c = UNUserNotificationCenter.current()
         c.delegate = self
         let reveal = UNNotificationAction(identifier: Self.revealAction, title: "Show in Finder", options: [.foreground])
+        let off = UNNotificationAction(identifier: Self.turnOffAction, title: "Turn Off", options: [])
         let end = UNNotificationAction(identifier: Self.disconnectAction, title: "Disconnect", options: [])
         c.setNotificationCategories([
             UNNotificationCategory(identifier: Self.category, actions: [reveal], intentIdentifiers: []),
             UNNotificationCategory(identifier: Self.openCategory, actions: [end], intentIdentifiers: []),
             UNNotificationCategory(identifier: Self.lookCategory, actions: [], intentIdentifiers: []),
+            UNNotificationCategory(identifier: Self.serverCategory, actions: [off], intentIdentifiers: []),
         ])
+    }
+
+    /// The menu says the same until somebody has seen it.
+    func server(_ n: HostAway.Notice) {
+        guard available else { return }
+        DispatchQueue.main.async { [self] in
+            setUp()
+            let c = UNUserNotificationCenter.current()
+            c.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                guard granted else { return }
+                let content = UNMutableNotificationContent()
+                content.title = n.title
+                content.body = n.text
+                content.categoryIdentifier = n.server == nil ? Self.serverGoneCategory : Self.serverCategory
+                c.add(UNNotificationRequest(identifier: Self.serverCategory, content: content, trigger: nil))
+            }
+        }
     }
 
     private func openId(_ id: Int) -> String { "\(Self.openCategory).\(run).\(id)" }
@@ -408,6 +432,16 @@ final class HostNotifier: NSObject, UNUserNotificationCenterDelegate, @unchecked
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
+        if [Self.serverCategory, Self.serverGoneCategory].contains(response.notification.request.content.categoryIdentifier) {
+            DispatchQueue.main.async {
+                switch response.actionIdentifier {
+                case Self.turnOffAction: HostAway.shared.turnOff()
+                case UNNotificationDefaultActionIdentifier: Hosting.shared.actions.showSettings(.thisComputer)
+                default: break
+                }
+            }
+            return completionHandler()
+        }
         let info = response.notification.request.content.userInfo
         let paths = info["paths"] as? [String] ?? []
         if response.actionIdentifier == Self.disconnectAction {

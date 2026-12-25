@@ -87,6 +87,10 @@ pub(crate) trait Platform: Send + Sync {
     fn lan_allowed(&self) -> bool {
         true
     }
+    /// Paired computers may be called through a meeting point. Not where an organization manages this one.
+    fn elsewhere_allowed(&self) -> bool {
+        true
+    }
     /// A new computer may be paired.
     fn pairing_allowed(&self) -> bool {
         true
@@ -844,7 +848,8 @@ pub(crate) fn session_thread(mut s: Session) {
     let mut ts_cache: Option<(Instant, Option<crate::tailscale::Status>)> = None;
     // A substituted Tailscale address that connected but failed before authenticating: dial the
     // saved address only, for the rest of this session thread (net::try_substitutes).
-    let mut skip_substitute = false;
+    let skip_substitute = Arc::new(AtomicBool::new(false));
+    let mut elsewhere = super::elsewhere::Elsewhere::default();
     // `Platform::left` was told since the user last asked for a connection.
     let mut left = false;
     loop {
@@ -982,7 +987,7 @@ pub(crate) fn session_thread(mut s: Session) {
             }
             (None, Target::Connect(addr)) => {
                 let ts = cached_tailscale(s, &mut ts_cache);
-                match dial(addr, Duration::from_secs(5), &auth, &hello, ts, connector.prefer_tailscale, &mut skip_substitute, &Place::of(s)) {
+                match dial(s, addr, Duration::from_secs(5), &auth, &hello, ts, &skip_substitute, &mut elsewhere, &Arc::default()) {
                     Ok(conn) => Attempt::Connected { conn, inbound: false },
                     Err(e) => Attempt::DialFailed(e),
                 }
@@ -1004,7 +1009,7 @@ pub(crate) fn session_thread(mut s: Session) {
                     }
                 }
                 let ts = cached_tailscale(s, &mut ts_cache);
-                both_round(s, addr, listener.as_ref(), &auth, &hello, &mut backoff, &refused, ts, &mut skip_substitute)
+                both_round(s, addr, listener.as_ref(), &auth, &hello, &mut backoff, &refused, ts, &skip_substitute, &mut elsewhere)
             }
         };
         let (conn, inbound) = match attempt {
@@ -1165,27 +1170,53 @@ fn cached_tailscale<'a>(s: &Session, cache: &'a mut Option<(Instant, Option<crat
 }
 
 /// TCP connect (within `timeout`, the peer's Tailscale address first when enabled, then the
-/// saved address) + handshake (`net::dial_candidates`).
+/// saved address) + handshake (`net::dial_candidates`). A paired computer that isn't there is called
+/// through its meeting point too, if there is one.
 ///
 /// Where the computer was found the last time comes before the saved address, its names on the
 /// network after it (`find_again`): only the saved address's own failure is reported.
 fn dial(
+    s: &Session,
     addr: &str,
     timeout: Duration,
     auth: &Auth,
     hello: &ClientMsg,
     ts: Option<&crate::tailscale::Status>,
-    prefer_tailscale: bool,
-    skip_substitute: &mut bool,
-    place: &Place,
+    skip_substitute: &Arc<AtomicBool>,
+    elsewhere: &mut super::elsewhere::Elsewhere,
+    answered: &Arc<AtomicBool>, // something took the connection at the saved address
 ) -> Result<Connection, ConnectError> {
-    let candidates = place.candidates(crate::tailscale::resolve_dial(addr, protocol::DEFAULT_PORT, ts, prefer_tailscale).candidates, auth);
-    let mut handshake = |s| Connection::from_stream(s, auth, hello);
-    let saved = crate::net::dial_candidates(&candidates, timeout, skip_substitute, &mut handshake);
-    match saved {
-        Err(e) if crate::find_again::worth_looking(&e) => crate::find_again::try_names(addr, &place.names, auth.pinned, crate::find_again::NAME_TIMEOUT, &mut handshake).unwrap_or(Err(e)),
-        other => other,
-    }
+    let shared = &s.shared;
+    let place = Place::of(s);
+    let candidates = place.candidates(crate::tailscale::resolve_dial(addr, protocol::DEFAULT_PORT, ts, s.connector.prefer_tailscale).candidates, auth);
+    let home = {
+        let (auth, hello, skip_substitute, answered) = (auth.clone(), hello.clone(), skip_substitute.clone(), answered.clone());
+        let addr = addr.to_string();
+        move |turn: &crate::net::Turn| {
+            use crate::find_again::{try_names, worth_looking, NAME_TIMEOUT};
+            let mut handshake = |s| Connection::from_stream_in_turn(s, &auth, &hello, turn);
+            let mut skip = skip_substitute.load(Ordering::Relaxed);
+            let before = crate::net::try_substitutes(&candidates, timeout, &mut skip, &mut handshake);
+            // Not when the substitute only came too late.
+            if !turn.is_over() {
+                skip_substitute.store(skip, Ordering::Relaxed);
+            }
+            if let Some(r) = before {
+                return r;
+            }
+            let target = candidates.last().unwrap_or(&addr);
+            let saved = crate::net::tcp_connect(target, timeout).and_then(|s| {
+                answered.store(true, Ordering::Relaxed);
+                handshake(s)
+            });
+            match saved {
+                Err(e) if worth_looking(&e) && !turn.is_over() => try_names(target, &place.names, auth.pinned, timeout.min(NAME_TIMEOUT), &mut handshake).unwrap_or(Err(e)),
+                other => other,
+            }
+        }
+    };
+    let given_up = || shared.quit.load(Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed);
+    elsewhere.dial(s.platform.store(), s.platform.elsewhere_allowed(), shared.pin_fallback.as_deref(), auth, hello, given_up, home)
 }
 
 /// What the pin of the computer dialed says about where it may be (config `network_names`, `found_at`).
@@ -1312,7 +1343,8 @@ fn both_round(
     backoff: &mut peers::Backoff,
     refused: &dyn Fn(String),
     ts: Option<&crate::tailscale::Status>,
-    skip_substitute: &mut bool,
+    skip_substitute: &Arc<AtomicBool>,
+    elsewhere: &mut super::elsewhere::Elsewhere,
 ) -> Attempt {
     let shared = &s.shared;
     if let Some(l) = listener {
@@ -1321,34 +1353,14 @@ fn both_round(
             other => return other,
         }
     }
-    let place = Place::of(s);
-    let candidates = place.candidates(crate::tailscale::resolve_dial(addr, protocol::DEFAULT_PORT, ts, s.connector.prefer_tailscale).candidates, auth);
-    let mut handshake = |s| Connection::from_stream(s, auth, hello);
-    match crate::net::try_substitutes(&candidates, BOTH_DIAL_TIMEOUT, skip_substitute, &mut handshake) {
-        Some(Ok(conn)) => return Attempt::Connected { conn, inbound: false },
-        Some(Err(e)) => return Attempt::DialFailed(e),
-        None => {}
-    }
-    let target = candidates.last().map(String::as_str).unwrap_or(addr);
-    let (saved, answered) = match crate::net::tcp_connect(target, BOTH_DIAL_TIMEOUT) {
-        Ok(stream) => (handshake(stream), true),
-        Err(e) => (Err(e), false),
-    };
-    let e = match saved {
+    let answered = Arc::new(AtomicBool::new(false));
+    let no_answer = match dial(s, addr, BOTH_DIAL_TIMEOUT, auth, hello, ts, skip_substitute, elsewhere, &answered) {
         Ok(conn) => return Attempt::Connected { conn, inbound: false },
-        Err(e) => e,
+        // Nobody there: the Mac may come to this PC.
+        Err(e @ ConnectError::Io(_)) if !answered.load(Ordering::Relaxed) => e,
+        Err(e @ ConnectError::Away { .. }) => e,
+        Err(e) => return Attempt::DialFailed(e),
     };
-    if crate::find_again::worth_looking(&e) {
-        match crate::find_again::try_names(target, &place.names, auth.pinned, BOTH_DIAL_TIMEOUT, &mut handshake) {
-            Some(Ok(conn)) => return Attempt::Connected { conn, inbound: false },
-            Some(Err(e)) => return Attempt::DialFailed(e),
-            None => {}
-        }
-    }
-    if answered || matches!(e, ConnectError::Resolve(_)) {
-        return Attempt::DialFailed(e);
-    }
-    let no_answer = e;
     match listener {
         Some(l) => match accept_round(s, l, auth, hello, backoff, Some(BOTH_ACCEPT_WAIT), refused) {
             Attempt::Again if !shared.paused.load(Ordering::Relaxed) => Attempt::NoAnswer(no_answer),
@@ -1618,6 +1630,15 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
                 *shared.host_type.lock().unwrap() = Some(t);
                 shared.tell_screen(); // at once: the host waits a moment for it
                 platform.post(Event::HostType);
+            }
+            NetEvent::Msg(HostMsg::AwayServer(m)) => {
+                if !platform.elsewhere_allowed() {
+                    return;
+                }
+                if let Some(own) = super::elsewhere::heard(platform.store(), &shared.pin_target, shared.pin_fallback.as_deref(), &m) {
+                    crate::viewer_log!("offering this computer's meeting point to the host");
+                    let _ = sender.send(&ClientMsg::AwayServer(own));
+                }
             }
             NetEvent::Msg(HostMsg::HostState { screen, access }) => {
                 let now = HostScreen::from_wire(screen, access);
@@ -2446,5 +2467,93 @@ mod tests {
         assert_eq!(caps().0, keyboard | protocol::CAP_USB);
         r.desk.store.lock().unwrap().config.usb_redirection = false;
         assert_eq!(caps().0, keyboard);
+    }
+
+    /// The first session is at home, and the host gets the viewer's meeting point there. Then the viewer
+    /// is somewhere else: the real host session, tunnel and server on this computer.
+    #[cfg(unix)]
+    #[test]
+    fn paired_at_home_and_then_reached_from_away() {
+        use crate::away::end_to_end::{has_a_network, Server};
+        use crate::away::host::{Agent, Hooks, Reach};
+        use crate::away::settings;
+        use crate::host::auth::{accept, accept_away, HostCtx, LocalConfirm, PairRequest};
+        use crate::host::session::tests::run_busy;
+        use crate::host::trust::{HostConfig, TrustStore};
+        struct Nobody;
+        impl LocalConfirm for Nobody {
+            fn confirm(&self, _: &PairRequest, _: Arc<AtomicBool>) -> bool {
+                false
+            }
+        }
+
+        let server = Server::start(|t| t);
+        let mut r = Rig::new(true, false);
+        if let ClientMsg::ClientHello { codec_caps, .. } = &mut r.session.as_mut().unwrap().connector.hello {
+            *codec_caps = protocol::CAP_H264_420 | protocol::CAP_UDP_VIDEO;
+        }
+        settings::set(&r.dir.join(settings::FILE), &server.link).unwrap();
+        let theirs = r.dir.join("host").join(settings::FILE);
+        let ctx = Arc::new(HostCtx::new(r.host_id.clone(), TrustStore::new(None, HostConfig::default()), Arc::new(Nobody)));
+        let trust = ctx.clone();
+        let handover = settings::Handover { path: theirs.clone(), closed: false, paired: Arc::new(move |k| trust.trust.is_paired(k)), tell: |_| {} };
+        ctx.trust.add("pc", &r.viewer_id.public()).unwrap();
+        r.start();
+
+        let (s, peer) = r.host.accept().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let session = {
+            let (a, h, stop) = (accept(s, peer.ip(), &ctx).unwrap(), handover.clone(), stop.clone());
+            thread::spawn(move || run_busy(a, Some(h), stop))
+        };
+        r.until("the host has it", |_| settings::current(&theirs).link().as_ref() == Some(&server.link));
+        let learned = |r: &Rig| r.desk.store.lock().unwrap().config.pinned_hosts["mac"].away.clone();
+        assert_eq!(learned(&r), Some(server.link.to_string()));
+        assert!(settings::current(&theirs).unseen);
+
+        // Nothing answers at the address any more.
+        r.host = TcpListener::bind("127.0.0.1:0").unwrap();
+        stop.store(true, Ordering::SeqCst);
+        session.join().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let over = Arc::new(AtomicBool::new(false));
+        let hooks = Hooks {
+            link: Box::new({
+                let h = handover.clone();
+                move || h.link()
+            }),
+            viewers: Box::new({
+                let ctx = ctx.clone();
+                move || ctx.trust.list().iter().filter_map(|v| v.key_bytes()).collect()
+            }),
+            session: Box::new({
+                let (ctx, stop, over) = (ctx.clone(), stop.clone(), over.clone());
+                move |s, tunnel, viewer| {
+                    let mut a = accept_away(s, &viewer, &ctx).unwrap();
+                    a.away = Some(tunnel);
+                    run_busy(a, Some(handover.clone()), stop.clone());
+                    over.store(true, Ordering::SeqCst);
+                }
+            }),
+            changed: Box::new(|| {}),
+        };
+        let agent = Agent::start(Arc::new(r.host_id.clone()), hooks).unwrap();
+        r.until("the host waits", |_| agent.reach() == Reach::Ready);
+        let connected = |r: &Rig| r.seen().iter().filter(|s| *s == "connected").count();
+        let before = r.shared.stats.bytes.load(Ordering::Relaxed);
+        r.until("a session from away", |r| connected(r) == 2 && r.shared.stats.bytes.load(Ordering::Relaxed) > before);
+        if has_a_network() {
+            r.until("video over UDP", |r| r.shared.stats.udp_video.load(Ordering::Relaxed));
+            let before = r.shared.stats.bytes.load(Ordering::Relaxed);
+            r.until("pictures", |r| r.shared.stats.bytes.load(Ordering::Relaxed) > before + 90);
+        }
+        assert_eq!(learned(&r), Some(server.link.to_string()));
+        // Turned off at the viewer's computer: the session ends.
+        assert!(!over.load(Ordering::SeqCst));
+        settings::turn_off(&r.dir.join(settings::FILE)).unwrap();
+        r.until("the session is over", |_| over.load(Ordering::SeqCst));
+        r.quit();
+        stop.store(true, Ordering::SeqCst);
+        agent.stop();
     }
 }

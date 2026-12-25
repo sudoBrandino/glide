@@ -22,6 +22,22 @@ description = "Deliberate test keys in the secure screens vectors"
 targetRules = ["generic-api-key"]
 paths = ['''^docs/secure-vectors\.json$''']
 
+# The same for the way through a meeting point (docs/AWAY_PROTOCOL.md): fixed keys (bytes that count up, and
+# what follows from them) that tools/glide_away.py writes. CI regenerates the file and compares it.
+[[allowlists]]
+description = "Deliberate test keys in the meeting point vectors"
+targetRules = ["generic-api-key"]
+paths = ['''^docs/away-vectors\.json$''']
+
+# The key of the example links in that generator: the bytes 1 to 16. Only that exact value, in that file.
+[[allowlists]]
+description = "Example key in the meeting point vector generator"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "secret"
+regexes = ['''^AEBAGBAFAYDQQCIKBMGA2DQPCA$''']
+paths = ['''^tools/glide_away\.py$''']
+
 # The same vectors were once written to a stray file named "windows/--help" (a generator run with
 # a bad argument) in 7753e78 and deleted in 94e61e2. Only that commit and that path are allowed.
 [[allowlists]]

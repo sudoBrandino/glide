@@ -231,6 +231,8 @@ def main():
             say("HostState", screen=m[1], access=m[2], frames=seen["video"])
         elif t == 0x47:
             say("HostType", type={1: "mac", 2: "windows", 3: "linux"}.get(m[1], "unknown"))
+        elif t == 0x48:  # not the link: it holds a key
+            say("AwayServer", state={0: "none", 1: "set", 2: "off"}.get(m[1], "unknown"))
         elif t == 0x51:
             f, n = struct.unpack("<II", m[1:9])
             say("ClipboardCaps", formats=f, max_bytes=n)

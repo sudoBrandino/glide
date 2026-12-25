@@ -15,7 +15,7 @@ use super::glide_app as app;
 use crate::firewall::{AppCheck, Repaired};
 use crate::ipc::HostSession;
 use crate::ui::computers::Tone;
-use crate::ui::settings::{Firewall, Host, Paired};
+use crate::ui::settings::{Anywhere, Firewall, Host, Paired};
 use crate::win::firewall as fw;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -147,6 +147,16 @@ fn copy_key(v: &app::View) -> Option<String> {
     v.status.as_ref().filter(|_| v.allow).map(|s| s.key.trim().to_string()).filter(|k| !k.is_empty())
 }
 
+/// None: an organization manages this computer, and it uses no server of the user's.
+pub(super) fn anywhere(v: &app::View) -> Option<Anywhere> {
+    let s = v.status.as_ref();
+    if s.is_some_and(|s| s.cloud_status.is_some()) {
+        return None;
+    }
+    let a = crate::away::settings::current(&crate::away::settings::path()?);
+    Some(Anywhere::of(&a, v.allow, s.and_then(|s| s.away.as_ref())))
+}
+
 impl ThisComputer {
     pub fn new() -> Option<ThisComputer> {
         Some(ThisComputer {
@@ -183,6 +193,7 @@ impl ThisComputer {
                     Paired { key: p.key.clone(), name, day, fingerprint }
                 })
                 .collect(),
+            anywhere: anywhere(&v),
             #[cfg(feature = "secure-screens")]
             secure: self.secure.facts(),
             #[cfg(not(feature = "secure-screens"))]
@@ -198,6 +209,11 @@ impl ThisComputer {
         app::set_allow(on)
     }
 
+    /// Changes `away.json`. The host agent sees it within a few seconds.
+    pub fn anywhere(&self, f: impl FnOnce(&std::path::Path) -> Result<(), String>) -> Result<(), String> {
+        f(&crate::away::settings::path().ok_or("Glide has no folder for its settings.")?)
+    }
+
     /// Whether paired computers may look through the folders here. The agent asks each time.
     pub fn show_files(&self, on: bool) -> Result<(), String> {
         let Some(dir) = crate::host::trust::config_dir() else { return Err("Glide’s settings folder can’t be found.".into()) };
@@ -210,6 +226,10 @@ impl ThisComputer {
         let Some(p) = t.list().into_iter().find(|p| p.key == key) else { return Ok(()) };
         t.remove(key).map_err(|e| format!("{} couldn’t be removed, and can still control this PC. {e}", p.name))?;
         crate::viewer_log!("removed the paired device {} ({})", p.name, p.fingerprint());
+        // Its server goes with it; the page says so.
+        if let Some(Err(e)) = crate::away::settings::path().map(|f| crate::away::settings::check_giver(&f, |k| t.is_paired(k))) {
+            crate::viewer_log!("away: {e}");
+        }
         Ok(())
     }
 

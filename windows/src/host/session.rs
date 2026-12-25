@@ -62,6 +62,8 @@ pub struct SessionOpts {
     pub audio: bool,
     pub files: FileOptions,
     pub udp: UdpOptions,
+    /// Hands the meeting point over between paired computers (§3.9). None = says nothing about it.
+    pub handover: Option<crate::away::settings::Handover>,
     /// Present the viewer's game controllers.
     pub pads: bool,
     pub slot: Arc<SessionSlot>,
@@ -390,7 +392,7 @@ fn clamp_fps(fps: u8) -> u32 {
 /// Runs the session until the viewer leaves or `stop` is set (also by whoever finds the viewer no
 /// longer authorized).
 pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<AtomicBool>) {
-    let Authed { stream, sealer, opener, hello, conn_id: id, viewer_name, viewer_key, grant, audit, .. } = a;
+    let Authed { stream, sealer, opener, hello, conn_id: id, viewer_name, viewer_key, grant, audit, away, .. } = a;
     if hello.files_only {
         return log(&format!("session {id}: it is only for files and gets no screen")); // `run_files` is for these
     }
@@ -425,6 +427,15 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         return log(&format!("session {id}: ServerHello failed: {e}"));
     }
     let _ = tx.send_plaintext(&HostMsg::HostType(P::TYPE).encode());
+    // Not in managed sessions: their viewers aren't paired.
+    let handover = opts.handover.clone().filter(|_| perms.is_none());
+    let mut tell_server = handover.clone();
+    if gate.allows() == Allows::Everything {
+        if let Some(h) = tell_server.take() {
+            let _ = tx.send_plaintext(&HostMsg::AwayServer(h.says()).encode());
+        }
+    }
+    let handover = handover.map(|h| (h, viewer_name.clone(), viewer_key));
     log(&format!(
         "session {id}: streaming to “{viewer_name}”: {} {ew}x{eh} (display {nw}x{nh}, scale {}), up to {fps} fps",
         codec.name(),
@@ -500,6 +511,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         screen_checked: None,
         allows: gate.allows(),
         gate: gate.clone(),
+        tell_server,
         files: files.clone(),
         tell_screen: hello.codec_caps & crate::protocol::CAP_HOST_STATE != 0,
         capture_retry: None,
@@ -511,7 +523,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         // Whoever may only watch changes nothing here.
         fit: opts.fit.as_ref().filter(|_| perms.is_none_or(|p| p.control)).map(|k| FitTask::start(k, id, super::video::clamp_view(hello.view_w, hello.view_h))),
         info_sent: None,
-        udp: SessionUdp::new(id, &stream, hello.codec_caps & crate::protocol::CAP_UDP_VIDEO != 0, perms.is_none(), opts.udp),
+        udp: SessionUdp::new(id, &stream, hello.codec_caps & crate::protocol::CAP_UDP_VIDEO != 0, perms.is_none(), opts.udp, away),
         await_keyframe: false,
         full_kbps: 0,
         path_kbps: None,
@@ -522,7 +534,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     };
     let receiver = {
         let (tx, stop, input) = (tx.clone(), stop.clone(), input.clone());
-        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, gate, input, clipboard, clip_switch.flatten(), sound_switch, files, pads, perms))
+        thread::spawn(move || receive(id, read_half, opener, tx, stop, control, gate, input, clipboard, clip_switch.flatten(), sound_switch, files, pads, perms, handover))
     };
     // Last, so that it is dropped first: before the pipeline, the video sender and the cursor.
     let teardown = Teardown { stop: stop.clone(), tx: tx.clone(), receiver: Some(receiver), input: input.clone() };
@@ -741,6 +753,7 @@ fn receive<I: InputSink, C: ClipboardTask>(
     files: Option<Arc<SessionFiles>>,
     pads: Option<Arc<SessionPads>>,
     perms: Option<crate::cloud::Permissions>,
+    mut handover: Option<(crate::away::settings::Handover, String, [u8; 32])>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let mut r = &stream;
@@ -861,6 +874,12 @@ fn receive<I: InputSink, C: ClipboardTask>(
                 log(&format!("session {id}: viewer {} sound", if on { "turned on" } else { "muted" }));
                 sound.set(on);
             }
+            // The first one counts.
+            Ok(Action::AwayServer(m)) => {
+                if let Some((h, viewer, key)) = handover.take() {
+                    h.heard(&m, &viewer, &key);
+                }
+            }
             Ok(Action::RequestKeyframe) => control.request_keyframe(),
             Ok(Action::SelectDisplay(display)) => {
                 let mut q = control.select.lock().unwrap();
@@ -926,6 +945,8 @@ struct Video<P: Platform> {
     gate: Gate,
     /// What it said last.
     allows: Allows,
+    /// The viewer wasn't told of the meeting point yet: only once `allows` is `Everything`.
+    tell_server: Option<crate::away::settings::Handover>,
     files: Option<Arc<SessionFiles>>,
     screen_checked: Option<Instant>,
     /// The viewer understands `HostState`.
@@ -1033,6 +1054,9 @@ impl<P: Platform> Video<P> {
         self.allows = allows;
         if allows != allowed {
             log(&format!("session {}: allowed at this computer: {}", self.id, allows.describe()));
+        }
+        if let Some(h) = self.tell_server.take_if(|_| allows == Allows::Everything) {
+            self.out.send(HostMsg::AwayServer(h.says()).encode());
         }
         if let (true, Some(f)) = (allows != Allows::Everything && allowed == Allows::Everything, &self.files) {
             f.cancel();
@@ -1447,7 +1471,7 @@ impl<P: Platform> Video<P> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::host::person::Nobody;
     use crate::crypto::{Opener, Sealer};
@@ -1835,15 +1859,19 @@ mod tests {
         }
 
         fn with(desk: &Fake, caps: u32, grant: Option<crate::cloud::grants::Grant>, audit: Option<Arc<AuditQueue>>) -> Viewer {
-            Viewer::start(desk, caps, grant, audit, FileOptions::default(), false, Arc::new(Nobody))
+            Viewer::start(desk, caps, grant, audit, FileOptions::default(), false, Arc::new(Nobody), None)
+        }
+
+        fn handing(desk: &Fake, caps: u32, grant: Option<crate::cloud::grants::Grant>, handover: crate::away::settings::Handover) -> Viewer {
+            Viewer::start(desk, caps, grant, None, FileOptions::default(), false, Arc::new(Nobody), Some(handover))
         }
 
         /// A connection that is only for files.
         fn files(desk: &Fake, files: FileOptions, person: Arc<dyn Person>) -> Viewer {
-            Viewer::start(desk, crate::protocol::CAP_FILES, None, None, files, true, person)
+            Viewer::start(desk, crate::protocol::CAP_FILES, None, None, files, true, person, None)
         }
 
-        fn start(desk: &Fake, caps: u32, grant: Option<crate::cloud::grants::Grant>, audit: Option<Arc<AuditQueue>>, files: FileOptions, files_only: bool, person: Arc<dyn Person>) -> Viewer {
+        fn start(desk: &Fake, caps: u32, grant: Option<crate::cloud::grants::Grant>, audit: Option<Arc<AuditQueue>>, files: FileOptions, files_only: bool, person: Arc<dyn Person>, handover: Option<crate::away::settings::Handover>) -> Viewer {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -1863,11 +1891,12 @@ mod tests {
                 conn_id: 1,
                 grant,
                 audit,
+                away: None,
             };
             let stop = Arc::new(AtomicBool::new(false));
             let (desk, stop2, fit) = (desk.clone(), stop.clone(), desk.desk().fit.clone());
             let host = thread::spawn(move || {
-                let opts = SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true, files, udp: UdpOptions { loopback: true, ..Default::default() }, pads: true, fit, slot: Default::default(), person };
+                let opts = SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true, files, udp: UdpOptions { loopback: true, ..Default::default() }, pads: true, fit, slot: Default::default(), person, handover };
                 if files_only { run_files(&desk, authed, &opts, stop2) } else { run(&desk, authed, &opts, stop2) }
             });
             Viewer { s, sealer: Sealer::new(&to_host), opener: Opener::new(&to_viewer), host: Some(host), stop }
@@ -1904,6 +1933,23 @@ mod tests {
         fn join(&mut self) {
             self.host.take().unwrap().join().unwrap();
         }
+    }
+
+    /// A session with a desktop where something moves all the time.
+    #[cfg(unix)]
+    pub(crate) fn run_busy(a: Authed, handover: Option<crate::away::settings::Handover>, stop: Arc<AtomicBool>) {
+        let desk = Fake::default();
+        let (d, s) = (desk.clone(), stop.clone());
+        let moving = thread::spawn(move || {
+            while !s.load(Ordering::SeqCst) {
+                d.desk().pictures = vec![now_us()];
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let opts = SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: false, files: FileOptions::default(), udp: UdpOptions::default(), pads: false, fit: None, slot: Default::default(), person: Arc::new(Nobody), handover };
+        run(&desk, a, &opts, stop.clone());
+        stop.store(true, Ordering::SeqCst);
+        moving.join().unwrap();
     }
 
     #[test]
@@ -3743,6 +3789,78 @@ mod tests {
         Udp(bool),
         Config(u16),
         Frame { keyframe: bool, us: u64 },
+    }
+
+    #[test]
+    fn the_meeting_point_is_handed_over_only_between_paired_computers() {
+        use crate::away::{link::Link, settings};
+        use crate::protocol::AwayServer;
+        let dir = crate::cloud::store::temp_dir("session-handover");
+        let path = dir.join(settings::FILE);
+        let at = |h: &str| AwayServer::At(Link::parse(&format!("https://{h}/#{}", "A".repeat(26))).unwrap().to_string());
+        let handover = settings::Handover { path: path.clone(), closed: false, paired: Arc::new(|k| *k == [3; 32]), tell: |_| {} };
+        let desk = Fake::default();
+        let mut v = Viewer::handing(&desk, CAP_H264_420, None, handover.clone());
+        v.config();
+        assert_eq!(v.recv(), HostMsg::AwayServer(AwayServer::None));
+        v.send(ClientMsg::AwayServer(at("a.example")));
+        let end = Instant::now() + Duration::from_secs(5);
+        while settings::load(&path).unwrap().link().is_none() {
+            assert!(Instant::now() < end);
+            thread::sleep(Duration::from_millis(5));
+        }
+        let now = settings::load(&path).unwrap();
+        assert_eq!((now.link().map(|l| AwayServer::At(l.to_string())), now.from.as_deref(), now.unseen), (Some(at("a.example")), Some("test"), true));
+        drop(v.s);
+        v.host.take().unwrap().join().unwrap();
+        // A managed session: nothing is said, nothing is taken.
+        std::fs::remove_file(&path).unwrap();
+        let grant = grant(crate::cloud::Permissions { control: true, clipboard: crate::cloud::Direction::Both, files: crate::cloud::Direction::Both, audio: false, security_keys: Default::default() });
+        let mut v = Viewer::handing(&desk, CAP_H264_420, Some(grant), handover);
+        v.config();
+        assert!(matches!(v.recv(), HostMsg::VideoFrame { .. }));
+        v.send(ClientMsg::AwayServer(at("a.example")));
+        v.send(ClientMsg::Ping { client_time_us: 5 });
+        while !matches!(v.recv(), HostMsg::Pong { client_time_us: 5, .. }) {}
+        assert!(!path.exists());
+        drop(v.s);
+        v.host.take().unwrap().join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_meeting_point_waits_until_somebody_here_allows_everything() {
+        use crate::away::{link::Link, settings};
+        use crate::protocol::AwayServer;
+        let dir = crate::cloud::store::temp_dir("session-handover-gate");
+        let path = dir.join(settings::FILE);
+        let offer = || ClientMsg::AwayServer(AwayServer::At(Link::parse(&format!("https://a.example/#{}", "A".repeat(26))).unwrap().to_string()));
+        let handover = settings::Handover { path: path.clone(), closed: false, paired: Arc::new(|k| *k == [3; 32]), tell: |_| {} };
+        let desk = Fake::default();
+        desk.desk().allows = Some(Allows::Nothing);
+        let mut v = Viewer::handing(&desk, CAP_H264_420, None, handover);
+        let told = |v: &mut Viewer| all_messages(v).into_iter().filter(|m| matches!(m, HostMsg::AwayServer(_))).collect::<Vec<_>>();
+        for now in [Allows::Nothing, Allows::ToWatch] {
+            desk.desk().allows = Some(now);
+            v.send(offer());
+            assert_eq!(told(&mut v), [], "{now:?}");
+            assert!(!path.exists(), "{now:?}");
+        }
+        // Said then, and only once.
+        desk.desk().allows = Some(Allows::Everything);
+        desk.wait("the desktop", |d| d.recovered == 1);
+        assert_eq!(told(&mut v), [HostMsg::AwayServer(AwayServer::None)]);
+        // What came too early didn't count as the first offer.
+        v.send(offer());
+        for now in [Allows::Nothing, Allows::Everything] {
+            assert_eq!(told(&mut v), []);
+            desk.desk().allows = Some(now);
+        }
+        assert_eq!(told(&mut v), []);
+        assert!(settings::load(&path).unwrap().link().is_some());
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

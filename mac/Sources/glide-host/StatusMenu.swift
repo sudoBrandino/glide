@@ -53,6 +53,8 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     private let warningItem = NSMenuItem()
     /// Opens Settings → This Computer, which says why.
     private let loginWarningItem = NSMenuItem(title: "⚠︎ Glide Won't Start at Login…", action: #selector(showLoginState), keyEquivalent: "")
+    /// Another computer gave this Mac a server; opens Settings, which says more and can turn it off.
+    private let awayItem = NSMenuItem(title: "", action: #selector(showLoginState), keyEquivalent: "")
     /// Last security event (rejected viewer, paired, v1 viewer).
     private let noteItem = NSMenuItem()
     /// "Managed by Example Corp" (Glide Cloud, ENTERPRISE.md).
@@ -149,6 +151,9 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         loginWarningItem.target = self
         loginWarningItem.isHidden = true
         menu.addItem(loginWarningItem)
+        awayItem.target = self
+        awayItem.isHidden = true
+        menu.addItem(awayItem)
         tailscaleItem.target = self
         tailscaleItem.isHidden = true
         tailscaleItem.toolTip = "Click to copy this Mac's Tailscale address"
@@ -356,6 +361,8 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         warningItem.title = "⚠︎ Missing permission: " + warnings.joined(separator: ", ")
         warningItem.isHidden = warnings.isEmpty
         loginWarningItem.isHidden = !Hosting.shared.wontStartAtLogin
+        awayItem.isHidden = s.awayNotice == nil
+        if let n = s.awayNotice { awayItem.title = n.short }
 
         if let n = s.note {
             let t = DateFormatter.localizedString(from: n.at, dateStyle: .none, timeStyle: .short)

@@ -64,6 +64,8 @@ After that, the paired computer connects whenever you are logged in.
 | `glide host pair` | Pairs another computer |
 | `glide host paired` | Lists the paired computers |
 | `glide host unpair NAME` | Removes one |
+| `glide host anywhere LINK` | Lets paired computers reach this one from anywhere, through [your own small server](USER_GUIDE.md#from-anywhere-with-your-own-server) |
+| `glide host anywhere`, `glide host anywhere off` | Shows which server that is, or turns it off |
 
 From Glide 0.9.8 on, the picture travels over UDP, from this PC's port 7422, so a lost packet doesn't hold up
 the ones after it. That needs no firewall rule of its own: this PC sends first, and ufw lets the answers in.

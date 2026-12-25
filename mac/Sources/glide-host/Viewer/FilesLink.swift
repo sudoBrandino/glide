@@ -41,7 +41,7 @@ extension ViewerFiles {
 }
 
 /// A connection to a paired computer for its files only: no picture, sound or input, and the screen session that may
-/// run beside it isn't touched (PROTOCOL.md §15.1). It never pairs. Main thread, except where it says otherwise.
+/// run beside it isn't touched (PROTOCOL.md §15.1). Away from home it goes through the meeting point, like that one. It never pairs. Main thread, except where it says otherwise.
 final class FilesLink {
     enum State: Equatable {
         case connecting
@@ -80,6 +80,26 @@ final class FilesLink {
     private let lastPong = Stamp()
     private var policy: NSObjectProtocol?
 
+    // From anywhere (docs/design/AWAY.md), as in `ViewerSession`.
+    private final class AwayTry {
+        let link: AwayLink, learned: Bool, host: Data
+        var call: AwayCall?, start: DispatchWorkItem?
+        /// The address didn't work: whether a computer was there and refused, and how to report it.
+        var home: (answered: Bool, report: () -> Void)?
+        var failed: AwayNoCall?
+        init(link: AwayLink, learned: Bool, host: Data) { (self.link, self.learned, self.host) = (link, learned, host) }
+    }
+    private var away: AwayTry?
+    private var awayRests = AwayRests()
+    /// The present attempt goes through the server, or directly by way of it.
+    private var fromAway = false
+    /// Later than a session with a screen that connects at the same moment: a computer lets go of a call that
+    /// hasn't begun when the same viewer calls again.
+    private static let awayAfter = AwayRests.headStart + 0.8
+    private let sockets: CloudWebSocketFactory
+    private static var awayFile: URL { ViewerPaths.directory.appendingPathComponent(AwaySettings.file) }
+    private static var uptime: Double { ProcessInfo.processInfo.systemUptime }
+
     /// Written on `net`, read on the main thread.
     private final class Stamp: @unchecked Sendable {
         private let lock = NSLock()
@@ -92,7 +112,8 @@ final class FilesLink {
     private final class Door: @unchecked Sendable { var helloSent = false, open = false }
     private var door = Door()
 
-    init(target: ViewerTarget, label: String, identity: Curve25519.KeyAgreement.PrivateKey, candidates: (() -> [ViewerTarget])?) {
+    init(target: ViewerTarget, label: String, identity: Curve25519.KeyAgreement.PrivateKey, candidates: (() -> [ViewerTarget])?, sockets: @escaping CloudWebSocketFactory = AwayLine.sockets) {
+        self.sockets = sockets
         self.target = target; self.label = label; self.identity = identity; self.candidates = candidates ?? { [] }
         kept.onOver = { [weak self] _ in
             let n = ViewerFiles.Notice.failed("File transfer interrupted: connection lost")
@@ -111,6 +132,7 @@ final class FilesLink {
 
     /// On purpose: nothing goes on later, and no half file stays.
     func end() {
+        cancelAway()
         drop(lost: false)
         kept.forget()
         state = .stopped("")
@@ -140,6 +162,8 @@ final class FilesLink {
     // MARK: Connecting
 
     private func connect() {
+        cancelAway()
+        fromAway = false
         drop(lost: true)
         if let why = turnedOff {
             stop(why)
@@ -147,19 +171,115 @@ final class FilesLink {
             return
         }
         let pin = (try? ViewerStore.load())?.pinnedHosts[target.pinKey]
-        guard pin?.keyData != nil else { return stop("This Mac isn't paired with \(label) yet. Connect to it once first.") }
+        guard let pin, let key = pin.keyData else { return stop("This Mac isn't paired with \(label) yet. Connect to it once first.") }
         (dial, saved) = FindAgain.candidates(candidates(), target: target, pin: pin, skipBefore: false)
         savedFailure = nil
         state = .connecting
+        prepareAway(key, learned: pin.away)
         dial(0)
+    }
+
+    private func prepareAway(_ host: Data, learned: String?) {
+        guard !ManagedViewer.shared.isManaged, let server = AwayRests.server(own: .current(Self.awayFile), learned: learned) else { return }
+        let t = AwayTry(link: server.link, learned: server.learned, host: host)
+        away = t
+        guard awayRests.mayCall(t.link, now: Self.uptime) else {
+            t.failed = awayRests.last
+            return
+        }
+        let w = DispatchWorkItem { [weak self] in
+            guard let self, self.away === t else { return }
+            t.call = AwayCall(t.link, own: self.identity, host: t.host, factory: self.sockets) { [weak self] r in
+                DispatchQueue.main.async {
+                    if let self, self.away === t { return self.awayCame(t, r) }
+                    if case let .success(c) = r { c.close() }
+                }
+            }
+        }
+        t.start = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.awayAfter, execute: w)
+    }
+
+    private func cancelAway() {
+        away?.start?.cancel()
+        away?.call?.cancel()
+        away = nil
+    }
+
+    private func awayCame(_ t: AwayTry, _ r: Result<AwayCarrier, AwayNoCall>) {
+        switch r {
+        case let .failure(e):
+            t.failed = e
+            awayRests.failed(e, now: Self.uptime)
+            settleAway(t)
+        case let .success(c):
+            // The address hasn't proven to be this computer by now.
+            away = nil
+            drop(lost: true)
+            (dial, at, saved, savedFailure, fromAway) = ([], 0, 0, nil, true)
+            let now = attempt, name = label
+            // Turned off here, or another server: also this connection ends.
+            let was = AwaySettings.current(Self.awayFile)
+            c.end(when: { AwaySettings.current(Self.awayFile).ends(was) })
+            after(10, now) { $0.failed(now, "Timed out connecting to \(name)", other: false) }
+            c.connect(sessionQueue: net) { [weak self] conn in
+                DispatchQueue.main.async {
+                    guard let self, self.attempt == now, self.state == .connecting else {
+                        conn?.cancel()
+                        return c.close()
+                    }
+                    guard let conn else { return self.failed(now, "Can't connect to \(name): no local connection", other: false) }
+                    self.attach(conn, now)
+                    conn.stateUpdateHandler = { [weak self] st in
+                        switch st {
+                        case .failed, .cancelled: DispatchQueue.main.async { self?.closed(now, nil) }
+                        default: break
+                        }
+                    }
+                    self.connected(now)
+                }
+            }
+        }
+    }
+
+    /// The address didn't work. True while the server may still help; the attempt then goes on.
+    private func waitsForAway(_ why: String, answered: Bool, orElse report: @escaping () -> Void) -> Bool {
+        guard let t = away, t.home == nil, state == .connecting else { return false }
+        viewerLog("files: \(why); \(t.failed == nil ? "trying from anywhere" : "not reachable from anywhere either")")
+        t.home = (answered, report)
+        drop(lost: true)
+        settleAway(t)
+        return true
+    }
+
+    /// Both ways failed: says what helps most.
+    private func settleAway(_ t: AwayTry) {
+        guard away === t, let h = t.home, let why = t.failed else { return }
+        away = nil
+        if AwayRests.homeSaysMore(answered: h.answered, learned: t.learned, away: why) { return h.report() }
+        failed(attempt, "Can't reach \(label) at its address or through the server: \(why)", other: false)
     }
 
     private func dial(_ i: Int) {
         drop(lost: true)
-        at = i; greeted = false; helloSent = false
-        let now = attempt, to = dial[i]
+        at = i
+        let now = attempt, to = dial[i], name = label
         guard let port = NWEndpoint.Port(rawValue: to.port) else { return stop("Bad port \(to.port)") }
         let conn = NWConnection(host: NWEndpoint.Host(to.host), port: port, using: SecureChannel.tcpParameters())
+        attach(conn, now)
+        conn.stateUpdateHandler = { [weak self] st in
+            switch st {
+            case .ready: DispatchQueue.main.async { self?.connected(now) }
+            case let .failed(e), let .waiting(e): DispatchQueue.main.async { self?.failed(now, "Can't reach \(name) (\(e))", other: true) }
+            default: break
+            }
+        }
+        after(dial.count > 1 ? 4 : 10, now) { $0.failed(now, "Timed out connecting to \(name)", other: true) }
+        conn.start(queue: net)
+    }
+
+    private func attach(_ conn: NWConnection, _ now: Int) {
+        greeted = false; helloSent = false
         let ch = SecureChannel(connection: conn, queue: net)
         ch.maxRecordBytes = SecureChannel.preAuthMaxRecord
         channel = ch
@@ -174,15 +294,6 @@ final class FilesLink {
         files = f
         ch.onMessage = { [weak self, weak ch] d in if let ch { self?.received(d, now, ch, door, f) } }
         ch.onClose = { [weak self] e in DispatchQueue.main.async { self?.closed(now, e) } }
-        conn.stateUpdateHandler = { [weak self] st in
-            switch st {
-            case .ready: DispatchQueue.main.async { self?.connected(now) }
-            case let .failed(e), let .waiting(e): DispatchQueue.main.async { self?.failed(now, "Can't reach \(name) (\(e))", other: true) }
-            default: break
-            }
-        }
-        after(dial.count > 1 ? 4 : 10, now) { $0.failed(now, "Timed out connecting to \(name)", other: true) }
-        conn.start(queue: net)
     }
 
     private func after(_ s: TimeInterval, _ now: Int, _ f: @escaping (FilesLink) -> Void) {
@@ -206,6 +317,7 @@ final class FilesLink {
         guard now == attempt, let ch = channel else { return }
         switch r {
         case let .success(c):
+            cancelAway()  // this is the computer
             // A computer that wants to pair doesn't know this Mac. That needs the person, in a normal session.
             guard !c.pairing else { return stop(ViewerStatusText.authResult(.unknownViewer, host: label, type: .unknown)) }
             let hello = ClientMessage.filesHello(version: 2, flags: 0, name: Host.current().localizedName ?? "Mac").encoded, door = door
@@ -217,10 +329,14 @@ final class FilesLink {
             case let SecureChannel.ViewerFailure.hostKeyChanged(_, presented):
                 // Often another computer that got the address.
                 let text = ViewerStatusText.hostKeyChanged(host: target.display, presented: presented, type: .unknown)
-                if !tryNext(orElse: { [weak self] in self?.stop(text) }) { stop(text) }
+                let report = { [weak self] in
+                    guard let self, !self.waitsForAway(text, answered: true, orElse: { [weak self] in self?.stop(text) }) else { return }
+                    self.stop(text)
+                }
+                if !tryNext(orElse: report) { report() }
             case let GlideHandshake.HandshakeError.status(version, st):
                 let text = ViewerStatusText.refused(status: st, version: version, host: label)
-                st == GlideHandshake.statusUnsupportedVersion ? stop(text) : failed(now, text, other: false)
+                st == GlideHandshake.statusUnsupportedVersion ? stop(text) : failed(now, text, other: false, answered: true)
             default: failed(now, "\(label) didn't accept the connection (\(e))", other: true)
             }
         }
@@ -257,8 +373,9 @@ final class FilesLink {
     private func greeted(_ now: Int, _ name: String) {
         guard now == attempt, let key = (try? ViewerStore.load())?.pinnedKey(for: target) else { return }
         greeted = true
+        if fromAway { awayRests.worked() }
         files?.identify(FilePeer(key: key))
-        viewerLog("files: connected to \(label) for its files")
+        viewerLog("files: connected to \(label) for its files\(fromAway ? ", from anywhere" : "")")
         ping = Timer.scheduledTimer(withTimeInterval: Self.pingEvery, repeats: true) { [weak self] _ in self?.sendPing() }
         sendPing()
     }
@@ -294,23 +411,28 @@ final class FilesLink {
 
     private func closed(_ now: Int, _ e: Error?) {
         guard now == attempt else { return }
-        // It let us in, and left at a message that it doesn't know (§15.1).
-        if state == .connecting, helloSent, !greeted {
+        // It let us in, and left at a message that it doesn't know (§15.1). One that can be called from anywhere knows it.
+        if state == .connecting, helloSent, !greeted, !fromAway {
             return stop("\(label) closed the connection. Its files need a newer Glide there.")
         }
         failed(now, state == .open ? "Connection to \(label) lost" : "\(label) closed the connection", other: false)
     }
 
-    /// `other`: another of its addresses may work.
-    private func failed(_ now: Int, _ why: String, other: Bool) {
+    /// `other`: another of its addresses may work. `answered`: a computer was there and refused.
+    private func failed(_ now: Int, _ why: String, other: Bool, answered: Bool = false) {
         guard now == attempt else { return }
-        let report = { [weak self] in
+        if fromAway, !greeted, state == .connecting { awayRests.failed(.failed(why), now: Self.uptime) }
+        let giveUp = { [weak self] in
             guard let self else { return }
             self.drop(lost: true)
             let s = self.backoff.next()
             viewerLog("files: \(why); trying again in \(s) s")
             self.state = .waiting(why)
             self.after(s, self.attempt) { $0.connect() }
+        }
+        let report = { [weak self] in
+            guard let self, !self.waitsForAway(why, answered: answered, orElse: giveUp) else { return }
+            giveUp()
         }
         if !(other && state == .connecting && tryNext(orElse: report)) { report() }
     }
@@ -329,6 +451,7 @@ final class FilesLink {
     }
 
     private func stop(_ why: String) {
+        cancelAway()
         drop(lost: false)
         viewerLog("files: \(why)")
         state = .stopped(why)

@@ -428,12 +428,17 @@ mod tests {
         use crate::host::fit::keeper::{Fitter, Undo};
         use crate::host::fit::{switch::Switch, Setting};
         let mut program = std::process::Command::new("charmap.exe").spawn().unwrap();
-        std::thread::sleep(Duration::from_secs(4));
+        let mine = |w: Vec<Window>| w.into_iter().filter(|w| w.pid == program.id()).collect::<Vec<_>>();
+        // A busy PC takes its time to show the window, and the window to find its place.
+        let since = std::time::Instant::now();
+        while mine(Pc.windows()).is_empty() && since.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        std::thread::sleep(Duration::from_secs(1));
         let mut s = Switch(Pc);
         let main = Pc.monitors().into_iter().find(|m| m.at == (0, 0)).expect("a monitor");
         let look = s.look(Some(&main.device)).unwrap();
         println!("{look:?}");
-        let mine = |w: Vec<Window>| w.into_iter().filter(|w| w.pid == program.id()).collect::<Vec<_>>();
         // As far to the lower right as a smaller desktop doesn't reach.
         let mut w = mine(Pc.windows()).pop().expect("a window");
         let (cw, ch) = (w.rect[2] - w.rect[0], w.rect[3] - w.rect[1]);

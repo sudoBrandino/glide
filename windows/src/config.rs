@@ -36,6 +36,10 @@ pub struct PinnedHost {
     pub name: String,
     /// When it was paired (RFC 3339 UTC).
     pub paired: String,
+    /// The meeting point where this host can be reached from anywhere, as it said itself (its link).
+    /// Used for this host only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub away: Option<String>,
     /// Its names on the local network, for when its address changes (`find_again`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub network_names: Vec<String>,
@@ -623,7 +627,7 @@ fn save(path: &Path, c: &Config) -> io::Result<()> {
     result
 }
 
-fn lock_config(path: &Path) -> io::Result<File> {
+pub(crate) fn lock_config(path: &Path) -> io::Result<File> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }

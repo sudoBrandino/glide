@@ -384,6 +384,7 @@ in place (unused) so a rollback to v1 binaries still works.
 | `0x20` | RequestKeyframe | (none) |
 | `0x21` | SetMode | `u8 mode` (0 fast, 1 sharp), `u32 bitrate_kbps` (0 = auto), `u8 max_fps` (0 = keep) |
 | `0x30` | Ping | `u64 client_time_us` |
+| `0x48` | AwayServer | a server for a host that has none — see §3.9 (only after the host sent one with state 0) |
 | `0x50` | Clipboard | clipboard snapshot, see §5 (only after the host sent `ClipboardCaps`) |
 | `0x52` | ClipboardSwitch | `u8 on` — clipboard sync on or off for this session, see §5 (only after a `ClipboardCaps` with bit 3) |
 | `0x62` | AudioEnable | `u8 enabled` — see §3.2 |
@@ -454,6 +455,7 @@ dimensions separately.
 | `0x45` | — | reserved for §3.6 |
 | `0x46` | HostState | `u8 screen`, `u8 access` — the host shows a screen the viewer can't see or use, see §3.7 (only to clients with caps bit 21) |
 | `0x47` | HostType | `u8 type` — what kind of computer the host is, see §3.8 |
+| `0x48` | AwayServer | where the host can be reached from anywhere — see §3.9 |
 | `0x50` | Clipboard | clipboard snapshot, see §5 (only to clients with caps bit 8) |
 | `0x51` | ClipboardCaps | `u32 formats`, `u32 max_bytes` — see §5 (only to clients with caps bit 8) |
 | `0x60` | AudioConfig | see §3.2 (only to clients with caps bit 9) |
@@ -1018,6 +1020,35 @@ HostType {Mac}      47 01
 HostType {Windows}  47 02
 HostType {Linux}    47 03
 ```
+
+## 3.9 Meeting point (v1.22)
+
+Two paired computers can reach each other from anywhere through a meeting point, a small server that somebody
+runs ([AWAY_PROTOCOL.md](AWAY_PROTOCOL.md)). They tell each other about it in a normal session.
+
+| type | name | payload |
+|----|----|----|
+| `0x48` (both ways) | AwayServer | `u8 state`: `0` none, `1` set, `2` off. With state 1, `str link` follows: `https://HOST[:PORT]/#KEY`, at most 512 bytes |
+
+Rules:
+- A host that knows this message sends it once, right after `HostType`, also when it has no server. It has no caps
+  bit: older viewers ignore it. Where the host's desktop asks somebody there first ([LINUX_HOST.md](LINUX_HOST.md#what-each-desktop-allows)),
+  it is sent only once they have allowed the control, and an offer that comes before that is ignored. `2` means that a person turned this off there, or that the host listens only on some networks on purpose.
+- A viewer sends one only after it got one with state 0, at most once in a session, and only with state 1. An older host would drop it, but viewers don't
+  rely on that (§3.6). It offers only a link that a person set on the viewer, never one that it got from another computer. A view-only viewer offers
+  nothing.
+- **What a host does with an offer:** if it still has no server and nobody turned this off, it uses this one, and says so on its
+  own screen until somebody there has seen it. The first offer in a session counts. It remembers the viewer's key with the link: when that viewer
+  is removed, the host stops using the server at once and says so on its screen.
+- **Only `https`.** A link in this message with `http` is ignored on both sides, also one to a loopback address (AWAY_PROTOCOL.md §1).
+- **What a viewer does with the host's link:** it keeps it for this host only, next to the host's pinned key, and uses it for no other. State 0 and 2 remove it (with
+  0, the link it offers takes its place).
+- Neither side sends this in a managed session, on a managed device or when LAN mode is off. Both ignore one that arrives there.
+- Neither side sends it on a connection for files only (§15.1). Such a connection can itself come through a meeting point.
+- The link holds the server's access key: it is never logged. It gives nobody access to a computer.
+- A state that isn't listed, a missing or longer link and one that doesn't parse are ignored. So are bytes after the fields.
+
+Reference encodings: `handover` in `docs/away-vectors.json`.
 
 ## 3.10 Touch and pen (v1.18)
 

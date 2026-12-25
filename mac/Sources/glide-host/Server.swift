@@ -525,6 +525,12 @@ final class Server: @unchecked Sendable {
         }, onAuth: onAuthenticated, onEnd: onEnd)
     }
 
+    /// A paired viewer's call through a meeting point (HostAway.swift): adopted like a connection that this
+    /// Mac dialed, accepted only from `viewer`. The carrier ends with the connection.
+    func adoptAway(_ conn: NWConnection, queue: DispatchQueue, carrier: AwayCarrier, viewer: Data) {
+        adopt(conn, queue: queue, outbound: true, configure: { $0.away = (carrier, viewer) })
+    }
+
     /// `outbound`: the dialer opened `conn`; the session then stays out of the inbound rate limiter
     /// (the dialer has its own backoff, see `scheduleRedial`).
     private func adopt(_ conn: NWConnection, queue: DispatchQueue? = nil, outbound: Bool = false, configure: ((Session) -> Void)? = nil,
@@ -551,6 +557,7 @@ final class Server: @unchecked Sendable {
         s.lanAllowed = { [weak self] in self?.isLANAllowed ?? false }
         s.udpSocket = { [weak self] ip in self?.leaseUdpSocket(localIP: ip) }
         s.releaseUdpSocket = { [weak self] u in if let self { self.releaseUdpSocket(u) } else { u.close() } }
+        if s.relaySessionId == nil { s.handover = HostAway.handover(tailscaleOnly: settings.tailscaleBindOnly) }
         s.foldersOn = { [weak self] in self?.settings.files.folders ?? false }
         s.managedBusy = { [weak self] in self?.sessions.managedBusy ?? false }
         // A paused host still answers the handshake preamble (status 2) so the viewer can say why.

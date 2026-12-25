@@ -8,6 +8,7 @@ import GlideCore
 // docs/test-vectors-rust.json (Rust-generated transcript) and docs/noise-vectors.json (official
 // Noise vectors), all next to the path given (default ../docs/test-vectors.json).
 // Usage: glide-selftest [path/to/test-vectors.json]
+//        glide-selftest --away ../docs   (only the tests for reaching a computer from anywhere)
 //        glide-selftest --file-host PORT [--key-file F] [...]   (file-transfer e2e host, FileHost.swift)
 
 var failures = 0
@@ -579,6 +580,11 @@ func trackerChecks() {
 }
 
 if CommandLine.arguments.dropFirst().first == "--file-host" { runFileHost(Array(CommandLine.arguments.dropFirst(2))) }
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--away" {
+    do { try awayTests(vectorsDir: URL(fileURLWithPath: CommandLine.arguments[2])) } catch { check(false, "away threw \(error)") }
+    print(failures == 0 ? "\nALL TESTS PASSED" : "\n\(failures) FAILED")
+    exit(failures == 0 ? 0 : 1)
+}
 if CommandLine.arguments.dropFirst().first == "--config-lock-worker" { runConfigLockWorker(Array(CommandLine.arguments.dropFirst(2))) }
 /// PROTOCOL.md §3.4 reference bytes and the docs/LATENCY.md block code (the Rust viewer and
 /// tools/mock_host.py --selftest check the same vectors).
@@ -652,6 +658,10 @@ do {
     let vpath = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "../docs/test-vectors.json"
     try udpTests(vectorsDir: URL(fileURLWithPath: vpath).deletingLastPathComponent())
 } catch { failures += 1; print("  FAIL udp video threw \(error)") }
+do {
+    let vpath = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "../docs/test-vectors.json"
+    try awayTests(vectorsDir: URL(fileURLWithPath: vpath).deletingLastPathComponent())
+} catch { failures += 1; print("  FAIL away threw \(error)") }
 secureScreenTests(vectors: URL(fileURLWithPath: CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "../docs/test-vectors.json")
     .deletingLastPathComponent().appendingPathComponent("secure-vectors.json").path)
 inputValidationTests()

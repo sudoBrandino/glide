@@ -101,6 +101,14 @@ final class Session: @unchecked Sendable {
     }
     /// The viewer set caps bit 13: DisplayList / DisplayChanged / SelectDisplay (PROTOCOL.md §3.5).
     private var displaysEnabled = false
+    /// How this session hands over the server for reaching this Mac from anywhere (PROTOCOL.md §3.9); nil
+    /// in a managed session. Set before `start()`.
+    var handover: AwayHandover?
+    /// The viewer offered its server: only its first word counts.
+    private var heardAwayServer = false
+    /// The session runs over a meeting point (docs/AWAY_PROTOCOL.md §5): its tunnel, and the paired viewer
+    /// that called. Only that viewer is accepted, and pairing counts as closed. Set before `start()`.
+    var away: (carrier: AwayCarrier, viewer: Data)?
     /// Security-key channels (PROTOCOL.md §7): created at auth if the viewer set caps bit 17;
     /// SkCaps goes out after ServerHello and the other caps. Session queue only.
     private var securityKeys: SessionSecurityKeys?
@@ -344,7 +352,7 @@ final class Session: @unchecked Sendable {
                 PeerLog.line(addr, "session \(self?.id ?? 0): \(addr) is rate-limited (\(Int(left.rounded(.up))) s left); refusing")
                 return (GlideHandshake.statusRateLimited, 0)
             }
-            return (GlideHandshake.statusOK, pc.window.isOpen() ? GlideHandshake.hostFlagPairingOpen : 0)
+            return (GlideHandshake.statusOK, self?.away == nil && pc.window.isOpen() ? GlideHandshake.hostFlagPairingOpen : 0)
         }) { [weak self] result in
             guard let self, !self.ended else { return }
             switch result {
@@ -377,6 +385,11 @@ final class Session: @unchecked Sendable {
         clientName = name
         channel.maxRecordBytes = SecureChannel.preAuthMaxRecord
         channel.startReceiving()
+        if let away, away.viewer != acc.viewerKey || acc.info.pairRequest {
+            securityLog("session \(id): from anywhere: refused “\(name)” (\(fp)): not the viewer that called, or it asked to pair")
+            reject(.unknownViewer)
+            return
+        }
         let pc = PairingController.shared
         var replacing: Int?
         let decision = HostAuth.decide(viewerKey: acc.viewerKey, pairRequest: acc.info.pairRequest, relaySessionId: relaySessionId, grants: grants,
@@ -744,6 +757,7 @@ final class Session: @unchecked Sendable {
             onAuthenticated?(self)
             if ended || phase == .rejected { return }  // rejected by the server (paused, busy)
             HostStatus.shared.sessionAuthed(id: id, name: name, endpoint: channel.connection.endpoint, viewW: viewW, viewH: viewH)
+            if away != nil { HostStatus.shared.awaySession(id: id) }
             if let g = grant { HostStatus.shared.managedSession(id: id, grant: g) }
             Power.wakeDisplay()
             displayAssertion = Power.preventDisplaySleep()
@@ -905,6 +919,10 @@ final class Session: @unchecked Sendable {
         case let .file(m): files?.handle(m)  // nil unless negotiated in this authenticated session
         case let .securityKey(m): securityKeys?.receive(m)  // nil unless the viewer set caps bit 17 (§7.7)
         case let .usb(m): usb?.receive(m)  // nil unless the viewer set caps bit 18 (§8.1)
+        case let .awayServer(m):
+            guard let handover, !heardAwayServer else { return }
+            heardAwayServer = true
+            if handover.heard(m, viewer: clientName, key: viewerKey ?? Data()) { HostAway.shared.given() }
         case let .udp(.answer(st, port)):
             if case let .late(reply) = udpLateAnswers.answer(status: st) {
                 // The answer to an offer that timed out: an accepting viewer made path state, which
@@ -914,7 +932,8 @@ final class Session: @unchecked Sendable {
                 return
             }
             guard let u = udp else { peerLog("session \(id): ignoring a UdpAnswer nothing was offered for"); return }
-            let (line, probing) = u.answer(status: st, port: port)
+            // From anywhere, the tunnel's local port stands for the viewer.
+            let (line, probing) = u.answer(status: st, port: away == nil ? port : away?.carrier.videoPort(for: u.socket.port) ?? port)
             log("session \(id): udp: " + line)
             if !probing { u.stop(); udp = nil }  // declined: the viewer chose TCP, no retry
         case let .udp(.close(epoch, reason)):
@@ -1105,6 +1124,7 @@ final class Session: @unchecked Sendable {
                 sentHello = true
                 self.send(.serverHello(version: GlideHandshake.version, hostName: Host.current().localizedName ?? "Mac", config: cfg))
                 self.send(.hostType(.mac))
+                if self.relaySessionId == nil, let h = self.handover { self.send(.awayServer(h.says)) }
                 if let sharpCfg { self.send(.sharpLayerConfig(sharpCfg)) }
                 if let clip = self.clipboard {
                     // Only to viewers with caps bit 8 or 24 (PROTOCOL.md §5), and only after ServerHello.
@@ -1272,6 +1292,11 @@ final class Session: @unchecked Sendable {
             log("session \(id): udp: not offered: an answer to a timed-out offer may still come")
             return
         }
+        // Through the server, UDP would gain nothing; the direct path may come at any moment.
+        if let away, away.carrier.direct == nil {
+            channel.queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.offerUdp() }
+            return
+        }
         let why: String?
         let peerIP = Self.hostString(channel.connection.endpoint)
         let localIP = channel.connection.currentPath?.localEndpoint.flatMap(Self.hostString)
@@ -1279,7 +1304,7 @@ final class Session: @unchecked Sendable {
         if !settings.udpEnabled { why = "off on this host (host.json udp.enabled or GLIDE_UDP=0)" }
         else if videoLock.withLock({ udpEpochsUsedUp }) { why = "the session used up its 65535 epochs" }
         else if relaySessionId != nil { why = "the session is relayed by Glide Cloud" }
-        else if UdpPeer.isLoopback(address) { why = "the viewer is on a loopback address" }
+        else if away == nil, UdpPeer.isLoopback(address) { why = "the viewer is on a loopback address" }
         else if peerIP == nil { why = "the viewer's address is unknown" }
         else if localIP == nil { why = "the session's local address is unknown" }
         else if let s = udpSocket(localIP!) { socket = s; why = UdpPeer.make(ip: peerIP!, port: 1, family: s.family) == nil ? "the UDP socket on \(localIP!) can't reach \(peerIP!)" : nil }
@@ -1304,6 +1329,7 @@ final class Session: @unchecked Sendable {
         u.onSent = { [weak self] sent in self?.udpFramesSent(sent) }
         u.releaseSocket = { [weak self] s in if let self { self.releaseUdpSocket(s) } else { s.close() } }
         udp = u
+        _ = away?.carrier.videoPort(for: socket.port)  // from now on, the viewer's datagrams get here
         send(.udp(u.offer))
         // A viewer answers every offer (§9.1); one that doesn't stays on TCP.
         channel.queue.asyncAfter(deadline: .now() + Self.udpAnswerTimeout) { [weak self, weak u] in
