@@ -79,6 +79,10 @@ impl Dispatch<wl_touch::WlTouch, ()> for State {
             E::Up { id, .. } if s.contacts.fingers.contains(&id) => {
                 s.contacts.fingers.retain(|f| *f != id);
                 s.events.push(finger(id, Phase::Up, (0.0, 0.0)));
+                // GNOME 50 sends no frame after the last one until a finger comes down again.
+                if s.contacts.fingers.is_empty() {
+                    s.events.push(Event::Touched);
+                }
             }
             E::Frame => s.events.push(Event::Touched),
             // The desktop made a gesture of its own out of them. No frame follows.
