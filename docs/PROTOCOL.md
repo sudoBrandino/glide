@@ -374,8 +374,8 @@ in place (unused) so a rollback to v1 binaries still works.
 | `0x12` | MouseWheel | `f32 dx`, `f32 dy` — in wheel notches (1.0 = one notch, fractional OK). `dy > 0` = wheel pushed away from user (scroll up). `dx > 0` = scroll right |
 | `0x13` | Key | `u16 hid_usage` (USB HID Keyboard page 0x07), `u8 down` (1/0). A down for an already-held key is an autorepeat |
 | `0x14` | ReleaseAll | (none) — host releases every held key/button |
-| `0x15` | ViewSize | `u16 view_w`, `u16 view_h` — physical pixels of the monitor/area the viewer will present on (the window's current monitor in fullscreen). Sent whenever it changes (window moved to another monitor, display mode change). The host re-captures so the encoded width ≤ `view_w` and follows with `VideoConfig` + keyframe |
-| `0x16` | SetDisplayPreference | `u8 mode` — Mac display-mode preference for this session, see §3.3 |
+| `0x15` | ViewSize | `u16 view_w`, `u16 view_h` — physical pixels of the monitor/area the viewer will present on (the window's current monitor in fullscreen). Sent whenever it changes (window moved to another monitor, display mode change). The host re-captures so the encoded width ≤ `view_w` and follows with `VideoConfig` + keyframe. Optionally followed by `u16 screen_w`, `u16 screen_h`, `u16 scale`, see §3.3 |
+| `0x16` | SetDisplayPreference | `u8 mode` — display-mode preference for this session, see §3.3 |
 | `0x17` | Scroll | `u8 flags`, `f32 dx`, `f32 dy` — wheel/touchpad scroll with its source, see §3.6 (only after `InputCaps` bit0) |
 | `0x18` | MouseDelta | `i16 dx`, `i16 dy` — relative pointer motion, see §3.6 (only after `InputCaps` bit1) |
 | `0x19` | KeyExtra | `u8 kind`, then a kind-specific body: lock-key state or a consumer (media) key, see §3.6 (only after `InputCaps` bit2/bit3) |
@@ -469,6 +469,9 @@ Rules:
 - A `VideoConfig` (or `ServerHello`) always precedes the first `VideoFrame` of a new
   configuration, and the next `VideoFrame` is a keyframe. Client must reset its decoder.
 - Keyframes carry VPS/SPS/PPS (HEVC) or SPS/PPS (H.264) in-band, Annex-B with 4-byte start codes.
+- An H.264 picture has at most 36864 blocks of 16x16 pixels (4096 x 2304 has exactly that many; level 5.2):
+  many decoders take no larger ones. The host scales a larger display down, in its shape. Hosts up to
+  Glide 0.9.8 may send larger ones.
 - No B-frames; decode order == display order. Client should display every frame immediately.
 - The host only sends frames when the screen changes; long gaps are normal.
 - `CursorShape` sizes are in **host pixels**; client may scale by its own view scale. `w` and `h`
@@ -497,6 +500,16 @@ is the request time. Base frames captured after the request may arrive before th
 the host then sends a base-layer patch (rects, or a full update) re-applying everything that
 changed since the request. Applying frames in arrival order is therefore always correct: the
 canvas ends up matching the host once the patch arrives.
+
+A viewer whose decoders run side by side doesn't have to make the base layer wait for a sharp frame
+before it. It may show a later base frame first, as long as the sharp frame, once decoded, doesn't
+cover it: the later rects go back on top (from the newest base picture, which has them all), and a
+sharp frame older than a whole base picture on screen is dropped. While the canvas holds no sharp
+pixels, a base frame with rects may also be shown whole. Both end in the same picture as arrival order.
+
+Both layers MUST be converted to RGB in exactly the same way, whatever color description (VUI) their
+streams carry: BT.709 matrix, limited range, 4:2:0 chroma sited on the even columns, between two rows.
+A viewer whose sharp-layer decoder keeps failing sends `SetMode` with mode 0 and goes on without it.
 
 Rects are clamped to the frame, already padded by the host for codec bleed; the viewer applies
 them as-is. Hosts MUST align rect edges to multiples of 16 encoded pixels (so 4:2:0 chroma never
@@ -567,10 +580,10 @@ AudioFrame  {seq 7, t 1000000 µs, L/R 1,-1, 32767,-32768} 61 07000000 40420f000
 AudioEnable {0}                                         62 00
 ```
 
-## 3.3 Mac display preference (v1.3)
+## 3.3 Display preference (v1.3)
 
-The host may switch the Mac's display mode to suit the viewer (`automatic` policy, configurable on
-the Mac). The viewer can choose the preference **for the current session**:
+The host may switch its display mode to suit the viewer (`automatic` policy, configurable on
+the host). The viewer can choose the preference **for the current session**:
 
 | dir | type | name | payload |
 |----|----|----|----|
@@ -583,7 +596,7 @@ the Mac). The viewer can choose the preference **for the current session**:
 
 - `SetDisplayPreference` applies immediately (the host may switch modes, then re-captures:
   `VideoConfig` + keyframe as usual). It lasts until the session ends; it is not persisted, and a
-  change of the policy on the Mac itself overrides it. Unknown values are ignored.
+  change of the policy on the host itself overrides it. Unknown values are ignored.
 - `DisplayInfo` reports the preference in force for this session and the current mode: `mode_w` ×
   `mode_h` is the "looks like" size in points, `hidpi` = 1 if the mode has Retina backing (pixels =
   2× points). `0×0` = unknown. The host sends it right after `ServerHello` (and the clipboard/audio
@@ -591,13 +604,46 @@ the Mac). The viewer can choose the preference **for the current session**:
 - Older peers ignore these: viewers ignore unknown host message types; a host that doesn't know
   `0x16` logs and drops it. A viewer that never got `DisplayInfo` should treat the feature as unavailable.
 
+**PC and Linux hosts (v1.17)** use the same messages (docs/design/FITTED_SCREEN.md):
+
+- `mode_w` × `mode_h` in `DisplayInfo` is the display's mode in pixels and `hidpi` is 0; the scale is
+  the one in `VideoConfig`. `crisp`, `smooth` and `retina` stand for a scale of 100, 150 and 200 %, on
+  the mode that suits the viewer best. `automatic` changes the mode and the scale only if that is
+  clearly better.
+- The host answers every `SetDisplayPreference` with a value it knows with a `DisplayInfo`, even if nothing
+  changed. It may refuse one (a full-screen game runs): it then goes on with the one before, and the
+  `DisplayInfo` says so.
+- Nothing of this happens in a view-only session (§3): the host sends no `DisplayInfo` there.
+
+**The viewer's screen.** `view_w` × `view_h` in `ViewSize` can be a window, and a monitor that follows
+every change of a window's size would flicker. So a viewer adds three fields to `ViewSize`:
+
+| field | |
+|----|----|
+| `u16 screen_w`, `u16 screen_h` | the whole screen its window is on, in physical pixels, as it is turned now, within the viewer's own limit for the picture's size if it has one |
+| `u16 scale` | how much that screen enlarges its content, in percent: 100, 150, 200 on a Retina display |
+
+- The payload has 4 bytes, or 10 with these fields. A receiver takes one or the other, ignores what
+  follows the 10 bytes, and treats a payload of 5 to 9 bytes as malformed.
+- A screen that isn't between 320×200 and 16384×16384 is unknown, and so is a scale that isn't
+  between 50 and 500. `0` says it on purpose.
+- A viewer sends such a `ViewSize` once, right after the `HostType` (§3.8) of a PC or Linux computer,
+  and again when one of the values changed. A screen that is being turned is sent when it is at rest.
+- A host whose `automatic` needs the screen leaves its display alone until it knows it. It doesn't
+  switch a real monitor again because the viewer's screen changed.
+- Older hosts read the first 4 bytes and ignore the rest.
+
 Reference encodings (both implementations test these):
 
 ```
 SetDisplayPreference {3 retina}                     16 03
 DisplayInfo {automatic, 1920x1080, hidpi}           05 00 8007 3804 01
 DisplayInfo {manual, 2560x1600, not hidpi}          05 04 000a 4006 00
+ViewSize {1600x900}                                 15 4006 8403
+ViewSize {1600x900, screen 3024x1964, 200 %}        15 4006 8403 d00b ac07 c800
 ```
+
+More of `ViewSize` is in `docs/display-vectors.json` (`view_sizes`).
 
 ## 3.4 Latency instrumentation (v1.4)
 

@@ -50,18 +50,25 @@ final class StreamGate: @unchecked Sendable {
     /// A ServerHello arrived: true if it is allowed (ClientHello was sent), and streaming starts.
     func acceptServerHello() -> Bool {
         lock.lock(); defer { lock.unlock() }
-        if helloSent { streaming = true }
+        if helloSent {
+            streaming = true
+            clock.start(now)
+        }
         return helloSent
     }
 
     var isStreaming: Bool { lock.lock(); defer { lock.unlock() }; return streaming }
 
-    /// When the last Pong arrived (system uptime), stamped on the network queue: the ping timer
-    /// measures liveness from here, so a busy main thread (menu tracking, a modal sheet) that
-    /// handles the Pong late doesn't make a live connection look dead.
-    private var pongAt = 0.0
-    func pongReceived() { lock.withLock { pongAt = ProcessInfo.processInfo.systemUptime } }
-    var lastPongAt: Double { lock.withLock { pongAt } }
+    /// How long the host hasn't answered. Kept on the network queue, where the Pongs arrive: neither a
+    /// busy main thread (menu tracking, a modal sheet) nor a pause of that queue looks like silence.
+    private var clock = SilenceClock()
+    private var quiet = 0.0
+    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+    func pongReceived() { lock.withLock { clock.heard(now) } }
+    /// Every `SilenceClock.every` seconds, on the network queue.
+    func tick() { lock.withLock { quiet = clock.tick(now) } }
+    /// Seconds without an answer at the last `tick`.
+    var silence: TimeInterval { lock.withLock { quiet } }
 
     func close() {
         lock.lock()
@@ -123,7 +130,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 
     private let net = DispatchQueue(label: "glide.viewer.net", qos: .userInteractive)
     private var channel: SecureChannel?
-    private var decoder: VideoDecoder?
+    private(set) var decoder: PictureDecoder?
+    /// What this connection asks for: hybrid where this Mac shows the sharp layer (PROTOCOL.md §3.1).
+    private var mode: StreamMode = .fast
     /// One for each connection, like the decoder.
     private var sound: SoundPlayer?
     private var muted: Bool
@@ -158,7 +167,6 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private var retryWork: DispatchWorkItem?
     private var deadlineWork: DispatchWorkItem?
     private var closing = false
-    private var lastPong = 0.0
     private var streamStart = 0.0
     private var lastAppliedSize: CGSize?
     private var pingTimer: Timer?
@@ -168,6 +176,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private var hostName = ""
     private var config: VideoConfig?
     private var sentViewSize: (w: Int, h: Int)?
+    /// This Mac's display as the host knows it; only one that isn't a Mac is told (§3.3).
+    private var sentScreen: ViewerScreen?
+    private var hostDisplay: HostDisplay?
     private var lastKeyframeRequest = Date.distantPast
     private var scroll = ScrollAccumulator()
     /// Closed while input doesn't reach the PC's screen (PROTOCOL.md §3.7).
@@ -214,6 +225,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
     private var sessionLog: SessionLog?
     /// Whether to decode while the window can't be seen.
     private var hidden = HiddenWindow(visible: true)
+    /// For tests, where macOS may call the window covered: pictures are decoded and shown anyway.
+    var countsAsSeen = false
+    private var isSeen: Bool { countsAsSeen || window.occlusionState.contains(.visible) }
     /// The UDP video path; nil when it's off, or the session is relayed by Glide Cloud.
     private var udp: UdpViewer?
     private var videoOnUdp = false
@@ -324,6 +338,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         super.init()
         window.delegate = self
         video.input = self
+        SharpSupport.shared.start()
         keys.sink = self
         pads.note = { [weak self] text in DispatchQueue.main.async { self?.toast.show(text, seconds: 4) } }
         card.onAction = { [weak self] a in self?.cardAction(a) }
@@ -468,6 +483,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         s.inputReachesScreen = inputGate.isOpen
         s.hostType = hostType
         s.displays = displays
+        s.hostDisplay = hostDisplay
         s.fullScreen = isFullScreen
         s.keyboardReleased = keyboardReleased
         s.statsShown = statsShown
@@ -495,6 +511,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         case .toggleRelativeMouse: toggleRelativeMouse()
         case .refreshPicture: refreshPicture()
         case let .display(id): selectDisplay(id)
+        case let .displayMode(p): if phase == .streaming { send(.setDisplayPreference(mode: p.wireValue)) }
         case .nextDisplay: stepDisplay(1)
         case .previousDisplay: stepDisplay(-1)
         case .sendFiles: chooseFiles()
@@ -803,6 +820,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         s.view = sentViewSize ?? (0, 0)
         s.maxFps = sentMaxFps
         s.udp = videoOnUdp
+        s.sharp = mode == .hybrid ? decoder?.showsSharp : nil
         s.keyboardReleased = keyboardReleased
         s.sound = soundState
         statsView.render(s)
@@ -900,7 +918,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         monitor.start(queue: .main)
     }
 
-    private func connect() {
+    /// `sharpAsked`: whether this Mac shows sharp text is known, or took too long to find out.
+    private func connect(sharpAsked: Bool = SharpSupport.shared.isKnown) {
         guard !closing, sleepGate == .active else { return }
         retryWork?.cancel()
         retryWork = nil
@@ -910,6 +929,14 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         phase = .connecting
         pendingPair = nil
         pairConfirmed = false
+        guard sharpAsked else {
+            // Only when the app was started right into this session.
+            showBusy(SessionCardText.connecting(label))
+            return SharpSupport.shared.whenKnown(atMost: 1.5) { [weak self] in
+                guard let self, self.generation == gen, self.phase == .connecting else { return }
+                self.connect(sharpAsked: true)
+            }
+        }
         if let cloud {
             showBusy(SessionCardText.connecting(label))  // until Glide Cloud says more
             connectCloud(cloud, gen: gen)
@@ -1058,10 +1085,12 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         self.gate.close()  // frames still in flight from an earlier attempt are dropped
         let gate = StreamGate()
         self.gate = gate
-        hidden = HiddenWindow(visible: window.occlusionState.contains(.visible))
+        hidden = HiddenWindow(visible: isSeen)
         gate.setVisible(hidden.decodes)
         video.beginStream()
-        let decoder = VideoDecoder()
+        let sharp = SharpSupport.shared.isAvailable
+        mode = sharp ? .hybrid : .fast
+        let decoder = PictureDecoder(sharp: sharp)
         self.decoder = decoder
         let sound = SoundPlayer(muted: muted)
         self.sound?.end()
@@ -1085,6 +1114,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         }
         decoder.onError = { [weak self] why in
             DispatchQueue.main.async { self?.decodeError(gen, why) }
+        }
+        decoder.onSharpError = { [weak self] why, giveUp in
+            DispatchQueue.main.async { self?.sharpError(gen, why, giveUp: giveUp) }
         }
         let perms = cloud?.permissions
         videoOnUdp = false
@@ -1218,7 +1250,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         sentViewSize = px
         sentMaxFps = fps
         gate.openHello()
-        var hello = ViewerHello.message(viewW: px.w, viewH: px.h, maxFps: fps, name: Host.current().localizedName ?? "Mac", clipboard: clip.on, files: files != nil, udp: udp != nil)
+        var hello = ViewerHello.message(viewW: px.w, viewH: px.h, maxFps: fps, name: Host.current().localizedName ?? "Mac", clipboard: clip.on, files: files != nil, udp: udp != nil, sharp: mode == .hybrid)
         if case .hello(let v, var caps, let w, let h, let mode, let f, let n) = hello {
             if let p = cloud?.permissions { caps = ManagedPermissions.viewerCaps(caps, p) }
             clip.hello(caps)
@@ -1239,9 +1271,10 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         return (Int((s.frame.width * s.backingScaleFactor).rounded()), Int((s.frame.height * s.backingScaleFactor).rounded()))
     }
 
-    /// Channel callback, on `net`. Video frames are handed off asynchronously to `VideoDecoder`'s
-    /// serial decode queue so `net` never blocks; non-video messages go to the main thread.
-    private func received(_ d: Data, gen: Int, channel ch: SecureChannel, decoder: VideoDecoder, sound: SoundPlayer, files: ViewerFiles?, udp: UdpViewer?, gate: StreamGate,
+    /// Channel callback, on `net`. Video frames are handed off asynchronously to `PictureDecoder`'s
+    /// serial decode queues, so `net` doesn't wait for a picture (`VideoBacklog`); non-video messages
+    /// go to the main thread.
+    private func received(_ d: Data, gen: Int, channel ch: SecureChannel, decoder: PictureDecoder, sound: SoundPlayer, files: ViewerFiles?, udp: UdpViewer?, gate: StreamGate,
                           permissions: CloudPermissions?, log: SessionLog) {
         let m: HostMessage
         do { m = try HostMessage.decode(d) }
@@ -1261,10 +1294,9 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         // Managed sessions also enforce the permissions on what the host sends (§6.3).
         if let p = permissions, !ManagedPermissions.viewerAccepts(m, p) { return }
         switch m {
-        case let .videoFrame(_, captureUs, _, refresh, sharp, _, data):
-            // Fast mode only: no sharp layer, and every base frame is decoded and shown whole.
-            guard gate.acceptsFrames, !sharp else { return }
-            decoder.decode(data, log.received(captureUs: captureUs, refresh: refresh, nowUs: hostTimeMicros()))
+        case let .videoFrame(_, captureUs, keyframe, refresh, sharp, rects, data):
+            guard gate.acceptsFrames else { return }
+            decoder.decode(data, sharp: sharp, keyframe: keyframe, rects: keyframe ? nil : rects, log.received(captureUs: captureUs, refresh: refresh, nowUs: hostTimeMicros()))
             return
         case let .udp(p):
             guard gate.isStreaming else { return }
@@ -1290,12 +1322,12 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
                 return
             }
             log.start(atUs: hostTimeMicros())
-            decoder.reset(codec: cfg.codec)
+            decoder.reset(cfg)
             ch.maxRecordBytes = RecordCipher.maxRecord
         case let .videoConfig(cfg):
             guard gate.isStreaming else { return }
             udp?.config()  // hands the decoder the last frames before this config
-            decoder.reset(codec: cfg.codec)
+            decoder.reset(cfg)
         case .authResult, .pairReveal: break
         case let .pong(client, host):
             guard gate.isStreaming else { return }
@@ -1370,7 +1402,6 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             }
             deadlineWork?.cancel()
             streamStart = ProcessInfo.processInfo.systemUptime
-            lastPong = streamStart
             hostName = name
             if cloud == nil {
                 let t = target, id = connectionID, key = currentPin()
@@ -1390,6 +1421,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             inputGate = HostInputGate()
             hostSaysType = nil
             startPads()
+            sentScreen = nil
             overlay.streamStarted()
             applyOverlay()
             applyConfig(cfg)
@@ -1404,9 +1436,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         case let .videoConfig(cfg):
             applyConfig(cfg)
         case let .pong(c, _):
-            lastPong = ProcessInfo.processInfo.systemUptime
             show(silence: nil)
-            if lastPong - streamStart >= 10 { backoff.reset() }
+            if ProcessInfo.processInfo.systemUptime - streamStart >= 10 { backoff.reset() }
             let now = hostTimeMicros()
             if now >= c {
                 rttMs = Double(now - c) / 1000
@@ -1441,6 +1472,12 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
             }
             viewerLog("host type: \(t)")
             pads.hostType(t)
+            tellScreen()  // at once: the host waits a moment for it
+        case let .displayInfo(preference, w, h, hidpi):
+            guard phase == .streaming else { return }
+            hostDisplay = HostDisplay(preference: preference, width: w, height: h, hidpi: hidpi)
+            viewerLog("the host's display: \(w)x\(h), mode \(preference)")
+            renderControls()
         case let .displayList(streamed, selected, list):
             guard phase == .streaming else { return }
             if displays != nil {
@@ -1574,7 +1611,8 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         }
         var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
         let old = window.frame
-        frame.origin = NSPoint(x: old.midX - frame.width / 2, y: old.maxY - frame.height)
+        // On a whole point, so that video pixels fall on screen pixels.
+        frame.origin = NSPoint(x: (old.midX - frame.width / 2).rounded(), y: (old.maxY - frame.height).rounded())
         if let vis = (window.screen ?? NSScreen.main)?.visibleFrame {
             frame.origin.x = min(max(frame.origin.x, vis.minX), max(vis.maxX - frame.width, vis.minX))
             frame.origin.y = min(max(frame.origin.y, vis.minY), max(vis.maxY - frame.height, vis.minY))
@@ -1590,18 +1628,34 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         requestKeyframe()
     }
 
+    /// The sharp layer failed; the picture goes on without it.
+    private func sharpError(_ gen: Int, _ why: String, giveUp: Bool) {
+        guard gen == generation, phase == .streaming, mode == .hybrid else { return }
+        if giveUp {
+            viewerLog("sharp text: \(why); off for the rest of this connection")
+            mode = .fast
+            send(.setMode(mode: mode, bitrateKbps: 0, maxFps: 0))
+        } else {
+            viewerLog("sharp text: \(why); trying again")
+            requestKeyframe()
+        }
+    }
+
     private func startPing() {
         pingTimer?.invalidate()
         pingTicks = 0
-        let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: SilenceClock.every, repeats: true) { [weak self] _ in
             guard let self, self.phase == .streaming else { return }
-            let silence = ProcessInfo.processInfo.systemUptime - Swift.max(self.lastPong, self.gate.lastPongAt)
+            let gate = self.gate, silence = gate.silence
+            self.net.async { gate.tick() }
             if silence > ConnectionSilence.dead {
                 self.failed(self.generation, "Connection to \(self.label) timed out", retryAfter: nil)
                 return
             }
             self.show(silence: ConnectionSilence.text(after: silence, on: self.hostType))
             self.lookAtPads()
+            // The request after catching up may have been lost or come too soon after another one.
+            if gate.acceptsFrames, self.decoder?.needsKeyframe == true { self.decodeError(self.generation, "pictures left out") }
             self.pingTicks += 1
             guard self.pingTicks % 2 == 0 else { return }  // once a second
             self.sampleStats()
@@ -1712,6 +1766,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         pairConfirmed = false
         config = nil
         displays = nil
+        hostDisplay = nil
         setRelativeMouse(false)
         pcInput = ViewerInput()
         rttText = ""
@@ -2016,12 +2071,28 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         if fps != sentMaxFps {
             sentMaxFps = fps
             viewerLog("frame rate -> up to \(fps) fps; sending SetMode")
-            send(.setMode(mode: .fast, bitrateKbps: 0, maxFps: UInt8(clamping: fps)))
+            send(.setMode(mode: mode, bitrateKbps: 0, maxFps: UInt8(clamping: fps)))
         }
-        if let s = sentViewSize, s.w == px.w, s.h == px.h { return }
+        if let s = sentViewSize, s.w == px.w, s.h == px.h { return tellScreen() }
         sentViewSize = px
         viewerLog("view size -> \(px.w)x\(px.h); sending ViewSize")
+        if tellsScreen { return tellScreen(anyway: true) }
         send(.viewSize(w: UInt16(clamping: px.w), h: UInt16(clamping: px.h)))
+    }
+
+    /// Only a host that said it's a PC or a Linux computer can fit its display to this one.
+    private var tellsScreen: Bool { hostSaysType.map { $0 != .mac } ?? false }
+
+    private func tellScreen(anyway: Bool = false) {
+        guard tellsScreen, let px = sentViewSize else { return }
+        let s = window.screen ?? NSScreen.main
+        // In full screen the window starts below the notch. A screen of the full height would be scaled down.
+        var own = screenPixels(s)
+        if let s { own.h -= Int((s.safeAreaInsets.top * s.backingScaleFactor).rounded()) }
+        let screen = resolution.screen(w: own.w, h: own.h, scale: Double(s?.backingScaleFactor ?? 1))
+        guard anyway || screen != sentScreen else { return }
+        sentScreen = screen
+        send(.viewSizeOnScreen(w: UInt16(clamping: px.w), h: UInt16(clamping: px.h), screen: screen))
     }
 
     fileprivate func windowClosing() {
@@ -2057,8 +2128,7 @@ extension ViewerSession: NSWindowDelegate {
         [.fullScreen, .hideMenuBar, .hideDock]
     }
     func windowDidChangeOcclusionState(_ notification: Notification) {
-        let visible = window.occlusionState.contains(.visible)
-        switch hidden.changed(visible: visible) {
+        switch hidden.changed(visible: isSeen) {
         case .none: break
         case .wait:
             guard let hiding = hidden.waiting else { return }
@@ -2066,7 +2136,7 @@ extension ViewerSession: NSWindowDelegate {
                 guard let self, self.hidden.graceOver(hiding) else { return }
                 self.gate.setVisible(false)
                 if self.phase == .streaming, let cfg = self.config {
-                    self.decoder?.reset(codec: cfg.codec)
+                    self.decoder?.reset(cfg)
                     viewerLog("window hidden: the picture isn't decoded until it's back")
                 }
             }

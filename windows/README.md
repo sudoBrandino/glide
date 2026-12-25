@@ -366,8 +366,8 @@ is created on first run and rewritten when settings change. Most of it is in the
   - `hybrid` (protocol v1.1, §3.1): 4:2:0 while the screen changes, plus a 4:4:4 refinement layer once it settles.
 
   The default is `hybrid` when this PC can decode HEVC 4:4:4, otherwise `fast`.
-  The client advertises the HEVC 4:4:4 capability only if the embedded 4:4:4 test clip
-  actually decodes on the GPU at startup. If `sharp` or `hybrid` is requested without that capability, the client falls back to `fast`.
+  The client advertises HEVC and HEVC 4:4:4 only if the embedded test clips actually decode on the GPU
+  (`src/win/decoders.rs`; the result is kept in `decoders.json`), and H.264 always. If `sharp` or `hybrid` is requested without that capability, the client falls back to `fast`.
 - Canvas model (§3.1): every decoded layer is converted into a video-sized RGB10A2 canvas, and each present draws that canvas.
   - Base-layer frames that carry update rects (and are not keyframes) are applied with scissor rects only.
   - Sharp-layer frames are decoded by a second, independent decoder (AYUV output) and replace the whole canvas.
@@ -557,7 +557,7 @@ Add the Mac in the Glide window and click Connect. Then pair: on the Mac choose 
   - the D3D11 video decoder profiles and the output formats each supports,
   - whether the HEVC MFT accepts a Main 4:4:4 input type,
   - real decodes of the embedded clips (Main, Main10, RExt 4:4:4 8-bit and 10-bit, RExt 4:2:2 10-bit, H.264), with CPU readback statistics,
-  - `hevc444_decode` and a `verdict`.
+  - `hevc444_decode`, a `verdict` and `claims`, what the viewer asks hosts for.
 - `--bench N` connects, decodes for N seconds and prints one JSON line. The fields are:
   - frames, fps, keyframes, bytes, mbps;
   - `decode_ms` for the base layer (decode + copy, timed to GPU completion);
@@ -604,7 +604,7 @@ Add the Mac in the Glide window and click Connect. Then pair: on the Mac choose 
   12. With an older version on either side, only step 11 works, and nothing else changed.
 - Test hooks for the viewer. The ones that answer dialogs, dump captures or act for the user
   (`GLIDE_PAIR_CONFIRM`, `GLIDE_PROMPT_DUMP`, `GLIDE_CONNS_DUMP`, `GLIDE_DUMP_FRAME`,
-  `GLIDE_DUMP_MENU`, `GLIDE_TEST_ACTIONS`, `GLIDE_TEST_SEND_FILES`) only work in a build with the
+  `GLIDE_DUMP_MENU`, `GLIDE_TEST_ACTIONS`, `GLIDE_TEST_SEND_FILES`, `GLIDE_CLAIM_HEVC`, `GLIDE_LOSE_DEVICE`) only work in a build with the
   `test-hooks` cargo feature (`cargo build --release --features test-hooks`); a normal build ignores them
   and says so once at startup, so a variable left set (for example with `setx`) can never confirm a
   pairing by itself.
@@ -619,6 +619,8 @@ Add the Mac in the Glide window and click Connect. Then pair: on the Mac choose 
   - `GLIDE_TEST_ACTIONS=mode,keyframe,hud,fullscreen,keyboard,reconnect,pullfiles,cancelfiles` fires those hotkey actions one at a time, every `GLIDE_TEST_ACTIONS_MS` (default 1500 ms).
   - `GLIDE_TEST_SEND_FILES=C:\a.bin;C:\folder` sends these to the host once it sent `FileCaps` (drag & drop can't be scripted over SSH). Point `download_dir` into a test folder (config in `GLIDE_CONFIG_DIR`).
   - `GLIDE_PAIR_CONFIRM=yes|no` answers the pairing dialog once its confirm button is enabled (about 1.3 s; and the `--bench` console prompt); `GLIDE_PROMPT_DUMP=x.bmp` captures the dialog first.
+  - `GLIDE_CLAIM_HEVC=1` makes the clips for HEVC 4:2:0 and 4:4:4 count as decoded where nothing is known yet, to test the way back to H.264 (`tests/any_pc.py`).
+  - `GLIDE_LOSE_DEVICE=N` acts N times as if the graphics device were lost, every 60 pictures.
   - `GLIDE_NO_TRAY=1` skips a `--viewer` window's tray icon.
 
 ## The host agent: control this PC from a Mac

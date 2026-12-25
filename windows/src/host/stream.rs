@@ -75,7 +75,11 @@ pub enum Action {
     ViewSize {
         w: u32,
         h: u32,
+        /// The screen it is on, if the viewer says so (§3.3).
+        screen: Option<super::fit::ViewerScreen>,
     },
+    /// What the viewer chose for the display (§3.3).
+    DisplayPreference(u8),
     RequestKeyframe,
     /// 0 = the default display (§3.5).
     SelectDisplay(u32),
@@ -140,10 +144,8 @@ pub fn dispatch(pt: &[u8]) -> Result<Action, String> {
         }
         ClientMsg::Key { hid_usage, down } => Action::Input(InputEvent::Key { usage: hid_usage, down }),
         ClientMsg::ReleaseAll => Action::Input(InputEvent::ReleaseAll),
-        ClientMsg::ViewSize { view_w, view_h } => match super::video::clamp_view(view_w, view_h) {
-            Some((w, h)) => Action::ViewSize { w, h },
-            None => return Err(format!("ViewSize {view_w}x{view_h}")),
-        },
+        ClientMsg::ViewSize { view_w, view_h } => view_size(view_w, view_h, None)?,
+        ClientMsg::ViewSizeOnScreen { view_w, view_h, screen } => view_size(view_w, view_h, super::fit::ViewerScreen::from_viewer(screen))?,
         ClientMsg::RequestKeyframe => Action::RequestKeyframe,
         ClientMsg::SetMode { mode, bitrate_kbps, max_fps } => Action::SetMode { mode, bitrate_kbps, max_fps },
         ClientMsg::Ping { client_time_us } => Action::Pong { client_time_us },
@@ -157,7 +159,8 @@ pub fn dispatch(pt: &[u8]) -> Result<Action, String> {
         ClientMsg::File(m) => Action::File(m),
         ClientMsg::LatencyEnable { .. } => Action::Ignore("LatencyEnable"),
         ClientMsg::LatencyReport(_) => Action::Ignore("LatencyReport"),
-        ClientMsg::SetDisplayPreference { .. } => Action::Ignore("SetDisplayPreference"),
+        ClientMsg::SetDisplayPreference { mode } if super::fit::is_pref(mode) => Action::DisplayPreference(mode),
+        ClientMsg::SetDisplayPreference { .. } => Action::Ignore("SetDisplayPreference with an unknown value"),
         ClientMsg::SelectDisplay { display_id } => Action::SelectDisplay(display_id),
         ClientMsg::Sk(_) => Action::Ignore("security keys (this host offers none, PROTOCOL.md §7.7)"),
         ClientMsg::Touch(contacts) => Action::Input(InputEvent::Touch(contacts)),
@@ -166,6 +169,11 @@ pub fn dispatch(pt: &[u8]) -> Result<Action, String> {
         ClientMsg::Pad(m) => Action::Pad(m),
         ClientMsg::Usb(_) => Action::Ignore("USB redirection (this host offers none, PROTOCOL.md §8.6)"),
     })
+}
+
+fn view_size(w: u16, h: u16, screen: Option<super::fit::ViewerScreen>) -> Result<Action, String> {
+    let (w, h) = super::video::clamp_view(w, h).ok_or_else(|| format!("ViewSize {w}x{h}"))?;
+    Ok(Action::ViewSize { w, h, screen })
 }
 
 /// `dispatch` within a managed session's permissions (docs/ENTERPRISE.md §6.3): what the session
@@ -462,12 +470,13 @@ mod tests {
         assert_eq!(dispatch_permitted(&ClientMsg::RequestKeyframe.encode(), Some(&view)), Ok(Action::RequestKeyframe));
         assert_eq!(dispatch_permitted(&ClientMsg::ReleaseAll.encode(), Some(&view)), Ok(Action::Input(InputEvent::ReleaseAll)));
         // View only (§6.7): the viewer's size still scales the stream, but its display-mode
-        // request never reaches the display code. (glide-host never changes the PC's display
-        // mode or resolution for a viewer in any session: ViewSize only sets the encode size.)
-        assert_eq!(dispatch_permitted(&ClientMsg::ViewSize { view_w: 1920, view_h: 1080 }.encode(), Some(&view)), Ok(Action::ViewSize { w: 1920, h: 1080 }));
+        // request never reaches the display code. (Nor does the session use the viewer's screen
+        // for the display then: `fit` is only there with control.)
+        assert_eq!(dispatch_permitted(&ClientMsg::ViewSize { view_w: 1920, view_h: 1080 }.encode(), Some(&view)), Ok(Action::ViewSize { w: 1920, h: 1080, screen: None }));
         let pref = ClientMsg::SetDisplayPreference { mode: 1 }.encode();
         assert_eq!(dispatch_permitted(&pref, Some(&view)), Ok(Action::Ignore("SetDisplayPreference (view-only session)")));
-        assert_eq!(dispatch_permitted(&pref, Some(&full)), Ok(Action::Ignore("SetDisplayPreference")));
+        assert_eq!(dispatch_permitted(&pref, Some(&full)), Ok(Action::DisplayPreference(1)));
+        assert!(matches!(dispatch_permitted(&ClientMsg::SetDisplayPreference { mode: 9 }.encode(), None), Ok(Action::Ignore(_))));
         let no_audio = Permissions { audio: false, ..full };
         assert_eq!(dispatch_permitted(&ClientMsg::AudioEnable { enabled: true }.encode(), Some(&no_audio)), Ok(Action::Ignore("AudioEnable (no audio in this session)")));
         // Clipboard / files toward the host are refused before they are even decoded.
@@ -492,8 +501,13 @@ mod tests {
         assert!(d(ClientMsg::MouseButton { button: 5, down: true }).is_err());
         assert_eq!(d(ClientMsg::Key { hid_usage: 0x04, down: false }), Ok(Action::Input(InputEvent::Key { usage: 0x04, down: false })));
         assert_eq!(d(ClientMsg::ReleaseAll), Ok(Action::Input(InputEvent::ReleaseAll)));
-        assert_eq!(d(ClientMsg::ViewSize { view_w: 1920, view_h: 1080 }), Ok(Action::ViewSize { w: 1920, h: 1080 }));
-        assert_eq!(d(ClientMsg::ViewSize { view_w: 1, view_h: 1 }), Ok(Action::ViewSize { w: 320, h: 200 }));
+        assert_eq!(d(ClientMsg::ViewSize { view_w: 1920, view_h: 1080 }), Ok(Action::ViewSize { w: 1920, h: 1080, screen: None }));
+        assert_eq!(d(ClientMsg::ViewSize { view_w: 1, view_h: 1 }), Ok(Action::ViewSize { w: 320, h: 200, screen: None }));
+        let on = |w, h, scale| d(ClientMsg::ViewSizeOnScreen { view_w: 640, view_h: 360, screen: crate::protocol::ViewerScreen { w, h, scale } });
+        let screen = |w, h, scale| Some(crate::host::fit::ViewerScreen { w, h, scale });
+        assert_eq!(on(3024, 1964, 200), Ok(Action::ViewSize { w: 640, h: 360, screen: screen(3024, 1964, Some(240)) }));
+        assert_eq!(on(3024, 1964, 0), Ok(Action::ViewSize { w: 640, h: 360, screen: screen(3024, 1964, None) }));
+        assert_eq!(on(1, 1964, 200), Ok(Action::ViewSize { w: 640, h: 360, screen: None }));
         assert!(d(ClientMsg::ViewSize { view_w: 0, view_h: 1080 }).is_err());
         assert_eq!(d(ClientMsg::RequestKeyframe), Ok(Action::RequestKeyframe));
         assert_eq!(

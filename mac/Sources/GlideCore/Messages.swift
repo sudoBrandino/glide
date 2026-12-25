@@ -405,6 +405,19 @@ public struct LatencyReport: Equatable, Sendable {
     }
 }
 
+/// The screen a viewer's window is on, in physical pixels, and its scale in percent (§3.3). 0 = unknown.
+public struct ViewerScreen: Equatable, Sendable {
+    public let w: UInt16, h: UInt16, scale: UInt16
+
+    /// What is out of its limits counts as unknown.
+    public init(w: UInt16, h: UInt16, scale: UInt16) {
+        let ok = (320...16384).contains(w) && (200...16384).contains(h)
+        self.w = ok ? w : 0
+        self.h = ok ? h : 0
+        self.scale = (50...500).contains(scale) ? scale : 0
+    }
+}
+
 /// Client -> Host messages.
 public enum ClientMessage {
     case hello(version: UInt16, caps: CodecCaps, viewW: UInt16, viewH: UInt16, mode: StreamMode, maxFps: UInt8, name: String)
@@ -414,6 +427,8 @@ public enum ClientMessage {
     case key(usage: UInt16, down: Bool)
     case releaseAll
     case viewSize(w: UInt16, h: UInt16)
+    /// ViewSize with the screen the viewer's window is on, for a PC or Linux host (§3.3).
+    case viewSizeOnScreen(w: UInt16, h: UInt16, screen: ViewerScreen)
     case requestKeyframe
     case setMode(mode: StreamMode, bitrateKbps: UInt32, maxFps: UInt8)
     case ping(clientTimeUs: UInt64)
@@ -481,6 +496,8 @@ public enum ClientMessage {
             var w = ByteWriter(capacity: 1); w.u8(0x14); return w.data
         case let .viewSize(vw, vh):
             var w = ByteWriter(capacity: 5); w.u8(0x15); w.u16(vw); w.u16(vh); return w.data
+        case let .viewSizeOnScreen(vw, vh, s):
+            var w = ByteWriter(capacity: 11); w.u8(0x15); w.u16(vw); w.u16(vh); w.u16(s.w); w.u16(s.h); w.u16(s.scale); return w.data
         case .requestKeyframe:
             var w = ByteWriter(capacity: 1); w.u8(0x20); return w.data
         case let .setMode(m, br, fps):
@@ -545,7 +562,10 @@ public enum ClientMessage {
         case 0x12: return .mouseWheel(dx: try inputF32(&r, limit: maxWheelNotches), dy: try inputF32(&r, limit: maxWheelNotches))
         case 0x13: return .key(usage: try r.u16(), down: try r.u8() != 0)
         case 0x14: return .releaseAll
-        case 0x15: return .viewSize(w: try r.u16(), h: try r.u16())
+        case 0x15:
+            let w = try r.u16(), h = try r.u16()
+            guard r.remaining > 0 else { return .viewSize(w: w, h: h) }
+            return .viewSizeOnScreen(w: w, h: h, screen: ViewerScreen(w: try r.u16(), h: try r.u16(), scale: try r.u16()))
         case 0x20: return .requestKeyframe
         case 0x21: return .setMode(mode: StreamMode(rawValue: try r.u8()) ?? .fast, bitrateKbps: try r.u32(), maxFps: try r.u8())
         case 0x30: return .ping(clientTimeUs: try r.u64())

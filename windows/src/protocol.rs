@@ -731,6 +731,23 @@ pub struct LatencyReport {
     pub ground_truth_us: u32,
 }
 
+/// The screen the viewer's window is on, in physical pixels, and its scale in percent (§3.3).
+/// 0 = unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ViewerScreen {
+    pub w: u16,
+    pub h: u16,
+    pub scale: u16,
+}
+
+impl ViewerScreen {
+    /// What is out of its limits counts as unknown.
+    pub fn known(w: u16, h: u16, scale: u16) -> ViewerScreen {
+        let (w, h) = if (320..=16384).contains(&w) && (200..=16384).contains(&h) { (w, h) } else { (0, 0) };
+        ViewerScreen { w, h, scale: if (50..=500).contains(&scale) { scale } else { 0 } }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientMsg {
     ClientHello {
@@ -749,6 +766,8 @@ pub enum ClientMsg {
     ReleaseAll,
     /// Physical pixel size of the monitor the viewer presents on (sent when it changes).
     ViewSize { view_w: u16, view_h: u16 },
+    /// The same with the screen the viewer's window is on (§3.3).
+    ViewSizeOnScreen { view_w: u16, view_h: u16, screen: ViewerScreen },
     RequestKeyframe,
     SetMode { mode: u8, bitrate_kbps: u32, max_fps: u8 },
     Ping { client_time_us: u64 },
@@ -1074,6 +1093,7 @@ impl ClientMsg {
             ClientMsg::Key { hid_usage, down } => Writer::new(MSG_KEY).u16(*hid_usage).u8(*down as u8).finish(),
             ClientMsg::ReleaseAll => vec![MSG_RELEASE_ALL],
             ClientMsg::ViewSize { view_w, view_h } => Writer::new(MSG_VIEW_SIZE).u16(*view_w).u16(*view_h).finish(),
+            ClientMsg::ViewSizeOnScreen { view_w, view_h, screen: s } => Writer::new(MSG_VIEW_SIZE).u16(*view_w).u16(*view_h).u16(s.w).u16(s.h).u16(s.scale).finish(),
             ClientMsg::RequestKeyframe => vec![MSG_REQUEST_KEYFRAME],
             ClientMsg::SetMode { mode, bitrate_kbps, max_fps } => Writer::new(MSG_SET_MODE).u8(*mode).u32(*bitrate_kbps).u8(*max_fps).finish(),
             ClientMsg::Ping { client_time_us } => Writer::new(MSG_PING).u64(*client_time_us).finish(),
@@ -1134,7 +1154,14 @@ impl ClientMsg {
             MSG_MOUSE_WHEEL => ClientMsg::MouseWheel { dx: r.f32()?, dy: r.f32()? },
             MSG_KEY => ClientMsg::Key { hid_usage: r.u16()?, down: r.u8()? != 0 },
             MSG_RELEASE_ALL => ClientMsg::ReleaseAll,
-            MSG_VIEW_SIZE => ClientMsg::ViewSize { view_w: r.u16()?, view_h: r.u16()? },
+            MSG_VIEW_SIZE => {
+                let (view_w, view_h) = (r.u16()?, r.u16()?);
+                if r.remaining() == 0 {
+                    ClientMsg::ViewSize { view_w, view_h }
+                } else {
+                    ClientMsg::ViewSizeOnScreen { view_w, view_h, screen: ViewerScreen::known(r.u16()?, r.u16()?, r.u16()?) }
+                }
+            }
             MSG_REQUEST_KEYFRAME => ClientMsg::RequestKeyframe,
             MSG_SET_MODE => ClientMsg::SetMode { mode: r.u8()?, bitrate_kbps: r.u32()?, max_fps: r.u8()? },
             MSG_PING => ClientMsg::Ping { client_time_us: r.u64()? },
@@ -1661,6 +1688,22 @@ mod tests {
         assert_eq!(m.encode(), vec![0x15, 0x00, 0x0C, 0xC0, 0x06]);
         assert_eq!(ClientMsg::decode(&m.encode()).unwrap(), m);
         assert!(ClientMsg::decode(&[0x15, 0x00, 0x0C, 0xC0]).is_err());
+        // With the viewer's screen (§3.3).
+        let doc: serde_json::Value = serde_json::from_str(include_str!("../../docs/display-vectors.json")).unwrap();
+        for v in doc["view_sizes"].as_array().unwrap() {
+            let bytes = crate::util::unhex(v["hex"].as_str().unwrap());
+            let n = |v: &serde_json::Value| v.as_u64().unwrap() as u16;
+            let (view_w, view_h) = (n(&v["view"][0]), n(&v["view"][1]));
+            let want = match &v["screen"] {
+                serde_json::Value::Null => ClientMsg::ViewSize { view_w, view_h },
+                s => ClientMsg::ViewSizeOnScreen { view_w, view_h, screen: ViewerScreen { w: n(&s[0]), h: n(&s[1]), scale: n(&s[2]) } },
+            };
+            assert_eq!(ClientMsg::decode(&bytes).unwrap(), want, "{}", v["name"]);
+            assert_eq!(ClientMsg::decode(&want.encode()).unwrap(), want);
+        }
+        for bad in doc["view_sizes_malformed"].as_array().unwrap() {
+            assert!(ClientMsg::decode(&crate::util::unhex(bad.as_str().unwrap())).is_err(), "{bad}");
+        }
     }
 
     #[test]

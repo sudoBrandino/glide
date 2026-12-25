@@ -23,7 +23,7 @@ let package = Package(
         .executableTarget(name: "glide-probe", dependencies: ["GlideCore"]),
         .executableTarget(name: "glide-selftest", dependencies: ["GlideCore"]),
         // Unit tests for glide-host internals (TileDiff, Annex-B packing, cursor hashing, dial backoff).
-        .testTarget(name: "GlideHostTests", dependencies: ["glide-host"]),
+        .testTarget(name: "GlideHostTests", dependencies: ["glide-host"], exclude: ["Streams"]),  // read by path
     ],
     swiftLanguageModes: [.v5]
 )

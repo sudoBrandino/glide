@@ -1,13 +1,13 @@
 //! `--probe`: enumerate decoder MFTs and D3D11 decoder profiles, and actually decode
 //! small embedded clips (HEVC Main/Main10/RExt 4:4:4 8+10 bit/4:2:2 10, H.264) to
-//! determine whether HEVC 4:4:4 ("sharp" mode) works on this machine.
+//! determine what works on this machine, and whether HEVC 4:4:4 ("sharp" mode) does.
 
 use super::d3d::Gpu;
 use super::decoder::{codec_subtype, enum_decoders, Decoder, FrameTex, OutFormat};
 use crate::annexb::{hevc_sps_info, split_access_units};
+use crate::decoding::{self, Says, Tried};
 use crate::protocol::Codec;
 use crate::util::json_str;
-use std::sync::OnceLock;
 use windows::core::{Interface, GUID};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -94,34 +94,32 @@ fn subtype_name(g: &GUID) -> String {
 
 struct ClipResult {
     json: String,
-    ok_444_gpu: bool,
-    ok_444_any: bool,
+    /// The right picture (4:4:4 if the clip is), and it came from the graphics card.
+    ok_gpu: bool,
+    ok_any: bool,
 }
 
 /// Map the decoded frame back to the CPU and compute luma/chroma statistics to prove the
 /// output isn't blank or chroma-flat.
 unsafe fn frame_stats(dec: &Decoder, f: &FrameTex) -> Option<(f64, f64, f64, f64)> {
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: f.w,
-        Height: f.h,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: f.fmt.dxgi(),
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Usage: D3D11_USAGE_STAGING,
-        BindFlags: 0,
-        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-        MiscFlags: 0,
+    let read = |tex: &ID3D11Texture2D| -> Option<(ID3D11Texture2D, *const u8, usize)> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        tex.GetDesc(&mut desc);
+        (desc.Usage, desc.BindFlags, desc.CPUAccessFlags) = (D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32);
+        let mut st = None;
+        dec.device().CreateTexture2D(&desc, None, Some(&mut st)).ok()?;
+        let st: ID3D11Texture2D = st?;
+        dec.context().CopyResource(&st, tex);
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        dec.context().Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m)).ok()?;
+        Some((st, m.pData as *const u8, m.RowPitch as usize))
     };
-    let mut st = None;
-    dec.device().CreateTexture2D(&desc, None, Some(&mut st)).ok()?;
-    let st: ID3D11Texture2D = st?;
-    dec.context().CopyResource(&st, &f.tex);
-    let mut m = D3D11_MAPPED_SUBRESOURCE::default();
-    dec.context().Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut m)).ok()?;
-    let base = m.pData as *const u8;
-    let pitch = m.RowPitch as usize;
     let (w, h) = (f.w as usize, f.h as usize);
+    let (st, base, pitch) = read(&f.tex)?;
+    let (uv, uv_base, uv_pitch) = match &f.uv {
+        Some(t) => read(t).map(|(t, b, p)| (Some(t), b, p))?,
+        None => (None, base.wrapping_add(pitch * h), pitch),
+    };
     let mut ys = Vec::with_capacity(w * h / 16);
     let mut us = Vec::with_capacity(w * h / 16);
     for y in (0..h).step_by(4) {
@@ -129,12 +127,12 @@ unsafe fn frame_stats(dec: &Decoder, f: &FrameTex) -> Option<(f64, f64, f64, f64
             let (yy, uu) = match f.fmt {
                 OutFormat::Nv12 => {
                     let yv = *base.add(y * pitch + x) as f64;
-                    let uv = *base.add(pitch * h + (y / 2) * pitch + (x & !1)) as f64;
+                    let uv = *uv_base.add((y / 2) * uv_pitch + (x & !1)) as f64;
                     (yv, uv)
                 }
                 OutFormat::P010 => {
                     let yv = (*(base.add(y * pitch + x * 2) as *const u16) >> 6) as f64 / 4.0;
-                    let uv = (*(base.add(pitch * h + (y / 2) * pitch + (x & !1) * 2) as *const u16) >> 6) as f64 / 4.0;
+                    let uv = (*(uv_base.add((y / 2) * uv_pitch + (x & !1) * 2) as *const u16) >> 6) as f64 / 4.0;
                     (yv, uv)
                 }
                 OutFormat::Ayuv => {
@@ -155,6 +153,9 @@ unsafe fn frame_stats(dec: &Decoder, f: &FrameTex) -> Option<(f64, f64, f64, f64
         }
     }
     dec.context().Unmap(&st, 0);
+    if let Some(uv) = uv {
+        dec.context().Unmap(&uv, 0);
+    }
     let stat = |v: &[f64]| {
         let m = v.iter().sum::<f64>() / v.len() as f64;
         let sd = (v.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / v.len() as f64).sqrt();
@@ -224,7 +225,7 @@ fn test_clip(gpu: &Gpu, clip: &Clip) -> ClipResult {
                     ));
                     let sane = ysd > 10.0 && usd > 3.0;
                     out.push_str(&format!(",\"content_sane\":{sane}"));
-                    if clip.is_444 && frames > 0 && dec.out_fmt.is_some_and(|f| f.is_444()) && sane {
+                    if err.is_none() && frames > 0 && sane && (!clip.is_444 || dec.out_fmt.is_some_and(|f| f.is_444())) {
                         ok_any = true;
                         ok_gpu = dec.last_output_gpu && dec.d3d;
                     }
@@ -236,22 +237,38 @@ fn test_clip(gpu: &Gpu, clip: &Clip) -> ClipResult {
         }
     }
     out.push('}');
-    ClipResult { json: out, ok_444_gpu: ok_gpu, ok_444_any: ok_any }
+    ClipResult { json: out, ok_gpu, ok_any }
 }
 
-/// Quick verdict used for ClientHello caps: decode the embedded 8-bit 4:4:4 clip.
-pub fn hevc444_supported() -> bool {
-    static R: OnceLock<bool> = OnceLock::new();
-    *R.get_or_init(|| {
-        // On a worker thread: MF joins its thread to the MTA, and this runs on the UI thread at
-        // startup, which must stay free to be an STA (file dialog, shell calls).
-        std::thread::spawn(|| {
-            let Ok(gpu) = Gpu::new() else { return false };
-            test_clip(&gpu, &CLIPS[2]).ok_444_gpu
-        })
-        .join()
-        .unwrap_or(false)
+/// What of the embedded clips this PC decodes, for the ClientHello (`decoders::found`).
+pub fn find(gpu: &Gpu) -> Tried {
+    let profiles = card_profiles(gpu);
+    let can = |is: fn(&str) -> bool| profiles.as_ref().map(|p| p.iter().any(|p| is(profile_name(p))));
+    let says = Says {
+        addon: enum_decoders(&codec_subtype(Codec::Hevc), MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER).is_ok_and(|v| !v.is_empty()),
+        h264: can(|n| n.starts_with("H264_VLD")),
+        hevc: can(|n| n == "HEVC_VLD_Main"),
+        hevc444: can(is_hevc_444_profile),
+    };
+    decoding::try_out(says, |clip| {
+        let name = match clip {
+            decoding::Clip::H264 => "h264_420_8",
+            decoding::Clip::Hevc => "hevc_main_420_8",
+            decoding::Clip::Hevc444 => "hevc_rext_444_8",
+        };
+        CLIPS.iter().find(|c| c.name == name).is_some_and(|c| test_clip(gpu, c).ok_gpu)
     })
+}
+
+/// What the driver says it decodes, whether or not Windows has a decoder that uses it. None: no answer.
+fn card_profiles(gpu: &Gpu) -> Option<Vec<GUID>> {
+    if gpu.is_software() {
+        // It decodes nothing. With a graphics card in the PC, that isn't the whole answer.
+        return (!super::decoders::has_card()).then(Vec::new);
+    }
+    let d = gpu.device.cast::<ID3D11VideoDevice>().ok()?;
+    let all: Option<Vec<_>> = unsafe { (0..d.GetVideoDecoderProfileCount()).map(|i| d.GetVideoDecoderProfile(i).ok()).collect() };
+    all.filter(|p| !p.is_empty())
 }
 
 pub fn run_json() -> String {
@@ -375,8 +392,8 @@ pub fn run_json() -> String {
     for (i, c) in CLIPS.iter().enumerate() {
         let r = test_clip(&gpu, c);
         if c.name == "hevc_rext_444_8" {
-            ok444_gpu = r.ok_444_gpu;
-            ok444_any = r.ok_444_any;
+            ok444_gpu = r.ok_gpu;
+            ok444_any = r.ok_any;
         }
         if i > 0 {
             j.push(',');
@@ -385,7 +402,8 @@ pub fn run_json() -> String {
     }
     j.push(']');
     j.push_str(&format!(
-        ",\"hevc444_decode\":{ok444_gpu},\"hevc444_decode_any_path\":{ok444_any},\"verdict\":{}}}",
+        ",\"claims\":{},\"hevc444_decode\":{ok444_gpu},\"hevc444_decode_any_path\":{ok444_any},\"verdict\":{}}}",
+        serde_json::to_string(&find(&gpu).found).unwrap_or_default(),
         json_str(if ok444_gpu {
             "HEVC 4:4:4 (8-bit RExt) decodes on the GPU via Media Foundation + D3D11: sharp mode supported"
         } else if ok444_any {

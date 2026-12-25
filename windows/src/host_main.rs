@@ -713,6 +713,7 @@ impl Late {
         }
         self.slot.stop_current();
         std::thread::sleep(Duration::from_millis(300));
+        crate::host::fit::keeper::finish();
         crate::host::clipboard::secrets_gone(Duration::from_secs(2));
         std::process::exit(0);
     }
@@ -907,6 +908,17 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             return config_error;
         }
     };
+    // What the app asks of the agent works once everything below exists.
+    let late: Arc<std::sync::OnceLock<Late>> = Arc::new(std::sync::OnceLock::new());
+    // Before any other thread: one that doesn't know the signals would end Glide at once.
+    #[cfg(target_os = "linux")]
+    {
+        let late = late.clone();
+        crate::linux::on_end(move || match late.get() {
+            Some(l) => l.quit(),
+            None => std::process::exit(0),
+        });
+    }
     let console_input = console_input();
     #[cfg(windows)]
     crate::win::console::ignore_ctrl_c();
@@ -916,6 +928,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         std::thread::sleep(std::time::Duration::from_secs(30));
         if control_forced_off() {
             log(&format!("stopping: {POLICY_REFUSAL}"));
+            crate::host::fit::keeper::finish();
             std::process::exit(i32::from(crate::ipc::AGENT_POLICY_OFF));
         }
     });
@@ -934,18 +947,14 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         crate::host::udp::UdpOptions::from_config(&cfg),
         crate::host::pads::enabled_in(&cfg),
     );
+    // Also puts a display back that an earlier run left changed.
+    #[cfg(windows)]
+    let fit = (!args.test_mode).then(|| crate::host::fit::keeper::Keeper::start(Box::new(crate::host::fit::switch::Switch(crate::host::win::fit::Pc)), Some(dir.join("display-restore.json")), crate::host::fit::pref_from_config(&cfg)));
+    #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+    let fit = if args.test_mode { None } else { crate::host::linux::fit::Hyprland::here() }
+        .map(|h| crate::host::fit::keeper::Keeper::start(Box::new(h), Some(dir.join("display-restore.json")), crate::host::fit::pref_from_config(&cfg)));
     let host_name = args.name.clone().or(cfg.name.clone()).unwrap_or_else(default_name);
     let console = Arc::new(ConsoleConfirm { unavailable: !can_confirm_here(), ..Default::default() });
-    // What the app asks of the agent works once everything below exists.
-    let late: Arc<std::sync::OnceLock<Late>> = Arc::new(std::sync::OnceLock::new());
-    #[cfg(target_os = "linux")]
-    {
-        let late = late.clone();
-        crate::linux::on_end(move || match late.get() {
-            Some(l) => l.quit(),
-            None => std::process::exit(0),
-        });
-    }
     #[cfg(any(windows, target_os = "linux"))]
     let link = start_link(late.clone(), port, host_name.clone());
     #[cfg(any(windows, target_os = "linux"))]
@@ -994,7 +1003,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         slot.kept.only_for(move |w| w.user.is_some() || (ctx.trust.is_paired(&w.key) && ctx.lan_allowed()));
     }
     #[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop")))]
-    let opts = Arc::new(crate::host::session::SessionOpts { host_name: host_name.clone(), bitrate_kbps: args.bitrate, clipboard, audio, files, udp, pads, slot: slot.clone() });
+    let opts = Arc::new(crate::host::session::SessionOpts { host_name: host_name.clone(), bitrate_kbps: args.bitrate, clipboard, audio, files, udp, pads, fit, slot: slot.clone() });
     // Runs one authenticated session (LAN or managed) in the slot. `authorized` is asked every
     // second while it runs (`watch_authorization`).
     let run_session: Arc<dyn Fn(Authed, Box<dyn Fn() -> bool + Send>) + Send + Sync> = {

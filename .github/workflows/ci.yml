@@ -53,6 +53,7 @@ jobs:
       mac: ${{ steps.areas.outputs.mac }}
       rust: ${{ steps.areas.outputs.rust }}
       msix: ${{ steps.areas.outputs.msix }}
+      secure_on: ${{ steps.areas.outputs.secure_on }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -70,6 +71,9 @@ jobs:
           # the pathspecs changed and 1 when something did; anything else (a
           # missing base commit, a git error) runs every job.
           mac=true rust=true msix=true
+          # Where the job `secure` runs: on the older Windows too when something of it changed. Only
+          # that machine has a mouse pointer.
+          secure_on='["windows-latest", "windows-2022"]'
           diff_rc() {
             local rc=0
             git diff --quiet "$BASE_SHA...HEAD" -- "$@" || rc=$?
@@ -94,7 +98,10 @@ jobs:
               msix_diff="$(diff_rc packaging/windows/msix/ packaging/windows/build-msix.ps1 \
                 tools/make_icon.py .github/workflows/ci.yml .github/workflows/release.yml \
                 windows/src/packaged.rs windows/src/win/packaged.rs)"
-              case "$all$changelog$not_windows$not_mac$msix_diff" in
+              secure_diff="$(diff_rc windows/src/secure/ windows/src/bin/glide-secure.rs \
+                windows/examples/secure-probe.rs windows/tests/secure-services.ps1 \
+                windows/assets/fonts/ .github/workflows/ci.yml)"
+              case "$all$changelog$not_windows$not_mac$msix_diff$secure_diff" in
                 *[!01]*)
                   echo "::warning::git diff failed; running every job" ;;
                 0*) ;;  # no changes at all: fail open
@@ -102,12 +109,13 @@ jobs:
                   if [ "$changelog$not_windows" = 00 ]; then mac=false; fi
                   if [ "$changelog$not_mac" = 00 ]; then rust=false; fi
                   if [ "$msix_diff" = 0 ]; then msix=false; fi
-                  if [ "$msix" = true ]; then rust=true; fi ;;
+                  if [ "$msix" = true ]; then rust=true; fi
+                  if [ "$secure_diff" = 0 ]; then secure_on='["windows-latest"]'; fi ;;
               esac
             fi
           fi
-          echo "mac=$mac rust=$rust msix=$msix"
-          { echo "mac=$mac"; echo "rust=$rust"; echo "msix=$msix"; } >> "$GITHUB_OUTPUT"
+          echo "mac=$mac rust=$rust msix=$msix secure_on=$secure_on"
+          { echo "mac=$mac"; echo "rust=$rust"; echo "msix=$msix"; echo "secure_on=$secure_on"; } >> "$GITHUB_OUTPUT"
       - name: Review map
         if: github.event_name == 'pull_request'
         env:
@@ -599,6 +607,20 @@ jobs:
           $exe = cargo test --locked --lib --no-run --message-format=json | ConvertFrom-Json |
             Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable } | Select-Object -Last 1 -ExpandProperty executable
           tests\repair-unelevated.ps1 -TestExe $exe
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      # This machine has no graphics card and no HEVC add-on.
+      - name: A PC without HEVC gets a picture, and the right colors
+        timeout-minutes: 10
+        run: |
+          python -m pip install --only-binary=:all: --require-hashes -r ../tools/requirements.txt
+          cargo build --locked --features test-hooks --bin Glide
+          python tests/any_pc.py target/debug/Glide.exe
+      # Changes the monitor's mode for a moment, so it is ignored elsewhere.
+      - name: The monitor gets another mode, and everything comes back
+        timeout-minutes: 6
+        run: cargo test --locked --lib host::win::fit::tests::a_real_switch_and_back -- --ignored --nocapture
       # Shows a protected desktop for a moment, so it is ignored elsewhere.
       - name: Protected desktop is noticed, and capture and input recover
         timeout-minutes: 6
@@ -642,11 +664,16 @@ jobs:
   secure:
     permissions:
       contents: read
-    name: Secure screens (services, pipes and files on Windows)
+    name: Secure screens (services, pipes and files on ${{ matrix.os }})
     needs: [changes, cross-secure]
     if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.cross-secure.result == 'success' }}
-    runs-on: windows-latest
-    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Not known: `changes` failed, and then everything runs.
+        os: ${{ fromJSON(needs.changes.outputs.secure_on || '["windows-latest", "windows-2022"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

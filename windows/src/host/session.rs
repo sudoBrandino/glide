@@ -19,6 +19,8 @@
 //!   PROTOCOL.md §3.5). The list is read again every `DISPLAYS_EVERY`.
 //! - Where the viewer can take it, the frames go over UDP (`udp`, PROTOCOL.md §9): everything else,
 //!   the configurations included, stays on TCP. The path has its own pacing and picks the bitrate.
+//! - Where the platform can, the display gets the mode that suits the viewer's screen (`fit`, §3.3),
+//!   before its capture starts.
 //! - What the screen shows (a prompt or lock screen the viewer can't use) is checked every
 //!   `SCREEN_EVERY` and told to the viewer (PROTOCOL.md §3.7).
 
@@ -28,6 +30,9 @@ use super::clipboard::{ClipOptions, ClipSwitch, ClipSync};
 use super::displays::SessionDisplays;
 use crate::files::kept::Who;
 use super::files::{Ending, FileDesk, FileOptions, SessionFiles, SessionInfo};
+use super::fit::keeper::{note_remote_input, Keeper};
+use super::fit::task::{FitTask, Step};
+use super::fit::ViewerScreen;
 use super::input::PxRect;
 use super::log;
 use super::pads::{PadDesk, SessionPads};
@@ -58,6 +63,8 @@ pub struct SessionOpts {
     /// Present the viewer's game controllers.
     pub pads: bool,
     pub slot: Arc<SessionSlot>,
+    /// Fits the display to the viewer; None = this computer can't.
+    pub fit: Option<Arc<Keeper>>,
 }
 
 /// The display being streamed.
@@ -196,6 +203,10 @@ pub trait Platform {
     fn displays(&self) -> Option<Vec<MacDisplay>> {
         None
     }
+    /// What `SessionOpts::fit` calls `display` (an id from `displays`); None = there is no display.
+    fn device(&self, _display: Option<u32>) -> Option<String> {
+        None
+    }
     /// The display that would be streamed now without a choice. Quick: it runs before ServerHello.
     fn output(&self) -> Result<OutputInfo, String>;
     const TYPE: HostType;
@@ -245,6 +256,8 @@ const CAPTURE_RETRY: Duration = Duration::from_millis(500);
 /// A bitrate for the UDP path that needs a new encoder waits until the last one is this old, and
 /// has to differ by a quarter.
 const BITRATE_REBUILD: Duration = Duration::from_secs(3);
+/// An encoder that fails again this soon is broken.
+const ENCODER_FAILS_AGAIN: Duration = Duration::from_secs(10);
 /// Encoder setup that failed is tried again after this long.
 const SETUP_RETRY: Duration = Duration::from_millis(1000);
 
@@ -263,6 +276,10 @@ struct Control {
     fps: AtomicU32,
     /// SelectDisplay messages to answer.
     select: Mutex<Vec<u32>>,
+    /// The viewer's choice for the display, and the screen it has (§3.3): the last of each, until
+    /// the video loop took it.
+    display_pref: Mutex<Option<u8>>,
+    viewer_screen: Mutex<Option<ViewerScreen>>,
     /// About the UDP path.
     udp: Mutex<Vec<FromViewer>>,
     /// The viewer can't use the screen this computer shows: nothing it presses or types is passed on.
@@ -383,7 +400,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         OutputInfo { name: String::new(), rect: PxRect { left: 0, top: 0, right: 1920, bottom: 1080 }, scale: 1.0 }
     });
     let (nw, nh) = (out.rect.width() as u32, out.rect.height() as u32);
-    let (ew, eh) = encode_size(nw, nh, view_w);
+    let (ew, eh) = encode_size(nw, nh, view_w, codec);
     let cfg = video_config(ew, eh, codec, out.scale);
     let hello_msg = HostMsg::ServerHello { version: PROTOCOL_VERSION, host_name: opts.host_name.clone(), config: cfg };
     if let Err(e) = tx.send_plaintext(&hello_msg.encode()) {
@@ -421,6 +438,8 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         bitrate: AtomicU32::new(opts.bitrate_kbps.unwrap_or(0)),
         fps: AtomicU32::new(fps),
         select: Mutex::default(),
+        display_pref: Mutex::default(),
+        viewer_screen: Mutex::default(),
         udp: Mutex::default(),
         // Before the first message is read, in case the PC is locked now.
         no_input: AtomicBool::new(!ScreenState::new(P::LOCK_USABLE).usable(platform.screen())),
@@ -468,11 +487,15 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         announce: None,
         switch_failures: 0,
         pads: pads.clone(),
+        // Whoever may only watch changes nothing here.
+        fit: opts.fit.as_ref().filter(|_| perms.is_none_or(|p| p.control)).map(|k| FitTask::start(k, id, super::video::clamp_view(hello.view_w, hello.view_h))),
+        info_sent: None,
         udp: SessionUdp::new(id, &stream, hello.codec_caps & crate::protocol::CAP_UDP_VIDEO != 0, perms.is_none(), opts.udp),
         await_keyframe: false,
         full_kbps: 0,
         path_kbps: None,
         built: Instant::now(),
+        encoder_failed: None,
         picks: 0,
         stats: VideoLog::new(now_us()),
     };
@@ -586,15 +609,19 @@ fn receive<I: InputSink, C: ClipboardTask>(
                 let mut input = input.lock().unwrap_or_else(|e| e.into_inner());
                 // Read with `input` locked: `check_screen` sets it that way, before it releases what is held.
                 if ev.only_releases() || !control.no_input.load(Ordering::SeqCst) {
+                    note_remote_input();
                     input.handle(&ev);
                 }
             }
             Ok(Action::Pong { client_time_us }) => {
                 let _ = tx.send_plaintext(&HostMsg::Pong { client_time_us, host_time_us: now_us() }.encode());
             }
-            Ok(Action::ViewSize { w, h }) => {
+            Ok(Action::ViewSize { w, h, screen }) => {
                 if last_view.replace((w, h)) != Some((w, h)) {
                     log(&format!("session {id}: viewer view size {w}x{h}"));
+                }
+                if screen.is_some() {
+                    *control.viewer_screen.lock().unwrap() = screen;
                 }
                 *control.view_w.lock().unwrap() = Some(w);
                 if control.view_seen.swap(true, Ordering::SeqCst) {
@@ -650,6 +677,7 @@ fn receive<I: InputSink, C: ClipboardTask>(
                     q.push(display);
                 }
             }
+            Ok(Action::DisplayPreference(p)) => *control.display_pref.lock().unwrap() = Some(p),
             Ok(Action::Udp(m)) => {
                 let mut q = control.udp.lock().unwrap();
                 if q.len() < MAX_WAITING {
@@ -717,6 +745,10 @@ struct Video<P: Platform> {
     /// Failed starts since the viewer picked a display.
     switch_failures: u32,
     pads: Option<Arc<SessionPads>>,
+    /// None = the display stays as it is in this session.
+    fit: Option<FitTask>,
+    /// The last DisplayInfo sent.
+    info_sent: Option<HostMsg>,
     udp: SessionUdp,
     /// The video moved between TCP and UDP, or the UDP path lost a frame: nothing before the next
     /// keyframe can be decoded.
@@ -727,6 +759,8 @@ struct Video<P: Platform> {
     path_kbps: Option<u32>,
     /// When the encoder was built.
     built: Instant,
+    /// When the encoder last failed at a picture.
+    encoder_failed: Option<Instant>,
     /// How often the viewer picked a display.
     picks: u32,
     stats: VideoLog,
@@ -772,6 +806,13 @@ impl<P: Platform> Video<P> {
             }
             Fault::Encoder(e) => {
                 self.error(e);
+                // One failure can be the driver starting again. Another one so soon is the encoder's
+                // own, and every PC has one for H.264.
+                let again = self.encoder_failed.replace(Instant::now()).is_some_and(|t| t.elapsed() < ENCODER_FAILS_AGAIN);
+                if again && self.codec == Codec::Hevc {
+                    log(&format!("session {}: the HEVC encoder keeps failing; using H.264", self.id));
+                    self.codec = Codec::H264;
+                }
                 self.configure_again();
                 self.control.request_keyframe();
             }
@@ -873,6 +914,53 @@ impl<P: Platform> Video<P> {
         }
     }
 
+    /// Fits the display to the viewer if something new asks for it, with the capture ended. Never
+    /// waits for the desktop. False = no capture now.
+    fn check_fit(&mut self, platform: &P) -> bool {
+        let Some(fit) = &mut self.fit else { return true };
+        if let Some(p) = self.control.display_pref.lock().unwrap().take() {
+            log(&format!("session {}: the viewer chose display mode {p}", self.id));
+            fit.wish(p);
+            // Always answered: the viewer's menu then shows what holds.
+            self.info_sent = None;
+        }
+        if let Some(s) = self.control.viewer_screen.lock().unwrap().take() {
+            fit.viewer_screen(s);
+        }
+        let desktop = self.screen.seen() == Screen::Desktop;
+        let display = self.displays.as_ref().and_then(|d| d.target());
+        let fps = self.control.fps.load(Ordering::SeqCst);
+        let step = fit.step(display, fps, desktop, || platform.device(display));
+        let wait = desktop && self.pipe.is_none() && fit.should_wait();
+        match step {
+            Step::EndCapture => {
+                self.drop_pipe();
+                self.capture_retry = None;
+                if let Some(f) = &mut self.fit {
+                    f.go();
+                }
+                return false;
+            }
+            Step::Wait => return false,
+            Step::Changed => self.check_displays(platform),
+            Step::Nothing => {}
+        }
+        self.tell_display();
+        !wait
+    }
+
+    /// DisplayInfo, when it's another one than the viewer has.
+    fn tell_display(&mut self) {
+        let (Some(preference), Some(pipe)) = (self.fit.as_ref().and_then(|f| f.pref()), &self.pipe) else { return };
+        let r = pipe.output().rect;
+        let px = |v: i32| v.clamp(0, u16::MAX as i32) as u16;
+        let m = HostMsg::DisplayInfo { preference, mode_w: px(r.width()), mode_h: px(r.height()), hidpi: false };
+        if self.info_sent.as_ref() != Some(&m) {
+            self.out.send(m.encode());
+            self.info_sent = Some(m);
+        }
+    }
+
     /// The sender is behind: don't encode new frames now.
     fn busy(&self) -> bool {
         if self.udp.on() { self.udp.backed_up() } else { self.out.busy() }
@@ -939,6 +1027,10 @@ impl<P: Platform> Video<P> {
         self.check_screen(platform, input);
         self.check_displays(platform);
         self.check_udp();
+        if !self.check_fit(platform) {
+            thread::sleep(Duration::from_millis(5));
+            return;
+        }
         if self.pipe.is_none() {
             if self.capture_retry.is_some_and(|t| Instant::now() < t) {
                 thread::sleep(Duration::from_millis(50));
@@ -1010,6 +1102,9 @@ impl<P: Platform> Video<P> {
                 let merged = p.merged();
                 self.stats.captured(merged, self.dirty, self.busy());
                 self.new_picture(us);
+                if let Some(f) = &mut self.fit {
+                    f.picture();
+                }
             }
             Ok(None) => {}
             Err(f) => return self.fault(f),
@@ -1078,11 +1173,11 @@ impl<P: Platform> Video<P> {
         let Some(p) = self.pipe.as_mut() else { return Ok(()) };
         let o = p.output();
         let nw = o.rect.width() as u32;
-        let (width, height) = encode_size(nw, o.rect.height() as u32, view_w);
         let bitrate = self.control.bitrate.load(Ordering::SeqCst);
-        let full = |codec| if bitrate == 0 { default_bitrate_kbps(width, height, fps, codec) } else { bitrate };
+        let size = |codec| encode_size(nw, o.rect.height() as u32, view_w, codec);
+        let full = |codec| if bitrate == 0 { default_bitrate_kbps(size(codec).0, size(codec).1, fps, codec) } else { bitrate };
         let limit = self.path_kbps.filter(|_| self.udp.on()).unwrap_or(u32::MAX);
-        let params = |codec| EncodeParams { width, height, codec, kbps: full(codec).min(limit), fps };
+        let params = |codec| EncodeParams { width: size(codec).0, height: size(codec).1, codec, kbps: full(codec).min(limit), fps };
         if self.params == Some(params(self.codec)) {
             return Ok(());
         }
@@ -1101,6 +1196,7 @@ impl<P: Platform> Video<P> {
             f => format!("{f:?}"),
         })?;
         self.params = Some(params(used));
+        let (width, height) = size(used);
         self.built = Instant::now();
         self.full_kbps = full(used);
         if let Some(bps) = self.udp.set_ceiling(self.full_bps()) {
@@ -1153,6 +1249,8 @@ mod tests {
     #[derive(Default)]
     struct Desk {
         hevc: bool,
+        /// Its encoder can be created.
+        hevc_starts: bool,
         /// Pictures the pipeline hasn't returned yet (capture times).
         pictures: Vec<u64>,
         /// Returned once by the next `acquire`.
@@ -1169,6 +1267,9 @@ mod tests {
         displays: Vec<MacDisplay>,
         /// Capture of this display never starts.
         dead: Option<u32>,
+        /// Fits the displays, whose monitors are these.
+        fit: Option<Arc<Keeper>>,
+        monitors: Option<crate::host::fit::switch::tests::Fake>,
         pipelines: u32,
         configured: Vec<EncodeParams>,
         input: Vec<InputEvent>,
@@ -1285,7 +1386,15 @@ mod tests {
             d.pipelines += 1;
             let us = 1000 * d.pipelines as u64;
             d.pictures.push(us);
-            Ok(FakePipe(self.clone(), display))
+            let mut out = screen();
+            if let Some(m) = &d.monitors {
+                let mode = m.pc().monitors[0].mode;
+                (out.rect.right, out.rect.bottom) = (mode.w as i32, mode.h as i32);
+            }
+            Ok(FakePipe(self.clone(), display, out))
+        }
+        fn device(&self, display: Option<u32>) -> Option<String> {
+            Some(format!("DISPLAY{}", display?))
         }
         fn input(&self, _: &OutputInfo) -> Fake {
             self.clone()
@@ -1361,11 +1470,11 @@ mod tests {
     }
 
     /// Capture of the desk, and the display asked for.
-    struct FakePipe(Fake, Option<u32>);
+    struct FakePipe(Fake, Option<u32>, OutputInfo);
 
     impl Pipeline for FakePipe {
         fn output(&self) -> OutputInfo {
-            screen()
+            self.2.clone()
         }
         fn display(&self) -> Option<u32> {
             self.1
@@ -1373,7 +1482,7 @@ mod tests {
         fn configure(&mut self, p: &EncodeParams) -> Result<(), Fault> {
             self.0.desk().configured.push(*p);
             // HEVC may be announced, but no encoder starts.
-            if p.codec == Codec::H264 { Ok(()) } else { Err(Fault::Encoder("none".into())) }
+            if p.codec == Codec::H264 || self.0.desk().hevc_starts { Ok(()) } else { Err(Fault::Encoder("none".into())) }
         }
         fn set_bitrate(&mut self, kbps: u32) -> bool {
             let mut d = self.0.desk();
@@ -1522,8 +1631,8 @@ mod tests {
                 audit,
             };
             let stop = Arc::new(AtomicBool::new(false));
-            let (desk, stop2) = (desk.clone(), stop.clone());
-            let host = thread::spawn(move || run(&desk, authed, &SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true, files: FileOptions::default(), udp: UdpOptions { loopback: true, ..Default::default() }, pads: true, slot: Default::default() }, stop2));
+            let (desk, stop2, fit) = (desk.clone(), stop.clone(), desk.desk().fit.clone());
+            let host = thread::spawn(move || run(&desk, authed, &SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true, files: FileOptions::default(), udp: UdpOptions { loopback: true, ..Default::default() }, pads: true, fit, slot: Default::default() }, stop2));
             Viewer { s, sealer: Sealer::new(&to_host), opener: Opener::new(&to_viewer), host: Some(host), stop }
         }
 
@@ -1592,6 +1701,22 @@ mod tests {
         desk.desk().hevc = true;
         let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_HEVC_420);
         assert_eq!(v.config().2, Codec::Hevc);
+        assert_eq!(v.config().2, Codec::H264);
+        assert!(v.frame().2);
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
+    #[test]
+    fn an_hevc_encoder_that_keeps_failing_gives_way_to_h264() {
+        let desk = Fake::default();
+        (desk.desk().hevc, desk.desk().hevc_starts) = (true, true);
+        let mut v = Viewer::new(&desk, CAP_HEVC_420 | CAP_H264_420);
+        assert_eq!(v.config().2, Codec::Hevc);
+        assert!(v.frame().2);
+        desk.desk().fault = Some(Fault::Encoder("driver reset".into()));
+        assert!(v.frame().2, "HEVC again, with a keyframe");
+        desk.desk().fault = Some(Fault::Encoder("driver reset".into()));
         assert_eq!(v.config().2, Codec::H264);
         assert!(v.frame().2);
         v.stop.store(true, Ordering::SeqCst);
@@ -1713,6 +1838,153 @@ mod tests {
         assert_eq!(v.frame(), (2, 9000, false), "still the same capture");
         v.stop.store(true, Ordering::SeqCst);
         v.join();
+    }
+
+    /// A 4K monitor at 150 % (display 1) next to a small one, and what fits it.
+    fn fitted_desk() -> (Fake, crate::host::fit::switch::tests::Fake) {
+        use crate::host::fit::{keeper::Keeper, switch};
+        let desk = two_displays();
+        let monitors = switch::tests::Fake::new();
+        desk.desk().fit = Some(Keeper::start(Box::new(switch::Switch(monitors.clone())), None, 0));
+        desk.desk().monitors = Some(monitors.clone());
+        (desk, monitors)
+    }
+
+    impl Viewer {
+        /// Every message until one that `f` takes.
+        fn next<T>(&mut self, mut f: impl FnMut(HostMsg) -> Option<T>) -> T {
+            loop {
+                if let Some(t) = f(self.recv()) {
+                    return t;
+                }
+            }
+        }
+
+        /// The next DisplayInfo: preference, width.
+        fn info(&mut self) -> (u8, u16) {
+            self.next(|m| match m {
+                HostMsg::DisplayInfo { preference, mode_w, .. } => Some((preference, mode_w)),
+                _ => None,
+            })
+        }
+
+        fn laptop(&mut self) {
+            self.send(ClientMsg::ViewSizeOnScreen { view_w: 1600, view_h: 900, screen: crate::protocol::ViewerScreen { w: 1920, h: 1080, scale: 100 } });
+        }
+
+        fn leave(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            self.join();
+        }
+    }
+
+    #[test]
+    fn the_display_fits_the_viewer_before_the_first_picture() {
+        let (desk, monitors) = fitted_desk();
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        v.laptop();
+        assert_eq!(v.info(), (0, 1920));
+        assert_eq!((desk.desk().pipelines, monitors.pc().flashes), (1, 1));
+        // A window that gets smaller is no reason to switch.
+        v.send(ClientMsg::ViewSize { view_w: 800, view_h: 450 });
+        v.next(|m| matches!(m, HostMsg::VideoConfig(c) if c.width == 800).then_some(()));
+        assert_eq!(monitors.pc().flashes, 1);
+        // The menu is.
+        v.send(ClientMsg::SetDisplayPreference { mode: 4 });
+        assert_eq!(v.info(), (4, 3840));
+        v.send(ClientMsg::SetDisplayPreference { mode: 1 });
+        assert_eq!(v.info(), (1, 1920));
+        // What can't be done is answered with what stays.
+        monitors.pc().game = true;
+        v.send(ClientMsg::SetDisplayPreference { mode: 4 });
+        assert_eq!(v.info(), (1, 1920));
+        v.leave();
+    }
+
+    /// A desktop that doesn't answer while the lock is held.
+    struct Silent(Arc<Mutex<()>>);
+
+    impl crate::host::fit::keeper::Fitter for Silent {
+        fn flashes(&self) -> bool {
+            drop(self.0.lock());
+            false
+        }
+        fn look(&mut self, _: Option<&str>) -> Option<crate::host::fit::Look> {
+            None
+        }
+        fn save(&mut self, _: Option<&str>, _: &crate::host::fit::Look) -> Result<serde_json::Value, String> {
+            unreachable!()
+        }
+        fn switch(&mut self, _: &mut serde_json::Value, _: &crate::host::fit::Setting) -> Result<(), String> {
+            unreachable!()
+        }
+        fn ours(&mut self, _: &serde_json::Value) -> bool {
+            unreachable!()
+        }
+        fn undo(&mut self, _: &mut serde_json::Value) -> crate::host::fit::keeper::Undo {
+            unreachable!()
+        }
+        fn full_screen(&mut self) -> bool {
+            false
+        }
+        fn somebody_here(&mut self, _: Option<Duration>) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_desktop_that_doesnt_answer_holds_up_nothing() {
+        let desk = two_displays();
+        let gate = Arc::new(Mutex::new(()));
+        desk.desk().fit = Some(crate::host::fit::keeper::Keeper::start(Box::new(Silent(gate.clone())), None, 0));
+        let silent = gate.lock().unwrap();
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        v.laptop();
+        v.send(ClientMsg::SetDisplayPreference { mode: 1 });
+        for _ in 0..2 {
+            v.next(|m| matches!(m, HostMsg::VideoFrame { .. }).then_some(()));
+            v.send(ClientMsg::RequestKeyframe);
+        }
+        v.send(ClientMsg::Key { hid_usage: 4, down: true });
+        desk.wait("the key", |d| d.input.last() == Some(&InputEvent::Key { usage: 4, down: true }));
+        let at = Instant::now();
+        v.leave();
+        assert!(at.elapsed() < Duration::from_secs(2), "leaving took {:?}", at.elapsed());
+        drop(silent);
+    }
+
+    #[test]
+    fn a_viewer_that_may_only_watch_switches_nothing() {
+        let (desk, monitors) = fitted_desk();
+        let watch = crate::cloud::Permissions { control: false, audio: true, ..Default::default() };
+        let mut v = Viewer::with(&desk, CAP_H264_420, Some(grant(watch)), None);
+        v.laptop();
+        v.send(ClientMsg::SetDisplayPreference { mode: 1 });
+        // Nor is it told that it could.
+        v.next(|m| {
+            assert!(!matches!(m, HostMsg::DisplayInfo { .. }));
+            matches!(m, HostMsg::VideoFrame { .. }).then_some(())
+        });
+        v.send(ClientMsg::Ping { client_time_us: 1 });
+        v.next(|m| {
+            assert!(!matches!(m, HostMsg::DisplayInfo { .. }));
+            matches!(m, HostMsg::Pong { .. }).then_some(())
+        });
+        assert_eq!(monitors.pc().flashes, 0);
+        v.leave();
+    }
+
+    #[test]
+    fn on_the_lock_screen_the_display_waits() {
+        let (desk, monitors) = fitted_desk();
+        desk.desk().screen = Some(Screen::Lock);
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        v.laptop();
+        assert_eq!(v.info(), (0, 3840));
+        assert_eq!(monitors.pc().flashes, 0);
+        desk.desk().screen = None;
+        assert_eq!(v.info(), (0, 1920));
+        v.leave();
     }
 
     #[test]

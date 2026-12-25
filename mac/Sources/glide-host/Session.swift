@@ -786,7 +786,7 @@ final class Session: @unchecked Sendable {
                 guard let self else { return false }
                 return self.videoLock.withLock { self.videoQueue.keyframeUnsent || (self.videoOnUdp && self.udp?.keyframeUnsent == true) }
             })
-        case let .viewSize(rawW, rawH):
+        case let .viewSize(rawW, rawH), let .viewSizeOnScreen(rawW, rawH, _):
             guard let view = ViewSizeLimits.clamp(Int(rawW), Int(rawH)) else {
                 peerLog("session \(id): ignoring ViewSize \(rawW)x\(rawH)")
                 return

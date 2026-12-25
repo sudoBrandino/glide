@@ -11,6 +11,7 @@ pub mod console;
 pub mod cursor;
 pub mod d3d;
 pub mod decoder;
+pub mod decoders;
 pub mod dpapi;
 pub mod files;
 pub mod firewall;
@@ -30,6 +31,8 @@ pub mod reverse;
 pub mod scanout;
 pub mod seckey;
 pub mod seckey_prompt;
+#[cfg(feature = "secure-screens")]
+mod secure_screens;
 pub mod session_link;
 pub mod settings;
 pub mod setup;

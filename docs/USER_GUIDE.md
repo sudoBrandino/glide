@@ -343,5 +343,12 @@ The host's key is `host-key` in the same folder (0600; created on first start). 
   otherwise treat it as an impersonation attempt.
 - **Viewer says the host "is probably still running Glide v1"** (or a v1 viewer says
   "unsupported protocol version 2"): update the other side.
-- **No hybrid or sharp mode.** The viewer advertises HEVC 4:4:4 only if its embedded 4:4:4 test
-  clip decodes on the GPU at startup. Run `Glide.exe --viewer --probe` to see why it doesn't.
+- **No hybrid or sharp mode.** The viewer asks for full color only if its embedded 4:4:4 test clip
+  decodes on the GPU. If Microsoft's HEVC Video Extensions are missing, **Settings → Picture and sound** has a
+  button to get them; Glide notices them the next time it starts. Run `Glide.exe --viewer --probe` to
+  see what the PC decodes. Glide tries again after an update of Windows, the graphics driver, the
+  extensions or Glide itself, and at its next start if something failed that this PC should be able to do.
+  To make it try everything now, delete `decoders.json` in `%APPDATA%\Glide`.
+- **The picture is soft or slow on a PC without a graphics card**, such as a virtual machine. There the
+  processor decodes the video, so Glide asks for at most 1920 pixels in width and 60 pictures a second,
+  and for less if the processor can't keep up.

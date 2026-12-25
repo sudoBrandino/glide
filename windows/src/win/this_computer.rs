@@ -32,6 +32,8 @@ pub struct ThisComputer {
     pending: RefCell<Option<mpsc::Receiver<Checked>>>,
     repairable: Cell<bool>,
     firewall: RefCell<(String, Tone)>,
+    #[cfg(feature = "secure-screens")]
+    pub secure: super::secure_screens::SecureScreens,
 }
 
 fn trust() -> Option<crate::host::trust::TrustStore> {
@@ -146,7 +148,14 @@ fn copy_key(v: &app::View) -> Option<String> {
 
 impl ThisComputer {
     pub fn new() -> Option<ThisComputer> {
-        Some(ThisComputer { exe: std::env::current_exe().ok()?, pending: RefCell::default(), repairable: Cell::new(false), firewall: RefCell::default() })
+        Some(ThisComputer {
+            exe: std::env::current_exe().ok()?,
+            pending: RefCell::default(),
+            repairable: Cell::new(false),
+            firewall: RefCell::default(),
+            #[cfg(feature = "secure-screens")]
+            secure: Default::default(),
+        })
     }
 
     pub fn facts(&self) -> Host {
@@ -173,6 +182,10 @@ impl ThisComputer {
                     Paired { key: p.key.clone(), name, day, fingerprint }
                 })
                 .collect(),
+            #[cfg(feature = "secure-screens")]
+            secure: self.secure.facts(),
+            #[cfg(not(feature = "secure-screens"))]
+            secure: None,
             // While nothing listens there is nothing to let in.
             firewall: (v.allow || app::firewall_ports().1.is_some()).then(|| Firewall { text, tone, busy, can_repair: self.repairable.get() }),
         }

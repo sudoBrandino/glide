@@ -164,6 +164,7 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
     }
 
     private func showList() {
+        SharpSupport.shared.start()  // known by the time a computer is clicked
         connectionList().show()
         windowOpened()
     }

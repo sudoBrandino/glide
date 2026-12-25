@@ -208,7 +208,7 @@ To control this PC from the Mac:
 1. On the PC, open Settings > This computer, turn on "Allow this computer to be controlled", then choose "Pair a computer".
 2. On the Mac, add the PC's address (shown in This computer), connect, and confirm the code on both screens.
 
-Dependencies: decoding video uses the GPU's hardware HEVC decoder, which on Windows needs Microsoft's "HEVC Video Extensions" from the Store. The package adds an inbound Windows Firewall rule for TCP 7421 on Private and Domain networks only.
+Dependencies: none. With Microsoft's "HEVC Video Extensions" from the Store and a graphics card that decodes HEVC, the picture is sharper; without them Glide uses H.264, which is part of Windows. The package adds an inbound Windows Firewall rule for TCP 7421 on Private and Domain networks only.
 
 Source code: https://github.com/sudoBrandino/glide
 ```
@@ -258,7 +258,7 @@ Fast, sharp remote desktop between your own Mac and Windows PC, end-to-end encry
 not contain links):
 
 ```text
-You need a second computer to use Glide: a Mac with Apple silicon (macOS 14 or later) running the free Glide app for Mac, on the same network or Tailscale tailnet. This PC needs a graphics card that decodes HEVC video, and Microsoft's HEVC Video Extensions.
+You need a second computer to use Glide: a Mac with Apple silicon (macOS 14 or later) running the free Glide app for Mac, on the same network or Tailscale tailnet. A graphics card that decodes HEVC video, with Microsoft's HEVC Video Extensions, makes the picture sharper.
 
 Glide is a remote desktop for your own computers. Sit at your Windows PC and use your Mac: its screen, sound, keyboard, mouse, clipboard and files.
 

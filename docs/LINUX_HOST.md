@@ -74,6 +74,22 @@ Where UDP doesn't get through, the picture uses the TCP connection. To keep ever
 Settings, keys and pairings are in `~/.config/glide`, readable only by you. The log is
 `journalctl --user -u glide-host`; [what it contains and how to delete it](PRIVACY.md#linux-preview).
 
+### A screen that fits yours
+
+When another computer connects, Hyprland gets an extra screen without a monitor, exactly as large as the
+other computer's and with its text size. Your workspaces move there, and back when the other computer leaves.
+The monitor itself isn't changed: meanwhile it shows an empty workspace called *Glide*. This also works on a
+computer without any monitor.
+
+- It needs Hyprland 0.55 or later with its Lua configuration, as Omarchy has it, and this version of Glide on
+  both computers.
+- It doesn't happen while somebody uses this PC, and when the other computer may only watch.
+- **When you sit down at this PC** during a session and use its mouse or keyboard for a moment, your workspaces
+  come back to the monitor. The session goes on.
+- To choose another text size or none of it, use the display mode in the menu of the other computer. To turn it
+  off here, set `"display": {"mode": "manual"}` in `~/.config/glide/host.json` and restart the host with
+  `systemctl --user try-restart glide-host`. A PC without a monitor gets its screen anyway.
+
 ### Files
 
 This needs Glide 0.9.8 or later on this PC. Files and folders go both ways, over the same encrypted
@@ -196,7 +212,7 @@ When this PC is controlled:
 
 - **Works:** picture, keyboard, mouse and cursor, clipboard, files, the PC's sound,
   [game controllers, touch and pen](#game-controllers-touch-and-pen) once you allow them, choosing which monitor the
-  other computer sees, and showing it that the PC is locked.
+  other computer sees, a screen that fits it, and showing it that the PC is locked.
 - **Not yet:** the graphics card's video encoder (the processor encodes the picture, as H.264), sharp
   text mode, GNOME, KDE and X11.
 - **The mouse pointer** moves without the picture's delay, except over apps that draw a pointer of their
