@@ -33,6 +33,8 @@ const OURS: u32 = 40;
 /// What somebody presses in the first moments of a lock screen or a prompt brought it up: the keys of Windows+L come up
 /// again, and a viewer's mouse still moves on the desktop. In ms.
 const COMES_UP: Tick = 3_000;
+/// But it can be the start of a password too. Whoever types one presses the next key sooner than this. In ms.
+const NEXT_KEY: Tick = 2_000;
 
 /// One event for Windows. All those of one input go out in one call, so nothing gets between them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,8 +272,14 @@ impl Hands {
     /// `watched`: that time by its last look.
     pub fn last_word(&self, watched: Tick) -> (bool, Tick) {
         match self.gone {
+            // Still to be judged, and nothing came after it: the next helper does that.
+            None if self.typed.is_none() && self.theirs.is_none() && !self.left_over => match self.before {
+                Some(last) => (false, last.saturating_sub(1)),
+                None => (false, watched),
+            },
             // The PC can be locked again already. The next helper asks for what was pressed since then.
-            Some(at) if self.more_to_clear() => (false, at),
+            // What was pressed before can still be to be judged: it asks for that as well.
+            Some(at) if self.more_to_clear() => (false, self.before.map_or(at, |last| at.min(last.saturating_sub(1)))),
             _ => (self.more_to_clear(), watched),
         }
     }
@@ -301,6 +309,15 @@ impl Hands {
             (self.typed, self.moved, self.left_over, self.emptied) = (now.program, true, false, false);
         }
         if let (Some(last), Some(_)) = (self.before, now.program) {
+            let at_first = last <= now.began.saturating_add(COMES_UP) && (now.lock || last >= now.began);
+            if at_first && now.at.saturating_sub(last) < NEXT_KEY {
+                // If they press another key by then, they are typing a password, and it waits for them.
+                if self.typed == now.program {
+                    // The viewer's letters are still there, and they don't go now either.
+                    self.gone = None;
+                }
+                return self.caps_back(now);
+            }
             self.before = None;
             if last > now.began.saturating_add(COMES_UP) {
                 self.pressed_here(last, now.program);
@@ -943,7 +960,7 @@ mod tests {
         };
         for (what, last, start_at, waits) in [
             ("long before", 5, T + 4000, 0),
-            ("Windows+L", T + COMES_UP, T + 4000, 0),
+            ("Windows+L", T + COMES_UP, T + COMES_UP + NEXT_KEY, 0),
             ("somebody is typing", T + COMES_UP + 1, T + 4000, COMES_UP + 1 + THEIRS - 4000),
             ("half a minute ago", T + 20_000, T + 50_000, 30_000),
             ("they have gone", T + 20_000, T + 200_000, 0),
@@ -965,6 +982,24 @@ mod tests {
             assert_eq!(events, if last < T { vec![] } else { keys(EMPTY) }, "{what}");
             h.cleared(true, false);
             assert!(!h.more_to_clear(), "{what}");
+        }
+        // Somebody can begin with a password in those first seconds. Glide waits for them.
+        for lock in [true, false] {
+            let at = |t| Now { lock, ..at(t) };
+            let mut h = start(T + 2500);
+            for t in [T + 2600, T + 2500 + NEXT_KEY - 1] {
+                assert_eq!((h.clear(&at(t), |_| false), h.more_to_clear()), (vec![], true), "it can be a password");
+            }
+            // The helper ends before it knows: the next one asks again, and nobody waits a minute for that.
+            assert_eq!(h.last_word(T + 2700), (false, T + 2499));
+            let mut other = start(T + 2500);
+            assert_ne!(other.clear(&at(T + 2500 + NEXT_KEY), |_| false), [], "nobody goes on");
+            h.pressed_here(T + 2650, Some((70, 1)));
+            assert_eq!(h.last_word(T + 2700), (true, T + 2700));
+            for t in [T + 2700, T + 2500 + NEXT_KEY, T + 2650 + THEIRS - 1] {
+                assert_eq!((h.clear(&at(t), |_| false), h.more_to_clear()), (vec![], true), "it is one");
+            }
+            assert_ne!(h.clear(&at(T + 2650 + THEIRS), |_| false), []);
         }
         // They go on.
         let mut h = start(T + 5000);
@@ -994,14 +1029,16 @@ mod tests {
             };
             // The helper ends: on the normal desktop, or when the new lock screen has no window yet.
             let mut h = unlocked();
-            assert_eq!(h.last_word(T + 101), (false, T + 100));
+            // The Enter is asked for once more if no program was in front: that costs two seconds at most, and no minute.
+            let since = if program.is_some() { T + 100 } else { T - 1 };
+            assert_eq!(h.last_word(T + 101), (false, since));
             assert_eq!(h.clear(&Now { program: None, ..new(T + 700) }, |_| false), []);
             h.cleared(true, false);
-            assert_eq!(h.last_word(T + 700), (false, T + 100), "the next one asks for what came after that");
+            assert_eq!(h.last_word(T + 700), (false, since), "the next one asks for what came after that");
             // It goes on with another viewer.
-            assert_eq!(h.clear(&new(T + 900), |_| false).is_empty(), program.is_some(), "at most the keys, and no wait");
+            assert_eq!(h.clear(&new(T + NEXT_KEY), |_| false).is_empty(), program.is_some(), "at most the keys, and no minute");
             h.cleared(true, true);
-            assert_eq!(h.last_word(T + 900), (false, T + 900));
+            assert_eq!(h.last_word(T + NEXT_KEY), (false, T + NEXT_KEY));
             // They type there as well.
             for here in [new(0).program, None] {
                 let mut h = unlocked();
@@ -1013,16 +1050,29 @@ mod tests {
             assert_eq!((h.clear(&now(T + 5000), |_| false), h.last_word(T + 5000)), (vec![], (true, T + 5000)));
             assert_ne!(h.clear(&now(T + THEIRS), |_| false), []);
         }
+        // The same lock screen comes back while it still waits for their next key. Nothing in the field is forgotten then.
+        for viewer in [false, true] {
+            let mut h = hands();
+            if viewer {
+                send(&mut h, A, now(T - 50));
+            }
+            h.pressed_here(T, None);
+            h.elsewhere(T + 100);
+            let back = Now { began: T - 500, ..now(T + 700) };
+            assert_eq!(h.clear(&back, |_| false), []);
+            assert_eq!(h.last_word(T + 700), if viewer { (true, T + 700) } else { (false, T - 1) }, "{viewer}");
+            assert_ne!(h.clear(&Now { at: T + THEIRS, ..back }, |_| false), [], "{viewer}");
+        }
         // What a viewer typed after that, and what an earlier helper left, are not from before.
         let mut h = hands();
         h.elsewhere(T);
         send(&mut h, A, now(T + 1));
         assert_eq!(h.last_word(T + 2), (true, T + 2));
-        for order in [Hands::left_over, Hands::nobody_watched] {
+        for (order, word) in [(Hands::left_over as fn(&mut Hands, Tick), (true, T + 3)), (Hands::nobody_watched, (false, T + 1))] {
             let mut h = hands();
             h.elsewhere(T);
-            order(&mut h, T + 1);
-            assert_eq!(h.last_word(T + 2), (true, T + 2));
+            order(&mut h, T + 2);
+            assert_eq!(h.last_word(T + 3), word);
         }
     }
 
