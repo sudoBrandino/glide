@@ -2,3 +2,5 @@
 
 - Mac: with many computers in groups or from Tailscale, the list no longer starts with its first computer half hidden
   under the heading, and *Connect* stays at the right also when nothing is selected.
+- Mac: on macOS 27 *Settings* shows its tabs again. They had moved into the title bar, where they didn't fit, and were only
+  behind a *»* button.
