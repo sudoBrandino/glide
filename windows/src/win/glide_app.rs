@@ -45,7 +45,7 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegDeleteKeyValueW, RegSetKeyValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::pipe::{self, Conn};
@@ -1143,7 +1143,7 @@ fn hello(c: &Arc<Conn>, role: Role, id: Option<String>, version: &str) {
             let id = id.unwrap_or_default();
             st.launching.remove(&id);
             let same = version == env!("CARGO_PKG_VERSION");
-            let closing = st.cancelled.remove(&id).is_some_and(|t| t.elapsed() < LAUNCH_GRACE) && same;
+            let closing = (st.cancelled.remove(&id).is_some_and(|t| t.elapsed() < LAUNCH_GRACE) || st.quitting) && same;
             // It is connecting until it says otherwise.
             let doing = same.then_some(ipc::SessionState::Connecting);
             st.sessions.push(Session { pid: c.peer_pid, id, conn: c.clone(), doing, closing });
@@ -1494,12 +1494,54 @@ fn exit_if_idle() {
     }
 }
 
+/// What the question before quitting says ([`migrate::quit_text`]).
+fn what_quits() -> Option<String> {
+    let ids = busy_session_ids();
+    let saved = if ids.is_empty() { Vec::new() } else { config_store().config.connections };
+    let name = |id: &String| match saved.iter().find(|s| s.id == *id) {
+        Some(s) => s.name.clone(),
+        None if id == crate::viewer_main::ORG_SESSION => "your organization’s computers".into(),
+        None => "another computer".into(),
+    };
+    let names: Vec<String> = ids.iter().map(name).collect();
+    let v = view();
+    let s = v.status.unwrap_or_default();
+    let controlled = s.cloud_session.is_some() || matches!(s.host_session, ipc::HostSession::Direct | ipc::HostSession::Cloud);
+    let files: Vec<&str> = s.files_open.iter().map(|f| f.name.as_str()).collect();
+    let window = state().windows > 0;
+    migrate::quit_text(&names.iter().map(String::as_str).collect::<Vec<_>>(), controlled, &files, window, v.allow)
+}
+
+/// Closes everything and ends Glide, also from inside a window's own loop: each of those ends with the
+/// thread's (`ui_window::run`), whatever is typed in the window.
 fn quit_now() {
+    // Sessions that are only starting are told as soon as they say hello.
+    state().quitting = true;
+    unsafe {
+        let _ = EnumThreadWindows(GetCurrentThreadId(), Some(hide), LPARAM(0));
+    }
+    close_sessions(Duration::ZERO);
+    let end = Instant::now() + Duration::from_secs(5);
+    let left = || {
+        let st = state();
+        !st.sessions.is_empty() || st.launching.values().chain(st.cancelled.values()).any(|t| t.elapsed() < LAUNCH_GRACE)
+    };
+    while Instant::now() < end && left() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     stop_agent(Duration::from_secs(3));
     super::packaged::wait_startup_task(Duration::from_secs(3));
     unsafe {
         PostQuitMessage(0);
     }
+}
+
+/// Nothing stays on the screen while Glide ends.
+unsafe extern "system" fn hide(h: HWND, _: LPARAM) -> windows::core::BOOL {
+    if IsWindowVisible(h).as_bool() {
+        let _ = ShowWindow(h, SW_HIDE);
+    }
+    true.into()
 }
 
 /// Runs a window (modal loop) counted in `State::windows`.
@@ -1657,26 +1699,19 @@ fn on_command(hwnd: HWND, id: usize) {
         ID_END_CLOUD => end_cloud_session(),
         ID_ORG => open_session(crate::viewer_main::ORG_SESSION),
         ID_QUIT => {
-            let (allow, windows) = {
-                let st = state();
-                (st.allow, st.windows)
-            };
-            if windows > 0 {
-                // Modal windows are open: close them first (their loops run inside this one).
-                prompt::say(None, Mark::Info, "Close Glide’s windows first, then quit", "");
+            // Asked already: that question comes forward.
+            thread_local!(static ASKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+            if ASKING.with(|a| a.get()) {
+                let _ = unsafe { SetForegroundWindow(GetLastActivePopup(hwnd)) };
                 return;
             }
-            if allow
-                && !prompt::confirm(
-                    Some(hwnd),
-                    Mark::Info,
-                    "Quit Glide?",
-                    "Other computers can’t control this one until Glide starts again: the next time you sign in, or when you open Glide. Open session windows stay open.",
-                    ("Quit", Kind::Primary),
-                    "Cancel",
-                )
-            {
-                return;
+            if let Some(text) = what_quits() {
+                ASKING.with(|a| a.set(true));
+                let yes = prompt::confirm(Some(hwnd), Mark::Info, "Quit Glide?", &text, ("Quit", Kind::Primary), "Cancel");
+                ASKING.with(|a| a.set(false));
+                if !yes {
+                    return;
+                }
             }
             crate::viewer_log!("quit from the tray");
             quit_now();

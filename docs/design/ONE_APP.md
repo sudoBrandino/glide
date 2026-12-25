@@ -163,8 +163,8 @@ Glide
   Quit Glide
 ```
 
-**Quit Glide** while the switch is on asks: *"Stop allowing this computer to be controlled until
-you sign in again?"* (Quit / Cancel). The switch itself stays on.
+**Quit Glide** closes all of Glide, its windows and connections too. While something is connected it
+asks once and says what ends (Quit / Cancel). The switch itself stays on.
 
 ### First run (2 screens)
 

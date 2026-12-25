@@ -420,7 +420,7 @@ mod tests {
                 };
                 let quit = Prompt {
                     heading: "Quit Glide?".into(),
-                    text: "Other computers can’t control this one until Glide starts again. Open session windows stay open.".into(),
+                    text: crate::app_migrate::quit_text(&["Studio Mac", "Laptop"], true, &[], true, true).unwrap(),
                     answers: vec![("Quit".into(), Kind::Primary)],
                     no: "Cancel".into(),
                     ..Default::default()

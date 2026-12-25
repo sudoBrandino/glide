@@ -118,6 +118,37 @@ pub fn keep_running(allow_control: bool, windows_open: bool, sessions: usize) ->
     allow_control || windows_open || sessions > 0
 }
 
+/// The text of "Quit Glide?": everything that ends. None: nothing is connected, and Glide quits
+/// without a question. `open`: the computers with a window here; `files`: those that look at this
+/// PC's files.
+pub fn quit_text(open: &[&str], controlled: bool, files: &[&str], window: bool, allow_control: bool) -> Option<String> {
+    let mut ends = match open {
+        [] => vec![],
+        [one] => vec![format!("the connection to {one}")],
+        [_, _] | [_, _, _] => vec![format!("the connections to {}", crate::settings::join_words(open))],
+        _ => vec![format!("your {} connections to other computers", open.len())],
+    };
+    if controlled {
+        ends.push("the connection from the computer that controls this PC".into());
+    }
+    match files {
+        [] => {}
+        [one] => ends.push(format!("the connection through which {one} looks at files on this PC")),
+        _ => ends.push(format!("the connections of {} computers to files on this PC", files.len())),
+    }
+    if ends.is_empty() {
+        return None;
+    }
+    if window {
+        ends.push("Glide’s window".into());
+    }
+    let mut text = format!("This closes {}.", crate::settings::join_words(&ends.iter().map(String::as_str).collect::<Vec<_>>()));
+    if allow_control {
+        text.push_str("\n\nOther computers can’t control this one until Glide starts again: the next time you sign in, or when you open Glide.");
+    }
+    Some(text)
+}
+
 /// The HKCU Run value: `"C:\…\Glide.exe" --background`.
 pub fn run_value(glide_exe: &Path) -> String {
     format!("\"{}\" {}", glide_exe.display(), crate::app_args::BACKGROUND_FLAG)
@@ -170,6 +201,16 @@ mod tests {
         fn dword(&self, name: &str) -> Option<u32> {
             self.0.filter(|_| name == POLICY_VALUE)
         }
+    }
+
+    #[test]
+    fn quitting_asks_only_when_something_is_connected() {
+        assert_eq!(quit_text(&[], false, &[], true, true), None);
+        assert_eq!(quit_text(&["Studio"], false, &[], false, false).unwrap(), "This closes the connection to Studio.");
+        let all = quit_text(&["Studio", "Laptop"], true, &[], true, true).unwrap();
+        assert!(all.starts_with("This closes the connections to Studio and Laptop, the connection from the computer that controls this PC and Glide’s window.\n\nOther computers can’t control this one until"), "{all}");
+        assert_eq!(quit_text(&["a", "b", "c", "d"], false, &["Studio"], false, false).unwrap(), "This closes your 4 connections to other computers and the connection through which Studio looks at files on this PC.");
+        assert!(quit_text(&[], false, &["a", "b"], false, true).unwrap().starts_with("This closes the connections of 2 computers to files on this PC."));
     }
 
     #[test]

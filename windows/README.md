@@ -118,8 +118,8 @@ from another computer).
 - **The tray icon** (one, the app's): Open Glide, up to 10 saved computers (favorites first, then
   the most recently used; a check marks the open ones), your organization's computers (managed),
   **Allow this computer to be controlled**, Pair a new device…, the running managed session with
-  **End the managed session**, This computer…, the version, Quit Glide (it asks first while this
-  computer can be controlled).
+  **End the managed session**, This computer…, the version, Quit Glide (closes everything;
+  it asks once, and only while something is connected).
 - **This computer** (`--this-computer`, a place in Settings): the switch **Allow this computer to be controlled** (off
   on a new install; the `AllowControl` policy can force it and grey it out), the host agent's
   status and where it listens, the paired computers with **Unpair**, **Pair a computer** with a

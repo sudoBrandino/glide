@@ -799,6 +799,9 @@ impl Host<'_> {
     unsafe fn place(&self, h: HWND, size: (f32, f32), owner: Option<HWND>) {
         let mut at = POINT::default();
         let _ = GetCursorPos(&mut at);
+        // The notification area's window is never seen, and is nowhere: what it asks belongs on the
+        // monitor where its menu was.
+        let owner = owner.filter(|o| IsWindowVisible(*o).as_bool());
         let monitor = match owner {
             Some(o) => MonitorFromWindow(o, MONITOR_DEFAULTTONEAREST),
             None => MonitorFromPoint(at, MONITOR_DEFAULTTOPRIMARY),
@@ -816,8 +819,8 @@ impl Host<'_> {
         if let Some(o) = owner.filter(|o| !IsIconic(*o).as_bool()) {
             let _ = GetWindowRect(o, &mut around);
         }
-        let left = ((around.left + around.right - w) / 2).clamp(work.left, (work.right - w).max(work.left));
-        let top = ((around.top + around.bottom - hh) / 2).clamp(work.top, (work.bottom - hh).max(work.top));
+        let rect = |r: RECT| crate::config::Rect { l: r.left, t: r.top, r: r.right, b: r.bottom };
+        let (left, top) = crate::config::center((w, hh), rect(around), rect(work));
         let _ = SetWindowPos(h, None, left, top, w, hh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
 }
@@ -1256,6 +1259,24 @@ mod tests {
         assert_eq!(chosen.first(), Some(&Action::Connect { id: "c1".into(), view_only: false }));
         // Its place depends on the screen's scale: only that a double-click connects something.
         assert!(chosen.len() > 1 && chosen[1..].iter().all(|a| matches!(a, Action::Connect { .. })), "{chosen:?}");
+    }
+
+    /// A screen reader's press, with no key or mouse after it: the form it opens is drawn too.
+    #[test]
+    fn a_screen_reader_presses_a_button() {
+        let _screen = screen();
+        let t = open(None, 5, |d| {
+            d.rest(1000);
+            d.post(WM_PAGE, 0, 0);
+            let add = egui::Id::NULL.with(("computers", "add"));
+            let press = ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: add.accesskit_id(), data: None };
+            assert!(crate::win::uimsg::post(d.0, WM_ACCESS, press));
+            d.rest(1000);
+            d.post(WM_PAGE, 0, 0);
+        });
+        // One for the first message, one for the press, one that measures the form, and the form.
+        let frames = t.phases.borrow()[1].len();
+        assert!(frames >= 4, "{frames}");
     }
 
     /// Nothing is drawn while nothing happens.

@@ -573,7 +573,9 @@ impl Settings {
                 card.row(H_CONTROL, |ui, r| {
                     let b = Button::new("Disconnect", Kind::Secondary);
                     let bw = b.width(ui.painter());
-                    if b.show(ui, id("end-files").with(n), Rect::from_min_size(pos2(r.right() - bw, r.top()), vec2(bw, H_CONTROL))).clicked() {
+                    let press = b.show(ui, id("end-files").with(n), Rect::from_min_size(pos2(r.right() - bw, r.top()), vec2(bw, H_CONTROL)));
+                    ui.ctx().accesskit_node_builder(press.id, |b| b.set_label(format!("Disconnect {name}")));
+                    if press.clicked() {
                         out.push(Action::EndFiles(*n));
                     }
                     let text = format!("{name} is looking at files on this computer");
@@ -600,10 +602,15 @@ impl Settings {
                 ui.interact(Rect::from_min_size(r.min, vec2(room, 40.0)), id("paired").with(&d.key), Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::ListItem, true, &spoken));
                 w::text_in(ui.painter(), pos2(r.left() + 36.0, mid - 9.0), Align2::LEFT_CENTER, &d.name, Type::Strong, c.text, room);
                 w::text_in(ui.painter(), pos2(r.left() + 36.0, mid + 10.0), Align2::LEFT_CENTER, &format!("Paired {day} · Key {}", d.fingerprint), Type::Caption, c.muted, room);
-                if b.show(ui, id("remove").with(&d.key), Rect::from_min_size(pos2(r.right() - bw, mid - 16.0), vec2(bw, 32.0))).clicked() {
+                let me = id("remove").with(&d.key);
+                let press = b.show(ui, me, Rect::from_min_size(pos2(r.right() - bw, mid - 16.0), vec2(bw, 32.0)));
+                // Read on its own when the keyboard moves there. Two can have the same name.
+                let twice = h.paired.iter().filter(|o| o.name == d.name).count() > 1;
+                ui.ctx().accesskit_node_builder(me, |n| n.set_label(if twice { format!("Unpair {spoken}") } else { format!("Unpair {}", d.name) }));
+                if press.clicked() {
                     self.ask = Some(Ask {
                         title: format!("Unpair {}?", d.name),
-                        text: format!("It can’t control this {pc} any more until it pairs again. If it is connected now, that ends."),
+                        text: format!("Paired {day}, key {}.\n\nIt can’t control this {pc} any more until it pairs again. If it is connected now, that ends.", d.fingerprint),
                         button: "Unpair".into(),
                         danger: true,
                         then: Some(Action::Remove(d.key.clone())),
@@ -1001,12 +1008,14 @@ impl Settings {
                 ui.interact(Rect::from_min_size(at.min, vec2(room, 40.0)), id("mac").with(&r.key), Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::ListItem, true, format!("{}, {about}", r.name)));
                 w::text_in(ui.painter(), pos2(at.left(), at.top() + 11.0), Align2::LEFT_CENTER, &r.name, Type::Body, c.text, room);
                 w::text_in(ui.painter(), pos2(at.left(), at.top() + 30.0), Align2::LEFT_CENTER, &about, Type::Caption, c.muted, room);
-                if b.show(ui, id("unpair").with(&r.key), Rect::from_min_size(pos2(at.right() - bw, at.top() + 4.0), vec2(bw, 32.0))).clicked() {
+                let press = b.show(ui, id("unpair").with(&r.key), Rect::from_min_size(pos2(at.right() - bw, at.top() + 4.0), vec2(bw, 32.0)));
+                let twice = self.facts.paired_macs.iter().filter(|o| o.name == r.name).count() > 1;
+                ui.ctx().accesskit_node_builder(press.id, |n| n.set_label(if twice { format!("Unpair {}, {about}", r.name) } else { format!("Unpair {}", r.name) }));
+                if press.clicked() {
                     self.ask = Some(Ask {
                         title: format!("Unpair {}?", r.name),
                         text: format!(
-                            "This {pc} forgets its key ({}). To connect again, you pair the two again with a code.{}",
-                            r.target,
+                            "This {pc} forgets its key ({about}). To connect again, you pair the two again with a code.{}",
                             if self.facts.in_use.contains(&r.key) { "\n\nGlide is connected to it now, and offers to restart when you close Settings." } else { "" }
                         ),
                         button: "Unpair".into(),
@@ -1307,6 +1316,57 @@ mod tests {
         }
         w.settle(|ui| out.extend(v.ui(ui)));
         out
+    }
+
+    /// A screen reader reads a button alone: it says which computer it is for, also when two have the
+    /// same name.
+    #[test]
+    fn every_unpair_button_has_its_own_name() {
+        let mut f = facts();
+        let h = f.host.as_mut().unwrap();
+        h.paired.push(Paired { key: "c".into(), fingerprint: "77aa 0000 1111 2222".into(), ..h.paired[1].clone() });
+        h.files_open = vec![(1, "Studio Mac".into())];
+        f.paired_macs.push(PairedRow { key: "other".into(), target: "other".into(), ..f.paired_macs[0].clone() });
+        for (place, wanted) in [(Place::ThisComputer, 3), (Place::Advanced, 2)] {
+            let mut w = Window::new(DARK, (880.0, 2400.0), 1.0);
+            let mut v = Settings::new(f.clone(), Draft::from_settings(&Values::from_config(&crate::config::Config::default(), true)), place);
+            w.surface.enable_accessibility();
+            w.settle(|ui| _ = v.ui(ui));
+            let tree = w.frame(0.1, Vec::new(), |ui| _ = v.ui(ui)).tree.expect("it is described");
+            let names: Vec<&str> = tree.nodes.iter().filter(|(_, n)| n.role() == Role::Button).filter_map(|(_, n)| n.label()).filter(|n| n.starts_with("Unpair") || n.starts_with("Disconnect")).collect();
+            let once: std::collections::HashSet<_> = names.iter().collect();
+            assert_eq!(names.iter().filter(|n| n.starts_with("Unpair ")).count(), wanted, "{names:?}");
+            assert_eq!(once.len(), names.len(), "{names:?}");
+        }
+    }
+
+    /// What a screen reader's press does, with only the frames that are asked for.
+    fn invoke(w: &mut Window, v: &mut Settings, what: Id) -> Vec<Action> {
+        let ask = egui::accesskit::ActionRequest { action: egui::accesskit::Action::Click, target_tree: egui::accesskit::TreeId::ROOT, target_node: what.accesskit_id(), data: None };
+        let mut out = Vec::new();
+        let mut events = vec![Event::AccessKitActionRequest(ask)];
+        for _ in 0..200 {
+            let again = w.frame(0.02, std::mem::take(&mut events), |ui| out.extend(v.ui(ui))).repaint;
+            if again.is_none() {
+                break;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_screen_reader_can_unpair() {
+        for height in [2400.0, 420.0] {
+            let (mut w, mut v) = (Window::new(DARK, (880.0, height), 1.0), view(Place::ThisComputer));
+            w.surface.enable_accessibility();
+            w.settle(|ui| _ = v.ui(ui));
+            invoke(&mut w, &mut v, id("remove").with("b"));
+            let asked = &v.ask.as_ref().expect("it asks").text;
+            assert!(asked.contains("key 41d7 e6b9 0a3c 88f2") && asked.contains(&crate::dates::day("2026-11-02")), "{asked}");
+            let tree = w.frame(0.1, Vec::new(), |ui| _ = v.ui(ui)).tree.unwrap();
+            assert!(tree.nodes.iter().any(|(_, n)| n.role() == Role::Dialog), "the question is there");
+            assert_eq!(invoke(&mut w, &mut v, id("ask").with("yes")), vec![Action::Remove("b".into())]);
+        }
     }
 
     fn press(w: &mut Window, v: &mut Settings, key: Key, modifiers: Modifiers) -> Vec<Action> {
