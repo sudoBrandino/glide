@@ -4331,10 +4331,12 @@ pub(crate) mod tests {
     fn only_a_viewer_that_is_gone_loses_its_session() {
         let desks: Vec<Fake> = (0..3).map(|_| Fake::default()).collect();
         let mut v: Vec<Viewer> = desks.iter().map(|d| Viewer::new(d, CAP_H264_420)).collect();
+        // Their last bytes come after this.
+        let start = Instant::now();
         for v in &mut v {
             v.config();
+            v.send(ClientMsg::Ping { client_time_us: 0 });
         }
-        let start = Instant::now();
         let large = ClientMsg::Clipboard(ClipboardData { seq: 1, text: Some("x".repeat(100_000)), png: None });
         let large = v[2].sealer.seal(&large.encode());
         let mut parts = large.chunks(100);
