@@ -14,11 +14,13 @@ public final class ViewerFiles: @unchecked Sendable {
         public var gets: Bool
         /// It shows its folders (§15).
         public var shows = false
+        /// What is picked in those folders may come here. A connection for files only never has `gets`.
+        public var downloads = false
         public var busy = false
         /// "Sending 3 files, 45%" while something is on its way.
         public var progress: String?
-        public init(sends: Bool, gets: Bool, shows: Bool = false, busy: Bool = false, progress: String? = nil) {
-            self.sends = sends; self.gets = gets; self.shows = shows; self.busy = busy; self.progress = progress
+        public init(sends: Bool, gets: Bool, shows: Bool = false, downloads: Bool = false, busy: Bool = false, progress: String? = nil) {
+            self.sends = sends; self.gets = gets; self.shows = shows; self.downloads = downloads; self.busy = busy; self.progress = progress
         }
     }
 
@@ -135,7 +137,7 @@ public final class ViewerFiles: @unchecked Sendable {
         // What is on its way shows, with Cancel, whatever the other computer says about itself.
         let shows = c & FileMessage.capsFolders != 0
         guard sends || gets || shows || !p.isEmpty || engine.waits else { return nil }
-        return State(sends: sends, gets: gets, shows: shows, busy: !p.isEmpty || engine.waits, progress: Self.text(p))
+        return State(sends: sends, gets: gets, shows: shows, downloads: shows && mayGet, busy: !p.isEmpty || engine.waits, progress: Self.text(p))
     }
 
     /// Whom this connection turned out to be with: what an earlier one to it left goes on (§6.9).

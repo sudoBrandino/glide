@@ -283,7 +283,7 @@ final class FilesWindow: NSObject, @unchecked Sendable {
 
     private var chosen: [FolderEntry] { table.selectedRowIndexes.compactMap { shown.indices.contains($0) ? shown[$0] : nil } }
     private var usable: Bool { link.state == .open && browser.problem == nil }
-    private var canGet: Bool { usable && link.files?.state?.gets == true && chosen.contains(where: FileBrowser.canGet) }
+    private var canGet: Bool { usable && link.files?.state?.downloads == true && chosen.contains(where: FileBrowser.canGet) }
     private var canPut: Bool { usable && link.files?.state?.sends == true && browser.folder != nil }
 
     @objc private func tryAgain(_ sender: Any?) { link.state == .open ? browser.reload() : link.start() }
@@ -322,7 +322,7 @@ final class FilesWindow: NSObject, @unchecked Sendable {
 
     private func download(_ e: [FolderEntry], into dir: URL?) {
         guard usable, let f = link.files else { return }
-        guard f.state?.gets == true else { return say("\(label) doesn't send files to this Mac") }
+        guard f.state?.downloads == true else { return say("\(label) doesn't send files to this Mac") }
         browser.get(e.map(\.id), into: dir ?? f.downloadDir)
     }
 
@@ -478,7 +478,7 @@ extension FilesWindow: NSTableViewDataSource, NSTableViewDelegate {
     // MARK: Dragging out
 
     func tableView(_ t: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
-        guard t === table, usable, link.files?.state?.gets == true, shown.indices.contains(row), FileBrowser.canGet(shown[row]) else { return nil }
+        guard t === table, usable, link.files?.state?.downloads == true, shown.indices.contains(row), FileBrowser.canGet(shown[row]) else { return nil }
         let e = shown[row], type = Self.kind(folder: FileBrowser.canOpen(e), name: e.name)
         let p = NSFilePromiseProvider(fileType: type.identifier, delegate: self)
         p.userInfo = Promised(entry: e, path: browser.path)
