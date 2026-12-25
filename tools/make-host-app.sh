@@ -74,7 +74,7 @@ cat > "$OUT/Contents/Info.plist" <<PLIST
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSLocalNetworkUsageDescription</key><string>Glide connects to the computers you control, and accepts connections from your paired devices while this Mac may be controlled. While you pair a new device, it can find this Mac by name.</string>
+  <key>NSLocalNetworkUsageDescription</key><string>Glide connects to the computers you control, and accepts connections from your paired devices while this Mac may be controlled. While you pair a new device, it can find this Mac by name, and while you add a computer, Glide looks for those that wait to be paired.</string>
   <key>NSDesktopFolderUsageDescription</key><string>A computer that you paired is looking through this Mac's files, or sends some here. Settings, Sharing turns that off.</string>
   <key>NSDocumentsFolderUsageDescription</key><string>A computer that you paired is looking through this Mac's files, or sends some here. Settings, Sharing turns that off.</string>
   <key>NSDownloadsFolderUsageDescription</key><string>A computer that you paired is looking through this Mac's files, or sends some here. Settings, Sharing turns that off.</string>

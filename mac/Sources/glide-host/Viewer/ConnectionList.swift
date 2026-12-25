@@ -90,6 +90,8 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     private var items: [Item] = []
     private var config = ViewerConfig()
     private var editor: ConnectionEditor?
+    /// While `editor` adds a computer.
+    private var nearby: NearbyBrowser?
     /// The snapshot the list was drawn from (TailscaleCache; nil when not installed/running).
     private var tailscaleStatus: TailscaleStatus?
     private var presence: [String: Bool] = [:]
@@ -896,7 +898,18 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     private func openEditor(title: String, saveTitle: String, draft: ConnectionDraft, editing: SavedConnection?) {
         guard editor == nil, window.attachedSheet == nil else { return }
         if !window.isVisible { show() }
-        let e = ConnectionEditor(title: title, saveTitle: saveTitle, draft: draft, groups: config.connectionGroups)
+        // A new computer that isn't known yet: those that wait to be paired are one click away.
+        let looks = editing == nil && draft.address.isEmpty && ManagedViewer.shared.lanBlockedReason == nil
+        let e = ConnectionEditor(title: title, saveTitle: saveTitle, draft: draft, groups: config.connectionGroups, looksNearby: looks)
+        if looks {
+            let b = NearbyBrowser()
+            b.onChange = { [weak self, weak e, weak b] in
+                guard let self, let e, let b else { return }
+                e.nearby?.show(b.list.found.map { ($0, $0.saved(in: self.config)) }, isBlocked: b.isBlocked)
+            }
+            nearby = b
+            b.start()
+        }
         e.onSave = { [weak self] d in
             guard let self else { return nil }
             var failure: ConnectionDraftError?
@@ -916,7 +929,11 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
             self.reload(select: newID ?? editing?.id)
             return nil
         }
-        e.onClose = { [weak self] in self?.editor = nil }
+        e.onClose = { [weak self] in
+            self?.editor = nil
+            self?.nearby?.stop()
+            self?.nearby = nil
+        }
         editor = e
         e.begin(on: window)
     }
@@ -1082,12 +1099,15 @@ final class ConnectionEditor: NSObject {
     private let group = NSComboBox()
     private let favorite = NSButton(checkboxWithTitle: "Favorite (listed first)", target: nil, action: nil)
     private let error = NSTextField(wrappingLabelWithString: "")
+    /// Computers that wait to be paired, when a new one is added.
+    let nearby: NearbyView?
     private weak var parent: NSWindow?
     /// Returns nil when saved (the sheet closes), else the problem to show.
     var onSave: ((ConnectionDraft) -> ConnectionDraftError?)?
     var onClose: (() -> Void)?
 
-    init(title: String, saveTitle: String, draft: ConnectionDraft, groups: [String]) {
+    init(title: String, saveTitle: String, draft: ConnectionDraft, groups: [String], looksNearby: Bool = false) {
+        nearby = looksNearby ? NearbyView(frame: .zero) : nil
         panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 250), styleMask: [.titled], backing: .buffered, defer: false)
         panel.title = title
         super.init()
@@ -1133,6 +1153,13 @@ final class ConnectionEditor: NSObject {
         grid.columnSpacing = 8
         grid.column(at: 0).xPlacement = .trailing
         grid.rowAlignment = .firstBaseline
+        if let nearby {
+            let row = grid.insertRow(at: 0, with: [label("Nearby:"), nearby])
+            row.rowAlignment = .none
+            row.yPlacement = .top
+            row.bottomPadding = 8
+            nearby.onTake = { [weak self] f in self?.take(f) }
+        }
         grid.translatesAutoresizingMaskIntoConstraints = false
         name.widthAnchor.constraint(greaterThanOrEqualToConstant: 260).isActive = true
 
@@ -1169,7 +1196,16 @@ final class ConnectionEditor: NSObject {
         window.beginSheet(panel) { [weak self] _ in self?.onClose?() }
     }
 
-    private var draft: ConnectionDraft {
+    /// Only fills in the form: the user still adds it, and pairs with the six digits.
+    private func take(_ f: NearbyList.Found) {
+        name.stringValue = f.name
+        address.stringValue = f.host
+        port.stringValue = String(f.port)
+        error.stringValue = ""
+        error.isHidden = true
+    }
+
+    var draft: ConnectionDraft {
         ConnectionDraft(name: name.stringValue, address: address.stringValue, port: port.stringValue, group: group.stringValue,
                         favorite: favorite.state == .on)
     }
