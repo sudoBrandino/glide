@@ -789,7 +789,7 @@ try {
     function Get-Screen { (Probe admin 'on-screen')[0] }
     # A program with the user's ordinary rights shows a desktop of its own for less than a second. Then Windows goes back.
     # `-Busy all`: meanwhile it keeps every processor busy, with the highest priority that it may take. `-Busy pulse`: it shows
-    # it only for a fraction of a second, and keeps them busy just then.
+    # it only for a fraction of a second, and keeps them busy just then. `-Busy blink`: 40 ms, and the PC isn't busy.
     function Show-ShortCover([string]$Busy) {
         $out = "$work\short-cover.txt"
         if ($Busy) { [IO.File]::WriteAllText("$work\busy.txt", $Busy) }
@@ -997,6 +997,19 @@ try {
         if (-not $p.Process.HasExited) { $p.Process.Kill() }
         Press '$'
         Check 'then it goes' ($w.WaitForExit(15000) -and $w.ExitCode -eq 5) $w.ExitCode
+    }
+    # The thread that looks every 10 ms sees something this short each time. The window itself, which asks every 100 ms, sees
+    # it in fewer than half of the tries: so a single one wouldn't show that the thread is there.
+    foreach ($n in 1..3) {
+        Set-Off
+        $w = Start-SetUp
+        $null = Wait-Page 'Waiting' 'waiting'
+        $c = Show-ShortCover -Busy blink
+        $r = Wait-Page 'Something else was on the screen' 'covered-blink'
+        Check "not even 40 ms stay unseen ($n)" ($r -match 'Something else was on the screen' -and $c -contains 'covered: true' -and $c -contains 'elevated 0, administrator 0, level 0x2000') ($r + $c)
+        # If it is still open.
+        Press $(if ($r -match 'Something else was on the screen') { '$' } else { '~' })
+        Check 'then it goes' ($w.WaitForExit(15000)) ''
     }
     Check 'the window has the priority that no such program can take' (-not ((Get-Log) -match 'real-time priority'))
 

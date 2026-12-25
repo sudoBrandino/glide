@@ -1090,7 +1090,7 @@ mod probe {
 
     const KEY: &str = r"C:\secure-probe\key.txt";
     /// If this file is there, the short cover keeps the PC busy. With "pulse" in it, it shows the desktop only for a
-    /// fraction of a second, and keeps the PC busy just then.
+    /// fraction of a second, and keeps the PC busy just then. With "blink" it is a much shorter one, and the PC isn't busy.
     const BUSY: &str = r"C:\secure-probe\busy.txt";
     const SHORT_COVER: &str = r"C:\secure-probe\short-cover.txt";
     /// The names of desktops to try.
@@ -1157,14 +1157,16 @@ mod probe {
 
     /// So short that a window which can't look meanwhile doesn't find that long, if it isn't strict. This program ends right
     /// after it, and then Windows goes back.
-    fn pulse() {
+    fn pulse(keeps_busy: bool, ms: u64) {
         let access = Access::new("D:(D;;GA;;;BA)(A;;GA;;;WD)").unwrap();
         let name = wide("Other");
         let d = unsafe { CreateDesktopW(PCWSTR(name.as_ptr()), PCWSTR::null(), None, DESKTOP_CONTROL_FLAGS(0), GENERIC_ALL.0, Some(&access.attributes())) }.unwrap();
-        busy(true);
+        if keeps_busy {
+            busy(true);
+        }
         let start = Instant::now();
         let shown = unsafe { SwitchDesktop(d) }.is_ok();
-        std::thread::sleep(Duration::from_millis(130));
+        std::thread::sleep(Duration::from_millis(ms));
         say(format!("covered: {shown}"));
         say(format!("for {} ms", start.elapsed().as_millis()));
         say("done");
@@ -1176,7 +1178,8 @@ mod probe {
         OUT.set(std::fs::File::create(SHORT_COVER).unwrap()).unwrap();
         rights();
         match std::fs::read_to_string(BUSY) {
-            Ok(how) if how.trim() == "pulse" => return pulse(),
+            Ok(how) if how.trim() == "pulse" => return pulse(true, 130),
+            Ok(how) if how.trim() == "blink" => return pulse(false, 40),
             Ok(_) => busy(true),
             Err(_) => {}
         }
