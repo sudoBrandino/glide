@@ -42,6 +42,7 @@
       <ComponentRef Id="SecureServiceRights" />
       <ComponentRef Id="SecureDataFolder" />
       <ComponentRef Id="SecureEventLog" />
+      <ComponentRef Id="SecureEventSources" />
       <ComponentRef Id="SecureNoReports" />
     </ComponentGroup>
 
@@ -59,7 +60,7 @@
     <?endif?>
     <DirectoryRef Id="SecureFolder">
       <Component Id="SecureServices$(var.How)" Bitness="always64" Guid="$(var.Guid)" Condition="$(var.When)">
-        <File Id="GlideSecureExe$(var.How)" Source="$(var.ExeDir)\glide-secure.exe" Name="glide-secure.exe" ShortName="GLIDES~1.EXE" KeyPath="yes" />
+        <File Id="GlideSecureExe$(var.How)" Source="$(var.ExeDir)\glide-secure.exe" Name="glide-secure.exe" ShortName="GLSECURE.EXE" KeyPath="yes" />
 
         <ServiceInstall Id="Secure$(var.How)" Name="GlideSecure" DisplayName="Glide: lock screen and administrator prompts"
                         Description="Shows the lock screen of this PC to computers that were allowed in Glide, and passes on what is typed there."
@@ -99,21 +100,28 @@
 
     <DirectoryRef Id="SecureFolder">
       <!-- The service's own log: only SYSTEM writes there, only administrators read it. The service sets that again when it
-           starts, because Windows doesn't look here any more once it has noticed the log. -->
-      <Component Id="SecureEventLog" Bitness="always64">
+           starts, because Windows doesn't look here any more once it has noticed the log. Permanent: Windows keeps the log when
+           Glide is removed, and without this every user could read then who had been there. -->
+      <Component Id="SecureEventLog" Bitness="always64" Guid="7B1E9D60-3C52-4C0D-8F1E-64A2B0D7C815" Permanent="yes">
         <RegistryKey Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\EventLog\Glide Secure">
           <RegistryValue Name="CustomSD" Type="string" Value="O:BAG:SYD:P(A;;0xf0007;;;SY)(A;;0x5;;;BA)" KeyPath="yes" />
           <RegistryValue Name="MaxSize" Type="integer" Value="16777216" />
           <RegistryValue Name="Retention" Type="integer" Value="0" />
-          <RegistryValue Key="GlideSecure" Name="EventMessageFile" Type="expandable" Value="[SecureFolder]glide-secure.exe" />
-          <RegistryValue Key="GlideSecure" Name="TypesSupported" Type="integer" Value="7" />
+        </RegistryKey>
+      </Component>
+      <!-- Where Windows finds the text for a line in the log. -->
+      <Component Id="SecureEventSources" Bitness="always64">
+        <RegistryKey Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\EventLog\Glide Secure\GlideSecure">
+          <RegistryValue Name="EventMessageFile" Type="expandable" Value="[SecureFolder]glide-secure.exe" KeyPath="yes" />
+          <RegistryValue Name="TypesSupported" Type="integer" Value="7" />
         </RegistryKey>
         <RegistryKey Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\EventLog\Application\GlideSecureBroker">
           <RegistryValue Name="EventMessageFile" Type="expandable" Value="[SecureFolder]glide-secure.exe" />
           <RegistryValue Name="TypesSupported" Type="integer" Value="7" />
         </RegistryKey>
       </Component>
-      <!-- For both ways to start. -->
+      <!-- For both ways to start. That Windows starts them again after a crash, the service sets itself: Windows Installer has a
+           table for it too, but it fails (error 1939), because it opens the service without the right to start it. -->
       <Component Id="SecureServiceRights" Bitness="always64">
         <RegistryValue Root="HKLM" Key="SOFTWARE\Glide\Installer" Name="SecureServices" Type="integer" Value="1" KeyPath="yes" />
         <!-- The last two are for the programs that it starts in the user's session. -->
@@ -123,19 +131,9 @@
           <RequiredPrivilege Name="SeAssignPrimaryTokenPrivilege" />
           <RequiredPrivilege Name="SeIncreaseQuotaPrivilege" />
         </ServiceConfig>
-        <ServiceConfigFailureActions ServiceName="GlideSecure" OnInstall="yes" ResetPeriod="86400">
-          <Failure Action="restartService" Delay="1000" />
-          <Failure Action="restartService" Delay="1000" />
-          <Failure Action="restartService" Delay="1000" />
-        </ServiceConfigFailureActions>
         <ServiceConfig ServiceName="GlideSecureBroker" OnInstall="yes" ServiceSid="restricted" FailureActionsWhen="failedToStopOrReturnedError">
           <RequiredPrivilege Name="SeChangeNotifyPrivilege" />
         </ServiceConfig>
-        <ServiceConfigFailureActions ServiceName="GlideSecureBroker" OnInstall="yes" ResetPeriod="86400">
-          <Failure Action="restartService" Delay="1000" />
-          <Failure Action="restartService" Delay="1000" />
-          <Failure Action="restartService" Delay="1000" />
-        </ServiceConfigFailureActions>
       </Component>
       <!-- What someone types must not get into a crash report. -->
       <Component Id="SecureNoReports" Bitness="always64">

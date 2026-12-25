@@ -152,6 +152,22 @@ fn open(manager: &Open, name: &str, rights: u32) -> Result<Open> {
     unsafe { OpenServiceW(manager.0, PCWSTR(wname.as_ptr()), rights) }.map(Open).map_err(|e| format!("{name}: {e}"))
 }
 
+/// Windows starts both again when they crash or end with an error: after a second, and from the sixth time in a row on
+/// after half a minute. Otherwise a list that can't be read, for example, would fill Windows' log for ever. A minute without
+/// an error, and it counts from the start. Set by the service whenever it starts: the installer can't.
+pub fn start_again() -> Result<()> {
+    let m = manager()?;
+    let mut again = [1000, 1000, 1000, 1000, 1000, 30_000].map(|ms| SC_ACTION { Type: SC_ACTION_RESTART, Delay: ms });
+    let how = SERVICE_FAILURE_ACTIONSW { dwResetPeriod: 60, cActions: again.len() as u32, lpsaActions: again.as_mut_ptr(), ..Default::default() };
+    for name in [MAIN, BROKER] {
+        // Without the right to start it, Windows refuses this.
+        let s = open(&m, name, SERVICE_CHANGE_CONFIG | SERVICE_START)?;
+        // SAFETY: a valid handle; the structure and what it points to outlive the call.
+        unsafe { ChangeServiceConfig2W(s.0, SERVICE_CONFIG_FAILURE_ACTIONS, Some((&raw const how).cast())) }.map_err(|e| format!("{name}: {e}"))?;
+    }
+    Ok(())
+}
+
 /// Both services, the one that the broker needs first.
 fn both(rights: u32) -> Result<[Open; 2]> {
     let m = manager()?;

@@ -631,6 +631,10 @@ SYSTEM service it is too much. Someone who downloads the MSI themselves can chec
   property that stays empty during an upgrade. The *old* version does the removing, so the very first
   release has to contain this. The contents never become an MSI property and, being files instead of
   registry values, don't end up in its log. *(CI in stage 2.)*
+- **What stays after a removal:** the event log with its access rule, so that administrators can still read who was there and
+  nobody else can. Until the PC restarts also the empty key with the notes about what to lock.
+- Windows starts the services again when they crash. Windows Installer has a table for that too, but it fails (error 1939),
+  so the service sets it itself: after a second, and after five times in a row every half a minute.
 - If a list is there already, for example from an uninstall that failed, set-up shows it.
 - Libraries come from System32 only, with the checks CI already runs for `Glide.exe`.
 - **Not signed** also means that Windows and antivirus programs may warn about an unknown program that

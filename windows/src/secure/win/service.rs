@@ -160,6 +160,9 @@ fn prepare(folder: &Path) -> Result<List> {
 pub fn run() -> Result<()> {
     // Also if there is nothing to say yet: older lines are in it.
     super::log_is_closed();
+    if let Err(e) = scm::start_again() {
+        log(SERVICE, &format!("Windows won't start Glide's services again if they crash: {e}"));
+    }
     let folder = files::folder()?;
     let list = prepare(&folder)?;
     let kept = wts::kept_notes().unwrap_or_else(|e| {
