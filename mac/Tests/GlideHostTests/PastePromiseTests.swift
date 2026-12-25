@@ -30,6 +30,103 @@ import Testing
         #expect(read().isEmpty)
     }
 
+    /// It refuses the path of a file that Glide may not read, and whoever pastes hears nothing.
+    @Test(arguments: ["taken", "not taken", "not there"]) func whetherThePasteboardTookIt(_ how: String) async throws {
+        defer { pb.releaseGlobally() }
+        let lost = Count(), p = PastePromise(count: 2, lost: { lost.n += 1 }) { [URL(fileURLWithPath: "/tmp/a"), URL(fileURLWithPath: "/tmp/b")] }
+        if how == "not taken" { p.set = { _, _ in false } }
+        if how == "not there" { p.set = { _, _ in true } }
+        _ = p.write(to: pb)
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(lost.n == 0, "nobody pasted")
+        #expect(read().count == (how == "taken" ? 2 : 0))
+        if how != "taken" { #expect(try await wait { lost.n == 1 }) }
+        _ = read()
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(lost.n == (how == "taken" ? 0 : 1), "once")
+    }
+
+    /// Everything from the copy there to the promise here, with macOS's part made up.
+    @MainActor private final class Here {
+        let rig: PasteMountTests.Rig, here: PasteHere, sync: ClipboardSync
+        let told = FilesGoOnTests.Box([FilePaste.Event]()), notified = FilesGoOnTests.Box([String]())
+
+        init(_ end: FilePaste.End, _ look: PasteMount.Look?, _ sync: ClipboardSync) throws {
+            rig = try PasteMountTests.Rig()
+            rig.look.with { $0 = look }
+            self.sync = sync
+            here = PasteHere(end, limits: FileLimits(), mount: { [rig] in let m = PasteMount($0, mark: Data(), system: rig.system); m.asksAfter = 0.1; return m }, notify: { [notified] t in notified.with { $0.append(t) } }) { [told] e in told.with { $0.append(e) } }
+            here.paste.turn(on: true)
+            rig.from.host.send = { [weak here, weak host = rig.from.host] m, _ in
+                here?.paste.handle(m)
+                if case let .clipListing(clip, _, _, _, _) = m { host?.listingSent(clip) }
+            }
+            _ = here.paste.connected { [host = rig.from.host] m in host.handle(m) }
+            here.paste.setCaps(FileMessage.capsReceive | FileMessage.capsSend | FileMessage.capsPaste | FileMessage.capsClip)
+            here.sync = sync
+        }
+        func copy() { rig.from.host.announce([rig.from.dir.appendingPathComponent("a.txt")]) }
+        func end() { rig.look.with { $0 = $0 ?? .mayNot }; here.end(); sync.stop() }
+        var texts: [String] { told.now.compactMap { switch $0 { case let .failed(t), let .info(t): t; default: nil } } }
+    }
+
+    @Test(arguments: [FilePaste.End.viewer, .host]) func whileMacOSAsksNothingIsPromised(_ end: FilePaste.End) async throws {
+        defer { pb.releaseGlobally() }
+        let h = try Here(end, nil, sync())
+        defer { h.end() }
+        h.copy()
+        #expect(try await wait { h.texts == [PasteHere.Trouble.asking.text(end)] })
+        #expect(!there)
+        h.copy()
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(!there && h.texts.count == 1, "said once")
+        #expect(h.notified.now == (end == .host ? h.texts : []))
+        h.rig.look.with { $0 = .may }
+        #expect(try await wait { there }, "as soon as it is allowed")
+    }
+
+    @Test func whatIsCopiedHereWhileMacOSAsksStays() async throws {
+        defer { pb.releaseGlobally() }
+        let h = try Here(.viewer, nil, sync())
+        defer { h.end() }
+        h.copy()
+        #expect(try await wait { !h.texts.isEmpty })
+        pb.clearContents()
+        pb.setString("mine", forType: .string)
+        h.rig.look.with { $0 = .may }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(pb.string(forType: .string) == "mine")
+    }
+
+    @Test func afterANoItIsSaidOnceUntilItIsAllowed() async throws {
+        defer { pb.releaseGlobally() }
+        let h = try Here(.viewer, .mayNot, sync())
+        defer { h.end() }
+        for c in 1...3 {
+            h.copy()
+            #expect(try await wait { h.rig.reads.now.count == c })
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(try await wait { h.texts == [PasteHere.Trouble.notAllowed.text(.viewer)] })
+        #expect(!there)
+        h.rig.look.with { $0 = .may }
+        h.copy()
+        #expect(try await wait { there }, "without a new session")
+        #expect(h.texts.count == 1)
+    }
+
+    /// Allowed, promised, and then not any more.
+    @Test func whenItIsNoLongerAllowedAPasteSaysSo() async throws {
+        defer { pb.releaseGlobally() }
+        let h = try Here(.viewer, .may, sync())
+        defer { h.end() }
+        h.copy()
+        #expect(try await wait { there })
+        h.rig.look.with { $0 = .mayNot }
+        _ = read()
+        #expect(try await wait { h.texts == [PasteHere.Trouble.notAllowed.text(.viewer)] && !there })
+    }
+
     @Test func itIsNeverSentOnToAnotherComputer() {
         defer { pb.releaseGlobally() }
         let asked = Count(), p = PastePromise(count: 1) { asked.n += 1; return nil }

@@ -79,6 +79,7 @@ cat > "$OUT/Contents/Info.plist" <<PLIST
   <key>NSDocumentsFolderUsageDescription</key><string>A computer that you paired is looking through this Mac's files, or sends some here. Settings, Sharing turns that off.</string>
   <key>NSDownloadsFolderUsageDescription</key><string>A computer that you paired is looking through this Mac's files, or sends some here. Settings, Sharing turns that off.</string>
   <key>NSRemovableVolumesUsageDescription</key><string>A computer that you paired is looking through this Mac's files, or sends some here. Settings, Sharing turns that off.</string>
+  <key>NSNetworkVolumesUsageDescription</key><string>Files that you copied on another computer appear to this Mac as a network volume. Glide needs this to paste them in the Finder.</string>
   <key>NSAppleEventsUsageDescription</key><string>A device you allowed to control this Mac can then sign out, restart or shut it down.</string>
   <key>NSBonjourServices</key><array><string>_glide._tcp</string></array>
   <key>NSMicrophoneUsageDescription</key><string>Programs on the computer you control can hear you, but only while you have the microphone turned on for them in the session.</string>

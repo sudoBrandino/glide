@@ -489,6 +489,14 @@ final class HostNotifier: NSObject, UNUserNotificationCenterDelegate, @unchecked
         }
     }
 
+    /// Files copied on the computer that controls this Mac. A newer one takes the place of the last.
+    func cantPaste(_ text: String) {
+        let content = UNMutableNotificationContent()
+        content.title = "Pasting copied files"
+        content.body = text
+        show(content, "glide.files.paste")
+    }
+
     func received(files: Int, bytes: UInt64, items: [URL], from viewer: String) {
         let content = UNMutableNotificationContent()
         content.title = "Received \(FileOffers.fileText(files))"
