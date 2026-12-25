@@ -1157,18 +1157,34 @@ mod probe {
 
     /// So short that a window which can't look meanwhile doesn't find that long, if it isn't strict. This program ends right
     /// after it, and then Windows goes back.
-    fn pulse(keeps_busy: bool, ms: u64) {
+    fn pulse(ms: u64) {
         let access = Access::new("D:(D;;GA;;;BA)(A;;GA;;;WD)").unwrap();
         let name = wide("Other");
         let d = unsafe { CreateDesktopW(PCWSTR(name.as_ptr()), PCWSTR::null(), None, DESKTOP_CONTROL_FLAGS(0), GENERIC_ALL.0, Some(&access.attributes())) }.unwrap();
-        if keeps_busy {
-            busy(true);
-        }
+        busy(true);
         let start = Instant::now();
         let shown = unsafe { SwitchDesktop(d) }.is_ok();
         std::thread::sleep(Duration::from_millis(ms));
         say(format!("covered: {shown}"));
         say(format!("for {} ms", start.elapsed().as_millis()));
+        say("done");
+    }
+
+    /// Exactly so long, on a PC that isn't busy. Sleeping, the last lines and the end of the program would make it twice as
+    /// long. Windows goes back when the desktop's only handle is closed.
+    fn blink(ms: u64) {
+        let access = Access::new("D:(D;;GA;;;BA)(A;;GA;;;WD)").unwrap();
+        let name = wide("Other");
+        let d = unsafe { CreateDesktopW(PCWSTR(name.as_ptr()), PCWSTR::null(), None, DESKTOP_CONTROL_FLAGS(0), GENERIC_ALL.0, Some(&access.attributes())) }.unwrap();
+        let start = Instant::now();
+        let shown = unsafe { SwitchDesktop(d) }.is_ok();
+        while start.elapsed() < Duration::from_millis(ms) {
+            std::hint::spin_loop();
+        }
+        let closed = unsafe { CloseDesktop(d) }.is_ok();
+        let time = start.elapsed().as_millis();
+        say(format!("covered: {}", shown && closed));
+        say(format!("for {time} ms"));
         say("done");
     }
 
@@ -1178,8 +1194,8 @@ mod probe {
         OUT.set(std::fs::File::create(SHORT_COVER).unwrap()).unwrap();
         rights();
         match std::fs::read_to_string(BUSY) {
-            Ok(how) if how.trim() == "pulse" => return pulse(true, 130),
-            Ok(how) if how.trim() == "blink" => return pulse(false, 40),
+            Ok(how) if how.trim() == "pulse" => return pulse(130),
+            Ok(how) if how.trim() == "blink" => return blink(25),
             Ok(_) => busy(true),
             Err(_) => {}
         }
