@@ -960,13 +960,14 @@ mod tests {
             sync.start(1);
             peer.got();
             viewer_takes(&sync.takes(), takes);
-            let app = offers(if secret { &[(SECRET, vec![])] } else { &[] });
+            let mark = [(SECRET, vec![])];
+            let app = offers(&mark[..usize::from(secret)]);
             changed(&app, &Shared::default(), &mut sync).unwrap();
             assert_eq!(app.2.lock().unwrap().len(), asked, "nothing else is even read");
             let [HostMsg::Clipboard(d) | HostMsg::ClipboardWithPrivacy(d, _)] = &peer.got()[..] else { panic!() };
             let rich = takes != 0 && !secret;
             assert_eq!(d.text.as_deref(), Some("hi"));
-            assert_eq!((d.html.as_deref(), d.rtf.is_some(), d.png.is_some()), (Some("<b>hi</b>").filter(|_| rich && takes == !0), rich, rich), "{takes} {secret}");
+            assert_eq!((d.html.as_deref(), d.rtf.is_some(), d.png.is_some()), ((rich && takes == !0).then_some("<b>hi</b>"), rich, rich), "{takes} {secret}");
         }
         let (mut sync, _peer) = Peer::new(true, true, true);
         let mut app = offers(&[]);
