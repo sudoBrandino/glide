@@ -2,7 +2,6 @@
 //! the system's certificates.
 use super::link::Link;
 use crate::cloud::transport::{WebSocket, WsConnectError};
-use std::net::IpAddr;
 use std::sync::Arc;
 
 pub fn connect(link: &Link) -> Result<Arc<dyn WebSocket>, WsConnectError> {
@@ -18,12 +17,6 @@ pub fn connect(link: &Link) -> Result<Arc<dyn WebSocket>, WsConnectError> {
     {
         client::connect(link, &url, &headers)
     }
-}
-
-/// Whether the connection's other end is the server and not a web proxy. Only Windows uses those.
-pub fn is_the_server(link: &Link, ip: IpAddr) -> bool {
-    use std::net::ToSocketAddrs;
-    !cfg!(windows) || (link.host().trim_matches(['[', ']']), link.port()).to_socket_addrs().is_ok_and(|mut all| all.any(|a| a.ip().to_canonical() == ip))
 }
 
 /// Links of the tests' servers, which have no certificate: `HOST:PORT`.

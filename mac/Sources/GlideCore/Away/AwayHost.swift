@@ -50,12 +50,15 @@ public struct AwayDoorman {
 
     public init(_ now: Double) { opened = AwayAllowance(now, most: Self.ringsAMinute) }
 
-    /// The ring's random number, if this ring gets an answer.
+    /// The ring's random number, if this ring gets an answer. The viewer's own share comes first, so that one
+    /// viewer can't use up what all have together.
     public mutating func ring(_ now: Double, viewer: Data, _ pair: AwayPair, box: Data, _ sealed: Data) -> Data? {
-        guard opened.take(now, most: Self.ringsAMinute, perSecond: Self.ringsAMinute / 60), let nV = pair.openRing(box: box, sealed), !seen.contains(nV) else { return nil }
+        guard answered[viewer, default: AwayAllowance(now, most: Self.answers)].take(now, most: Self.answers, perSecond: 1 / Self.answerEvery),
+              opened.take(now, most: Self.ringsAMinute, perSecond: Self.ringsAMinute / 60),
+              let nV = pair.openRing(box: box, sealed), !seen.contains(nV) else { return nil }
         if seen.count == Self.remembered { seen.removeFirst() }
         seen.append(nV)
-        return answered[viewer, default: AwayAllowance(now, most: Self.answers)].take(now, most: Self.answers, perSecond: 1 / Self.answerEvery) ? nV : nil
+        return nV
     }
 }
 

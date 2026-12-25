@@ -22,7 +22,8 @@ docker compose exec meet /glide-meet link
 ```
 
 The program runs in its container as a user of its own (65532) without any rights. So `config.toml`, which has the access key,
-belongs to that user, and nobody else on the machine can read it. The last line prints the link. Paste it into Glide's settings on **one** of your computers. The others get it the
+belongs to that user, and nobody else on the machine can read it. Other containers often use the same number, so don't give them this folder.
+The last line prints the link. Paste it into Glide's settings on **one** of your computers. The others get it the
 next time they are connected.
 
 Treat the link like a password for your server. Somebody who has it can't reach your computers, but can use your
@@ -38,8 +39,12 @@ a new key:
 
 1. `docker compose exec meet /glide-meet init https://meet.example.org --docker` prints a config with a new key. Put that key in the place
    of the old one in `config.toml`.
-2. `docker compose restart meet`, then print the link as above.
-3. Paste the new link on **each** of your computers. One that has a link already doesn't take another one by itself.
+2. `sudo chown 65532 config.toml`. Some editors make a new file, which then belongs to you or root, and the server can't read it.
+3. `docker compose restart meet`, then print the link as above.
+4. Paste the new link on **each** of your computers. One that has a link already doesn't take another one by itself.
+
+If somebody broke into the server, build it anew first, with `docker compose build --no-cache --pull meet` and
+`docker compose up -d --force-recreate`, and then make a new key as above. If they got into the machine itself, set up a new one.
 
 ## Without Docker
 
@@ -86,7 +91,7 @@ Under `[limits]`, with what applies if you leave a line out:
 | `call_hours` | 24 | After this the server lets go of a call |
 
 With IPv6, one line has a whole range of addresses. A `/64` counts as one address here, and connections and attempts are also
-counted for each `/48`, which gets four times as much.
+counted for each `/48`, which gets four times as much. One `/64` can use at most a quarter of that.
 
 It writes nothing to disk. Every 10 minutes it prints how many connections and calls there are and how much it carried, never
 who or from where.

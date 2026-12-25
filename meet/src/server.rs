@@ -88,8 +88,12 @@ impl Doors {
 
     /// Whether this address may open one more connection now.
     fn may_come(&mut self, ip: IpAddr) -> bool {
-        // The network first, so that a large one can't fill the list of addresses.
-        self.networks_news.take(Instant::now(), network(ip)) && self.news.take(Instant::now(), owner(ip))
+        self.take(Instant::now(), ip)
+    }
+    fn take(&mut self, now: Instant, ip: IpAddr) -> bool {
+        // The network pays only for what the address itself may still do, so one address can't use up its
+        // neighbours' share. A network without any left adds no more addresses to the list.
+        self.networks_news.has(now, &network(ip)) && self.news.take(now, owner(ip)) && self.networks_news.take(now, network(ip))
     }
 }
 
@@ -513,5 +517,19 @@ mod tests {
         let keys = ["AB".to_string(), "CD".to_string()];
         assert_eq!(["CD", "AB", "cd", "", "ABC"].map(|k| which_key(&keys, Some(k))), [Some(1), Some(0), None, None, None]);
         assert_eq!(which_key(&keys, None), None);
+    }
+
+    #[test]
+    fn neighbours_share_a_network() {
+        let t = Instant::now();
+        let ip = |net: u16, sub: u16| IpAddr::from([0x2001, 0xdb8, net, sub, 0, 0, 0, 1]);
+        let mut d = Doors::new(t, 60);
+        assert_eq!((0..10_000).filter(|_| d.take(t, ip(1, 0))).count(), 60);
+        assert_eq!((0..10_000).filter(|_| d.take(t, ip(1, 1))).count(), 60, "a neighbour has its whole share");
+        // A whole network gets four shares, and takes only so much memory.
+        assert_eq!((2..=u16::MAX).filter(|n| d.take(t, ip(1, *n))).count(), 120);
+        assert_eq!(d.news.len(), 122);
+        assert!(!d.take(t, ip(1, 1)) && d.take(t, ip(2, 1)));
+        assert!(d.take(t + Duration::from_secs(1), ip(1, 1)));
     }
 }

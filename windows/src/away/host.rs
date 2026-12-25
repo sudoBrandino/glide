@@ -101,9 +101,12 @@ impl Doorman {
         Doorman { opened: Allowance::new(now, RINGS_A_MINUTE), answers: HashMap::new(), seen: VecDeque::new() }
     }
 
-    /// The ring's random number, if this ring gets an answer.
+    /// The ring's random number, if this ring gets an answer. The viewer's own share comes first, so that one
+    /// viewer can't use up what all have together.
     fn ring(&mut self, now: Instant, viewer: &Key, pair: &Pair, at: &Box32, sealed: &[u8]) -> Option<Random> {
-        if !self.opened.take(now, RINGS_A_MINUTE, RINGS_A_MINUTE / 60.0) {
+        if !self.answers.entry(*viewer).or_insert_with(|| Allowance::new(now, ANSWERS)).take(now, ANSWERS, 1.0 / ANSWER_EVERY)
+            || !self.opened.take(now, RINGS_A_MINUTE, RINGS_A_MINUTE / 60.0)
+        {
             return None;
         }
         let n_v = pair.open_ring(at, sealed)?;
@@ -114,7 +117,7 @@ impl Doorman {
             self.seen.pop_front();
         }
         self.seen.push_back(n_v);
-        self.answers.entry(*viewer).or_insert_with(|| Allowance::new(now, ANSWERS)).take(now, ANSWERS, 1.0 / ANSWER_EVERY).then_some(n_v)
+        Some(n_v)
     }
 }
 
@@ -349,15 +352,16 @@ mod tests {
         assert_eq!(d.ring(t, &viewer.public(), &hv, &at, &first), None, "a repeated ring");
         assert_eq!(d.ring(t, &viewer.public(), &hv, &at, &v.seal_ring(&at, &[1; 16])), None, "sealed again");
         let mut ring = |t, n: u8| d.ring(t, &viewer.public(), &hv, &at, &v.seal_ring(&at, &[n; 16])).is_some();
-        assert_eq!((2..20).filter(|n| ring(t, *n)).count(), 5);
-        assert!(ring(t + Duration::from_secs(6), 30) && !ring(t + Duration::from_secs(6), 31));
-        // Another viewer has its own share, until the server has sent too many in all.
-        let at = o.box_at("a:443");
-        let mut ring = |n: u8| d.ring(t + Duration::from_secs(6), &other.public(), &ho, &at, &o.seal_ring(&at, &[n; 16])).is_some();
-        assert!(ring(100));
-        assert!((101..200).filter(|n| ring(*n)).count() < 6);
-        let t = t + Duration::from_secs(7);
-        assert_eq!(d.ring(t, &viewer.public(), &hv, &at, &first), None);
-        assert!(d.opened.left < 3.0);
+        assert_eq!((2..200).filter(|n| ring(t, *n)).count(), 3, "six at once, and these three count too");
+        assert!(ring(t + Duration::from_secs(6), 200) && !ring(t + Duration::from_secs(6), 201));
+        assert_eq!(d.seen.len(), 5);
+        // However much one viewer rings, another one has its whole share.
+        let theirs = o.box_at("a:443");
+        let mut ring = |n: u8| d.ring(t, &other.public(), &ho, &theirs, &o.seal_ring(&theirs, &[n; 16])).is_some();
+        assert_eq!((210..250).filter(|n| ring(*n)).count(), 6);
+        // All together can't make the host open more than so many.
+        let mut d = Doorman::new(t);
+        let mut ring = |n: u8| d.ring(t, &[n; 32], &hv, &at, &v.seal_ring(&at, &[n; 16])).is_some();
+        assert_eq!((0..200).filter(|n| ring(*n)).count(), 60);
     }
 }

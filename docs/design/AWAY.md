@@ -129,7 +129,8 @@ Limits, all in the config, with these defaults:
 | Relaying at all | on (`relay = false`: introductions only) |
 | STUN answers each second, in all / per address | 50,000 / 20 |
 
-With IPv6 an address is a `/64`. Connections and attempts are also counted per `/48`, which gets four times as much. Connections without a key have
+With IPv6 an address is a `/64`. Connections and attempts are also counted per `/48`, which gets four times as much.
+Only an attempt that the `/64` may still make counts there, so one `/64` uses at most a quarter of its neighbours' share. Connections without a key have
 places of their own: when those are full, the oldest goes, so a crowd that connects and says nothing keeps nobody out.
 
 A slow receiver never makes the server collect data: each connection has a queue of 512 KiB, and what doesn't
@@ -167,7 +168,7 @@ could change that, so this list is what to assume about a server run by someone 
 | Whoever runs the server, or took it over | Everything in the list above; block or delay; replay or invent rings | Read, change or start a session, or put itself in between: ring, answer and tunnel are sealed with the pair secret, and inside runs Glide's handshake with pinned keys. Rings can't be used against others, see below |
 | Network in between (Wi-Fi, provider) | See that a meeting point is used, sizes and times, block it | The same as today: read or change nothing |
 | A paired computer that was taken over | What it can do today. As a host: name another server **for itself**. As a viewer: give a server to a host that has none, until it is removed there | Send your viewers to its server for *other* computers: a link from a host counts only for that host |
-| A removed (unpaired) viewer | Still compute its old box number, and use the server as anybody with its link can | Ring the host: it stopped waiting there. Keep it at a server of its own: the host leaves that one, too. A new key for the server locks it out there ([how](../../meet/README.md#lock-somebody-out)) |
+| A removed (unpaired) viewer | Still compute its old box number, and use the server as anybody with its link can | Ring the host: it stopped waiting there. Keep it at a server of its own: the host leaves that one, too, and the host's other viewers forget it when they next connect to that host. A new key for the server locks it out there ([how](../../meet/README.md#lock-somebody-out)) |
 | A program on the computer itself | What it can do today | The loopback sockets inside the app accept only the app's own ends, as for Glide Cloud |
 
 ### Same key, second use

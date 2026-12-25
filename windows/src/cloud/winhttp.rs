@@ -185,7 +185,6 @@ impl Http for WinHttp {
         if status != 101 {
             return Err(WsConnectError::Status(status));
         }
-        let peer = other_end(&req);
         let ws = unsafe { WinHttpWebSocketCompleteUpgrade(req.0, None) };
         if ws.is_null() {
             return Err(WsConnectError::Transport(last_error("WinHttpWebSocketCompleteUpgrade")));
@@ -201,7 +200,6 @@ impl Http for WinHttp {
             send: Mutex::new(()),
             recv: Mutex::new(vec![0u8; 64 << 10]),
             closed: AtomicBool::new(false),
-            peer,
         }))
     }
 }
@@ -214,25 +212,6 @@ pub struct WinWs {
     /// Reusable 64 KiB receive scratch buffer (also serializes `recv`).
     recv: Mutex<Vec<u8>>,
     closed: AtomicBool,
-    peer: Option<std::net::IpAddr>,
-}
-
-/// The address that this request's connection goes to.
-fn other_end(req: &Handle) -> Option<std::net::IpAddr> {
-    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_IN, SOCKADDR_IN6};
-    let mut info = WINHTTP_CONNECTION_INFO { cbSize: size_of::<WINHTTP_CONNECTION_INFO>() as u32, ..Default::default() };
-    let mut len = info.cbSize;
-    unsafe {
-        WinHttpQueryOption(req.0, WINHTTP_OPTION_CONNECTION_INFO, Some(&mut info as *mut _ as *mut _), &mut len).ok()?;
-        // The structure is packed on some systems.
-        let at = &raw const info.RemoteAddress;
-        let ip = match std::ptr::read_unaligned(at).ss_family {
-            AF_INET => std::net::IpAddr::from(std::ptr::read_unaligned(at as *const SOCKADDR_IN).sin_addr.S_un.S_addr.to_ne_bytes()),
-            AF_INET6 => std::ptr::read_unaligned(at as *const SOCKADDR_IN6).sin6_addr.u.Byte.into(),
-            _ => return None,
-        };
-        Some(ip.to_canonical())
-    }
 }
 
 impl WinWs {
@@ -313,10 +292,6 @@ impl WebSocket for WinWs {
             }
             // A fragment: keep reading.
         }
-    }
-
-    fn peer(&self) -> Option<std::net::IpAddr> {
-        self.peer
     }
 
     fn close(&self, code: u16, reason: &str) {

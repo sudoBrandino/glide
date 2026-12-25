@@ -107,11 +107,26 @@ impl<K: Hash + Eq> Buckets<K> {
     pub fn new(now: Instant, per_minute: u32) -> Buckets<K> {
         Buckets { map: HashMap::new(), per_minute, swept: now }
     }
-    pub fn take(&mut self, now: Instant, who: K) -> bool {
+    fn sweep(&mut self, now: Instant) {
         if now > self.swept + Duration::from_secs(60) {
             self.swept = now;
             self.map.retain(|_, b| !b.full(now));
         }
+    }
+    /// Whether `take` would say yes.
+    pub fn has(&mut self, now: Instant, who: &K) -> bool {
+        self.sweep(now);
+        match self.map.get_mut(who) {
+            Some(b) => b.has(now, 1.0),
+            None => self.map.len() < REMEMBER && self.per_minute > 0,
+        }
+    }
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+    pub fn take(&mut self, now: Instant, who: K) -> bool {
+        self.sweep(now);
         if self.map.len() >= REMEMBER && !self.map.contains_key(&who) {
             return false;
         }
@@ -133,7 +148,9 @@ mod tests {
         assert!(b.take(t + s(1), 2.0) && !b.take(t + s(1), 0.1));
         assert!(b.full(t + s(9)) && !b.has(t + s(9), 4.1));
         let mut m = Buckets::new(t, 3);
+        assert!(m.has(t, &'a') && m.len() == 0, "asking costs nothing");
         assert!((0..3).all(|_| m.take(t, 'a')) && !m.take(t, 'a') && m.take(t, 'b'));
+        assert!(!m.has(t, &'a') && m.has(t, &'b'));
         assert!(m.take(t + s(20), 'a') && !m.take(t + s(20), 'a'));
         assert!(m.take(t + s(200), 'c') && m.map.len() == 1, "the full ones are forgotten");
     }

@@ -182,6 +182,16 @@ async fn one_ipv6_network_gets_only_so_many() {
 }
 
 #[tokio::test]
+async fn one_that_keeps_trying_leaves_its_neighbours_their_share() {
+    let (_s, to, key) = server(|t| t.to_string() + "connects_per_address = 3\n").await;
+    for i in 0..40 {
+        let refused = if i < 3 { 401 } else { 429 };
+        assert_eq!(connect(to, "wrong", "2001:db8:1:1::1").await.err(), Some(refused), "{i}");
+    }
+    assert!(connect(to, &key, "2001:db8:1:2::1").await.is_ok());
+}
+
+#[tokio::test]
 async fn ringing_on_and_on_ends_the_connection() {
     let (_s, to, key) = server(str::to_string).await;
     let mut ws = connect(to, &key, "1.1.1.1").await.unwrap();

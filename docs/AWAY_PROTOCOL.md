@@ -57,8 +57,8 @@ failed tag. Neither message names an address: those are exchanged inside the tun
 it is there (§4.3).
 
 **Limits on rings.** The server is untrusted, and could repeat or flood them. The host answers only a ring it could open, remembers
-the last 256 `n_v` and drops a repeated one. It opens at most 60 rings a minute and answers at most 6 at once plus one every 5 s
-for each paired viewer; it has at most 4 tunnels at a time, 3 of them with the same viewer and 2 without a valid packet yet. A viewer that
+the last 256 `n_v` and drops a repeated one. For each paired viewer it opens at most 6 rings at once plus one every 5 s, and for all
+together at most 60 a minute. A ring over its viewer's share doesn't count for all together, so one viewer can't use up the others'. The host has at most 4 tunnels at a time, 3 of them with the same viewer and 2 without a valid packet yet. A viewer that
 rings again has given up its tunnel that still waits for a first packet: the host closes that one. After every answer other than yes, and
 for a ring it doesn't answer, the host sends `End` (§3.2), so that the call keeps no place at the server. It never judges by the clock,
 since home computers' clocks can be wrong.
@@ -163,7 +163,8 @@ connection to the server ends. A **direct** path is a pair of one local UDP sock
 (`169.254.0.0/16`, `fe80::/10`, the old `fec0::/10`), documentation and reserved ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `240.0.0.0/4`,
 `2001:db8::/32`), IPv4 inside IPv6 (`::/96`, `::ffff:0:0/96`, `64:ff9b::/96`, `64:ff9b:1::/48`, `2002::/16`, `2001::/32`). Private ranges are allowed, since both computers may be in the same network.
 A STUN server is asked only under the same rules, and only on a public address. An app may ask one on a private address if its connection to the
-meeting point itself goes to a private address, and one on loopback if that goes to loopback; it judges by the address it is really connected to, not by a lookup.
+meeting point itself goes to a private address, and one on loopback if that goes to loopback; it judges by the address it is really connected to, not by a lookup. If that
+could be a web proxy's, it asks none of these.
 
 So a paired computer gone bad can make another one send this to a stranger: 36 packets of 62 bytes in the first 10 s for each address, then
 one every 5 s, to at most 8 told addresses at a time. A tunnel takes at most 64 told addresses over its life. When a direct path is lost, the addresses it has at that moment are

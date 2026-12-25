@@ -106,7 +106,7 @@ pub trait WebSocket: Send + Sync {
     /// Blocks for the next message. A message larger than `MAX_MESSAGE` is an error.
     fn recv(&self) -> io::Result<WsMsg>;
     fn close(&self, code: u16, reason: &str);
-    /// The address of the other end of the connection: the server's, or a proxy's.
+    /// The server's address. None = not known for certain: with WinHTTP it could be a proxy's.
     fn peer(&self) -> Option<std::net::IpAddr> {
         None
     }

@@ -122,9 +122,13 @@ private func doormanTests() {
     check(d.ring(0, viewer: key, host, box: box, first) != nil && d.ring(0, viewer: key, host, box: box, first) == nil, "doorman: a repeated ring gets no answer")
     check(d.ring(0, viewer: key, host, box: box, Data(count: 60)) == nil, "doorman: a ring that nobody sealed gets none")
     var answers = (1..<30).filter { d.ring(0, viewer: key, host, box: box, ring($0)) != nil }.count
-    check(answers == 5, "doorman: six answers at once for one viewer (\(answers) more)")
+    check(answers == 3, "doorman: six rings at once for one viewer (\(answers) more)")
     answers = (30..<90).filter { d.ring(Double($0), viewer: key, host, box: box, ring($0)) != nil }.count
     check((12...19).contains(answers), "doorman: then one every five seconds (\(answers) in a minute)")
+    d = AwayDoorman(0)
+    _ = (0..<200).filter { d.ring(0, viewer: key, host, box: box, ring($0)) != nil }
+    answers = (200..<240).filter { d.ring(0, viewer: Data([1]), host, box: box, ring($0)) != nil }.count
+    check(answers == 6, "doorman: however much one viewer rings, another has its whole share (\(answers))")
     d = AwayDoorman(0)
     answers = (0..<200).filter { i in d.ring(0, viewer: Data([UInt8(i)]), host, box: box, ring(i)) != nil }.count
     check(answers == 60, "doorman: at most 60 rings a minute are opened (\(answers))")

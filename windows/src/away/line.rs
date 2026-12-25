@@ -113,7 +113,7 @@ impl Line {
             WsConnectError::Status(_) => NoLine::NotOne,
             WsConnectError::Transport(e) => NoLine::Network(e),
         })?;
-        let server = ws.peer().filter(|ip| ws::is_the_server(link, *ip));
+        let server = ws.peer();
         Self::over(ws, server, on_ring)
     }
 
