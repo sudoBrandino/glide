@@ -28,6 +28,7 @@ use super::audio::{AudioOut, AudioSwitch};
 use super::auth::Authed;
 use super::clipboard::{ClipOptions, ClipSwitch, ClipSync};
 use super::displays::SessionDisplays;
+use crate::files::kept::Who;
 use super::files::{Ending, FileDesk, FileOptions, SessionFiles, SessionInfo};
 use super::fit::keeper::{note_remote_input, Keeper};
 use super::fit::task::{FitTask, Step};
@@ -36,7 +37,7 @@ use super::input::PxRect;
 use super::log;
 use super::pads::{PadDesk, SessionPads};
 use super::screen::{Screen, ScreenState};
-use super::stream::{dispatch_permitted, sender, Action, InputEvent, RecordReader};
+use super::stream::{dispatch_permitted, sender, Action, InputEvent, RecordReader, SessionSlot};
 use super::udp::{FromViewer, SessionUdp, Todo, UdpOptions};
 use super::video::{choose_codec, default_bitrate_kbps, encode_size, next_frame_due, video_config};
 use super::video_log::{why, VideoLog};
@@ -61,6 +62,7 @@ pub struct SessionOpts {
     pub udp: UdpOptions,
     /// Present the viewer's game controllers.
     pub pads: bool,
+    pub slot: Arc<SessionSlot>,
     /// Fits the display to the viewer; None = this computer can't.
     pub fit: Option<Arc<Keeper>>,
 }
@@ -375,7 +377,8 @@ fn clamp_fps(fps: u8) -> u32 {
 /// Runs the session until the viewer leaves or `stop` is set (also by whoever finds the viewer no
 /// longer authorized).
 pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<AtomicBool>) {
-    let Authed { stream, sealer, opener, hello, conn_id: id, viewer_name, grant, audit, .. } = a;
+    let Authed { stream, sealer, opener, hello, conn_id: id, viewer_name, viewer_key, grant, audit, .. } = a;
+    let who = Who { key: viewer_key, user: grant.as_ref().map(|g| g.user.id.clone()) };
     let perms = grant.as_ref().map(|g| g.permissions);
     // Managed session: records what was transferred.
     let audit = audit.zip(grant.map(|g| g.session_id));
@@ -409,9 +412,12 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         codec.name(),
         out.scale
     ));
-    let info = SessionInfo { id, viewer: viewer_name, caps: hello.codec_caps, perms, audit: audit.clone() };
-    let files = platform.files().and_then(|desk| SessionFiles::start(desk, &opts.files, opts.clipboard, &tx, info));
-    let _files = Ending(files.clone());
+    let info = SessionInfo { id, viewer: viewer_name, caps: hello.codec_caps, perms, audit: audit.clone(), who };
+    let files = platform.files().and_then(|desk| SessionFiles::start(desk, &opts.files, opts.clipboard, &tx, info, opts.slot.kept.clone()));
+    // Stopped here (Disconnect, the pairing is gone, quitting) ends transfers. A lost connection doesn't, nor the
+    // same viewer that is back before that was noticed.
+    let ended_here = Arc::new(AtomicBool::new(false));
+    let _files = Ending { files: files.clone(), lost: Box::new({ let e = ended_here.clone(); move || !e.load(Ordering::SeqCst) }) };
     let clipboard = opts.clipboard.enabled.then(|| start_clipboard(platform, id, &tx, hello.codec_caps, perms, audit, opts.clipboard, files.as_ref())).flatten();
     let (clipboard, clip_switch) = clipboard.unzip();
     if let Some(f) = &files {
@@ -502,6 +508,8 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     while !stop.load(Ordering::SeqCst) && !tx.is_closed() {
         v.step(platform, &input, &cursor);
     }
+    let told = stop.load(Ordering::SeqCst) && !tx.is_closed() && v.control.end.lock().unwrap().is_none();
+    ended_here.store(told && !opts.slot.was_replaced(id), Ordering::SeqCst);
     drop(teardown);
     // Read by the receiver, or else what broke the sending; `Local` if neither.
     let end = v.control.end.lock().unwrap().take().unwrap_or_else(|| tx.closed());
@@ -1624,7 +1632,7 @@ mod tests {
             };
             let stop = Arc::new(AtomicBool::new(false));
             let (desk, stop2, fit) = (desk.clone(), stop.clone(), desk.desk().fit.clone());
-            let host = thread::spawn(move || run(&desk, authed, &SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true, files: FileOptions::default(), udp: UdpOptions { loopback: true, ..Default::default() }, pads: true, fit }, stop2));
+            let host = thread::spawn(move || run(&desk, authed, &SessionOpts { host_name: "desk".into(), bitrate_kbps: None, clipboard: ClipOptions::default(), audio: true, files: FileOptions::default(), udp: UdpOptions { loopback: true, ..Default::default() }, pads: true, fit, slot: Default::default() }, stop2));
             Viewer { s, sealer: Sealer::new(&to_host), opener: Opener::new(&to_viewer), host: Some(host), stop }
         }
 
@@ -2401,12 +2409,12 @@ mod tests {
     #[test]
     fn files_go_both_ways_and_are_recorded() {
         use crate::files::Notice;
-        use crate::protocol::{CAP_FILES, CAP_FILE_CLIP, FILE_CAPS_CLIP, FILE_CAPS_RECEIVE, FILE_CAPS_SEND};
+        use crate::protocol::{CAP_FILES, CAP_FILE_CLIP, FILE_CAPS_CLIP, FILE_CAPS_RECEIVE, FILE_CAPS_RESUME, FILE_CAPS_SEND};
         let queue = Arc::new(AuditQueue::default());
         let all = crate::cloud::Permissions { control: true, clipboard: crate::cloud::Direction::Both, files: crate::cloud::Direction::Both, ..Default::default() };
         let mut f = Files::new("both", CAP_CLIPBOARD | CAP_FILES | CAP_FILE_CLIP, Some(all), Some(queue.clone()));
         f.begin();
-        assert_eq!(f.flags, Some(FILE_CAPS_RECEIVE | FILE_CAPS_SEND | FILE_CAPS_CLIP));
+        assert_eq!(f.flags, Some(FILE_CAPS_RECEIVE | FILE_CAPS_SEND | FILE_CAPS_CLIP | FILE_CAPS_RESUME));
 
         // Dropped on the viewer's window.
         f.service.send_paths(vec![f.dir.join("here/folder")]);
@@ -2445,14 +2453,14 @@ mod tests {
     fn files_copied_on_the_viewer_are_pasted_here() {
         use crate::copied::Copied;
         use crate::paste::{End, PasteError, ThreadWaiter};
-        use crate::protocol::{FileMsg, CAP_FILES, CAP_VIEWER_FILE_CLIP, FILE_CAPS_PASTE, FILE_CAPS_RECEIVE, FILE_CAPS_SEND, FILE_HOST_FETCH_ID_BIT};
+        use crate::protocol::{FileMsg, CAP_FILES, CAP_VIEWER_FILE_CLIP, FILE_CAPS_PASTE, FILE_CAPS_RECEIVE, FILE_CAPS_RESUME, FILE_CAPS_SEND, FILE_HOST_FETCH_ID_BIT};
         let queue = Arc::new(AuditQueue::default());
         let all = crate::cloud::Permissions { control: true, clipboard: crate::cloud::Direction::Both, files: crate::cloud::Direction::Both, ..Default::default() };
         let mut f = Files::with("paste-here", CAP_CLIPBOARD | CAP_FILES | CAP_VIEWER_FILE_CLIP, Some(all), Some(queue.clone()), true);
         let copied = Copied::start(End::Host, crate::files::Limits::default(), f.send.clone(), || false, |_| {}).unwrap();
         let _ = f.copied.set(copied.clone());
         f.begin();
-        assert_eq!(f.flags, Some(FILE_CAPS_RECEIVE | FILE_CAPS_SEND | FILE_CAPS_PASTE));
+        assert_eq!(f.flags, Some(FILE_CAPS_RECEIVE | FILE_CAPS_SEND | FILE_CAPS_PASTE | FILE_CAPS_RESUME));
         let paste = f.desk.desk().promised.clone().unwrap();
 
         // Copying moves nothing, and nobody asks for the names.
@@ -2573,7 +2581,7 @@ mod tests {
     fn files_follow_what_both_sides_and_the_session_allow() {
         use crate::cloud::{Direction, Permissions};
         use crate::files::Notice;
-        use crate::protocol::{CAP_FILES, CAP_FILE_CLIP, FILE_CAPS_CLIP, FILE_CAPS_RECEIVE, FILE_CAPS_SEND};
+        use crate::protocol::{CAP_FILES, CAP_FILE_CLIP, FILE_CAPS_CLIP, FILE_CAPS_RECEIVE, FILE_CAPS_RESUME, FILE_CAPS_SEND};
         let all = CAP_CLIPBOARD | CAP_FILES | CAP_FILE_CLIP;
         let p = |control, clipboard, files| Some(Permissions { control, clipboard, files, ..Default::default() });
         use Direction::*;
@@ -2590,7 +2598,7 @@ mod tests {
         ] {
             let mut f = Files::new(&name.replace(' ', "-"), caps, perms, None);
             f.begin();
-            assert_eq!(f.flags, want, "{name}");
+            assert_eq!(f.flags, want.map(|w| w | FILE_CAPS_RESUME), "{name}");
             // A viewer that sends anyway, whatever it was told.
             if want.is_some_and(|w| w & FILE_CAPS_RECEIVE == 0) {
                 f.service.set_peer_caps(FILE_CAPS_RECEIVE, crate::files::Limits::default());

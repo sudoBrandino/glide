@@ -50,6 +50,10 @@ pub(crate) type AtWork = Arc<()>;
 /// How long the program waits for that when it ends. Longer than it takes on a working connection.
 pub(crate) const FINISH_LIMIT: Duration = Duration::from_secs(1);
 
+/// How long a closed window waits for the thread that draws. It is usually done at once; a graphics driver
+/// that stands still must not keep the program alive.
+pub(crate) const DRAWING_LIMIT: Duration = Duration::from_secs(3);
+
 /// One managed session (Glide Cloud), ready to run. Returns true on quit.
 pub(crate) type ManagedRun = Box<dyn FnOnce(&Session) -> bool + Send>;
 
@@ -103,6 +107,8 @@ pub(crate) trait Platform: Send + Sync {
     fn managed_active(&self) -> bool {
         false
     }
+    /// The user disconnected or quits, also while no connection is up: nothing goes on later.
+    fn left(&self) {}
 }
 
 /// Plays the host's audio (§3.2).
@@ -839,6 +845,8 @@ pub(crate) fn session_thread(mut s: Session) {
     // A substituted Tailscale address that connected but failed before authenticating: dial the
     // saved address only, for the rest of this session thread (net::try_substitutes).
     let mut skip_substitute = false;
+    // `Platform::left` was told since the user last asked for a connection.
+    let mut left = false;
     loop {
         if shared.quit.load(Ordering::Relaxed) {
             return;
@@ -875,12 +883,16 @@ pub(crate) fn session_thread(mut s: Session) {
             // Tray "Disconnect": stop listening too, so the host can't reconnect until "Connect".
             listener = None;
             note = None;
+            if !std::mem::replace(&mut left, true) {
+                s.platform.left();
+            }
             set_status(s, Some(paused_status(&connector.target, shared, ever_connected)));
             if sleep_or_quit(shared, Duration::from_millis(200)) {
                 return;
             }
             continue;
         }
+        left = false;
         shared.abort_accept.store(false, Ordering::Relaxed);
         let host = shared.host_name.lock().unwrap().clone();
         let waiting = match &connector.target {
@@ -1797,6 +1809,9 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     let state = log_now(s, &conn);
     crate::viewer_log!("session ended after {}: {end}", log.lasted(now_us()));
     crate::viewer_log!("{}", log.total(&shared.stats.session, now_us(), log_counters(s), &state));
+    if shared.quit.load(Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed) {
+        s.platform.left();
+    }
     // Disconnect, Reconnect, Forget and quit are the user's: the USB devices don't come back.
     extras.ended(shared.quit.load(Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed) || shared.reconnect.load(Ordering::Relaxed));
     if let Some(a) = &sound {

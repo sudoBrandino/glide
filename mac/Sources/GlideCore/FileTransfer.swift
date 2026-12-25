@@ -69,6 +69,8 @@ public final class FileIncoming {
     public let total: UInt64
     /// Top-level items created (files and folders), in order.
     public private(set) var saved: [URL] = []
+    /// Completed files that `takeTransferred` already told about (an earlier connection's).
+    var told = 0
     /// Quarantines a created folder, or a received file (its temp path, before the rename).
     /// nil: `Quarantine.mark`, and files are marked through their descriptor instead.
     var mark: ((String) -> Void)?
@@ -172,6 +174,10 @@ public final class FileIncoming {
 
     public var fileCount: Int { entries.count }
     public var allDone: Bool { next == entries.count }
+    /// Where it is: the file that is next to complete, and how much of it is here (§6.9).
+    var position: (index: UInt32, offset: UInt64) { (UInt32(next), fd >= 0 ? written : 0) }
+    /// What the other side calls this transfer by (§6.9).
+    var fingerprint: Data { FileMessage.offer(id: id, totalBytes: total, files: entries).fingerprint }
 
     func dirFor(_ index: Int) throws -> String {
         let comps = rel[index]
@@ -330,11 +336,13 @@ public final class FileIncoming {
         _ = fsync(rfd)
     }
 
-    /// What has arrived so far and stays on disk: the completed files.
-    var transferred: FileTransferred? {
-        guard next > 0 else { return nil }
-        let names = allDone ? saved.map(\.lastPathComponent) : FileTransferred.names(rel[..<next].lazy.map { $0[0] })
-        return FileTransferred(files: next, bytes: entries[..<next].reduce(0) { $0 + $1.size }, names: names)
+    /// What has arrived since it was asked last, and stays on disk: the completed files.
+    func takeTransferred() -> FileTransferred? {
+        let from = told
+        guard next > from else { return nil }
+        told = next
+        let names = allDone && from == 0 ? saved.map(\.lastPathComponent) : FileTransferred.names(rel[from..<next].lazy.map { $0[0] })
+        return FileTransferred(files: next - from, bytes: entries[from..<next].reduce(0) { $0 + $1.size }, names: names)
     }
 
     /// Stop: remove the partial file (completed files stay). Folders this transfer created whose
@@ -448,7 +456,8 @@ public struct FileTransferred: Equatable, Sendable {
 public final class FileOutgoing {
     public let id: UInt32
     let files: [FileSource]
-    let first: Int
+    /// Starts with this file (of this connection, §6.9).
+    var first: Int
     var idx = 0
     var fd: Int32 = -1
     var pos: UInt64 = 0
@@ -457,6 +466,10 @@ public final class FileOutgoing {
     public let total: UInt64
 
     let strict: Bool
+    /// It went on after a lost connection: the modification time must match the list here too.
+    var resumed = false
+    /// The other side has this much of file `idx` already: it is read, but not sent again.
+    var skip: UInt64 = 0
 
     /// Starts with file `first` of `c`.
     public init(id: UInt32, _ c: FileCollection, first: Int = 0, strict: Bool = false) {
@@ -471,6 +484,25 @@ public final class FileOutgoing {
     public var startsFile: Bool { fd < 0 && idx < files.count }
     public var offer: FileMessage { .offer(id: id, totalBytes: total, files: files.map(\.entry)) }
 
+    /// Goes on at byte `offset` of file `index`, on a new connection (§6.9). False = that can't be:
+    /// nothing changes then.
+    func goOn(index: UInt32, offset: UInt64) -> Bool {
+        let i = Int(index)
+        guard i < files.count ? offset <= files[i].entry.size : i == files.count && offset == 0 else { return false }
+        // Empty files don't move the bytes, so the files count too. The next one's start is as far as the
+        // end of this one.
+        let at = files[..<i].reduce(0) { $0 + $1.entry.size } + offset
+        guard at <= sent, i <= idx else { return false }
+        pause()
+        first = i; idx = i; pos = 0; skip = offset; sent = at; resumed = true
+        return true
+    }
+
+    /// No file is held open while it waits for a connection.
+    func pause() {
+        if fd >= 0 { close(fd); fd = -1 }
+    }
+
     /// What has been sent so far: the files whose contents are out completely, and the one that was
     /// cut short. It goes by what left this Mac and never by what the peer says: a modified one
     /// could take the files and not confirm them.
@@ -478,7 +510,7 @@ public final class FileOutgoing {
         func made(_ f: ArraySlice<FileSource>, _ bytes: UInt64, partial: Bool) -> FileTransferred {
             FileTransferred(files: f.count, bytes: bytes, names: FileTransferred.names(f.lazy.map { String($0.entry.path.prefix { $0 != "/" }) }), partial: partial)
         }
-        let at = fd >= 0 ? pos : 0
+        let at = fd >= 0 && skip == 0 ? pos : 0
         // All of its bytes are out; only its FileEnd is missing.
         let whole = at > 0 && at == files[idx].entry.size ? idx + 1 : idx
         var out: [FileTransferred] = []
@@ -487,45 +519,67 @@ public final class FileOutgoing {
         return out
     }
 
+    private func changed(_ what: String) -> FileFailure {
+        let path = files[idx].entry.path
+        return FileFailure(FileStatus.sourceChanged, strict ? path : "'\(path)' \(what)")
+    }
+
+    private func sameTime(_ st: stat) -> Bool { !(strict || resumed) || FileCollector.mtimeMs(st) == files[idx].entry.mtimeMs }
+
+    /// Opens the next file and checks that it is still the one in the list.
+    private func openFile() throws {
+        let f = files[idx]
+        pos = 0  // before anything can throw: `transferred` goes by it
+        hash = SHA256()
+        // O_NONBLOCK: a pipe put in the file's place would hold open() up; fstat refuses it below.
+        fd = open(f.url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        if fd < 0 {
+            if strict, errno == ENOENT || errno == ELOOP || errno == ENOTDIR { throw changed("is gone") }
+            throw errnoText("cannot read '\(f.entry.path)'")
+        }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, UInt64(st.st_size) == f.entry.size, sameTime(st) else { throw changed("changed") }
+    }
+
+    /// The next `want` bytes of the open file, or less if it ends there. They count for its hash.
+    private func readFile(_ want: Int) throws -> Data {
+        var buf = Data(count: want)
+        var got = 0
+        try buf.withUnsafeMutableBytes { (p: UnsafeMutableRawBufferPointer) in
+            while got < want {
+                let n = read(fd, p.baseAddress! + got, want - got)
+                if n < 0 { if errno == EINTR { continue }; throw errnoText("cannot read '\(files[idx].entry.path)'") }
+                if n == 0 { break }
+                got += n
+            }
+        }
+        if got == 0 { throw changed("got shorter while being sent") }
+        if got < want { buf = buf.prefix(got) }
+        hash.update(data: buf)
+        pos += UInt64(got)
+        return buf
+    }
+
+    /// Reads a piece of what the other side has already, for the hash. True = call again.
+    func catchUp() throws -> Bool {
+        guard skip > 0 else { return false }
+        if fd < 0 { try openFile() }
+        _ = try readFile(Int(min(skip - pos, 1 << 20)))
+        if pos == skip { skip = 0 }
+        return skip > 0
+    }
+
     /// The next chunk or end message; nil once every file has been sent.
     public func next() throws -> FileMessage? {
         guard idx < files.count else { return nil }
-        let f = files[idx]
-        let size = f.entry.size
-        let strict = self.strict
-        let changed = { (what: String) in FileFailure(FileStatus.sourceChanged, strict ? f.entry.path : "'\(f.entry.path)' \(what)") }
-        let sameTime = { (st: stat) in !strict || FileCollector.mtimeMs(st) == f.entry.mtimeMs }
-        if fd < 0 {
-            pos = 0  // before anything can throw: `transferred` goes by it
-            hash = SHA256()
-            // O_NONBLOCK: a pipe put in the file's place would hold open() up; fstat refuses it below.
-            fd = open(f.url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-            if fd < 0 {
-                if strict, errno == ENOENT || errno == ELOOP || errno == ENOTDIR { throw changed("is gone") }
-                throw errnoText("cannot read '\(f.entry.path)'")
-            }
-            var st = stat()
-            guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, UInt64(st.st_size) == size, sameTime(st) else { throw changed("changed") }
-        }
+        while try catchUp() {}
+        if fd < 0 { try openFile() }
+        let size = files[idx].entry.size
         if pos < size {
-            let want = Int(min(size - pos, UInt64(FileMessage.chunkMax)))
-            var buf = Data(count: want)
-            var got = 0
-            try buf.withUnsafeMutableBytes { (p: UnsafeMutableRawBufferPointer) in
-                while got < want {
-                    let n = read(fd, p.baseAddress! + got, want - got)
-                    if n < 0 { if errno == EINTR { continue }; throw errnoText("cannot read '\(f.entry.path)'") }
-                    if n == 0 { break }
-                    got += n
-                }
-            }
-            if got == 0 { throw changed("got shorter while being sent") }
-            if got < want { buf = buf.prefix(got) }
-            hash.update(data: buf)
             let off = pos
-            pos += UInt64(got)
-            sent += UInt64(got)
-            return .chunk(id: id, index: UInt32(idx), offset: off, data: buf)
+            let data = try readFile(Int(min(size - pos, UInt64(FileMessage.chunkMax))))
+            sent += UInt64(data.count)
+            return .chunk(id: id, index: UInt32(idx), offset: off, data: data)
         }
         var one: UInt8 = 0
         if read(fd, &one, 1) > 0 { throw changed("grew while being sent") }
@@ -544,15 +598,21 @@ public final class FileTransferEngine: @unchecked Sendable {
         public var downloadDir: URL
         public var limits: FileLimits
         public var receive: Bool
+        /// Files may go to the other side. (Whoever calls `sendItems` asks for itself.)
+        public var send = true
         /// Our transfer ids get bit 31 (the host).
         public var hostRole: Bool
         /// Quarantine hook (tests); nil: `Quarantine` (files through their descriptor).
         public var mark: ((String) -> Void)?
         /// The other side's name in messages for the person here.
         public var peer: String
+        /// What earlier connections left there goes on, and what this one leaves is kept, once
+        /// `identify` named the other side (§6.9).
+        public var kept: KeptTransfers
         public init(downloadDir: URL, limits: FileLimits = FileLimits(), receive: Bool = true, hostRole: Bool = true, peer: String = "the viewer",
-                    mark: ((String) -> Void)? = nil) {
+                    mark: ((String) -> Void)? = nil, kept: KeptTransfers = KeptTransfers()) {
             self.downloadDir = downloadDir; self.limits = limits; self.receive = receive; self.hostRole = hostRole; self.peer = peer; self.mark = mark
+            self.kept = kept
         }
     }
 
@@ -566,6 +626,10 @@ public final class FileTransferEngine: @unchecked Sendable {
         case transferred(incoming: Bool, FileTransferred)
         case failed(String)
         case info(String)
+        /// The connection is gone; the transfers go on once it is back (§6.9).
+        case paused
+        /// A transfer goes on after a lost connection.
+        case goesOn(incoming: Bool, files: Int, bytes: UInt64)
     }
 
     public struct Progress: Equatable {
@@ -575,7 +639,12 @@ public final class FileTransferEngine: @unchecked Sendable {
         public var total: UInt64
     }
 
-    enum Phase: Equatable { case offered, sending, waitDone }
+    enum Phase: Equatable {
+        case offered
+        /// Viewer: asked the host where to go on (§6.9).
+        case asked
+        case sending, waitDone
+    }
 
     public let queue = DispatchQueue(label: "glide.files", qos: .utility)
     public var config: Config
@@ -595,6 +664,14 @@ public final class FileTransferEngine: @unchecked Sendable {
     var pending: [(urls: [URL], withheld: Withheld?)] = []
     var out: FileOutgoing?
     var outWithheld: Withheld?
+    /// Why what was copied here may not go on now (a locked Mac): asked for a kept transfer of such files
+    /// and before each of its files. Without it they never go on.
+    public var withheldCopied: Withheld?
+    /// What `out` was made of, to offer it again.
+    var outItems: [URL] = []
+    /// `out` was kept until then.
+    var outUntil: TimeInterval?
+    var catchingUp = false
     /// `out` was reported (`Event.transferred`).
     var outReported = false
     var phase: Phase = .offered
@@ -602,19 +679,45 @@ public final class FileTransferEngine: @unchecked Sendable {
     var outTimer: DispatchWorkItem?
     var pumpScheduled = false
     var inc: FileIncoming?
-    var nextId: UInt32
     var stopped = false
+    let kept: KeptTransfers
+    /// The other side. nil = nothing goes on after this connection.
+    var who: FilePeer? { lock.withLock { whoValue } }
+    private var whoValue: FilePeer?
+    /// Viewer: the host's `FileCaps` flags.
+    var peerFlags: UInt32 = 0
+    /// Viewer: the host was asked about the transfer that it sends, and didn't answer yet.
+    var asked = false
+    var askTimer: DispatchWorkItem?
+    /// How long the viewer waits before it asks a host again that said "not now".
+    public var askAgain: Double = 5
+    var toldWhy = false
     let lock = NSLock()
     var progressSnapshot: [Progress] = []
 
     public init(config: Config) {
         self.config = config
-        nextId = config.hostRole ? FileMessage.hostIdBit | 1 : 1
+        kept = config.kept
+    }
+
+    deinit { if let who, !stopped { kept.left(who) } }
+
+    /// Who the other side turned out to be.
+    public func identify(_ peer: FilePeer) {
+        queue.async { [self] in
+            guard who == nil, !stopped else { return }
+            lock.withLock { whoValue = peer }
+            kept.entered(peer)
+            if peerFlags != 0 { ask() }  // its caps were faster
+        }
     }
 
     /// Thread-safe snapshot of active transfers.
     public var progress: [Progress] { lock.lock(); defer { lock.unlock() }; return progressSnapshot }
     public var busy: Bool { queue.sync { out != nil || inc != nil || !pending.isEmpty } }
+
+    /// Something waits to go on. Any thread.
+    var waits: Bool { who.map(kept.waits) ?? false }
 
     func publishProgress() {
         var p: [Progress] = []
@@ -698,26 +801,53 @@ public final class FileTransferEngine: @unchecked Sendable {
             pending.removeAll()
             if let o = out { send(.cancel(id: o.id, reason: FileStatus.cancelled, detail: "cancelled by the user"), false); finishOut(.failed("File transfer cancelled")) }
             if let i = inc { send(.cancel(id: i.id, reason: FileStatus.cancelled, detail: "cancelled by the user"), false); endIncoming(i); onEvent(.failed("File transfer cancelled")) }
+            // The host drops its half too. (A host's viewers may still come back.)
+            let waiting = config.hostRole ? [] : kept.forget(who)
+            for id in waiting { send(.cancel(id: id, reason: FileStatus.cancelled, detail: "cancelled by the user"), false) }
+            if !waiting.isEmpty { onEvent(.failed("File transfer cancelled")) }
             publishProgress()
-            done?(any)
+            done?(any || !waiting.isEmpty)
         }
     }
 
-    /// Session ended: drop everything (partial files are deleted). `done` runs once everything
-    /// sent and received was reported.
-    public func stop(_ done: (() -> Void)? = nil) {
+    /// The session is over. `lost`: not on purpose, so what runs is kept, if the other side can go on
+    /// with it (§6.9). Else everything ends, also what was kept (partial files are deleted). `done` runs
+    /// once everything sent and received was reported.
+    public func stop(lost: Bool = false, _ done: (() -> Void)? = nil) {
+        let epoch = kept.epoch
         queue.async { [self] in
             defer { done?() }
             guard !stopped else { return }
             stopped = true
-            let active = out != nil || inc != nil
-            pending.removeAll()
-            outTimer?.cancel()
+            outTimer?.cancel(); askTimer?.cancel()
+            var had = out != nil || inc != nil || (!config.hostRole && !pending.isEmpty)
             reportOut()
-            out = nil
-            if let i = inc { endIncoming(i) }
+            if lost, let who, config.hostRole || peerFlags & FileMessage.capsResume != 0 {
+                if let o = out {
+                    if phase == .offered {
+                        pending.insert((outItems, nil), at: 0)  // offered anew
+                    } else {
+                        o.pause()
+                        kept.put(KeptTransfers.Out(who: who, og: o, copied: outWithheld != nil, until: outUntil ?? kept.deadline), epoch: epoch)
+                    }
+                }
+                if let i = inc {
+                    reportIncoming(i)
+                    kept.put(KeptTransfers.In(who: who, inc: i, until: kept.deadline), epoch: epoch)
+                }
+                // (What a host was asked for, the viewer asks for again.)
+                if !config.hostRole { kept.put(waiting: pending.map(\.urls), for: who, epoch: epoch) }
+                if had { onEvent(.paused) }
+            } else {
+                if let i = inc { endIncoming(i) }
+                // A viewer has one host at a time. A host's other viewers may still come back.
+                if let who { had = !kept.forget(config.hostRole ? who : nil).isEmpty || had }
+                if had { onEvent(.failed(KeptTransfers.lost)) }
+            }
+            out = nil; inc = nil
+            pending.removeAll()
+            if let who { kept.left(who) }
             publishProgress()
-            if active { onEvent(.failed("File transfer interrupted: connection lost")) }
         }
     }
 
@@ -727,6 +857,10 @@ public final class FileTransferEngine: @unchecked Sendable {
         switch m {
         case let .caps(flags, total, n):
             peerLimits = flags & FileMessage.capsReceive != 0 ? FileLimits(maxTotalBytes: total, maxFiles: Int(n)) : nil
+            peerFlags = flags
+            ask()
+        case let .resume(id, offer, index, offset): if config.hostRole, id != 0 { onResume(id: id, offer: offer, index: index, offset: offset) }
+        case let .resumeAt(id, status, detail, index, offset): if !config.hostRole { onResumeAt(id: id, status: status, detail: detail, index: index, offset: offset) }
         case let .offer(id, total, files): onOffer(id: id, total: total, files: files)
         case let .chunk(id, index, offset, data):
             guard let i = inc, i.id == id else { return }  // late chunk of a cancelled transfer
@@ -735,11 +869,17 @@ public final class FileTransferEngine: @unchecked Sendable {
             guard let i = inc, i.id == id else { return }
             step(i) { try i.end(index: index, sha256: sha) }
         case let .cancel(id, reason, detail) where !ours(id):
-            guard let i = inc, i.id == id else { return }
+            guard let i = inc, i.id == id else {
+                if let who, let k = kept.takeIn(who, where: { $0.id == id }) { kept.over(k) }
+                return
+            }
             endIncoming(i); publishProgress()
             onEvent(.failed("\(peerCapitalized) stopped sending files (\(said(reason, detail)))"))
         case let .cancel(id, reason, detail):
-            guard let o = out, o.id == id else { return }
+            guard let o = out, o.id == id else {
+                if let who { _ = kept.takeOut(who) { $0.id == id } }
+                return
+            }
             finishOut(.failed("File transfer stopped by \(config.peer) (\(said(reason, detail)))"))
         case let .answer(id, st, detail):
             guard let o = out, o.id == id, phase == .offered else { return }
@@ -773,6 +913,11 @@ public final class FileTransferEngine: @unchecked Sendable {
 
     func onOffer(id: UInt32, total: UInt64, files: [FileEntry]) {
         let answer = { (st: UInt8, d: String) in self.send(.answer(id: id, status: st, detail: d), false) }
+        if config.hostRole, let who {
+            // The viewer would have asked for the old one first.
+            if let k = kept.takeIn(who) { kept.over(k) }
+            kept.offered(who, id: id)
+        }
         guard config.receive else { return answer(FileStatus.declined, "receiving files is turned off on that Mac") }
         guard inc == nil else { return answer(FileStatus.busy, "another transfer is in progress") }
         // No incoming transfer is active: a new one starts with a clean flow-control state (never
@@ -801,6 +946,8 @@ public final class FileTransferEngine: @unchecked Sendable {
             send(.ack(id: i.id, bytes: i.received), false)
             if i.allDone {
                 try i.syncToDisk()
+                // Before it is said: the answer to a `resume` that comes if it gets lost.
+                if config.hostRole, let who { kept.finish(who, id: i.id, offer: i.fingerprint, files: i.fileCount) }
                 send(.done(id: i.id, files: UInt32(i.fileCount)), false)
                 endIncoming(i)
                 publishProgress()
@@ -822,11 +969,161 @@ public final class FileTransferEngine: @unchecked Sendable {
     func endIncoming(_ i: FileIncoming) {
         i.abort()
         inc = nil
-        if let t = i.transferred { onEvent(.transferred(incoming: true, t)) }
+        reportIncoming(i)
+    }
+
+    /// Reports what arrived on this connection.
+    func reportIncoming(_ i: FileIncoming) {
+        if let t = i.takeTransferred() { onEvent(.transferred(incoming: true, t)) }
+    }
+
+    // MARK: Going on after a lost connection (§6.9)
+
+    /// Viewer: asks the host about what earlier connections left, then sends what waited.
+    func ask() {
+        askTimer?.cancel(); askTimer = nil
+        guard !config.hostRole, !stopped, let who else { return }
+        if kept.others(who) { return askLater(0.05) }  // the last connection is still being put away
+        let can = { [self] (flags: UInt32) in peerFlags & flags == flags }
+        if !can(FileMessage.capsResume | FileMessage.capsSend) {
+            if let k = kept.takeIn(who) { kept.over(k) }
+        } else if !asked, let m = kept.withIn(who, { FileMessage.resume(id: $0.id, offer: $0.fingerprint, index: $0.position.index, offset: $0.position.offset) }) {
+            if inc != nil {
+                askLater(askAgain)  // one at a time
+            } else {
+                asked = true
+                send(m, false)
+            }
+        }
+        if out == nil, let k = kept.takeOut(who) {
+            if can(FileMessage.capsResume | FileMessage.capsReceive) {
+                out = k.og; outWithheld = nil; outReported = true; outUntil = k.until; outItems = []; phase = .asked; acked = k.og.sent
+                send(.resume(id: k.og.id, offer: k.og.offer.fingerprint, index: 0, offset: 0), false)
+                armTimeout(60, "\(config.peer) didn't answer")
+            } else {
+                kept.over(k)
+            }
+        }
+        pending.insert(contentsOf: kept.takeWaiting(who).map { ($0, nil) }, at: 0)
+        publishProgress()
+        startNext()
+    }
+
+    func askLater(_ s: Double) {
+        askTimer?.cancel()
+        let w = DispatchWorkItem { [weak self] in self?.ask() }
+        askTimer = w
+        queue.asyncAfter(deadline: .now() + s, execute: w)
+    }
+
+    /// `out` goes on at the position it was given.
+    func goOnSending(_ o: FileOutgoing) {
+        outTimer?.cancel(); outTimer = nil
+        outReported = false
+        acked = max(acked, o.sent)
+        phase = .sending
+        publishProgress()
+        onEvent(.goesOn(incoming: false, files: o.fileCount, bytes: o.total))
+        armStallTimeout()
+        pump()
+    }
+
+    func goOnReceiving(_ i: FileIncoming) {
+        lock.lock(); overflowed = false; lock.unlock()
+        inc = i
+        publishProgress()
+        onEvent(.goesOn(incoming: true, files: i.fileCount, bytes: i.total))
+    }
+
+    /// Host: the viewer is back and wants a transfer to go on.
+    func onResume(id: UInt32, offer: Data, index: UInt32, offset: UInt64) {
+        let answer = { (st: UInt8, d: String, i: UInt32, o: UInt64) in self.send(.resumeAt(id: id, status: st, detail: d, index: i, offset: o), false) }
+        guard let who else { return answer(FileStatus.nothing, "", 0, 0) }
+        if ours(id) {
+            guard out == nil else { return answer(FileStatus.later, "", 0, 0) }
+            guard let k = kept.takeOut(who, where: { $0.id == id && $0.offer.fingerprint == offer }) else {
+                return answer(kept.others(who) ? FileStatus.later : FileStatus.nothing, "", 0, 0)
+            }
+            // Going on is a new request, so what is allowed now counts.
+            guard config.send else {
+                answer(FileStatus.declined, "", 0, 0)
+                return kept.over(k)
+            }
+            // A locked Mac keeps what was copied on it.
+            if k.copied, let why = withheldCopied.map({ $0() }) ?? "" {
+                kept.put(k, epoch: kept.epoch)
+                return answer(FileStatus.later, why, 0, 0)
+            }
+            guard k.og.goOn(index: index, offset: offset) else { return answer(FileStatus.protocolError, "bad position", 0, 0) }
+            out = k.og; outWithheld = k.copied ? withheldCopied : nil; outUntil = nil; outItems = []; acked = k.og.sent
+            answer(FileStatus.ok, "", index, offset)
+            goOnSending(k.og)
+        } else {
+            if let n = kept.wasFinished(who, id: id, offer: offer) {
+                answer(FileStatus.ok, "", UInt32(n), 0)
+                send(.done(id: id, files: UInt32(n)), false)
+                return
+            }
+            guard let k = kept.takeIn(who, where: { $0.id == id && $0.fingerprint == offer }) else {
+                return answer(kept.others(who) ? FileStatus.later : FileStatus.nothing, "", 0, 0)
+            }
+            guard inc == nil, config.receive else {
+                answer(FileStatus.declined, "", 0, 0)
+                return kept.over(k)
+            }
+            let at = k.inc.position
+            answer(FileStatus.ok, "", at.index, at.offset)
+            goOnReceiving(k.inc)
+        }
+    }
+
+    /// Viewer: the host's answer.
+    func onResumeAt(id: UInt32, status: UInt8, detail: String, index: UInt32, offset: UInt64) {
+        guard let who else { return }
+        let bad = { self.send(.cancel(id: id, reason: FileStatus.protocolError, detail: "bad position"), false) }
+        if ours(id) {
+            guard let o = out, o.id == id, phase == .asked else { return }
+            switch status {
+            case FileStatus.ok:
+                guard o.goOn(index: index, offset: offset) else {
+                    bad()
+                    return finishOut(.failed("File transfer failed: bad position"))
+                }
+                outUntil = nil
+                goOnSending(o)
+            case FileStatus.later:
+                outTimer?.cancel(); outTimer = nil
+                kept.put(KeptTransfers.Out(who: who, og: o, copied: false, until: outUntil ?? kept.deadline), epoch: kept.epoch)
+                out = nil
+                publishProgress()
+                later(detail)
+            default:
+                finishOut(.failed(KeptTransfers.lost))
+            }
+        } else {
+            asked = false
+            if status == FileStatus.later { return later(detail) }
+            guard let k = kept.takeIn(who, where: { $0.id == id }) else { return }
+            guard status == FileStatus.ok else { return kept.over(k) }
+            guard inc == nil, k.inc.position == (index, offset) else {
+                bad()
+                return kept.over(k)
+            }
+            goOnReceiving(k.inc)
+        }
+    }
+
+    /// The host can't go on right now.
+    private func later(_ why: String) {
+        askLater(askAgain)
+        // Said once for each connection.
+        if !toldWhy, !why.isEmpty { toldWhy = true; onEvent(.info(said(FileStatus.later, why))) }
     }
 
     func startNext() {
         guard out == nil, !stopped, !pending.isEmpty else { return }
+        // What an earlier connection left goes first.
+        if !config.hostRole, let who, kept.hasOut(who) { return }
         let (urls, withheld) = pending.removeFirst()
         guard let peer = peerLimits else {
             onEvent(.failed("\(peerCapitalized) doesn't accept files"))
@@ -844,11 +1141,9 @@ public final class FileTransferEngine: @unchecked Sendable {
             send(.pullResult(status: FileStatus.declined, detail: why), false)
             return startNext()
         }
-        let id = nextId
-        // Bit 30 stays clear: with it set, an id names a paste (§6.7, §6.8).
-        nextId = (config.hostRole ? FileMessage.hostIdBit : 0) | max(1, (nextId + 1) & (FileMessage.hostFetchIdBit - 1))
+        let id = (config.hostRole ? FileMessage.hostIdBit : 0) | kept.nextId()
         let o = FileOutgoing(id: id, c)
-        out = o; outWithheld = withheld; outReported = false; phase = .offered; acked = 0
+        out = o; outItems = urls; outUntil = nil; outWithheld = withheld; outReported = false; phase = .offered; acked = 0
         publishProgress()
         send(o.offer, false)
         armTimeout(60, "\(config.peer) didn't answer")
@@ -901,7 +1196,7 @@ public final class FileTransferEngine: @unchecked Sendable {
     func finishOut(_ e: Event) {
         outTimer?.cancel(); outTimer = nil
         reportOut()
-        out = nil
+        out = nil; outUntil = nil
         publishProgress()
         onEvent(e)
         startNext()
@@ -931,6 +1226,13 @@ public final class FileTransferEngine: @unchecked Sendable {
                 return finishOut(.info("the rest wasn't sent: \(why)"))  // nobody here did anything: no notice
             }
             do {
+                // What the other side has already is only read, a piece at a time so that it can be cancelled.
+                if catchingUp { return }
+                if try o.catchUp() {
+                    catchingUp = true
+                    queue.async { [weak self] in self?.catchingUp = false; self?.pump() }
+                    return
+                }
                 guard let m = try o.next() else {
                     reportOut()  // everything is out, whether or not the other side ever says it is done
                     phase = .waitDone

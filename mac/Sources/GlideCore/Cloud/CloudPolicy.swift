@@ -153,6 +153,9 @@ public enum ManagedPermissions {
         case let .clip(_, items): return copied(fromViewer) || items == 0
         case let .clipListing(_, status, _, _, _): return copied(fromViewer) || status != 0
         case .clipList, .clipFetch: return copied(!fromViewer)  // asks for the other side's files
+        // Only the viewer asks, only the host answers (§6.9). The host can always say no.
+        case let .resume(id, _, _, _): return fromViewer && byTransfer(id)
+        case let .resumeAt(id, status, _, _, _): return !fromViewer && (status != 0 || byTransfer(id))
         }
     }
 

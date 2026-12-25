@@ -170,7 +170,7 @@ import Testing
     @Test @MainActor func lockedInTheMiddleOfAPull() async throws {
         let p = try Pull()
         p.files.handle(.pull)
-        #expect(try await ViewerClipboardTests.wait { p.offers.count == 1 })
+        try #require(try await ViewerClipboardTests.wait { p.offers.count == 1 })
         let id = p.offers[0]
         p.files.handle(.answer(id: id, status: FileStatus.ok, detail: ""))
         p.settle()
@@ -186,7 +186,7 @@ import Testing
 
         p.mac.locked = false
         p.files.handle(.pull)
-        #expect(try await ViewerClipboardTests.wait { p.offers.count == 2 }, "asked for again, once it is unlocked")
+        try #require(try await ViewerClipboardTests.wait { p.offers.count == 2 }, "asked for again, once it is unlocked")
         #expect(p.take(p.offers[1]) == [0, 1])
     }
 

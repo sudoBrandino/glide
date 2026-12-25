@@ -27,6 +27,9 @@ public final class ViewerFiles: @unchecked Sendable {
         case sent(files: Int, bytes: UInt64)
         case failed(String)
         case info(String)
+        /// The connection is gone; the transfers go on once it is back (§6.9).
+        case paused
+        case goesOn(incoming: Bool, files: Int, bytes: UInt64)
 
         /// Counts and sizes only: the texts of `failed` and `info` can name a file.
         public var logText: String {
@@ -37,6 +40,8 @@ public final class ViewerFiles: @unchecked Sendable {
             case let .sent(files, bytes): return "sent \(what(files, bytes))"
             case .failed: return "a transfer failed (the session window said why)"
             case .info: return "a note about a transfer (shown in the session window)"
+            case .paused: return "the connection is gone, transfers wait for it to come back"
+            case let .goesOn(incoming, files, bytes): return "a transfer goes on: \(incoming ? "receiving" : "sending") \(what(files, bytes))"
             }
         }
     }
@@ -48,8 +53,10 @@ public final class ViewerFiles: @unchecked Sendable {
         public var peer: String
         /// nil = not a managed session.
         public var permissions: CloudPermissions?
-        public init(downloadDir: URL, limits: FileLimits = FileLimits(), peer: String, permissions: CloudPermissions? = nil) {
-            self.downloadDir = downloadDir; self.limits = limits; self.peer = peer; self.permissions = permissions
+        /// What earlier connections of this window left.
+        public var kept: KeptTransfers
+        public init(downloadDir: URL, limits: FileLimits = FileLimits(), peer: String, permissions: CloudPermissions? = nil, kept: KeptTransfers = KeptTransfers()) {
+            self.downloadDir = downloadDir; self.limits = limits; self.peer = peer; self.permissions = permissions; self.kept = kept
         }
     }
 
@@ -98,7 +105,7 @@ public final class ViewerFiles: @unchecked Sendable {
             }
             return c
         }
-        let e = FileTransferEngine(config: .init(downloadDir: o.downloadDir, limits: o.limits, receive: mayGet, hostRole: false, peer: o.peer))
+        let e = FileTransferEngine(config: .init(downloadDir: o.downloadDir, limits: o.limits, receive: mayGet, hostRole: false, peer: o.peer, kept: o.kept))
         engine = e
         e.canSendBulk = canSendBulk
         e.send = { [weak e] m, bulk in filtered(m, bulk ? { e?.kick() } : nil) }
@@ -112,9 +119,12 @@ public final class ViewerFiles: @unchecked Sendable {
         let sends = maySend && c & FileMessage.capsReceive != 0, gets = mayGet && c & FileMessage.capsSend != 0
         let p = engine.progress + (copied?.progress ?? [])
         // What is on its way shows, with Cancel, whatever the other computer says about itself.
-        guard sends || gets || !p.isEmpty else { return nil }
-        return State(sends: sends, gets: gets, busy: !p.isEmpty, progress: Self.text(p))
+        guard sends || gets || !p.isEmpty || engine.waits else { return nil }
+        return State(sends: sends, gets: gets, busy: !p.isEmpty || engine.waits, progress: Self.text(p))
     }
+
+    /// Whom this connection turned out to be with: what an earlier one to it left goes on (§6.9).
+    public func identify(_ peer: FilePeer) { engine.identify(peer) }
 
     static func text(_ p: [FileTransferEngine.Progress]) -> String? {
         guard !p.isEmpty else { return nil }
@@ -154,9 +164,10 @@ public final class ViewerFiles: @unchecked Sendable {
         pasting?.cancelAll()
     }
 
-    /// The connection is over. What was sent and received until now is still reported.
-    public func stop() {
-        engine.stop { withExtendedLifetime(self) {} }
+    /// The connection is over. What was sent and received until now is still reported. `lost`: transfers go
+    /// on when it is back, if the other computer can. Else they end, also those that waited already.
+    public func stop(lost: Bool = false) {
+        engine.stop(lost: lost) { withExtendedLifetime(self) {} }
         pasting?.stop { withExtendedLifetime(self) {} }
     }
 
@@ -209,6 +220,8 @@ public final class ViewerFiles: @unchecked Sendable {
         case let .transferred(incoming, t): onAudit?(!incoming, t)
         case let .failed(why): onNotice(.failed(why))
         case let .info(m): onNotice(.info(m))
+        case .paused: onNotice(.paused)
+        case let .goesOn(incoming, files, bytes): onNotice(.goesOn(incoming: incoming, files: files, bytes: bytes))
         }
     }
 }

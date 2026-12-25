@@ -604,7 +604,7 @@ Add the Mac in the Glide window and click Connect. Then pair: on the Mac choose 
   12. With an older version on either side, only step 11 works, and nothing else changed.
 - Test hooks for the viewer. The ones that answer dialogs, dump captures or act for the user
   (`GLIDE_PAIR_CONFIRM`, `GLIDE_PROMPT_DUMP`, `GLIDE_CONNS_DUMP`, `GLIDE_DUMP_FRAME`,
-  `GLIDE_DUMP_MENU`, `GLIDE_TEST_ACTIONS`, `GLIDE_TEST_SEND_FILES`, `GLIDE_CLAIM_HEVC`, `GLIDE_LOSE_DEVICE`) only work in a build with the
+  `GLIDE_DUMP_MENU`, `GLIDE_TEST_ACTIONS`, `GLIDE_TEST_SEND_FILES`, `GLIDE_CLAIM_HEVC`, `GLIDE_LOSE_DEVICE`, `GLIDE_STUCK_DRAWING`) only work in a build with the
   `test-hooks` cargo feature (`cargo build --release --features test-hooks`); a normal build ignores them
   and says so once at startup, so a variable left set (for example with `setx`) can never confirm a
   pairing by itself.
@@ -621,6 +621,7 @@ Add the Mac in the Glide window and click Connect. Then pair: on the Mac choose 
   - `GLIDE_PAIR_CONFIRM=yes|no` answers the pairing dialog once its confirm button is enabled (about 1.3 s; and the `--bench` console prompt); `GLIDE_PROMPT_DUMP=x.bmp` captures the dialog first.
   - `GLIDE_CLAIM_HEVC=1` makes the clips for HEVC 4:2:0 and 4:4:4 count as decoded where nothing is known yet, to test the way back to H.264 (`tests/any_pc.py`).
   - `GLIDE_LOSE_DEVICE=N` acts N times as if the graphics device were lost, every 60 pictures.
+  - `GLIDE_STUCK_DRAWING=1` acts as if the graphics driver never answered again.
   - `GLIDE_NO_TRAY=1` skips a `--viewer` window's tray icon.
 
 ## The host agent: control this PC from a Mac
