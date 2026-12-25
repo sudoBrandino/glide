@@ -39,7 +39,7 @@ public final class KeptTransfers: @unchecked Sendable {
     /// Items the viewer hasn't offered yet, or whose offer wasn't answered.
     private struct Waiting {
         var who: FilePeer
-        var items: [[URL]]
+        var items: [FileItems]
         var until: TimeInterval
     }
 
@@ -118,7 +118,7 @@ public final class KeptTransfers: @unchecked Sendable {
         if let old { over(old) }
     }
 
-    func put(waiting items: [[URL]], for who: FilePeer, epoch: Int) {
+    func put(waiting items: [FileItems], for who: FilePeer, epoch: Int) {
         lock.withLock {
             guard epoch == epochValue, !items.isEmpty else { return }
             waiting.append(Waiting(who: who, items: items, until: deadline))
@@ -140,7 +140,7 @@ public final class KeptTransfers: @unchecked Sendable {
         }
     }
 
-    func takeWaiting(_ who: FilePeer) -> [[URL]] {
+    func takeWaiting(_ who: FilePeer) -> [FileItems] {
         lock.withLock {
             defer { waiting.removeAll { $0.who == who } }
             return waiting.filter { $0.who == who }.flatMap(\.items)

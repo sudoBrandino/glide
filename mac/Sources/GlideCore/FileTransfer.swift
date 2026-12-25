@@ -470,6 +470,8 @@ public final class FileOutgoing {
     var resumed = false
     /// The other side has this much of file `idx` already: it is read, but not sent again.
     var skip: UInt64 = 0
+    /// Where the files are, if nobody else needs them.
+    var held: DropFolder?
 
     /// Starts with file `first` of `c`.
     public init(id: UInt32, _ c: FileCollection, first: Int = 0, strict: Bool = false) {
@@ -663,14 +665,14 @@ public final class FileTransferEngine: @unchecked Sendable {
 
     /// Asked before a transfer is offered and before each of its files: why it may not go on.
     public typealias Withheld = () -> String?
-    var pending: [(urls: [URL], withheld: Withheld?)] = []
-    var out: FileOutgoing?
+    var pending: [(items: FileItems, withheld: Withheld?)] = []
+    var out: FileOutgoing? { didSet { if out == nil { outItems = FileItems() } } }
     var outWithheld: Withheld?
     /// Why what was copied here may not go on now (a locked Mac): asked for a kept transfer of such files
     /// and before each of its files. Without it they never go on.
     public var withheldCopied: Withheld?
     /// What `out` was made of, to offer it again.
-    var outItems: [URL] = []
+    var outItems = FileItems()
     /// `out` was kept until then.
     var outUntil: TimeInterval?
     var catchingUp = false
@@ -788,10 +790,10 @@ public final class FileTransferEngine: @unchecked Sendable {
 
     /// `withheld`: for files that the other side asked for (`FilePull`), asked on `queue`. The file that
     /// is on its way when it gives a reason may finish, the next one isn't started.
-    public func sendItems(_ urls: [URL], withheld: Withheld? = nil) {
+    public func sendItems(_ urls: [URL], held: DropFolder? = nil, withheld: Withheld? = nil) {
         queue.async { [self] in
             guard !stopped, !urls.isEmpty else { return }
-            pending.append((urls, withheld))
+            pending.append((FileItems(urls: urls, held: held), withheld))
             startNext()
         }
     }
@@ -838,7 +840,7 @@ public final class FileTransferEngine: @unchecked Sendable {
                     kept.put(KeptTransfers.In(who: who, inc: i, until: kept.deadline), epoch: epoch)
                 }
                 // (What a host was asked for, the viewer asks for again.)
-                if !config.hostRole { kept.put(waiting: pending.map(\.urls), for: who, epoch: epoch) }
+                if !config.hostRole { kept.put(waiting: pending.map(\.items), for: who, epoch: epoch) }
                 if had { onEvent(.paused) }
             } else {
                 if let i = inc { endIncoming(i) }
@@ -999,7 +1001,7 @@ public final class FileTransferEngine: @unchecked Sendable {
         }
         if out == nil, let k = kept.takeOut(who) {
             if can(FileMessage.capsResume | FileMessage.capsReceive) {
-                out = k.og; outWithheld = nil; outReported = true; outUntil = k.until; outItems = []; phase = .asked; acked = k.og.sent
+                out = k.og; outWithheld = nil; outReported = true; outUntil = k.until; outItems = FileItems(); phase = .asked; acked = k.og.sent
                 send(.resume(id: k.og.id, offer: k.og.offer.fingerprint, index: 0, offset: 0), false)
                 armTimeout(60, "\(config.peer) didn't answer")
             } else {
@@ -1057,7 +1059,7 @@ public final class FileTransferEngine: @unchecked Sendable {
                 return answer(FileStatus.later, why, 0, 0)
             }
             guard k.og.goOn(index: index, offset: offset) else { return answer(FileStatus.protocolError, "bad position", 0, 0) }
-            out = k.og; outWithheld = k.copied ? withheldCopied : nil; outUntil = nil; outItems = []; acked = k.og.sent
+            out = k.og; outWithheld = k.copied ? withheldCopied : nil; outUntil = nil; outItems = FileItems(); acked = k.og.sent
             answer(FileStatus.ok, "", index, offset)
             goOnSending(k.og)
         } else {
@@ -1126,13 +1128,13 @@ public final class FileTransferEngine: @unchecked Sendable {
         guard out == nil, !stopped, !pending.isEmpty else { return }
         // What an earlier connection left goes first.
         if !config.hostRole, let who, kept.hasOut(who) { return }
-        let (urls, withheld) = pending.removeFirst()
+        let (items, withheld) = pending.removeFirst()
         guard let peer = peerLimits else {
             onEvent(.failed("\(peerCapitalized) doesn't accept files"))
             return startNext()
         }
         let c: FileCollection
-        switch FileCollector.collect(urls, limits: config.limits.min(peer)) {
+        switch FileCollector.collect(items.urls, limits: config.limits.min(peer)) {
         case let .failure(f): onEvent(.failed("Files not sent: \(f.detail)")); return startNext()
         case let .success(x): c = x
         }
@@ -1145,7 +1147,8 @@ public final class FileTransferEngine: @unchecked Sendable {
         }
         let id = (config.hostRole ? FileMessage.hostIdBit : 0) | kept.nextId()
         let o = FileOutgoing(id: id, c)
-        out = o; outItems = urls; outUntil = nil; outWithheld = withheld; outReported = false; phase = .offered; acked = 0
+        o.held = items.held
+        out = o; outItems = items; outUntil = nil; outWithheld = withheld; outReported = false; phase = .offered; acked = 0
         publishProgress()
         send(o.offer, false)
         armTimeout(60, "\(config.peer) didn't answer")

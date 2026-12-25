@@ -124,7 +124,9 @@ public final class ViewerFiles: @unchecked Sendable {
     }
 
     /// Whom this connection turned out to be with: what an earlier one to it left goes on (§6.9).
-    public func identify(_ peer: FilePeer) { engine.identify(peer) }
+    public func identify(_ peer: FilePeer) { who = peer; engine.identify(peer) }
+    /// The computer at the other end, and in a managed session the user there. Main thread.
+    public private(set) var who: FilePeer?
 
     static func text(_ p: [FileTransferEngine.Progress]) -> String? {
         guard !p.isEmpty else { return nil }
@@ -134,9 +136,10 @@ public final class ViewerFiles: @unchecked Sendable {
         }.joined(separator: " · ")
     }
 
-    public func send(_ urls: [URL]) {
+    /// `held`: where they are, if only for this.
+    public func send(_ urls: [URL], held: DropFolder? = nil) {
         guard state?.sends == true else { return onNotice(.failed("\(engine.peerCapitalized) doesn't accept files")) }
-        engine.sendItems(urls)
+        engine.sendItems(urls, held: held)
     }
 
     /// Asks for the files copied on the other computer.

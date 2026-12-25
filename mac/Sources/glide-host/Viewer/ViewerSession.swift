@@ -490,6 +490,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         s.muted = soundMuted
         s.clipboard = clip.checked(streaming: phase == .streaming, allowed: clipboardAllowed)
         s.files = phase == .streaming ? files?.state : nil
+        if PromisedDrop.isBusy(self) { s.files?.busy = true }
         s.barPinned = bar.pinned
         s.mapsModifiers = keys.remap
         s.relativeMouse = pcInput.caps.contains(.relative) ? relativeMouse : nil
@@ -754,6 +755,22 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         files.send(urls)
     }
 
+    func promisesDropped(_ from: [NSFilePromiseReceiver]) {
+        guard phase == .streaming, let who = files?.who, !from.isEmpty else { return }
+        toast.show("Getting the files from that program…", seconds: 4)
+        PromisedDrop.receive(from, for: self) { [weak self] got in
+            guard let self else { return }
+            viewerLog("files: a drop of files that aren't on the disk: \((try? got.get())?.urls.count ?? 0) arrived")
+            switch got {
+            case let .failure(f): filesNotice(.failed("Files not sent: \(f.detail)"))
+            // That may have taken a while. The files are only for the computer and user they were dropped for.
+            case let .success(g):
+                guard phase == .streaming, let files, files.who == who else { return filesNotice(.failed("Not connected. Files not sent")) }
+                files.send(g.urls, held: g.folder)
+            }
+        }
+    }
+
     /// The files copied on the other computer (⌃⌥⇧V).
     private func getFiles() {
         guard phase == .streaming else { return }
@@ -765,7 +782,10 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         files.get()
     }
 
-    private func cancelFiles() { files?.cancelAll() }
+    private func cancelFiles() {
+        if PromisedDrop.cancel(self) { toast.show("File transfer cancelled", seconds: 3) }
+        files?.cancelAll()
+    }
 
     private func showReceivedFiles() {
         if receivedItems.contains(where: { FileManager.default.fileExists(atPath: $0.path) }) { return HostNotifier.reveal(receivedItems) }
@@ -1752,7 +1772,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
         sound = nil
         files?.stop(lost: !left)
         files = nil
-        if left { keptFiles.forget() }
+        if left { keptFiles.forget(); PromisedDrop.cancel(self) }
         udp?.stop()
         udp = nil
         videoOnUdp = false
@@ -1837,6 +1857,7 @@ final class ViewerSession: NSObject, VideoViewInput, KeySink {
 
     /// Glide quits: no half file stays.
     func endFiles() {
+        PromisedDrop.cancel(self)
         files?.stop()
         keptFiles.forget()
     }

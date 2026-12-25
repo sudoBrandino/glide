@@ -28,6 +28,8 @@ protocol VideoViewInput: AnyObject {
     /// Files are dragged over the video: whether they can be dropped.
     func filesDragged(count: Int) -> Bool
     func filesDropped(_ urls: [URL])
+    /// The same for files that the program they come from writes once it is asked.
+    func promisesDropped(_ from: [NSFilePromiseReceiver])
 }
 
 /// One cursor image from the host (CursorShape, PROTOCOL.md §3), kept so it can be rebuilt at
@@ -91,7 +93,7 @@ final class VideoView: NSView {
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        registerForDraggedTypes([.fileURL])
+        registerForDraggedTypes([.fileURL] + NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) })
         wantsLayer = true
         layerContentsRedrawPolicy = .never
         layer?.addSublayer(sampleLayer)
@@ -368,17 +370,28 @@ final class VideoView: NSView {
         (s.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
     }
 
+    /// Files that aren't on the disk: a mail, its attachments, pictures in Photos or on a web page.
+    private static func promises(_ s: NSDraggingInfo) -> [NSFilePromiseReceiver] {
+        (s.draggingPasteboard.readObjects(forClasses: [NSFilePromiseReceiver.self]) as? [NSFilePromiseReceiver]) ?? []
+    }
+
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        let n = Self.files(sender).count
+        let there = Self.files(sender).count
+        let n = there > 0 ? there : Self.promises(sender).count
         dropAllowed = n > 0 && sender.draggingSourceOperationMask.contains(.copy) && input?.filesDragged(count: n) == true
         return dropAllowed ? .copy : []
     }
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { dropAllowed ? .copy : [] }
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard dropAllowed else { return false }
         let urls = Self.files(sender)
-        guard dropAllowed, !urls.isEmpty else { return false }
-        input?.filesDropped(urls)
-        return true
+        if !urls.isEmpty {
+            input?.filesDropped(urls)
+            return true
+        }
+        let promises = Self.promises(sender)
+        input?.promisesDropped(promises)
+        return !promises.isEmpty
     }
 
     override func mouseMoved(with e: NSEvent) { if !pen(e, touches: false) { pointer(e) } }

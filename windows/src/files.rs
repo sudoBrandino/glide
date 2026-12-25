@@ -1197,17 +1197,19 @@ pub struct Outgoing {
     buf: Vec<u8>,
     /// `Notice::Audit` was given.
     reported: bool,
+    /// Kept for as long as this is.
+    _held: Held,
 }
 
 impl Outgoing {
     pub fn new(id: u32, c: Collected) -> Outgoing {
-        Outgoing { id, total: c.total, files: Arc::new(c.files), first: 0, strict: false, resumed: false, idx: 0, cur: None, skip: 0, sent: 0, buf: Vec::new(), reported: false }
+        Outgoing { id, total: c.total, files: Arc::new(c.files), first: 0, strict: false, resumed: false, idx: 0, cur: None, skip: 0, sent: 0, buf: Vec::new(), reported: false, _held: None }
     }
 
     /// The files of an earlier list from `first` on, exactly as they were then (§6.7).
     pub fn fetch(id: u32, files: Arc<Vec<SourceFile>>, first: usize) -> Outgoing {
         let total = files[first..].iter().map(|f| f.entry.size).sum();
-        Outgoing { id, total, files, first, strict: true, resumed: false, idx: first, cur: None, skip: 0, sent: 0, buf: Vec::new(), reported: false }
+        Outgoing { id, total, files, first, strict: true, resumed: false, idx: first, cur: None, skip: 0, sent: 0, buf: Vec::new(), reported: false, _held: None }
     }
 
     /// Of a `fetch`: how many files it asked for.
@@ -1499,10 +1501,26 @@ impl Peer {
     }
 }
 
+/// A temporary folder that files are sent from. It goes with the last one who holds it.
+type Held = Option<Arc<crate::drops::Folder>>;
+
+/// Files to send.
+struct Given {
+    paths: Vec<PathBuf>,
+    /// The other side asked for them (`send_copied`).
+    locked: Option<LockedFn>,
+    held: Held,
+}
+
+struct Fetching {
+    id: u64,
+    gen: u64,
+    who: Option<Who>,
+}
+
 /// What the outgoing worker does next.
 enum Work {
-    /// With `LockedFn`: the other side asked for them (`send_copied`).
-    Send(Vec<PathBuf>, Option<LockedFn>),
+    Send(Given),
     /// Host: the viewer wants a transfer to go on.
     GoOn { id: u32, offer: [u8; 32], index: u32, offset: u64 },
 }
@@ -1516,6 +1534,8 @@ struct State {
     queue: VecDeque<Work>,
     /// The connection was lost: the queue waits for this one, until then.
     queue_for: Option<(Who, Instant)>,
+    /// Files that are still being fetched from another program, for the computer that was connected then.
+    fetching: Vec<Fetching>,
     /// Viewer: when to ask about a kept transfer to the host. None = not on this connection (yet).
     ask_out: Option<Instant>,
     out: Option<Out>,
@@ -1608,7 +1628,7 @@ impl Shared {
 
     /// The connection `gen` went before `paths` were accepted: they are offered anew on the next one
     /// to the same computer.
-    fn requeue(&self, gen: u64, who: Option<Who>, paths: Vec<PathBuf>, locked: Option<LockedFn>) {
+    fn requeue(&self, gen: u64, who: Option<Who>, given: Given) {
         let Some(who) = who.filter(|_| !self.host_role()) else { return };
         let mut st = self.st.lock().unwrap();
         let other = st.peer.as_ref().is_some_and(|p| p.who.as_ref() != Some(&who));
@@ -1618,7 +1638,7 @@ impl Shared {
         if st.peer.is_none() && st.queue_for.is_none() {
             st.queue_for = Some((who, self.kept.deadline()));
         }
-        st.queue.push_front(Work::Send(paths, locked));
+        st.queue.push_front(Work::Send(given));
         self.cv.notify_all();
     }
 }
@@ -1655,6 +1675,7 @@ impl Service {
                 ended: 0,
                 queue: VecDeque::new(),
                 queue_for: None,
+                fetching: Vec::new(),
                 ask_out: None,
                 out: None,
                 out_cancel: false,
@@ -1739,6 +1760,7 @@ impl Service {
             st.inc = None;
             st.queue.clear();
             st.queue_for = None;
+            st.fetching.iter_mut().for_each(|f| f.who = None); // that connection is over for them
             self.sh.cv.notify_all();
             (had, who)
         };
@@ -1814,27 +1836,54 @@ impl Service {
     /// Queue files/folders to send to the peer. Somebody at this computer chose them, so they are sent
     /// even if it is locked meanwhile.
     pub fn send_paths(&self, paths: Vec<PathBuf>) {
-        self.send(paths, None);
+        self.send(Given { paths, locked: None, held: None }, None);
+    }
+
+    /// Files are about to be fetched from another program, to be sent to the computer that is connected now.
+    /// Its number, for `fetched`.
+    pub fn fetching(&self) -> u64 {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let id = COUNT.fetch_add(1, Ordering::Relaxed);
+        let mut st = self.sh.st.lock().unwrap();
+        let (gen, who) = (st.gen, st.peer.as_ref().and_then(|p| p.who.clone()));
+        st.fetching.push(Fetching { id, gen, who });
+        id
+    }
+
+    /// They are in this temporary folder, which is deleted once it isn't needed any more; or why they aren't.
+    /// Nothing is sent if the user cancelled meanwhile, or if another computer is connected now.
+    pub fn fetched(&self, id: u64, got: Result<(Vec<PathBuf>, crate::drops::Folder), String>) {
+        let mut st = self.sh.st.lock().unwrap();
+        let Some(at) = st.fetching.iter().position(|f| f.id == id) else { return };
+        let f = st.fetching.remove(at);
+        drop(st);
+        match got {
+            Ok((paths, _)) if paths.is_empty() => (self.sh.notify)(Notice::Failed("Nothing to send".into())),
+            Ok((paths, folder)) => self.send(Given { paths, locked: None, held: Some(Arc::new(folder)) }, Some(f)),
+            Err(why) => (self.sh.notify)(Notice::Failed(format!("Files not sent: {why}"))),
+        }
     }
 
     /// Queue what was copied here, because the peer asked for it (§6.2). While this computer is locked,
     /// no further file of it is started.
     pub fn send_copied(&self, paths: Vec<PathBuf>, locked: LockedFn) {
-        self.send(paths, Some(locked));
+        self.send(Given { paths, locked: Some(locked), held: None }, None);
     }
 
-    fn send(&self, paths: Vec<PathBuf>, locked: Option<LockedFn>) {
-        if paths.is_empty() {
+    /// `only`: to the computer these files were fetched for.
+    fn send(&self, given: Given, only: Option<Fetching>) {
+        if given.paths.is_empty() {
             return;
         }
         let msg = {
             let mut st = self.sh.st.lock().unwrap();
-            match st.peer.as_ref().map(|p| p.caps) {
+            let same = |p: &&Peer| only.as_ref().is_none_or(|f| f.gen == st.gen || f.who.is_some() && f.who == p.who);
+            match st.peer.as_ref().filter(same).map(|p| p.caps) {
                 None => Some("Not connected — files not sent".to_string()),
                 Some(None) | Some(Some((0, _))) => Some(format!("This {} doesn't support file transfer", self.sh.peer)),
                 Some(Some((f, _))) if f & FILE_CAPS_RECEIVE == 0 => Some(format!("This {} doesn't accept files", self.sh.peer)),
                 Some(_) => {
-                    st.queue.push_back(Work::Send(paths, locked));
+                    st.queue.push_back(Work::Send(given));
                     self.sh.cv.notify_all();
                     None
                 }
@@ -1864,8 +1913,9 @@ impl Service {
     pub fn cancel_all(&self) -> bool {
         let (any, inc, send) = {
             let mut st = self.sh.st.lock().unwrap();
-            let q = !st.queue.is_empty();
+            let q = !st.queue.is_empty() || !st.fetching.is_empty();
             st.queue.clear();
+            st.fetching.clear();
             st.queue_for = None;
             if st.peer.is_none() {
                 st.ended = st.gen; // what is on its way into the store ends too
@@ -1905,10 +1955,10 @@ impl Service {
         v
     }
 
-    /// Something runs, or waits for the connection.
+    /// Something runs, or waits for the connection or another program.
     pub fn busy(&self) -> bool {
         let st = self.sh.st.lock().unwrap();
-        st.out.is_some() || st.inc.is_some() || st.inc_open || !st.queue.is_empty() || (!self.sh.host_role() && self.sh.kept.any())
+        !st.fetching.is_empty() || st.out.is_some() || st.inc.is_some() || st.inc_open || !st.queue.is_empty() || (!self.sh.host_role() && self.sh.kept.any())
     }
 
     /// A file message from the peer (receive thread; returns quickly).
@@ -2095,7 +2145,7 @@ fn out_worker(sh: &Arc<Shared>) {
             }
         };
         match work {
-            Some(Work::Send(paths, locked)) => send_new(sh, line, paths, locked, peer_limits),
+            Some(Work::Send(given)) => send_new(sh, line, given, peer_limits),
             Some(Work::GoOn { id, offer, index, offset }) => go_on_as_asked(sh, line, may_send, id, offer, index, offset),
             None => {
                 let Some(k) = line.who.as_ref().and_then(|w| sh.kept.take_out(w, |_| true)) else { continue };
@@ -2110,10 +2160,11 @@ fn out_worker(sh: &Arc<Shared>) {
     }
 }
 
-/// Sends `paths` as a new transfer.
-fn send_new(sh: &Arc<Shared>, line: Line, paths: Vec<PathBuf>, locked: Option<LockedFn>, peer_limits: Limits) {
+/// Sends them as a new transfer.
+fn send_new(sh: &Arc<Shared>, line: Line, given: Given, peer_limits: Limits) {
+    let Given { paths, locked, held } = &given;
     let limits = sh.cfg.lock().unwrap().limits.min(peer_limits);
-    let c = match collect(&paths, &limits) {
+    let c = match collect(paths, &limits) {
         Ok(c) => c,
         Err((_, why)) => return (sh.notify)(Notice::Failed(format!("Files not sent: {why}"))),
     };
@@ -2138,11 +2189,11 @@ fn send_new(sh: &Arc<Shared>, line: Line, paths: Vec<PathBuf>, locked: Option<Lo
         st.next_id = if id >= FILE_HOST_FETCH_ID_BIT - 1 { 1 } else { id + 1 };
         id
     };
-    let og = Outgoing::new(id, c);
+    let og = Outgoing { _held: held.clone(), ..Outgoing::new(id, c) };
     eprintln!("files: offering {} ({}) as transfer {id:#x}", count_files(og.file_count()), human_bytes(og.total));
     let (gen, who, copied) = (line.gen, line.who.clone(), locked.is_some());
     if !run(sh, line, og, copied, locked.clone(), Begin::Offer, None) {
-        sh.requeue(gen, who, paths, locked);
+        sh.requeue(gen, who, given);
     }
 }
 
