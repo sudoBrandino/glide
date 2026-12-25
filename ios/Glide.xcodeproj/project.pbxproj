@@ -1,0 +1,439 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		61D000000000000000000004 /* Decoder.swift in Sources */ = {
+			isa = PBXBuildFile;
+			fileRef = 61D000000000000000000001 /* Decoder.swift */;
+		};
+		61D000000000000000000005 /* SoundPlayer.swift in Sources */ = {
+			isa = PBXBuildFile;
+			fileRef = 61D000000000000000000002 /* SoundPlayer.swift */;
+		};
+		61D000000000000000000006 /* GlideKit in Frameworks */ = {
+			isa = PBXBuildFile;
+			productRef = 61D000000000000000000003 /* GlideKit */;
+		};
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		61D000000000000000000009 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 61D000000000000000000007 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 61D000000000000000000008;
+			remoteInfo = Glide;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		61D000000000000000000001 /* Decoder.swift */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			name = Decoder.swift;
+			path = "../mac/Sources/glide-host/Viewer/Decoder.swift";
+			sourceTree = SOURCE_ROOT;
+		};
+		61D000000000000000000002 /* SoundPlayer.swift */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			name = SoundPlayer.swift;
+			path = "../mac/Sources/glide-host/Viewer/SoundPlayer.swift";
+			sourceTree = SOURCE_ROOT;
+		};
+		61D00000000000000000000A /* Info.plist */ = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.plist.xml;
+			path = Info.plist;
+			sourceTree = "<group>";
+		};
+		61D00000000000000000000B /* Glide.app */ = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.application;
+			includeInIndex = 0;
+			path = Glide.app;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		61D00000000000000000000C /* GlideUITests.xctest */ = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.cfbundle;
+			includeInIndex = 0;
+			path = GlideUITests.xctest;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
+		61D00000000000000000000E /* Exceptions for "UITests" folder in "GlideUITests" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				desktop.h265,
+			);
+			target = 61D00000000000000000000D /* GlideUITests */;
+		};
+/* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		61D00000000000000000000F /* Glide */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Glide;
+			sourceTree = "<group>";
+		};
+		61D000000000000000000010 /* UITests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				61D00000000000000000000E /* PBXFileSystemSynchronizedBuildFileExceptionSet */,
+			);
+			path = UITests;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		61D000000000000000000011 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				61D000000000000000000006 /* GlideKit in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		61D000000000000000000012 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		61D000000000000000000015 = {
+			isa = PBXGroup;
+			children = (
+				61D00000000000000000000F /* Glide */,
+				61D000000000000000000013 /* Shared with the Mac app */,
+				61D000000000000000000010 /* UITests */,
+				61D00000000000000000000A /* Info.plist */,
+				61D000000000000000000014 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		61D000000000000000000013 /* Shared with the Mac app */ = {
+			isa = PBXGroup;
+			children = (
+				61D000000000000000000001 /* Decoder.swift */,
+				61D000000000000000000002 /* SoundPlayer.swift */,
+			);
+			name = "Shared with the Mac app";
+			sourceTree = "<group>";
+		};
+		61D000000000000000000014 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				61D00000000000000000000B /* Glide.app */,
+				61D00000000000000000000C /* GlideUITests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		61D000000000000000000008 /* Glide */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 61D000000000000000000016 /* Build configuration list */;
+			buildPhases = (
+				61D000000000000000000017 /* Sources */,
+				61D000000000000000000011 /* Frameworks */,
+				61D000000000000000000018 /* Resources */,
+				61D000000000000000000019 /* Version */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				61D00000000000000000000F /* Glide */,
+			);
+			name = Glide;
+			packageProductDependencies = (
+				61D000000000000000000003 /* GlideKit */,
+			);
+			productName = Glide;
+			productReference = 61D00000000000000000000B /* Glide.app */;
+			productType = "com.apple.product-type.application";
+		};
+		61D00000000000000000000D /* GlideUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 61D00000000000000000001A /* Build configuration list */;
+			buildPhases = (
+				61D00000000000000000001B /* Sources */,
+				61D000000000000000000012 /* Frameworks */,
+				61D00000000000000000001C /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				61D00000000000000000001D /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				61D000000000000000000010 /* UITests */,
+			);
+			name = GlideUITests;
+			productName = GlideUITests;
+			productReference = 61D00000000000000000000C /* GlideUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		61D000000000000000000007 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2600;
+				LastUpgradeCheck = 2600;
+				TargetAttributes = {
+					61D00000000000000000000D = {
+						TestTargetID = 61D000000000000000000008;
+					};
+				};
+			};
+			buildConfigurationList = 61D00000000000000000001E /* Build configuration list */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 61D000000000000000000015;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				61D00000000000000000001F /* XCLocalSwiftPackageReference "Kit" */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 61D000000000000000000014 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				61D000000000000000000008 /* Glide */,
+				61D00000000000000000000D /* GlideUITests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		61D000000000000000000018 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		61D00000000000000000001C /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		61D000000000000000000019 /* Version */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/../VERSION",
+				"$(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)",
+			);
+			name = Version;
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "# The version is the VERSION file's, as everywhere in Glide.\nset -eu\n/usr/libexec/PlistBuddy -c \"Set :CFBundleShortVersionString $(tr -d '[:space:]' < \"$SRCROOT/../VERSION\")\" \"$TARGET_BUILD_DIR/$INFOPLIST_PATH\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		61D000000000000000000017 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				61D000000000000000000004 /* Decoder.swift in Sources */,
+				61D000000000000000000005 /* SoundPlayer.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		61D00000000000000000001B /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		61D00000000000000000001D /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 61D000000000000000000008 /* Glide */;
+			targetProxy = 61D000000000000000000009 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		61D000000000000000000020 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		61D000000000000000000021 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEAD_CODE_STRIPPING = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		61D000000000000000000022 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = dev.getglide.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		61D000000000000000000023 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = dev.getglide.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
+		61D000000000000000000024 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.getglide.ios.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TEST_TARGET_NAME = Glide;
+			};
+			name = Debug;
+		};
+		61D000000000000000000025 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.getglide.ios.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TEST_TARGET_NAME = Glide;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		61D00000000000000000001E /* Build configuration list */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				61D000000000000000000020 /* Debug */,
+				61D000000000000000000021 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		61D000000000000000000016 /* Build configuration list */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				61D000000000000000000022 /* Debug */,
+				61D000000000000000000023 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		61D00000000000000000001A /* Build configuration list */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				61D000000000000000000024 /* Debug */,
+				61D000000000000000000025 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		61D00000000000000000001F /* XCLocalSwiftPackageReference "Kit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Kit;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		61D000000000000000000003 /* GlideKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = GlideKit;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 61D000000000000000000007 /* Project object */;
+}

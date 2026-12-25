@@ -1,0 +1,267 @@
+import GameController
+import GlideCore
+import GlideKit
+import UIKit
+
+/// The picture and every kind of input for it: fingers, Pencil, mouse, trackpad, keyboards.
+@MainActor
+final class SurfaceView: UIView {
+    let model: SessionModel
+    private let typing: TypingView
+    private var link: CADisplayLink?
+    private var hoverAt: CGPoint?
+    private var escapeAt: TimeInterval = 0
+    /// What the keyboard on the screen covers, from below.
+    var covered: CGFloat = 0 { didSet { if covered != oldValue { setNeedsLayout() } } }
+
+    init(_ model: SessionModel) {
+        self.model = model
+        typing = TypingView(model)
+        super.init(frame: .zero)
+        backgroundColor = .black
+        isMultipleTouchEnabled = true
+        addSubview(model.picture)
+        addSubview(typing)
+        model.onLayout = { [weak self] in self?.place() }
+
+        addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(hovered)))
+        let kinds: [(UIScrollTypeMask, Selector)] = [(.continuous, #selector(scrolled)), (.discrete, #selector(wheeled))]
+        for (mask, action) in kinds {
+            let pan = UIPanGestureRecognizer(target: self, action: action)
+            pan.allowedScrollTypesMask = mask
+            pan.delegate = self
+            addGestureRecognizer(pan)
+        }
+        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pinched))
+        pinch.delegate = self
+        addGestureRecognizer(pinch)
+        addInteraction(UIPointerInteraction(delegate: self))
+
+        isAccessibilityElement = true
+        accessibilityTraits = [.allowsDirectInteraction, .updatesFrequently]
+        accessibilityIdentifier = "surface"
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override var accessibilityLabel: String? {
+        get { "Screen of \(model.state.name)" }
+        set {}
+    }
+
+    // MARK: Layout
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if model.picture.superview == self { model.picture.frame = bounds }
+        let whole = bounds.inset(by: safeAreaInsets)
+        var free = whole
+        free.size.height -= max(covered - safeAreaInsets.bottom, 0)
+        model.controls.setBounds(free, whole: whole)
+        place()
+    }
+
+    override func safeAreaInsetsDidChange() { setNeedsLayout() }
+
+    private func place() {
+        let c = model.controls
+        guard model.picture.superview == self else { (model.picture.superview as? MonitorView)?.setNeedsLayout(); return }
+        // Under the finger nobody needs a second pointer.
+        model.picture.place(c.viewport.rect, content: c.viewport.content, pointer: c.pointerIsUnderFinger || model.isCaptured || model.state.phase != .streaming ? nil : c.pointer.position)
+    }
+
+    /// The picture comes back from the monitor.
+    func takePicture() {
+        insertSubview(model.picture, at: 0)
+        setNeedsLayout()
+    }
+
+    // MARK: Frames, only while something moves by itself
+
+    private func wake() {
+        guard link == nil, model.controls.needsFrames else { return }
+        let l = CADisplayLink(target: self, selector: #selector(frameDue))
+        l.add(to: .main, forMode: .common)
+        link = l
+    }
+
+    @objc private func frameDue(_ l: CADisplayLink) {
+        model.controls.frame(ProcessInfo.processInfo.systemUptime)
+        if !model.controls.needsFrames { stopFrames() }
+    }
+
+    func stopFrames() {
+        link?.invalidate()
+        link = nil
+    }
+
+    // MARK: Touches
+
+    private func engine(_ touches: Set<UITouch>) -> [TouchEngine.Touch] {
+        touches.filter { $0.type != .indirectPointer }.map {
+            TouchEngine.Touch(id: ObjectIdentifier($0).hashValue, point: $0.preciseLocation(in: self), kind: $0.type == .pencil ? .pencil : .finger)
+        }
+    }
+
+    /// A click of a mouse or trackpad comes as a touch, too.
+    private func mouse(_ touches: Set<UITouch>, _ event: UIEvent?, up: Bool) {
+        guard let t = touches.first(where: { $0.type == .indirectPointer }) else { return }
+        if !model.isCaptured { model.controls.hover(t.preciseLocation(in: self)) }
+        model.controls.mouse(buttons: up ? 0 : event?.buttonMask.rawValue ?? 1)
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        takeKeys()
+        // A finger on the screen takes the pointer back.
+        if model.isCaptured, touches.contains(where: { $0.type == .direct }) { model.isCaptured = false }
+        mouse(touches, event, up: false)
+        let t = engine(touches)
+        if !t.isEmpty { model.controls.began(t, touches.first!.timestamp) }
+        wake()
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        mouse(touches, event, up: false)
+        let t = engine(touches)
+        if !t.isEmpty { model.controls.moved(t, touches.first!.timestamp) }
+        wake()
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        mouse(touches, event, up: true)
+        let t = engine(touches)
+        if !t.isEmpty { model.controls.ended(t.map(\.id), touches.first!.timestamp) }
+        wake()
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        mouse(touches, event, up: true)
+        if !engine(touches).isEmpty { model.controls.cancelled() }
+    }
+
+    /// iOS's own three-finger gestures (undo, copy) stay away.
+    override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
+
+    // MARK: Mouse and trackpad
+
+    @objc private func hovered(_ g: UIHoverGestureRecognizer) {
+        guard !model.isCaptured, g.state == .began || g.state == .changed else { return }
+        let p = g.location(in: self)
+        guard p != hoverAt else { return }
+        hoverAt = p
+        model.controls.hover(p)
+    }
+
+    @objc private func scrolled(_ g: UIPanGestureRecognizer) {
+        let d = g.translation(in: self)
+        g.setTranslation(.zero, in: self)
+        if d != .zero { model.controls.wheel(dx: d.x, dy: d.y, precise: true) }
+    }
+
+    @objc private func wheeled(_ g: UIPanGestureRecognizer) {
+        let d = g.translation(in: self)
+        g.setTranslation(.zero, in: self)
+        // One notch of a wheel arrives as about ten points.
+        if d != .zero { model.controls.wheel(dx: d.x / 10, dy: d.y / 10, precise: false) }
+    }
+
+    @objc private func pinched(_ g: UIPinchGestureRecognizer) {
+        if g.state == .changed { model.controls.zoom(by: g.scale, at: g.location(in: self)) }
+        g.scale = 1
+    }
+
+    // MARK: Keyboards
+
+    override var canBecomeFirstResponder: Bool { true }
+
+    func takeKeys() {
+        guard !typing.isFirstResponder, !isFirstResponder, !model.showsPanel, !model.showsHelp else { return }
+        becomeFirstResponder()
+    }
+
+    func showKeyboard(_ on: Bool) {
+        if on { typing.becomeFirstResponder() } else if typing.isFirstResponder { becomeFirstResponder() }
+    }
+
+    var keyboardIsShown: Bool { typing.isFirstResponder }
+    var typesSecret: Bool { get { typing.isSecret } set { typing.isSecret = newValue } }
+
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) { if !keys(presses, down: true) { super.pressesBegan(presses, with: event) } }
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) { if !keys(presses, down: false) { super.pressesEnded(presses, with: event) } }
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) { if !keys(presses, down: false) { super.pressesCancelled(presses, with: event) } }
+
+    /// false: these weren't keys.
+    func keys(_ presses: Set<UIPress>, down: Bool) -> Bool {
+        let keys = presses.compactMap(\.key)
+        guard !keys.isEmpty, model.state.phase == .streaming else { return false }
+        for k in keys {
+            guard let usage = UInt16(exactly: k.keyCode.rawValue), usage > 3 else { continue }
+            model.controls.hardwareKey(usage, down: down)
+            if down, model.isCaptured, usage == Key.escape {
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - escapeAt < 0.5 { model.isCaptured = false }
+                escapeAt = now
+            }
+        }
+        wake()
+        return true
+    }
+
+    /// ⌘C and the like belong to the other computer: none of iOS's own commands is available here.
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool { false }
+}
+
+extension SurfaceView: UIGestureRecognizerDelegate {
+    // Scrolling and pinching with a mouse or trackpad only. Fingers go to `touchesBegan`.
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool { false }
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive event: UIEvent) -> Bool { event.type == .scroll || event.type == .transform }
+}
+
+extension SurfaceView: UIPointerInteractionDelegate {
+    /// The other computer's pointer is drawn instead of the iPad's.
+    func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
+        model.state.phase == .streaming && !model.isOnMonitor ? .hidden() : nil
+    }
+}
+
+/// Takes the text of the keyboard on the screen.
+@MainActor
+final class TypingView: UIView, UIKeyInput {
+    private let model: SessionModel
+    private lazy var row = KeyRowView(model)
+
+    init(_ model: SessionModel) {
+        self.model = model
+        super.init(frame: .zero)
+        isAccessibilityElement = false
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override var canBecomeFirstResponder: Bool { true }
+    override var inputAccessoryView: UIView? { row }
+
+    var hasText: Bool { true }
+    func insertText(_ text: String) { model.type(text) }
+    func deleteBackward() { model.controls.press(KeyStroke.chord([], Key.backspace)) }
+
+    // What is typed is for another computer: nothing is corrected, suggested or learned.
+    var autocorrectionType: UITextAutocorrectionType { get { .no } set {} }
+    var autocapitalizationType: UITextAutocapitalizationType { get { .none } set {} }
+    var spellCheckingType: UITextSpellCheckingType { get { .no } set {} }
+    var smartQuotesType: UITextSmartQuotesType { get { .no } set {} }
+    var smartDashesType: UITextSmartDashesType { get { .no } set {} }
+    var smartInsertDeleteType: UITextSmartInsertDeleteType { get { .no } set {} }
+    var keyboardAppearance: UIKeyboardAppearance { get { .default } set {} }
+
+    /// While the other computer asks for a password, iOS shows its own keyboard only: one from another
+    /// maker could read along.
+    var isSecret = false { didSet { if isSecret != oldValue, isFirstResponder { reloadInputViews() } } }
+    var isSecureTextEntry: Bool { get { isSecret } set {} }
+
+    private var surface: SurfaceView? { superview as? SurfaceView }
+    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) { if surface?.keys(presses, down: true) != true { super.pressesBegan(presses, with: event) } }
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) { if surface?.keys(presses, down: false) != true { super.pressesEnded(presses, with: event) } }
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) { if surface?.keys(presses, down: false) != true { super.pressesCancelled(presses, with: event) } }
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool { false }
+}

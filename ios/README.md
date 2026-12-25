@@ -1,0 +1,23 @@
+# Glide for iPhone and iPad
+
+Controls a Mac, a Windows PC or a Linux computer that runs Glide. How it works and why:
+[docs/design/IOS.md](../docs/design/IOS.md).
+
+| Folder | What |
+|---|---|
+| `Glide/` | the app: SwiftUI for the lists and cards, UIKit for the picture, touches and keyboards |
+| `Kit/` | everything without a screen: the session, gestures, zoom, keys, saved computers. Compiles and is tested on Linux too |
+| `Kit/Core/GlideCore` | a link to `mac/Sources/GlideCore`: the same files as in the Mac app |
+| `UITests/` | goes through the whole app once and takes pictures |
+
+## Build
+
+Open `Glide.xcodeproj` in Xcode 26 or newer (iOS 17 or newer on the device). A simulator needs no Apple
+account; for a device choose your team under Signing & Capabilities, without committing it.
+
+The logic alone, on a Mac or on Linux: `cd ios/Kit && swift test`.
+
+## Test
+
+`.github/workflows/ios.yml` builds the app and runs `UITests` on an iPhone and an iPad simulator against
+`tools/mock_host.py`. On a pull request it only tests the logic; the simulators run for the branch `wip/ios`, or by hand.
