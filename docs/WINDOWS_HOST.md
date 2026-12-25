@@ -143,6 +143,10 @@ Glide brings no display driver of its own; [why, and what there is](design/FITTE
 - **Game controllers** need the ViGEmBus driver, which Glide uses if it is there but doesn't install
   ([why](design/CONTROLLERS.md#windows-vigembus-but-only-if-its-there)). Up to four, all as Xbox controllers.
 - **Touch and pen,** like the mouse, don't reach the windows of programs that run as administrator.
+- **A PC without a graphics card**, such as most virtual machines, can be controlled too. Windows draws in
+  software there, and the processor does the scaling, the colors and the encoding: H.264 in fast mode, with fewer
+  pictures a second the larger the display is and the more moves on it. This was tried at 1024x768 on a
+  virtual machine with Microsoft's basic display driver.
 - **Full color** needs an NVIDIA card on the display that is streamed. With AMD and Intel graphics the stream is
   4:2:0: colored text is a little soft. On a rotated display every change counts as a change of the whole
   picture, so text gets sharp only once the screen is still.

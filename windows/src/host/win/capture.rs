@@ -229,11 +229,13 @@ pub fn find_output(device: Option<&str>) -> Result<Output> {
 }
 
 /// D3D11 device on the output's adapter, with video support, multithread protection and an MF
-/// DXGI device manager (shared with the encoder MFT).
+/// DXGI device manager (shared with the encoder MFT). A PC without a graphics card (many virtual
+/// machines) has no video support: everything happens on the processor there.
 pub struct Device {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
-    pub manager: IMFDXGIDeviceManager,
+    /// None: no video support.
+    pub manager: Option<IMFDXGIDeviceManager>,
 }
 
 impl Device {
@@ -241,16 +243,24 @@ impl Device {
         crate::win::d3d::mf_startup()?;
         unsafe {
             let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1];
-            let (device, context, _) = crate::win::d3d::create_device(Some(&adapter.cast()?), &levels)?;
+            let adapter = adapter.cast()?;
+            let (made, video) = match crate::win::d3d::create_device(Some(&adapter), &levels) {
+                Err(e) if e.code() == DXGI_ERROR_UNSUPPORTED => (crate::win::d3d::create_plain_device(&adapter, &levels)?, false),
+                r => (r?, true),
+            };
+            let (device, context, _) = made;
             // The encoder MFT uses the device from its own threads.
             let mt: ID3D11Multithread = context.cast()?;
             let _ = mt.SetMultithreadProtected(true);
+            if !video {
+                return Ok(Device { device, context, manager: None });
+            }
             let mut token = 0u32;
             let mut manager = None;
             MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
             let manager: IMFDXGIDeviceManager = manager.unwrap();
             manager.ResetDevice(&device, token)?;
-            Ok(Device { device, context, manager })
+            Ok(Device { device, context, manager: Some(manager) })
         }
     }
 }

@@ -35,6 +35,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::Result as WinResult;
+use windows::Win32::Foundation::E_ACCESSDENIED;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED};
 
@@ -135,7 +136,7 @@ impl Platform for Windows {
         let r = Pipe::new(self.pointer.clone(), device.as_deref(), &d);
         // Capture often starts again because a display's mode changed: look closely next time.
         d.forget();
-        r.map_err(|e| format!("{e} (the secure desktop — UAC prompt, lock or sign-in screen — can't be captured)"))
+        r
     }
 
     fn more(&self) -> Option<More> {
@@ -294,7 +295,11 @@ impl Pipe {
     fn new(pointer: Arc<CursorShared>, device: Option<&str>, displays: &Displays) -> Result<Pipe, String> {
         let out = find_output(device).map_err(|e| format!("no output: {}", hr(&e)))?;
         let dev = Device::new(&out.adapter).map_err(|e| format!("D3D11 device: {}", hr(&e)))?;
-        let dup = Duplicator::new(&dev, &out).map_err(|e| format!("Desktop Duplication: {}", hr(&e)))?;
+        let dup = Duplicator::new(&dev, &out).map_err(|e| {
+            // What Windows says there (see `capture`).
+            let why = if e.code() == E_ACCESSDENIED { " (the secure desktop — UAC prompt, lock or sign-in screen — can't be captured)" } else { "" };
+            format!("Desktop Duplication: {}{why}", hr(&e))
+        })?;
         // Rotated outputs: the cursor thread polls GetCursorInfo instead.
         pointer.set_dxgi(matches!(out.rotation, DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED));
         let display = displays.id(&out.device_name);
@@ -402,9 +407,9 @@ impl Pipeline for Pipe {
         (self.from, self.to) = ((self.dup.tex_w, self.dup.tex_h), (p.width, p.height));
         let (d, c, (w, h), turned) = (&self.dev.device, &self.dev.context, self.from, self.dup.rotation);
         let conv = match p.mode {
-            Mode::Fast => Converter::new(d, c, w, h, p.width, p.height, turned, Target::Nv12).map(Input::Fast),
+            Mode::Fast if self.dev.manager.is_some() => Converter::new(d, c, w, h, p.width, p.height, turned, Target::Nv12).map(Input::Fast),
             // Never more NV12 textures in the encoder than the ring has besides the next one.
-            Mode::Hybrid | Mode::Sharp => YuvConverter::new(d, c, w, h, p.width, p.height, turned, MAX_IN_FLIGHT + 1).map(Input::Both),
+            _ => YuvConverter::new(d, c, w, h, p.width, p.height, turned, MAX_IN_FLIGHT + 1).map(Input::Both),
         };
         self.conv = Some(conv.map_err(|e| Fault::Lost(format!("video processor: {}", hr(&e))))?);
         if p.mode == Mode::Sharp {

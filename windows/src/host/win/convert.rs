@@ -130,12 +130,12 @@ impl Converter {
             vctx.VideoProcessorSetStreamSourceRect(&vp, 0, true, Some(&src));
             vctx.VideoProcessorSetStreamDestRect(&vp, 0, true, Some(&dst));
             vctx.VideoProcessorSetOutputTargetRect(&vp, true, Some(&dst));
-            // The desktop texture is in panel orientation: rotate it back (untested on real
-            // rotated monitors; DXGI's rotation is the one applied for scan-out).
+            // The desktop texture is in panel orientation. Turned clockwise as far as DXGI's name says,
+            // it is upright (as Microsoft's Desktop Duplication sample does; not tried on a turned monitor yet).
             let rot = match rotation {
-                DXGI_MODE_ROTATION_ROTATE90 => Some(D3D11_VIDEO_PROCESSOR_ROTATION_270),
+                DXGI_MODE_ROTATION_ROTATE90 => Some(D3D11_VIDEO_PROCESSOR_ROTATION_90),
                 DXGI_MODE_ROTATION_ROTATE180 => Some(D3D11_VIDEO_PROCESSOR_ROTATION_180),
-                DXGI_MODE_ROTATION_ROTATE270 => Some(D3D11_VIDEO_PROCESSOR_ROTATION_90),
+                DXGI_MODE_ROTATION_ROTATE270 => Some(D3D11_VIDEO_PROCESSOR_ROTATION_270),
                 _ => None,
             };
             if let Some(r) = rot {
