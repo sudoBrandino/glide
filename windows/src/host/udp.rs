@@ -388,10 +388,15 @@ mod tests {
 
     #[test]
     fn it_takes_the_tcp_port_or_another_one() {
-        // Any other program can have a UDP socket on the number that TCP was given here, so try a few.
+        // TCP on a number that UDP just had. Not one the system picks for TCP: those follow each other, so UDP can
+        // be refused on all of them in a row. Another program can still take it in between, so try a few.
         let same = (0..20).any(|_| {
-            let mut s = session(true, true, TEST);
-            offered(&mut s) == s.route.unwrap().0.port()
+            let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            let Ok(l) = std::net::TcpListener::bind(("127.0.0.1", port)) else { return false };
+            let _viewer = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let mut s = SessionUdp::new("1", &l.accept().unwrap().0, true, true, TEST, None, 0);
+            assert_eq!(s.route.unwrap().0.port(), port);
+            offered(&mut s) == port
         });
         assert!(same, "the TCP port");
 
