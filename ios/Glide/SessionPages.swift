@@ -131,13 +131,22 @@ struct StatusPage: View {
     @ViewBuilder private var action: some View {
         switch words.action {
         case .tryNow, .tryAgain:
+            let title = words.action == .tryNow ? "Try now" : "Try again"
             Button { model.link.reconnect() } label: {
-                // Its width stays while it tries.
-                Text(words.action == .tryNow ? "Try now" : "Try again").opacity(isBusy ? 0 : 1).overlay { if isBusy { ProgressView().tint(.white) } }
+                // While it tries there is nothing to tap, and it says so. Its width stays.
+                ZStack {
+                    Text(title).opacity(isBusy ? 0 : 1)
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text("Trying…")
+                    }
+                    .opacity(isBusy ? 1 : 0)
+                }
             }
-            .buttonStyle(PillButton()).allowsHitTesting(!isBusy).keyboardShortcut(.defaultAction)
+            .buttonStyle(PillButton(isBlue: !isBusy)).allowsHitTesting(!isBusy).keyboardShortcut(.defaultAction)
+            .accessibilityLabel(title)
+            .accessibilityValue(isBusy ? "Trying to connect" : "")
             .accessibilityIdentifier("try-now")
-            .accessibilityValue(isBusy ? "Trying" : "")
         case .allowInSettings:
             if let url = URL(string: UIApplication.openSettingsURLString) { Button("Open Settings") { UIApplication.shared.open(url) }.buttonStyle(PillButton()) }
         case .pairAgain: Button("Pair again…") { asksToPairAgain = true }.buttonStyle(PillButton(isBlue: false))

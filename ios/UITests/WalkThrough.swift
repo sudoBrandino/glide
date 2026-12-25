@@ -371,6 +371,24 @@ final class WalkThrough: XCTestCase {
             XCTAssertFalse(app.buttons["Details of 127.0.0.1"].exists)
         }
 
+        // Five computers, light and dark.
+        step("many computers") {
+            for port in 10...13 {
+                try tap(app.buttons["Add a Computer"], "Add a Computer")
+                guard address.waitForExistence(timeout: 10) else { throw Missing(what: "the sheet") }
+                address.tap()
+                address.typeText("127.0.0.1:\(port)")
+                try tap(app.navigationBars.buttons["Connect"], "Connect")
+                try tap(app.buttons["Back to Computers"], "Back to Computers", within: 15)
+                pause(1)
+            }
+            shot("list-five")
+            appearance("dark")
+            pause(1)
+            shot("list-five-dark")
+            audit("list in the dark")
+        }
+
         // A Linux desktop that asks somebody there first, and takes only keys (ASKS: a mock host like that).
         step("asks there") {
             guard let asks = Self.env["ASKS"] else { return }
