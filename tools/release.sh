@@ -528,10 +528,10 @@ cmd_notes() {
     fi
     echo "To install by hand, follow the [install guide]($blob/docs/INSTALL.md):"
     if [[ $notarized == 1 ]]; then
-      echo "a Mac that may be controlled needs the Screen Recording and Accessibility permissions."
+      echo "a Mac that may be controlled needs two permissions; Glide asks for them and shows where."
     else
       echo "the Mac app is not notarized, so macOS blocks it until you clear the quarantine flag, and"
-      echo "a Mac that may be controlled needs the Screen Recording and Accessibility permissions."
+      echo "a Mac that may be controlled needs two permissions; Glide asks for them and shows where."
     fi
     echo
     echo "## Code signing policy"

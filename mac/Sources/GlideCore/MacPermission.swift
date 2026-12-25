@@ -1,0 +1,125 @@
+import Foundation
+
+/// The two permissions a Mac needs before it can be controlled, as its version of macOS names and grants them. Apple has
+/// renamed the one for the mouse and keyboard twice, and since 27.3 it isn't a switch in a list any more, but several
+/// confirmations (https://support.apple.com/en-us/149699). Its lists don't take a dragged app since macOS 27 either.
+public struct MacPermission: Equatable, Sendable {
+    /// One click there: the button, and the words around it.
+    public struct Step: Equatable, Sendable {
+        public let before: String, button: String, after: String
+        init(_ before: String, _ button: String, _ after: String = "") { (self.before, self.button, self.after) = (before, button, after) }
+        public var text: String { "\(before) \(button)\(after)" }
+    }
+
+    /// The page in System Settings → Privacy & Security.
+    public let name: String
+    /// What to do on that page. Empty: Glide's icon can be dragged into the list.
+    public let steps: [Step]
+    public let title: String
+    /// For a row with a button that leads there.
+    public let why: String
+    /// Below the steps.
+    public var note: String?
+
+    public var path: String { "System Settings → Privacy & Security → \(name)" }
+
+    /// Since 27.3 the permission can be limited to some apps. macOS then says that Glide is trusted, although the mouse
+    /// and keyboard do nothing in all the others.
+    public enum Access: Sendable { case missing, someApps, all }
+    var perApp = false
+
+    /// Follows `Access`. One refusal can be an accident, and nobody should lose a good permission over it: it counts when
+    /// there is another at least a second later.
+    public struct Watch: Sendable {
+        let perApp: Bool
+        private var last: Access?
+        private var since: Double?
+
+        public init(_ permission: MacPermission) { perApp = permission.perApp }
+
+        /// Refused once: ask again in a second to be sure.
+        public var unsure: Bool { since != nil && last != .someApps }
+
+        /// `refused`: whether an app that nobody chose refuses to answer; asked only when that can happen.
+        public mutating func now(trusted: Bool, at t: Double, refused: () -> Bool) -> Access {
+            guard trusted, perApp, refused() else {
+                since = nil
+                last = trusted ? .all : .missing
+                return trusted ? .all : .missing
+            }
+            let first = since ?? t
+            since = first
+            if t - first >= 1 { last = .someApps }
+            return last ?? .all
+        }
+    }
+
+    /// What `tccutil reset` clears, so that macOS asks from the beginning. It keeps chosen apps as a permission of their own.
+    public var resets: [String] { ["Accessibility"] + (perApp ? ["AccessibilityPerTarget"] : []) }
+
+    /// Shown instead when it was allowed for some apps only.
+    public static let someApps = MacPermission(
+        name: control.name, steps: [], title: "Glide may only use some apps",
+        why: "Glide may only use the apps that were chosen, so the other computer's mouse and keyboard do nothing in the others. "
+            + "Click Allow… and then Override System Protections, not Choose Apps.",
+        note: "The mouse and keyboard would do nothing in all the others. Click Done there, start again, and click Override System Protections instead of Choose Apps.")
+
+    static let allow = "Allow Glide"
+    static let switchOn = Step("Switch on", "Glide", ", and enter your Mac password if macOS asks")
+
+    /// To use the mouse and keyboard.
+    public static func control(on v: OperatingSystemVersion) -> MacPermission {
+        let why = "Needed for the other computer's mouse and keyboard. "
+        switch (v.majorVersion, v.minorVersion) {
+        case (..<27, _):
+            return .init(name: "Accessibility", steps: [], title: "Glide not in the list?", why: why + "Switch on Glide in the list that opens, or drag it in if it isn't listed.")
+        case (27, ..<3):
+            return .init(name: "Device Control and Data Access", steps: [switchOn], title: allow, why: why + "Switch on Glide in the list that opens.",
+                         note: "Not in the list? Click + below it and choose Glide in Applications.")
+        default:
+            let name = "System & App Protection Override"
+            return .init(name: name, steps: [
+                Step("Click", "+", " below the list and choose Glide"),
+                // The blue button beside it is for chosen apps only; the mouse and keyboard are for all of them.
+                Step("Click", "Override System Protections", ", not Choose Apps"),
+                Step("Click", "OK", " five times; scroll down for the last ones"),
+                Step("Click", "Allow \(name)"),
+                Step("Enter your Mac password and click", "Modify Settings"),
+            ], title: allow, why: why + "It takes a few clicks. Glide shows them beside System Settings.",
+               // A promise: docs/INSTALL.md 2.3 lists every use. Whoever adds one changes both.
+               note: "macOS lists everything an app could do with this. Glide only uses it for the mouse and keyboard, yours and the other computer's.",
+               perApp: true)
+        }
+    }
+
+    public static func screen(on v: OperatingSystemVersion) -> MacPermission {
+        let name = "Screen Recording", why = "Needed to show this Mac's screen on the other computer. Switch on Glide in the list that opens"
+        if v.majorVersion < 27 { return .init(name: name, steps: [], title: "Glide not in the list?", why: why + ", or drag it in if it isn't listed.") }
+        return .init(name: name, steps: [switchOn, Step("Click", "Quit & Reopen")], title: allow, why: why + ".",
+                     note: "Not in the first list? Click + below it and choose Glide in Applications.")
+    }
+
+    public static let control = control(on: ProcessInfo.processInfo.operatingSystemVersion)
+    public static let screen = screen(on: ProcessInfo.processInfo.operatingSystemVersion)
+}
+
+/// Where a small panel goes that helps with another app's window: beside it, and never over the sheet in front, whose
+/// buttons somebody has to click.
+public enum HelperPlace {
+    /// `windows`: the other app's, front to back. Everything in Cocoa's coordinates (y goes up).
+    public static func origin(_ size: CGSize, windows: [CGRect], visible: CGRect, gap: CGFloat = 8) -> CGPoint {
+        guard let front = windows.first else { return visible.origin }
+        let room = visible.insetBy(dx: gap, dy: gap)
+        func inside(_ p: CGPoint) -> CGPoint {
+            CGPoint(x: max(min(p.x, room.maxX - size.width), room.minX).rounded(), y: max(min(p.y, room.maxY - size.height), room.minY).rounded())
+        }
+        // Around all of them, else around the one in front.
+        for w in [windows.dropFirst().reduce(front) { $0.union($1) }, front] {
+            if w.minY - gap - size.height >= visible.minY { return inside(CGPoint(x: w.midX - size.width / 2, y: w.minY - gap - size.height)) }
+            if w.maxX + gap + size.width <= visible.maxX { return inside(CGPoint(x: w.maxX + gap, y: w.minY)) }
+            if w.minX - gap - size.width >= visible.minX { return inside(CGPoint(x: w.minX - gap - size.width, y: w.minY)) }
+        }
+        // No room: the corner that hides less of it.
+        return inside(CGPoint(x: visible.maxX - front.maxX >= front.minX - visible.minX ? room.maxX : room.minX, y: room.minY))
+    }
+}

@@ -231,6 +231,7 @@ main() {
     for id in $BUNDLE_IDS; do
       tccutil reset ScreenCapture "$id" >/dev/null 2>&1 || true
       tccutil reset Accessibility "$id" >/dev/null 2>&1 || true
+      tccutil reset AccessibilityPerTarget "$id" >/dev/null 2>&1 || true
     done
     say "reset the Screen Recording and Accessibility grants"
   fi

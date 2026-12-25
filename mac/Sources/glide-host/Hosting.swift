@@ -252,12 +252,13 @@ final class Hosting {
             log("Screen Recording permission missing — requesting (grant it in System Settings, then restart Glide)")
             CGRequestScreenCaptureAccess()
         }
-        if !AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) {
-            log("Accessibility permission missing — remote input will not work until granted")
+        _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+        if !ControlAccess.all {
+            log("\(MacPermission.control.name) permission missing — remote input will not work until granted")
         }
     }
 
-    static var permissionsMissing: Bool { !CGPreflightScreenCaptureAccess() || !AXIsProcessTrusted() }
+    static var permissionsMissing: Bool { !CGPreflightScreenCaptureAccess() || !ControlAccess.all }
 
     // MARK: Start / stop
 

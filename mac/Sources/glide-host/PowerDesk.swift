@@ -168,7 +168,7 @@ struct MacPowerDesk: PowerDesk {
 
     /// The black windows and the event tap need what a session needs anyway.
     var privacy: PrivacyFeatures {
-        guard AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else { return [] }
+        guard ControlAccess.all, CGPreflightScreenCaptureAccess() else { return [] }
         let black: PrivacyFeatures = [.available, .ignoresLocal]
         return black.union(LockNow.protection)
     }
@@ -244,7 +244,7 @@ enum LockNow {
 
     /// Its shortcut, Control-Command-Q.
     private static func shortcut() -> Bool {
-        guard AXIsProcessTrusted(), let down = CGEvent(keyboardEventSource: nil, virtualKey: 12, keyDown: true),
+        guard ControlAccess.all, let down = CGEvent(keyboardEventSource: nil, virtualKey: 12, keyDown: true),
               let up = CGEvent(keyboardEventSource: nil, virtualKey: 12, keyDown: false) else { return false }
         for e in [down, up] {
             e.flags = [.maskControl, .maskCommand]

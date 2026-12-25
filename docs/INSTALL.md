@@ -91,9 +91,11 @@ window lists your computers.
    Settings… → This Computer** and turn on **Allow this computer to be controlled**. Glide then
    starts at login, keeps running in the menu bar when its windows are closed, and asks for:
    - **Screen Recording → Allow…**, switch on Glide, then **Restart Glide** when it offers it.
-   - **Accessibility → Allow…**, switch on Glide.
+   - **Accessibility → Allow…**, switch on Glide. On macOS 27 this has another name, and more steps from 27.3 on:
+     Glide shows them beside System Settings (see [2.3](#23-grant-screen-recording-and-accessibility)).
    - If Glide isn't in the list that opens, a small panel next to System Settings shows its
-     icon: drag the icon into the list, then switch Glide on.
+     icon: drag the icon into the list, then switch Glide on. (macOS 27 doesn't take a dragged app: there the panel
+     shows how to add it with **+**.)
    - The same page shows this Mac's addresses for the viewer. If your network only lets the Mac
      reach the PC, enter the PC's address in **Settings → Advanced**.
    - **Pair New Viewer…**, then connect from the PC: both screens show the same code; confirm on
@@ -276,9 +278,33 @@ keyboard and mouse. Both must be granted to *Glide* itself, not to Terminal.
 The host started by the LaunchAgent (section 2.2) asks for both the first time it runs: answer
 the system prompts, then turn **Glide** on in **System Settings → Privacy & Security →
 Screen Recording** and **→ Accessibility**. If it isn't listed, drag Glide's icon from the
-panel Glide shows next to System Settings into the list, or add it with the **+**
+panel Glide shows next to System Settings into the list (up to macOS 26), or add it with the **+**
 button (choose `Glide.app` in Applications). **Settings → This Computer** shows both
 permissions, with an **Allow…** button for each that is missing.
+
+**On macOS 27** the page **Accessibility** has another name. In 27.0 to 27.2 it is **Device Control and Data Access**, with the
+same switch. From 27.3 on it is **System & App Protection Override**, and Glide doesn't belong under **Accessibility**,
+which is still there for assistive apps:
+
+1. Click **+** below the list and choose Glide, under **Recently Requested** or with **Choose App…** in Applications.
+2. Click **Override System Protections**. **Choose Apps** isn't enough: the other computer's mouse and keyboard are for
+   everything on this Mac. If you clicked it, Glide says so: click **Allow…** there again (or **−** below the list) and begin again.
+3. Click **OK** for each of the five points (scroll down for the last ones), then **Allow System & App Protection Override**.
+4. Enter your Mac password and click **Modify Settings**.
+
+macOS lists everything an app could do with this permission. Glide uses it for the mouse and keyboard, on every version
+of macOS:
+
+- to move the mouse and pen, click and type on this Mac for the other computer; **Lock** can press this Mac's own
+  shortcut for it
+- to hold back this Mac's own mouse and keyboard while its screen is hidden in a session
+- to send shortcuts like ⌘Tab to the other computer while you control it in Glide's window
+
+It doesn't read what is in other apps' windows with it. From 27.3 on Glide asks the Dock what kind of element it is, and
+nothing else, to notice when only some apps were allowed.
+
+What you
+allowed before an update of macOS stays allowed. While Glide uses it, macOS shows that in the menu bar.
 
 To bring the prompts back later, launch the app through Launch Services so macOS attributes the
 request to Glide:
@@ -295,8 +321,8 @@ Glide** (the LaunchAgent starts it again).
 
 ### 2.4 Mac firewall
 
-If the macOS firewall is on (System Settings → Network → Firewall), macOS asks whether *Glide
-Host* may accept incoming connections: the host listens on port 7420 even when it also dials the
+If the macOS firewall is on (System Settings → Network → Firewall), macOS asks whether *Glide*
+may accept incoming connections: the host listens on port 7420 even when it also dials the
 PC. Allow it if the PC should be able to connect to the Mac. Only with `"listen": false` (see
 [4.2](#42-choose-who-connects)) does nothing listen on the Mac, and then no rule is needed.
 
@@ -504,7 +530,7 @@ as a file); add `--force` (Mac) or `-Force` (PC) to update anyway and end the se
    `io.github.sudobrandino.glide.host.plist`: `install.sh` moves it to the new label for you.
 2. A release signed ad hoc counts as a new app for macOS, which may ignore the old permissions
    (Developer ID and "Glide Release Signing" builds keep them). If capture or input stops working, remove *Glide* from **Screen
-   Recording** and **Accessibility** in System Settings (the **−** button), then repeat
+   Recording** and **Accessibility** (macOS 27: [another name](#23-grant-screen-recording-and-accessibility)) in System Settings (the **−** button), then repeat
    [2.3](#23-grant-screen-recording-and-accessibility).
 3. PC: quit Glide (tray → **Quit Glide**) and replace `Glide.exe` (and the two forwarders) at
    the same path, so firewall rules and the sign-in entry keep applying. Coming from 0.7, see
@@ -527,6 +553,7 @@ rm -rf ~/Applications/Glide.app ~/Applications/Glide\ Host.app
 rm -rf ~/Library/Application\ Support/Glide ~/Library/Logs/glide-host.log ~/Library/Logs/glide-host.log.1
 tccutil reset ScreenCapture dev.brandino.glide.host
 tccutil reset Accessibility dev.brandino.glide.host
+tccutil reset AccessibilityPerTarget dev.brandino.glide.host   # macOS 27.3 and later
 defaults delete dev.brandino.glide.host   # says that there is nothing, on most Macs
 ```
 

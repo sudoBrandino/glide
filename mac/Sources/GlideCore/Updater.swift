@@ -597,7 +597,7 @@ public struct UpdateStanding: Codable, Equatable, Sendable {
         if b.login && !login { return "it no longer opens at login" }
         if paired < b.paired { return "paired computers are missing" }
         if b.screenRecording && !screenRecording { return "macOS took back the Screen Recording permission" }
-        if b.accessibility && !accessibility { return "macOS took back the Accessibility permission" }
+        if b.accessibility && !accessibility { return "macOS took back the \(MacPermission.control.name) permission" }
         if b.port != 0 {
             if port == 0 { return "it doesn’t listen for other computers" }
             if !b.key.isEmpty && key != b.key { return "this computer’s key changed" }

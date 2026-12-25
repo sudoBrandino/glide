@@ -262,7 +262,7 @@ final class AppUpdates: UpdateSystem, @unchecked Sendable {
         s.paired = ((try? ConfigFile.read(HostConfig.self, from: HostConfig.url)) ?? nil)?.pairedViewers?.count ?? 0
         s.login = [.on, .onViaScript, .managed].contains(Instance.loginItem)
         s.screenRecording = CGPreflightScreenCaptureAccess()
-        s.accessibility = AXIsProcessTrusted()
+        s.accessibility = AXIsProcessTrusted()  // what macOS could take back; not `ControlAccess`, which older versions don't have
         return s
     }
 

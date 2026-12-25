@@ -1,9 +1,12 @@
 import AppKit
+import GlideCore
+import SwiftUI
 
-/// A small floating panel that sits under System Settings while it shows a privacy list (Screen
-/// Recording, Accessibility), with Glide Host's icon to drag into the list. macOS doesn't always
+/// A small floating panel that sits beside System Settings while it shows a privacy list (Screen
+/// Recording, Accessibility), with Glide's icon to drag into the list. macOS doesn't always
 /// list an app that asked (an earlier grant was reset, or the request came from another copy);
 /// dropping the app on the list adds it, like the list's + button, without a file dialog.
+/// On macOS 27 the lists don't take it: there the panel shows what to click (`MacPermission.steps`).
 ///
 /// The panel follows the System Settings window, and closes when the permission is granted, when
 /// System Settings closes or quits, or with its close button.
@@ -12,20 +15,29 @@ final class PermissionDragHelper {
 
     private var panel: NSPanel?
     private var timer: Timer?
-    private var isGranted: () -> Bool = { false }
+    private var access: () -> MacPermission.Access = { .missing }
+    private var again: () -> Void = {}
+    private var wasMissing = false
     /// System Settings may take a moment to open its window; give up if it never shows.
     private var waitUntil = Date.distantPast
     private var sawWindow = false
+    /// Where the panel was put. Somewhere else: it was dragged away, and stays there.
+    private var placed: NSPoint?
 
     static let settingsBundleID = "com.apple.systempreferences"
 
-    /// Shows the helper for `permission` ("Screen Recording") until `granted()` is true.
-    func show(permission: String, granted: @escaping () -> Bool) {
+    /// Shows the helper for `permission` until `access()` is `.all`. Allowed for some apps only, it says so, and its button
+    /// calls `again`.
+    func show(_ permission: MacPermission, again: @escaping () -> Void = {}, access: @escaping () -> MacPermission.Access) {
         close()
-        isGranted = granted
+        (self.access, self.again, wasMissing) = (access, again, false)
+        open(permission.steps.isEmpty ? dragPanel(permission) : stepsPanel(permission))
+    }
+
+    private func open(_ p: NSPanel) {
         waitUntil = Date().addingTimeInterval(10)
         sawWindow = false
-        let p = makePanel(permission: permission)
+        placed = nil
         panel = p
         position()
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
@@ -37,67 +49,72 @@ final class PermissionDragHelper {
     }
 
     private func tick() {
-        if isGranted() { close(); return }
+        switch access() {
+        case .all: close(); return
+        case .missing: wasMissing = true
+        case .someApps where wasMissing:  // not what is still there from before
+            close()
+            wasMissing = false
+            open(stepsPanel(MacPermission.someApps, button: "Start Again"))
+            return
+        case .someApps: break
+        }
         position()
     }
 
-    /// Puts the panel just under the System Settings window, centred; else beside it (right, then
-    /// left), level with its bottom; else inside its bottom edge. Hidden while the window isn't
-    /// on screen.
+    /// Puts the panel beside the System Settings window and the sheet in front of it. Hidden while the window isn't on
+    /// screen.
     private func position() {
         guard let panel else { return }
-        guard let w = Self.settingsWindowFrame() else {
+        let windows = Self.settingsWindows()
+        guard let front = windows.first else {
             panel.orderOut(nil)
             if sawWindow || Date() > waitUntil { close() }  // closed or quit, or never opened
             return
         }
         sawWindow = true
-        let size = panel.frame.size
-        let screen = NSScreen.screens.first(where: { $0.frame.intersects(w) }) ?? NSScreen.main
-        let visible = screen?.visibleFrame ?? w
-        let gap: CGFloat = 8
-        var origin: NSPoint
-        if w.minY - size.height - gap >= visible.minY {
-            origin = NSPoint(x: w.midX - size.width / 2, y: w.minY - size.height - gap)
-        } else if w.maxX + gap + size.width <= visible.maxX {
-            origin = NSPoint(x: w.maxX + gap, y: w.minY)
-        } else if w.minX - gap - size.width >= visible.minX {
-            origin = NSPoint(x: w.minX - gap - size.width, y: w.minY)
-        } else {
-            origin = NSPoint(x: w.midX - size.width / 2, y: w.minY + 16)
+        if placed == nil || panel.frame.origin == placed {
+            let screen = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: front.midX, y: front.midY)) }) ?? NSScreen.main
+            let origin = HelperPlace.origin(panel.frame.size, windows: windows, visible: screen?.visibleFrame ?? front)
+            if panel.frame.origin != origin { panel.setFrameOrigin(origin) }
+            placed = panel.frame.origin
         }
-        origin.x = min(max(origin.x, visible.minX + gap), visible.maxX - size.width - gap)
-        origin.y = min(max(origin.y, visible.minY + gap), visible.maxY - size.height - gap)
-        if panel.frame.origin != origin { panel.setFrameOrigin(origin) }
         if !panel.isVisible { panel.orderFrontRegardless() }
     }
 
-    /// The frontmost normal window of System Settings, in Cocoa screen coordinates (window bounds
-    /// need no Screen Recording permission; titles would).
-    static func settingsWindowFrame() -> NSRect? {
+    /// The windows and sheets of System Settings, front to back, in Cocoa screen coordinates (window bounds need no
+    /// Screen Recording permission; titles would).
+    static func settingsWindows() -> [NSRect] {
         let pids = Set(NSRunningApplication.runningApplications(withBundleIdentifier: settingsBundleID).map(\.processIdentifier))
         guard !pids.isEmpty,
               let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
-        else { return nil }
+        else { return [] }
         let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
-        for info in list {  // front to back
+        return list.compactMap { info in
             guard let pid = info[kCGWindowOwnerPID as String] as? pid_t, pids.contains(pid),
                   (info[kCGWindowLayer as String] as? Int) == 0,
                   let b = info[kCGWindowBounds as String] as? [String: CGFloat],
                   let x = b["X"], let y = b["Y"], let width = b["Width"], let height = b["Height"],
-                  width > 300, height > 200 else { continue }
+                  width > 200, height > 150 else { return nil }
             return NSRect(x: x, y: primaryHeight - y - height, width: width, height: height)
         }
-        return nil
     }
 
-    private func makePanel(permission: String) -> NSPanel {
-        let width: CGFloat = 380, height: CGFloat = 96
+    private func stepsPanel(_ permission: MacPermission, button: String? = nil) -> NSPanel {
+        let view = NSHostingView(rootView: PermissionSteps(permission: permission, button: button, again: { [weak self] in self?.again() }) { [weak self] in self?.close() })
+        let size = view.fittingSize, (p, bg) = makePanel(size.width, size.height)
+        view.frame = bg.bounds
+        bg.addSubview(view)
+        p.isMovableByWindowBackground = true
+        return p
+    }
+
+    private func makePanel(_ width: CGFloat, _ height: CGFloat) -> (NSPanel, NSView) {
         let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         p.level = .floating
         p.isFloatingPanel = true
-        p.hidesOnDeactivate = false  // Glide Host is a background app; System Settings is active
+        p.hidesOnDeactivate = false  // Glide may be a background app; System Settings is active
         p.becomesKeyOnlyIfNeeded = true
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         p.isOpaque = false
@@ -111,19 +128,26 @@ final class PermissionDragHelper {
         bg.wantsLayer = true
         bg.layer?.cornerRadius = 14
         bg.layer?.masksToBounds = true
+        p.contentView = bg
+        return (p, bg)
+    }
+
+    private func dragPanel(_ permission: MacPermission) -> NSPanel {
+        let width: CGFloat = 380, height: CGFloat = 96
+        let (p, bg) = makePanel(width, height)
 
         let app = Bundle.main.bundleURL
         let icon = DragIconView(url: app, icon: NSWorkspace.shared.icon(forFile: app.path))
         icon.frame = NSRect(x: 16, y: (height - 60) / 2, width: 60, height: 60)
-        icon.toolTip = "Drag Glide Host into the \(permission) list"
+        icon.toolTip = "Drag Glide into the \(permission.name) list"
         bg.addSubview(icon)
 
         let textX: CGFloat = 90, textW = width - textX - 34
-        let title = NSTextField(labelWithString: "Glide Host not in the list?")
+        let title = NSTextField(labelWithString: permission.title)
         title.font = .boldSystemFont(ofSize: 13)
         title.frame = NSRect(x: textX, y: height - 16 - 18, width: textW, height: 18)
         bg.addSubview(title)
-        let body = NSTextField(wrappingLabelWithString: "Drag this icon into the \(permission) list, then switch Glide Host on.")
+        let body = NSTextField(wrappingLabelWithString: "Drag this icon into the \(permission.name) list, then switch Glide on.")
         body.font = .systemFont(ofSize: 12)
         body.textColor = .secondaryLabelColor
         body.preferredMaxLayoutWidth = textW
@@ -136,15 +160,53 @@ final class PermissionDragHelper {
         x.contentTintColor = .tertiaryLabelColor
         x.frame = NSRect(x: width - 30, y: height - 30, width: 20, height: 20)
         bg.addSubview(x)
-
-        p.contentView = bg
         return p
     }
 
     @objc private func closeClicked() { close() }
 }
 
-/// Glide Host's icon as a drag source: the drop is the app bundle's file URL, which a privacy
+/// What to click. Narrow, so that it fits beside System Settings on a small screen.
+struct PermissionSteps: View {
+    let permission: MacPermission
+    let button: String?
+    let again: () -> Void
+    let close: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(permission.title).font(.headline)
+                Spacer()
+                Button(action: close) { Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary) }
+                    .buttonStyle(.plain).accessibilityLabel("Close")
+            }
+            ForEach(Array(permission.steps.enumerated()), id: \.offset) { i, step in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("\(i + 1).").monospacedDigit().foregroundStyle(.secondary)
+                    Text(Self.styled(step)).fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityElement(children: .ignore).accessibilityLabel("\(i + 1). \(step.text)")
+            }
+            if let note = permission.note {
+                Text(note).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if let button { Button(button, action: again) }
+        }
+        .padding(14)
+        .frame(width: 250, alignment: .leading)
+    }
+
+    /// The button stands out, and breaks over two lines like the rest.
+    private static func styled(_ step: MacPermission.Step) -> AttributedString {
+        var button = AttributedString("\u{00A0}\(step.button)\u{00A0}")
+        button.font = .body.bold()
+        button.backgroundColor = Color.accentColor.opacity(0.2)
+        return AttributedString(step.before + " ") + button + AttributedString(step.after)
+    }
+}
+
+/// Glide's icon as a drag source: the drop is the app bundle's file URL, which a privacy
 /// list in System Settings accepts.
 private final class DragIconView: NSView, NSDraggingSource {
     let url: URL

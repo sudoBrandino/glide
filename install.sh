@@ -652,6 +652,7 @@ migrate_legacy_agent() {
   rm -f "$f"
   tccutil reset ScreenCapture "$l" >/dev/null 2>&1 || true
   tccutil reset Accessibility "$l" >/dev/null 2>&1 || true
+  tccutil reset AccessibilityPerTarget "$l" >/dev/null 2>&1 || true
   ok "removed LaunchAgent $l (settings and pairings in $(config_dir) stay)"
   info "macOS asks for Screen Recording and Accessibility again, once, for $LABEL."
 }
@@ -725,6 +726,7 @@ install_files() {
   for l in $reset; do
     tccutil reset ScreenCapture "$l" >/dev/null 2>&1 || true
     tccutil reset Accessibility "$l" >/dev/null 2>&1 || true
+    tccutil reset AccessibilityPerTarget "$l" >/dev/null 2>&1 || true
   done
   if agent_loaded "$LABEL"; then AGENT_STOPPED=1; fi
   stop_agent "$LABEL"
@@ -805,7 +807,7 @@ PLIST
 # The app is started through Launch Services (open -a), so macOS attributes permission checks
 # and requests to Glide and not to this terminal.
 
-# perm_status -> "screen-recording=granted|missing accessibility=granted|missing", or nothing
+# perm_status -> "screen-recording=granted|missing accessibility=granted|missing|some-apps", or nothing
 # when this build has no --permission-status (0.2.0): then the request's own output is used.
 perm_status() {
   local f="" line=""
@@ -841,9 +843,18 @@ permissions() {
     if [[ "$status" == *"screen-recording=granted"*"accessibility=granted"* ]]; then
       ok "both granted"; return 0
     fi
+    # Never cleared here: whoever updates may be sitting far away.
+    if [[ "$status" == *"accessibility=some-apps"* ]]; then
+      warn "Glide may only use some apps on this Mac: the mouse and keyboard do nothing in the others."
+      warn "In Glide: Settings → This Computer → Allow…, then Override System Protections, not Choose Apps."
+      if [[ "$status" == *"screen-recording=granted"* ]]; then return 0; fi
+    fi
     if [[ -n "$OLD_VERSION" ]]; then
       if [[ "$status" == *"screen-recording=missing"* ]]; then tccutil reset ScreenCapture "$LABEL" >/dev/null 2>&1 || true; fi
-      if [[ "$status" == *"accessibility=missing"* ]]; then tccutil reset Accessibility "$LABEL" >/dev/null 2>&1 || true; fi
+      if [[ "$status" == *"accessibility=missing"* ]]; then
+        tccutil reset Accessibility "$LABEL" >/dev/null 2>&1 || true
+        tccutil reset AccessibilityPerTarget "$LABEL" >/dev/null 2>&1 || true
+      fi
     fi
   else
     # 0.2.0 has no --permission-status. Its --request-permissions doesn't flush its output, so
@@ -853,6 +864,7 @@ permissions() {
     if [[ -n "$OLD_VERSION" && "$OLD_VERSION" != "$NEW_VERSION" ]]; then
       tccutil reset ScreenCapture "$LABEL" >/dev/null 2>&1 || true
       tccutil reset Accessibility "$LABEL" >/dev/null 2>&1 || true
+      tccutil reset AccessibilityPerTarget "$LABEL" >/dev/null 2>&1 || true
     fi
     perm_request
     for i in $(seq 1 15); do kill -0 "$PERM_PID" 2>/dev/null || break; sleep 0.2; done
@@ -862,7 +874,8 @@ permissions() {
   fi
   [[ -n "$PERM_PID" ]] || perm_request
   info "macOS asks now. In each dialog choose ${B}Open System Settings${N}, then switch on"
-  info "${B}Glide${N} under Privacy & Security → Screen Recording, and → Accessibility."
+  info "${B}Glide${N} under Privacy & Security → Screen Recording, and → Accessibility"
+  info "(macOS 27.3 and later: System & App Protection Override → ${B}+${N} → Glide → ${B}Override System Protections${N})."
   info "If macOS offers to quit and reopen Glide, choose ${B}Later${N}: the installer restarts it."
   info "${D}Waiting for both. Press Enter to skip.${N}"
   i=0
@@ -1128,6 +1141,7 @@ uninstall() {
     for l in $LEGACY_LABELS; do
       tccutil reset ScreenCapture "$l" >/dev/null 2>&1 || true
       tccutil reset Accessibility "$l" >/dev/null 2>&1 || true
+      tccutil reset AccessibilityPerTarget "$l" >/dev/null 2>&1 || true
     done
   fi
   step "Uninstalling Glide"
@@ -1173,6 +1187,7 @@ uninstall() {
     if [[ $OPT_PURGE == 1 ]]; then
       tccutil reset ScreenCapture "$l" >/dev/null 2>&1 || true
       tccutil reset Accessibility "$l" >/dev/null 2>&1 || true
+      tccutil reset AccessibilityPerTarget "$l" >/dev/null 2>&1 || true
       defaults delete "$l" WithdrawnUpdateKeys >/dev/null 2>&1 || true
     fi
   done
