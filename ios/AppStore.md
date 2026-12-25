@@ -49,10 +49,15 @@ app from getglide.dev on a Mac, allow it to be controlled in Glide → Settings 
 Pair New Viewer…, and add the address shown there. A video of pairing and a session helps, because
 the review may have no second computer at hand.
 
-## Open before the first upload
+## Encryption
 
-- **Encryption:** Glide encrypts with published standard algorithms (X25519, ChaCha20-Poly1305, SHA-256
-  through CryptoKit). Whoever uploads has to answer Apple's export questions; `ITSAppUsesNonExemptEncryption` is
-  therefore not set in Info.plist.
+The answer to Apple's export question is "none of these algorithms", and `ITSAppUsesNonExemptEncryption` in Info.plist is
+NO, so that Apple doesn't ask with every build. The reason: everything is encrypted with what the system brings
+(CryptoKit: X25519, ChaCha20-Poly1305, SHA-256), put together by the published Noise protocol, and the source is public.
+If the app ever gets encryption from anywhere else, the seller has to answer again. Look at the French rules before
+the app is offered in the App Store in France.
+
+## Open before the App Store
+
 - **Bundle identifier:** `dev.getglide.ios`. After the first upload it can't be changed.
 - **Screenshots** in the sizes Apple asks for; the walk (`UITests`) takes them at full size.
