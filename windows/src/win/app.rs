@@ -3384,7 +3384,7 @@ fn forget_host(hwnd: HWND) {
         toast("Not paired");
         return;
     };
-    let about = format!("{target}\n\nThis PC stops trusting its key. To connect again you pair again: allow pairing on that computer (on a Mac: Glide → Pair New Viewer…), then compare the code on both screens.\n\nAlso remove this PC there (on a Mac: Glide → Paired Viewers) if you are retiring it.");
+    let about = format!("{target}\n\nThis PC stops trusting its key, at every address that computer was reached at. To connect again you pair again: allow pairing on that computer (on a Mac: Glide → Pair New Viewer…), then compare the code on both screens.\n\nAlso remove this PC there (on a Mac: Glide → Paired Viewers) if you are retiring it.");
     if !prompt::confirm(Some(hwnd), Mark::Attention, &format!("Forget “{name}”?"), &about, ("Forget", Kind::Danger), "Cancel") {
         return;
     }
@@ -4059,10 +4059,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             refresh_bar_labels();
             let host = ui().shared.host_name.lock().unwrap().clone();
             let paired = ui().shared.just_paired.lock().unwrap().take();
+            let known = ui().shared.just_known.lock().unwrap().take();
             match (paired, ui().shared.just_pinned.lock().unwrap().take()) {
                 (Some(fp), _) => toast(format!("Paired with {host} (key {fp}) — connected")),
                 (None, Some(note)) => toast(format!("Connected to {host} · {note}")),
-                (None, None) => toast(format!("Connected to {host}")),
+                (None, None) => toast(known.unwrap_or_else(|| format!("Connected to {host}"))),
             }
             LRESULT(0)
         }
@@ -4171,6 +4172,7 @@ fn run_managed(ms: crate::cloud::viewer::ManagedSession, s: &Session) -> bool {
         name: hello_name(&connector.hello),
         target: crate::cloud::relay_target(&session_id),
         pinned: Some(host_key),
+        known: Default::default(),
         request_pairing: false,
         pairing: s.platform.pairing(),
         inbound_pairing: Arc::new(|| false),

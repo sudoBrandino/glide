@@ -231,7 +231,7 @@ final class FilesLink {
         let now = attempt, name = label
         attach(w.channel, now)
         after(5, now) { $0.failed(now, "\(name) doesn't answer", other: false) }
-        net.async { w.finish { [weak self] r in DispatchQueue.main.async { self?.shaken(now, r) } } }
+        net.async { [weak self] in w.finish { r in DispatchQueue.main.async { self?.shaken(now, r) } } }
     }
 
     /// The usual way didn't work. True while a direct one still may; `report` says why if that fails, too.

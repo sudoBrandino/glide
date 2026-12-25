@@ -795,12 +795,12 @@ impl Store {
         });
     }
 
-    /// Unpair: forget the host key pinned for `target`. Returns the removed pin. Err when the
+    /// Unpair: forget the computer pinned for `target`, at every address (`pins`). Returns the removed pin. Err when the
     /// removal couldn't be saved: this process no longer trusts the key, but the file still
     /// does, so a later viewer would (callers must say so instead of reporting success).
     pub fn forget_host(&mut self, target: &str) -> io::Result<Option<PinnedHost>> {
         let mut had = None;
-        self.try_update(|c| had = c.pinned_hosts.remove(target))?;
+        self.try_update(|c| had = c.forget(target))?;
         Ok(had)
     }
 
@@ -818,6 +818,7 @@ impl Store {
         let before = self.unsaved.take().unwrap_or_else(|| self.config.clone());
         f(&mut self.config);
         let c = &mut self.config;
+        c.settle();
         c.wake.retain(|target, _| c.pinned_hosts.contains_key(target));
         if self.config == before && !pending {
             return Ok(());
@@ -877,6 +878,8 @@ fn merge_config(before: &Config, after: &Config, disk: &Config) -> io::Result<Co
             }
         }
     }
+    let kept = after.paired_keys();
+    let forgotten: Vec<_> = before.paired_keys().into_iter().filter(|k| !kept.contains(k)).collect();
     let mut before = object(before);
     let mut after = object(after);
     let mut disk = object(disk);
@@ -894,7 +897,12 @@ fn merge_config(before: &Config, after: &Config, disk: &Config) -> io::Result<Co
         disk.insert("wake".into(), Value::Object(current));
     }
     merge(&before, &after, &mut disk);
-    Ok(serde_json::from_value(Value::Object(disk))?)
+    let mut merged: Config = serde_json::from_value(Value::Object(disk))?;
+    // A computer forgotten here is forgotten at the addresses, too, that another process has added meanwhile.
+    for key in forgotten {
+        merged.forget_key(&key);
+    }
+    Ok(merged)
 }
 
 // ------------------------------------------------------------------ connection target
@@ -1305,6 +1313,22 @@ mod tests {
         st.update(|c| c.hud = true);
         assert!(st.config.hud && st.path().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Forgotten in one process, it is forgotten at an address that another one has just added, too.
+    #[test]
+    fn a_forgotten_computer_doesnt_come_back_from_another_process() {
+        let dir = crate::cloud::store::temp_dir("store-forget");
+        let mut one = Store::open(Some(dir.clone())).0;
+        one.pin_host("a:7420", &[7; 32], "Studio").unwrap();
+        one.pin_host("other:7420", &[8; 32], "Other").unwrap();
+        let mut two = Store::open(Some(dir.clone())).0;
+        two.update(|c| _ = c.recognize("b:7420", &[7; 32], Some(7421)));
+        assert!(one.forget_host("a:7420").unwrap().is_some());
+        let left = |s: &Store| s.config.pinned_hosts.keys().cloned().collect::<Vec<_>>();
+        assert_eq!(left(&Store::open(Some(dir.clone())).0), ["other:7420"]);
+        assert_eq!(left(&one), ["other:7420"]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// What wakes a computer is kept with its pairing, goes with it, and two processes don't lose each

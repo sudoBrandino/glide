@@ -558,6 +558,8 @@ pub struct Auth {
     pub target: String,
     /// The host key pinned for this target, if paired.
     pub pinned: Option<[u8; 32]>,
+    /// Every key pinned by this viewer: one of them needs no new pairing at another address (`pins`).
+    pub known: std::collections::HashSet<[u8; 32]>,
     /// Ask to pair even though a key is pinned (the host said it no longer knows this viewer).
     /// The host key must still equal the pin.
     pub request_pairing: bool,
@@ -565,12 +567,6 @@ pub struct Auth {
     /// Whether a connection the Mac made to this PC may pair a new host key right now (this PC's
     /// inbound pairing window, see `pairing_gate`). Asked only when it matters.
     pub inbound_pairing: Arc<dyn Fn() -> bool + Send + Sync>,
-}
-
-impl Auth {
-    fn wants_pairing(&self) -> bool {
-        self.pinned.is_none() || self.request_pairing
-    }
 }
 
 /// For two attempts to reach the same host at once: from where the host has proven its key, one goes on
@@ -617,11 +613,15 @@ pub struct Connection {
     pub host_key: [u8; 32],
     /// This connection completed a pairing: the caller pins `host_key` for the target.
     pub paired: bool,
+    /// No key was pinned for the target, but this one is for another address: the caller pins it here too (`pins`).
+    pub known: bool,
     udp_video: bool,
     reader: Option<(BufReader<TcpStream>, Opener)>,
     stop: Arc<StopFlag>,
     /// It came through a meeting point (docs/AWAY_PROTOCOL.md): the other end of `stream`.
     away: Option<Arc<crate::away::Carrier>>,
+    /// It took a direct way (`direct_way`), from this address.
+    direct: Option<std::net::Ipv4Addr>,
     /// Managed session: which host records are accepted (`cloud::perms`); None = all.
     inbound_filter: Option<crate::cloud::perms::PlainFilter>,
 }
@@ -1173,14 +1173,15 @@ impl Connection {
         let preauth = Instant::now() + read_timeout.min(HANDSHAKE_TIMEOUT).max(Duration::from_millis(50));
         let mut hs = ViewerHandshake::new(auth.identity.secret(), &auth.name, None, None);
         let (host_key, info) = read_host_key(&mut stream, &mut hs, preauth)?;
-        if let Some(pinned) = auth.pinned {
-            if pinned != host_key {
-                // Abort before msg3: an impostor learns nothing about this viewer.
-                let _ = stream.shutdown(Shutdown::Both);
-                return Err(ConnectError::HostKeyChanged { pinned, presented: host_key });
-            }
+        // Who may call this computer isn't about an address: only the pin counts there.
+        let known = if inbound.is_none() { &auth.known } else { &Default::default() };
+        let verdict = crate::pins::judge(&host_key, auth.pinned.as_ref(), known, auth.request_pairing);
+        if let (crate::pins::Verdict::Refused, Some(pinned)) = (verdict, auth.pinned) {
+            // Abort before msg3: an impostor learns nothing about this viewer.
+            let _ = stream.shutdown(Shutdown::Both);
+            return Err(ConnectError::HostKeyChanged { pinned, presented: host_key });
         }
-        let pairing = auth.wants_pairing();
+        let pairing = verdict == crate::pins::Verdict::Pair;
         if let Err(e) = pairing_gate(pairing, auth.pinned.is_some(), info.pairing_open(), inbound, &*auth.inbound_pairing) {
             // Before msg3: no pair request, and this viewer's identity isn't revealed.
             let _ = stream.shutdown(Shutdown::Both);
@@ -1315,10 +1316,12 @@ impl Connection {
             clock: Arc::new(Mutex::new(ClockSync::default())),
             host_key,
             paired: pairing,
+            known: verdict == crate::pins::Verdict::Known,
             udp_video: matches!(hello, ClientMsg::ClientHello { codec_caps, .. } if codec_caps & crate::protocol::CAP_UDP_VIDEO != 0),
             reader: Some((reader, opener)),
             stop: StopFlag::new(),
             away: None,
+            direct: None,
             inbound_filter: None,
         })
     }
@@ -1334,12 +1337,23 @@ impl Connection {
             clock: Arc::new(Mutex::new(ClockSync::default())),
             host_key: [0; 32],
             paired: false,
+            known: false,
             udp_video: true,
             reader: Some((reader, opener)),
             stop: StopFlag::new(),
             away: None,
+            direct: None,
             inbound_filter: None,
         }
+    }
+
+    /// It took this direct way: its video does, too. Call before `spawn_receiver`.
+    pub fn came_directly(&mut self, w: crate::direct_way::Way) {
+        self.direct = Some(w.from);
+    }
+
+    pub fn direct(&self) -> bool {
+        self.direct.is_some()
     }
 
     /// Its stream was the end of this tunnel. Call before `spawn_receiver`.
@@ -1371,7 +1385,7 @@ impl Connection {
         let sender = self.sender.clone();
         let inbound = self.inbound_filter.clone();
         let can_offer = self.udp_video;
-        let away = self.away.clone();
+        let (away, direct) = (self.away.clone(), self.direct);
         let handler = Arc::new(Mutex::new(handler));
         thread::Builder::new()
             .name("glide-recv".into())
@@ -1379,7 +1393,7 @@ impl Connection {
                 let peer = reader.get_ref().peer_addr();
                 let mut main = Route { stream: 0, udp: None, last_epoch: 0 };
                 let mut others: std::collections::BTreeMap<u8, Route> = Default::default();
-                let net = Net { peer: peer.ok(), away: &away, can_offer, sender: &sender, inbound: &inbound, handler: &handler };
+                let net = Net { peer: peer.ok(), away: &away, direct, can_offer, sender: &sender, inbound: &inbound, handler: &handler };
                 let mut buf = Vec::with_capacity(1 << 20);
                 loop {
                     let r = opener.read_record_into(&mut reader, &mut buf);
@@ -1510,6 +1524,7 @@ impl Route {
 struct Net<'a, F> {
     peer: Option<SocketAddr>,
     away: &'a Option<Arc<crate::away::Carrier>>,
+    direct: Option<std::net::Ipv4Addr>,
     can_offer: bool,
     sender: &'a Sender,
     inbound: &'a Option<crate::cloud::perms::PlainFilter>,
@@ -1554,7 +1569,7 @@ impl<F: FnMut(NetEvent) + Send + 'static> Net<'_, F> {
                                 a.set_video_port(port);
                             }
                         };
-                        match Path::start(peer, bound, o, r.last_epoch, stream, self.sender.clone(), self.inbound.clone(), handle) {
+                        match Path::start(peer, self.direct, bound, o, r.last_epoch, stream, self.sender.clone(), self.inbound.clone(), handle) {
                             Ok(path) => r.udp = Some(path),
                             Err(e) => crate::viewer_log!("UDP setup failed: {e}"),
                         }
@@ -1636,6 +1651,7 @@ pub(crate) mod tests {
             name: "test-pc".into(),
             target: "test:1".into(),
             pinned,
+            known: Default::default(),
             request_pairing: false,
             pairing: ui,
             inbound_pairing: Arc::new(|| true),

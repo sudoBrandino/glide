@@ -50,12 +50,14 @@ pub fn list() -> Vec<Adapter> {
 /// # Safety
 /// `a` is an entry of a list that `GetAdaptersAddresses` made and that still exists.
 unsafe fn adapter(a: &IP_ADAPTER_ADDRESSES_LH) -> Adapter {
+    // VPNs: WireGuard and others with Wintun, OpenVPN's, and the ones built into Windows.
+    let tunnel = matches!(a.IfType, IF_TYPE_PROP_VIRTUAL | IF_TYPE_TUNNEL | IF_TYPE_PPP);
     let mut networks = Vec::new();
     let mut next = a.FirstUnicastAddress.as_ref();
     while let Some(u) = next {
         if let Some(sa) = u.Address.lpSockaddr.as_ref().filter(|sa| sa.sa_family == AF_INET) {
             let v4 = std::ptr::from_ref(sa).cast::<SOCKADDR_IN>().read_unaligned();
-            networks.push(Network { ip: Ipv4Addr::from(u32::from_be(v4.sin_addr.S_un.S_addr)), prefix: u.OnLinkPrefixLength });
+            networks.push(Network { ip: Ipv4Addr::from(u32::from_be(v4.sin_addr.S_un.S_addr)), prefix: u.OnLinkPrefixLength, tunnel });
         }
         next = u.Next.as_ref();
     }
@@ -93,7 +95,7 @@ mod tests {
 
     #[test]
     fn names_the_cards() {
-        let a = |device: &str, kind, up| Adapter { device: device.into(), up, mac: Some([2, 0, 0, 0, 0, 1]), kind, networks: vec![Network { ip: [10, 0, 0, 1].into(), prefix: 24 }] };
+        let a = |device: &str, kind, up| Adapter { device: device.into(), up, mac: Some([2, 0, 0, 0, 0, 1]), kind, networks: vec![Network { ip: [10, 0, 0, 1].into(), prefix: 24, tunnel: false }] };
         let all = [a("Fast Ethernet", CARD_WIRED, true), a("Wi-Fi 9", CARD_WIFI, true), a("vEthernet", CARD_UNKNOWN, true), a("Off", CARD_WIRED, false)];
         let wake = |l: Option<&[String]>| cards(&all, l).iter().map(|c| c.wake).collect::<Vec<_>>();
         assert_eq!(wake(None), [WAKE_UNKNOWN; 3]);

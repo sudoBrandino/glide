@@ -1202,6 +1202,7 @@ mod tests {
                 online: Some(true),
                 wakes: false,
                 system: None,
+                twin: None,
             })
             .collect()
     }

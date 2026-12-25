@@ -1646,7 +1646,8 @@ impl View {
                 // What it was told in its ClientHello.
                 self.asked_fps = self.shared.view.lock().unwrap().2;
                 let host = self.shared.host_name.lock().unwrap().clone();
-                self.note(&if self.shared.just_paired.lock().unwrap().take().is_some() { format!("Paired with {host}") } else { format!("Connected to {host}") });
+                let known = self.shared.just_known.lock().unwrap().take();
+                self.note(&if self.shared.just_paired.lock().unwrap().take().is_some() { format!("Paired with {host}") } else { known.unwrap_or_else(|| format!("Connected to {host}")) });
             }
             E::Disconnected => {
                 look();

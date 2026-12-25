@@ -283,7 +283,9 @@ impl Window {
                 Err(e) => self.view.borrow_mut().say(format!("The licenses can’t be shown: {e}"), true),
             },
             Action::Unpair(key) => {
-                self.view.borrow_mut().draft.values.paired.retain(|k| *k != key);
+                // It is forgotten at all of its addresses.
+                let same = super::app::store_snapshot().config.places(&key);
+                self.view.borrow_mut().draft.values.paired.retain(|k| *k != key && !same.contains(k));
                 self.save();
             }
             Action::Reset => {

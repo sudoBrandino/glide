@@ -835,6 +835,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         name: client_name(),
         target: pin_target.clone(),
         pinned: store.config.pinned_key_or(&pin_target, pin_fallback.as_deref()),
+        known: Default::default(),
         request_pairing: false,
         pairing: Arc::new(ConsolePairing),
         // One-shot --bench --listen: started by hand for this connection, and the console asks.

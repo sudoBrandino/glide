@@ -1116,7 +1116,7 @@ final class ViewerSession: NSObject, KeySink {
         stopWaking()  // it answers
         phase = .handshaking
         arm(gen, seconds: 5, what: "waiting for the host")
-        net.async { w.finish { [weak self] res in DispatchQueue.main.async { self?.handshakeDone(gen, res) } } }
+        net.async { [weak self] in w.finish { res in DispatchQueue.main.async { self?.handshakeDone(gen, res) } } }
     }
 
     /// The usual way didn't work. True while a direct one still may; `report` says why if that fails, too.

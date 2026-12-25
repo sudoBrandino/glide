@@ -116,7 +116,7 @@ impl Elsewhere {
         auth: &Auth,
         hello: &ClientMsg,
         given_up: impl Fn() -> bool,
-        home: impl FnOnce(&Turn) -> Result<Connection, ConnectError> + Send + 'static,
+        home: impl FnOnce(&Arc<Turn>) -> Result<Connection, ConnectError> + Send + 'static,
     ) -> Result<Connection, ConnectError> {
         let turn = Arc::new(Turn::default());
         let host = auth.pinned.filter(|_| allowed && !auth.request_pairing);

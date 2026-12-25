@@ -152,9 +152,10 @@ pub(crate) struct Path {
 }
 
 impl Path {
-    /// Receives from `peer`, the host's socket. `bound` gets the port of this side's before the host does.
+    /// Receives from `peer`, the host's socket, at `own` if the connection took a direct way from there. `bound` gets the port of this side's before the host does.
     pub fn start(
         peer: SocketAddr,
+        own: Option<std::net::Ipv4Addr>,
         bound: impl FnOnce(u16),
         offer: Offer,
         last_epoch: u16,
@@ -172,7 +173,10 @@ impl Path {
             socket.set_only_v6(false)?;
         }
         let local: SocketAddr = if peer.is_ipv4() { ([0; 4], 0).into() } else { ([0; 8], 0).into() };
-        socket.bind(&local.into())?;
+        match own.filter(|_| peer.is_ipv4()) {
+            Some(own) => crate::direct_way::leave_from(&socket, own)?,
+            None => socket.bind(&local.into())?,
+        }
         socket.set_nonblocking(true)?;
         let socket = UdpSocket::from(socket);
         #[cfg(windows)]
