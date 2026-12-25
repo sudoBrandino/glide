@@ -6,11 +6,12 @@ tools/mock_host.py on a Windows without a graphics card and without Microsoft's 
 - the next start knows what works without trying again;
 - the picture comes back after the graphics device was lost (GLIDE_LOSE_DEVICE);
 - a viewer that wrongly believes in HEVC (GLIDE_CLAIM_HEVC) connects again for H.264 by itself, and tries
-  HEVC again when the person connects again, but not after it failed twice.
+  HEVC again when the person connects again, but not after it failed twice;
+- the program ends soon after its window closes, even if the graphics driver never answers (GLIDE_STUCK_DRAWING).
 
   python any_pc.py path/to/Glide.exe      (a build with --features test-hooks)
 """
-import json, os, re, socket, struct, subprocess, sys, tempfile
+import json, os, re, socket, struct, subprocess, sys, tempfile, time
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
 ASSETS = os.path.join(ROOT, "windows", "assets")
@@ -75,6 +76,22 @@ def session(exe, d, port, **env):
     return said, hellos
 
 
+def stuck(exe, d):
+    """The viewer without a host, its window closed after 5 s. The thread that draws stands still for good."""
+    env = {**os.environ, "GLIDE_CONFIG_DIR": d, "GLIDE_OFFSCREEN": "1", "GLIDE_NO_TRAY": "1", "GLIDE_EXIT_AFTER": "5", "GLIDE_STUCK_DRAWING": "1"}
+    start = time.monotonic()
+    try:
+        v = subprocess.run([exe, "--viewer", f"127.0.0.1:{free_port()}"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=40)
+        code, said = v.returncode, v.stdout
+    except subprocess.TimeoutExpired as e:
+        code, said = "none, it never ended", e.stdout or b""
+    took, said = time.monotonic() - start, said.decode("utf-8", "replace")
+    print("  | " + said.strip().replace("\r", "").replace("\n", "\n  | "))
+    check("drawing stands still for good" in said, "the drawing stands still")
+    check(code == 0 and took < 25, f"the program ends soon after its window (after {took:.1f} s, exit code {code})")
+    check("the graphics driver doesn't answer" in said, "and says why it didn't wait")
+
+
 failed = []
 
 
@@ -109,6 +126,7 @@ def main():
     check(asked[2:] == [True, False], f"the person connects again: the same once more (HEVC asked for: {asked})")
     said, hellos = session(exe, d, port, GLIDE_CLAIM_HEVC="1")
     check(len(hellos) == 1 and not hellos[0][0] & HEVC, "after two failures it asks for H.264 at once")
+    stuck(exe, d)
     if failed:
         sys.exit(f"{len(failed)} failed")
 

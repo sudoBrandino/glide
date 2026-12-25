@@ -404,8 +404,11 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
         p.stop();
     }
     tx.send(RenderCmd::Quit);
-    let _ = painting.join();
     // The user is done with it, whatever is left to do.
+    window.close();
+    if !crate::util::join_within(painting, session::DRAWING_LIMIT) {
+        crate::viewer_log!("the graphics driver doesn't answer: closing without it");
+    }
     drop(window);
     shared.finish_work(session::FINISH_LIMIT);
     if let Some(f) = files {
