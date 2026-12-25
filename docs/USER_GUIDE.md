@@ -267,7 +267,8 @@ Files and folders go both ways over the session's encrypted connection ([PROTOCO
   when something there pastes them. More: [WINDOWS_HOST.md](WINDOWS_HOST.md#pasting-mac-files-on-the-pc).
 - **From the computer you control into any folder of a Linux PC:** the same way round.
 - **Into any folder of a Mac:** copy files or folders on a Windows or Linux PC, then paste them in Finder (⌘V),
-  whichever of the two controls the other. The Mac needs macOS 15 or later. More: [WINDOWS_HOST.md](WINDOWS_HOST.md#pasting-pc-files-on-the-mac).
+  whichever of the two controls the other. The first time, macOS asks whether Glide may access files on a network
+  volume; allow it. The Mac needs macOS 15 or later. More: [WINDOWS_HOST.md](WINDOWS_HOST.md#pasting-pc-files-on-the-mac).
 - **While a computer is locked,** nothing that a program copies on it reaches the other one, neither files nor
   text or pictures, also not after unlocking. What you copy on the other computer still arrives.
 - **A Mac that controls a PC** sends and gets files too, by drag, from the Controls menu or with ⌃⌥⇧V: see

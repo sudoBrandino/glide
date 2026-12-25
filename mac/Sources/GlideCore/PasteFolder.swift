@@ -7,6 +7,8 @@ import Foundation
 final class PasteFolder: NfsFiles, @unchecked Sendable {
     /// Clips whose files stay: a paste of an older one may still run (as `FilePaste` keeps them).
     static let clipsKept = 4
+    /// Always there. Glide reads it to find out whether macOS lets it (`PasteMount`).
+    static let probe = ".glide", probeBytes = Data("Glide\n".utf8)
     /// Files read at once. Finder reads a few at a time.
     static let streamsMax = 32
 
@@ -36,6 +38,7 @@ final class PasteFolder: NfsFiles, @unchecked Sendable {
         self.paste = paste; self.mark = mark
         // Spotlight leaves a volume alone that has this.
         _ = add(NfsAnswers.root, NfsNode(name: ".metadata_never_index", isDir: false), bytes: Data())
+        _ = add(NfsAnswers.root, NfsNode(name: Self.probe, isDir: false, size: UInt64(Self.probeBytes.count)), bytes: Self.probeBytes)
     }
 
     /// How long ago somebody last read a file or got its path.

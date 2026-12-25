@@ -111,7 +111,10 @@ security step.** Decline any pairing prompt you didn't start.
   Mac gets nothing from it. Root may look up names that it knows already, because macOS mounts it as root, but gets no
   lists and no contents from Glide. What the user has just listed or read, macOS can show root from its own memory. If
   Glide crashes, the file system goes within about a minute, and nobody answers for it any more. Any program of the user can read the files while they are offered, as it could read the
-  clipboard, and a clipboard manager that ignores the mark for promised files makes Glide fetch their names. If the
+  clipboard, and a clipboard manager that ignores the mark for promised files makes Glide fetch their names. macOS
+  counts that file system as a network volume, and asks the person once whether Glide may read those. The permission is
+  for all network volumes, macOS has none for a single one, but Glide reads only its own there: a paired computer that
+  looks through this Mac's files never gets to a network volume (PROTOCOL.md §15.2). If the
   connection is lost, the names and sizes of what somebody pasted stay in memory for up to 2 minutes
   (PROTOCOL.md §6.9), on both sides.
 - **What a clipboard history puts back.** What is copied on a locked computer isn't sent, also not after

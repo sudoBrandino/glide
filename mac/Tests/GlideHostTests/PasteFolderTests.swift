@@ -75,7 +75,7 @@ import Testing
         let r = try Rig([("a", 1)])
         let items = names.enumerated().map { FilePaste.Item(path: $1, file: $0, size: 1) }
         #expect(r.folder.place(.init(gen: 1, clip: 1, items: items, files: items.indices.map { (1, $0) })).isEmpty)
-        #expect(r.folder.children(NfsAnswers.root).count == 1, "only what Spotlight looks for")
+        #expect(r.folder.children(NfsAnswers.root).count == 2, "only what Spotlight looks for, and what Glide reads itself")
     }
 
     /// The kernel asks for several parts at once, and they arrive in any order.
@@ -188,6 +188,6 @@ import Testing
         }
         #expect(r.folder.child(NfsAnswers.root, "1") == nil && r.folder.node(first!) == nil)
         #expect(try r.folder.node(r.id("2/a")) != nil)
-        #expect(r.folder.children(NfsAnswers.root).count == PasteFolder.clipsKept + 1)
+        #expect(r.folder.children(NfsAnswers.root).count == PasteFolder.clipsKept + 2)
     }
 }

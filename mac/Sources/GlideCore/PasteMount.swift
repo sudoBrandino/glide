@@ -1,7 +1,11 @@
 import Foundation
 
 /// `PasteFolder` as a folder of this Mac, from when something was copied on the other computer until nobody can
-/// need it any more. macOS mounts it for the user alone: no admin rights, no question, not in Finder's sidebar.
+/// need it any more. macOS mounts it for the user alone: no admin rights, not in Finder's sidebar.
+///
+/// To macOS it is a network volume, so the person decides once whether Glide may read there. The pasteboard takes the
+/// path of a file only from a program that may read it, and doesn't ask, it only refuses. So Glide reads something
+/// itself, and lets macOS ask, before it says that anything can be pasted.
 ///
 /// It must never outlive Glide, because programs that look into a folder nobody serves have to wait. So a small
 /// shell script holds on to it: it reads from a pipe whose other end is here, and takes the folder away when that closes,
@@ -13,8 +17,27 @@ public final class PasteMount: @unchecked Sendable {
         var keeper: @Sendable (_ dir: String) -> (@Sendable () -> Void)?
         /// Mounts what is served in `dir`. False: macOS refused.
         var mount: @Sendable (_ dir: String) -> Bool
+        /// Reads a file in the mounted folder. Blocks for as long as macOS asks the person whether Glide may.
+        var read: @Sendable (_ file: String) -> Look
         /// Where the folder goes: only this user can look in there.
         var parent: URL
+    }
+
+    enum Look: Equatable {
+        case may
+        /// The person said no, now or earlier.
+        case mayNot
+        case broken
+    }
+
+    public enum Answer: Equatable, Sendable {
+        case ready
+        /// macOS didn't mount the folder, or nothing can be read in it.
+        case refused
+        /// The person doesn't let Glide read network volumes.
+        case notAllowed
+        /// `end` was called.
+        case over
     }
 
     private enum State { case off, mounting, on(Mounted) }
@@ -32,7 +55,14 @@ public final class PasteMount: @unchecked Sendable {
     private let cond = NSCondition()
     private var state = State.off
     private var wanted = false, ended = false, checking = false
-    private var waiting: [@Sendable (Bool) -> Void] = []
+    private struct Waiter { let asking: @Sendable () -> Void, ready: @Sendable (Answer) -> Void }
+    private var waiting: [Waiter] = []
+    /// A read has begun that says whether Glide may. `asks`: it takes so long that macOS must be asking the person.
+    private var looking = false, asks = false
+    /// The last read worked.
+    private var allowed = false
+    /// Reading something of Glide's own takes no time, unless macOS asks.
+    var asksAfter: TimeInterval = 2
     /// Mounts and unmounts, one after the other.
     private let queue = DispatchQueue(label: "glide.files.mount", qos: .userInitiated)
 
@@ -43,6 +73,7 @@ public final class PasteMount: @unchecked Sendable {
     private static var tried: Bool { if #available(macOS 15, *) { return true } else { return false } }
     private static let lock = NSLock()
     private static var refusals = 0
+    private static let reads = NSLock()
 
     public convenience init(_ paste: FilePaste) {
         self.init(paste, mark: AppleDouble.file([(Quarantine.attribute, Data(Quarantine.value().utf8))]), system: .mac)
@@ -57,23 +88,75 @@ public final class PasteMount: @unchecked Sendable {
 
     private func locked<R>(_ f: () -> R) -> R { cond.lock(); defer { cond.unlock() }; return f() }
 
-    /// Files can be pasted from now on. `ready` hears, on any thread, whether the folder is there.
-    public func prepare(_ ready: @escaping @Sendable (Bool) -> Void) {
-        let known: Bool? = locked {
+    /// Files are to be pasted from now on. `ready` hears, on any thread, whether they can be: the folder is there, and
+    /// Glide has read in it. After a no that is tried each time, because it can be allowed later in System Settings.
+    /// `asking`: macOS asks the person now, and `ready` waits for the answer.
+    public func prepare(asking: @escaping @Sendable () -> Void = {}, _ ready: @escaping @Sendable (Answer) -> Void) {
+        let (known, late): (Answer?, Bool) = locked {
+            guard !ended else { return (.over, false) }
             wanted = true
+            if case .on = state, allowed { return (.ready, false) }
+            waiting.append(Waiter(asking: asking, ready: ready))
             switch state {
-            case .on: return true
-            case .off where ended: return false
+            case let .on(m): look(m)
             case .off:
                 state = .mounting
                 queue.async { [self] in mount() }
             case .mounting: break
             }
-            waiting.append(ready)
-            return nil
+            return (nil, looking && asks)
         }
-        if let known { ready(known) }
+        if let known { ready(known) } else if late { asking() }
     }
+
+    /// With the lock held. On a thread of its own, which may stand still until somebody comes to this Mac.
+    private func look(_ m: Mounted) {
+        guard !looking else { return }
+        (looking, asks) = (true, false)
+        let file = m.root.appendingPathComponent(PasteFolder.probe).path
+        Thread.detachNewThread { [weak self, read = system.read] in
+            // One at a time, so that macOS asks one question, however many sessions there are.
+            let l = Self.reads.withLock { read(file) }
+            self?.looked(l)
+        }
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + asksAfter) { [weak self] in
+            guard let self else { return }
+            let tell: [Waiter] = locked {
+                guard self.looking, !self.asks, !self.ended else { return [] }
+                self.asks = true
+                return self.waiting
+            }
+            tell.forEach { $0.asking() }
+        }
+    }
+
+    private func looked(_ l: Look) {
+        let (tell, gone): ([Waiter], Mounted?) = locked {
+            looking = false
+            defer { waiting = []; check() }
+            guard case let .on(m) = state else { return (waiting, nil) }  // `end` told them
+            allowed = l == .may
+            if l != .mayNot { Self.count(refused: l == .broken) }
+            guard l == .broken else { return (waiting, nil) }
+            state = .off  // the next copy tries again
+            return (waiting, m)
+        }
+        if let gone { queue.async { Self.remove(gone) } }
+        let a: Answer = l == .may ? .ready : l == .mayNot ? .notAllowed : .refused
+        tell.forEach { $0.ready(a) }
+    }
+
+    private static func count(refused: Bool) { lock.withLock { refusals = refused ? refusals + 1 : 0 } }
+
+    /// `no` hears, on any thread, if Glide may not read there any more. What runs isn't held up.
+    public func recheck(_ no: @escaping @Sendable () -> Void) {
+        guard let m: Mounted = locked({ if case let .on(m) = state { m } else { nil } }) else { return }
+        let file = m.root.appendingPathComponent(PasteFolder.probe).path
+        Thread.detachNewThread { [read = system.read] in if read(file) == .mayNot { no() } }
+    }
+
+    /// Something says that Glide may not read there after all: the next `prepare` finds out.
+    public func doubt() { locked { allowed = false } }
 
     /// Nothing new can be pasted. What runs goes on.
     public func release() {
@@ -85,12 +168,14 @@ public final class PasteMount: @unchecked Sendable {
 
     /// Nothing is read any more, and the folder goes.
     public func end() {
-        let gone: Mounted? = locked {
+        let (gone, tell): (Mounted?, [Waiter]) = locked {
             ended = true; wanted = false
-            guard case let .on(m) = state else { return nil }
+            guard case let .on(m) = state else { return (nil, []) }  // `mount` tells them
             state = .off
-            return m
+            defer { waiting = [] }
+            return (m, waiting)
         }
+        tell.forEach { $0.ready(.over) }
         folder.stop()
         if let gone { queue.async { Self.remove(gone) } }
     }
@@ -103,15 +188,20 @@ public final class PasteMount: @unchecked Sendable {
 
     private func mount() {
         let m = make()
-        let (tell, unused): ([@Sendable (Bool) -> Void], Mounted?) = locked {
-            defer { waiting = []; cond.broadcast() }
-            guard !ended else { state = .off; return (waiting, m) }
-            state = m.map { .on($0) } ?? .off  // the next copy tries again
-            return (waiting, nil)
+        let (tell, unused, over): ([Waiter], Mounted?, Bool) = locked {
+            defer { cond.broadcast() }
+            state = .off  // without it, the next copy tries again
+            if !ended, let m {
+                (state, allowed) = (.on(m), false)
+                look(m)
+                return ([], nil, false)
+            }
+            defer { waiting = [] }
+            return (waiting, m, ended)
         }
-        Self.lock.withLock { Self.refusals = m == nil ? Self.refusals + 1 : 0 }
+        if m == nil { Self.count(refused: true) }
         if let unused { Self.remove(unused) }
-        tell.forEach { $0(m != nil && unused == nil) }
+        tell.forEach { $0.ready(over ? .over : .refused) }
     }
 
     private func make() -> Mounted? {
@@ -135,7 +225,7 @@ public final class PasteMount: @unchecked Sendable {
             let gone: Mounted? = locked {
                 self.checking = false
                 guard case let .on(m) = self.state, !self.wanted else { return nil }
-                guard !self.paste.busy, self.folder.idle >= self.linger else { self.check(); return nil }
+                guard !self.paste.busy, !self.looking, self.folder.idle >= self.linger else { self.check(); return nil }
                 self.state = .off
                 return m
             }
@@ -229,6 +319,16 @@ extension PasteMount.System {
         guard (try? p.run()) != nil else { return false }
         guard over.wait(timeout: .now() + 10) == .success else { p.terminate(); return false }
         return p.terminationStatus == 0
+    }, read: { file in
+        // EPERM is the person's no.
+        func why() -> PasteMount.Look { errno == EPERM || errno == EACCES ? .mayNot : .broken }
+        let fd = open(file, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return why() }
+        defer { close(fd) }
+        var b = [UInt8](repeating: 0, count: PasteFolder.probeBytes.count)
+        let n = b.withUnsafeMutableBytes { Foundation.read(fd, $0.baseAddress, $0.count) }
+        if n < 0 { return why() }
+        return Data(b.prefix(n)) == PasteFolder.probeBytes ? .may : .broken
     }, parent: FileManager.default.temporaryDirectory)
 
     /// The end of the pipe that says Glide is there.

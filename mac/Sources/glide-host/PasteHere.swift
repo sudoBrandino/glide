@@ -11,18 +11,33 @@ final class PastePromise {
         weak var all: PastePromise?
         init(_ index: Int, _ all: PastePromise) { self.index = index; self.all = all }
         func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
-            guard type == .fileURL, let urls = all?.urls(), index < urls.count else { return }
-            item.setString(urls[index].absoluteString, forType: .fileURL)
+            guard type == .fileURL, let all, let urls = all.urls(), index < urls.count else { return }
+            all.put(urls[index], item, index)
         }
     }
 
     private var items: [Item] = []
     private let find: () -> [URL]?
+    private let lost: () -> Void
     private var found: [URL]?, failed: Date?
+    /// The first address was given, so soon it is known whether the pasteboard has it.
+    private var checked = false, checking = false
+    private weak var pasteboard: NSPasteboard?
+    private var at = 0
 
-    /// `find`: where they are. Blocks; nil: they can't be pasted now.
-    init(count: Int, find: @escaping () -> [URL]?) {
+    /// What the pasteboard does. Tests have their own.
+    var set: (NSPasteboardItem, String) -> Bool = { $0.setString($1, forType: .fileURL) }
+    var has: (NSPasteboard, Int) -> Bool = { pb, i in
+        guard let all = pb.pasteboardItems, i < all.count else { return false }
+        return all[i].string(forType: .fileURL)?.isEmpty == false
+    }
+
+    /// `find`: where they are. Blocks; nil: they can't be pasted now. `lost`: called once, later on the main thread, if
+    /// the pasteboard doesn't take an address. It refuses one of a file that this program may not read, and the
+    /// program that pastes only hears that there is nothing.
+    init(count: Int, lost: @escaping () -> Void = {}, find: @escaping () -> [URL]?) {
         self.find = find
+        self.lost = lost
         items = (0..<count).map { Item($0, self) }
     }
 
@@ -37,10 +52,25 @@ final class PastePromise {
             for t in [ClipboardPasteboard.promisedType, ClipboardPasteboard.transientType] { item.setData(Data(), forType: t) }
             return item
         })
-        return pb.changeCount
+        (pasteboard, at) = (pb, pb.changeCount)
+        return at
+    }
+
+    private func put(_ url: URL, _ item: NSPasteboardItem, _ index: Int) {
+        let taken = set(item, url.absoluteString)
+        guard !checked else { return }
+        checked = true
+        // Not in here: the pasteboard is still waiting for the answer.
+        DispatchQueue.main.asyncAfter(deadline: .now() + (taken ? 0.3 : 0)) { [weak self] in
+            guard let self, let pb = pasteboard, pb.changeCount == at else { return }
+            checking = true
+            defer { checking = false }
+            if !taken || !has(pb, index) { lost() }
+        }
     }
 
     private func urls() -> [URL]? {
+        if checking { return nil }  // it doesn't have it, and asks again
         if let found { return found }
         // The next items of the same paste don't wait again.
         if let failed, Date().timeIntervalSince(failed) < 2 { return nil }
@@ -56,26 +86,61 @@ final class PasteHere: @unchecked Sendable {
     /// Whoever pastes waits for the names, and Glide's main thread with them.
     static let patience: TimeInterval = 5
     static let slow = "The other computer is still listing the copied files. Paste again in a moment"
-    /// Only on a Mac that controls another one: there it's the person's to do something about it.
-    static let refused = "Files copied there can't be pasted here directly. Get them with ⌃⌥⇧V instead"
     static let others = "Can't paste: the other computer sent other files than were copied"
+
+    /// Why nothing can be pasted, and what works instead.
+    enum Trouble: Hashable {
+        /// macOS asks the person now.
+        case asking
+        case notAllowed
+        /// macOS doesn't mount the folder, or the pasteboard doesn't take what is in it.
+        case refused
+
+        func text(_ end: FilePaste.End) -> String {
+            let there = "on the other computer, choose Files → Send files copied here"
+            switch (self, end) {
+            case (.asking, .viewer): return "macOS asks whether Glide may access files on a network volume. Allow it to paste what you copied there, or get the files with ⌃⌥⇧V"
+            case (.asking, _): return "macOS asks whether Glide may access files on a network volume. Allow it to paste files copied on the other computer. Or, \(there)."
+            case (.notAllowed, .viewer): return "macOS doesn't let Glide paste files copied there. Get them with ⌃⌥⇧V, or allow Glide in \(PasteHere.settings)"
+            case (.notAllowed, _): return "macOS doesn't let Glide paste files copied on the other computer. Allow it in \(PasteHere.settings). Or, \(there)."
+            case (.refused, .viewer): return "Files copied there can't be pasted here directly. Get them with ⌃⌥⇧V instead"
+            case (.refused, _): return "Files copied on the other computer can't be pasted here directly. Instead, \(there)."
+            }
+        }
+
+        var logText: String {
+            switch self {
+            case .asking: return "macOS asks whether Glide may read the folder for copied files. Until then they can't be pasted here"
+            case .notAllowed: return "macOS doesn't let Glide read the folder for copied files (network volumes), so they can't be pasted here"
+            case .refused: return "macOS didn't take the folder for copied files, so they can't be pasted here"
+            }
+        }
+    }
+    static let settings = "System Settings → Privacy & Security → Files & Folders"
 
     let paste: FilePaste
     private let mount: PasteMount
+    /// Tells somebody at a Mac that is controlled, who sees no session window.
+    private let notify: (String) -> Void
     private let event: Forward
     /// Main thread: what puts things on this Mac's clipboard while a connection syncs it.
     weak var sync: ClipboardSync? { didSet { if sync != nil { changed() } } }
     // Main thread: what was put on the pasteboard last, and that it will be once more.
     private var shown: FilePaste.Clip?
     private var again: DispatchWorkItem?
-    private var saidRefused = false
+    /// What was said since the last time that files could be pasted.
+    private var said: Set<Trouble> = []
+    /// Glide may read the files, but the pasteboard didn't take them.
+    private var useless = false
 
     /// `tell`: called on any thread, with everything but `.changed`.
-    init(_ end: FilePaste.End, limits: FileLimits, tell: @escaping (FilePaste.Event) -> Void) {
+    init(_ end: FilePaste.End, limits: FileLimits, mount: (FilePaste) -> PasteMount = { PasteMount($0) },
+         notify: @escaping (String) -> Void = { HostNotifier.shared.cantPaste($0) }, tell: @escaping (FilePaste.Event) -> Void) {
+        self.notify = notify
         let event = Forward(tell)
         self.event = event
         paste = FilePaste(end, limits: limits) { event.say($0) }
-        mount = PasteMount(paste)
+        self.mount = mount(paste)
         event.changed = { [weak self] in DispatchQueue.main.async { self?.changed() } }
     }
 
@@ -100,43 +165,88 @@ final class PasteHere: @unchecked Sendable {
         mount.end()
     }
 
-    /// Main thread: something else is on the other computer's clipboard.
-    private func changed() {
+    /// One copy, while Glide finds out whether it can be pasted. Main thread.
+    private final class Asked: @unchecked Sendable {
+        /// What `ClipboardSync.withdraw` said.
+        var after: Int?
+        var answered = false
+    }
+
+    /// Main thread: something else is on the other computer's clipboard. `lost`: no, but the pasteboard didn't take it.
+    private func changed(lost: Bool = false) {
         again?.cancel()
         guard let clip = paste.current else {
             shown = nil
             sync?.promise { nil }
             return mount.release()  // programs that wait for the connection still have it for a while
         }
-        guard let sync else { return }
-        mount.prepare { [weak self, weak sync] ready in
-            guard ready else { return DispatchQueue.main.async { self?.refusedByMacOS() } }
+        guard let sync, !useless else { return }
+        let asked = Asked()
+        mount.prepare(asking: { [weak self, weak sync] in
             DispatchQueue.main.async {
-                guard let self else { return }
-                // The same once more, only if the person hasn't copied anything else here.
-                sync?.promise(again: self.shown == clip) { self.promise(clip) }
-                self.shown = clip
+                guard let self, !asked.answered else { return }
+                asked.after = sync?.withdraw()
+                self.say(.asking)
             }
-        }
+        }, { [weak self, weak sync] answer in
+            DispatchQueue.main.async {
+                asked.answered = true
+                guard let self else { return }
+                switch answer {
+                case .over: return
+                case .notAllowed: self.cant(.notAllowed)
+                case .refused: self.cant(.refused)
+                case .ready where lost:
+                    self.useless = true
+                    self.cant(.refused)
+                case .ready:
+                    self.said = []
+                    // The same once more, only if the person hasn't copied anything else here.
+                    sync?.promise(again: self.shown == clip, after: asked.after) { self.promise(clip) }
+                    self.shown = clip
+                }
+            }
+        })
     }
 
-    private func refusedByMacOS() {
-        guard !saidRefused else { return }
-        saidRefused = true
-        log("files: macOS didn't mount the folder for copied files, so they can't be pasted here")
-        if paste.end == .viewer { tell(.failed(Self.refused)) }
+    private func cant(_ why: Trouble) {
+        shown = nil
+        sync?.promise { nil }
+        mount.release()
+        say(why)
+    }
+
+    private func say(_ why: Trouble) {
+        guard said.insert(why).inserted else { return }
+        log("files: \(why.logText)")
+        let text = why.text(paste.end)
+        tell(why == .asking ? .info(text) : .failed(text))
+        if paste.end == .host { notify(text) }
+    }
+
+    /// Main thread: a program pasted, and got nothing.
+    private func lost(_ clip: FilePaste.Clip) {
+        guard paste.current == clip, shown == clip else { return }
+        log("files: the pasteboard didn't take the address of a copied file")
+        shown = nil
+        _ = sync?.withdraw()
+        mount.doubt()
+        changed(lost: true)
     }
 
     /// By now something newer may have been copied.
     private func promise(_ clip: FilePaste.Clip) -> PastePromise? {
         guard paste.current == clip else { return nil }
-        return PastePromise(count: clip.items) { [weak self] in self?.files(clip) }
+        return PastePromise(count: clip.items, lost: { [weak self] in self?.lost(clip) }) { [weak self] in self?.files(clip) }
     }
 
     /// Main thread: a program pastes.
     private func files(_ clip: FilePaste.Clip) -> [URL]? {
         switch mount.files(clip, wait: Self.patience) {
-        case let .success(urls): return urls
+        case let .success(urls):
+            // The pasteboard refuses them if Glide may not read them any more, and doesn't always say so.
+            mount.recheck { [weak self] in DispatchQueue.main.async { self?.lost(clip) } }
+            return urls
         case let .failure(why):
             if why != .told { tell(.failed(why == .slow ? Self.slow : Self.others)) }
             // The pasteboard asks only once for each thing on it. Not at once and not for ever, because a program that

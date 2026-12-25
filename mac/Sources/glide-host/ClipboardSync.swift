@@ -361,13 +361,16 @@ final class ClipboardSync: @unchecked Sendable {
     // MARK: Files copied on the peer (§6.7, §6.8)
 
     /// Puts them on this Mac's pasteboard, after everything received until now. `files` is asked then: nil = there are
-    /// none, and the last ones go. `again`: only in the place of the last ones, if they are still there. Any thread.
-    func promise(again: Bool = false, _ files: @escaping () -> PastePromise?) {
+    /// none, and the last ones go. `again`: only in the place of the last ones, if they are still there. `after`: what
+    /// `withdraw` said, so that something the person copied here since then stays. Any thread.
+    func promise(again: Bool = false, after: Int? = nil, _ files: @escaping () -> PastePromise?) {
         work.async { DispatchQueue.main.async { [self] in
             guard !stopped, allowReceive else { return }
             follow()
             guard Self.isOn(follows), let files = files() else { return takeBack() }
-            if again, promised?.at != pasteboard.changeCount { return }
+            let now = pasteboard.changeCount
+            if again, promised?.at != now { return }
+            if let after, now != after, !echo.owns(marker: now) { return takeBack() }
             let marker = files.write(to: pasteboard)
             echo.baseline(marker: marker)
             echo.forget()
@@ -377,6 +380,12 @@ final class ClipboardSync: @unchecked Sendable {
             step(copiedFiles.replaced())
             if !again { log("<- \(peerName): files were copied there, and can be pasted here") }
         } }
+    }
+
+    /// Main thread: nothing can be pasted for now. The `changeCount` after that.
+    func withdraw() -> Int {
+        takeBack()
+        return pasteboard.changeCount
     }
 
     /// Main thread: they can't be pasted any more. What is being pasted goes on.

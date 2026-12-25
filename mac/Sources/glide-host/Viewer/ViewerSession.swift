@@ -825,7 +825,7 @@ final class ViewerSession: NSObject, KeySink {
         case let .info(m): text = m
         case .paused: text = "File transfer paused: connection lost. It goes on when the connection is back"
         }
-        toast.show(text, seconds: 4)
+        toast.show(text, seconds: max(4, Double(text.count) / 20))  // time to read a long one
         updateTransfer()
     }
 

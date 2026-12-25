@@ -6,21 +6,31 @@ import Testing
 /// Without macOS's part, which a test can't ask for.
 @Suite(.serialized) struct PasteMountTests {
     final class Rig {
-        let from: FilePasteTests.Rig, mount: PasteMount, parent: URL
+        let from: FilePasteTests.Rig, mount: PasteMount, parent: URL, system: PasteMount.System
         let mounted = FilesGoOnTests.Box([String]()), removed = FilesGoOnTests.Box([String]())
+
+        /// What Glide's read in the folder finds, nil while macOS asks, and which files it read.
+        let look = FilesGoOnTests.Box<PasteMount.Look?>(.may), reads = FilesGoOnTests.Box([String]())
+        let asked = FilesGoOnTests.Box(0)
 
         init(_ files: [(String, Int)] = [("a.txt", 5), ("Folder/b", 10)], works: Bool = true, change: @escaping @Sendable (FileMessage) -> FileMessage? = { $0 }) throws {
             from = try FilePasteTests.Rig(files, change: change)
             // Short, because of the socket.
             parent = URL(fileURLWithPath: "/tmp/gp-\(UInt32.random(in: 0 ... .max))")
             try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-            mount = PasteMount(from.paste, mark: Data("a mark".utf8), system: .init(keeper: { [removed] dir in
+            system = .init(keeper: { [removed] dir in
                 { removed.with { $0.append(dir) }; for f in ["s", "m"] { try? FileManager.default.removeItem(atPath: dir + "/" + f) }; rmdir(dir) }
-            }, mount: { [mounted] dir in mounted.with { $0.append(dir) }; return works }, parent: parent))
+            }, mount: { [mounted] dir in mounted.with { $0.append(dir) }; return works }, read: { [look, reads] file in
+                reads.with { $0.append(file) }
+                while true { if let l = look.now { return l }; Thread.sleep(forTimeInterval: 0.01) }
+            }, parent: parent)
+            mount = PasteMount(from.paste, mark: Data("a mark".utf8), system: system)
+            mount.asksAfter = 0.1
         }
-        deinit { mount.end(); try? FileManager.default.removeItem(at: parent) }
+        deinit { look.with { $0 = $0 ?? .mayNot }; mount.end(); try? FileManager.default.removeItem(at: parent) }
 
-        func ready() async -> Bool { await withCheckedContinuation { c in mount.prepare { c.resume(returning: $0) } } }
+        func answer() async -> PasteMount.Answer { await withCheckedContinuation { c in mount.prepare(asking: { [asked] in asked.with { $0 += 1 } }) { c.resume(returning: $0) } } }
+        func ready() async -> Bool { await answer() == .ready }
         var left: [String] { (try? FileManager.default.contentsOfDirectory(atPath: parent.path)) ?? [] }
     }
 
@@ -28,6 +38,7 @@ import Testing
         let r = try Rig()
         #expect(await r.ready())
         #expect(await r.ready(), "a second time it is there already")
+        #expect(r.reads.now == [r.mounted.now[0] + "/m/" + PasteFolder.probe] && r.asked.now == 0, "read once, and nobody was asked")
         #expect(r.mounted.now.count == 1 && r.from.asked.now.isEmpty, "copying asks for nothing, not even for the names")
         let c = try #require(r.from.paste.current)
         #expect(c.items == 2)
@@ -98,6 +109,75 @@ import Testing
         #expect(PasteMount.works)
     }
 
+    /// To macOS the folder is on the network, so it asks the person when Glide first reads there.
+    @Test func nothingIsReadyBeforeGlideHasReadThere() async throws {
+        let r = try Rig(), answers = FilesGoOnTests.Box([PasteMount.Answer]())
+        r.look.with { $0 = nil }
+        for _ in 0..<2 { r.mount.prepare(asking: { [asked = r.asked] in asked.with { $0 += 1 } }) { a in answers.with { $0.append(a) } } }
+        try await FilesGoOnTests.eventually("the person hears of it") { r.asked.now == 2 }
+        r.mount.prepare(asking: { [asked = r.asked] in asked.with { $0 += 1 } }) { a in answers.with { $0.append(a) } }
+        #expect(r.asked.now == 3, "the next copy hears it at once")
+        try await Task.sleep(nanoseconds: 200_000_000)
+        #expect(answers.now.isEmpty && r.reads.now.count == 1 && r.asked.now == 3, "one question")
+        r.look.with { $0 = .may }
+        try await FilesGoOnTests.eventually("the answer") { answers.now == [.ready, .ready, .ready] }
+    }
+
+    @Test func aNoCanBecomeAYes() async throws {
+        let r = try Rig()
+        r.look.with { $0 = .mayNot }
+        for _ in 0..<3 { #expect(await r.answer() == .notAllowed) }
+        #expect(PasteMount.works && r.mounted.now.count == 1 && r.reads.now.count == 3, "macOS took the folder, and Glide looks each time")
+        r.look.with { $0 = .may }
+        #expect(await r.ready())
+        // And the other way round.
+        r.look.with { $0 = .mayNot }
+        let no = FilesGoOnTests.Box(false)
+        r.mount.recheck { no.with { $0 = true } }
+        try await FilesGoOnTests.eventually("a paste notices") { no.now }
+        r.mount.doubt()
+        #expect(await r.answer() == .notAllowed)
+    }
+
+    @Test func aFolderThatCantBeReadGoes() async throws {
+        let r = try Rig()
+        r.look.with { $0 = .broken }
+        #expect(await r.answer() == .refused)
+        try await FilesGoOnTests.eventually("it goes") { r.removed.now.count == 1 && r.left.isEmpty }
+        #expect(PasteMount.works)
+        r.look.with { $0 = .may }
+        #expect(await r.ready())
+        #expect(r.mounted.now.count == 2)
+    }
+
+    /// Nobody is there to answer macOS, and the session ends.
+    @Test func theEndDoesntWaitForTheAnswer() async throws {
+        let r = try Rig()
+        r.look.with { $0 = nil }
+        async let a = r.answer()
+        try await FilesGoOnTests.eventually("macOS asks") { r.asked.now == 1 }
+        r.mount.end()
+        #expect(await a == .over)
+        try await FilesGoOnTests.eventually("nothing stays") { r.left.isEmpty }
+        r.look.with { $0 = .broken }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        #expect(PasteMount.works, "that says nothing about this Mac")
+    }
+
+    /// The real read, on this Mac's own disk.
+    @Test func whatTheReadSays() throws {
+        let read = PasteMount.System.mac.read, f = "/tmp/gp-\(UInt32.random(in: 0 ... .max))"
+        defer { unlink(f) }
+        #expect(read(f) == .broken, "nothing is there")
+        try PasteFolder.probeBytes.write(to: URL(fileURLWithPath: f))
+        #expect(read(f) == .may)
+        #expect(chmod(f, 0) == 0)
+        #expect(getuid() == 0 || read(f) == .mayNot)
+        #expect(chmod(f, 0o600) == 0)
+        try Data("other".utf8).write(to: URL(fileURLWithPath: f))
+        #expect(read(f) == .broken)
+    }
+
     /// The real script, on a folder that nothing is mounted on.
     @Test func theScriptTakesTheFolderAway() throws {
         let dir = "/tmp/gp-\(UInt32.random(in: 0 ... .max))"
@@ -118,7 +198,7 @@ import Testing
         try gone.run(); gone.waitUntilExit()
         let mine = "\(PasteMount.prefix)\(getpid()).x", others = "\(PasteMount.prefix)\(gone.processIdentifier).x"
         for d in [mine, others, "something else"] { try FileManager.default.createDirectory(at: r.parent.appendingPathComponent(d + "/m"), withIntermediateDirectories: true) }
-        PasteMount.tidy(.init(keeper: { [removed = r.removed] dir in { removed.with { $0.append(dir) } } }, mount: { _ in false }, parent: r.parent))
+        PasteMount.tidy(.init(keeper: { [removed = r.removed] dir in { removed.with { $0.append(dir) } } }, mount: { _ in false }, read: { _ in .broken }, parent: r.parent))
         #expect(r.removed.now == [r.parent.path + "/" + others])
     }
 
