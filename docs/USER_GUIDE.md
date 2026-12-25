@@ -115,13 +115,13 @@ in **Settings > Privacy & security > Microphone**, on a Mac in **System Settings
 Some fields take no paste. Click into the field, then choose **Type the clipboard** in the session's menu: Glide types the
 text you copied on your own computer, up to 5000 characters. Any key or click stops it. It asks first if the text has line
 breaks or tabs, since Return can send a message or run a command. On iPhone and iPad it is in
-**More**. The other computer needs a version after 0.9.8; GNOME and KDE on Linux don't take typed text yet.
+**More**. The other computer needs Glide 1.0 or later; GNOME and KDE on Linux don't take typed text yet.
 
 ## Every display at once
 
 If the other computer has several displays, you can see them all. Open Glide's menu in the session window,
 then *Display*, then *Show all displays*. It works in every direction between Mac, Windows and Linux, and needs
-Glide 0.9.9 or later on both computers. With only one display there, or an older Glide, the menu doesn't have it. Nor does it for a Linux desktop where
+Glide 1.0 or later on both computers. With only one display there, or an older Glide, the menu doesn't have it. Nor does it for a Linux desktop where
 somebody has to choose at the computer what is shown, since that is one display.
 
 - **Each display gets its own window.** You can move and resize them as you like. The pointer goes from one
@@ -143,7 +143,7 @@ no room for another picture then. In a session through Glide Cloud, the choice i
 
 ## Game controllers, touch and pen
 
-After 0.9.8, on both computers. What you connect to the computer in front of you works on the one you control:
+From Glide 1.0 on, on both computers. What you connect to the computer in front of you works on the one you control:
 
 | You control | Game controller | Touchscreen | Pen |
 |---|---|---|---|

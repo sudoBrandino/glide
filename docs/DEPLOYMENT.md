@@ -60,12 +60,12 @@ Glide Cloud. Controlling others and being controlled enroll separately, so a com
   4. **An enrollment token** (Enrollment tokens → New), ideally with an expiry or a maximum
      number of uses and default tags. It goes into the MDM configuration; treat it as a secret.
 - **The Cloud URL** of your tenant, e.g. `https://glide.example.com`.
-- **Macs:** macOS 14 or later, Apple silicon or (from 0.9.9) Intel; enrolled in an MDM (user-approved or Automated
+- **Macs:** macOS 14 or later, Apple silicon or (from 1.0) Intel; enrolled in an MDM (user-approved or Automated
   Device Enrollment, which PPPC profiles require).
 - **PCs:** Windows 10 or 11, x64. For the sharpest picture, viewers need a GPU with HEVC hardware
   decoding and the "HEVC Video Extensions" from the Microsoft Store (deploy them through the
   Microsoft Store app in Intune, or your usual Store channel). Without them they use H.264; up to
-  version 0.9.8 they are required.
+  version 1.0 they are required.
 - **Network:** outbound HTTPS to the Cloud URL's host name ([§5](#5-network)).
 
 ## 3. Macs

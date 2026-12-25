@@ -1999,8 +1999,7 @@ reads. Here the controlled computer asks, so the viewer gives away less by itsel
 A host that can't put a promise on its clipboard doesn't set bit 3. The viewer then sends copied files as
 an ordinary transfer into the host's download folder when the user asks for it.
 
-**Status:** the Windows host and the Mac viewer since 0.9.8, the Linux host and the Windows and Linux viewers
-since 0.9.9.
+**Status:** the Windows and Linux hosts, and the Mac, Windows and Linux viewers, since 1.0.
 
 ### Reference bytes
 
@@ -2742,7 +2741,7 @@ control channel and the fallback. It is additive and negotiated like §7: the wi
 and a peer that didn't negotiate it never sees a `0xB0–0xBF` message.
 
 **Status:** implemented by the Mac host and the Windows viewer since Glide 0.9, and by the Windows
-host and the Mac viewer since 0.9.8. The reference codec is `tools/glide_udp.py`, with vectors in
+host and the Mac viewer since 1.0. The reference codec is `tools/glide_udp.py`, with vectors in
 `docs/udp-vectors.json`.
 
 ### 9.1 Negotiation and path setup (TCP)

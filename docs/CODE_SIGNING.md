@@ -4,8 +4,8 @@ How Glide's downloads are built, who approves them, and how to check one.
 
 **Status today:** the Windows files (`Glide.exe`, `glide-client.exe`, `glide-host.exe` and the
 `.msi`) are not code-signed, so SmartScreen shows an unknown publisher; the app in the Microsoft Store
-is signed by Microsoft. The Mac app is signed with an Apple Developer ID and notarized by Apple. Up to
-0.9.8 it had the project's own certificate, "Glide Release Signing", and macOS blocked it the first
+is signed by Microsoft. The Mac app is signed with an Apple Developer ID and notarized by Apple. Before
+1.0 it had the project's own certificate, "Glide Release Signing", and macOS blocked it the first
 time. Each release's notes say how its files are signed.
 
 Signed or not, every download is built from this repository by GitHub Actions, listed in the
