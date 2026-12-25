@@ -137,11 +137,12 @@ final class SessionUdp: @unchecked Sendable {
             let st = s.stats
             let loss = s.rate.loss.map { String(format: "%.1f%%", $0 * 100) } ?? "-"
             let rtt = s.srttUs.map { String(format: "%.1f ms", $0 / 1000) } ?? "-"
+            let still = ", stood still \(st.stills) times (at most \(st.longestStillUs / 1000) ms)"
             return "udp: \(s.isStreaming ? "epoch \(s.epoch ?? 0)" : "\(s.phase)") to \(s.destination), rtt \(rtt), loss \(loss), queue delay "
                 + String(format: "%.1f", Double(s.rate.delay) / 1000)
                 + " ms, bitrate \(s.rate.bitrate / 1_000_000)/\(s.rate.ceiling / 1_000_000) Mbps, \(st.datagrams) datagrams (\(st.bytes / 1024) KiB, "
                 + "\(st.retransmits) resent, \(st.tailProbes) tail probes), \(st.feedbacks) feedbacks with \(st.nackRanges) NACK ranges, "
-                + "\(st.resyncRequests) resyncs, \(st.roams) address changes, \(st.rxDropped) received datagrams dropped"
+                + "\(st.resyncRequests) resyncs, \(st.roams) address changes, \(st.rxDropped) received datagrams dropped" + still
         }
     }
 

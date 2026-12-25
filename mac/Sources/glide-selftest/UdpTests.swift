@@ -981,6 +981,51 @@ private func udpSenderTests() {
         check(failed?.contains("none of the last 20") == true && t - start >= 300_000 && t - start <= 400_000,
               "udp sender: 29 Mbps into a blackhole -> fall back at +\((t - start) / 1000) ms (\(failed ?? "none"))")
     }
+    // ...within 1.1 s if the viewer had a picture on it before (a line may stand still for a moment): then
+    // no frames meanwhile, and one resync point.
+    do {
+        var t: UInt64 = 83_000_000
+        let (s, v) = streamingPair(ceiling: 50_000_000, at: &t)
+        _ = s.enqueue(Data(repeating: 5, count: 1151), resync: true, independent: false, nowUs: t)
+        for d in s.poll(nowUs: t + 1000).datagrams { for r in v.receive(d.data, nowMs: Int(t / 1000)) { s.receive(r, from: v.peer, nowUs: t + 2000) } }
+        t += 3000
+        s.receive(v.feedback(nowMs: Int(t / 1000), srttMs: 1, nacks: [], nextSeq: 1), from: v.peer, nowUs: t)
+        var failed: String?, asked: [UInt64] = []
+        let start = t
+        while failed == nil && t < start + 3_000_000 {
+            t += 1000
+            for _ in 0..<3 where !s.backedUp { _ = s.enqueue(Data(repeating: 5, count: 1151), resync: false, independent: false, nowUs: t) }
+            if (t - start) % 10_000 == 0 { s.receive(v.feedback(nowMs: Int(t / 1000), srttMs: 1, nacks: [], nextSeq: 1), from: v.peer, nowUs: t) }
+            let ev = s.poll(nowUs: t).events  // nothing arrives
+            failed = failure(ev)
+            for e in ev { if case .resyncNeeded = e { asked.append((t - start) / 1000) } }
+        }
+        check(failed?.contains("none of the last 20") == true && t - start >= 1_000_000 && t - start <= 1_100_000,
+              "udp sender: a path that worked gets more time -> fall back at +\((t - start) / 1000) ms (\(failed ?? "none"))")
+        check(asked.count == 1 && (300...320).contains(asked[0]), "udp sender: a line that stands still gets one resync point (at \(asked) ms)")
+    }
+    // A single lost datagram is no reason to wait, 25 are; word of one that was given up ends it.
+    do {
+        var t: UInt64 = 84_000_000
+        let (s, v) = streamingPair(ceiling: 50_000_000, at: &t)
+        _ = s.enqueue(Data(repeating: 5, count: 100), resync: true, independent: false, nowUs: t)
+        var waited = false
+        for _ in 0..<500 { _ = s.poll(nowUs: t); waited = waited || s.backedUp; t += 1000 }
+        for _ in 0..<30 { _ = s.enqueue(Data(repeating: 5, count: 1100), resync: false, independent: false, nowUs: t) }
+        for d in s.poll(nowUs: t).datagrams { _ = v.receive(d.data, nowMs: Int(t / 1000)) }
+        let newest = v.highestRx
+        func hear(_ highest: UInt64) { s.receive(v.feedback(nowMs: Int(t / 1000), srttMs: 1, nacks: [], nextSeq: 1, highestRx: highest, rxPackets: 1), from: v.peer, nowUs: t) }
+        hear(newest - 25)
+        t += 290_000
+        _ = s.poll(nowUs: t)
+        let early = s.backedUp
+        t += 30_000
+        _ = s.poll(nowUs: t)
+        let still = s.backedUp
+        hear(newest - 24)
+        check(!waited && !early && still && !s.backedUp && s.stats.stills == 1 && s.stats.longestStillUs == 320_000,
+              "udp sender: no new frames while the line stands still (\(waited) \(early) \(still) \(s.backedUp))")
+    }
     // ...and a lossless path at that rate whose Feedback runs 250 ms behind never does.
     do {
         var t: UInt64 = 85_000_000

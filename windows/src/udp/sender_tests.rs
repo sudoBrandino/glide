@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 
 const MS: u64 = 1000;
 const NONE: u32 = u32::MAX;
+const SECOND: u64 = 1000 * MS;
 
 /// The same in the whole test, with keys of its own in each run.
 fn offer() -> Offer {
@@ -525,4 +526,83 @@ fn the_real_receiver_gets_lost_frames_repaired() {
         assert!(r.shown.windows(2).all(|w| w[0] < w[1]), "in order");
         assert!(sent > 0 && r.keyframes <= 2, "{loss}: {sent} resent, {} keyframes", r.keyframes);
     }
+}
+
+/// Datagrams that leave at 3 a ms, with a report every 10 ms. From `t` on none arrives any more. Returns
+/// how long until the sender gives up, and when a keyframe was asked for.
+fn into_nothing(s: &mut Sender, v: &mut Viewer, t: u64) -> (u64, Vec<u64>) {
+    let mut asked = Vec::new();
+    for ms in 1..3000 {
+        let now = t + ms * MS;
+        for _ in 0..3 {
+            if !s.backed_up() {
+                s.enqueue(vec![5; 1151], false, false);
+            }
+        }
+        if ms % 10 == 0 {
+            let d = v.feedback(0, NONE, &[]);
+            hear(s, d, home(), now);
+        }
+        for e in s.poll(now).events {
+            match e {
+                Event::Failed { why, .. } => {
+                    assert!(why.contains("none of the last 20"), "{why}");
+                    return (ms, asked);
+                }
+                Event::Resync => asked.push(ms),
+                _ => {}
+            }
+        }
+    }
+    panic!("goes on");
+}
+
+#[test]
+fn a_path_that_worked_gets_more_time() {
+    let (mut s, mut v) = streaming(50_000_000, SECOND);
+    let (new, _) = into_nothing(&mut s, &mut v, SECOND);
+    assert!((300..=400).contains(&new), "nothing ever arrived: {new} ms");
+
+    let (mut s, mut v) = streaming(50_000_000, SECOND);
+    s.enqueue(vec![5; 1151], true, false);
+    assert_eq!(v.fragments(&s.poll(SECOND + MS)).len(), 1);
+    let d = v.feedback(1, NONE, &[]);
+    hear(&mut s, d, home(), SECOND + 3 * MS);
+    let (worked, asked) = into_nothing(&mut s, &mut v, SECOND + 3 * MS);
+    assert!((1000..=1100).contains(&worked), "a picture had arrived: {worked} ms");
+    assert!(asked.len() == 1 && (300..=320).contains(&asked[0]), "{asked:?}");
+}
+
+#[test]
+fn nothing_new_is_made_while_the_line_stands_still() {
+    let (mut s, mut v) = streaming(50_000_000, SECOND);
+    let mut now = SECOND;
+    // One that gets lost is no reason to wait.
+    s.enqueue(vec![5; 100], true, false);
+    s.poll(now);
+    for _ in 0..500 {
+        now += MS;
+        s.poll(now);
+        assert!(!s.backed_up());
+    }
+    // A good number of them is.
+    for _ in 0..30 {
+        s.enqueue(vec![5; 1100], false, false);
+    }
+    v.fragments(&s.poll(now));
+    v.highest -= 25;
+    let d = v.feedback(1, NONE, &[]);
+    hear(&mut s, d, home(), now);
+    now += 290 * MS;
+    s.poll(now);
+    assert!(!s.backed_up());
+    now += 30 * MS;
+    s.poll(now);
+    assert!(s.backed_up());
+    // Word of one that was given up is word all the same.
+    v.highest += 1;
+    let d = v.feedback(1, NONE, &[]);
+    hear(&mut s, d, home(), now);
+    assert!(!s.backed_up());
+    assert_eq!((s.stats.stills, s.stats.longest_still), (1, 320 * MS));
 }

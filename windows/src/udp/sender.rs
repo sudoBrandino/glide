@@ -32,6 +32,11 @@ const COST: usize = OVERHEAD + FRAGMENT_HEADER;
 /// So many datagrams, all lost and nothing else heard of, show that a path carries nothing (§9.7). A
 /// path nothing is known about yet has no more than 27 under way.
 const ALL_LOST: u64 = 20;
+/// And nothing for so long, µs, or two round trips. Once a path has carried pictures: four. Wi-Fi, mobile
+/// data and VPNs stand still for a good part of a second now and then. That is over sooner than TCP, which
+/// stood still as well, is back at speed.
+const ALL_LOST_FOR: f64 = 300_000.0;
+const ALL_LOST_LATER: f64 = 1_000_000.0;
 
 #[derive(Debug, PartialEq)]
 pub enum Event {
@@ -91,6 +96,9 @@ pub struct Stats {
     pub resyncs: u64,
     pub moves: u64,
     pub dropped: u64,
+    /// How often the line stood still, and the longest time, µs.
+    pub stills: u64,
+    pub longest_still: u64,
 }
 
 /// A datagram that left and that no report has passed yet.
@@ -153,6 +161,12 @@ pub struct Sender {
     /// What is under way, the newest last (`seq - 1`), and its bytes.
     under_way: VecDeque<Left>,
     under_way_bytes: u64,
+    /// The newest that the viewer has.
+    highest: Option<u64>,
+    /// The viewer had a part of a picture.
+    carried: bool,
+    /// The line stands still, with a good number of datagrams under way: nothing new is made for it.
+    still: bool,
     /// When something last passed, or began to be under way after everything had.
     passed_at: u64,
     /// What was under way was given up without word of it.
@@ -207,6 +221,9 @@ impl Sender {
             checkpoints: VecDeque::with_capacity(CHECKPOINTS),
             under_way: VecDeque::new(),
             under_way_bytes: 0,
+            highest: None,
+            carried: false,
+            still: false,
             passed_at: now,
             unheard: false,
             patient_from: now,
@@ -260,6 +277,7 @@ impl Sender {
         self.last_resync = None;
         self.resync_asked = false;
         self.tail = None;
+        self.still = false; // the first frame of an epoch goes out in any case
     }
 
     /// Queues one `VideoFrame`, as TCP would carry it. False = not streaming, or the epoch is used up.
@@ -292,10 +310,10 @@ impl Sender {
         true
     }
 
-    /// So much waits that encoding another frame only adds delay (§9.8).
+    /// So much waits, or nothing gets through, that encoding another frame only adds delay (§9.8).
     pub fn backed_up(&self) -> bool {
         let paced = (self.pacer.rate as f64 / 8.0 * BACKLOG as f64 / 1e6) as usize;
-        self.pending > paced.min(BACKLOG_BYTES)
+        self.still || self.pending > paced.min(BACKLOG_BYTES)
     }
 
     /// A keyframe hasn't left completely: it answers a request for one.
@@ -434,7 +452,7 @@ impl Sender {
         let srtt = self.srtt.unwrap_or(0.0);
         let (passed, rtt) = self.pass(f.highest, now);
         // One that comes late, through a long queue, still comes.
-        let patience = (2.0 * srtt).max(300_000.0) as u64;
+        let patience = if self.carried { (4.0 * srtt).max(ALL_LOST_LATER) } else { (2.0 * srtt).max(ALL_LOST_FOR) } as u64;
         let settled = now.checked_sub(patience).filter(|&t| self.passed_at <= t).and_then(|t| self.sent_by(t));
         if settled.is_some_and(|s| s >= f.highest + ALL_LOST) {
             return self.fail(format!("the viewer reports that none of the last {ALL_LOST} datagrams arrived"), false);
@@ -472,12 +490,21 @@ impl Sender {
     fn pass(&mut self, highest: u64, now: u64) -> (u64, Option<u64>) {
         let first = self.seq - self.under_way.len() as u64;
         let mut rtt = None;
+        // Also one that was given up.
+        if self.highest.is_none_or(|h| highest > h) {
+            self.highest = Some(highest);
+            if self.still {
+                self.stats.stills += 1;
+                self.stats.longest_still = self.stats.longest_still.max(now.saturating_sub(self.passed_at));
+            }
+            (self.passed_at, self.patient_from, self.unheard, self.still) = (now, now, false, false);
+        }
         for _ in first..=highest {
             let Some(l) = self.under_way.pop_front() else { break };
             self.under_way_bytes -= u64::from(l.bytes);
-            (self.passed_at, self.patient_from, self.unheard) = (now, now, false);
             rtt = l.fresh.then(|| now.saturating_sub(l.at));
         }
+        self.carried |= rtt.is_some();
         (self.stats.bytes - self.under_way_bytes, rtt)
     }
 
@@ -493,8 +520,8 @@ impl Sender {
         }
     }
 
-    /// The line became much slower, and what waits was made for the old bitrate. Nobody has seen
-    /// any of it: a keyframe at the new bitrate is there sooner.
+    /// The line became much slower, or stands still, and what waits was made before. Nobody has seen
+    /// any of it: a new keyframe is there sooner.
     fn drop_unsent(&mut self) {
         let from = self.messages.partition_point(|m| m.next > 0);
         let Some(first) = self.messages.get(from) else { return };
@@ -644,6 +671,11 @@ impl Sender {
         // No word of what is under way: the viewer hears nothing, or can't say so.
         if !self.under_way.is_empty() && now >= self.patient_from + self.rate.patience() {
             self.unheard = true;
+            if self.under_way.len() as u64 >= ALL_LOST {
+                // The newest picture then, not all that were made in between.
+                self.still = true;
+                self.drop_unsent();
+            }
             let bytes = std::mem::take(&mut self.under_way_bytes);
             self.under_way.clear();
             self.news(|r| {

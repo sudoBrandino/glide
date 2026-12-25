@@ -2942,10 +2942,12 @@ carries video starts a new **epoch**:
 
 The host moves the video back to TCP (§9.6), dropping the path, when any of these happens:
 - it has authenticated nothing from the viewer for **3 s**;
-- `Feedback` shows that none of the last 20 datagrams it sent more than `max(2 · srtt, 300 ms)`
-  ago arrived (all their `seq`s are above the latest `highest_rx`), and `highest_rx` hasn't moved for as
-  long either; datagrams sent more recently
-  don't count, since no `Feedback` could report them yet;
+- `Feedback` shows that none of the last 20 datagrams it sent more than `max(2 · srtt, 300 ms)` ago
+  arrived (all their `seq`s are above the latest `highest_rx`), and `highest_rx` hasn't moved for as long
+  either; datagrams sent more recently don't count, since no `Feedback` could report them yet. Once the
+  viewer has had a fragment on this path, it is `max(4 · srtt, 1 s)`: a line that stands still for a moment
+  (Wi-Fi, mobile data and VPNs do) is no failed path. TCP stands still there, too, and needs longer to
+  recover;
 - loss stays above 20% for 2 s while the rate controller is at its floor;
 - it gets `UdpClose` from the viewer, whatever its reason (a receiver treats a reason it doesn't
   know as a close; senders use only 1–3);
@@ -3024,7 +3026,9 @@ that. The rules are the same for video on UDP and on TCP, and in both hosts: `Ra
 - **Old frames.** If the bitrate falls and what waits would take over 300 ms at the new pace, the frames of
   which nothing was sent yet are dropped, and the next one is a resync point.
 - **Lost altogether.** If nothing that is under way passes for `2 · base + 300 ms`, it counts as lost, and
-  the window halves.
+  the window halves. If it was 20 datagrams or more, the line stands still: frames of which nothing was sent
+  yet are dropped, none is encoded until `highest_rx` moves, and the next one is a resync point. So the
+  viewer gets the newest picture then, not all that were made in between.
 
 ### 9.9 Local switches
 

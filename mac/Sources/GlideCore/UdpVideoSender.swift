@@ -182,11 +182,22 @@ public final class UdpVideoSender {
     /// So many datagrams, all lost and nothing else heard of, show that a path carries nothing (§9.7).
     /// A path nothing is known about yet has no more than 27 under way.
     private static let allLost: UInt64 = 20
+    /// And nothing for so long, µs, or two round trips. Once a path has carried pictures: four. Wi-Fi, mobile
+    /// data and VPNs stand still for a good part of a second now and then. That is over sooner than TCP, which
+    /// stood still as well, is back at speed.
+    private static let allLostFor = 300_000.0
+    private static let allLostLater = 1_000_000.0
     /// Datagrams that left and that no report has passed yet, the newest last (`txSeq - 1`), and their
     /// bytes. `fresh`: a fragment for the first time. The viewer reports it soon, so its report times
     /// the round trip.
     private var underWay: ArraySlice<(bytes: Int, us: UInt64, fresh: Bool)> = []
     public private(set) var underWayBytes: UInt64 = 0
+    /// The newest that the viewer has.
+    private var highest: UInt64?
+    /// The viewer had a part of a picture.
+    private var carried = false
+    /// The line stands still, with a good number of datagrams under way: nothing new is made for it.
+    private var still = false
     /// When something last passed, or began to be under way after everything had.
     private var passedUs: UInt64
     /// What was under way was given up without word of it.
@@ -204,6 +215,8 @@ public final class UdpVideoSender {
     public struct Stats: Sendable {
         public var datagrams = 0, bytes = 0, fragments = 0, retransmits = 0, tailProbes = 0
         public var nackRanges = 0, feedbacks = 0, rxDropped = 0, messages = 0, resyncRequests = 0, roams = 0
+        /// How often the line stood still, and the longest time.
+        public var stills = 0, longestStillUs: UInt64 = 0
     }
     public private(set) var stats = Stats()
 
@@ -251,6 +264,7 @@ public final class UdpVideoSender {
     }
 
     private func clearStream() {
+        still = false  // the first frame of an epoch goes out in any case
         messages.removeAll()
         retx.removeAll(); retxHead = 0
         pendingBytes = 0
@@ -289,10 +303,10 @@ public final class UdpVideoSender {
     public var backlogBytes: Int { pendingBytes }
 
     /// Backpressure (§9.8): skip encoding while more than `backlogUs` of data at the pace rate,
-    /// or `backlogMaxBytes`, waits in the pacer.
+    /// or `backlogMaxBytes`, waits in the pacer, or while nothing gets through.
     public var backedUp: Bool {
         let paced = Int(Double(pacer.rateBps) / 8 * Double(limits.backlogUs) / 1e6)
-        return pendingBytes > min(paced, limits.backlogMaxBytes)
+        return still || pendingBytes > min(paced, limits.backlogMaxBytes)
     }
 
     /// A base keyframe still has fragments that never left (a viewer's RequestKeyframe is
@@ -326,8 +340,8 @@ public final class UdpVideoSender {
         if rate.bitrate < before, Double(pendingBytes) * 8e6 / Double(pacer.rateBps) > limits.staleUs { dropUnsent() }
     }
 
-    /// The line became much slower, and what waits was made for the old bitrate. Nobody has seen any
-    /// of it: a keyframe at the new bitrate is there sooner.
+    /// The line became much slower, or stands still, and what waits was made before. Nobody has seen any
+    /// of it: a new keyframe is there sooner.
     private func dropUnsent() {
         guard let i = messages.firstIndex(where: { $0.nextNew == 0 }) else { return }
         nextMsgSeq = messages[i].seq
@@ -426,7 +440,8 @@ public final class UdpVideoSender {
         // `allLost` all lie above highest_rx: none arrived.
         // One that comes late, through a long queue, still comes: so nothing passed for as long, either.
         let (passed, rtt) = pass(f.highestRx, nowUs: nowUs)
-        let patience = UInt64(max(2 * (srttUs ?? 0), 300_000))
+        let srtt = srttUs ?? 0
+        let patience = UInt64(carried ? max(4 * srtt, Self.allLostLater) : max(2 * srtt, Self.allLostFor))
         if nowUs >= patience, passedUs <= nowUs - patience, let settled = lastSent(atOrBefore: nowUs - patience), settled >= f.highestRx + Self.allLost {
             fail("the viewer's Feedback shows none of the last \(Self.allLost) datagrams sent arrived")
             return
@@ -467,13 +482,22 @@ public final class UdpVideoSender {
     private func pass(_ highest: UInt64, nowUs: UInt64) -> (bytes: UInt64, rtt: UInt64?) {
         let first = txSeq - UInt64(underWay.count)
         var rtt: UInt64?
+        // Also one that was given up.
+        if self.highest.map({ highest > $0 }) ?? true {
+            self.highest = highest
+            if still {
+                stats.stills += 1
+                stats.longestStillUs = max(stats.longestStillUs, nowUs - min(passedUs, nowUs))
+            }
+            (passedUs, patientFromUs, unheard, still) = (nowUs, nowUs, false, false)
+        }
         if highest >= first {
             let n = Int(min(highest - first + 1, UInt64(underWay.count)))
             for d in underWay.prefix(n) { underWayBytes -= UInt64(d.bytes) }
             if n > 0 {
                 let newest = underWay[underWay.startIndex + n - 1]
                 rtt = newest.fresh ? nowUs - min(newest.us, nowUs) : nil
-                (passedUs, patientFromUs, unheard) = (nowUs, nowUs, false)
+                if newest.fresh { carried = true }
             }
             underWay = underWay.dropFirst(n)
         }
@@ -619,6 +643,11 @@ public final class UdpVideoSender {
         // No word of what is under way: the viewer hears nothing, or can't say so.
         if !underWay.isEmpty, nowUs >= patientFromUs + rate.patience {
             unheard = true
+            if underWay.count >= Int(Self.allLost) {
+                // The newest picture then, not all that were made in between.
+                still = true
+                dropUnsent()
+            }
             let bytes = underWayBytes
             underWay = []
             underWayBytes = 0

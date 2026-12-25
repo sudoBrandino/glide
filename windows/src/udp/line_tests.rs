@@ -38,6 +38,8 @@ pub(super) struct Line {
     pub queue: u64,
     /// Of 1000 datagrams or segments.
     pub loss: u64,
+    /// From when on datagrams don't get through any more.
+    pub blocked: Option<u64>,
 }
 
 enum Packet {
@@ -285,6 +287,8 @@ pub(super) struct Report {
     pub died_old: Option<u64>,
     /// When the bitrate was at its ceiling first.
     pub full: Option<u64>,
+    /// Every picture: when it was made, and when the viewer had it.
+    pub pictures: Vec<(u64, u64)>,
     pub log: Vec<String>,
 }
 
@@ -321,7 +325,7 @@ pub(super) fn session(line: Line, secs: u64, ceiling: u64, fps: u64, shows: Show
     let (mut key, mut id, mut due) = (true, 0u32, 0u64);
     let mut made = BTreeMap::<u32, u64>::new();
     let (mut pong_at, mut ping_at) = (0u64, 0u64);
-    let mut out = Report { seconds: vec![], died: None, died_old: None, full: None, log: vec![] };
+    let mut out = Report { seconds: vec![], died: None, died_old: None, full: None, pictures: vec![], log: vec![] };
     let (mut cur, mut delays) = (Second::default(), Vec::<u64>::new());
     // What the viewer goes by: when anything arrived.
     let mut heard = 0u64;
@@ -356,6 +360,7 @@ pub(super) fn session(line: Line, secs: u64, ceiling: u64, fps: u64, shows: Show
         }
         let mut shown = |made: u64, cur: &mut Second| {
             cur.shown += 1;
+            out.pictures.push((made, now));
             while keys.front().is_some_and(|k| k.1 <= made) {
                 typed.push((now - keys.pop_front().unwrap().0) / MS);
             }
@@ -512,6 +517,9 @@ pub(super) fn session(line: Line, secs: u64, ceiling: u64, fps: u64, shows: Show
             at += 1;
         }
         for (size, p) in leaving {
+            if matches!(p, Packet::Udp(_)) && wire.line.blocked.is_some_and(|t| now >= t) {
+                continue;
+            }
             wire.put(size, p, &mut rng);
         }
         now += TICK;
@@ -535,17 +543,18 @@ pub(super) fn session(line: Line, secs: u64, ceiling: u64, fps: u64, shows: Show
 
 fn lines() -> Vec<(&'static str, fn() -> Line)> {
     vec![
-        ("5 Mbps, 150 ms, deep queue", || Line { rate: vec![(0, 5_000_000)], rtt: 150 * MS, queue: 1_500_000, loss: 0 }),
-        ("20 Mbps, 80 ms", || Line { rate: vec![(0, 20_000_000)], rtt: 80 * MS, queue: 1_000_000, loss: 0 }),
-        ("2 Mbps, 300 ms, 1% loss", || Line { rate: vec![(0, 2_000_000)], rtt: 300 * MS, queue: 500_000, loss: 10 }),
-        ("100, then 5 Mbps from 20 s", || Line { rate: vec![(0, 100_000_000), (20 * SECOND, 5_000_000)], rtt: 40 * MS, queue: 1_500_000, loss: 0 }),
+        ("5 Mbps, 150 ms, deep queue", || Line { rate: vec![(0, 5_000_000)], rtt: 150 * MS, queue: 1_500_000, loss: 0, blocked: None }),
+        ("20 Mbps, 80 ms", || Line { rate: vec![(0, 20_000_000)], rtt: 80 * MS, queue: 1_000_000, loss: 0, blocked: None }),
+        ("2 Mbps, 300 ms, 1% loss", || Line { rate: vec![(0, 2_000_000)], rtt: 300 * MS, queue: 500_000, loss: 10, blocked: None }),
+        ("100, then 5 Mbps from 20 s", || Line { rate: vec![(0, 100_000_000), (20 * SECOND, 5_000_000)], rtt: 40 * MS, queue: 1_500_000, loss: 0, blocked: None }),
         ("Wi-Fi, 300 Mbps, 4 ms, stands still for 150 ms every 3 s", || Line {
             rate: (0..20).flat_map(|i| [(3 * i * SECOND, 300_000_000), (3 * i * SECOND + 2 * SECOND, 1_000), (3 * i * SECOND + 2150 * MS, 300_000_000)]).collect(),
             rtt: 4 * MS,
             queue: 6_000_000,
             loss: 3,
+            blocked: None,
         }),
-        ("1 Gbps, 1 ms", || Line { rate: vec![(0, 1_000_000_000)], rtt: MS, queue: 2_000_000, loss: 0 }),
+        ("1 Gbps, 1 ms", || Line { rate: vec![(0, 1_000_000_000)], rtt: MS, queue: 2_000_000, loss: 0, blocked: None }),
     ]
 }
 
@@ -557,7 +566,7 @@ fn a_slow_line_keeps_the_session() {
     // and ms without a Pong.
     type Case = (&'static str, u64, Line, bool, std::ops::Range<f64>, u64, u64);
     fn line(rates: &[(u64, u64)], rtt: u64, queue: u64, loss: u64) -> Line {
-        Line { rate: rates.iter().map(|&(s, mbps)| (s * SECOND, mbps * 1_000_000)).collect(), rtt: rtt * MS, queue, loss }
+        Line { rate: rates.iter().map(|&(s, mbps)| (s * SECOND, mbps * 1_000_000)).collect(), rtt: rtt * MS, queue, loss, blocked: None }
     }
     let (five, two) = (line(&[(0, 5)], 150, 1_500_000, 0), line(&[(0, 2)], 300, 500_000, 10));
     let (drop, home) = (line(&[(0, 100), (3, 5)], 40, 1_500_000, 0), line(&[(0, 1000)], 1, 2_000_000, 0));
@@ -585,6 +594,37 @@ fn a_slow_line_keeps_the_session() {
             });
         }
     });
+}
+
+/// A line that stands still for a moment keeps the video on UDP, and then the viewer gets the newest
+/// picture, not all that were made in between.
+#[test]
+fn a_pause_is_no_failed_path() {
+    // For how long, and at most: pictures from in between, and ms until one made after it shows. In 0.35 s
+    // there is no sure sign of a pause yet.
+    for (ms, old, new) in [(350, 20, 500), (500, 10, 250), (800, 10, 250)] {
+        for at in [2100, 2171, 2333] {
+            let (from, to) = (at * MS, (at + ms) * MS);
+            let line = Line { rate: vec![(0, 80_000_000), (from, 1_000), (to, 80_000_000)], rtt: 50 * MS, queue: 6_000_000, loss: 1, blocked: None };
+            let r = session(line, 5, 40_000_000, 60, Shows::Video, Host::New, true);
+            let what = format!("{ms} ms from {at} ms: {:?} {:?}", r.log, r.seconds);
+            assert!(r.seconds.iter().all(|s| s.udp) && r.log.len() == 1, "{what}");
+            let between = r.pictures.iter().filter(|p| (from..to - 50 * MS).contains(&p.0)).count();
+            let shows = r.pictures.iter().find(|p| p.0 >= to).map(|p| (p.1 - to) / MS);
+            assert!(between <= old && shows.is_some_and(|t| t <= new), "{between} old ones, then {shows:?}: {what}");
+        }
+    }
+}
+
+/// Where datagrams stop getting through for good, the video moves to TCP soon, and stays there.
+#[test]
+fn a_blocked_path_moves_the_video_once() {
+    let line = Line { rate: vec![(0, 80_000_000)], rtt: 50 * MS, queue: 6_000_000, loss: 0, blocked: Some(4500 * MS) };
+    let r = session(line, 16, 40_000_000, 60, Shows::Video, Host::New, true);
+    let what = format!("{:?} {:?}", r.log, r.seconds);
+    assert!(r.seconds.iter().enumerate().all(|(i, s)| s.udp == (i < 5)) && r.died.is_none(), "{what}");
+    let gap = r.pictures.windows(2).map(|p| p[1].1 - p[0].1).max().unwrap();
+    assert!((SECOND..1600 * MS).contains(&gap), "{} ms without a picture: {what}", gap / MS);
 }
 
 /// What the lines do to a session, as a table (`LINE_FULL=1`: second by second; `LINE_ONLY=Wi-Fi`: one line).

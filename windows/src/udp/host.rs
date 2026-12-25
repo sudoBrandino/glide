@@ -107,7 +107,7 @@ impl HostPath {
         self.with(|s| {
             let st = &s.stats;
             format!(
-                "to {}, round trip {}, loss {}, queueing {:.1} ms, {}/{} Mbps, {} datagrams ({} MiB, {} sent again, {} tail probes), {} reports with {} gaps, {} keyframes asked for, {} address changes, {} dropped",
+                "to {}, round trip {}, loss {}, queueing {:.1} ms, {}/{} Mbps, {} datagrams ({} MiB, {} sent again, {} tail probes), {} reports with {} gaps, {} keyframes asked for, {} address changes, {} dropped, stood still {} times (at most {} ms)",
                 s.destination(),
                 s.srtt_ms().map_or("unknown".into(), |ms| format!("{ms:.1} ms")),
                 s.rate.loss.map_or("unknown".into(), |l| format!("{:.1}%", l * 100.0)),
@@ -123,6 +123,8 @@ impl HostPath {
                 st.resyncs,
                 st.moves,
                 st.dropped,
+                st.stills,
+                st.longest_still / 1000,
             )
         })
     }
