@@ -86,4 +86,11 @@ import Testing
             #expect(table.visibleRect.minY <= table.rect(ofRow: 0).minY)
         }
     }
+
+    @Test func nearbyIsAsWideAsTheFields() throws {
+        let editor = ConnectionEditor(title: "Add Computer", saveTitle: "Add", draft: ConnectionDraft(), groups: [], looksNearby: true)
+        editor.panel.layoutIfNeeded()
+        let address = try #require(views(NSTextField.self, in: editor.panel.contentView).first { $0.placeholderString?.contains("gaming-pc.local") == true })
+        #expect(editor.nearby?.frame.width == address.frame.width)
+    }
 }

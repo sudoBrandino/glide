@@ -1163,6 +1163,7 @@ final class ConnectionEditor: NSObject {
             let row = grid.insertRow(at: 0, with: [label("Nearby:"), nearby])
             row.rowAlignment = .none
             row.yPlacement = .top
+            row.cell(at: 1).xPlacement = .fill  // as wide as the fields below it
             row.bottomPadding = 8
             nearby.onTake = { [weak self] f in self?.take(f) }
         }
