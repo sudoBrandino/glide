@@ -347,12 +347,35 @@ impl Desk for Pc {
 
     fn full_screen(&mut self) -> bool {
         // SAFETY: no arguments.
-        unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| [QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE].contains(&s))
+        match unsafe { SHQueryUserNotificationState() } {
+            Ok(QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE) => true,
+            // Glide's own black window counts as such a program as well, so look for a real one.
+            Ok(_) if super::curtain::is_up() => {
+                // SAFETY: no arguments.
+                let front = unsafe { GetForegroundWindow() };
+                window(front).is_some() && fills_a_monitor(front)
+            }
+            Ok(s) => s == QUNS_BUSY,
+            Err(_) => false,
+        }
     }
 }
 
 fn percent(p: u32) -> u32 {
     p * SCALE_1 / 100
+}
+
+/// All of its monitor and without a title bar. (A maximized window reaches beyond its monitor.)
+fn fills_a_monitor(h: HWND) -> bool {
+    // SAFETY: calls that only read, into variables of the right size. A handle that is gone makes them fail.
+    unsafe {
+        let (mut r, mut m) = (RECT::default(), MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() });
+        if GetWindowRect(h, &mut r).is_err() || !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut m).as_bool() {
+            return false;
+        }
+        let all = m.rcMonitor;
+        GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_CAPTION.0 != WS_CAPTION.0 && r.left <= all.left && r.top <= all.top && r.right >= all.right && r.bottom >= all.bottom
+    }
 }
 
 /// `h`, if it is a window that the user sees as one and that isn't Glide's own.
@@ -405,6 +428,20 @@ mod tests {
         assert_eq!(visible(&back), visible(&modes));
         assert_eq!(from_text::<DISPLAYCONFIG_PATH_INFO>(&to_text(&paths)).unwrap().len(), paths.len());
         assert!(["", "0", "00", "xy"].iter().all(|s| from_text::<DISPLAYCONFIG_PATH_INFO>(s).is_none()));
+    }
+
+    #[test]
+    fn a_full_screen_window_fills_its_monitor() {
+        // SAFETY: hidden windows of this test, closed again.
+        unsafe {
+            let (cx, cy) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+            for (style, h, full) in [(WS_POPUP, cy, true), (WS_POPUP, cy - 1, false), (WS_OVERLAPPEDWINDOW, cy, false)] {
+                let w = CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("STATIC"), None, style, 0, 0, cx, h, None, None, None, None).unwrap();
+                assert_eq!(fills_a_monitor(w), full, "{style:?} {h}");
+                DestroyWindow(w).unwrap();
+            }
+        }
+        assert!(!fills_a_monitor(HWND::default()));
     }
 
     /// On whatever PC runs this: only reads.

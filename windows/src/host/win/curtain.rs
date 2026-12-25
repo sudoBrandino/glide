@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::core::{s, w, Error, BOOL, HRESULT};
+use windows::core::{s, w, Error, BOOL, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
@@ -42,6 +42,7 @@ const HANGS: u64 = 3000;
 const ASKS: Duration = Duration::from_millis(500);
 /// Wider than a 4K display on every side.
 const MARGIN: i32 = 4096;
+const CLASS: PCWSTR = w!("GlidePrivacy");
 
 /// Windows 10 version 2004: older ones show the window to the viewer as well, black.
 pub fn possible() -> bool {
@@ -57,6 +58,12 @@ fn windows_build() -> Option<u32> {
     };
     r.ok().ok()?;
     String::from_utf16_lossy(&text).trim_end_matches('\0').parse().ok()
+}
+
+/// Whether the black window is there. Windows counts it as a full-screen program.
+pub(super) fn is_up() -> bool {
+    // SAFETY: only looks for a name.
+    unsafe { FindWindowW(CLASS, None) }.is_ok()
 }
 
 /// Black while its thread runs.
@@ -335,9 +342,8 @@ fn show(tell: mpsc::Sender<Event>, ready: mpsc::Sender<Result<isize, String>>) {
 /// # Safety
 /// The thread that calls it runs the window's messages.
 unsafe fn open() -> Result<Window, Error> {
-    let class = w!("GlidePrivacy");
     let module = GetModuleHandleW(None)?;
-    let c = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: module.into(), lpszClassName: class, hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0), ..Default::default() };
+    let c = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: module.into(), lpszClassName: CLASS, hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0), ..Default::default() };
     if RegisterClassW(&c) == 0 {
         let e = Error::from_thread();
         if e.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
@@ -346,7 +352,7 @@ unsafe fn open() -> Result<Window, Error> {
     }
     let r = area();
     let style = WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
-    let hwnd = CreateWindowExW(style, class, w!("Glide"), WS_POPUP, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, Some(module.into()), None)?;
+    let hwnd = CreateWindowExW(style, CLASS, w!("Glide"), WS_POPUP, r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, Some(module.into()), None)?;
     let window = Window(hwnd);
     SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA)?;
     SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)?;
