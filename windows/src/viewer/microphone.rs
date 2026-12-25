@@ -822,7 +822,7 @@ mod tests {
         }
         let t = Test::new(true);
         let (gate, (wrote, written)) = (Arc::new(Mutex::new(())), mpsc::channel());
-        let sender = Sender::with_writer(Box::new(Gate(gate.clone(), wrote)), None, Sealer::new(&[7; 32]));
+        let sender = Sender::with_writer(Box::new(Gate(gate.clone(), wrote)), None, Sealer::new(&crate::handshake::random32()));
         t.mic.connected(sender.clone());
         t.mic.on_msg(&SoundMsg::Caps { flags: SOUND_CAPS_MICROPHONE });
         t.mic.toggle();
@@ -879,7 +879,7 @@ mod tests {
         }
         let t = Test::new(true);
         let ((go, stuck), (wrote, written)) = (mpsc::channel(), mpsc::channel());
-        t.mic.connected(Sender::with_writer(Box::new(Stuck(stuck, wrote)), None, Sealer::new(&[7; 32])));
+        t.mic.connected(Sender::with_writer(Box::new(Stuck(stuck, wrote)), None, Sealer::new(&crate::handshake::random32())));
         t.mic.on_msg(&SoundMsg::Caps { flags: SOUND_CAPS_MICROPHONE });
         t.mic.toggle();
         t.host(MIC_RECORDING, 0);
