@@ -68,4 +68,13 @@ import Testing
         #expect(try height(3, 1400) == one)
         #expect(try height(3, 540) > one + 20)
     }
+
+    @Test func connectStaysAtTheRight() throws {
+        for computers in [[], [SavedConnection(name: "Studio PC", address: "192.0.2.10")]] {
+            try window(nil, computers) { w in
+                let connect = try #require(views(NSButton.self, in: w.contentView).first { $0.title == "Connect" })
+                #expect(connect.convert(connect.bounds, to: nil).maxX == w.frame.width - 20)
+            }
+        }
+    }
 }
