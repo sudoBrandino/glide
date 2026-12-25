@@ -15,9 +15,11 @@ Pushing a tag `vX.Y.Z` runs [`.github/workflows/release.yml`](../.github/workflo
 | `windows-build` | Ubuntu | `Glide.exe`, `glide-client.exe`, `glide-host.exe` (cargo test, MinGW cross-build) |
 | `mac` | macOS, `release` environment | `Glide-X.Y.Z-macos-universal.{zip,dmg,pkg}` (one app, `Glide.app`, for Apple silicon and Intel; up to 0.7 these were `Glide-Host-*` and `Glide-Viewer-*`): the app signed with the Developer ID Application certificate (hardened runtime, secure timestamp), the pkg signed with the Developer ID Installer certificate, app, DMG and pkg notarized and stapled |
 | `windows` | Windows, `release` environment | `Glide-X.Y.Z-windows-x64.zip` with the three exes and `Glide-X.Y.Z-windows-x64.msi`, signed when a Windows signer is set up (none is today) |
-| `windows-files` | Windows | nothing: unpacks the finished zip and MSI and checks that nothing unreleased is in them (`windows/tests/release-files.ps1`; `windows-msix` does the same for its package). `publish` waits for it |
+| `windows-files` | Windows | nothing: unpacks the finished zip and MSI and checks that nothing unreleased is in them and no program was built for tests (`windows/tests/release-files.ps1`; `windows-msix` does the same for its package). `publish` waits for it |
 | `windows-msix` | Windows | `Glide_x64.msix` for the Microsoft Store, unsigned, as the separate workflow artifact `release-windows-msix`; not part of the GitHub Release ([Microsoft Store](#microsoft-store-msix)) |
 | `publish` | Ubuntu | downloads `release-mac` and `release-windows` by name and checks that they hold exactly the five packages of this version (`tools/release.sh verify`, nothing missing or extra), then `SHA256SUMS`, the Homebrew cask, release notes, the same check of the final set (`verify-final`), build provenance attestation, a **draft** GitHub Release |
+
+| `update-list` | Ubuntu | starts [`update-list.yml`](../.github/workflows/update-list.yml), which signs `glide-update.txt` and adds it to the draft. Skipped unless the key is on GitHub: normally the maintainer signs on their own computer ([The update key](#the-update-key)). Never for release candidates |
 
 **Each tag release waits for the maintainer's approval.** `mac` and `windows` run in the protected
 `release` environment, which holds the signing secrets. Both wait for `check` and `windows-build`,
@@ -250,6 +252,115 @@ gh variable set SIGNPATH_EXES_ARTIFACT_CONFIGURATION_SLUG --body exes
 gh variable set SIGNPATH_MSI_ARTIFACT_CONFIGURATION_SLUG --body msi
 gh secret set SIGNPATH_API_TOKEN --env release      # paste the token
 ```
+
+## The update key
+
+Glide installs a new version itself only if `glide-update.txt` in the release is signed with a key it knows
+([design/UPDATES.md](design/UPDATES.md)). **Until the steps below are done, nobody is asked about updates and
+no app updates itself**: a copy that doesn't know both keys asks nobody anything.
+
+[`tools/glide_update.py`](../tools/glide_update.py) can sign in two ways, and an app can't tell them apart:
+
+| | Where the key is | What is needed to sign |
+|---|---|---|
+| **On your own computer** (recommended) | in a file with a password, on a computer that builds nothing and runs no agents | that computer and the password. A stolen GitHub token, a changed workflow or a server that was broken into can't sign anything |
+| On GitHub | in the environment `update-signing` | the tag, and the approval of the reviewer. Whoever can approve as the maintainer can sign |
+
+### Once
+
+1. **Two key pairs**, on your own computer, never on a shared one or a server. The first signs the releases. The
+   second is the spare for the day the first one is lost or leaks. Each asks for a password of its own.
+
+   ```sh
+   umask 077; mkdir ~/glide-update-keys; cd ~/glide-update-keys
+   for k in current spare; do
+     openssl genpkey -algorithm ed25519 -aes-256-cbc -out $k.pem
+     echo "$k $(openssl pkey -in $k.pem -pubout -outform DER | tail -c 32 | base64)" >> public.txt
+   done
+   cat public.txt
+   ```
+
+   On a Mac use Homebrew's OpenSSL (`$(brew --prefix openssl@3)/bin/openssl`): the one from macOS can't make
+   these keys. `glide_update.py` finds it by itself.
+2. **Public halves into the app.** The two lines (`current …`, `spare …`) go to the end of
+   [`packaging/update-keys.txt`](../packaging/update-keys.txt), as a pull request, `current` first. They aren't
+   secret. Check: `python3 tools/glide_update.py keys packaging/update-keys.txt` says `keys: current, spare`.
+   Compare them with `public.txt` once more in the merged file: whoever has the keys that are in there decides
+   what every Glide installs.
+3. **A copy of the tool next to the key.** Read [`tools/glide_update.py`](../tools/glide_update.py) once and copy
+   it into the folder. Sign with this copy, never with the one from a release's checkout: that one could have been
+   changed together with the release. Take a new copy only after you have read what changed.
+4. **Put the spare away**: `spare.pem` onto something offline, apart from the first one, and its password not in
+   the same place. Delete it from the folder.
+
+**Never sign anything with the real spare key as a test**, not even a list that you delete afterwards. Whoever gets
+hold of such a list can use it at any time: every Glide that sees it stops taking releases from the first key. For
+tests and rehearsals make two other key pairs.
+
+The first release with both keys in it can't be installed by the versions before it: they know no key. From the
+release after that on, Glide updates itself.
+
+### With every release
+
+When the draft is complete, on that computer (`gh auth login` once; `gh` must be allowed to read the repository
+and to upload to a release):
+
+```sh
+cd ~/glide-update-keys
+python3 glide_update.py release vX.Y.Z --key current.pem
+```
+
+It checks that the tag's commit is on `main`, that no newer release is out, that the two files were built by
+`release.yml` from exactly this commit on GitHub's machines, and what is in the files. Then it shows the list, asks
+for the version and for the key's password, signs, checks the result as the apps do, and uploads it. Read the
+commit and the version before you type it. With `--no-upload` it leaves `glide-update.txt` in the folder instead.
+
+**Publish the draft only when `glide-update.txt` is in it.** A release without it can be downloaded as always, but
+Glide says *Couldn't check* instead of offering it. What people read about the new version comes from its
+`CHANGELOG.md` section: the first sentence of every entry, or, better, a `### In short` list at its top.
+
+If the key should never be on a computer with a network, `fetch` and `to-sign` make the few hundred bytes to sign on
+one computer, `openssl pkeyutl -sign -rawin -inkey current.pem -in message -out signature` signs them on the other,
+and `wrap` and `check` finish the list on the first.
+
+**After a year without a release** apps no longer take the list as fresh. The same command with the newest release's
+tag gives it a new date.
+
+**Before a release goes out**, also ask: can the version before it still read every file that this one writes? If
+the new one doesn't run well on somebody's computer, the old one comes back and has to live with those files.
+
+### On GitHub instead
+
+Only if signing on your own computer isn't possible. In this order; the last step switches it on, because naming an
+environment that doesn't exist makes GitHub create one without protection.
+
+1. Settings → Environments → *New environment* → `update-signing`. *Required reviewers*: the maintainer.
+   *Deployment branches and tags* → *Selected* → a **tag** rule `v*`, and nothing else. Turn off *Allow
+   administrators to bypass*.
+2. The key without its password, in that environment, not in the repository and not in `release`:
+
+   ```sh
+   openssl pkey -in current.pem | gh secret set UPDATE_SIGNING_KEY --env update-signing
+   ```
+3. `gh variable set GLIDE_UPDATE_SIGNING --body on`
+
+Then the run of [*Update list*](../.github/workflows/update-list.yml) waits for a second approval with every release,
+and does the same checks. After a year without a release: `gh workflow run update-list.yml --ref vX.Y.Z` with the
+newest release's tag. To go back to signing on your own computer, set the variable to `off` and delete the secret.
+
+### If the key leaks or is lost, or a list was signed by mistake
+
+Sign the next release with the spare: `glide_update.py release vX.Y.Z --key spare.pem`. Every installed Glide that
+sees one list from the spare key never again takes one from the key before it, whatever that key had signed. So
+this can't be undone: from then on the spare is the key in use.
+
+Before you tag that release, change `packaging/update-keys.txt`: the old `spare` line becomes `current` and stays
+above a new pair, which becomes `spare`. The tool signs only with the key that comes first in the tag's file, so a
+spare taken by mistake is refused before anything is uploaded.
+
+**The Mac's signing certificate matters too.** A Mac takes an update only if it is signed like the running app. When
+releases move from the self-signed certificate to a Developer ID, that one version has to be installed by hand, and
+macOS asks for the two permissions again. Say so in its notes.
 
 ## Getting the certificates and keys
 

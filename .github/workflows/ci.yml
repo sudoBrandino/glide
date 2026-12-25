@@ -175,7 +175,10 @@ jobs:
           python3 tools/glide_streams.py --vectors "$RUNNER_TEMP/m.json"     # §13 several displays at once
           cmp "$RUNNER_TEMP/m.json" docs/stream-vectors.json
           python3 tools/glide_streams.py --selftest
+          python3 tools/glide_update.py --vectors "$RUNNER_TEMP/l.json"     # §3.11 updates: messages, signed list, versions
+          cmp "$RUNNER_TEMP/l.json" docs/update-vectors.json
           python3 tools/glide_udp.py --selftest
+          python3 tools/glide_update.py --selftest
           python3 tools/mock_host.py --selftest                               # Python reference self-checks
       - name: Licenses of what the packages contain (THIRD_PARTY_NOTICES.txt)
         # Fails for a new or updated crate until the file is made again. Downloads the crates of
@@ -192,7 +195,7 @@ jobs:
           # shellcheck disable=SC2016  # the PowerShell is single-quoted on purpose
           for PS_FILE in install.ps1 packaging/windows/build-msi.ps1 packaging/windows/build-msix.ps1 \
               windows/tests/planted-dlls.ps1 windows/tests/repair-unelevated.ps1 windows/tests/release-files.ps1 \
-              windows/tests/secure-services.ps1; do
+              windows/tests/secure-services.ps1 windows/tests/update.ps1 windows/tests/update-user.ps1; do
             PS_FILE="$PS_FILE" pwsh -NoProfile -Command '$e = $null; [void][Management.Automation.Language.Parser]::ParseFile("$PWD/$env:PS_FILE", [ref]$null, [ref]$e); if ($e) { $e | ForEach-Object { "{0}: {1}" -f $_.Extent.StartLineNumber, $_.Message }; exit 1 }'
           done
           pwsh -NoProfile -File packaging/windows/build-msix.ps1 -TestStoreVersions  # the MSIX version table
@@ -538,6 +541,70 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  # One Glide.exe that plays every version in the job `update`. Its test hooks take other update keys, so it
+  # is never one to ship: windows/tests/release-files.ps1 refuses it.
+  cross-update:
+    permissions:
+      contents: read
+    name: Updates (cross-build of the test program)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - *mingw
+      - *rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: windows
+          shared-key: cross  # the same dependencies as the job `cross`, which saves them
+          save-if: false
+      - run: cargo build --locked --release --target x86_64-pc-windows-gnu --features test-hooks --bin Glide
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: update-test
+          path: windows/target/x86_64-pc-windows-gnu/release/Glide.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  # Glide updates itself, and stays whole when something goes wrong on the way.
+  update:
+    permissions:
+      contents: read
+    name: Updates (on Windows, as a standard user)
+    needs: [changes, cross-update]
+    if: ${{ !cancelled() && needs.changes.outputs.rust != 'false' && needs.cross-update.result == 'success' }}
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: update-test
+          path: out/update
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m pip install --only-binary=:all: --require-hashes -r tools/requirements.txt
+      - name: A build with test hooks can't be released
+        run: |
+          try { windows/tests/release-files.ps1 -Exe out/update/Glide.exe } catch { $why = "$_" }
+          "refused: $why"
+          if ($why -notlike '*built for tests*') { throw 'release-files.ps1 would let it through' }
+      - run: windows/tests/update.ps1 -Exe out/update/Glide.exe
+
   # Native Windows build (MSVC), and a smoke run of --probe (no GPU decoder on the runner,
   # so only check that it runs and exits cleanly; the decode verdict is informational).
   windows-release:
@@ -802,7 +869,7 @@ jobs:
     # Mac job must not say "CI OK": the commit would look ready to merge.
     name: ${{ inputs.without_mac && 'CI without a Mac (not enough to merge)' || 'CI OK' }}
     if: always()
-    needs: [changes, vectors, mac, rust, cross, cross-secure, linux, windows, windows-release, planted, secure, msi, msix]
+    needs: [changes, vectors, mac, rust, cross, cross-secure, cross-update, update, linux, windows, windows-release, planted, secure, msi, msix]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

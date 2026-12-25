@@ -2,6 +2,9 @@
 # ships. The build switch that keeps it out could be set by mistake, so this looks at the finished
 # files: no service, no program or helper of it, no code of its connection, nothing offered.
 #
+# And no program was built for tests: such a Glide takes other update keys and another server
+# (windows/src/update/mod.rs, `keys`).
+#
 #   release-files.ps1 -Exe dir\Glide.exe,...   each program, and what Glide.exe offers on the wire
 #   release-files.ps1 -Msi file                the installer: its files, services and registry values
 #   release-files.ps1 -Msix file               the Store package: its files and services
@@ -23,7 +26,10 @@ function Find-Marks([string]$File) {
     $wide = $text.Replace("`0", '')
     @($marks | Where-Object { $text.Contains($_, 'OrdinalIgnoreCase') -or $wide.Contains($_, 'OrdinalIgnoreCase') })
 }
+# Text that only a build with the feature `test-hooks` has, put together so that no search finds this file.
+$testBuild = 'GLIDE-TEST-' + 'VERSION'
 function Test-File([string]$File, [string]$What) {
+    if ([Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($File)).Contains($testBuild)) { $problems.Add("${What}: built for tests (cargo feature test-hooks)") }
     $found = Find-Marks $File
     if ($found) { $problems.Add("${What}: contains '$($found -join "', '")'") } else { "${What}: nothing of secure screens" }
 }

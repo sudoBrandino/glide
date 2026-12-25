@@ -762,6 +762,24 @@ jobs:
           fi
           echo "Draft release $TAG is ready for review: publish it from the Releases page." >> "$GITHUB_STEP_SUMMARY"
 
+  # The signed list that Glide takes updates from is made in its own workflow and protected
+  # environment (update-list.yml), which waits for its own approval.
+  update-list:
+    name: Start the update list
+    needs: [check, publish]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') && vars.GLIDE_UPDATE_SIGNING == 'on'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh workflow run update-list.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"
+          echo "Approve the run of 'Update list', then publish: without glide-update.txt nobody is offered this version." >> "$GITHUB_STEP_SUMMARY"
+
   publish-dry-run:
     name: Checksums and notes (dry run)
     needs: [check, mac-dry-run, windows-dry-run, windows-files-dry-run]
