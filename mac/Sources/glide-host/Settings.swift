@@ -874,7 +874,7 @@ struct SettingsView: View {
             } header: {
                 Text("Virtual display")
             } footer: {
-                note("Glide never mirrors or rearranges your physical displays. By default it streams them as they are and creates a virtual display with the viewer's exact pixels and refresh rate only when this Mac is headless (no monitor, or the lid closed); it is removed half a second after a physical display is back. “Add an extra virtual display” puts one beside your displays instead (docs/DISPLAY_MANAGEMENT.md). Turning it on or off applies now when no viewer is connected; the physical-display choice and “Make it the main display” apply from the next connection.")
+                note("Glide never mirrors or rearranges your physical displays. By default it streams them as they are and creates a virtual display with the viewer's exact pixels and refresh rate only when this Mac is headless (no monitor, or the lid closed); it is removed half a second after a physical display is back. “Add an extra virtual display” puts one beside your displays instead. Turning it on or off applies now when no viewer is connected; the physical-display choice and “Make it the main display” apply from the next connection.")
             }
         }
         .formStyle(.grouped)
@@ -930,7 +930,7 @@ struct SettingsView: View {
                             .onAppear { m.sawAway() }
                     }
                     HStack {
-                        TextField("Server link", text: $m.awayDraft, prompt: Text("https://meet.example.org/#KEY")).onSubmit { m.setAway() }
+                        TextField("Server link", text: $m.awayDraft, prompt: Text(verbatim: "https://meet.example.org/#KEY")).onSubmit { m.setAway() }
                         Button("Use") { m.setAway() }.disabled(m.awayDraft.trimmingCharacters(in: .whitespaces).isEmpty)
                     }
                     if let e = m.awayError { Text(e).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
