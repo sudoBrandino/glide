@@ -1034,7 +1034,7 @@ struct SettingsView: View {
                         note("Pairing with “\(who)”: compare the code on both screens.")
                     } else if open, let until = s.pairingUntil {
                         let left = max(0, Int(until.timeIntervalSinceNow.rounded(.up)))
-                        note(String(format: "Pairing is open for %d:%02d. Connect from the other computer; both screens show the same code.", left / 60, left % 60))
+                        note(String(format: "Pairing is open for %d:%02d. Connect from the other computer; both screens show the same code.", left / 60, left % 60) + PairingAnnouncement.why(s))
                     } else if let g = s.managed, !g.pairingAllowed {
                         note("Pairing is turned off by \(g.orgName ?? "your organization"). Others connect through Glide Cloud.")
                     } else {

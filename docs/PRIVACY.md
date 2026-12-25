@@ -11,9 +11,15 @@ talks only to the computers you pair it with. There are two exceptions, both off
 a [meeting point](#meeting-point-only-if-you-set-one), a server you choose to reach your computers from anywhere, and
 [managed mode](#managed-mode-glide-cloud), which only an organization's administrator can turn on.
 
-Glide has no telemetry, analytics, crash reporting, advertising or automatic update checks, and it
-does not announce itself on the network (no Bonjour/mDNS, no broadcast discovery). There
-is no Glide account.
+Glide has no telemetry, analytics, crash reporting, advertising or automatic update checks. There is no
+Glide account.
+
+A computer announces itself in the local network (Bonjour/mDNS, `_glide._tcp`) only while its pairing window
+is open (**Pair New Viewer…**, two minutes at most), so that the device you pair can find it. That stops when
+the window closes or a device is paired. The announcement carries the computer's name and port and nothing
+else: no version, no key, and no user name beyond what is in the computer's name. Like every announcement of
+this kind it also names the computer's local addresses. Outside pairing Glide announces nothing,
+and there is no broadcast discovery. With `--tailscale-only`, Glide never announces itself.
 
 ## What Glide sends, and to whom
 
@@ -28,6 +34,7 @@ is no Glide account.
 | The handshake: public keys and the viewer's name. The 6-digit code you compare is worked out on each computer, not sent | the other computer | when you connect or pair | don't connect |
 | A lookup of the computer's address in DNS, to learn its name | your network's DNS (usually your router); for a `.local` name the computers in your local network | after connecting to a computer with a private address such as 192.168.1.20 | save the computer by its name or its Tailscale address |
 | A lookup of that name, and the start of a handshake (one-time keys, not the viewer's name) | the same, and the computer that answers to the name | when a paired computer doesn't answer at its saved private address, or another one does | as above, or remove the computer |
+| The computer's name, port and local addresses, as an announcement (Bonjour/mDNS) | everyone in the local network | while the pairing window is open | close the pairing window |
 | A plain TCP connection attempt, no data | the address you typed | when you press **Test** | don't press Test |
 
 Every session is encrypted end to end (Noise XX with ChaCha20-Poly1305) between the two computers.

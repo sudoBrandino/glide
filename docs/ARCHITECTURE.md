@@ -60,7 +60,7 @@ else uses TCP. See [Transport and security](#transport-and-security).
 | Side | Module | Role |
 |---|---|---|
 | Host | `mac/Sources/GlideCore` | Byte codec, message types, Noise XX handshake (`Noise.swift`, `Crypto.swift`), records (`Channel.swift`), pairing logic and rate limiter (`Pairing.swift`), control socket, HID keymap. It is shared by `glide-host` (the Glide app), `glide-probe` and `glide-selftest`. |
-| Host | `glide-host/Trust.swift`, `TrustCLI.swift` | Host key file, paired-viewer list, pairing window + code confirmation (menu-bar alert, `glide-host --pair` over the control socket). |
+| Host | `glide-host/Trust.swift`, `TrustCLI.swift` | Host key file, paired-viewer list, pairing window + code confirmation (menu-bar alert, `glide-host --pair` over the control socket). `PairingAnnouncement.swift` announces this Mac in the local network while the window is open. |
 | Host | `glide-host/main.swift` | CLI and `host.json` config, permission checks, the listener or dialer, power assertions. |
 | Host | `glide-host/Session.swift` | One viewer connection: authentication, message dispatch, starting capture with retries, re-capture on display-mode changes and `ViewSize`, stats. |
 | Host | `glide-host/VideoLink.swift`, `SessionStreams.swift` | What sends one display's video (TCP or UDP, backpressure, limits), and the extra displays of a session with their share of the encoder and the network (PROTOCOL.md §13, [design/ALL_DISPLAYS.md](design/ALL_DISPLAYS.md)). |

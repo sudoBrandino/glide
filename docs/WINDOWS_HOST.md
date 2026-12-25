@@ -518,7 +518,7 @@ Only for a saved private address (such as `192.168.1.20`) of a computer you have
 addresses don't change, and a name you saved is looked up each time anyway. It can't work when the network
 has no name for the computer: `.local` names don't cross into another subnet, and not every router's DNS
 knows its computers. A computer with letters outside A to Z in its name has no `.local` name here. The
-first session after this update is what fills in the names. Glide announces nothing and scans nothing.
+first session after this update is what fills in the names. For this Glide announces nothing and scans nothing.
 
 ## Saved connections
 

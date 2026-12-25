@@ -417,6 +417,7 @@ hosting.options = hostOptions
 hosting.testMode = hostTestMode
 let pairing = PairingController.shared
 pairing.pairingAllowed = { Hosting.shared.isOn && ManagedHost.shared.policy.localPairingAllowed }
+if !hostTestMode { pairing.announcement = PairingAnnouncement() }
 pairing.refusalText = { Hosting.shared.isOn ? PairingController.pairingOffText : PairingController.hostingOffText }
 
 let app = NSApplication.shared

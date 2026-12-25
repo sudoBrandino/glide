@@ -74,12 +74,13 @@ cat > "$OUT/Contents/Info.plist" <<PLIST
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSLocalNetworkUsageDescription</key><string>Glide connects to the computers you control, and accepts connections from your paired devices while this Mac may be controlled.</string>
+  <key>NSLocalNetworkUsageDescription</key><string>Glide connects to the computers you control, and accepts connections from your paired devices while this Mac may be controlled. While you pair a new device, it can find this Mac by name.</string>
   <key>NSDesktopFolderUsageDescription</key><string>A computer that you paired is looking through this Mac's files, or sends some here. Settings, Sharing turns that off.</string>
   <key>NSDocumentsFolderUsageDescription</key><string>A computer that you paired is looking through this Mac's files, or sends some here. Settings, Sharing turns that off.</string>
   <key>NSDownloadsFolderUsageDescription</key><string>A computer that you paired is looking through this Mac's files, or sends some here. Settings, Sharing turns that off.</string>
   <key>NSRemovableVolumesUsageDescription</key><string>A computer that you paired is looking through this Mac's files, or sends some here. Settings, Sharing turns that off.</string>
   <key>NSAppleEventsUsageDescription</key><string>A device you allowed to control this Mac can then sign out, restart or shut it down.</string>
+  <key>NSBonjourServices</key><array><string>_glide._tcp</string></array>
 </dict>
 </plist>
 PLIST

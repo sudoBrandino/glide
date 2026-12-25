@@ -141,6 +141,11 @@ security step.** Decline any pairing prompt you didn't start.
   is sent only after the host key matched its pin.
 - A host tells its paired viewers the hardware and IP addresses of its network cards (at most four), inside the
   encrypted session and not in managed ones. The viewer keeps them until the pairing is removed.
+- While the pairing window is open (two minutes at most), the host announces its name, port and local
+  addresses to the local network (`_glide._tcp`), so anyone there can see that it waits to be paired. It
+  announces no version and no key, and nothing at any other time. A viewer treats the names it finds as a
+  hint for the address only: anyone in the network can announce any name, so what decides is still the
+  six-digit code, compared on both screens.
 - Record sizes and timing aren't hidden. An observer can tell when the screen changes, roughly
   how much, and **when keys are pressed** (each key event is its own small record). It can't
   tell which keys were pressed. Text typed on a phone's on-screen keyboard is sent as characters: there

@@ -148,6 +148,8 @@ final class PairingController: NSObject, @unchecked Sendable {
     var onOpen: (() -> Void)?
     /// Show the menu-bar alert (false for --selftest-ui / tests).
     var showAlerts = true
+    /// Announces this Mac in the local network while the window is open (nil: never). Main queue only.
+    var announcement: PairingAnnouncement?
     /// Org policy (ENTERPRISE.md §7, `allow_local_pairing`, `lan_mode`): may the window open?
     var pairingAllowed: () -> Bool = { true }
     static let pairingOffText = "Pairing new viewers is turned off by your organization"
@@ -186,7 +188,7 @@ final class PairingController: NSObject, @unchecked Sendable {
         let work = DispatchWorkItem { [weak self] in self?.windowExpired() }
         lock.lock(); expiry?.cancel(); expiry = work; lock.unlock()
         DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.2, execute: work)
-        DispatchQueue.main.async { self.onOpen?() }
+        DispatchQueue.main.async { self.onOpen?(); self.announcement?.follow(self.window) }
     }
 
     func cancelWindow(source: String) {

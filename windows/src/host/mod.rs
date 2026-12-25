@@ -14,6 +14,7 @@
 //! - `session`: one streaming session over the platform's picture, input and cursor; `cursor`: what
 //!   the viewer was told about the cursor (Linux);
 //! - `agent_link`: the prompts and status the app shows for the host;
+//! - `announce`: this computer's name in the local network, only while the pairing window is open;
 //! - `audio`: captured sound → frames (§3.2); `clipboard`: what clipboard sync sends and applies;
 //!   `files`: file transfer of one session (§6); `file_window` and `folders`: the folders here for the viewer (§15),
 //!   and `person`: what this computer's person is told about that;
@@ -35,6 +36,7 @@
 
 #[cfg(any(windows, target_os = "linux"))]
 pub mod agent_link;
+pub mod announce;
 pub mod audio;
 pub mod auth;
 pub mod clipboard;

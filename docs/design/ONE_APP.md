@@ -95,8 +95,8 @@ Decisions the owner already made:
   *Not paired* comes from the pin store.
 - **On your network** lists Tailscale peers that aren't saved yet (exists today:
   `glide-viewer/TailscaleCache.swift`, `windows/src/tailscale.rs`) and, in a later phase, LAN
-  computers that advertise Glide over Bonjour/DNS-SD (`_glide._tcp`, only while their switch is
-  on). **Add** saves it and starts pairing.
+  computers that advertise Glide over Bonjour/DNS-SD (`_glide._tcp`, only while their pairing
+  window is open). **Add** saves it and starts pairing.
 - **Your organization** is the Glide Cloud host list (`glide-viewer/CloudViewer.swift`,
   `windows/src/cloud/viewer.rs`), unchanged, shown only when managed.
 - The footer always says what *this* computer is doing; clicking it opens Settings → This
@@ -508,8 +508,8 @@ login-items profiles still apply (MDM test device if available).
 
 ### Phase 5: later
 
-- Bonjour/DNS-SD advertising and discovery on LAN (only while the switch is on; off under
-  `DisableLANMode`).
+- Bonjour/DNS-SD advertising and discovery on LAN (only while the pairing window is open; off
+  under `DisableLANMode`).
 - Mac→Mac and PC→PC once tested (lift the `platform` check).
 - Optional Windows SYSTEM service for UAC prompts and the sign-in screen (open question 4).
 
