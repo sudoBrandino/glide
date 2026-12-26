@@ -479,7 +479,8 @@ cmd_notes() {
       fi
       if [[ $signed != 1 ]]; then
         echo "> The Windows exes and the MSI are not code-signed: SmartScreen warns before they run and"
-        echo "> the publisher shows as unknown."
+        echo "> the publisher shows as unknown. Smart App Control in Windows 11 can block them without a way around it:"
+        echo "> then use the app from the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW), which is signed by Microsoft."
       fi
       echo "> Check every download against \`SHA256SUMS\` and its build provenance:"
       echo "> \`gh attestation verify <file> --repo sudoBrandino/glide\`."

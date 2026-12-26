@@ -264,6 +264,7 @@ Common problems:
 | Session starts but stays black (Mac) | Screen Recording not yet allowed by the user |
 | No remote input (Mac) | PPPC profile installed and its code requirement matches the deployed app (`codesign -dr - /Applications/Glide.app`) |
 | SmartScreen warning on Windows | The `.msi` and the programs in it aren't code-signed. Compare the hash with `SHA256SUMS`, or run `gh attestation verify <file> --repo sudoBrandino/glide` |
+| Windows blocks the `.msi` or `Glide.exe`, with no **Run anyway** | Smart App Control (Windows 11) can do that, because they aren't code-signed. There is no exception for a single app. On PCs managed by an organization it can be off already; **Windows Security → App & browser control → Smart App Control settings** shows it |
 
 ## 7. Update
 
