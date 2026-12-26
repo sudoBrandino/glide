@@ -576,9 +576,6 @@ pub fn at_start() -> bool {
     let started_by = std::env::var_os(STARTED_BY).is_some();
     // Not for the programs this one starts.
     std::env::remove_var(STARTED_BY);
-    if started_by {
-        error_windows(true);
-    }
     if !keys().complete() {
         return true;
     }
@@ -792,16 +789,8 @@ fn end_all(dir: &Path) {
     all_gone(dir, Duration::from_secs(10));
 }
 
-/// A program that can't run (a damaged file, a missing library) is an error for the helper, not a
-/// window that waits for somebody to click it away: nobody may be there. Programs started from this
-/// one take it over.
-fn error_windows(on: bool) {
-    use windows::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALERRORS, THREAD_ERROR_MODE};
-    unsafe {
-        SetErrorMode(if on { THREAD_ERROR_MODE(0) } else { SEM_FAILCRITICALERRORS });
-    }
-}
-
+/// A program that can't run (a damaged file, a missing library) is an error here, not a window
+/// (`dispatch::no_questions_from_windows`).
 fn start_glide(dir: &Path, args: &[String]) -> io::Result<Child> {
     let mut c = Command::new(dir.join("Glide.exe"));
     c.args(args).env(STARTED_BY, "1").current_dir(dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -885,7 +874,6 @@ pub fn finish() -> ExitCode {
         crate::viewer_log!("update: this Glide doesn't update itself, or it runs as administrator");
         return ExitCode::FAILURE;
     }
-    error_windows(false);
     let exe = std::env::current_exe().unwrap_or_default();
     let Some(dir) = exe.ancestors().nth(3).map(Path::to_path_buf) else { return ExitCode::FAILURE };
     let p = place(&dir);
