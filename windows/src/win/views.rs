@@ -358,6 +358,15 @@ pub(super) fn full_screen(on: bool, hwnd: HWND) {
     }
 }
 
+/// Where the window goes when it comes to another scale. Windows proposes a place that keeps its size for the
+/// eye; one in full screen fills the monitor it is on now. Each for itself, also when several are in full screen.
+pub(super) fn at_new_scale(hwnd: HWND, proposed: Rect) -> Rect {
+    if !is_fullscreen(hwnd) {
+        return proposed;
+    }
+    placement::monitor_desc(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }).map_or(proposed, |m| m.rect)
+}
+
 /// Fills a monitor with the window.
 fn enter(hwnd: HWND, to: Rect, activate: bool) {
     unsafe {

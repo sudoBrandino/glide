@@ -410,6 +410,15 @@ mod unix {
             assert_eq!(f.picked(&[id(&l, n)]).is_ok(), k != FolderKind::Other, "{n}");
         }
         assert_eq!(l.iter().find(|e| e.name == "to a").unwrap().size, 3);
+        // The same for what is in a Glide folder somewhere else, however deep.
+        fs::create_dir_all(home.join("snap/glide/logs/old")).unwrap();
+        fs::write(home.join("snap/glide/identity.key"), "x").unwrap();
+        for (i, to) in ["snap/glide", "snap/glide/identity.key", "snap/glide/logs", "snap/glide/logs/old"].iter().enumerate() {
+            symlink(to, home.join(format!("snap link {i}"))).unwrap();
+        }
+        let (_, s) = all(&f, first(&f), 0);
+        let snap: Vec<_> = s.iter().filter(|e| e.name.starts_with("snap link")).map(|e| e.kind).collect();
+        assert_eq!(snap, [FolderKind::Other; 4]);
         let (path, name) = f.picked(&[id(&l, "to a")]).unwrap().remove(0);
         assert_eq!((path.file_name().unwrap().to_str().unwrap(), name.as_str()), ("a", "to a"), "what it leads to, under its own name");
         assert_eq!(names(&all(&f, id(&l, "to docs"), 0).1), ["a", "deep"]);

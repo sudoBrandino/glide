@@ -52,6 +52,15 @@ impl Kind {
     }
 }
 
+/// The largest picture: no side longer than a graphics card's texture (the Windows viewer's limit, too), and no
+/// more pixels than two 8K displays side by side have. Hosts send 8K at most.
+const SIDE_MAX: u32 = 16_384;
+const PIXELS_MAX: u32 = 64 << 20;
+
+fn fits((w, h): (u32, u32)) -> bool {
+    w <= SIDE_MAX && h <= SIDE_MAX && w as u64 * h as u64 <= PIXELS_MAX as u64
+}
+
 /// How to decode, and which codec to ask the host for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Choice {
@@ -235,6 +244,8 @@ impl Decoder {
             self.ctx = ff::avcodec_alloc_context3(c);
             let ctx = self.ctx.as_mut().ok_or("out of memory")?;
             ctx.flags |= ff::AV_CODEC_FLAG_LOW_DELAY as c_int;
+            // Refused before there is memory for it.
+            ctx.max_pixels = PIXELS_MAX.into();
             if self.device.is_null() {
                 // No frame of delay: threads share one picture instead of each taking its own.
                 ctx.thread_type = ff::FF_THREAD_SLICE as c_int;
@@ -286,6 +297,11 @@ impl Decoder {
                 if r < 0 {
                     ff::av_frame_free(&mut next);
                     return if r == ff::AVERROR(ff::EAGAIN) { Ok(n) } else { Err(format!("decode: error {r}")) };
+                }
+                let size = ((*next).width as u32, (*next).height as u32);
+                if !fits(size) {
+                    ff::av_frame_free(&mut next);
+                    return Err(format!("a picture of {}x{} is too large", size.0, size.1));
                 }
                 ff::av_frame_free(&mut self.frame);
                 self.frame = next;
@@ -543,6 +559,35 @@ mod tests {
         assert_eq!((rgba.w, rgba.h), (w, h));
         assert!(rgba.px.chunks_exact(4).zip(bgrx.chunks_exact(4)).all(|(a, b)| a[..3] == [b[2], b[1], b[0]]));
         assert!(rgba.px.chunks_exact(4).any(|p| p[0] != p[2]), "the clip has colors");
+    }
+
+    #[test]
+    fn large_displays_fit_and_nothing_beyond() {
+        for size in [(7680, 4320), (4320, 7680), (3 * 3840, 2160), (4 * 3840, 2160), (2 * 7680, 4320), (SIDE_MAX, 4096)] {
+            assert!(fits(size), "{size:?}");
+        }
+        for size in [(16384, 16384), (32768, 16384), (SIDE_MAX + 2, 2), (2, SIDE_MAX + 2), (u32::MAX, u32::MAX)] {
+            assert!(!fits(size), "{size:?}");
+        }
+        // What the window's memory can be at most.
+        assert!(i32::try_from(PIXELS_MAX as u64 * 4).is_ok());
+    }
+
+    /// FFmpeg refuses a picture that is too large, and the next stream works again.
+    #[test]
+    fn a_picture_that_is_too_large_is_only_an_error() {
+        let clip = split_access_units(Codec::H264, include_bytes!("../../assets/h264_high_420_8.h264"));
+        let mut d = Decoder::new(Kind::Processor).unwrap();
+        d.open(Codec::H264).unwrap();
+        // SAFETY: the context that `open` made; nothing decodes yet.
+        unsafe {
+            assert_eq!((*d.ctx).max_pixels, i64::from(PIXELS_MAX));
+            (*d.ctx).max_pixels = 100;
+        }
+        assert!(d.decode_unit(&clip[0].data).is_err());
+        assert_eq!(d.size(), None);
+        d.open(Codec::H264).unwrap();
+        assert_eq!(d.decode_unit(&clip[0].data), Ok(1));
     }
 
     /// This computer may have a graphics card or not: either way something is chosen, and it decodes.
