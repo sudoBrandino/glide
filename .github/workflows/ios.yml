@@ -106,14 +106,21 @@ jobs:
           # One for each walk: it pairs only once.
           for p in 7422 7424; do
             "$OUT/venv/bin/python" tools/mock_host.py --bind 127.0.0.1 --port $p --name "Linux PC" --host-type linux \
-              --hevc ios/UITests/desktop.h265 --hevc444 "" --h264 "" --fps 30 --pair 2400 --pair-confirm yes --displays 1 --no-text \
+              --hevc ios/UITests/desktop-linux.h265 --hevc444 "" --h264 "" --fps 30 --pair 2400 --pair-confirm yes --displays 1 --no-text --lock-on-key \
               --first-picture-after 15 --key-file "$OUT/key-$p" --paired-file "$OUT/paired-$p.json" > "$OUT/host-$p.log" 2>&1 &
+          done
+          # A Windows PC, one for each walk. Not on Windows' own port: an address without one has to find the Linux desktop.
+          for p in 7425 7426; do
+            "$OUT/venv/bin/python" tools/mock_host.py --bind 127.0.0.1 --port $p --name "Windows PC" --host-type windows \
+              --hevc ios/UITests/desktop-windows.h265 --hevc444 "" --h264 "" --fps 30 --pair 2400 --pair-confirm yes --displays 1 --lock-on-key \
+              --key-file "$OUT/key-$p" --paired-file "$OUT/paired-$p.json" > "$OUT/host-$p.log" 2>&1 &
           done
           sleep 3; tail -n 3 "$OUT"/host-*.log
       - name: iPhone
         env:
           TEST_RUNNER_HOST: 127.0.0.1:7520
           TEST_RUNNER_ASKS: localhost
+          TEST_RUNNER_WINDOWS: 127.0.0.1:7425
           TEST_RUNNER_SHOTS: ${{ github.workspace }}/out/shots
         run: ios/walk.sh "$IPHONE" iphone
       - name: iPad
@@ -121,6 +128,7 @@ jobs:
         env:
           TEST_RUNNER_HOST: 127.0.0.1:7420
           TEST_RUNNER_ASKS: 127.0.0.1:7424
+          TEST_RUNNER_WINDOWS: 127.0.0.1:7426
           TEST_RUNNER_SHOTS: ${{ github.workspace }}/out/shots
         run: |
           xcrun simctl shutdown "$IPHONE" || true

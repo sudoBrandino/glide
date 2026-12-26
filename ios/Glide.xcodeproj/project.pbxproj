@@ -72,7 +72,10 @@
 		61D00000000000000000000E /* Exceptions for "UITests" folder in "GlideUITests" target */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
+				"desktop-linux.h265",
+				"desktop-windows.h265",
 				desktop.h265,
+				desktops.html,
 			);
 			target = 61D00000000000000000000D /* GlideUITests */;
 		};
