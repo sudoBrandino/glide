@@ -479,7 +479,21 @@ check "idle sessions reply allows unattended update" \
   bash -c 'GLIDE_HOST_CONTROL_SOCKET="$0" "$1" --yes --no-start --app "$2" >"$3" 2>&1' "$SOCK" "$ROOT/install.sh" "$SRC" "$T/out"
 stop_mock_sock
 
-# 3. Older Glide (< 0.8.8): `sessions` returns unknown command -> falls back to `viewer-sessions`.
+# 3. Files that are copied without a session (Glide 1.0+): refused like one, and said as what it is.
+start_mock_sock "sessions host=direct viewer=none files=host" "viewer-sessions none"
+check "files copied by another computer stop an unattended update" \
+  bash -c '! GLIDE_HOST_CONTROL_SOCKET="$0" "$1" --yes --no-start --app "$2" >"$3" 2>&1' "$SOCK" "$ROOT/install.sh" "$SRC" "$T/out"
+check "  says so" grep -q "another computer is copying files from or to this Mac" "$T/out"
+check "  and doesn't call it controlling" bash -c '! grep -q "controlling this Mac" "$0"' "$T/out"
+stop_mock_sock
+start_mock_sock "sessions host=none viewer=open files=viewer" "viewer-sessions open"
+check "files copied in a window here stop an unattended update" \
+  bash -c '! GLIDE_HOST_CONTROL_SOCKET="$0" "$1" --yes --no-start --app "$2" >"$3" 2>&1' "$SOCK" "$ROOT/install.sh" "$SRC" "$T/out"
+check "  says so" grep -q "this Mac is copying files from or to another computer" "$T/out"
+check "  and doesn't call it controlling" bash -c '! grep -q "controlling another computer" "$0"' "$T/out"
+stop_mock_sock
+
+# 4. Older Glide (< 0.8.8): `sessions` returns unknown command -> falls back to `viewer-sessions`.
 start_mock_sock "error unknown command" "viewer-sessions open"
 check "older host falls back to viewer-sessions" \
   bash -c '! GLIDE_HOST_CONTROL_SOCKET="$0" "$1" --yes --no-start --app "$2" >"$3" 2>&1' "$SOCK" "$ROOT/install.sh" "$SRC" "$T/out"

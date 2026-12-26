@@ -22,7 +22,9 @@ func instanceRoleTests() {
     check(HostInstance.parse("instance 0.2.0 x /a.app") == nil, "a malformed agent flag is rejected")
     for s in [HostInstance.LiveSessions(host: .none, viewer: false),
               HostInstance.LiveSessions(host: .direct, viewer: false),
-              HostInstance.LiveSessions(host: .cloud, viewer: true)] {
+              HostInstance.LiveSessions(host: .cloud, viewer: true),
+              HostInstance.LiveSessions(hostFiles: true),
+              HostInstance.LiveSessions(viewerFiles: true)] {
         let rep = HostInstance.sessionsReply(s)
         check(HostInstance.parseSessions(rep) == s, "sessions reply round trip (\(rep))")
     }

@@ -140,6 +140,9 @@ public final class ViewerFiles: @unchecked Sendable {
         return State(sends: sends, gets: gets, shows: shows, downloads: shows && mayGet, busy: !p.isEmpty || engine.waits, progress: Self.text(p))
     }
 
+    /// Files are on their way, about to be, or wait to go on.
+    public var moves: Bool { engine.busy || state?.busy == true }
+
     /// Whom this connection turned out to be with: what an earlier one to it left goes on (§6.9).
     public func identify(_ peer: FilePeer) { who = peer; engine.identify(peer); paste?.identify(peer) }
     /// The computer at the other end, and in a managed session the user there. Main thread.

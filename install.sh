@@ -34,7 +34,7 @@
 #   --yes, -y              unattended: no questions, keep the current connection settings, skip
 #                          the permission and pairing steps. Refuses to update while a session
 #                          is live (a PC controlling this Mac, or this Mac controlling another
-#                          computer) unless --force is also given
+#                          computer) or files are being copied, unless --force is also given
 #   --force                with --yes or --uninstall: act even while a session is live (it disconnects),
 #                          and from another computer although macOS will ask for both permissions again
 #   --no-start             install without starting it
@@ -228,6 +228,8 @@ is_glide_app() {
 # Glide 0.8.8+ answers `sessions` on control.sock with its authoritative host and viewer session
 # state (including Glide Cloud relayed sessions, which don't use port 7420). Older copies answer
 # "error unknown command" (non-zero return -> caller falls back to TCP + viewer-sessions).
+# Glide 1.0+ adds files=host|viewer|both for the sides that only copy files, without a screen; a
+# window with another computer's files in which nothing is copied doesn't count as a session.
 has_token() { [[ " $1 " == *" $2 "* ]]; }
 query_sessions() {
   local sock="${GLIDE_HOST_CONTROL_SOCKET:-$(config_dir)/control.sock}" reply=""
@@ -601,6 +603,8 @@ live_sessions() {
   if reply="$(query_sessions)"; then
     if has_token "$reply" host=cloud; then
       printf 'a Glide Cloud session is controlling this Mac\n'
+    elif has_token "$reply" files=host || has_token "$reply" files=both; then
+      printf 'another computer is copying files from or to this Mac (it can stay connected once they are copied)\n'
     elif has_token "$reply" host=direct; then
       tcp="$(tcp_host_sessions)"
       if [[ -n "$tcp" ]]; then
@@ -609,7 +613,9 @@ live_sessions() {
         printf 'another computer is controlling this Mac\n'
       fi
     fi
-    if has_token "$reply" viewer=open; then
+    if has_token "$reply" files=viewer || has_token "$reply" files=both; then
+      printf 'this Mac is copying files from or to another computer (the window can stay open once they are copied)\n'
+    elif has_token "$reply" viewer=open; then
       printf 'this Mac is controlling another computer\n'
     fi
     return 0
@@ -638,7 +644,7 @@ check_permissions_stay() {
   info "Glide $NEW_VERSION is signed with another certificate than the Glide on this Mac. Until somebody at the"
   info "Mac allows Screen Recording and the mouse and keyboard again, nobody can see or control it."
   if [[ -n "${SSH_CONNECTION:-}${SSH_TTY:-}" ]]; then from="over SSH"
-  elif live_sessions | grep -qv '^this Mac is controlling'; then from="while another computer controls this Mac"; fi
+  elif live_sessions | grep -qvE '^this Mac is controlling| is copying files '; then from="while another computer controls this Mac"; fi
   [[ -n "$from" ]] || return 0
   if [[ $INTERACTIVE == 1 ]]; then
     confirm "This runs $from. Is somebody at the Mac to allow it?" n && return 0

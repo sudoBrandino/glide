@@ -95,12 +95,17 @@ user_live_sessions() {
     if [[ "$reply" == "sessions "* ]] &&
        { has_token "$reply" host=none || has_token "$reply" host=direct || has_token "$reply" host=cloud; } &&
        { has_token "$reply" viewer=none || has_token "$reply" viewer=open; }; then
+      # files=host|viewer|both: that side only copies files, without a screen (Glide 1.0+).
       if has_token "$reply" host=cloud; then
         printf '%s: a Glide Cloud session is controlling this Mac\n' "$user"
+      elif has_token "$reply" files=host || has_token "$reply" files=both; then
+        printf '%s: another computer is copying files from or to this Mac\n' "$user"
       elif has_token "$reply" host=direct; then
         printf '%s: another computer is controlling this Mac\n' "$user"
       fi
-      if has_token "$reply" viewer=open; then
+      if has_token "$reply" files=viewer || has_token "$reply" files=both; then
+        printf '%s: this Mac is copying files from or to another computer\n' "$user"
+      elif has_token "$reply" viewer=open; then
         printf '%s: this Mac is controlling another computer\n' "$user"
       fi
       return 0

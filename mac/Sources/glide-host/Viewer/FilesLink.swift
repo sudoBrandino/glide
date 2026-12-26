@@ -57,9 +57,17 @@ final class FilesLink {
     var onState: (State) -> Void = { _ in }
     var onFolder: (FolderMessage) -> Void = { _ in }
     var onNotice: (ViewerFiles.Notice) -> Void = { _ in }
-    /// While a connection is there.
-    private(set) var files: ViewerFiles?
+    /// While a connection is there. Set on the main thread, read on any.
+    private(set) var files: ViewerFiles? {
+        get { filesLock.withLock { filesValue } }
+        set { filesLock.withLock { filesValue = newValue } }
+    }
+    private let filesLock = NSLock()
+    private var filesValue: ViewerFiles?
     let kept = KeptTransfers()
+    /// Files are on their way, or wait for the connection to come back, which they don't do for longer than
+    /// `KeptTransfers.keepFor`. Any thread.
+    var moves: Bool { files?.moves == true || !kept.isEmpty }
 
     /// The host lets a connection go after 60 s of silence, and this end a host that doesn't answer.
     private static let pingEvery: TimeInterval = 5, dead: TimeInterval = 20

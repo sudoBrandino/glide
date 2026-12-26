@@ -243,10 +243,10 @@ final class SettingsModel: ObservableObject {
     // MARK: This Computer
 
     func setAllowControl(_ on: Bool) {
-        if !on && status.viewer != nil {
+        if !on, let ends = Instance.live.turningOffEnds {
             let a = NSAlert()
             a.messageText = "Stop allowing this computer to be controlled?"
-            a.informativeText = "The computer connected to this Mac is disconnected. Paired devices stay paired."
+            a.informativeText = "\(ends) Paired devices stay paired."
             a.addButton(withTitle: "Turn Off")
             a.addButton(withTitle: "Cancel")
             guard a.runModal() == .alertFirstButtonReturn else { return }

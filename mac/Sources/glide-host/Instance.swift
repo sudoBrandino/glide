@@ -115,24 +115,29 @@ enum Instance {
     }
 
     /// Some Glide window is open / a viewer session runs (main thread writes, the control socket
-    /// reads: `handoff`, `sessions`, `viewer-sessions`).
+    /// reads: `handoff`, `live`).
     static let windowsOpen = AtomicBool()
     static let viewerSessionsOpen = AtomicBool()
-    /// Windows with another computer's files are open (GlideApp).
-    static let filesWindowsOpen = AtomicBool()
-    /// Glide has a window to another computer.
-    static var windowsToOthers: Bool { viewerSessionsOpen.isSet || filesWindowsOpen.isSet }
 
-    /// Thread-safe provider for the running host's session state (control socket's `sessions`, #104).
-    private static let hostSessionLock = NSLock()
-    private static var _hostSessionProvider: () -> HostInstance.HostSession = { .none }
-    static func setHostSessionProvider(_ f: @escaping () -> HostInstance.HostSession) {
-        hostSessionLock.withLock { _hostSessionProvider = f }
+    private static let useLock = NSLock()
+    private static var hostUse: () -> (screen: HostInstance.HostSession, files: Bool) = { (.none, false) }
+    private static var filesWindows: [() -> Bool] = []
+    /// How to ask the running host who uses this Mac. `f` is called on any thread.
+    static func setHostUse(_ f: @escaping () -> (screen: HostInstance.HostSession, files: Bool)) { useLock.withLock { hostUse = f } }
+    /// The open windows with another computer's files (GlideApp): each says whether files are on their way in it,
+    /// on any thread.
+    static func setFilesWindows(_ w: [() -> Bool]) { useLock.withLock { filesWindows = w } }
+
+    /// What stopping this Glide would interrupt now. Whatever asks whether Glide is in use asks this: installers
+    /// (`sessions`), the login item (`handoff`), the switch and the login item's renewal (Hosting), updates. Any thread.
+    static var live: HostInstance.LiveSessions {
+        let (host, windows) = useLock.withLock { (hostUse, filesWindows) }
+        let h = host()
+        return .init(screen: h.screen, hostFiles: h.files, session: viewerSessionsOpen.isSet, viewerFiles: windows.contains { $0() })
     }
-    static var hostSessionState: HostInstance.HostSession {
-        let f = hostSessionLock.withLock { _hostSessionProvider }
-        return f()
-    }
+
+    /// Glide has a window to another computer, also one that only shows its files and copies none.
+    static var windowsToOthers: Bool { viewerSessionsOpen.isSet || useLock.withLock { !filesWindows.isEmpty } }
 
     /// The primary copy's answers (PairingController.instanceCommand). `showSetup`: the main
     /// window (`show-setup` is what earlier releases send).
@@ -141,9 +146,9 @@ enum Instance {
         case "instance":
             return HostInstance.reply(version: GlideVersion.display, agent: launchdLabel != nil, path: bundlePath)
         case "sessions":
-            return HostInstance.sessionsReply(.init(host: hostSessionState, viewer: viewerSessionsOpen.isSet))
+            return HostInstance.sessionsReply(live)
         case "viewer-sessions":
-            return "viewer-sessions \(viewerSessionsOpen.isSet ? "open" : "none")"
+            return "viewer-sessions \(live.viewer ? "open" : "none")"
         case "health":  // the update's helper (UpdateMac.swift)
             return AppUpdates.standing().reply
         case "show-setup":
@@ -153,8 +158,8 @@ enum Instance {
             guard launchdLabel == nil else { return "error this host is the login item" }
             // Halfway through installing (moving itself), quitting could leave no host at all.
             guard !installing.isSet else { return "error installing" }
-            // Quitting would end the viewer sessions: the login item waits instead (and retries).
-            guard !viewerSessionsOpen.isSet else { return "error busy" }
+            // Quitting would end the viewer sessions, or cut off files: the login item waits instead (and retries).
+            guard !live.delaysHandoff else { return "error busy" }
             let show = windowsOpen.isSet
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                 guard !installing.isSet else { log("instance: handoff ignored while installing"); return }

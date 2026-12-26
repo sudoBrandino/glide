@@ -23,7 +23,7 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
     private var list: ConnectionListController?
     /// Every change is reported at once: installers ask (`sessions`) before they stop Glide.
     private var filesWindows: [String: FilesWindow] = [:] {
-        didSet { Instance.filesWindowsOpen.set(!filesWindows.isEmpty) }
+        didSet { Instance.setFilesWindows(filesWindows.values.map { w in { w.moves } }) }
     }
     private var sessions = SessionList<ViewerSession>() {
         didSet { Instance.viewerSessionsOpen.set(!sessions.isEmpty) }
