@@ -1162,7 +1162,7 @@ uninstall() {
   managed_check
   LABEL="${OPT_LABEL:-$DEFAULT_LABEL}"
   check_sessions uninstall
-  local labels=() f="" l="" app="" cand="" from="" own_item=0
+  local labels=() f="" l="" app="" cand="" from="" own_item=0 grants=1
   if [[ -n "$OPT_LABEL" ]]; then
     labels=("$OPT_LABEL")
   else
@@ -1202,6 +1202,12 @@ uninstall() {
       warn "$app is not Glide ($(plist_get "$app" CFBundleIdentifier)); left alone"
       app=""
     fi
+    # While the app is still there: macOS doesn't take a reset for an app it can't find.
+    if [[ $OPT_PURGE == 1 ]]; then
+      tccutil reset ScreenCapture "$l" >/dev/null 2>&1 || grants=0
+      tccutil reset Accessibility "$l" >/dev/null 2>&1 || grants=0
+      tccutil reset AccessibilityPerTarget "$l" >/dev/null 2>&1 || true   # macOS 27.3 and later
+    fi
     if [[ -d "$app" ]]; then
       # The login item the app's setup window registers (stops that host too). Hosts before 0.3
       # don't know the flag; nothing to undo there.
@@ -1218,15 +1224,14 @@ uninstall() {
       fi
     fi
     if [[ $OPT_PURGE == 1 ]]; then
-      tccutil reset ScreenCapture "$l" >/dev/null 2>&1 || true
-      tccutil reset Accessibility "$l" >/dev/null 2>&1 || true
-      tccutil reset AccessibilityPerTarget "$l" >/dev/null 2>&1 || true
       defaults delete "$l" WithdrawnUpdateKeys >/dev/null 2>&1 || true
     fi
   done
   if [[ $OPT_PURGE == 1 ]]; then
     rm -rf "$(config_dir)" "$HOME/Library/Logs/glide-host.log" "$HOME/Library/Logs/glide-host.log.1"
-    ok "removed the settings, this Mac's key, the pairings, the logs and the privacy grants"
+    ok "removed the settings, this Mac's key, the pairings and the logs"
+    if [[ $grants == 1 ]]; then ok "removed the privacy grants"
+    else warn "macOS kept the privacy grants: remove Glide in System Settings → Privacy & Security, under Screen Recording and Accessibility (${B}−${N})."; fi
   else
     info "kept the settings and pairings in $(config_dir) (--purge removes them)"
   fi

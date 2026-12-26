@@ -11,3 +11,5 @@
   renew its entry in macOS's login items. If you replace the app by hand, **open Glide once after updating, before you
   restart**: until it has run, it can't renew anything. macOS may say once that Glide quit unexpectedly; it starts
   again by itself.
+- Mac: uninstalling with `--purge` said that it removed the Screen Recording and Accessibility permissions, but macOS kept
+  them. They are removed now, or the uninstaller says how to do it.

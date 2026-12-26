@@ -37,6 +37,7 @@ mkdir -p "$T/bin"
 cat > "$T/bin/tccutil" <<SHIM
 #!/bin/bash
 echo "tccutil \$*" >> "$T/tcc.log"
+[[ -d "$T/home/Applications/Glide.app" ]] || echo "\$*" >> "$T/tcc-no-app.log"
 [[ "\${GLIDE_TEST_ALLOW_REAL_TCC:-}" == 1 ]] && exec /usr/bin/tccutil "\$@"
 for id in $REAL_IDS; do [[ " \$* " == *" \$id "* ]] && { echo "REAL tccutil \$*" >> "$T/real.log"; exit 1; }; done
 exit 0
@@ -394,7 +395,9 @@ check "older host falls back to viewer-sessions" \
 check "  says what is connected" grep -q "controlling another computer" "$T/out"
 stop_mock_sock
 
+rm -f "$T/tcc-no-app.log"
 check "uninstall --purge" run --uninstall --purge
+check "  its grants reset while the app was there: macOS refuses it afterwards" test ! -e "$T/tcc-no-app.log"
 check "  app removed" test ! -e "$APP"
 check "  agent removed" test ! -e "$PLIST"
 check "  settings removed" test ! -e "$GLIDE_HOST_CONFIG_DIR"

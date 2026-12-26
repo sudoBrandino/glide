@@ -215,6 +215,17 @@ main() {
     fi
   done < <(dscl . -list /Users UniqueID 2>/dev/null)
 
+  if [[ $purge == 1 ]]; then
+    # While the app is still there: macOS doesn't take a reset for an app it can't find.
+    local grants=1
+    for id in $BUNDLE_IDS; do
+      tccutil reset ScreenCapture "$id" >/dev/null 2>&1 || [[ "$id" != "${HOST_IDS[0]}" ]] || grants=0
+      tccutil reset Accessibility "$id" >/dev/null 2>&1 || [[ "$id" != "${HOST_IDS[0]}" ]] || grants=0
+      tccutil reset AccessibilityPerTarget "$id" >/dev/null 2>&1 || true
+    done
+    if [[ $grants == 1 ]]; then say "reset the Screen Recording and Accessibility grants"
+    else say "macOS kept the Screen Recording and Accessibility grants: remove Glide in System Settings, Privacy & Security"; fi
+  fi
   if [[ $keep_viewer != 1 ]]; then
     uninstall_cask
     remove_app "$APPS_DIR/Glide.app" "${HOST_IDS[@]}"
@@ -227,14 +238,6 @@ main() {
     remove_app "$APPS_DIR/Glide Viewer.app" dev.brandino.glide.viewer
   fi
   for id in $RECEIPTS; do pkgutil --forget "$id" >/dev/null 2>&1 && say "forgot receipt $id"; done
-  if [[ $purge == 1 ]]; then
-    for id in $BUNDLE_IDS; do
-      tccutil reset ScreenCapture "$id" >/dev/null 2>&1 || true
-      tccutil reset Accessibility "$id" >/dev/null 2>&1 || true
-      tccutil reset AccessibilityPerTarget "$id" >/dev/null 2>&1 || true
-    done
-    say "reset the Screen Recording and Accessibility grants"
-  fi
   if [[ $failed == 1 ]]; then say "done, with the problems above"; exit 1; fi
   say "done"
 }
