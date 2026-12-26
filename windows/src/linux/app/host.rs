@@ -341,7 +341,7 @@ impl ThisComputer {
             Some(s) if !matches!(s.host_session, HostSession::None | HostSession::Files) => ("Being controlled now", Tone::Good),
             Some(_) if self.mute.is_some() => ("Its screen can’t be shown", Tone::Attention),
             Some(s) if self.wall(s) => ("May not be reachable yet", Tone::Attention),
-            Some(s) if s.pairing_left.is_some() => ("A new device can pair now", Tone::Good),
+            Some(s) if s.pairing_left.is_some() => ("A new computer can pair now", Tone::Good),
             Some(_) => ("Can be controlled", Tone::Good),
         };
         (text.into(), tone)

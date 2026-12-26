@@ -146,7 +146,7 @@ struct State {
     cancelled: HashMap<String, Instant>,
     /// Open prompts' cancel flags, by seq.
     prompts: HashMap<u64, Arc<AtomicBool>>,
-    /// Open the pairing window once the agent is connected (`--pair`, Pair a new device…).
+    /// Open the pairing window once the agent is connected (`--pair`, Pair a computer…).
     pending_pair: bool,
     /// Windows open on the UI thread (main, This computer).
     windows: u32,
@@ -1657,7 +1657,7 @@ fn tray_menu(hwnd: HWND) {
     m.push(Item::Separator);
     m.push(command(ID_ALLOW, "&Allow this computer to be controlled", v.allow, !v.forced));
     let can_pair = v.status.as_ref().is_some_and(|s| s.lan_allowed && s.pairing_allowed && !s.listening.is_empty());
-    let pair_text = if v.status.as_ref().is_some_and(|s| s.pairing_left.is_some()) { "Pairing is open…" } else { "&Pair a new device…" };
+    let pair_text = if v.status.as_ref().is_some_and(|s| s.pairing_left.is_some()) { "Pairing is open…" } else { "&Pair a computer…" };
     m.push(command(ID_PAIR, pair_text, false, v.allow && can_pair));
     if let Some(who) = v.status.as_ref().and_then(|s| s.cloud_session.clone()) {
         m.push(Item::Info(who));

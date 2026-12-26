@@ -129,7 +129,7 @@ The only place that deals with being controlled.
 │                                                                  │
 │  Paired devices                                                  │
 │    dino-mbp      paired Dec 12     [Remove]                       │
-│  [Pair a new device…]                                            │
+│  [Pair a computer…]                                              │
 │                                                                  │
 │  Checks                                                          │
 │    ✓ Windows Firewall allows Glide on Private networks           │
@@ -158,7 +158,7 @@ Glide
   dino-mbp
   ─────────
   ✓ Allow this computer to be controlled
-  Pair a new device…
+  Pair a computer…
   Settings…
   Quit Glide
 ```
@@ -297,7 +297,7 @@ one `NSApplicationDelegate`.
    address, **Test connection**, Save.
 3. Glide connects. If the other computer isn't accepting new devices, the session window says:
    *"Gaming PC hasn't been told to expect you. On Gaming PC, open Glide → Settings → This
-   computer → Pair a new device…, then click Try again."* [Try again]. (The pairing window has to be
+   computer → Pair a computer…, then click Try again."* [Try again]. (The pairing window has to be
    opened on the controlled computer: `docs/PROTOCOL.md` §2.4. This proposal keeps that.)
 4. Both screens show the same 6 digits. Click **Codes match** on both.
 5. The session opens. The row now says *Paired*; next time it's double-click and go.
@@ -313,7 +313,7 @@ From onboarding screen 2, the footer link, the tray menu or Settings → This co
 3. Glide checks Windows Firewall. If the rule is missing or blocked: *"Windows Firewall will block
    other computers. Fix it? Windows will ask for permission once."* [Fix] → **one UAC prompt** →
    ✓. (MSI installs already have the rule and skip this.)
-4. **Pair a new device…** opens the pairing window for 2 minutes and shows this computer's
+4. **Pair a computer…** opens the pairing window for 2 minutes and shows this computer's
    addresses: *"On your other computer, open Glide and double-click **Gaming PC**."*
 5. A device connects → both screens show the code → **Codes match** → it's listed under Paired
    devices.
@@ -425,7 +425,7 @@ Files stay where they are and keep their names and formats; the merged app reads
   - `AllowControl` (DWORD/bool): 1 = switch forced on and greyed out; 0 = forced off.
   - Local pairing and LAN listening stay under the org settings `allow_local_pairing` and
     `lan_mode` (`docs/ENTERPRISE.md` §7) and `DisableLANMode`; with `lan_mode` off the switch
-    still means "accept managed sessions", and Pair a new device… is disabled, as today.
+    still means "accept managed sessions", and Pair a computer… is disabled, as today.
 - The MSI property `HOSTAUTOSTART=1` (`Glide.wxs:116-149`) now means "switch on for every user"
   (HKLM Run `Glide --background`, `allowControl` default on). Without it, managed or not, the
   switch starts off, per the owner's decision; an admin who wants PCs reachable sets

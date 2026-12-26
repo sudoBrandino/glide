@@ -117,7 +117,7 @@ from another computer).
   forward. Closing the Glide window keeps Glide in the notification area.
 - **The tray icon** (one, the app's): Open Glide, up to 10 saved computers (favorites first, then
   the most recently used; a check marks the open ones), your organization's computers (managed),
-  **Allow this computer to be controlled**, Pair a new device…, the running managed session with
+  **Allow this computer to be controlled**, Pair a computer…, the running managed session with
   **End the managed session**, This computer…, the version, Quit Glide (closes everything;
   it asks once, and only while something is connected).
 - **This computer** (`--this-computer`, a place in Settings): the switch **Allow this computer to be controlled** (off
@@ -674,7 +674,7 @@ Normally the app runs it: turn on **Allow this computer to be controlled** in Th
 agent already runs for this user, so stop the switch before running it by hand from a terminal.
 The printing options (`--paired`, `--identity`, …) work either way.
 
-**Pairing.** Open the pairing window (This computer → *Pair a computer*, tray → *Pair a new device…*, type `pair`
+**Pairing.** Open the pairing window (This computer → *Pair a computer*, tray → *Pair a computer…*, type `pair`
 in the console, or start with `--pair`), then connect from the Mac. The Mac shows a 6-digit code, and the PC asks for it: type it in the
 pairing window, which shows the Mac's address, its name and both key fingerprints (*Pair* needs the whole code
 and is off for the first second). Both sides must confirm within 60 s. Without an interactive desktop (SSH) the console asks instead: type

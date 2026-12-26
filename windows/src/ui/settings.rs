@@ -574,7 +574,7 @@ impl Settings {
                     let b = Button::new("Disconnect", Kind::Secondary);
                     let bw = b.width(ui.painter());
                     let press = b.show(ui, id("end-files").with(n), Rect::from_min_size(pos2(r.right() - bw, r.top()), vec2(bw, H_CONTROL)));
-                    ui.ctx().accesskit_node_builder(press.id, |b| b.set_label(format!("Disconnect {name}")));
+                    w::spoken(ui, press.id, format!("Disconnect {name}"));
                     if press.clicked() {
                         out.push(Action::EndFiles(*n));
                     }
@@ -606,7 +606,7 @@ impl Settings {
                 let press = b.show(ui, me, Rect::from_min_size(pos2(r.right() - bw, mid - 16.0), vec2(bw, 32.0)));
                 // Read on its own when the keyboard moves there. Two can have the same name.
                 let twice = h.paired.iter().filter(|o| o.name == d.name).count() > 1;
-                ui.ctx().accesskit_node_builder(me, |n| n.set_label(if twice { format!("Unpair {spoken}") } else { format!("Unpair {}", d.name) }));
+                w::spoken(ui, me, if twice { format!("Unpair {spoken}") } else { format!("Unpair {}", d.name) });
                 if press.clicked() {
                     self.ask = Some(Ask {
                         title: format!("Unpair {}?", d.name),
@@ -634,7 +634,7 @@ impl Settings {
                 None if h.paired.is_empty() => "No computer is paired yet".into(),
                 None => "Pair another computer".into(),
             };
-            w::text_in(ui.painter(), pos2(r.left(), r.top() + 9.0), Align2::LEFT_CENTER, &head, if open { Type::Strong } else { Type::Body }, if open { tone(&c, Tone::Good) } else { c.text }, room);
+            w::words(ui, id("pairing-head"), pos2(r.left(), r.top() + 9.0), Align2::LEFT_CENTER, &head, if open { Type::Strong } else { Type::Body }, if open { tone(&c, Tone::Good) } else { c.text }, room);
             22.0 + w::paragraph(ui, id("pairing-note"), pos2(r.left(), r.top() + 21.0), h.unreadable.as_ref().unwrap_or(&h.pairing_note), Type::Caption, c.muted, room)
         });
         card.end();
@@ -656,7 +656,9 @@ impl Settings {
                     ui.interact(Rect::from_min_size(r.min, vec2(room, 40.0)), id("allowed").with(&d.key), Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::ListItem, true, format!("{}: {}", d.name, d.may)));
                     w::text_in(ui.painter(), pos2(r.left() + 36.0, mid - 9.0), Align2::LEFT_CENTER, &d.name, Type::Strong, c.text, room);
                     w::text_in(ui.painter(), pos2(r.left() + 36.0, mid + 10.0), Align2::LEFT_CENTER, &d.may, Type::Caption, c.muted, room);
-                    if b.show(ui, id("remove-allowed").with(&d.key), Rect::from_min_size(pos2(r.right() - bw, mid - 16.0), vec2(bw, 32.0))).clicked() {
+                    let press = b.show(ui, id("remove-allowed").with(&d.key), Rect::from_min_size(pos2(r.right() - bw, mid - 16.0), vec2(bw, 32.0)));
+                    w::spoken(ui, press.id, format!("Remove {}", d.name));
+                    if press.clicked() {
                         self.ask = Some(Ask {
                             title: format!("Remove {} here?", d.name),
                             text: "It can’t use this PC’s lock screen or answer its administrator prompts any more. If it is still paired, it can control the rest of this PC as before.".into(),
@@ -669,7 +671,7 @@ impl Settings {
                 });
                 card.line();
             }
-            if card.button("set-up-secure", &s.head, &s.note, "Set up…", s.can_set_up) {
+            if card.button("set-up-secure", &s.head, &s.note, "Set up…", "Set up administrator prompts and lock screen", s.can_set_up) {
                 out.push(Action::AllowSecure);
             }
             card.end();
@@ -717,12 +719,14 @@ impl Settings {
                     if b.show(ui, id("repair"), Rect::from_min_size(pos2(x - bw, r.top()), vec2(bw, H_CONTROL))).clicked() {
                         out.push(Action::RepairFirewall);
                     }
+                    w::spoken(ui, id("repair"), if linux { "Allow Glide through the firewall" } else { "Repair Windows Firewall" });
                     x -= bw + 4.0;
                 }
                 if f.can_check {
                     if w::icon_button(ui, id("check-firewall"), Rect::from_min_size(pos2(x - H_CONTROL, r.top()), vec2(H_CONTROL, H_CONTROL)), Some(icons::REFRESH), "Check again", !f.busy, false).clicked() {
                         out.push(Action::CheckFirewall);
                     }
+                    w::spoken(ui, id("check-firewall"), "Check the firewall again");
                     x -= H_CONTROL;
                 }
                 if f.command.is_some() {
@@ -732,6 +736,7 @@ impl Settings {
                     if b.show(ui, id("copy-firewall"), Rect::from_min_size(pos2(x - bw, r.top()), vec2(bw, H_CONTROL))).clicked() {
                         out.push(Action::CopyFirewall);
                     }
+                    w::spoken(ui, id("copy-firewall"), if copied { "Copied" } else { "Copy command for the firewall" });
                     x -= bw + 4.0;
                 }
                 let mut used = 8.0 + w::paragraph(ui, id("firewall"), pos2(r.left() + 32.0, r.top() + 8.0), &f.text, Type::Body, c.text, x - 12.0 - r.left() - 32.0);
@@ -750,7 +755,7 @@ impl Settings {
         let mut card = Card::new(p);
         if let Some(server) = &a.server {
             let from = a.from.as_ref().map(|f| format!(" “{f}” gave it to this computer.")).unwrap_or_default();
-            if card.button("anywhere-off", &format!("Through {server}"), &format!("{}{from}", a.status.0), "Turn off", true) {
+            if card.button("anywhere-off", &format!("Through {server}"), &format!("{}{from}", a.status.0), "Turn off", "Turn off access from anywhere", true) {
                 out.push(Action::AnywhereOff);
             }
         } else {
@@ -783,7 +788,7 @@ impl Settings {
         card.end();
         p.title("About Glide");
         let mut card = Card::new(p);
-        if card.button("licenses", &format!("Glide {}", crate::version::about()), "Free and open source, built with other open-source projects.", "Licenses…", true) {
+        if card.button("licenses", &format!("Glide {}", crate::version::about()), "Free and open source, built with other open-source projects.", "Licenses…", "Licenses of Glide and its parts", true) {
             out.push(Action::Licenses);
         }
         card.end();
@@ -835,7 +840,7 @@ impl Settings {
             }
             if self.facts.addon_missing {
                 card.line();
-                if card.button("addon", "This PC can show a sharper picture", ADDON_HELP, "Get it", true) {
+                if card.button("addon", "This PC can show a sharper picture", ADDON_HELP, "Get it", "Get it: HEVC Video Extensions", true) {
                     out.push(Action::GetAddon);
                 }
             }
@@ -903,6 +908,7 @@ impl Settings {
                     if b.show(ui, id("browse"), Rect::from_min_size(pos2(right - bw, y), vec2(bw, H_CONTROL))).clicked() {
                         out.push(Action::Browse);
                     }
+                    w::spoken(ui, id("browse"), "Browse for the folder for received files");
                     right -= bw + 8.0;
                 }
                 let clear = !self.draft.download_dir.is_empty();
@@ -914,6 +920,7 @@ impl Settings {
                     save = true;
                 }
             });
+            w::described(ui, id("folder"), wrong.as_deref().unwrap_or_default());
             match &wrong {
                 Some(e) => 68.0 + w::paragraph(ui, id("folder-error"), pos2(r.left(), r.top() + 68.0), e, Type::Caption, c.danger, r.width()),
                 None => 62.0,
@@ -962,9 +969,11 @@ impl Settings {
         let typed = self.typed.allowed_peers.clone();
         card.row(150.0, |ui, r| {
             w::text(ui.painter(), pos2(r.left(), r.top() + 9.0), Align2::LEFT_CENTER, "Allowed addresses", Type::Body, c.text);
-            let h = w::paragraph(ui, id("peers-note"), pos2(r.left(), r.top() + 21.0), "One address or range on each line, such as 192.168.1.0/24. When this is empty, the first computer that connects is remembered.", Type::Caption, c.muted, r.width());
+            let about = "One address or range on each line, such as 192.168.1.0/24. When this is empty, the first computer that connects is remembered.";
+            let h = w::paragraph(ui, id("peers-note"), pos2(r.left(), r.top() + 21.0), about, Type::Caption, c.muted, r.width());
             let y = r.top() + 21.0 + h + 8.0;
             let e = w::text_box(ui, id("peers"), Rect::from_min_size(pos2(r.left(), y), vec2(r.width(), 76.0)), "Allowed addresses", &mut self.draft.allowed_peers, wrong(Field::AllowedPeers).is_some());
+            w::described(ui, id("peers"), wrong(Field::AllowedPeers).unwrap_or(about));
             save |= e.lost_focus() && self.draft.allowed_peers != typed;
             let mut end = y + 76.0;
             if let Some(e) = wrong(Field::AllowedPeers) {
@@ -1010,7 +1019,7 @@ impl Settings {
                 w::text_in(ui.painter(), pos2(at.left(), at.top() + 30.0), Align2::LEFT_CENTER, &about, Type::Caption, c.muted, room);
                 let press = b.show(ui, id("unpair").with(&r.key), Rect::from_min_size(pos2(at.right() - bw, at.top() + 4.0), vec2(bw, 32.0)));
                 let twice = self.facts.paired_macs.iter().filter(|o| o.name == r.name).count() > 1;
-                ui.ctx().accesskit_node_builder(press.id, |n| n.set_label(if twice { format!("Unpair {}, {about}", r.name) } else { format!("Unpair {}", r.name) }));
+                w::spoken(ui, press.id, if twice { format!("Unpair {}, {about}", r.name) } else { format!("Unpair {}", r.name) });
                 if press.clicked() {
                     self.ask = Some(Ask {
                         title: format!("Unpair {}?", r.name),
@@ -1040,11 +1049,11 @@ impl Settings {
             1 => "Glide remembers which display you chose on one computer.".into(),
             n => format!("Glide remembers which display you chose on {n} computers."),
         };
-        if card.button("forget", "Remembered displays", &about, "Forget", n > 0) {
+        if card.button("forget", "Remembered displays", &about, "Forget", "Forget remembered displays", n > 0) {
             self.draft.values.remembered_displays = 0;
         }
         card.line();
-        if card.button("reset", "All settings", "Computers, pairings, allowed addresses and opening at sign-in stay as they are.", "Reset…", true) {
+        if card.button("reset", "All settings", "Computers, pairings, allowed addresses and opening at sign-in stay as they are.", "Reset…", "Reset all settings", true) {
             self.ask = Some(Ask {
                 title: "Reset all settings?".into(),
                 text: "Every setting goes back to what Glide comes with. Computers, pairings, allowed addresses and opening at sign-in stay as they are.".into(),
@@ -1054,7 +1063,7 @@ impl Settings {
             });
         }
         card.line();
-        if card.button("config", "Settings file", &self.facts.config_path, "Open…", !self.facts.config_path.is_empty()) {
+        if card.button("config", "Settings file", &self.facts.config_path, "Open…", "Open the settings file", !self.facts.config_path.is_empty()) {
             out.push(Action::OpenConfig);
         }
         card.end();
@@ -1198,6 +1207,7 @@ impl<'a, 'b> Card<'a, 'b> {
         self.row(80.0, |ui, r| {
             w::text(ui.painter(), pos2(r.left(), r.top() + 9.0), Align2::LEFT_CENTER, name, Type::Body, c.text);
             chosen = w::segments(ui, id(key), Rect::from_min_size(pos2(r.left(), r.top() + 26.0), vec2(r.width(), H_CONTROL)), name, all, at);
+            w::described(ui, id(key), about);
             70.0 + w::paragraph(ui, id(key).with("about"), pos2(r.left(), r.top() + 70.0), about, Type::Caption, c.muted, r.width())
         });
         chosen
@@ -1214,6 +1224,7 @@ impl<'a, 'b> Card<'a, 'b> {
             done = finished(ui, &e, value.as_str() != saved);
             let room = r.width() - width - 20.0;
             let below = error.unwrap_or(about);
+            w::described(ui, id(key), below);
             w::text_in(ui.painter(), pos2(r.left(), r.top() + if below.is_empty() { 18.0 } else { 9.0 }), Align2::LEFT_CENTER, name, Type::Body, c.text, room);
             let h = if below.is_empty() { 0.0 } else { w::paragraph(ui, id(key).with("about"), pos2(r.left(), r.top() + 20.0), below, Type::Caption, if error.is_some() { c.danger } else { c.muted }, room) };
             (20.0 + h).max(H_CONTROL)
@@ -1221,15 +1232,17 @@ impl<'a, 'b> Card<'a, 'b> {
         done
     }
 
-    /// A name, what it is about, and a button.
-    fn button(&mut self, key: &'static str, name: &str, about: &str, label: &str, enabled: bool) -> bool {
+    /// A name, what it is about, and a button. `spoken`: the button's name for a screen reader, which
+    /// reads it alone.
+    fn button(&mut self, key: &'static str, name: &str, about: &str, label: &str, spoken: &str, enabled: bool) -> bool {
         let c = self.p.colors();
         let mut clicked = false;
         self.row(H_CONTROL, |ui, r| {
             let b = Button::new(label, Kind::Secondary).enabled(enabled);
             let bw = b.width(ui.painter()).max(88.0);
             clicked = b.show(ui, id(key), Rect::from_min_size(pos2(r.right() - bw, r.top() + 2.0), vec2(bw, 34.0))).clicked();
-            ui.ctx().accesskit_node_builder(id(key), |n| n.set_description(name));
+            w::spoken(ui, id(key), spoken);
+            w::described(ui, id(key), about);
             let room = r.width() - bw - 20.0;
             w::text_in(ui.painter(), pos2(r.left(), r.top() + 9.0), Align2::LEFT_CENTER, name, Type::Body, c.text, room);
             (20.0 + w::paragraph(ui, id(key).with("about"), pos2(r.left(), r.top() + 20.0), about, Type::Caption, c.muted, room)).max(38.0)
@@ -1337,6 +1350,52 @@ mod tests {
             let once: std::collections::HashSet<_> = names.iter().collect();
             assert_eq!(names.iter().filter(|n| n.starts_with("Unpair ")).count(), wanted, "{names:?}");
             assert_eq!(once.len(), names.len(), "{names:?}");
+        }
+    }
+
+    /// A button says what it belongs to, without what stands beside it, and that is what describes it.
+    #[test]
+    fn buttons_and_switches_say_what_they_are_for() {
+        let mut f = facts();
+        let h = f.host.as_mut().unwrap();
+        h.pairing_left = Some(95);
+        h.firewall.as_mut().unwrap().can_repair = true;
+        h.secure = Some(Secure { allowed: vec![Allowed { key: "a".into(), name: "MacBook Pro".into(), may: "Lock screen".into() }], head: "Allow another computer".into(), note: "It can then use this PC’s lock screen.".into(), can_set_up: true });
+        f.addon_missing = true;
+        let mut names = Vec::new();
+        for place in [Place::ThisComputer, Place::General, Place::Picture, Place::Input, Place::Sharing, Place::Advanced] {
+            let mut w = Window::new(DARK, (880.0, 2400.0), 1.0);
+            let mut v = Settings::new(f.clone(), view(place).draft, place);
+            let all = w.described(|ui| _ = v.ui(ui));
+            names.extend(all.iter().filter(|n| n.role() == Role::Button).map(|n| (n.label().expect("a name").to_string(), n.description().unwrap_or_default().to_string())));
+            for n in all.iter().filter(|n| n.role() == Role::Switch) {
+                let bare = ["Accept files from the other computer", "Play the other computer’s sound here"].contains(&n.label().unwrap());
+                assert_eq!(n.description().is_none(), bare, "{:?}", n.label());
+            }
+            if place == Place::ThisComputer {
+                let text = |t: &str| all.iter().filter(|n| n.value().is_some_and(|v| v.contains(t))).count();
+                assert_eq!((text("Ready to pair for 1:35"), text("1:35")), (1, 1), "the time, once");
+            }
+            if place == Place::Picture {
+                let size = all.iter().find(|n| n.role() == Role::RadioGroup && n.label() == Some("Picture size")).unwrap();
+                assert_eq!(size.description(), Some(stream_resolution_help(v.draft.values.stream_resolution)));
+            }
+            if place == Place::Advanced {
+                let port = all.iter().find(|n| n.label() == Some("Port")).unwrap();
+                assert_eq!(port.description(), Some("The other computer has to use the same one. Normally 7420."));
+            }
+        }
+        for seen in ["Forget", "Reset…", "Open…", "Browse…", "Licenses…", "Set up…", "Turn off", "Get it", "Remove", "Repair", "Unpair", "Check again"] {
+            assert!(names.iter().all(|n| n.0 != seen), "{seen} of what?");
+        }
+        for (name, about) in [
+            ("Forget remembered displays", "Glide remembers which display you chose on 2 computers."),
+            ("Reset all settings", "Computers, pairings, allowed addresses and opening at sign-in stay as they are."),
+            ("Open the settings file", r"C:\Users\me\AppData\Roaming\Glide\config.json"),
+            ("Browse for the folder for received files", ""),
+            ("Remove MacBook Pro", ""),
+        ] {
+            assert!(names.iter().any(|n| n.0 == name && n.1 == about), "{name}: {names:?}");
         }
     }
 

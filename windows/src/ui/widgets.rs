@@ -102,6 +102,26 @@ pub fn paragraph(ui: &Ui, id: Id, at: Pos2, text: &str, t: Type, color: Color32,
     r.height()
 }
 
+/// One line that stands on its own, for a screen reader too.
+#[allow(clippy::too_many_arguments)]
+pub fn words(ui: &Ui, id: Id, at: Pos2, anchor: Align2, s: &str, t: Type, color: Color32, width: f32) -> Rect {
+    let r = text_in(ui.painter(), at, anchor, s, t, color, width);
+    ui.interact(r, id, Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::Label, true, s));
+    r
+}
+
+/// What a screen reader says for a control instead of what is seen on it: "Reset" of what?
+pub fn spoken(ui: &Ui, id: Id, name: impl Into<String>) {
+    ui.ctx().accesskit_node_builder(id, |n| n.set_label(name.into()));
+}
+
+/// The smaller line beside a control, which a screen reader says after its name.
+pub fn described(ui: &Ui, id: Id, about: &str) {
+    if !about.is_empty() {
+        ui.ctx().accesskit_node_builder(id, |n| n.set_description(about));
+    }
+}
+
 /// A title, which screen readers can jump to.
 pub fn heading(ui: &Ui, id: Id, at: Pos2, anchor: Align2, s: &str, t: Type) -> Rect {
     let r = text(ui.painter(), at, anchor, s, t, Palette::of(ui.ctx()).text);
@@ -448,7 +468,7 @@ pub fn switch(ui: &Ui, id: Id, at: Pos2, width: f32, name: &str, about: &str, on
     }
     let state = *on;
     r.widget_info(|| WidgetInfo::selected(Role::Switch, enabled, state, name));
-    ui.ctx().accesskit_node_builder(id, |n| n.set_description(about));
+    described(ui, id, about);
     let t = ease(ui.ctx(), id.with("on"), state);
     let track = Rect::from_min_size(pos2(at.x + width - 38.0, at.y), vec2(38.0, 22.0));
     let off = if c.contrast { c.surface } else { c.elevated.lerp_to_gamma(c.border_strong, if r.hovered() { 0.6 } else { 0.35 }) };
@@ -459,9 +479,13 @@ pub fn switch(ui: &Ui, id: Id, at: Pos2, width: f32, name: &str, about: &str, on
     (changed, h)
 }
 
+/// The part of a sheet below what scrolls: its buttons and the space around them.
+const FOOT: f32 = 16.0 + H_CONTROL + 24.0;
+
 /// A box in the middle of the window, which has to be answered first. `add` draws its content below
-/// each other in a space `width` wide and returns how high it was.
-pub fn sheet(ctx: &Context, id: Id, width: f32, name: &str, add: impl FnOnce(&mut Ui, Rect) -> f32) {
+/// each other in a space `width` wide and returns how high it was, with what the caller wants to
+/// know. In a window too low for it the content scrolls; the `buttons` always stay in sight.
+pub fn sheet<'b, R>(ctx: &Context, id: Id, width: f32, name: &str, add: impl FnOnce(&mut Ui, Rect) -> (f32, R), buttons: impl FnOnce(&R) -> Vec<(Id, Button<'b>)>) -> (R, Vec<Response>) {
     const PAD: f32 = 24.0;
     let c = Palette::of(ctx);
     let win = ctx.content_rect();
@@ -484,32 +508,40 @@ pub fn sheet(ctx: &Context, id: Id, width: f32, name: &str, add: impl FnOnce(&mu
         ui.painter().rect_filled(win, 0.0, Color32::from_black_alpha(if c.dark { 150 } else { 82 }));
         float(ui.painter(), rect, R_SHEET, &c, 1.0);
         // One that is higher than the window scrolls. One that fits never does, also not while its
-        // height changes; the bar ends where the corners begin.
+        // height changes; the bar begins where the corner ends.
         let scrolls = known.is_some_and(|k| k > most);
-        let mut child = ui.new_child(UiBuilder::new().id_salt("sheet").max_rect(rect));
-        child.shrink_clip_rect(rect.expand(1.0));
-        let mut scroll = ScrollArea::vertical().id_salt("sheet").auto_shrink(false).scroll_bar_rect(rect.shrink2(vec2(2.0, R_SHEET)));
+        let view = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - FOOT));
+        let mut child = ui.new_child(UiBuilder::new().id_salt("sheet").max_rect(view));
+        child.shrink_clip_rect(if scrolls { view } else { rect.expand(1.0) });
+        let bar = Rect::from_min_max(view.min + vec2(2.0, R_SHEET), view.max - vec2(2.0, 4.0));
+        let mut scroll = ScrollArea::vertical().id_salt("sheet").auto_shrink(false).scroll_bar_rect(bar);
         if !scrolls {
             scroll = scroll.vertical_scroll_offset(0.0).scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden);
         }
-        let used = scroll
+        let (used, rest, buttons) = scroll
             .show(&mut child, |ui| {
                 let inner = Rect::from_min_size(ui.cursor().min + Vec2::splat(PAD), vec2(width - 2.0 * PAD, win.height()));
-                let used = add(ui, inner) + 2.0 * PAD;
+                let (used, rest) = add(ui, inner);
+                let buttons = buttons(&rest);
+                let used = PAD + used + 8.0;
                 ui.allocate_rect(Rect::from_min_size(inner.min - Vec2::splat(PAD), vec2(width, used)), Sense::hover());
-                // What the keyboard moves to comes into view.
+                // What the keyboard moves to comes into view. The buttons are.
                 let now = ctx.memory(|m| m.focused());
                 if scrolls && now.is_some() && now != ctx.data(|d| d.get_temp::<Option<Id>>(id.with("at"))).flatten() {
-                    if let Some(r) = now.and_then(|f| ctx.read_response(f)) {
+                    if let Some(r) = now.filter(|n| buttons.iter().all(|b| b.0 != *n)).and_then(|f| ctx.read_response(f)) {
                         ui.scroll_to_rect(r.rect.expand(20.0), None);
                     }
                 }
                 if known.is_some() {
                     ctx.data_mut(|d| d.insert_temp(id.with("at"), now));
                 }
-                used
+                (used + FOOT, rest, buttons)
             })
             .inner;
+        if scrolls {
+            ui.painter().hline(rect.x_range(), view.bottom(), Stroke::new(1.0, c.border));
+        }
+        let buttons = sheet_buttons(ui, rect.right_bottom() - vec2(PAD, 24.0 + H_CONTROL), buttons);
         ctx.accesskit_node_builder(id.with("shade"), |n| {
             n.set_role(Role::Dialog);
             n.set_label(name);
@@ -519,7 +551,9 @@ pub fn sheet(ctx: &Context, id: Id, width: f32, name: &str, add: impl FnOnce(&mu
         if known != Some(used) {
             ctx.request_repaint();
         }
-    });
+        (rest, buttons)
+    })
+    .inner
 }
 
 /// Forget a closed sheet, so the next one opens like new.
@@ -558,25 +592,24 @@ pub struct Ask<A> {
 impl<A> Ask<A> {
     /// Whether it was answered (then don't show it again), and `then` if the answer was yes.
     pub fn show(&mut self, ctx: &Context, me: Id) -> (bool, Option<A>) {
-        let (mut close, mut chosen) = (false, false);
-        sheet(ctx, me, 420.0, &self.title, |ui, r| {
+        let text = |ui: &mut Ui, r: Rect| {
             let c = Palette::of(ctx);
             heading(ui, me.with("title"), pos2(r.left(), r.top() + 11.0), Align2::LEFT_CENTER, &self.title, Type::Heading);
-            let h = paragraph(ui, me.with("text"), pos2(r.left(), r.top() + 34.0), &self.text, Type::Body, c.muted, r.width());
-            let y = r.top() + 34.0 + h + 24.0;
+            (34.0 + paragraph(ui, me.with("text"), pos2(r.left(), r.top() + 34.0), &self.text, Type::Body, c.muted, r.width()), ())
+        };
+        let ((), b) = sheet(ctx, me, 420.0, &self.title, text, |_| {
             let mut buttons = Vec::new();
             if self.then.is_some() {
                 buttons.push((me.with("no"), Button::new("Cancel", Kind::Secondary)));
             }
             buttons.push((me.with("yes"), Button::new(&self.button, if self.danger { Kind::Danger } else { Kind::Primary })));
-            let b = sheet_buttons(ui, pos2(r.right(), y), buttons);
-            if ctx.memory(|m| m.focused()).is_none_or(|f| !b.iter().any(|b| b.id == f)) {
-                b[0].request_focus();
-            }
-            chosen = b.last().is_some_and(|b| b.clicked());
-            close = chosen || b[0].clicked();
-            y + H_CONTROL - r.top()
+            buttons
         });
+        if ctx.memory(|m| m.focused()).is_none_or(|f| !b.iter().any(|b| b.id == f)) {
+            b[0].request_focus();
+        }
+        let chosen = b.last().is_some_and(|b| b.clicked());
+        let mut close = chosen || b[0].clicked();
         close |= ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         if close {
             sheet_closed(ctx, me);
@@ -632,8 +665,9 @@ pub enum MenuResult<A> {
 }
 
 /// A menu at `at` (its upper left corner, or its right one if it wouldn't fit). Arrow keys, Enter,
-/// Escape and the items' first letters work. Call it every frame until it isn't `Open`.
-pub fn menu<A: Clone>(ctx: &Context, id: Id, at: Rect, items: &[MenuItem<A>]) -> MenuResult<A> {
+/// Escape and the items' first letters work. Call it every frame until it isn't `Open`. `name`: whose
+/// it is, for a screen reader.
+pub fn menu<A: Clone>(ctx: &Context, id: Id, name: &str, at: Rect, items: &[MenuItem<A>]) -> MenuResult<A> {
     let row = |i: &MenuItem<A>| if i.about.is_empty() { 34.0 } else { 50.0 };
     let c = Palette::of(ctx);
     let win = ctx.content_rect().shrink(8.0);
@@ -695,7 +729,10 @@ pub fn menu<A: Clone>(ctx: &Context, id: Id, at: Rect, items: &[MenuItem<A>]) ->
         if out.clicked() || out.secondary_clicked() || out.drag_started() {
             result = MenuResult::Closed;
         }
-        ctx.accesskit_node_builder(id.with("outside"), |n| n.set_role(Role::Menu));
+        ctx.accesskit_node_builder(id.with("outside"), |n| {
+            n.set_role(Role::Menu);
+            n.set_label(name);
+        });
         let rect = rect.translate(vec2(0.0, (1.0 - shown) * -4.0));
         float(ui.painter(), rect, 10.0, &c, 0.7);
         let mut y = rect.top() + 6.0;
@@ -708,9 +745,7 @@ pub fn menu<A: Clone>(ctx: &Context, id: Id, at: Rect, items: &[MenuItem<A>]) ->
             y += r.height();
             let resp = ui.interact(r, id.with(i), Sense::click());
             resp.widget_info(|| WidgetInfo::labeled(Role::MenuItem, true, item.label));
-            if !item.about.is_empty() {
-                ctx.accesskit_node_builder(id.with(i), |n| n.set_description(item.about));
-            }
+            described(ui, id.with(i), item.about);
             if resp.hovered() && ctx.input(|i| i.pointer.delta() != Vec2::ZERO) {
                 at_item = i as i32;
             }
@@ -783,7 +818,7 @@ fn field_menu(ui: &mut Ui, e: &Response, value: &str, range: Option<egui::text::
     if !value.is_empty() {
         items.push(item(icons::SELECT, "Select all", "Ctrl+A", Edit::All));
     }
-    let result = menu(&ctx, me, at, &items);
+    let result = menu(&ctx, me, "Edit text", at, &items);
     if matches!(result, MenuResult::Open) {
         return;
     }
