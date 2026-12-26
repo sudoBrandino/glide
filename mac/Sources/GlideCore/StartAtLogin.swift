@@ -46,9 +46,17 @@ public enum StartAtLogin {
         public var startsGlide: Bool { self == .on || self == .onViaScript || self == .managed }
     }
 
+    /// The app's own login item, from both of its labels (`ownLabel`). Turned off by the user under the
+    /// earlier one, it stays off.
+    public static func own(now: Record, earlier: Record) -> Record {
+        if now == .on || now == .turnedOffByUser { return now }
+        return earlier == .on || earlier == .turnedOffByUser ? earlier : now
+    }
+
     /// `systemAgent`, `scriptAgent`: nil when that plist isn't there. A LaunchAgent wins over the
     /// app's own login item: macOS can report the login item as enabled because of that very plist
-    /// (same label), and it is what launchd actually loads. When macOS doesn't say, the plist counts.
+    /// (the earlier label is the same), and it is what launchd actually loads. When macOS doesn't say,
+    /// the plist counts.
     public static func item(systemAgent: Record?, scriptAgent: Record?, own: Record) -> Item {
         if let agent = systemAgent ?? scriptAgent {
             switch agent {
@@ -79,15 +87,19 @@ public enum StartAtLogin {
     // says "enabled". So whether Glide starts is read from launchd, never from the entry.
     //
     // - A LaunchAgent: macOS reads it again, with the new program, when its file is written again.
-    // - The app's own item: registering takes the old entry as it was. Only the start that fails makes
-    //   macOS store the new program, and registering once more after that brings it into launchd. So
-    //   the first update from 0.9 can need it twice (measured on macOS 27.3.1).
-    // - Both (install.sh wrote its LaunchAgent while the app's own item was on): the own item stays in
-    //   charge at login, and writing the file again doesn't renew it. Until the next login macOS shows
-    //   nothing of that, so with another build the file goes away first. Turning the own item off and on
-    //   works then only if it was there; with only the LaunchAgent's entry macOS refuses it.
+    // - The app's own item: registering takes the old entry as it was, also after waiting and with another
+    //   file. Only the start that fails makes macOS store the new program, and people see "Glide quit
+    //   unexpectedly" for it. macOS finds the entry by its label, so 1.0 has a label of its own
+    //   (`ownLabel`): the entry is new, and the first start works (measured on macOS 27.3.1).
+    // - Both (install.sh wrote its LaunchAgent while the app's own item was on, under the same label up to
+    //   0.9): the own item stays in charge at login, and writing the file again doesn't renew it. Until the
+    //   next login macOS shows nothing of that. So with another build, opened by hand, the file goes away
+    //   and the own item takes over, under the new label.
 
-    /// What launchd has under Glide's label.
+    /// launchd's label of the app's own login item. The bundle id was it up to 0.9.
+    public static func ownLabel(bundleID: String) -> String { "\(bundleID).login" }
+
+    /// What launchd has under Glide's labels.
     public enum Job: Equatable, Sendable {
         case none
         case running
@@ -114,7 +126,7 @@ public enum StartAtLogin {
         /// The same, and let launchd start Glide from it.
         case rewriteAndStart
         /// Take the LaunchAgent's file away and register the app's own item. When macOS refuses that,
-        /// there was none; the file comes back: `rewriteAndStart`.
+        /// the file comes back: `rewriteAndStart`.
         case ownItemElseRewrite
         /// Turn the app's own item off and on.
         case register

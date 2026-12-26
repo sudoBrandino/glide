@@ -96,6 +96,7 @@ main() {
     fi
     for l in $LEGACY_LABELS; do bootout_wait "$uid" "$l"; done
     bootout_wait "$uid" "$LABEL"
+    bootout_wait "$uid" "$OWN_LABEL"   # Glide turns that item off when the package's LaunchAgent starts it
     if launchctl bootstrap "gui/$uid" "$AGENT" 2>/dev/null || loaded "$uid" "$LABEL"; then
       log "started Glide for $user"
     else

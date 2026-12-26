@@ -52,6 +52,10 @@ for id in $REAL_IDS; do [[ "\$*" == *"\$id"* ]] && { echo "REAL launchctl \$*" >
 if [[ -e "$T/own-item" && "\$2" == */$LABEL ]]; then
   case "\$1" in print) echo "	path = (submitted by smd.1)"; exit 0 ;; bootout) rm "$T/own-item"; exit 0 ;; esac
 fi
+# The same under its own label, since 1.0.
+if [[ -e "$T/own-job" && "\$2" == */$LABEL.login ]]; then
+  case "\$1" in print) echo "	path = (submitted by smd.1)"; exit 0 ;; bootout) rm "$T/own-job"; exit 0 ;; esac
+fi
 case "\$1" in print|bootout) exec /bin/launchctl "\$@" ;; esac
 # Pretends to load the job (nothing is loaded or started), only where a test asks for it.
 [[ "\$1" == bootstrap && "\${GLIDE_TEST_BOOTSTRAP:-}" == 1 ]] && exit 0
@@ -276,7 +280,8 @@ cat > "$STUBSRC/Contents/MacOS/Glide" <<STUB
 echo "\$*" >> "$T/calls.log"
 echo "\$0 \$*" >> "$T/paths.log"
 case "\$*" in
-  "--login-item status") echo "login-item=onViaScript"; echo "app-login-item=\$(cat "$STATE")" ;;
+  "--login-item status") echo "login-item=onViaScript"; echo "app-login-item=\$(cat "$STATE")"
+    [[ ! -e "$T/own-state" ]] || echo "own-login-item=\$(cat "$T/own-state")" ;;
   "--login-item unregister"|"--login-item off") echo notRegistered > "$STATE" ;;
   *) exec "$BIN" "\$@" ;;
 esac
@@ -378,6 +383,22 @@ for signal in TERM HUP KILL; do
   check "  no staging folder left" no_stage "$HOME/Applications"
 done
 rm -f "$T/own-item"
+
+# The app's own item under its own label (1.0 and later): two entries, and only the LaunchAgent stays.
+other_build own-4; touch "$T/own-job"; rm -f "$PLIST"; echo enabled > "$STATE"; echo enabled > "$T/own-state"
+( gone && echo notFound > "$STATE" && echo notFound > "$T/own-state" ) & GONE_PID=$!
+check "an update of 1.0 that starts by its own login item" start_run
+wait "$GONE_PID" 2>/dev/null || true
+check "  that item is stopped" test ! -e "$T/own-job"
+check "  the LaunchAgent is there" test -f "$PLIST"
+check "  nothing about an entry that was kept" bash -c '! grep -q "macOS kept its login entry" "$0"' "$T/out"
+other_build own-5; rm -f "$PLIST"; echo requiresApproval > "$STATE"; echo requiresApproval > "$T/own-state"
+check "the same when the user turned that item off in System Settings" run --yes --no-start --app "$STUBSRC" --dir "$HOME/Applications"
+check "  the new build is in" cmp -s "$APP/Contents/MacOS/Glide" "$STUBSRC/Contents/MacOS/Glide"
+check "  no LaunchAgent: it would start Glide at login all the same" test ! -e "$PLIST"
+rm -f "$T/own-state"
+echo enabled > "$STATE"
+check "an update brings the LaunchAgent again" start_run
 
 # Another signature loses the permissions: not from afar without somebody saying so.
 other_build ssh; echo enabled > "$STATE"

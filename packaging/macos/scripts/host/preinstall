@@ -2,8 +2,9 @@
 # preinstall of the Glide .pkg (tools/release.sh pkg). Runs as root before the payload is in place.
 # The system-wide LaunchAgent in the package is to start Glide. A login item that an app installed
 # earlier registered for itself (Start at Login, or "Allow this computer to be controlled" in Glide)
-# has the same label, and macOS keeps one entry for both, with the program it may start: up to 0.9
-# exactly that build. It stays in charge, and macOS then kills the new Glide at login. So macOS has to
+# had the same label up to 0.9, and macOS keeps one entry for both, with the program it may start:
+# exactly that build. It stays in charge, and macOS then kills the new Glide at login. Since 1.0 it has
+# its own label, and would start a second Glide. So macOS has to
 # drop the entry, which it does one minute after the app and its LaunchAgents have gone: they are away
 # for that long, and back before the payload comes (install.sh does the same: forget_entry there).
 #
@@ -62,6 +63,8 @@ put_back() {
 own_item() { # own_item UID USER HOME APP
   local uid="$1" user="$2" home="$3" app="$4" from="" status=""
   status="$(with_timeout 15 launchctl asuser "$uid" sudo -u "$user" "$app/Contents/MacOS/glide-host" --login-item status 2>/dev/null)"
+  # Since 1.0 it has its own label, so there is no doubt whose the entry is. It would start a second Glide.
+  if grep -qx 'own-login-item=enabled' <<<"$status"; then return 0; fi
   grep -qx 'app-login-item=enabled' <<<"$status" || return 1
   # In charge: then the job has no plist as its path but "(submitted by smd…)".
   from="$(launchctl print "gui/$uid/$LABEL" 2>/dev/null | sed -n 's/^[[:space:]]*path = //p' | head -n 1)"
@@ -90,6 +93,7 @@ main() {
         break
       fi
       bootout_wait "$uid" "$LABEL"
+      bootout_wait "$uid" "$OWN_LABEL"
       if [[ -e "$plist" ]]; then take_away "$user" "$plist"; fi
       if [[ -e "$AGENT" ]]; then take_away "" "$AGENT"; fi
       if [[ "$app" == "$home/"* ]]; then take_away "$user" "$app"; else take_away "" "$app"; fi
