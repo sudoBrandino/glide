@@ -185,7 +185,10 @@ final class Hosting {
             if self.loginItemKilled < looks.count {
                 if Instance.registerLoginItemAgain() { self.lookAtLoginItem(after: looks[self.loginItemKilled]) } else { _ = self.loginItemWasRefused() }
             } else {
-                DispatchQueue.global().async { _ = Instance.replaceLoginItemWithAgent() }
+                DispatchQueue.global().async { [weak self] in
+                    // Not written: the item is off now. It's tried again, and Settings says so.
+                    if !Instance.replaceLoginItemWithAgent() { DispatchQueue.main.async { _ = self?.loginItemWasRefused() } }
+                }
             }
         }
         loginItemLook = w

@@ -110,10 +110,9 @@ project's own certificate, "Glide Release Signing". macOS ties the Screen Record
 certificate, so the first notarized release asks for both once more. (Builds signed ad hoc, as pull-request builds are,
 need both again after every update.) Only the Developer ID avoids Gatekeeper's question on the first launch.
 The first release with the bundle id `dev.brandino.glide.host` (earlier:
-`io.github.sudobrandino.glide.host`) asks for both permissions once more. After an update, open
-Glide once if it doesn't start at login by itself: macOS ties the login item to the exact
-build, and opening the new one registers it again (replacing it from inside Glide does this for
-you).
+`io.github.sudobrandino.glide.host`) asks for both permissions once more. After an update of
+0.9 or earlier by hand, open Glide once: macOS ties the login item to the exact build, and opening the new one
+registers it again (replacing it from inside Glide does this for you).
 
 **Windows**
 

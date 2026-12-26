@@ -149,12 +149,14 @@ cleanup() {
 put_back() { if [[ -n "$2" && ! -e "$2" && -e "$1" ]]; then mv "$1" "$2" 2>/dev/null; fi; }
 
 # After a power cut in the middle of forget_entry: the Glide of before comes back first.
+started() { LC_ALL=C ps -p "$1" -o lstart= 2>/dev/null || true; }
 recover() {
-  local d="" what="" to=""
+  local d="" what="" to="" pid="" since=""
   for d in "${OPT_DIR:-$SYS_APPS}"/.glide-install.* "$SYS_APPS"/.glide-install.* "$HOME/Applications"/.glide-install.*; do
     [[ -f "$d/places" && -O "$d" ]] || continue
-    # Another run of this script, still at it.
-    if ps -p "$(head -n 1 "$d/places")" -o command= 2>/dev/null | grep -q 'bash\|install'; then continue; fi
+    # Another run of this script, still at it: the same number, started at the same time.
+    IFS='|' read -r pid since < "$d/places" || true
+    if [[ -n "$since" && "$(started "$pid")" == "$since" ]]; then continue; fi
     while IFS='|' read -r what to; do
       if [[ -n "$to" && ! -e "$to" && -e "$d/$what" ]]; then put_back "$d/$what" "$to"; ok "an earlier update was interrupted: $to is back"; fi
     done < <(tail -n +2 "$d/places")
@@ -729,7 +731,7 @@ forget_entry() {
   info "That takes about a minute and a half, once. Glide is off meanwhile; please let this run."
   copy_aside "$APP" previous
   copy_aside "$REPLACED_APP" replaced
-  printf '%s\n' "$$" "previous|$APP" "replaced|$REPLACED_APP" "agent.plist|$PLIST" > "$STAGE/places"
+  printf '%s\n' "$$|$(started $$)" "previous|$APP" "replaced|$REPLACED_APP" "agent.plist|$PLIST" > "$STAGE/places"
   # In two steps, so that there is never half an app in its place.
   if [[ -f "$PLIST" ]]; then mv "$PLIST" "$STAGE/agent.plist"; fi
   if [[ -d "$APP" ]]; then mv "$APP" "$STAGE/gone" && rm -rf "$STAGE/gone"; fi
