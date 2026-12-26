@@ -67,6 +67,8 @@ on:
     paths:
       - VERSION
       - tools/release.sh
+      - tools/disk_image.py
+      - mac/Resources/disk-image/**
       - tools/linux-repos.sh
       - tools/check-linux-ffmpeg.sh
       - tools/build-linux-packages.sh

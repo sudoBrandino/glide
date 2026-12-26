@@ -9,7 +9,8 @@
     "build:aperture": "node scripts/build.mjs --concept aperture",
     "build:slipstream": "node scripts/build.mjs --concept slipstream",
     "build:keystone": "node scripts/build.mjs --concept keystone",
-    "build:readme": "node scripts/readme.mjs"
+    "build:readme": "node scripts/readme.mjs",
+    "build:disk-image": "node scripts/disk-image.mjs"
   },
   "dependencies": {
     "@resvg/resvg-js": "^2.6.2",

@@ -30,6 +30,12 @@ public enum HostInstance {
             .replacingOccurrences(of: " ", with: "+")
     }
 
+    /// The one word as people read it: "0.3.0+abc1234" is "0.3.0 (abc1234)".
+    public static func displayed(token: String) -> String {
+        guard let plus = token.firstIndex(of: "+") else { return token }
+        return "\(token[..<plus]) (\(token[token.index(after: plus)...]))"
+    }
+
     /// "instance <version> <agent 0|1> <path>" (the path may contain spaces; it comes last).
     public static func reply(version: String, agent: Bool, path: String) -> String {
         "instance \(versionToken(version)) \(agent ? 1 : 0) \(path)"
@@ -88,6 +94,17 @@ public enum HostInstance {
             guard host != .none else { return nil }
             return hostOnlyFiles ? "Another computer is copying files from or to this Mac. That stops, and has to start again."
                 : "The computer connected to this Mac is disconnected."
+        }
+
+        /// What replacing the running Glide interrupts, to ask first; nil: nothing.
+        public var replacingEnds: String? {
+            guard any else { return nil }
+            var ends: [String] = []
+            if hostOnlyFiles { ends.append("Another computer is copying files from or to this Mac. That stops, and has to start again.") }
+            else if host != .none { ends.append("The computer connected to this Mac is disconnected. It can connect again when the new Glide runs.") }
+            if viewerOnlyFiles { ends.append("Files are being copied here from or to another computer. That stops, and has to start again.") }
+            else if viewer { ends.append("Your open sessions with other computers are disconnected.") }
+            return ends.joined(separator: " ")
         }
     }
 
@@ -148,11 +165,12 @@ public enum HostInstance {
         case installer
     }
 
-    /// `answered`: something listens on the control socket; `running`: its parsed reply.
-    public static func decide(launchd: Bool, answered: Bool, running: Info?, version: String, path: String) -> Decision {
+    /// `answered`: something listens on the control socket; `running`: its parsed reply. `copyOf`: the running
+    /// one is installed and this one was opened from the disk image, so the same version is the same Glide.
+    public static func decide(launchd: Bool, answered: Bool, running: Info?, version: String, path: String, copyOf: Bool = false) -> Decision {
         guard answered else { return .primary }
         if launchd { return running.map { $0.agent ? .waitThenExit : .askHandoff } ?? .waitThenExit }
-        if let r = running, isSameApp(r, version: version, path: path) { return .showRunning }
+        if let r = running, isSameApp(r, version: version, path: copyOf ? r.path : path) { return .showRunning }
         return .installer
     }
 
@@ -171,6 +189,28 @@ public enum HostInstance {
     public static func installPlan(destination: String, bundlePath: String, otherHostRunning: Bool) -> InstallPlan {
         guard samePath(destination, bundlePath) else { return .copy }
         return otherHostRunning ? .restartInPlace : .alreadyInstalled
+    }
+
+    /// What Glide offers when it is opened from its disk image or straight from a download.
+    public enum MoveOffer: Equatable, Sendable {
+        case move
+        /// Another version (this one) is in Applications.
+        case replace(String)
+        /// Dragged there already, and the icon in the image was double-clicked after that.
+        case openInstalled
+    }
+
+    /// `installed`: the version in Applications; `opensInPlace`: macOS runs that copy where it is.
+    public static func moveOffer(version: String, installed: String?, opensInPlace: Bool) -> MoveOffer {
+        guard let installed else { return .move }
+        return installed == version && opensInPlace ? .openInstalled : .replace(installed)
+    }
+
+    /// macOS runs a quarantined app from a place of its own until the user has moved it in the Finder,
+    /// which sets 0x0100 in the first field of com.apple.quarantine. Opening such a copy leads back here.
+    public static func opensInPlace(quarantine: String?) -> Bool {
+        guard let quarantine else { return true }
+        return (quarantine.split(separator: ";").first.flatMap { Int($0, radix: 16) } ?? 0) & 0x0100 != 0
     }
 
     /// The install script's LaunchAgents (~/Library/LaunchAgents/*.glide.host.plist): keep the one

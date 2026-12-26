@@ -118,6 +118,7 @@ getglide.dev uses small subsets in `brand/fonts/web/`, made by `brand/scripts/we
 
 - **macOS (`mac/Resources/AppIcon.icns`, `brand/app-icons/glide-app-icon-macos.svg`):** Apple HIG ~81% continuous squircle on top-down obsidian studio lighting with subtle inner top specular rim, soft contact shadow, and lit ultramarine gliding ribbon. Separate `tile`, `frame`, and `blade` SVG groups are ready for Icon Composer.
 - **macOS Menu Bar (`brand/app-icons/menubar/`):** Single-color template glyphs rendered natively in `StatusMenu.swift`. The outer display bezel stays constant; the inner gliding ribbon indicates live state (connected, idle, dialing, paused, error).
+- **macOS disk image (`mac/Resources/disk-image/`):** The picture behind the `.dmg` window, from `npm run build:disk-image`. Finder draws the icons and their names over it, always in black, so its ground is light in dark mode too.
 - **Windows (`windows/res/glide.ico`, `packaging/windows/msix/Assets/`):** Full-bleed rounded tile with hand-snapped integer-pixel 16 px, 20 px, and 24 px masters for crisp notification-area tray and taskbar legibility, plus all 72 Microsoft Store MSIX scale and unplated target-size assets.
 - **Favicons (`brand/favicons/`):** `favicon.svg`, `favicon.ico` (16/32/48), PNGs (16/32/48), `apple-touch-icon.png` (180×180), Android Chrome (192/512), and `site.webmanifest`.
 
