@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub mod kept;
@@ -735,6 +735,7 @@ pub struct Incoming {
     root: PathBuf,
     staging: staging::Staging,
     entries: Vec<FileEntry>,
+    fingerprint: OnceLock<[u8; 32]>,
     rel: Vec<Vec<String>>,
     /// Top-level folder (as offered) → its folder on disk, while it is still incomplete.
     tops: HashMap<String, String>,
@@ -808,6 +809,7 @@ impl Incoming {
             root: root.to_path_buf(),
             staging: staging::Staging::new(root),
             entries,
+            fingerprint: OnceLock::new(),
             rel,
             tops: HashMap::new(),
             top_last,
@@ -837,13 +839,15 @@ impl Incoming {
         (self.next, self.cur.as_ref().map_or(0, |c| c.written))
     }
 
-    /// What the other side calls this transfer by (§6.9).
-    fn fingerprint(&self) -> [u8; 32] {
-        FileMsg::Offer { id: self.id, total_bytes: self.total, files: self.entries.clone() }.fingerprint()
+    /// What the other side calls this transfer by (§6.9). A long list takes a moment, so it is hashed once.
+    fn fingerprint(&self) -> &[u8; 32] {
+        self.fingerprint.get_or_init(|| FileMsg::Offer { id: self.id, total_bytes: self.total, files: self.entries.clone() }.fingerprint())
     }
 
-    /// The connection is gone, but the transfer may go on: what is complete is flushed to disk.
+    /// The connection is gone, but the transfer may go on: what is complete is flushed to disk, and the list is
+    /// hashed before it is in the store, where others would wait for that.
     fn pause(&mut self) {
+        self.fingerprint();
         if let Err((s, _)) = self.flush_saved(true) {
             eprintln!("files: can't keep what has arrived: {}", status::text(s));
         }
@@ -1323,6 +1327,7 @@ fn open_source_nofollow(p: &Path) -> io::Result<File> {
 pub struct Outgoing {
     pub id: u32,
     files: Arc<Vec<SourceFile>>,
+    fingerprint: OnceLock<[u8; 32]>,
     /// Starts with this file (of this connection, §6.9).
     first: usize,
     /// §6.7, where the list may be older than the reading: the modification time must match the
@@ -1348,14 +1353,14 @@ pub struct Outgoing {
 
 impl Outgoing {
     pub fn new(id: u32, c: Collected) -> Outgoing {
-        Outgoing { id, total: c.total, files: Arc::new(c.files), first: 0, strict: false, resumed: false, idx: 0, cur: None, skip: 0, sent: 0, buf: Vec::new(), reported: false, may: None, _held: None }
+        Outgoing { id, total: c.total, files: Arc::new(c.files), fingerprint: OnceLock::new(), first: 0, strict: false, resumed: false, idx: 0, cur: None, skip: 0, sent: 0, buf: Vec::new(), reported: false, may: None, _held: None }
     }
 
     /// The files of an earlier list from byte `offset` of `first` on, exactly as they were then (§6.7). `offset` is at
     /// most that file's size.
     pub fn fetch(id: u32, files: Arc<Vec<SourceFile>>, first: usize, offset: u64) -> Outgoing {
         let total = files[first..].iter().map(|f| f.entry.size).sum::<u64>() - offset;
-        Outgoing { id, total, files, first, strict: true, resumed: false, idx: first, cur: None, skip: offset, sent: 0, buf: Vec::new(), reported: false, may: None, _held: None }
+        Outgoing { id, total, files, fingerprint: OnceLock::new(), first, strict: true, resumed: false, idx: first, cur: None, skip: offset, sent: 0, buf: Vec::new(), reported: false, may: None, _held: None }
     }
 
     /// Of a `fetch`: how many files it asked for.
@@ -1378,6 +1383,11 @@ impl Outgoing {
         FileMsg::Offer { id: self.id, total_bytes: self.total, files: self.files.iter().map(|f| f.entry.clone()).collect() }
     }
 
+    /// What `Resume` calls this transfer by, hashed once (`Incoming::fingerprint`).
+    fn fingerprint(&self) -> &[u8; 32] {
+        self.fingerprint.get_or_init(|| self.offer().fingerprint())
+    }
+
     /// Goes on at byte `offset` of file `index`, on a new connection (§6.9). False = that can't be: nothing
     /// changes then.
     fn go_on(&mut self, index: u32, offset: u64) -> bool {
@@ -1397,9 +1407,10 @@ impl Outgoing {
         true
     }
 
-    /// No file is held open while it waits for a connection.
+    /// No file is held open while it waits for a connection, and the list is hashed before others wait for that.
     fn pause(&mut self) {
         self.cur = None;
+        self.fingerprint();
     }
 
     /// Opens the next file and checks that it is still the one in the list.
@@ -1714,6 +1725,8 @@ struct State {
     queue_for: Option<(Who, Instant)>,
     /// Files that are still being fetched from another program, for the computer that was connected then.
     fetching: Vec<Fetching>,
+    /// On this connection a question about a kept transfer (`IncJob::Ask`, `GoOn`) waits for the writer thread.
+    asked: Option<u64>,
     /// Viewer: when to ask about a kept transfer to the host. None = not on this connection (yet).
     ask_out: Option<Instant>,
     out: Option<Out>,
@@ -1734,8 +1747,8 @@ enum IncJob {
     End { gen: u64, id: u32, index: u32, sha256: [u8; 32] },
     /// The peer cancelled transfer `id`.
     PeerCancel { id: u32, reason: u8, detail: String },
-    /// The peer ignored flow control (chunks piling up unprocessed): cancel transfer `id`.
-    Overflow { id: u32 },
+    /// The peer ignored flow control (messages piling up unprocessed): cancel what it sends on this connection.
+    Overflow { gen: u64 },
     /// Drop whatever is in progress (user cancel or disconnect); tell the peer if `notify`.
     Abort { notify: bool },
     /// The connection is lost: keeps what is in progress, if it can go on (§6.9).
@@ -1749,6 +1762,21 @@ enum IncJob {
     Stop,
 }
 
+/// What a waiting message takes beside its data, at most.
+const JOB_BYTES: u64 = 128;
+
+impl IncJob {
+    /// What it counts against `receive_queue_max`. An offer's list has its own limit (`MAX_PENDING_OFFERS`).
+    fn cost(&self) -> u64 {
+        JOB_BYTES
+            + match self {
+                IncJob::Chunk { data, .. } => data.len() as u64,
+                IncJob::PeerCancel { detail, .. } | IncJob::At { detail, .. } => detail.len() as u64,
+                _ => 0,
+            }
+    }
+}
+
 struct Shared {
     /// What messages for the user call the other side.
     peer: &'static str,
@@ -1756,9 +1784,11 @@ struct Shared {
     cv: Condvar,
     cfg: Mutex<ServiceConfig>,
     notify: Box<dyn Fn(Notice) + Send + Sync>,
-    inc_tx: Mutex<mpsc::Sender<IncJob>>,
-    /// Chunk bytes handed to the writer thread but not yet written.
+    /// Each job with what it counts in `queued`.
+    inc_tx: Mutex<mpsc::Sender<(IncJob, u64)>>,
+    /// What the peer sent and the writer thread hasn't taken yet (`IncJob::cost`).
     queued: AtomicU64,
+    /// `IncJob::Overflow` waits: what comes until then is dropped.
     overflowed: AtomicBool,
     /// Offers handed to the worker but not yet answered. A sender runs one transfer at a time
     /// (§6.4), so more than a couple means it ignores that; extra offers are dropped instead of
@@ -1772,6 +1802,28 @@ struct Shared {
 }
 
 impl Shared {
+    /// For the writer thread, from this computer.
+    fn tell(&self, j: IncJob) {
+        let _ = self.inc_tx.lock().unwrap().send((j, 0));
+    }
+
+    /// For the writer thread, from the peer on connection `gen`, whose transfer has `files` files.
+    fn take(&self, j: IncJob, gen: u64, files: u32) {
+        let cost = j.cost();
+        // Of these only a few wait at once.
+        if !matches!(j, IncJob::Offer { .. } | IncJob::Ask { .. } | IncJob::GoOn { .. }) {
+            if self.overflowed.load(Ordering::Relaxed) {
+                return;
+            }
+            if self.queued.load(Ordering::Relaxed) + cost > receive_queue_max(files) {
+                self.overflowed.store(true, Ordering::Relaxed);
+                return self.tell(IncJob::Overflow { gen });
+            }
+        }
+        self.queued.fetch_add(cost, Ordering::Relaxed);
+        let _ = self.inc_tx.lock().unwrap().send((j, cost));
+    }
+
     fn host_role(&self) -> bool {
         self.cfg.lock().unwrap().host_role
     }
@@ -1833,6 +1885,12 @@ const MAX_PENDING_OFFERS: u32 = 2;
 /// never gets near this; bounds memory against one that doesn't).
 pub const RECEIVE_QUEUE_MAX: u64 = 4 * FILE_WINDOW;
 
+/// The same with what the messages themselves take. A sender waits only for its data to be acknowledged, so of
+/// small or empty files all chunks and ends may be on their way at once.
+fn receive_queue_max(files: u32) -> u64 {
+    RECEIVE_QUEUE_MAX + 2 * JOB_BYTES * u64::from(files)
+}
+
 /// File transfers for one viewer (or, in tests, host) over successive connections.
 #[derive(Clone)]
 pub struct Service {
@@ -1856,6 +1914,7 @@ impl Service {
                 queue: VecDeque::new(),
                 queue_for: None,
                 fetching: Vec::new(),
+                asked: None,
                 ask_out: None,
                 out: None,
                 out_cancel: false,
@@ -1946,7 +2005,7 @@ impl Service {
             (had, who)
         };
         self.sh.puts.lock().unwrap().clear();
-        let _ = self.sh.inc_tx.lock().unwrap().send(IncJob::Abort { notify: false });
+        self.sh.tell(IncJob::Abort { notify: false });
         // A viewer has one host at a time. A host's other viewers may still come back.
         let kept = match (&who, host_role) {
             (_, false) => self.sh.kept.forget(None),
@@ -1982,7 +2041,7 @@ impl Service {
             had
         };
         self.sh.puts.lock().unwrap().clear();
-        let _ = self.sh.inc_tx.lock().unwrap().send(IncJob::Lost);
+        self.sh.tell(IncJob::Lost);
         if had {
             (self.sh.notify)(Notice::Paused);
         }
@@ -1999,7 +2058,7 @@ impl Service {
     pub fn stop(&self) {
         self.sh.st.lock().unwrap().stopped = true;
         self.sh.cv.notify_all();
-        let _ = self.sh.inc_tx.lock().unwrap().send(IncJob::Stop);
+        self.sh.tell(IncJob::Stop);
     }
 
     /// The host's FileCaps (viewer) — or, for a host-role service, the caps we advertise.
@@ -2138,7 +2197,7 @@ impl Service {
             }
         }
         if inc {
-            let _ = self.sh.inc_tx.lock().unwrap().send(IncJob::Abort { notify: true });
+            self.sh.tell(IncJob::Abort { notify: true });
         }
         any || !kept.is_empty()
     }
@@ -2176,7 +2235,8 @@ impl Service {
                 if !host_role {
                     st.ask_out.get_or_insert_with(Instant::now);
                 }
-                (!host_role).then_some(IncJob::Ask { gen })
+                // One that waits already will see these.
+                (!host_role && st.asked.replace(gen) != Some(gen)).then_some(IncJob::Ask { gen })
             }
             // Only a viewer asks, only a host answers.
             FileMsg::Resume { id, offer, index, offset } if host_role && id != 0 => {
@@ -2187,7 +2247,7 @@ impl Service {
                     }
                     None
                 } else {
-                    Some(IncJob::GoOn { gen, id, offer })
+                    (st.asked.replace(gen) != Some(gen)).then_some(IncJob::GoOn { gen, id, offer })
                 }
             }
             FileMsg::ResumeAt { id, status: s, detail, index, offset } if !host_role => {
@@ -2206,7 +2266,6 @@ impl Service {
             }
             FileMsg::Resume { .. } | FileMsg::ResumeAt { .. } => None,
             FileMsg::Offer { id, total_bytes, files } => {
-                self.sh.overflowed.store(false, Ordering::Relaxed);
                 if self.sh.pending_offers.fetch_add(1, Ordering::Relaxed) >= MAX_PENDING_OFFERS {
                     self.sh.pending_offers.fetch_sub(1, Ordering::Relaxed);
                     eprintln!("files: dropping offer {id:#x}: the peer sent offers faster than they can be answered");
@@ -2215,18 +2274,7 @@ impl Service {
                     Some(IncJob::Offer { gen, id, total: total_bytes, files })
                 }
             }
-            FileMsg::Chunk { id, index, offset, data } => {
-                let n = data.len() as u64;
-                if self.sh.overflowed.load(Ordering::Relaxed) {
-                    None
-                } else if self.sh.queued.load(Ordering::Relaxed) + n > RECEIVE_QUEUE_MAX {
-                    self.sh.overflowed.store(true, Ordering::Relaxed);
-                    Some(IncJob::Overflow { id })
-                } else {
-                    self.sh.queued.fetch_add(n, Ordering::Relaxed);
-                    Some(IncJob::Chunk { gen, id, index, offset, data })
-                }
-            }
+            FileMsg::Chunk { id, index, offset, data } => Some(IncJob::Chunk { gen, id, index, offset, data }),
             FileMsg::End { id, index, sha256 } => Some(IncJob::End { gen, id, index, sha256 }),
             FileMsg::Cancel { id, reason, detail } if !ours(id) => Some(IncJob::PeerCancel { id, reason, detail: peer_text(&detail) }),
             FileMsg::Answer { id, status: s, detail } => {
@@ -2268,10 +2316,11 @@ impl Service {
             // Pasting copied files: `paste::Paste` (the viewer routes these there).
             FileMsg::Clip { .. } | FileMsg::ClipList { .. } | FileMsg::ClipListing { .. } | FileMsg::ClipFetch { .. } => None,
         };
+        let files = st.inc.map_or(0, |p| p.files);
         self.sh.cv.notify_all();
         drop(st);
         if let Some(j) = job {
-            let _ = self.sh.inc_tx.lock().unwrap().send(j);
+            self.sh.take(j, gen, files);
         }
     }
 }
@@ -2425,7 +2474,7 @@ fn go_on_as_asked(sh: &Arc<Shared>, line: Line, may_send: bool, id: u32, offer: 
     let answer = |s: u8, detail: &str| {
         let _ = (line.send)(&FileMsg::ResumeAt { id, status: s, detail: detail.into(), index: 0, offset: 0 }, false);
     };
-    let same = |o: &Outgoing| o.id == id && o.offer().fingerprint() == offer;
+    let same = |o: &Outgoing| o.id == id && *o.fingerprint() == offer;
     let Some(mut k) = line.who.as_ref().and_then(|w| sh.kept.take_out(w, same)) else {
         return answer(status::NOTHING, "");
     };
@@ -2561,7 +2610,7 @@ fn run_outgoing(sh: &Shared, line: &Line, og: &mut Outgoing, locked: Option<&Loc
             (sh.notify)(Notice::Started { incoming: false, files: og.file_count(), bytes: og.total });
         }
         Begin::Ask => {
-            send(&FileMsg::Resume { id, offer: og.offer().fingerprint(), index: 0, offset: 0 }, false).map_err(lost)?;
+            send(&FileMsg::Resume { id, offer: *og.fingerprint(), index: 0, offset: 0 }, false).map_err(lost)?;
             match wait(&|o| o.phase != Phase::Asked, answered)? {
                 Phase::GoesOn(index, offset) => {
                     if !og.go_on(index, offset) {
@@ -2643,7 +2692,7 @@ impl Drop for PendingOffer<'_> {
     }
 }
 
-fn in_worker(sh: &Arc<Shared>, rx: mpsc::Receiver<IncJob>) {
+fn in_worker(sh: &Arc<Shared>, rx: mpsc::Receiver<(IncJob, u64)>) {
     let mut cur: Option<(u64, Incoming)> = None;
     // The managed session `cur` belongs to.
     let mut session = None;
@@ -2676,12 +2725,17 @@ fn in_worker(sh: &Arc<Shared>, rx: mpsc::Receiver<IncJob>) {
                 Ok(j) => Some(j),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     again = None;
-                    Some(IncJob::Ask { gen })
+                    Some((IncJob::Ask { gen }, 0))
                 }
                 Err(_) => None,
             },
         };
-        let Some(job) = job else { return };
+        let Some((job, cost)) = job else { return };
+        sh.queued.fetch_sub(cost, Ordering::Relaxed);
+        if let IncJob::Ask { gen } | IncJob::GoOn { gen, .. } = &job {
+            // Before the answer: another question may come right after it.
+            sh.st.lock().unwrap().asked.take_if(|g| g == gen);
+        }
         match job {
             IncJob::Offer { gen, id, total, files } => {
                 // Decrements when this job is done (any path out of this arm).
@@ -2756,7 +2810,6 @@ fn in_worker(sh: &Arc<Shared>, rx: mpsc::Receiver<IncJob>) {
                 }
             }
             IncJob::Chunk { gen, id, index, offset, data } => {
-                sh.queued.fetch_sub(data.len() as u64, Ordering::Relaxed);
                 let Some((_, inc)) = cur.as_mut().filter(|(g, i)| *g == gen && i.id == id) else { continue };
                 let r = inc.chunk(index, offset, &data);
                 after_step(sh, &mut cur, &session, &who, gen, id, r.map(|_| None), &peer_send, &set_progress);
@@ -2777,9 +2830,10 @@ fn in_worker(sh: &Arc<Shared>, rx: mpsc::Receiver<IncJob>) {
                     peer_who(gen).and_then(|w| sh.kept.take_in(&w, |i| i.id == id)).into_iter().for_each(kept::over_in);
                 }
             }
-            IncJob::Overflow { id } => {
-                if let Some((gen, _)) = cur.as_ref().filter(|(_, i)| i.id == id) {
-                    let gen = *gen;
+            IncJob::Overflow { gen } => {
+                sh.overflowed.store(false, Ordering::Relaxed);
+                if let Some((_, inc)) = cur.as_ref().filter(|(g, _)| *g == gen) {
+                    let id = inc.id;
                     after_step(sh, &mut cur, &session, &who, gen, id, Err((status::PROTOCOL, "the sender ignored flow control".into())), &peer_send, &set_progress);
                 }
             }
@@ -2809,7 +2863,7 @@ fn in_worker(sh: &Arc<Shared>, rx: mpsc::Receiver<IncJob>) {
                     sh.kept.take_in(&w, |_| true).into_iter().for_each(kept::over_in);
                 } else if cur.is_some() {
                     again = Some((Instant::now() + ASK_AGAIN, gen)); // one at a time
-                } else if let Some((id, offer, (index, offset))) = sh.kept.with_in(&w, |i| (i.id, i.fingerprint(), i.position())) {
+                } else if let Some((id, offer, (index, offset))) = sh.kept.with_in(&w, |i| (i.id, *i.fingerprint(), i.position())) {
                     let _ = send(&FileMsg::Resume { id, offer, index, offset }, false);
                 }
             }
@@ -2849,7 +2903,7 @@ fn in_worker(sh: &Arc<Shared>, rx: mpsc::Receiver<IncJob>) {
                     let _ = send(&FileMsg::Done { id, files }, false);
                     continue;
                 }
-                match sh.kept.take_in(&w, |i| i.id == id && i.fingerprint() == offer) {
+                match sh.kept.take_in(&w, |i| i.id == id && *i.fingerprint() == offer) {
                     None => answer(status::NOTHING, 0, 0),
                     Some(k) if cur.is_some() || !sh.cfg.lock().unwrap().receive => {
                         answer(status::DECLINED, 0, 0);
@@ -2914,7 +2968,7 @@ fn after_step(
             if inc.all_done() {
                 // Before it is said: the answer to a `Resume` that comes if it gets lost.
                 if let Some(w) = who.as_ref().filter(|_| sh.host_role()) {
-                    sh.kept.finished(w.clone(), id, inc.fingerprint(), inc.file_count());
+                    sh.kept.finished(w.clone(), id, *inc.fingerprint(), inc.file_count());
                 }
                 send(FileMsg::Done { id, files: inc.file_count() });
                 let inc = end_incoming(sh, cur, session).unwrap();
@@ -4166,4 +4220,146 @@ pub(crate) mod tests {
         fs::remove_dir_all(&base).unwrap();
     }
 
+
+    #[test]
+    fn a_file_list_is_hashed_once() {
+        let d = tmpdir("hashed-once");
+        let list = vec![entry("a/b.txt", 1), entry("c.txt", 2)];
+        let offer = FileMsg::Offer { id: 7, total_bytes: 3, files: list.clone() }.fingerprint();
+        let rel = validate_offer(7, 3, &list, &Limits::default(), false).unwrap();
+        let mut inc = Incoming::new(7, &d, list, rel, no_mark).unwrap();
+        assert!(inc.fingerprint.get().is_none(), "not before it is needed");
+        inc.pause();
+        assert_eq!(inc.fingerprint.get(), Some(&offer), "a transfer that is kept has it");
+        assert!(std::ptr::eq(inc.fingerprint(), inc.fingerprint()));
+        fs::write(d.join("c.txt"), b"cc").unwrap();
+        let mut og = Outgoing::new(8, collect(&[d.join("c.txt")], &Limits::default()).unwrap());
+        og.pause();
+        assert_eq!(og.fingerprint.get(), Some(&og.offer().fingerprint()));
+        drop(inc);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A host whose first message to the viewer after `hold` waits for `go_on`, and its writer thread with it.
+    struct Held {
+        s: Service,
+        dir: PathBuf,
+        hold: Arc<(Mutex<bool>, Condvar)>,
+        msgs: mpsc::Receiver<FileMsg>,
+        tx: mpsc::Sender<FileMsg>,
+    }
+
+    impl Held {
+        fn new(name: &str) -> Held {
+            let dir = tmpdir(name);
+            let cfg = ServiceConfig { download_dir: dir.clone(), limits: Limits::default(), receive: true, mark: no_mark, host_role: true };
+            let (tx, msgs) = mpsc::channel();
+            let h = Held { s: Service::start(cfg, |_| {}), dir, hold: Arc::default(), msgs, tx };
+            h.connect();
+            h
+        }
+        fn connect(&self) {
+            let (tx, hold) = (self.tx.clone(), self.hold.clone());
+            let send = move |m: &FileMsg, _| {
+                let _ = tx.send(m.clone());
+                let _held = hold.1.wait_while(hold.0.lock().unwrap(), |h| *h).unwrap();
+                Ok(())
+            };
+            self.s.connected_to(Arc::new(send), None, Some(Who { key: [9; 32], user: None }));
+            self.s.set_peer_caps(FILE_CAPS_RECEIVE | FILE_CAPS_SEND | FILE_CAPS_RESUME, Limits::default());
+        }
+        fn hold(&self) {
+            *self.hold.0.lock().unwrap() = true;
+        }
+        fn go_on(&self) {
+            *self.hold.0.lock().unwrap() = false;
+            self.hold.1.notify_all();
+        }
+        fn next(&self) -> FileMsg {
+            self.msgs.recv_timeout(Duration::from_secs(20)).expect("a message of the host")
+        }
+        fn offer(&self, id: u32, files: Vec<FileEntry>) -> FileMsg {
+            let m = FileMsg::Offer { id, total_bytes: files.iter().map(|f| f.size).sum(), files };
+            self.s.on_message(m.clone());
+            assert_eq!(self.next(), FileMsg::Answer { id, status: status::OK, detail: String::new() });
+            m
+        }
+        /// One file of `data`.
+        fn file(&self, id: u32, index: u32, data: &[u8]) {
+            self.s.on_message(FileMsg::Chunk { id, index, offset: 0, data: data.into() });
+            self.s.on_message(FileMsg::End { id, index, sha256: Sha256::digest(data).into() });
+        }
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.go_on();
+            self.s.disconnected();
+            self.s.stop();
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn one_question_about_a_kept_transfer_waits() {
+        let h = Held::new("one-question");
+        let offer = h.offer(1, (0..50).map(|i| entry(&format!("f{i}"), 1)).collect()).fingerprint();
+        h.s.lost();
+        h.connect();
+        h.hold();
+        let ask = |offer| h.s.on_message(FileMsg::Resume { id: 1, offer, index: 0, offset: 0 });
+        ask([1; 32]);
+        let nothing = FileMsg::ResumeAt { id: 1, status: status::NOTHING, detail: String::new(), index: 0, offset: 0 };
+        assert_eq!(h.next(), nothing);
+        // While that answer is on its way.
+        (0..100).for_each(|_| ask([2; 32]));
+        h.go_on();
+        assert_eq!(h.next(), nothing);
+        eventually("the queue is empty", || h.s.sh.queued.load(Ordering::Relaxed) == 0);
+        assert!(h.msgs.try_recv().is_err(), "one of them waited");
+        ask(offer);
+        assert_eq!(h.next(), FileMsg::ResumeAt { id: 1, status: status::OK, detail: String::new(), index: 0, offset: 0 });
+    }
+
+    #[test]
+    fn what_waits_for_the_writer_has_a_limit() {
+        let h = Held::new("queue-limit");
+        h.offer(1, vec![entry("a", 1), entry("b", 1)]);
+        h.hold();
+        h.file(1, 0, b"a");
+        assert_eq!(h.next(), FileMsg::Ack { id: 1, bytes: 1 });
+        let queued = || h.s.sh.queued.load(Ordering::Relaxed);
+        for _ in 0..50_000 {
+            h.s.on_message(FileMsg::End { id: 1, index: 0, sha256: [0; 32] });
+        }
+        assert!(queued() <= receive_queue_max(2) && queued() > RECEIVE_QUEUE_MAX - 1024, "{}", queued());
+        h.go_on();
+        while !matches!(h.next(), FileMsg::Cancel { id: 1, reason: status::PROTOCOL, .. }) {}
+        // That transfer ended. The next one is like any other.
+        h.offer(2, vec![entry("c", 1)]);
+        h.file(2, 0, b"c");
+        while h.next() != (FileMsg::Done { id: 2, files: 1 }) {}
+        eventually("the queue is empty", || queued() == 0);
+    }
+
+    /// The sender waits only for data to be acknowledged, and so few bytes are all sent at once.
+    #[test]
+    fn many_small_files_are_not_too_many_messages() {
+        for files in [0, 10_000, 1_000_000] {
+            assert!(FILE_WINDOW + u64::from(files) * 2 * JOB_BYTES <= receive_queue_max(files));
+        }
+        let h = Held::new("small-files");
+        const N: u32 = 1000;
+        h.offer(1, (0..N).map(|i| entry(&format!("f{i}"), u64::from(i % 2))).collect());
+        h.hold();
+        for i in 0..N {
+            if i % 2 == 0 {
+                h.s.on_message(FileMsg::End { id: 1, index: i, sha256: Sha256::digest([]).into() });
+            } else {
+                h.file(1, i, b"x");
+            }
+        }
+        h.go_on();
+        while h.next() != (FileMsg::Done { id: 1, files: N }) {}
+    }
 }

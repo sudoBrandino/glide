@@ -15,7 +15,6 @@ struct Peer<'a> {
     p: Paste,
     asked: mpsc::Receiver<FileMsg>,
     files: Vec<FileEntry>,
-    lists: u32,
     /// The fetch it serves, its file and the place in it.
     at: Option<(u32, u32, u64)>,
 }
@@ -43,7 +42,6 @@ impl Peer<'_> {
         let m = match self.f.u8() % 16 {
             0..=1 => {
                 self.files = self.list();
-                self.lists += 1;
                 let sum = self.files.iter().fold(0u64, |a, f| a.wrapping_add(f.size));
                 FileMsg::ClipListing { clip: 1, status: u8::from(self.f.u8() > 240), detail: String::new(), total_bytes: sum, files: self.files.clone() }
             }
@@ -90,7 +88,7 @@ pub(crate) fn paste(data: &[u8]) {
     p.sh.st.lock().unwrap().outbox = Some(tx);
     p.set_caps(u32::MAX);
     p.on_message(FileMsg::Clip { clip: 1, items: 1 });
-    let peer = Turn(RefCell::new(Peer { f, p: p.clone(), asked, files: Vec::new(), lists: 0, at: None }), false);
+    let peer = Turn(RefCell::new(Peer { f, p: p.clone(), asked, files: Vec::new(), at: None }), false);
     let mut readers: Vec<Reader> = Vec::new();
     while peer.0.borrow().f.more() {
         let Some((gen, clip)) = p.current() else {
@@ -130,8 +128,7 @@ pub(crate) fn paste(data: &[u8]) {
                     if let Some(r) = readers.get_mut(i) {
                         let mut buf = vec![0; 1 + n];
                         let _ = r.read(&mut buf, &peer);
-                        // A second list may have the same number and other sizes.
-                        assert!(r.position() <= r.size() || peer.0.borrow().lists > 1);
+                        assert!(r.position() <= r.size());
                     }
                 }
             }
