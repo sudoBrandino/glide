@@ -327,7 +327,7 @@ mod tests {
 
     #[test]
     fn a_paste_is_shown_and_recorded() {
-        let dir = std::env::temp_dir().join(format!("glide-copied-here-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("glide-viewer-copied-here-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (small, large) = (dir.join("a.txt"), dir.join("large.bin"));
         std::fs::write(&small, b"hello").unwrap();
@@ -360,7 +360,7 @@ mod tests {
 
     #[test]
     fn a_paste_there_may_go_on_after_a_loss() {
-        let dir = std::env::temp_dir().join(format!("glide-copied-lost-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("glide-viewer-copied-lost-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), b"hello").unwrap();
         const GOES_ON: u32 = CAN | FILE_CAPS_PASTE_RESUME;
