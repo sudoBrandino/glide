@@ -1804,6 +1804,8 @@ implementations are checked against `docs/file-transfer-vectors.json`, generated
 4. **Flow control.** R sends `FileAck` after writing each chunk (and after each `FileEnd`). S keeps
    at most **1 MiB** of chunk data unacknowledged (`FILE_WINDOW`; Glide's senders use 512 KiB).
    A receiver may cancel (reason 9) if more than 4 MiB of chunks pile up unprocessed.
+   It may count 128 bytes for each message besides its data, if it allows 256 bytes more for each file of
+   the offer: small and empty files are sent without waiting.
 5. After the last file verifies, R sends `FileDone`. S reports success only on `FileDone`.
 6. Either side may send `FileCancel` at any time (user cancel, read/write error, the source file
    changed while it was being read — reason 10). Both then drop the transfer; R deletes the

@@ -512,6 +512,24 @@ mod tests {
         assert!(parse(b"\x16\x03\x01\x02\x00").is_err());
     }
 
+    /// Everybody can send this, before any key.
+    #[test]
+    fn fuzz_requests() {
+        let full = b"GET /v1/meet HTTP/1.1\r\nHost: x\r\nConnection: keep-alive, Upgrade\r\nUpgrade: WebSocket\r\nSec-WebSocket-Version: 13\r\n\
+                     Sec-WebSocket-Key: abc\r\nAuthorization: Bearer KEY\r\nX-Forwarded-For: 9.9.9.9, ::ffff:1.2.3.4\r\n\r\nrest";
+        let mut rng = crate::fuzz::Rng::new(1);
+        for _ in 0..crate::fuzz::rounds() {
+            let b = rng.mutate(full);
+            crate::fuzz::guard(&b, || {
+                if let Ok(Some((r, end))) = parse(&b) {
+                    assert!(end <= b.len());
+                    let _ = which_key(&["KEY".to_string()], r.key.as_deref());
+                    let _ = r.websocket.map(|k| derive_accept_key(k.as_bytes()));
+                }
+            });
+        }
+    }
+
     #[test]
     fn keys() {
         let keys = ["AB".to_string(), "CD".to_string()];

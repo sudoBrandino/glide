@@ -484,8 +484,9 @@ struct Fetch {
 }
 
 impl Fetch {
-    fn is_of(&self, l: &Listing) -> bool {
-        self.listing.gen == l.gen && self.listing.clip == l.clip
+    /// Of this very list: a clip that is announced again has another one.
+    fn is_of(&self, l: &Arc<Listing>) -> bool {
+        Arc::ptr_eq(&self.listing, l)
     }
 }
 
@@ -528,6 +529,18 @@ impl State {
 
     fn clip(&mut self, clip: u32) -> Option<&mut ListingState> {
         self.clips.iter_mut().find(|c| c.0 == clip).map(|c| &mut c.1)
+    }
+
+    /// Its clip was announced again since.
+    fn is_replaced(&self, l: &Arc<Listing>) -> bool {
+        l.gen == self.gen && self.clips.iter().any(|(c, s)| *c == l.clip && !matches!(s, ListingState::Ready(now) if Arc::ptr_eq(now, l)))
+    }
+
+    /// Ends the fetches of lists that were replaced, once nobody reads from them.
+    fn end_replaced(&mut self) {
+        while let Some(i) = self.fetches.iter().position(|f| !f.attached && self.is_replaced(&f.listing)) {
+            self.close_done(i);
+        }
     }
 
     fn report(&mut self, clip: u32, e: &PasteError) {
@@ -755,6 +768,7 @@ impl Paste {
                     if st.clips.len() > CLIPS_KEPT {
                         st.clips.pop_front();
                     }
+                    st.end_replaced();
                 }
                 if new.is_some() || st.current.is_some() {
                     st.current = new;
@@ -882,7 +896,8 @@ impl Paste {
                                 ListingState::Failed(Instant::now(), e)
                             }
                         };
-                        if let Some(slot) = st.clip(clip) {
+                        // If it was announced again meanwhile, this is the list of before.
+                        if let Some(slot @ ListingState::Building) = st.clip(clip) {
                             *slot = new;
                         }
                         st.wake();
@@ -1113,6 +1128,10 @@ impl Reader {
                 if st.cancelled.contains(&l.clip) {
                     return Err(PasteError::Cancelled);
                 }
+                // A fetch names only the number, and that means other files now.
+                if st.is_replaced(l) {
+                    return Err(PasteError::Failed(status::SOURCE_CHANGED, String::new()));
+                }
                 // The files another fetch of this paste would bring next were skipped.
                 while let Some(i) = st.fetches.iter().position(|f| !f.attached && f.is_of(l) && f.read_index < self.index) {
                     st.close_done(i);
@@ -1174,6 +1193,7 @@ impl Reader {
             if f.read_index as usize == f.listing.files.len() || (f.failed.is_some() && f.queue.is_empty()) {
                 st.close_done(i);
             }
+            st.end_replaced();
         });
     }
 
@@ -1228,6 +1248,9 @@ impl Waiter for ThreadWaiter {
         *self.0 .1.wait_timeout_while(g, timeout, |set| !*set).unwrap().0 = false;
     }
 }
+
+#[cfg(test)]
+pub(crate) mod fuzz;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1922,5 +1945,69 @@ pub(crate) mod tests {
         assert!(viewer.wants(&FileMsg::Clip { clip: 1, items: 0 }) && !viewer.wants(&FileMsg::Pull));
         // An ordinary offer can't take a fetch id.
         assert!(files::validate_offer(0xC000_0001, 1, &[entry("a", 1)], &Limits::default(), true).is_err());
+    }
+
+    /// Hears these messages one by one, and then gives up.
+    struct Then(Paste, std::cell::RefCell<VecDeque<FileMsg>>);
+
+    impl Waiter for Then {
+        fn waker(&self) -> Waker {
+            Arc::new(|| {})
+        }
+        fn wait(&self, _: Duration) {
+            let next = self.1.borrow_mut().pop_front();
+            next.into_iter().for_each(|m| self.0.on_message(m));
+        }
+        fn given_up(&self) -> bool {
+            self.1.borrow().is_empty()
+        }
+    }
+
+    #[test]
+    fn the_same_number_again_starts_anew() {
+        let p = Paste::new(End::Viewer, Limits::default(), true, |_| {});
+        let (tx, sent) = mpsc::channel();
+        p.sh.st.lock().unwrap().outbox = Some(tx);
+        p.set_caps(u32::MAX);
+        let then = |m: Vec<FileMsg>| Then(p.clone(), std::cell::RefCell::new(m.into()));
+        // Clip 1 with "a", which is empty, and "b".
+        let announce = |size| {
+            p.on_message(FileMsg::Clip { clip: 1, items: 2 });
+            let answer = FileMsg::ClipListing { clip: 1, status: 0, detail: String::new(), total_bytes: size as u64, files: vec![entry("a", 0), entry("b", size)] };
+            let (gen, clip) = p.current().unwrap();
+            let l = p.listing(gen, clip, &then(vec![answer])).unwrap();
+            let mut before: Vec<_> = sent.try_iter().collect();
+            assert_eq!(before.pop(), Some(FileMsg::ClipList { clip: 1 }));
+            (l, before)
+        };
+        let end = |id, index, data: &[u8]| FileMsg::End { id, index, sha256: Sha256::digest(data).into() };
+        let fetches = || p.sh.st.lock().unwrap().fetches.len();
+        let id = 0xC000_0001;
+        let (first, _) = announce(80);
+        let mut a = p.reader(&first, 0).unwrap();
+        let mut buf = [0; 100];
+        assert_eq!(a.read(&mut buf, &then(vec![end(id, 0, &[])])), Ok(0));
+        assert_eq!(sent.try_recv(), Ok(FileMsg::ClipFetch { id, clip: 1, first: 0, offset: 0 }));
+        p.on_message(FileMsg::Chunk { id, index: 1, offset: 0, data: vec![7; 80] });
+        assert_eq!((fetches(), sent.try_recv()), (1, Ok(FileMsg::Ack { id, bytes: 80 })));
+        // Nobody reads from the first list's fetch now, so it ends with what it holds.
+        let (second, told) = announce(10);
+        assert_eq!((fetches(), told), (0, vec![FileMsg::Done { id, files: 1 }]));
+        let mut b = p.reader(&second, 1).unwrap();
+        let new = [FileMsg::Chunk { id: id + 1, index: 1, offset: 0, data: vec![8; 10] }, end(id + 1, 1, &[8; 10])];
+        assert_eq!((b.read(&mut buf, &then(new.into())), &buf[..10]), (Ok(10), &[8; 10][..]));
+        assert_eq!(fetches(), 0);
+        // One that is being read from goes on to the end of its file, and isn't left to anybody.
+        let mut a = p.reader(&second, 0).unwrap();
+        let _ = sent.try_iter().count();
+        assert!(matches!(a.step(), Step::Wait(_)));
+        p.on_message(FileMsg::Clip { clip: 1, items: 2 });
+        assert_eq!((fetches(), a.read(&mut buf, &then(vec![end(id + 2, 0, &[])]))), (1, Ok(0)));
+        assert_eq!(fetches(), 0);
+        assert_eq!(sent.try_iter().collect::<Vec<_>>(), [FileMsg::ClipFetch { id: id + 2, clip: 1, first: 0, offset: 0 }, FileMsg::Done { id: id + 2, files: 1 }]);
+        // Its other files are no longer to be had.
+        let mut b = p.reader(&second, 1).unwrap();
+        assert_eq!(b.read(&mut buf, &then(vec![])), Err(PasteError::Failed(status::SOURCE_CHANGED, String::new())));
+        assert_eq!(sent.try_iter().next(), None, "nothing is asked for");
     }
 }

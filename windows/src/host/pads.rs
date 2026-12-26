@@ -11,8 +11,8 @@ use crate::net::Sender;
 use crate::pads::{PadKind, PadMsg, PadState, EXPIRE_AFTER, PADS_IMPOSSIBLE, PADS_MAX, PADS_MISSING, PADS_OFF, PADS_OK, PAD_CONNECTED, PAD_FAILED, PAD_FEATURE_RUMBLE, PAD_TOO_MANY, RUMBLE_REPEAT};
 use crate::protocol::{HostMsg, CAP_GAMEPADS};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -58,10 +58,21 @@ enum Cmd {
 /// The running part of a session. Dropping it unplugs everything and waits for that.
 pub struct SessionPads {
     cmds: mpsc::Sender<Cmd>,
+    /// How many messages of the viewer the thread hasn't taken yet.
+    waiting: Arc<AtomicUsize>,
+    /// `Cmd::ReleaseAll` was the last one, so that another one changes nothing.
+    released: Mutex<bool>,
     /// Beside the queue, so that nothing that still waits in it holds up the end.
     ended: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
+
+/// Most messages of the viewer that may wait for the thread, which waits itself while a controller is plugged in or the
+/// line is slow. A viewer says what is held down again and again, and what it doesn't is let go of (`EXPIRE_AFTER`), so
+/// a state can be left out.
+const WAITING_MAX: usize = 4096;
+/// And this many that aren't states.
+const WAITING_MORE: usize = 256;
 
 impl SessionPads {
     /// Tells a viewer that asks what is possible here, and starts if anything is. `no_input`: the screen takes
@@ -89,20 +100,31 @@ impl SessionPads {
         let desk = desk.filter(|_| status == PADS_OK)?;
         let (cmds, rx) = mpsc::channel();
         let (tx, back, ended) = (tx.clone(), cmds.clone(), Arc::new(AtomicBool::new(false)));
-        let over = ended.clone();
+        let (over, waiting) = (ended.clone(), Arc::<AtomicUsize>::default());
+        let taken = waiting.clone();
         let thread = thread::Builder::new().name("glide-pads".into()).spawn(move || {
             let send = move |m| drop(tx.send_plaintext(&HostMsg::Pad(m).encode()));
-            Pads { id, desk, max, send, back, no_input, pads: BTreeMap::new(), plugged: 0, failures: 0 }.run(rx, &over);
+            Pads { id, desk, max, send, back, no_input, pads: BTreeMap::new(), plugged: 0, failures: 0 }.run(rx, &taken, &over);
         });
-        Some(SessionPads { cmds, ended, thread: thread.ok() })
+        Some(SessionPads { cmds, waiting, released: Mutex::new(false), ended, thread: thread.ok() })
     }
 
     pub fn on_message(&self, m: PadMsg) {
+        let max = if matches!(m, PadMsg::State { .. }) { WAITING_MAX } else { WAITING_MAX + WAITING_MORE };
+        let mut released = self.released.lock().unwrap();
+        if self.waiting.load(Ordering::Relaxed) >= max {
+            return;
+        }
+        *released = false;
+        self.waiting.fetch_add(1, Ordering::Relaxed);
         let _ = self.cmds.send(Cmd::Viewer(m));
     }
 
     pub fn release_all(&self) {
-        let _ = self.cmds.send(Cmd::ReleaseAll);
+        let mut released = self.released.lock().unwrap();
+        if !std::mem::replace(&mut *released, true) {
+            let _ = self.cmds.send(Cmd::ReleaseAll);
+        }
     }
 }
 
@@ -141,7 +163,7 @@ struct Pads<S, N> {
 }
 
 impl<S: Fn(PadMsg), N: Fn() -> bool> Pads<S, N> {
-    fn run(mut self, rx: mpsc::Receiver<Cmd>, ended: &AtomicBool) {
+    fn run(mut self, rx: mpsc::Receiver<Cmd>, waiting: &AtomicUsize, ended: &AtomicBool) {
         loop {
             let next = match self.pads.is_empty() {
                 true => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
@@ -152,7 +174,12 @@ impl<S: Fn(PadMsg), N: Fn() -> bool> Pads<S, N> {
             }
             match next {
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                Ok(c) => self.on(c, Instant::now()),
+                Ok(c) => {
+                    if matches!(c, Cmd::Viewer(_)) {
+                        waiting.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    self.on(c, Instant::now());
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             self.tick(Instant::now());
@@ -308,7 +335,6 @@ mod tests {
     use super::fake::Desk;
     use super::*;
     use crate::pads::button::*;
-    use std::sync::Mutex;
 
     type Sent = Arc<Mutex<Vec<PadMsg>>>;
 
@@ -454,5 +480,39 @@ mod tests {
         let result = |pad, result| PadMsg::Result { pad, result };
         assert_eq!(r.sent(), [result(0, PAD_CONNECTED), result(0, PAD_FAILED), result(1, PAD_FAILED)]);
         assert_eq!(r.buttons(), [None]);
+    }
+
+    #[test]
+    fn what_waits_for_the_thread_has_a_limit() {
+        let hold = Arc::new(Mutex::new(()));
+        let h = hold.clone();
+        let desk = Arc::new(Desk::default());
+        let ((cmds, rx), waiting, ended) = (mpsc::channel(), Arc::<AtomicUsize>::default(), Arc::new(AtomicBool::new(false)));
+        let pads = Pads { id: 1, desk: Arc::new(desk.clone()), max: 2, send: move |_| drop(h.lock().unwrap()), back: cmds.clone(), no_input: || false, pads: BTreeMap::new(), plugged: 0, failures: 0 };
+        let (taken, over) = (waiting.clone(), ended.clone());
+        let thread = Some(thread::spawn(move || pads.run(rx, &taken, &over)));
+        let s = SessionPads { cmds, waiting, released: Mutex::new(false), ended, thread };
+        let held = hold.lock().unwrap(); // let go of before `s`, whose end waits for the thread
+        let attach = |pad| s.on_message(PadMsg::Attach { pad, kind: PadKind::Xbox, features: 0 });
+        attach(0);
+        let end = Instant::now() + Duration::from_secs(10);
+        while s.waiting.load(Ordering::Relaxed) > 0 {
+            assert!(Instant::now() < end);
+            thread::yield_now();
+        }
+        // The line is slow, and the thread waits for it.
+        for i in 1..2 * WAITING_MAX as u32 {
+            s.on_message(PadMsg::State { pad: 0, state: PadState { buttons: i, ..Default::default() } });
+        }
+        assert_eq!(s.waiting.load(Ordering::Relaxed), WAITING_MAX);
+        // These still count.
+        attach(1);
+        s.release_all();
+        s.release_all();
+        drop(held);
+        while *desk.states.lock().unwrap() != [Some(PadState::default()); 2] {
+            assert!(Instant::now() < end);
+            thread::yield_now();
+        }
     }
 }
