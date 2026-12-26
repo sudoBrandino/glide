@@ -4109,20 +4109,24 @@ pub(crate) mod tests {
         let HostMsg::File(crate::protocol::FileMsg::Offer { id, .. }) = v.recv() else { panic!() };
         v.send(ClientMsg::File(crate::protocol::FileMsg::Answer { id, status: 0, detail: String::new() }));
         // Nothing is read from here on, until this computer can't write its answers any more and so reads nothing either.
+        // On its own it gives up 5 s after it got stuck. So the whole file comes at once, as if it had arrived already,
+        // and what fits between the two is little: otherwise a busy computer needs longer than that to fill it.
+        v.send(ClientMsg::File(crate::protocol::FileMsg::Ack { id, bytes: 48 << 20 }));
+        socket2::SockRef::from(&v.s).set_send_buffer_size(16 << 10).unwrap();
         v.s.set_write_timeout(Some(Duration::from_millis(300))).unwrap();
-        let mut full = false;
-        for _ in 0..4000 {
-            let many: Vec<u8> = (0..1000).flat_map(|n| v.sealer.seal(&ClientMsg::Ping { client_time_us: n }.encode())).collect();
-            full = v.s.write_all(&many).is_err();
-            if full {
+        let mut full = None;
+        for _ in 0..40_000 {
+            let many: Vec<u8> = (0..100).flat_map(|n| v.sealer.seal(&ClientMsg::Ping { client_time_us: n }.encode())).collect();
+            full = v.s.write_all(&many).err().map(|e| e.kind());
+            if full.is_some() {
                 break;
             }
         }
-        assert!(full);
+        // And not because it's gone already.
+        assert!(matches!(full, Some(std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)), "{full:?}");
         let asked = Instant::now();
         v.stop.store(true, Ordering::SeqCst);
         v.join();
-        // (On its own it gives up 5 s after it got stuck.)
         assert!(asked.elapsed() < Duration::from_secs(3), "{:?}", asked.elapsed());
         assert_eq!(person.said.lock().unwrap().last().unwrap(), "closed");
         let _ = std::fs::remove_dir_all(&dir);

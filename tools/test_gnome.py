@@ -49,7 +49,12 @@ def start(app):
     of = lambda kind, b: Gdk.ContentProvider.new_for_bytes(kind, GLib.Bytes.new(b))
     text = sys.argv[1].encode()
     all = Gdk.ContentProvider.new_union([of("text/plain;charset=utf-8", text), of("text/plain", text), of("x-kde-passwordManagerHint", b"secret")])
-    w.connect("notify::is-active", lambda *_: w.is_active() and GLib.timeout_add(200, lambda: w.get_clipboard().set_content(all) and False))
+    def copy(*_):
+        w.get_clipboard().set_content(all)
+        print("copied", flush=True)
+    keys = Gtk.EventControllerKey()
+    keys.connect("key-pressed", copy)
+    w.add_controller(keys)
     w.present()
 a = Gtk.Application(application_id="t.secrets")
 a.connect("activate", start)
@@ -122,6 +127,12 @@ class Desktop:
         if self.eval("Main.modalCount") != "0":
             self.press(28)  # Enter: Allow
             time.sleep(0.5)
+
+    def answer_questions(self, windows=1):
+        """Waits until each window of the viewer has asked that, and answers. It comes once, some time after
+        the viewer is connected; while it is there no window can have the keyboard, so nothing can be copied."""
+        wait("GNOME's questions about shortcuts", lambda: self.eval("Main.modalCount") == str(windows), 20)
+        wait("the questions gone", lambda: self.allow() or self.eval("Main.modalCount") == "0")
 
     def start(self, name, *cmd, env=None, **kw):
         log = open(f"{self.dir}/{name}.log", "ab")
@@ -290,15 +301,12 @@ class Desktop:
         return self.run("wl-paste", "-n", limit=4)
 
     def copy(self, text):
-        for _ in range(3):  # on a busy computer its window sometimes doesn't get the keyboard
-            p = self.start("wl-copy", "wl-copy", text)
-            end = time.monotonic() + 5
-            while time.monotonic() < end:
-                if self.copied() == text:
-                    return
-                time.sleep(0.1)
-            p.terminate()
-        raise AssertionError(f"wl-copy didn't get through: {text}")
+        # It goes on in the background once it has copied. Only then `copied`: that has a window too, which
+        # takes the keyboard from the one that is about to copy.
+        p = self.start("wl-copy", "wl-copy", text)
+        wait(f"wl-copy done: {text}", lambda: p.poll() is not None, 20)
+        assert p.returncode == 0, self.log("wl-copy")
+        wait(f"on the clipboard: {text}", lambda: self.copied() == text)
 
     def stop(self):
         for p in reversed(self.all):
@@ -661,9 +669,13 @@ class Tests:
         wait("the marked text gone", lambda: self.d.copied() is None)
 
     def secret(self, text):
-        """A password manager of this computer: a window that copies something marked as a secret."""
+        """A password manager of this computer: a window that copies something marked as a secret, at a key.
+        (Without one, GNOME can take the copy for an older one than what is there.)"""
         p = self.d.start("secret", sys.executable, "-c", SECRET, text)
-        wait("the password manager's text", lambda: self.d.allow() or self.d.copied() == text)
+        wait("the password manager in front", lambda: self.d.eval("global.display.focus_window?.title ?? ''") == '"secrets"', 20)
+        self.d.press(42)  # Shift
+        wait("the password manager done", lambda: "copied" in self.d.log("secret"))  # `copied` would take the keyboard from it
+        wait("the password manager's text", lambda: self.d.copied() == text)
         return p
 
     def test_a_secret_stays_here(self):
@@ -672,13 +684,14 @@ class Tests:
         mock, v, log = self.viewer()
         try:
             wait("the session", lambda: "clipboard sync negotiated" in log(), 20)
+            self.d.answer_questions()
             s = self.secret("hunter2")
             time.sleep(1)
             self.end(s)
             wait("GNOME's copy", lambda: self.d.copied() == "hunter2")
             time.sleep(1.5)
             self.d.start("wl-copy", "wl-copy", "ordinary")
-            wait("ordinary text", lambda: self.d.allow() or '"ordinary"' in out())
+            wait("ordinary text", lambda: '"ordinary"' in out())
             assert "hunter2" not in out(), out()
             self.end(p)
         finally:
@@ -716,7 +729,8 @@ class Tests:
         mock, v, log = self.viewer("--clip-text", "marked", "--clip-concealed")
         try:
             wait("the clipboard sent", lambda: "Clipboard -> client" in log(), 20)
-            wait("the marked text", lambda: self.d.allow() or self.d.copied() == "marked", 20)
+            self.d.answer_questions()
+            wait("the marked text", lambda: self.d.copied() == "marked", 20)
             self.overview(True)
             time.sleep(0.5)
             self.end(mock)
@@ -739,12 +753,11 @@ class Tests:
             windows = "global.get_window_actors().map(a => a.meta_window).filter(w => w.title?.endsWith('Glide')).sort((a, b) => a.get_stable_sequence() - b.get_stable_sequence())"
             count = lambda: int(self.d.eval(f"{windows}.length"))
             got = lambda: re.findall(r"Clipboard <- client .* bytes '(.*?)'", log())
-            wait("both windows", lambda: self.d.allow() or count() == 2, 20)
-            time.sleep(1)
+            wait("both windows", lambda: count() == 2, 20)
+            self.d.answer_questions(2)
             for i in (0, 1, 0):
                 self.d.eval(f"{windows}[{i}].activate(global.get_current_time())")
                 time.sleep(0.5)
-                self.d.allow()
                 self.d.copy(f"in front {i} {len(got())}")
                 wait("the viewer's text", lambda: len(got()) and got()[-1] == self.d.copied())
             assert got() == ["in front 0 0", "in front 1 1", "in front 0 2"], "each text once"
@@ -781,7 +794,7 @@ class Tests:
         try:
             got = lambda: re.findall(r"Clipboard <- client .* bytes '(.*?)'", log())
             wait("the session", lambda: "clipboard sync negotiated" in log(), 20)
-            self.d.allow()
+            self.d.answer_questions()
             # What was copied before its window first had the keyboard isn't sent.
             for i in range(10):
                 self.d.copy(f"open {i}")

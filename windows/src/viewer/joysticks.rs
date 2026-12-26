@@ -572,6 +572,12 @@ mod tests {
             assert_eq!(libc::pipe2(ends.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC), 0);
             (File::from_raw_fd(ends[0]), File::from_raw_fd(ends[1]))
         };
+        // The pipe's ends that are open here. Writing would tell too, but not reliably: a program that another
+        // test starts at that moment has both ends as well, until it runs.
+        let link = |fd: &std::path::Path| std::fs::read_link(fd).ok();
+        let pipe = link(format!("/proc/self/fd/{}", w.as_raw_fd()).as_ref());
+        let open = || std::fs::read_dir("/proc/self/fd").unwrap().flatten().filter(|e| link(&e.path()) == pipe).count();
+        assert!(pipe.is_some() && open() == 2);
         let event = |kind: u16, code: u16, value: i32| {
             let mut e = vec![0; std::mem::size_of::<libc::input_event>() - 8];
             e.extend(kind.to_ne_bytes().into_iter().chain(code.to_ne_bytes()).chain(value.to_ne_bytes()));
@@ -594,7 +600,7 @@ mod tests {
         w.write_all(&press(0)).unwrap();
         OURS.store(false, Ordering::Relaxed);
         assert_eq!(wait(&mut j), [News::Gone { id: 1 }]);
-        assert_eq!(w.write_all(&press(1)).unwrap_err().kind(), ErrorKind::BrokenPipe);
+        assert_eq!(open(), 1);
         assert_eq!((wait(&mut j), j.was, j.ours()), (vec![], Want::Nothing, false));
         // Back again: looks for controllers as at the beginning.
         OURS.store(true, Ordering::Relaxed);
