@@ -11,6 +11,8 @@ struct SessionBar: View {
     @State private var place = Preferences.handle
     @State private var drag: CGPoint?
     @State private var means: EdgeHandle.Drag?
+    /// iOS can end a drag without a word, at the bottom edge for example.
+    @GestureState private var isDragged = false
 
     private static let button: CGFloat = 48, margin: CGFloat = 8
 
@@ -30,6 +32,7 @@ struct SessionBar: View {
         })
         .animation(still ? .easeOut(duration: 0.15) : .spring(duration: 0.32, bounce: 0.18), value: model.showsBar)
         .coordinateSpace(name: "bar")
+        .onChange(of: isDragged) { _, on in if !on { dropped() } }
         .environment(\.colorScheme, .dark)
     }
 
@@ -53,7 +56,7 @@ struct SessionBar: View {
             .frame(width: EdgeHandle.touch.width, height: EdgeHandle.touch.height, alignment: place.isRight ? .trailing : .leading)
             .contentShape(Rectangle())
             .onTapGesture { model.showsBar = true }
-            .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .named("bar")).onChanged(dragged).onEnded(dropped))
+            .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .named("bar")).updating($isDragged) { _, on, _ in on = true }.onChanged(dragged).onEnded { _ in dropped() })
             .position(drag ?? place.center(EdgeHandle.touch, in: size))
             .accessibilityElement()
             .accessibilityLabel("Session controls")
@@ -72,7 +75,8 @@ struct SessionBar: View {
         drag = CGPoint(x: from.x + v.translation.width, y: from.y + v.translation.height)
     }
 
-    private func dropped(_ v: DragGesture.Value) {
+    /// It stays where the finger was last.
+    private func dropped() {
         defer { means = nil }
         guard means == .move, let p = drag else { return }
         withAnimation(still ? nil : .spring(duration: 0.3)) {
@@ -100,7 +104,7 @@ struct SessionBar: View {
                     model.showsKeyboard = true
                 }
                 if model.offersPaste { paste }
-                if model.offersDisplays, let d = model.state.displays { DisplayMenu(displays: d, side: Self.button) { model.link.selectDisplay($0); model.showsBar = false } }
+                if model.offersDisplays { DisplayMenu(model: model, side: Self.button) }
                 MoreMenu(model: model, side: Self.button)
             }
             .background(BarBack(shape: Capsule()))
@@ -169,79 +173,109 @@ private struct BarButton: View {
     }
 }
 
-private struct BarSymbol: View {
-    var name: String
-    var side: CGFloat
-    var body: some View { Image(systemName: name).font(.system(size: 18, weight: .medium)).frame(width: side, height: side).contentShape(Rectangle()) }
-}
-
 private struct DisplayMenu: View {
-    var displays: ViewerDisplays
+    var model: SessionModel
     var side: CGFloat
-    var choose: (UInt32) -> Void
 
     var body: some View {
-        Menu {
-            ForEach(displays.list, id: \.id) { d in
-                Toggle(displays.shortName(d.id), isOn: Binding(get: { d.id == displays.streamed }, set: { _ in choose(d.id) })).accessibilityIdentifier("display")
+        BarMenu(title: "Displays", symbol: "rectangle.on.rectangle", id: "displays") {
+            model.keepBar()
+            guard let displays = model.state.displays else { return [] }
+            return displays.list.map { d in
+                UIAction(title: displays.shortName(d.id), state: d.id == displays.streamed ? .on : .off) { _ in
+                    model.showsBar = false
+                    model.link.selectDisplay(d.id)
+                }
             }
-        } label: { BarSymbol(name: "rectangle.on.rectangle", side: side) }
-            .menuOrder(.fixed)
-            .accessibilityLabel("Displays")
+        }
+        .frame(width: side, height: side)
     }
 }
 
 private struct MoreMenu: View {
     @ObservedObject var model: SessionModel
     var side: CGFloat
-    private var state: LinkState { model.state }
-
-    /// What was chosen is done, and the bar isn't needed any more.
-    private func done(_ act: () -> Void) {
-        model.showsBar = false
-        act()
-    }
 
     var body: some View {
-        Menu {
-            Section {
-                if state.clipboard, state.inputReaches { Button { done { model.copy() } } label: { Label("Copy from \(state.name)", systemImage: "doc.on.doc") } }
-                if state.typesClipboard { Button { model.typeClipboard() } label: { Label("Type the clipboard", systemImage: "character.cursor.ibeam") } }
-                if state.inputReaches {
-                    Menu {
-                        ForEach(KeyNames.shortcuts(state.host)) { k in Button(k.title == k.spoken ? k.title : "\(k.spoken)  \(k.title)") { done { model.controls.press(k.strokes) } } }
-                    } label: { Label("Send keys", systemImage: "command") }
-                }
-            }
-            Section {
-                if state.soundOffered || state.muted {
-                    Button { done { model.toggleMute() } } label: { Label(state.muted ? "Sound on" : "Mute", systemImage: state.muted ? "speaker.wave.2" : "speaker.slash") }
-                }
-                if !model.isOnMonitor {
-                    Button { done { model.controls.toggleZoom() } } label: {
-                        Label(model.isZoomed ? "Whole picture" : "Zoom in", systemImage: model.isZoomed ? "arrow.down.right.and.arrow.up.left" : "plus.magnifyingglass")
-                    }
-                    Toggle(isOn: Binding(get: { model.mode == .trackpad }, set: { on in done { model.setMode(on ? .trackpad : Preferences.ownMode) } })) { Label("Use as a trackpad", systemImage: "rectangle.and.hand.point.up.left") }
-                }
-                if UIDevice.current.userInterfaceIdiom == .pad, state.caps.contains(.relative) {
-                    Button { done { model.isCaptured = true } } label: { Label("Capture the pointer", systemImage: "cursorarrow.motionlines") }
-                }
-            }
-            Section {
-                Button { done { model.showsHelp = true } } label: { Label("Gestures", systemImage: "hand.tap") }
-                Menu {
-                    Toggle("Show the numbers", isOn: $model.showsStats)
-                    Button("Refresh the picture") { done { model.link.refreshPicture() } }
-                } label: { Label("Connection", systemImage: "gauge.with.dots.needle.33percent") }
-            }
-        } label: { BarSymbol(name: "ellipsis", side: side) }
-            .menuOrder(.fixed)
-            .accessibilityLabel("More")
-            .accessibilityIdentifier("more")
+        BarMenu(title: "More", symbol: "ellipsis", id: "more") { entries }
+            .frame(width: side, height: side)
             .confirmationDialog(model.toType?.question.title ?? "", isPresented: Binding(get: { model.toType != nil }, set: { if !$0 { model.toType = nil } }), titleVisibility: .visible) {
                 if let t = model.toType { Button(t.question.yes) { model.typeOut(t.text) } }
             } message: { Text(model.toType?.question.text ?? "") }
     }
+
+    /// What was chosen is done, and the bar isn't needed any more.
+    private func entry(_ title: String, _ symbol: String? = nil, isOn: Bool = false, _ act: @escaping () -> Void) -> UIAction {
+        UIAction(title: title, image: symbol.flatMap { UIImage(systemName: $0) }, state: isOn ? .on : .off) { [model] _ in
+            model.showsBar = false
+            act()
+        }
+    }
+
+    private func section(_ all: [UIMenuElement]) -> UIMenu { UIMenu(options: .displayInline, children: all) }
+
+    /// As the session is now.
+    private var entries: [UIMenuElement] {
+        model.keepBar()
+        let state = model.state
+        var text: [UIMenuElement] = [], picture: [UIMenuElement] = []
+        if state.clipboard, state.inputReaches { text.append(entry("Copy from \(state.name)", "doc.on.doc") { model.copy() }) }
+        if state.typesClipboard {
+            // The bar stays: the question that may follow points to it.
+            text.append(UIAction(title: "Type the clipboard", image: UIImage(systemName: "character.cursor.ibeam")) { [model] _ in model.typeClipboard() })
+        }
+        if state.inputReaches {
+            text.append(UIMenu(title: "Send keys", image: UIImage(systemName: "command"), children: KeyNames.shortcuts(state.host).map { k in
+                entry(k.title == k.spoken ? k.title : "\(k.spoken)  \(k.title)") { model.controls.press(k.strokes) }
+            }))
+        }
+        if state.soundOffered || state.muted {
+            picture.append(entry(state.muted ? "Sound on" : "Mute", state.muted ? "speaker.wave.2" : "speaker.slash") { model.toggleMute() })
+        }
+        if !model.isOnMonitor {
+            picture.append(entry(model.isZoomed ? "Whole picture" : "Zoom in", model.isZoomed ? "arrow.down.right.and.arrow.up.left" : "plus.magnifyingglass") { model.controls.toggleZoom() })
+            let on = model.mode == .trackpad
+            picture.append(entry("Use as a trackpad", "rectangle.and.hand.point.up.left", isOn: on) { model.setMode(on ? Preferences.ownMode : .trackpad) })
+        }
+        if UIDevice.current.userInterfaceIdiom == .pad, state.caps.contains(.relative) {
+            picture.append(entry("Capture the pointer", "cursorarrow.motionlines") { model.isCaptured = true })
+        }
+        let connection = UIMenu(title: "Connection", image: UIImage(systemName: "gauge.with.dots.needle.33percent"), children: [
+            entry("Show the numbers", isOn: model.showsStats) { model.showsStats.toggle() },
+            entry("Refresh the picture") { model.link.refreshPicture() },
+        ])
+        return [section(text), section(picture), section([entry("Gestures", "hand.tap") { model.showsHelp = true }, connection])].filter { !$0.children.isEmpty }
+    }
+}
+
+/// A symbol of the bar that opens a menu. The menu is made when it opens, and stays as it is until it closes. SwiftUI
+/// makes its own menus again with every change of the session, and an open one then goes back to its first entry.
+private struct BarMenu: UIViewRepresentable {
+    var title: String
+    var symbol: String
+    var id: String
+    var entries: @MainActor () -> [UIMenuElement]
+
+    @MainActor final class Coordinator { var entries: @MainActor () -> [UIMenuElement] = { [] } }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIButton {
+        let b = UIButton(type: .system), c = context.coordinator
+        var look = UIButton.Configuration.plain()
+        look.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 18, weight: .medium))
+        look.baseForegroundColor = .white
+        look.contentInsets = .zero
+        b.configuration = look
+        b.overrideUserInterfaceStyle = .dark
+        b.accessibilityLabel = title
+        b.accessibilityIdentifier = id
+        b.showsMenuAsPrimaryAction = true
+        b.preferredMenuElementOrder = .fixed
+        b.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak c] show in MainActor.assumeIsolated { show(c?.entries() ?? []) } }])
+        return b
+    }
+
+    func updateUIView(_ b: UIButton, context: Context) { context.coordinator.entries = entries }
 }
 
 /// Says where something is in the window, and `.zero` when it has gone.
