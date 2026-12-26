@@ -84,8 +84,7 @@ struct ComputerList: View {
     }
 
     private func tile(_ c: SavedConnection, width: CGFloat, height: CGFloat, first: Bool, alone: Bool) -> some View {
-        // iOS photographs the app for the app switcher.
-        ComputerTile(computer: c, picture: phase == .background ? nil : app.picture(c), isSilent: app.silent.contains(c.id), when: when(c), alone: alone, margin: first ? 20 : 12,
+        ComputerTile(computer: c, picture: app.picture(c), isSilent: app.silent.contains(c.id), when: when(c), alone: alone, margin: first ? 20 : 12,
                      size: CGSize(width: width, height: height), connect: { connect(c) }, details: { open(.details(c)) }) {
             Button { connect(c) } label: { Label("Connect", systemImage: "play") }
             Button { open(.details(c)) } label: { Label("Details", systemImage: "info.circle") }
