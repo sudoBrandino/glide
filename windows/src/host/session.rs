@@ -805,9 +805,9 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     log(&format!("session {id}: ended: {}", why(&end, perms.is_some())));
 }
 
-/// A connection that ends after this long without a message (§15.1). Nothing is sent to an idle one, so nothing else
+/// A connection that ends after this long without anything from the viewer (§15.1). Nothing is sent to an idle one, so nothing else
 /// says that the viewer is gone.
-const FILES_SILENT: Duration = Duration::from_secs(60);
+const FILES_SILENT: Duration = Duration::from_secs(if cfg!(test) { 8 } else { 60 });
 
 /// How long such a connection has to say goodbye once it has to end.
 const FILES_GOODBYE: Duration = Duration::from_millis(1500);
@@ -893,7 +893,7 @@ pub fn run_files<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop:
     opts.slot.files_moving(id, Box::new({ let f = files.clone(); move || f.moves() }));
     files.begin(false);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let (mut r, mut reader, mut heard) = (&stream, RecordReader::default(), Instant::now());
+    let (mut r, mut reader) = (&stream, RecordReader::default());
     let mut dropped = 0u32;
     let end = loop {
         if stop.load(Ordering::SeqCst) {
@@ -909,11 +909,8 @@ pub fn run_files<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop:
             break "stopped here".to_string();
         }
         let pt = match reader.poll(&mut r, &mut opener) {
-            Ok(Some(pt)) => {
-                heard = Instant::now();
-                pt
-            }
-            Ok(None) if heard.elapsed() >= FILES_SILENT => {
+            Ok(Some(pt)) => pt,
+            Ok(None) if reader.silent_for() >= FILES_SILENT => {
                 interrupted.store(true, Ordering::SeqCst);
                 break "the viewer is silent".into();
             }
@@ -4127,6 +4124,30 @@ pub(crate) mod tests {
         drop(d);
         // The first of two files stayed there, though the second one was refused.
         assert_eq!(*person.said.lock().unwrap(), ["open 1 test", "test put 1 into new", "test put 1 into In", "closed"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only a viewer that sends nothing at all is gone, not one whose message takes long on a slow line.
+    #[test]
+    fn a_connection_only_for_files_waits_for_a_slow_line() {
+        let (dir, desk) = looks("slow");
+        let person = Arc::new(Here { shows: AtomicBool::new(true), said: Default::default() });
+        let start = Instant::now();
+        let [mut gone, mut slow] = [0, 1].map(|_| Viewer::files(&desk, FileOptions::default(), person.clone()));
+        for _ in 0..3 {
+            slow.recv();
+        }
+        let ping = slow.sealer.seal(&ClientMsg::Ping { client_time_us: 7 }.encode());
+        // Longer apart than the host waits in one go (500 ms).
+        for part in ping.chunks(ping.len() / 13) {
+            slow.s.write_all(part).unwrap();
+            thread::sleep(Duration::from_millis(750));
+        }
+        assert!(start.elapsed() > FILES_SILENT);
+        assert!(matches!(slow.recv(), HostMsg::Pong { client_time_us: 7, .. }));
+        gone.join();
+        slow.stop.store(true, Ordering::SeqCst);
+        slow.join();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

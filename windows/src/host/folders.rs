@@ -236,7 +236,7 @@ impl Look {
         }
         let t = m.file_type();
         if t.is_symlink() {
-            let there = resolve(&path, true, &self.mounts).ok().filter(|p| self.allowed(p) && !has_keys(p)).and_then(|p| fs::symlink_metadata(p).ok()).filter(|m| !self.is_own(m));
+            let there = resolve(&path, true, &self.mounts).ok().filter(|p| self.allowed(p) && !p.ancestors().any(has_keys)).and_then(|p| fs::symlink_metadata(p).ok()).filter(|m| !self.is_own(m));
             return Some(match there {
                 Some(m) if m.is_dir() => (FolderKind::LinkToFolder, m),
                 Some(m) if m.is_file() => (FolderKind::LinkToFile, m),

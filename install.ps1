@@ -141,18 +141,21 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
     }
 
     function Test-Port([string]$HostName, [int]$PortNumber) {
-        $client = New-Object Net.Sockets.TcpClient
+        $client = $null
         try {
+            # Windows PowerShell's client is for IPv4 unless it is told otherwise.
+            $client = if ($HostName.Contains(':')) { New-Object Net.Sockets.TcpClient ([Net.Sockets.AddressFamily]::InterNetworkV6) } else { New-Object Net.Sockets.TcpClient }
             $async = $client.BeginConnect($HostName, $PortNumber, $null, $null)
             if (-not $async.AsyncWaitHandle.WaitOne(3000)) { return $false }
             $client.EndConnect($async)
             return $true
-        } catch { return $false } finally { $client.Close() }
+        } catch { return $false } finally { if ($client) { $client.Close() } }
     }
 
     function Split-HostPort([string]$Address) {
-        if ($Address -match '^(.+):(\d+)$') { return @($Matches[1], [int]$Matches[2]) }
-        return @($Address, $Port)
+        # As Glide reads it (parse_addr in windows/src/net.rs): an IPv6 address has a port only behind brackets.
+        if ($Address -match '^\[(.+)\]:(\d+)$' -or $Address -match '^([^:]+):(\d+)$') { return @($Matches[1], [int]$Matches[2]) }
+        return @(($Address -replace '[\[\]]', ''), $Port)
     }
 
     # Single-quoted PowerShell literal. PowerShell also ends a literal at the typographic quotes
@@ -1074,9 +1077,9 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
                 if (Test-Port $hp[0] $hp[1]) {
                     Ok "the Mac answers on port $($hp[1])"
                 } elseif ($accept) {
-                    Info "Nothing answers at $($hp[0]):$($hp[1]) yet. Glide keeps trying, and the Mac can connect to this PC."
+                    Info "Nothing answers at $($hp[0]) on port $($hp[1]) yet. Glide keeps trying, and the Mac can connect to this PC."
                 } else {
-                    Warn "nothing answers at $($hp[0]):$($hp[1]) yet. Is Glide Host running on the Mac (menu bar icon)?"
+                    Warn "nothing answers at $($hp[0]) on port $($hp[1]) yet. Is Glide Host running on the Mac (menu bar icon)?"
                     Warn 'Glide keeps retrying, so it connects once the host is reachable.'
                 }
             }
