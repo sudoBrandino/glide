@@ -90,7 +90,7 @@ You need Glide on both computers. It takes a few minutes.
      keeps it up to date, or download the `.zip`, extract it to a folder you'll keep and run `Glide.exe`.
    - **Linux** (preview): packages for Omarchy, Arch, Ubuntu, Debian and Fedora, [with a page of their own](docs/LINUX_HOST.md).
 2. **On the computer you want to use,** turn on **Allow this computer to be controlled** (in Settings, under
-   This Computer). A Mac then asks for two permissions: Screen Recording and Accessibility.
+   This Computer). A Mac then needs two permissions from you, and Glide shows you where to give them.
 3. **Start pairing there:** **Pair New Viewer…** on a Mac, **Pair a computer** on Windows and Linux.
 4. **On the computer you sit at,** add a computer. In the same network, the other one is already in the list and one click
    fills in the form. Otherwise type its name or address, or pick it from your Tailscale devices. Then connect. You see six
