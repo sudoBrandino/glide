@@ -103,6 +103,7 @@ nav a { text-decoration: none; padding-block: 8px; }
 .setup li::before { content: counter(step); font: 700 24px/1.25 var(--glide-font-display); color: var(--blue); }
 .warn { color: var(--muted); font-size: 16px; line-height: 1.55; }
 .warn b { color: var(--ink); }
+.warn p + p { margin-top: 12px; }
 .more { border-top: 2px solid var(--glide-border); padding-top: 30px; display: grid; gap: 18px; }
 .more > * { max-width: 780px; min-width: 0; }
 .more > pre { margin-top: 0; }
@@ -132,7 +133,7 @@ footer ul { list-style: none; padding: 0; display: flex; flex-wrap: wrap; gap: 1
   .end.here::after { left: auto; right: calc(var(--stroke) * -1); }
   .end.here { border-bottom: 0; border-radius: 0 36px 0 0; padding: 18px 18px 0 0; }
   .setup li { grid-template-columns: 1.4em minmax(0, 1fr); }
-  .setup li > p { grid-column: 2; }
+  .setup li > p, .setup li > .warn { grid-column: 2; }
 }
 @media (min-width: 621px) and (max-width: 960px) { .get { grid-template-columns: 1fr 1fr; } }
 @media (max-width: 620px) {
