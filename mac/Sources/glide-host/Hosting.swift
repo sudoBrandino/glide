@@ -153,7 +153,8 @@ final class Hosting {
     /// it was started. Returns a problem to show, or nil.
     @discardableResult
     func renewLoginItem() -> String? {
-        guard state.on, !testMode, !viewerOnly, Instance.isAppBundle, !Instance.installing.isSet else { return nil }
+        guard state.on, !testMode, !viewerOnly, Instance.isAppBundle, Instance.isInApplications, !Instance.isTranslocated,
+              !Instance.installing.isSet else { return nil }
         var item = Instance.loginItem
         let byLaunchd = Instance.launchdLabel != nil, job = Instance.loginJob
         var renewal = StartAtLogin.renewal(item: item, byLaunchd: byLaunchd, job: job, agentIsOlder: Instance.scriptAgentIsOlder)

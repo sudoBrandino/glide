@@ -14,3 +14,7 @@
   Ignore, Glide is running.
 - Mac: uninstalling with `--purge` said that it removed the Screen Recording and Accessibility permissions, but macOS
   kept them. They are removed now, or the uninstaller says how to do it.
+- Mac: opening a new Glide from the `.dmg` after quitting the old one ran it from there and installed nothing, so the old
+  one was back after a restart. Glide now offers to move itself to Applications.
+- Mac: when one Glide took over from another, at login or after an update, it could run without answering the installer,
+  updates and other copies of Glide until it was restarted.

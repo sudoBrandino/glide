@@ -580,6 +580,9 @@ func controlSocketTests() throws {
     check(!FileManager.default.fileExists(atPath: path) && FileManager.default.fileExists(atPath: server.lockPath),
           "stop (twice) removes the socket and keeps the (persistent, advisory) lockfile")
     check((try? ControlClient(path: path)) == nil, "nothing answers after stop")
+    try second.start()  // refused above: Glide tries again until the one before it has quit
+    check((try? ControlClient(path: path)) != nil, "a server that was refused takes the path at a later try")
+    second.stop()
     let again = ControlServer(path: path) { line, c in if line == "ping" { c.send("pong") } }
     try again.start()
     let c3 = try ControlClient(path: path)
