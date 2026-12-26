@@ -251,6 +251,10 @@ final class SettingsModel: ObservableObject {
             a.addButton(withTitle: "Cancel")
             guard a.runModal() == .alertFirstButtonReturn else { return }
         }
+        if on, MoveToApplications.isNeeded {
+            MoveToApplications.toBeControlled { [weak self] in self?.error = $0 }
+            return refresh()
+        }
         let problem = Hosting.shared.setAllowed(on, from: "Settings")
         error = problem
         notice = problem == nil ? (on ? "Other computers you pair can now control this Mac. Glide starts when you log in."

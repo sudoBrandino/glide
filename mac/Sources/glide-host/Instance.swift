@@ -53,7 +53,8 @@ enum Instance {
     static func resolveRole() -> Role {
         let (answered, theirs) = queryRunning()
         switch HostInstance.decide(launchd: launchdLabel != nil, answered: answered, running: theirs,
-                                   version: GlideVersion.display, path: bundlePath) {
+                                   version: GlideVersion.display, path: bundlePath,
+                                   copyOf: MoveToApplications.isNeeded && theirs.map { isInApplications($0.path) } ?? false) {
         case .primary:
             return .primary
         case .askHandoff:
@@ -72,7 +73,7 @@ enum Instance {
         case .showRunning:
             return .defer_
         case .installer:
-            return .installer(version: theirs?.version, path: theirs?.path)
+            return .installer(version: theirs.map { HostInstance.displayed(token: $0.version) }, path: theirs?.path)
         }
     }
 
@@ -547,8 +548,9 @@ enum Instance {
     // MARK: Install / replace
 
     /// In /Applications or ~/Applications, or a folder inside one (/Applications/Utilities).
-    static var isInApplications: Bool {
-        HostInstance.isInApplications(bundlePath, home: FileManager.default.homeDirectoryForCurrentUser.path)
+    static var isInApplications: Bool { isInApplications(bundlePath) }
+    static func isInApplications(_ path: String) -> Bool {
+        HostInstance.isInApplications(path, home: FileManager.default.homeDirectoryForCurrentUser.path)
     }
 
     /// Launch Services runs quarantined downloads from a random read-only copy.
@@ -866,13 +868,18 @@ enum Instance {
             if !isHost { send("show-setup") }
         } else {
             log("install: done; opening \(dest.path)")
-            spawnDetached("/bin/sh", ["-c", "while kill -0 \(getpid()) 2>/dev/null; do sleep 0.2; done; /usr/bin/open -n \"$0\"", dest.path])
+            openOnceGone(dest)
         }
         // Before removing this process's own LaunchAgent: booting it out SIGTERMs us, and that
         // signal is deferred while installing, so the displays must be back first.
         if isHost { HostShutdown.prepare(reason: "moved to \(dest.path)") }  // on the main thread
         removeAgents(thenRemove)
         exit(0)
+    }
+
+    /// Opens `app` when this process has ended.
+    static func openOnceGone(_ app: URL) {
+        spawnDetached("/bin/sh", ["-c", "while kill -0 \(getpid()) 2>/dev/null; do sleep 0.2; done; /usr/bin/open -n \"$0\"", app.path])
     }
 
     /// Quit the running host (installer role); hosts too old for `quit` are terminated. False if

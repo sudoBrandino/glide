@@ -9,6 +9,63 @@ import Testing
 /// glide-selftest (OneAppTests.swift there) covers the same types; these add the argument tables
 /// and the control-socket handoff of viewer options.
 @Suite struct OneAppTests {
+    /// Opened from the disk image: move, replace another version, or open the one that was dragged over before.
+    @Test func openedFromTheDiskImage() {
+        typealias Installed = HostInstance.Installed
+        let new = "1.0.0 (abc1234)"
+        func app(_ version: String, own: Bool = false, replaceable: Bool = true, opensInPlace: Bool = true) -> Installed {
+            .init(path: (own ? "/Users/me" : "") + "/Applications/Glide.app", version: version, replaceable: replaceable, opensInPlace: opensInPlace)
+        }
+        func offer(_ installed: Installed...) -> HostInstance.MoveOffer { HostInstance.moveOffer(version: new, installed: installed) }
+        #expect(offer() == .move(beside: nil))
+        #expect(offer(app("0.9.7")) == .replace(app("0.9.7")))
+        #expect(offer(app(new)) == .openInstalled(app(new)))
+        // macOS would run that copy from somewhere else again, and it would come back here: put in place anew.
+        #expect(offer(app(new, opensInPlace: false)) == .replace(app(new, opensInPlace: false)))
+        // Without administrator rights: the administrator's is opened if it is this version. Otherwise the user's own
+        // folder, where an older one is replaced.
+        let theirs = app(new, replaceable: false), older = app("0.9.7", replaceable: false)
+        #expect(offer(theirs) == .openInstalled(theirs))
+        #expect(offer(theirs, app("0.9.7", own: true)) == .openInstalled(theirs))
+        #expect(offer(older) == .move(beside: older))
+        #expect(offer(older, app("0.9.6", own: true)) == .replace(app("0.9.6", own: true)))
+        #expect(offer(older, app(new, own: true)) == .openInstalled(app(new, own: true)))
+
+        // It runs from Applications: shown, not replaced by itself. Another version still offers to replace.
+        let running = HostInstance.parse(HostInstance.reply(version: "1.0.0 (abc1234)", agent: false, path: "/Applications/Glide.app"))
+        let opened = { HostInstance.decide(launchd: false, answered: true, running: running, version: $0, path: "/Volumes/Glide/Glide.app", copyOf: $1) }
+        #expect(opened("1.0.0 (abc1234)", true) == .showRunning)
+        #expect(opened("1.0.0 (abc1234)", false) == .installer)
+        #expect(opened("1.0.1 (abc1234)", true) == .installer)
+        #expect(HostInstance.displayed(token: running?.version ?? "") == "1.0.0 (abc1234)")
+        #expect(HostInstance.displayed(token: "0.9.7") == "0.9.7")
+
+        #expect(HostInstance.opensInPlace(quarantine: nil))
+        #expect(HostInstance.opensInPlace(quarantine: "0181;694e9b1c;Safari;4B0E"))
+        #expect(HostInstance.opensInPlace(quarantine: "01c1;694e9b1c;Safari;4B0E"))
+        #expect(!HostInstance.opensInPlace(quarantine: "0081;694e9b1c;Safari;4B0E"))
+        #expect(!HostInstance.opensInPlace(quarantine: ""))
+        // A test program is no app, and "/" is read-only on every Mac.
+        #expect(!MoveToApplications.isNeeded)
+        #expect(MoveToApplications.onReadOnlyVolume("/"))
+        #expect(!MoveToApplications.onReadOnlyVolume(NSTemporaryDirectory()))
+    }
+
+    /// Replacing a running Glide asks first when that ends a session or stops files.
+    @Test func replacingAsksBeforeSomethingEnds() {
+        typealias Live = HostInstance.LiveSessions
+        // As the installer hears it from the running one.
+        let ends = { (l: Live) in HostInstance.parseSessions(HostInstance.sessionsReply(l))?.replacingEnds }
+        #expect(ends(Live()) == nil)
+        #expect(ends(Live(screen: .direct, hostFiles: true))?.contains("connected to this Mac is disconnected") == true)
+        #expect(ends(Live(hostFiles: true))?.hasPrefix("Another computer is copying files") == true)
+        #expect(ends(Live(session: true, viewerFiles: true)) == "Your open sessions with other computers are disconnected.")
+        #expect(ends(Live(viewerFiles: true))?.hasPrefix("Files are being copied here") == true)
+        #expect(ends(Live(hostFiles: true, session: true))?.contains("copying files") == true)
+        // 0.9.7 knows no word for files.
+        #expect(HostInstance.parseSessions("sessions host=direct viewer=none")?.replacingEnds?.contains("connected to this Mac") == true)
+    }
+
     struct Launch: CustomTestStringConvertible, Sendable {
         let saved: Bool?, existed: Bool, login: Bool, system: Bool
         let on: Bool, locked: Bool, source: AllowControl.Source, save: Bool

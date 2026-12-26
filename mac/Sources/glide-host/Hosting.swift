@@ -101,6 +101,7 @@ final class Hosting {
         guard !viewerOnly else { return "This Glide was started from a terminal (glide-viewer) and only controls other computers. Open Glide from Applications to let other computers control this Mac." }
         guard !state.locked else { return "Your organization's installer starts Glide at login for every user of this Mac; this can't be turned off here." }
         guard on != state.on || on != isOn else { return nil }
+        if on, let no = MoveToApplications.refusal { return no }
         if let e = save(on) { return HostConfig.notSavedText(e, what: "the setting") }
         state.on = on
         state.source = .saved
