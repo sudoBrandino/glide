@@ -7,7 +7,7 @@ import UIKit
 @MainActor
 final class AppCover {
     static let shared = AppCover()
-    private var covers: [ObjectIdentifier: UIHostingController<Cover>] = [:]
+    private var covers: [ObjectIdentifier: UIView] = [:]
 
     func start() {
         let n = NotificationCenter.default
@@ -16,15 +16,28 @@ final class AppCover {
         n.addObserver(self, selector: #selector(ends), name: UIScene.didDisconnectNotification, object: nil)
     }
 
+    /// Drawn beforehand: a SwiftUI view draws its `Canvas` only with the next frame, and that is after the photograph.
+    /// For light and dark: iOS photographs both.
+    private lazy var drawing: UIImage? = {
+        let asset = UIImageAsset(), width: CGFloat = 800
+        for (scheme, style) in [(ColorScheme.light, UIUserInterfaceStyle.light), (.dark, .dark)] {
+            let r = ImageRenderer(content: Ribbons().frame(width: width, height: width / ScreenRows.unseen).environment(\.colorScheme, scheme))
+            r.scale = 2
+            if let image = r.uiImage { asset.register(image, with: UITraitCollection(userInterfaceStyle: style)) }
+        }
+        return asset.image(with: .current)
+    }()
+
     @objc private func leaves(_ n: Notification) {
         guard let scene = n.object as? UIWindowScene, scene.session.role == .windowApplication, covers[ObjectIdentifier(scene)] == nil, let w = scene.windows.first(where: { $0.rootViewController != nil }),
               AppModel.shared.showsPictures || w.rootViewController?.presentedViewController is SessionController else { return }
         // Over everything in the window, a sheet too.
-        let c = UIHostingController(rootView: Cover())
-        c.view.frame = w.bounds
-        c.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        w.addSubview(c.view)
-        c.view.layoutIfNeeded()
+        let c = UIImageView(image: drawing)
+        c.backgroundColor = UIColor(Theme.page)
+        c.contentMode = .scaleAspectFit
+        c.frame = w.bounds
+        c.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        w.addSubview(c)
         covers[ObjectIdentifier(scene)] = c
     }
 
@@ -32,15 +45,6 @@ final class AppCover {
 
     @objc private func ends(_ n: Notification) {
         guard let scene = n.object as? UIScene else { return }
-        covers.removeValue(forKey: ObjectIdentifier(scene))?.view.removeFromSuperview()
-    }
-}
-
-private struct Cover: View {
-    var body: some View {
-        ZStack {
-            Theme.page.ignoresSafeArea()
-            Ribbons().aspectRatio(ScreenRows.unseen, contentMode: .fit)
-        }
+        covers.removeValue(forKey: ObjectIdentifier(scene))?.removeFromSuperview()
     }
 }
