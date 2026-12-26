@@ -43,11 +43,7 @@ final class AppUpdates: UpdateSystem, @unchecked Sendable {
         c.homebrew = ["/opt/homebrew/Caskroom/glide-host", "/usr/local/Caskroom/glide-host"].contains { FileManager.default.fileExists(atPath: $0) }
         c.installed = Instance.isAppBundle && Instance.isInApplications && !Instance.isTranslocated
         c.signed = UpdateSignature.isStable
-        #if arch(arm64)
         c.updatable = isOn
-        #else
-        c.updatable = false  // no download for Intel
-        #endif
         var st = stat()
         let owned = lstat(app, &st) == 0 && st.st_uid == getuid()
         c.writable = owned && access((app as NSString).deletingLastPathComponent, W_OK) == 0

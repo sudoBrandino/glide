@@ -35,6 +35,8 @@ private final class FakeRelease: UpdateSystem {
     var full = false, offline = false
     /// Questions to the web.
     var gets = 0
+    /// The download that GitHub has, and the names it was asked for.
+    var system = "macos-universal", got: [String] = []
     /// Somebody starts to use Glide in the last moment, so often.
     var late = 0
     /// Somebody here cancels while it is prepared.
@@ -49,9 +51,11 @@ private final class FakeRelease: UpdateSystem {
         updater = Updater(store: store, running: running, keys: keys, now: now, quiet: 0.04)
     }
 
-    func make(_ v: String, number: UInt64, spare isSpare: Bool = false) -> Data {
+    /// `mac`: which downloads for Macs the list has.
+    func make(_ v: String, number: UInt64, spare isSpare: Bool = false, mac: [String] = ["macos-universal"]) -> Data {
         let hash = SHA256.hash(data: zip).map { String(format: "%02x", $0) }.joined()
-        let body = Data(#"{"type":"glide-update","version":"\#(v)","date":"2027-01-15","number":\#(number),"files":[{"for":"macos-arm64","name":"Glide-\#(v)-macos-arm64.zip","size":\#(zip.count),"sha256":"\#(hash)"}],"notes":[{"kind":"new","text":"Several screens."}]}"#.utf8)
+        let files = mac.map { #"{"for":"\#($0)","name":"Glide-\#(v)-\#($0).zip","size":\#(zip.count),"sha256":"\#(hash)"}"# }.joined(separator: ",")
+        let body = Data(#"{"type":"glide-update","version":"\#(v)","date":"2027-01-15","number":\#(number),"files":[\#(files)],"notes":[{"kind":"new","text":"Several screens."}]}"#.utf8)
         let signature = try! (isSpare ? spare : key).signature(for: Data("glide-update-v1\n".utf8) + body)
         return Data("glide-update-v1 \(signature.base64EncodedString())\n".utf8) + body
     }
@@ -61,7 +65,8 @@ private final class FakeRelease: UpdateSystem {
         gets += 1
         if offline { throw UpdateFailure(.unchecked, "no network") }
         if url == Updater.latest { return list }
-        guard url == "https://github.com/sudoBrandino/glide/releases/download/v1.2.0/Glide-1.2.0-macos-arm64.zip", progress(1) else { throw UpdateFailure(.badDownload, "not found") }
+        got.append(String(url.split(separator: "/").last ?? ""))
+        guard url == "https://github.com/sudoBrandino/glide/releases/download/v1.2.0/Glide-1.2.0-\(system).zip", progress(1) else { throw UpdateFailure(.badDownload, "not found") }
         return served ?? zip
     }
     func inUse(_ asked: UpdateAsked) -> Bool {
@@ -341,6 +346,16 @@ private func flowTests() {
     check(f.steps.count == 3, "one at a time")
     f.updater.stillHere(f, why: "Glide was still running")
     check(f.last == .noRoom && !f.updater.doing.isBusy, "a restart that doesn’t happen is told")
+
+    // Which download: the one for all Macs. One for Apple silicon alone is no use on Intel.
+    let both = (try? UpdateList.open(f.make("1.2.0", number: f.now, mac: ["macos-arm64", "macos-universal"]), keys: f.keys))
+    let silicon = (try? UpdateList.open(f.make("1.2.0", number: f.now, mac: ["macos-arm64"]), keys: f.keys))
+    check([true, false].allSatisfy { both?.forMac(appleSilicon: $0)?.name == "Glide-1.2.0-macos-universal.zip" }, "the download for all Macs, on every Mac")
+    check(silicon?.forMac(appleSilicon: true)?.name == "Glide-1.2.0-macos-arm64.zip" && silicon != nil && silicon?.forMac(appleSilicon: false) == nil, "one for Apple silicon alone, only there")
+    f = FakeRelease(running: "1.1.0")
+    (f.list, f.system) = (f.make("1.2.0", number: f.now, mac: ["macos-arm64"]), "macos-arm64")
+    f.updater.install(f, .here)
+    check(Updater.isAppleSilicon ? f.last == .restarting && f.got == ["Glide-1.2.0-macos-arm64.zip"] : f.last == .unchecked && f.got.isEmpty, "installs that one on Apple silicon, and asks for nothing on Intel")
 
     f = FakeRelease(running: "1.2.0")
     f.updater.install(f, laptop)
