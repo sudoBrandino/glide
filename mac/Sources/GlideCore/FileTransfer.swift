@@ -232,7 +232,8 @@ public final class FileIncoming {
     /// Where it is: the file that is next to complete, and how much of it is here (§6.9).
     var position: (index: UInt32, offset: UInt64) { (UInt32(next), fd >= 0 ? written : 0) }
     /// What the other side calls this transfer by (§6.9).
-    var fingerprint: Data { FileMessage.offer(id: id, totalBytes: total, files: entries).fingerprint }
+    var fingerprint: Data { offerHash.of(.offer(id: id, totalBytes: total, files: entries)) }
+    private(set) var offerHash = OfferHash()
 
     func dirFor(_ index: Int) throws -> String {
         let comps = rel[index]
@@ -566,6 +567,9 @@ public final class FileOutgoing {
     /// `next` would open another file now.
     public var startsFile: Bool { fd < 0 && idx < files.count }
     public var offer: FileMessage { .offer(id: id, totalBytes: total, files: files.map(\.entry)) }
+    /// What the other side calls this transfer by (§6.9).
+    var fingerprint: Data { offerHash.of(offer) }
+    private(set) var offerHash = OfferHash()
 
     /// Goes on at byte `offset` of file `index`, on a new connection (§6.9). False = that can't be:
     /// nothing changes then.
@@ -842,9 +846,14 @@ public final class FileTransferEngine: @unchecked Sendable {
     var progressSnapshot: [Progress] = []
     /// Under `lock`: `queue` has something to do with files, and what was handed to it before it could say so.
     private var busyValue = false, handed = 0
+    /// Under `lock`: how many of `pending` there are.
+    private var pendingValue = 0
+    /// What the other side sent and `queue` hasn't come to yet, of one transfer in each direction.
+    let waiting: FileBacklog
 
     public init(config: Config) {
         self.config = config
+        waiting = FileBacklog(config.limits, transfers: 2)
         kept = config.kept
     }
 
@@ -868,8 +877,11 @@ public final class FileTransferEngine: @unchecked Sendable {
     /// On `queue`, after each change.
     private func noteBusy() {
         let b = out != nil || inc != nil || opening != nil || reading != nil || !pending.isEmpty
-        lock.withLock { busyValue = b }
+        lock.withLock { busyValue = b; pendingValue = pending.count }
     }
+
+    /// So much waits to be sent that the other side can't ask for more now (`FilePull`). Any thread.
+    public var isFull: Bool { lock.withLock { pendingValue + handed >= Self.picksMax } }
 
     /// Runs `f` on `queue`. Until it has, this is busy.
     private func hand(_ f: @escaping () -> Void) {
@@ -900,7 +912,7 @@ public final class FileTransferEngine: @unchecked Sendable {
 
     // MARK: Public API (any thread)
 
-    var queuedChunkBytes: UInt64 = 0
+    /// Under `lock`: something didn't fit into `waiting`, so the incoming transfer can't be complete any more.
     var overflowed = false
     /// Offers handed to `queue` but not yet answered (under `lock`). A sender runs one transfer
     /// at a time, so more than a couple means it ignores that: extra offers are dropped instead
@@ -908,41 +920,65 @@ public final class FileTransferEngine: @unchecked Sendable {
     var pendingOffers = 0
     public static let maxPendingOffers = 2
 
+    /// Said once, or once and then again after the answer (§6.9). So of each only the newest waits.
+    private enum Once: Hashable {
+        case caps
+        /// `host`: about a transfer that the host sends. A viewer asks about one in each direction.
+        case resume(host: Bool), resumeAt(host: Bool)
+
+        init?(_ m: FileMessage) {
+            switch m {
+            case .caps: self = .caps
+            case let .resume(id, _, _, _): self = .resume(host: FileOffers.isHostId(id))
+            case let .resumeAt(id, _, _, _, _): self = .resumeAt(host: FileOffers.isHostId(id))
+            default: return nil
+            }
+        }
+    }
+    /// Under `lock`.
+    private var newest: [Once: FileMessage] = [:]
+
     public func handle(_ m: FileMessage) {
-        // Bound memory against a peer that ignores the ack window: chunks wait on `queue`.
-        if case let .chunk(id, _, _, data) = m {
-            lock.lock()
-            let n = UInt64(data.count)
-            let drop = overflowed || queuedChunkBytes + n > FileMessage.receiveQueueMax
-            let first = drop && !overflowed
-            if drop { overflowed = true } else { queuedChunkBytes += n }
-            lock.unlock()
-            if first {
-                queue.async { [self] in
-                    guard let i = inc, i.id == id else { return }
-                    step(i) { throw FileFailure(FileStatus.protocolError, "the sender ignored flow control") }
-                }
-            }
-            if drop { return }
+        if let o = Once(m) {
+            guard lock.withLock({ newest.updateValue(m, forKey: o) }) == nil else { return }
             queue.async { [self] in
-                lock.lock(); queuedChunkBytes -= n; lock.unlock()
-                if !stopped { handleOnQueue(m) }
+                let m = lock.withLock { newest.removeValue(forKey: o) }
+                if let m, !stopped { handleOnQueue(m) }
             }
             return
         }
-        if case let .offer(id, _, _) = m {
-            lock.lock()
-            let full = pendingOffers >= Self.maxPendingOffers
-            if !full { pendingOffers += 1 }
-            lock.unlock()
-            if full { NSLog("glide: files: dropping offer %08x: the peer sent offers faster than they can be answered", id); return }
-            queue.async { [self] in
-                defer { lock.lock(); pendingOffers -= 1; lock.unlock() }
-                if !stopped { handleOnQueue(m) }
-            }
-            return
+        // Bound memory against a peer that ignores the ack window: everything waits on `queue`.
+        let isPart: Bool, offer: UInt32?
+        switch m {
+        case .chunk, .end: (isPart, offer) = (true, nil)
+        case let .offer(id, _, _): (isPart, offer) = (false, id)
+        default: (isPart, offer) = (false, nil)
         }
-        queue.async { [self] in if !stopped { handleOnQueue(m) } }
+        enum Room { case yes, no, noMore, noOffer }
+        let room: Room = lock.withLock {
+            if offer != nil, pendingOffers >= Self.maxPendingOffers { return .noOffer }
+            if (isPart && overflowed) || !waiting.enter(m) {
+                defer { overflowed = true }
+                return overflowed ? .no : .noMore
+            }
+            if offer != nil { pendingOffers += 1 }
+            return .yes
+        }
+        switch room {
+        case .no: return
+        case .noOffer: return NSLog("glide: files: dropping offer %08x: the peer sent offers faster than they can be answered", offer ?? 0)
+        case .noMore:
+            queue.async { [self] in
+                guard let i = inc else { return }
+                step(i) { throw FileFailure(FileStatus.protocolError, "the sender ignored flow control") }
+            }
+        case .yes:
+            queue.async { [self] in
+                waiting.leave(m)
+                if !stopped { handleOnQueue(m) }
+                if offer != nil { lock.withLock { pendingOffers -= 1 } }
+            }
+        }
     }
 
     /// `withheld`: for files that the other side asked for (`FilePull`), asked on `queue`. The file that
@@ -995,7 +1031,9 @@ public final class FileTransferEngine: @unchecked Sendable {
 
     /// Host: the offer `id`, which comes next, goes into the folder that `open` opens, and nowhere if it throws.
     public func put(_ id: UInt32, _ open: @escaping OpenTarget) {
+        guard waiting.enter(bytes: 0) else { return }
         queue.async { [self] in
+            waiting.leave(bytes: 0)
             guard !stopped else { return }
             puts.removeAll { $0.id == id }
             if puts.count == Self.putsMax { puts.removeFirst() }
@@ -1257,7 +1295,7 @@ public final class FileTransferEngine: @unchecked Sendable {
         let can = { [self] (flags: UInt32) in peerFlags & flags == flags }
         if !can(FileMessage.capsResume | FileMessage.capsSend) {
             if let k = kept.takeIn(who) { kept.over(k) }
-        } else if !asked, let m = kept.withIn(who, { FileMessage.resume(id: $0.id, offer: $0.fingerprint, index: $0.position.index, offset: $0.position.offset) }) {
+        } else if !asked, let m = kept.withIn(who, { FileMessage.resume(id: $0.inc.id, offer: $0.offer, index: $0.inc.position.index, offset: $0.inc.position.offset) }) {
             if inc != nil {
                 askLater(askAgain)  // one at a time
             } else {
@@ -1268,7 +1306,7 @@ public final class FileTransferEngine: @unchecked Sendable {
         if out == nil, let k = kept.takeOut(who) {
             if can(FileMessage.capsResume | FileMessage.capsReceive) {
                 out = k.og; outWithheld = nil; outReported = true; outUntil = k.until; outItems = FileItems(); phase = .asked; acked = k.og.sent
-                send(.resume(id: k.og.id, offer: k.og.offer.fingerprint, index: 0, offset: 0), false)
+                send(.resume(id: k.og.id, offer: k.offer, index: 0, offset: 0), false)
                 armTimeout(60, "\(config.peer) didn't answer")
             } else {
                 kept.over(k)

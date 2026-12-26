@@ -94,6 +94,9 @@ final class SessionFiles: @unchecked Sendable {
         var isSet: Bool { lock.withLock { on } }
     }
     var pasteboard = NSPasteboard.general
+    /// A `pull` waits for the main thread. It answers those that come meanwhile, too.
+    private var pulling = false
+    private let pullLock = NSLock()
 
     /// `send(message, onSent)`: `onSent` (chunks and clip listings) runs once the bytes left the send queue.
     /// `peer`: whose transfers these are, for the next session. nil = none goes on. `folders`: used if `capsFlags` has
@@ -259,7 +262,9 @@ final class SessionFiles: @unchecked Sendable {
             engine.send(.pullResult(status: FileStatus.declined, detail: Self.clipboardOff), false)
             return
         }
+        guard pullLock.withLock({ () -> Bool in defer { pulling = true }; return !pulling }) else { return }
         DispatchQueue.main.async { [self] in
+            pullLock.withLock { pulling = false }
             // Whoever connects to a locked Mac hasn't unlocked it yet, so what was copied before the
             // lock isn't theirs to take.
             guard !isLocked() else {
@@ -273,6 +278,11 @@ final class SessionFiles: @unchecked Sendable {
             if urls.isEmpty {
                 log("pull: no files on the pasteboard")
                 engine.send(.pullResult(status: FileStatus.nothing, detail: "No files on the Mac clipboard — copy them in Finder first"), false)
+                return
+            }
+            guard !engine.isFull else {
+                log("pull: too much waits to be sent already")
+                engine.send(.pullResult(status: FileStatus.busy, detail: ""), false)
                 return
             }
             log("pull: sending \(urls.count) copied item(s)")
