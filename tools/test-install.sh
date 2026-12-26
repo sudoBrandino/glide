@@ -261,6 +261,8 @@ check "  the login item is never unregistered next to the LaunchAgent" bash -c '
 before="$(file_id "$PLIST")"
 check "the same update again" start_run
 check "  an unchanged LaunchAgent is not written again" test "$(file_id "$PLIST")" == "$before"
+check "  and Glide has no reason to: it isn't older than the program" \
+  test "$(stat -f %c "$PLIST")" -ge "$(stat -f %c "$APP/Contents/MacOS/Glide")"
 rm -f "$PLIST"   # as brew upgrade does; macOS still reports the item as on
 check "the same build after its LaunchAgent was removed" start_run
 check "  the login item is not unregistered: that would turn the new LaunchAgent off" bash -c '! grep -qE "unregister|--login-item off" "$0"' "$T/calls.log"

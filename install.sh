@@ -904,6 +904,11 @@ PLIST
   if [[ -f "$PLIST" ]] && cmp -s "$new_plist" "$PLIST" &&
      [[ "$state" == requiresApproval || ( $same_build == 1 && ( -z "$state" || "$state" == enabled ) ) ]]; then
     rm -f "$new_plist"
+    # Glide writes a plist again that is older than its program (Instance.scriptAgentIsOlder), and the
+    # same program has just been put in place anew. This renews only the time of the last change to the
+    # file's attributes (ctime): the content and its date stay. Not for one that is turned off: turned on
+    # again later, it may still be about another build.
+    if [[ "$state" != requiresApproval ]]; then touch -r "$PLIST" "$PLIST"; fi
   else
     place_plist "$new_plist"
   fi
