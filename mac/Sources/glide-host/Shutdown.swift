@@ -56,7 +56,8 @@ enum HostShutdown {
     }
     /// GLIDE_HOST_TEST_MODE: protocol only, so no display changes and no cloud (set at launch).
     static var testMode = false
-    private static var done = false
+    /// The exit steps have begun (main thread only): nothing that they took away may come back.
+    private(set) static var done = false
 
     /// Runs the exit steps on the main thread, once (later calls return at once). For
     /// `applicationShouldTerminate`, which lets AppKit exit; everything else calls `shutdown`.

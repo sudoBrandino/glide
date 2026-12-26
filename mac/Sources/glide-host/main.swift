@@ -259,19 +259,38 @@ if let v = takeValue("--login-item") {  // the setup window's Start at Login, fo
     } catch { print("error: \(error.localizedDescription)"); exit(1) }
 }
 if args.contains("--request-permissions") {
-    // Run from the app bundle so macOS attributes the grants to Glide itself.
+    // Run from the app bundle so macOS attributes the grants to Glide itself. One after the other:
+    // macOS 27.3 shows no question for the second, so Glide opens its page, with the steps beside it.
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
     let screen0 = CGPreflightScreenCaptureAccess(), ax0 = ControlAccess.settled() == .all
     print("Screen Recording: \(screen0 ? "granted" : "missing"), \(MacPermission.control.name): \(ax0 ? "granted" : "missing")")
     if !screen0 { CGRequestScreenCaptureAccess() }
-    if !ax0 { _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) }
-    let deadline = Date().addingTimeInterval(600)
-    while Date() < deadline {
-        // Screen Recording only reflects a new grant after relaunch; Accessibility updates live.
-        if ControlAccess.all && (screen0 || CGPreflightScreenCaptureAccess()) { break }
-        Thread.sleep(forTimeInterval: 1)
+    Thread.detachNewThread {
+        var screen = screen0, asked = ax0
+        // Right after the first grant, macOS's question whether to quit Glide lies over System Settings, and the
+        // page behind it doesn't change. So it is opened again a few times, but not for so long that it could
+        // come in the way of the password at the end of the steps.
+        var again: [Double] = screen0 ? [] : [4, 8, 12, 16, 20]
+        var askedAt = Date()
+        let deadline = Date().addingTimeInterval(600)
+        while Date() < deadline {
+            // Only a fresh process sees a new Screen Recording grant.
+            if !screen { screen = Instance.run(Bundle.main.executablePath ?? CommandLine.arguments[0], ["--permission-status"]).output.contains("screen-recording=granted") }
+            if screen, ControlAccess.all { break }
+            if screen, !asked {
+                asked = true; askedAt = Date()
+                DispatchQueue.main.async { ControlAccess.request() }
+            } else if asked, let next = again.first, Date().timeIntervalSince(askedAt) >= next {
+                again.removeFirst()
+                if ControlAccess.now == .missing { DispatchQueue.main.async { SetupModel.openPrivacy("Privacy_Accessibility") } }
+            }
+            Thread.sleep(forTimeInterval: 1)
+        }
+        print("\(MacPermission.control.name): \(ControlAccess.all ? "granted" : "missing"); Screen Recording: \(screen ? "granted" : "missing")")
+        exit(0)
     }
-    print("\(MacPermission.control.name): \(ControlAccess.all ? "granted" : "missing"); Screen Recording: \(CGPreflightScreenCaptureAccess() ? "granted" : "grant pending (takes effect on next launch)")")
-    exit(0)
+    app.run()
 }
 
 for legacy in ["--password", "--password-file", "--set-password-file"] where args.contains(legacy) {

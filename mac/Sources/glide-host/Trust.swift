@@ -405,8 +405,21 @@ final class PairingController: NSObject, @unchecked Sendable {
     private var server: ControlServer?
 
     func startControlSocket() {
-        let s = ControlServer(path: Self.socketPath) { [weak self] line, client in self?.control(line, client) }
+        startControlSocket(ControlServer(path: Self.socketPath) { [weak self] line, client in self?.control(line, client) }, attempt: 0)
+    }
+
+    /// A Glide that hands over to this one removes its socket first and holds the lock until it has
+    /// quit (HostShutdown, up to 10 s later). So this one tries again: without its socket, installers,
+    /// updates and another copy of Glide would take it for not running.
+    private func startControlSocket(_ s: ControlServer, attempt: Int) {
+        guard !HostShutdown.done else { return }  // both on the main thread
         do { try s.start(); server = s; log("control: listening on \(Self.socketPath)") }
+        catch ControlError.inUse(let path) {
+            if attempt == 0 { log("control: not available yet: \(ControlError.inUse(path)); trying again") }
+            DispatchQueue.main.asyncAfter(deadline: .now() + (attempt < 60 ? 0.25 : 5)) { [weak self] in
+                self?.startControlSocket(s, attempt: attempt + 1)
+            }
+        }
         catch { log("control: not available: \(error)") }
     }
 

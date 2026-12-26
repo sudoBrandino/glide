@@ -35,7 +35,8 @@
 #                          the permission and pairing steps. Refuses to update while a session
 #                          is live (a PC controlling this Mac, or this Mac controlling another
 #                          computer) unless --force is also given
-#   --force                with --yes or --uninstall: act even while a session is live (it disconnects)
+#   --force                with --yes or --uninstall: act even while a session is live (it disconnects),
+#                          and from another computer although macOS will ask for both permissions again
 #   --no-start             install without starting it
 #   --replace-other        remove other Glide LaunchAgents (older bundle ids) without asking
 #   --uninstall [--purge]  remove the app and the LaunchAgent; refuses while a session is live
@@ -47,7 +48,7 @@
 # Environment: GLIDE_REPO (default sudoBrandino/glide), NO_COLOR, GLIDE_HOST_CONFIG_DIR,
 # GLIDE_APPLICATIONS_DIR, GLIDE_SYSTEM_AGENTS_DIR, GLIDE_DEFAULT_LABEL and GLIDE_LEGACY_LABELS
 # (tests: stand in for the settings folder, /Applications, /Library/LaunchAgents and the real and
-# earlier bundle ids).
+# earlier bundle ids), GLIDE_ENTRY_WAIT (tests: seconds forget_entry waits).
 #
 # A Mac where the .pkg installed Glide (usually through MDM: docs/DEPLOYMENT.md) is managed
 # by its administrator: this script then changes nothing and says so.
@@ -126,17 +127,41 @@ TMP="" STAGE=""
 # instead of leaving the Mac without a host at login: the app whose login item was removed, whether
 # the LaunchAgent was running, and whether the new LaunchAgent was written.
 LOGIN_ITEM_REMOVED="" AGENT_STOPPED=0 FILES_DONE=0
+# macOS still has its login entry for the Glide that was here before (forget_entry).
+ENTRY_KEPT=0
 cleanup() {
   local rc=$?
+  # To the end, also when the terminal is gone or Ctrl+C comes again.
+  set +e; trap '' HUP INT TERM PIPE
   perm_stop 2>/dev/null || true   # Ctrl+C while waiting for the permissions
   [[ -n "$TMP" && -d "$TMP" ]] && rm -rf "$TMP"
   if [[ -n "$STAGE" && -d "$STAGE" ]]; then
     # Stopped between moving the old app aside and moving the new one in: put the old one back.
-    [[ ! -e "$APP" && -d "$STAGE/previous" ]] && mv "$STAGE/previous" "$APP" 2>/dev/null
+    put_back "$STAGE/previous" "$APP"
+    put_back "$STAGE/replaced" "$REPLACED_APP"
+    put_back "$STAGE/agent.plist" "$PLIST"
     rm -rf "$STAGE"
   fi
   [[ $rc != 0 ]] && restore_start_at_login
   return 0
+}
+
+put_back() { if [[ -n "$2" && ! -e "$2" && -e "$1" ]]; then mv "$1" "$2" 2>/dev/null; fi; }
+
+# After a power cut in the middle of forget_entry: the Glide of before comes back first.
+started() { LC_ALL=C ps -p "$1" -o lstart= 2>/dev/null || true; }
+recover() {
+  local d="" what="" to="" pid="" since=""
+  for d in "${OPT_DIR:-$SYS_APPS}"/.glide-install.* "$SYS_APPS"/.glide-install.* "$HOME/Applications"/.glide-install.*; do
+    [[ -f "$d/places" && -O "$d" ]] || continue
+    # Another run of this script, still at it: the same number, started at the same time.
+    IFS='|' read -r pid since < "$d/places" || true
+    if [[ -n "$since" && "$(started "$pid")" == "$since" ]]; then continue; fi
+    while IFS='|' read -r what to; do
+      if [[ -n "$to" && ! -e "$to" && -e "$d/$what" ]]; then put_back "$d/$what" "$to"; ok "an earlier update was interrupted: $to is back"; fi
+    done < <(tail -n +2 "$d/places")
+    rm -rf "$d"
+  done
 }
 
 # After a failed or interrupted run: start the host again the way it started before (or, once the
@@ -155,6 +180,7 @@ restore_start_at_login() {
   return 0
 }
 trap cleanup EXIT
+trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 141' PIPE; trap 'exit 143' TERM
 
 plist_get() { /usr/libexec/PlistBuddy -c "Print :$2" "$1/Contents/Info.plist" 2>/dev/null || true; }
 
@@ -590,6 +616,35 @@ live_sessions() {
   return 0
 }
 
+# macOS keeps the permissions of the app at OLD for the one at NEW: NEW is what OLD's signature
+# demands of a later version (the same certificate and bundle id).
+keeps_permissions() {
+  local need=""
+  need="$(codesign -d -r- "$1" 2>/dev/null | sed -n 's/^\(# \)\{0,1\}designated => //p' | head -n 1)"
+  [[ -n "$need" ]] && codesign --verify -R="$need" "$2" 2>/dev/null
+}
+
+# With another certificate macOS asks for both permissions once more, and only somebody at the Mac
+# can answer. Said before anything changes, and asked when this runs from another computer.
+check_permissions_stay() {
+  local old="$APP" from=""
+  [[ -d "$old" ]] || old="$REPLACED_APP"
+  [[ $IN_PLACE != 1 && -n "$old" && -d "$old" ]] || return 0
+  if keeps_permissions "$old" "$SRC_APP"; then return 0; fi
+  step "macOS will ask for both permissions once more"
+  info "Glide $NEW_VERSION is signed with another certificate than the Glide on this Mac. Until somebody at the"
+  info "Mac allows Screen Recording and the mouse and keyboard again, nobody can see or control it."
+  if [[ -n "${SSH_CONNECTION:-}${SSH_TTY:-}" ]]; then from="over SSH"
+  elif live_sessions | grep -qv '^this Mac is controlling'; then from="while another computer controls this Mac"; fi
+  [[ -n "$from" ]] || return 0
+  if [[ $INTERACTIVE == 1 ]]; then
+    confirm "This runs $from. Is somebody at the Mac to allow it?" n && return 0
+    die "nothing was changed. Run this again when somebody is at the Mac."
+  fi
+  if [[ $OPT_FORCE == 1 ]]; then warn "--force: updating anyway."; return 0; fi
+  die "not updating unattended $from: nobody could control this Mac afterwards. Run this again at the Mac, or add --force."
+}
+
 # Ask first; without an answer (--yes, no terminal) nothing is changed unless --force says so.
 # check_sessions [update|uninstall]
 check_sessions() {
@@ -657,9 +712,61 @@ migrate_legacy_agent() {
   info "macOS asks for Screen Recording and Accessibility again, once, for $LABEL."
 }
 
+# macOS ties its login entry to the program that was there when it was made: up to 0.9 to that exact
+# build, from 1.0 on to Glide's developer team. For another program it goes on saying "enabled", and
+# kills it at the next login. A LaunchAgent's entry is renewed when the plist is written again. One the
+# app made itself isn't, and stays in charge when a LaunchAgent comes with the same label.
+#
+# So macOS has to drop it. It cleans up one minute after a login item has gone, whatever of it is gone by
+# then: this takes Glide and the LaunchAgent away for that long. Copies in STAGE come back however
+# this ends (cleanup, recover). Nothing may ask a copy for its login item meanwhile: macOS would then take
+# the copy for the app, and keep the entry (measured on macOS 27.3.1).
+copy_aside() { # copy_aside APP NAME: a whole copy in STAGE, or none
+  [[ -d "$1" ]] || return 0
+  if ! ditto "$1" "$STAGE/copy" || ! mv "$STAGE/copy" "$STAGE/$2"; then die "could not copy $1; it is unchanged"; fi
+}
+forget_entry() {
+  local i="" wait="${GLIDE_ENTRY_WAIT:-80}"
+  info "macOS has to forget the old version's login entry, or it won't start this one after a restart."
+  info "That takes about a minute and a half, once. Glide is off meanwhile; please let this run."
+  copy_aside "$APP" previous
+  copy_aside "$REPLACED_APP" replaced
+  printf '%s\n' "$$|$(started $$)" "previous|$APP" "replaced|$REPLACED_APP" "agent.plist|$PLIST" > "$STAGE/places"
+  # In two steps, so that there is never half an app in its place.
+  if [[ -f "$PLIST" ]]; then mv "$PLIST" "$STAGE/agent.plist"; fi
+  if [[ -d "$APP" ]]; then mv "$APP" "$STAGE/gone" && rm -rf "$STAGE/gone"; fi
+  if [[ -d "$REPLACED_APP" ]]; then mv "$REPLACED_APP" "$STAGE/gone" && rm -rf "$STAGE/gone"; fi
+  for ((i = 1; i <= wait; i++)); do
+    sleep 1
+    if ((i % 20 == 0 && i < wait)); then info "${D}$((wait - i)) seconds more…${N}"; fi
+  done
+  put_back "$STAGE/replaced" "$REPLACED_APP"   # goes to the Trash once the new app is in
+}
+
+# Does macOS have an entry that wouldn't start the app to install? $1: the job's plist, as launchd says.
+entry_is_old() {
+  local old="$APP" state=""
+  [[ -d "$old" ]] || old="$REPLACED_APP"
+  [[ -n "$old" && -d "$old" ]] || return 1
+  state="$(login_state "$old")"
+  # Turned off in System Settings: that is the user's, and stays. Nothing there: nothing to forget.
+  case "$state" in requiresApproval|notFound|"") return 1 ;; esac
+  # The app's own item is in charge: launchd runs it, or there is no LaunchAgent the entry could be of.
+  if [[ -n "$1" && "$1" != *.plist ]]; then return 0; fi
+  if [[ $IN_PLACE != 1 ]]; then
+    if [[ ! -f "$PLIST" && "$state" == enabled ]]; then return 0; fi
+    # A build without a developer team (ad hoc) has another signature every time: not worth the wait.
+    codesign -d --verbose=2 "$SRC_APP" 2>&1 | grep -q '^TeamIdentifier=[A-Z0-9]*$' && ! keeps_permissions "$old" "$SRC_APP"
+  else
+    # `brew upgrade` has replaced the app and removed the LaunchAgent. Which signature the old one had
+    # shows in the permissions: with the same one they stay.
+    [[ ! -f "$PLIST" && "$state" == enabled && "$(perm_status)" != *granted* ]]
+  fi
+}
+
 install_files() {
   step "Installing"
-  local label_x="" bin_x="" home_x="" parent="" a="" seen=":" err="" l="" old_id="" reset="" new_plist="" from="" own_item=0 same_build=0 state=""
+  local label_x="" bin_x="" home_x="" parent="" a="" seen=":" err="" l="" old_id="" reset="" new_plist="" from="" own_item=0 same_build=0 state="" renew=0
   mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
   if [[ $IN_PLACE != 1 ]]; then
     # Copy next to the destination first, then swap it in with two renames: a copy that fails
@@ -682,6 +789,16 @@ install_files() {
   # it would stay off for the same build. An item the user turned off in System Settings stays too.
   from="$(agent_path "$LABEL")"
   if [[ -n "$from" && "$from" != *.plist ]]; then own_item=1; fi
+  if entry_is_old "$from"; then renew=1; fi
+  if [[ $renew == 1 ]]; then
+    # The whole entry goes (forget_entry), so there is nothing to turn off. If this stops halfway, the
+    # app's own item is turned on again.
+    if [[ $own_item == 1 && ! -f "$PLIST" ]]; then LOGIN_ITEM_REMOVED="$APP"; [[ -d "$APP" ]] || LOGIN_ITEM_REMOVED="$REPLACED_APP"; fi
+    own_item=0
+    if [[ $IN_PLACE == 1 ]]; then
+      STAGE="$(mktemp -d "$(dirname "$APP")/.glide-install.XXXXXX")" || die "can't write to $(dirname "$APP")"
+    fi
+  fi
   for a in "$APP" "$REPLACED_APP" "$SYS_APPS/$APP_NAME" "$HOME/Applications/$APP_NAME" \
            "$SYS_APPS/$LEGACY_APP_NAME" "$HOME/Applications/$LEGACY_APP_NAME"; do
     [[ -n "$a" ]] || continue
@@ -699,7 +816,7 @@ install_files() {
     fi
     if [[ "$a" != "$APP" && "$a" != "$REPLACED_APP" && -d "$a" ]]; then
       # Its login item stays when launchd isn't running it (above); then this can't be promised.
-      if [[ -n "$LOGIN_ITEM_REMOVED" || "$from" == "$PLIST" || "$(login_state "$a")" == notRegistered ]]; then
+      if [[ $renew == 0 ]] && [[ -n "$LOGIN_ITEM_REMOVED" || "$from" == "$PLIST" || "$(login_state "$a")" == notRegistered ]]; then
         warn "another copy is at $a; it doesn't start at login. Delete it if you don't use it."
       else
         warn "another copy is at $a. Delete it if you don't use it."
@@ -730,6 +847,10 @@ install_files() {
   done
   if agent_loaded "$LABEL"; then AGENT_STOPPED=1; fi
   stop_agent "$LABEL"
+  if [[ $renew == 1 ]]; then
+    forget_entry
+    if [[ $IN_PLACE == 1 ]]; then put_back "$STAGE/previous" "$APP"; rm -rf "$STAGE"; STAGE=""; fi
+  fi
   if [[ $IN_PLACE != 1 ]]; then
     if [[ -e "$APP" ]]; then
       mv "$APP" "$STAGE/previous" || die "could not move the old $APP aside"
@@ -779,14 +900,20 @@ PLIST
   # alone for the build macOS already starts at login, and when the user turned Glide off in System
   # Settings.
   state="$(login_state "$APP")"
+  if [[ $renew == 1 && -n "$state" && "$state" != notFound ]]; then ENTRY_KEPT=1; fi
   if [[ -f "$PLIST" ]] && cmp -s "$new_plist" "$PLIST" &&
      [[ "$state" == requiresApproval || ( $same_build == 1 && ( -z "$state" || "$state" == enabled ) ) ]]; then
     rm -f "$new_plist"
+    # Glide writes a plist again that is older than its program (Instance.scriptAgentIsOlder), and the
+    # same program has just been put in place anew. This renews only the time of the last change to the
+    # file's attributes (ctime): the content and its date stay. Not for one that is turned off: turned on
+    # again later, it may still be about another build.
+    if [[ "$state" != requiresApproval ]]; then touch -r "$PLIST" "$PLIST"; fi
   else
     place_plist "$new_plist"
   fi
   FILES_DONE=1
-  ok "$PLIST (starts at login, restarts if it exits)"
+  ok "$PLIST"
   # Glide.app does what Glide Host.app and Glide Viewer.app did: both go (settings, pairings and
   # the viewer's saved computers stay in ~/Library/Application Support/Glide). Only now that the
   # LaunchAgent starts Glide.app: until then the old agent still starts Glide Host.app. Only apps
@@ -818,7 +945,7 @@ perm_status() {
   printf '%s' "$line"
 }
 
-PERM_PID="" PERM_OUT=""
+PERM_PID="" PERM_OUT="" PERMISSIONS_MISSING=0
 perm_request() { # background `glide-host --request-permissions`: shows the macOS prompts
   PERM_OUT="$(mktemp)"
   open -W -n -a "$APP" --stdout "$PERM_OUT" --stderr "$PERM_OUT" --args --request-permissions &
@@ -833,15 +960,16 @@ perm_stop() {
 }
 
 permissions() {
-  step "Screen Recording and Accessibility"
+  step "Permissions: the screen, then the mouse and keyboard"
   local status="" legacy=0 i="" granted=0
+  PERMISSIONS_MISSING=1
   status="$(perm_status)"
   # An update gets a new ad-hoc signature, so a grant made for the previous build can still show
   # as switched on in System Settings without applying. Clear such stale entries so that macOS
   # asks afresh. Nothing is lost: the permission is missing either way.
   if [[ -n "$status" ]]; then
     if [[ "$status" == *"screen-recording=granted"*"accessibility=granted"* ]]; then
-      ok "both granted"; return 0
+      PERMISSIONS_MISSING=0; ok "both granted"; return 0
     fi
     # Never cleared here: whoever updates may be sitting far away.
     if [[ "$status" == *"accessibility=some-apps"* ]]; then
@@ -869,13 +997,16 @@ permissions() {
     perm_request
     for i in $(seq 1 15); do kill -0 "$PERM_PID" 2>/dev/null || break; sleep 0.2; done
     if ! kill -0 "$PERM_PID" 2>/dev/null && [[ "$(head -1 "$PERM_OUT")" == *"Screen Recording: granted, Accessibility: granted"* ]]; then
-      perm_stop; rm -f "$PERM_OUT"; ok "both granted"; return 0
+      perm_stop; rm -f "$PERM_OUT"; PERMISSIONS_MISSING=0; ok "both granted"; return 0
     fi
   fi
   [[ -n "$PERM_PID" ]] || perm_request
-  info "macOS asks now. In each dialog choose ${B}Open System Settings${N}, then switch on"
-  info "${B}Glide${N} under Privacy & Security → Screen Recording, and → Accessibility"
-  info "(macOS 27.3 and later: System & App Protection Override → ${B}+${N} → Glide → ${B}Override System Protections${N})."
+  if [[ "$status" != *"screen-recording=granted"* ]]; then
+    info "macOS asks for Screen Recording now: choose ${B}Open System Settings${N}, then switch on ${B}Glide${N}."
+    info "After that Glide opens the page for the mouse and keyboard, with the steps beside it."
+  else
+    info "Glide opens the page for the mouse and keyboard now, with the steps beside it."
+  fi
   info "If macOS offers to quit and reopen Glide, choose ${B}Later${N}: the installer restarts it."
   info "${D}Waiting for both. Press Enter to skip.${N}"
   i=0
@@ -899,6 +1030,7 @@ permissions() {
   perm_stop
   rm -f "$PERM_OUT"
   if [[ $granted == 1 ]]; then
+    PERMISSIONS_MISSING=0
     ok "both granted"
   else
     warn "not granted yet. Without Screen Recording the viewer stays black; without"
@@ -1062,7 +1194,8 @@ check_start_at_login() {
     sleep 0.2
   done
   case "$state" in
-    ""|enabled) ;;
+    "") ;;
+    enabled) if [[ $ENTRY_KEPT == 0 ]]; then ok "macOS starts it when you log in"; fi ;;
     requiresApproval)
       warn "Glide is turned off in System Settings, so it won't start at login."
       warn "To change that: System Settings → General → Login Items, and allow Glide there." ;;
@@ -1094,8 +1227,20 @@ pairing() {
   "$bin" --pair </dev/tty || warn "not paired. Pair later from the menu bar: Glide → Pair New Viewer…"
 }
 
+# Last, so that it isn't missed.
+entry_note() {
+  [[ $ENTRY_KEPT == 1 ]] || return 0
+  warn "macOS kept its login entry for the Glide of before, so it may not start this one after the next"
+  warn "restart. Be at this Mac when you restart it: if Glide isn't running then, open it once. From"
+  warn "then on it starts by itself."
+}
+
 summary() {
-  printf '\n%s%sGlide %s is set up: this Mac can be controlled.%s\n' "$B" "$G" "$NEW_VERSION" "$N"
+  if [[ $PERMISSIONS_MISSING == 0 ]]; then
+    printf '\n%s%sGlide %s is set up: this Mac can be controlled.%s\n' "$B" "$G" "$NEW_VERSION" "$N"
+  else
+    printf '\n%sGlide %s is installed. This Mac can be controlled once both permissions are allowed.%s\n' "$B" "$NEW_VERSION" "$N"
+  fi
   info "App:      $APP"
   info "Log:      ~/Library/Logs/glide-host.log (menu bar → Open Log)"
   info "Settings: $(config_dir)/host.json"
@@ -1129,7 +1274,7 @@ uninstall() {
   managed_check
   LABEL="${OPT_LABEL:-$DEFAULT_LABEL}"
   check_sessions uninstall
-  local labels=() f="" l="" app="" cand="" from="" own_item=0
+  local labels=() f="" l="" app="" cand="" from="" own_item=0 grants=1
   if [[ -n "$OPT_LABEL" ]]; then
     labels=("$OPT_LABEL")
   else
@@ -1169,6 +1314,12 @@ uninstall() {
       warn "$app is not Glide ($(plist_get "$app" CFBundleIdentifier)); left alone"
       app=""
     fi
+    # While the app is still there: macOS doesn't take a reset for an app it can't find.
+    if [[ $OPT_PURGE == 1 ]]; then
+      tccutil reset ScreenCapture "$l" >/dev/null 2>&1 || grants=0
+      tccutil reset Accessibility "$l" >/dev/null 2>&1 || grants=0
+      tccutil reset AccessibilityPerTarget "$l" >/dev/null 2>&1 || true   # macOS 27.3 and later
+    fi
     if [[ -d "$app" ]]; then
       # The login item the app's setup window registers (stops that host too). Hosts before 0.3
       # don't know the flag; nothing to undo there.
@@ -1185,15 +1336,14 @@ uninstall() {
       fi
     fi
     if [[ $OPT_PURGE == 1 ]]; then
-      tccutil reset ScreenCapture "$l" >/dev/null 2>&1 || true
-      tccutil reset Accessibility "$l" >/dev/null 2>&1 || true
-      tccutil reset AccessibilityPerTarget "$l" >/dev/null 2>&1 || true
       defaults delete "$l" WithdrawnUpdateKeys >/dev/null 2>&1 || true
     fi
   done
   if [[ $OPT_PURGE == 1 ]]; then
     rm -rf "$(config_dir)" "$HOME/Library/Logs/glide-host.log" "$HOME/Library/Logs/glide-host.log.1"
-    ok "removed the settings, this Mac's key, the pairings, the logs and the privacy grants"
+    ok "removed the settings, this Mac's key, the pairings and the logs"
+    if [[ $grants == 1 ]]; then ok "removed the privacy grants"
+    else warn "macOS kept the privacy grants: remove Glide in System Settings → Privacy & Security, under Screen Recording and Accessibility (${B}−${N})."; fi
   else
     info "kept the settings and pairings in $(config_dir) (--purge removes them)"
   fi
@@ -1341,8 +1491,10 @@ main() {
   printf '%sGlide setup%s %s(%s)%s\n' "$B" "$N" "$D" "$GLIDE_REPO" "$N"
   managed_check
   preflight
+  recover
   obtain_app
   inspect_app
+  check_permissions_stay
   check_sessions
   remove_other_agents
   install_files
@@ -1352,11 +1504,15 @@ main() {
   connection
   if [[ $OPT_NO_START == 1 ]]; then
     info "not started (--no-start). Start it with: launchctl bootstrap gui/$(id -u) \"$PLIST\""
+    entry_note
     return
   fi
   start_host
   if [[ $INTERACTIVE == 1 && $HOST_STARTED == 1 ]]; then pairing; fi
+  # Nobody was asked: the closing words shouldn't promise more than there is.
+  if [[ $INTERACTIVE != 1 && "$(perm_status)" == *"=missing"* ]]; then PERMISSIONS_MISSING=1; fi
   summary
+  entry_note
 }
 
 main "$@"

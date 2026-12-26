@@ -105,17 +105,14 @@ window lists your computers.
 Glide shows Settings → This Computer by itself when a permission is missing. Opening a newer
 download while Glide runs offers to replace it, keeping the settings and pairings.
 
-**Signing.** Releases are signed either with Glide's Apple Developer ID (notarized) or, before
-that is in place, with the project's own certificate, "Glide Release Signing". Both keep the
-signature's identity the same from release to release, so macOS keeps the Screen Recording and
-Accessibility grants across updates. The first notarized release after one without asks for both once more, because
-its signature is a new one. (Builds signed ad hoc, as pull-request builds are, need both
-again after every update.) Only the Developer ID avoids Gatekeeper's question on the first launch.
+**Signing.** From 1.0 on, releases are signed with Glide's Apple Developer ID and notarized; the ones before with the
+project's own certificate, "Glide Release Signing". macOS ties the Screen Recording and Accessibility grants to the
+certificate, so the first notarized release asks for both once more. (Builds signed ad hoc, as pull-request builds are,
+need both again after every update.) Only the Developer ID avoids Gatekeeper's question on the first launch.
 The first release with the bundle id `dev.brandino.glide.host` (earlier:
-`io.github.sudobrandino.glide.host`) asks for both permissions once more. After an update, open
-Glide once if it doesn't start at login by itself: macOS ties the login item to the exact
-build, and opening the new one registers it again (replacing it from inside Glide does this for
-you).
+`io.github.sudobrandino.glide.host`) asks for both permissions once more. After an update of
+0.9 or earlier by hand, open Glide once: macOS ties the login item to the exact build, and opening the new one
+registers it again (replacing it from inside Glide does this for you).
 
 **Windows**
 
@@ -500,7 +497,7 @@ Details: [VIRTUAL_DISPLAY.md](VIRTUAL_DISPLAY.md).
 when there is one and what is new. **Update** installs it: Glide closes and opens again. Settings has the same
 under **Updates**, with **Look now**. It waits until nobody uses Glide on this computer, and if the new version
 doesn't run well, the old one comes back by itself. That version is offered again after three days, and
-Settings lets you try it before. Pairings, settings, "open at login" and the Mac's permissions stay.
+Settings lets you try it before. Pairings, settings and "open at login" stay.
 
 **The other computer, from here.** If the computer you control has an older Glide, the session's menu has
 **Update Glide There**. It gets the new version itself, restarts Glide, and you are connected again. It doesn't
@@ -512,6 +509,13 @@ Glide leaves updating to whatever installed it, and says so: the Microsoft Store
 `.pkg`, your organization, or on Linux [the package manager](LINUX_HOST.md#update). A copy in a folder you can't
 change, or one that runs as administrator, has to be updated by hand too. The first version that can update itself
 has to be installed the old way once.
+
+**From 0.9 to 1.0 on a Mac: do it when you're at that Mac.** 1.0 is signed with another certificate, so macOS asks for
+both permissions once more, and until somebody allows them there, nobody can see or control it. `install.sh` says so,
+and asks first when you run it over SSH or from another computer. **Replacing the app by hand? Open Glide once before
+you restart:** macOS doesn't start the new app at login until it has run once. With the `.dmg`, macOS may
+say once, right after the new Glide opens, that Glide quit unexpectedly: that's Glide renewing its login entry. Click
+Ignore; Glide is running.
 
 **With the installer.** Run the installer again (`install.sh` or `install.ps1`, see [Quick install](#quick-install)), or
 `brew upgrade glide-host && glide-setup`. An update restarts Glide, which ends any session it
@@ -526,10 +530,10 @@ as a file); add `--force` (Mac) or `-Force` (PC) to update anyway and end the se
    point the agent's two `…/Contents/MacOS/glide-host` paths at `Glide.app/Contents/MacOS/Glide`,
    which `install.sh` does for you), and load the agent again:
    `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.brandino.glide.host.plist`
-   (or log out and back in). Coming from 0.4.x or earlier, the agent was
+   (or open Glide). Coming from 0.4.x or earlier, the agent was
    `io.github.sudobrandino.glide.host.plist`: `install.sh` moves it to the new label for you.
-2. A release signed ad hoc counts as a new app for macOS, which may ignore the old permissions
-   (Developer ID and "Glide Release Signing" builds keep them). If capture or input stops working, remove *Glide* from **Screen
+2. A release with another certificate, or signed ad hoc, counts as a new app for macOS, which may ignore the old
+   permissions. If capture or input stops working, remove *Glide* from **Screen
    Recording** and **Accessibility** (macOS 27: [another name](#23-grant-screen-recording-and-accessibility)) in System Settings (the **−** button), then repeat
    [2.3](#23-grant-screen-recording-and-accessibility).
 3. PC: quit Glide (tray → **Quit Glide**) and replace `Glide.exe` (and the two forwarders) at
@@ -604,7 +608,7 @@ host rotates it at 10 MiB and keeps the previous one as `glide-host.log.1`); on 
 | Symptom | What to do |
 |---|---|
 | macOS says *Glide* "is damaged" or "can't be opened" | The quarantine flag is still set: `xattr -dr com.apple.quarantine ~/Applications/Glide.app` ([2.1](#21-unzip-and-clear-the-quarantine-flag)) |
-| Glide isn't running after a restart | An installer of 0.5.0 to 0.9.6 may have turned off its entry in macOS's login items. Open Glide, then install a newer version with the current `install.sh`; with Homebrew, `brew upgrade` to 0.9.7 or later and then run `glide-setup`. If Glide is turned off in System Settings → General → Login Items, turn it on there |
+| Glide isn't running after a restart | Open Glide. If you had replaced the app by hand and restarted before opening it, that was the reason ([Update](#5-update)). An installer of 0.5.0 to 0.9.6 may have turned off its entry in macOS's login items: then install a newer version with the current `install.sh`; with Homebrew, `brew upgrade` to 0.9.7 or later and then run `glide-setup`. If Glide is turned off in System Settings → General → Login Items, turn it on there |
 | No menu-bar icon | Check that the agent is loaded: `launchctl print gui/$(id -u)/dev.brandino.glide.host`. Read the log for errors |
 | Black screen, or "Screen recording NOT granted" in the log | Grant Screen Recording ([2.3](#23-grant-screen-recording-and-accessibility)), then **Restart Glide**. After an update, remove and re-add the grant |
 | The picture works but the mouse and keyboard don't | Grant Accessibility to *Glide* ([2.3](#23-grant-screen-recording-and-accessibility)) |
