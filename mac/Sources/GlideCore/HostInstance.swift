@@ -47,17 +47,55 @@ public enum HostInstance {
         case none, direct, cloud
     }
 
-    /// Live sessions reported by the running Glide on `control.sock` (`sessions`).
+    /// What runs in Glide and would be interrupted if it stopped now: the one answer to "is Glide in use". The
+    /// running Glide fills it in (`Instance.live`), for itself and for whoever asks on `control.sock` (`sessions`).
+    /// A new kind of connection gets a field here and counts in `host` or `viewer`, and with that everywhere.
+    ///
+    /// Files count while they are on their way. A connection for files that is only open doesn't: nothing is lost
+    /// with it, and it can stay open for days.
     public struct LiveSessions: Equatable, Sendable {
-        public var host: HostSession
-        public var viewer: Bool
-        public init(host: HostSession, viewer: Bool) { self.host = host; self.viewer = viewer }
+        /// Another computer has this Mac's screen.
+        public var screen: HostSession
+        /// Files are on their way between another computer that is connected to this Mac and this Mac.
+        public var hostFiles: Bool
+        /// A session with another computer is open here.
+        public var session: Bool
+        /// Files are on their way in a window here that shows only another computer's files.
+        public var viewerFiles: Bool
+
+        public init(screen: HostSession = .none, hostFiles: Bool = false, session: Bool = false, viewerFiles: Bool = false) {
+            self.screen = screen; self.hostFiles = hostFiles; self.session = session; self.viewerFiles = viewerFiles
+        }
+        public init(host: HostSession, viewer: Bool) { self.init(screen: host, session: viewer) }
+
+        /// Another computer uses this Mac. `direct` also stands for one that only copies files: installers of
+        /// earlier versions know no other word.
+        public var host: HostSession { screen == .none && hostFiles ? .direct : screen }
+        /// This Mac uses another computer.
+        public var viewer: Bool { session || viewerFiles }
         public var any: Bool { host != .none || viewer }
+
+        /// `host` or `viewer` is there for files alone.
+        public var hostOnlyFiles: Bool { screen == .none && hostFiles }
+        public var viewerOnlyFiles: Bool { !session && viewerFiles }
+
+        /// Glide's login item must wait before it takes over from this copy. It needn't for a computer that has the
+        /// screen: that one connects again by itself within seconds. The rest would be over.
+        public var delaysHandoff: Bool { viewer || hostFiles }
+
+        /// What turning off "Allow this computer to be controlled" interrupts, to ask first; nil: nothing.
+        public var turningOffEnds: String? {
+            guard host != .none else { return nil }
+            return hostOnlyFiles ? "Another computer is copying files from or to this Mac. That stops, and has to start again."
+                : "The computer connected to this Mac is disconnected."
+        }
     }
 
-    /// "sessions host=<none|direct|cloud> viewer=<none|open>"
+    /// "sessions host=<none|direct|cloud> viewer=<none|open>", and " files=<host|viewer|both>" for the sides that are
+    /// in use for files alone. Installers before 1.0 don't look at that word.
     public static func sessionsReply(_ s: LiveSessions) -> String {
-        "sessions host=\(s.host.rawValue) viewer=\(s.viewer ? "open" : "none")"
+        let files = s.hostOnlyFiles ? (s.viewerOnlyFiles ? "both" : "host") : s.viewerOnlyFiles ? "viewer" : nil
+        return "sessions host=\(s.host.rawValue) viewer=\(s.viewer ? "open" : "none")" + (files.map { " files=\($0)" } ?? "")
     }
 
     /// nil for anything else, e.g. "error unknown command" from hosts before 0.8.8.
@@ -66,6 +104,7 @@ public enum HostInstance {
         guard p.count >= 3, p[0] == "sessions" else { return nil }
         var host: HostSession?
         var viewer: Bool?
+        var files = ""
         for tok in p.dropFirst() {
             if tok.hasPrefix("host=") {
                 host = HostSession(rawValue: String(tok.dropFirst(5)))
@@ -73,10 +112,13 @@ public enum HostInstance {
                 viewer = true
             } else if tok == "viewer=none" {
                 viewer = false
+            } else if tok.hasPrefix("files=") {
+                files = String(tok.dropFirst(6))
             }
         }
         guard let h = host, let v = viewer else { return nil }
-        return LiveSessions(host: h, viewer: v)
+        let hostFiles = h == .direct && (files == "host" || files == "both"), viewerFiles = v && (files == "viewer" || files == "both")
+        return LiveSessions(screen: hostFiles ? .none : h, hostFiles: hostFiles, session: v && !viewerFiles, viewerFiles: viewerFiles)
     }
 
     /// The same app: same version and the same bundle path.

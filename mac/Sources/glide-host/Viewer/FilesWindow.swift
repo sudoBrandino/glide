@@ -58,6 +58,9 @@ final class FilesWindow: NSObject, @unchecked Sendable {
     /// The viewer settings changed.
     func recheck() { link.recheck() }
 
+    /// Files are on their way in this window. Any thread (`Instance.live`).
+    var moves: Bool { link.moves }
+
     /// Glide quits: no half file stays.
     func end() { link.onState = { _ in }; link.end() }
 

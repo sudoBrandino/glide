@@ -123,6 +123,12 @@ public final class SessionRegistry<S: AnyObject>: @unchecked Sendable {
     /// Files are copied on one of them: a managed session is answered busy.
     public var filesMoving: Bool { filesOpen.contains(where: isMoving) }
 
+    /// Who uses this computer now: the screen, and whether files are copied without it (`HostInstance.LiveSessions`).
+    public var use: (screen: HostInstance.HostSession, files: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        return (managedBusyLocked ? .cloud : _current != nil ? .direct : .none, files.contains { isMoving($0.s) })
+    }
+
     /// The host accepted a managed session: reserve the slot. False while a session is active,
     /// another managed session holds the reservation, or files are copied without the screen. The caller ends the
     /// `filesOpen`.

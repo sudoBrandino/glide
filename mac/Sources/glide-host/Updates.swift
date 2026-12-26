@@ -70,9 +70,9 @@ final class AppUpdates: UpdateSystem, @unchecked Sendable {
     func inUse(_ asked: UpdateAsked) -> Bool {
         // The last update may still have to go back.
         if settling.isSet { return true }
-        let s = HostStatus.shared.snapshot, host = Instance.hostSessionState, windows = Instance.windowsToOthers
-        // Files are on their way, in a session or on a connection that is only for them.
-        let copying = !HostStatus.shared.fileProgress.isEmpty || Hosting.shared.server?.sessions.filesMoving == true
+        // Files of another computer are on their way, in a session or on a connection that is only for them.
+        let s = HostStatus.shared.snapshot, live = Instance.live, host = live.host, copying = live.hostFiles
+        let windows = Instance.windowsToOthers
         let busy = host == .cloud || s.pendingApproval != nil || s.pairingUntil.map { $0 > Date() } == true || Instance.installing.isSet
         switch asked {
         case .here: return busy || host != .none || windows || copying
@@ -170,7 +170,7 @@ final class AppUpdates: UpdateSystem, @unchecked Sendable {
         k.memory = updater.memory
         k.newer = updater.newer(offer: false)
         k.failed = updater.newer(offer: true) == nil
-        k.windows = Instance.windowsToOthers && Instance.hostSessionState == .none
+        k.windows = Instance.windowsToOthers && Instance.live.host == .none
         k.later = lock.withLock { later }
         return k
     }

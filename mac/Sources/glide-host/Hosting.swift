@@ -201,12 +201,11 @@ final class Hosting {
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: w)
     }
 
-    /// Someone is connected, controls another computer from here, or is busy in Glide's windows: not the
-    /// moment for launchd's Glide to take over from this one.
+    /// Someone is connected, controls another computer from here, copies files, or is busy in Glide's windows: not
+    /// the moment for launchd's Glide to take over from this one.
     private var inUse: Bool {
         let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
-        return HostStatus.shared.snapshot.viewer != nil || Instance.viewerSessionsOpen.isSet
-            || Instance.installing.isSet || (NSApp.isActive && idle < 30)
+        return Instance.live.any || Instance.installing.isSet || (NSApp.isActive && idle < 30)
     }
 
     static let refusedText = "Glide won't start when you log in yet: macOS still has an old entry for it. Glide tries again by itself; until then, open Glide after you log in."
@@ -354,11 +353,10 @@ final class Hosting {
             return false
         }
         self.server = server
-        Instance.setHostSessionProvider { [weak server] in
-            guard let server else { return .none }
-            if server.sessions.managedBusy { return .cloud }
-            if server.current != nil { return .direct }
-            return .none
+        Instance.setHostUse { [weak server] in
+            guard let use = server?.sessions.use else { return (.none, false) }
+            // With the screen or without it.
+            return (use.screen, use.files || !HostStatus.shared.fileProgress.isEmpty)
         }
         if !testMode { DisplayModeController.shared.start(); VirtualDisplayManager.shared.start() }
         ActiveDisplay.refreshNames()
@@ -493,12 +491,12 @@ final class Hosting {
     }
 
     /// Menu bar → "Allow This Computer to Be Controlled" (checked): turning it off ends a session
-    /// on this Mac, so ask first when one runs.
+    /// on this Mac and files that another computer copies, so ask first when there is something.
     func confirmTurnOff() {
-        if HostStatus.shared.snapshot.viewer != nil {
+        if let ends = Instance.live.turningOffEnds {
             let a = NSAlert()
             a.messageText = "Stop allowing this computer to be controlled?"
-            a.informativeText = "The computer connected to this Mac is disconnected. Paired devices stay paired; turn it back on in Glide → Settings → This Computer."
+            a.informativeText = "\(ends) Paired devices stay paired; turn it back on in Glide → Settings → This Computer."
             a.addButton(withTitle: "Turn Off")
             a.addButton(withTitle: "Cancel")
             NSApp.activate(ignoringOtherApps: true)
