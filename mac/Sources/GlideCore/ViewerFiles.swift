@@ -201,11 +201,22 @@ public final class ViewerFiles: @unchecked Sendable {
     }
 
     /// The connection is over. What was sent and received until now is still reported. `lost`: transfers go
-    /// on when it is back, if the other computer can. Else they end, also those that waited already.
-    public func stop(lost: Bool = false) {
-        engine.stop(lost: lost) { withExtendedLifetime(self) {} }
-        pasting?.stop { withExtendedLifetime(self) {} }
-        if lost { paste?.lost() } else { paste?.disconnected() }
+    /// on when it is back, if the other computer can. Else they end, also those that waited already. `done`: no half
+    /// file is left then, unless it waits for the connection, and everything was reported.
+    public func stop(lost: Bool = false, _ done: (() -> Void)? = nil) {
+        let told = DispatchGroup()
+        told.enter()
+        engine.stop(lost: lost) { told.leave() }
+        if let c = pasting {
+            told.enter()
+            c.stop { told.leave() }
+        }
+        if let paste {
+            if lost { paste.lost() } else { paste.disconnected() }
+            told.enter()
+            paste.flush { told.leave() }
+        }
+        told.notify(queue: engine.queue) { withExtendedLifetime(self) { done?() } }
     }
 
     public func handle(_ m: FileMessage) {

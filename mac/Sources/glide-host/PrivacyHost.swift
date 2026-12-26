@@ -8,13 +8,19 @@ import ScreenCaptureKit
 
 /// The one privacy screen of this Mac, for all sessions. Everything runs on its own queue.
 final class PrivacyHost {
-    static let shared = PrivacyHost(curtain: MacCurtain(), startGuard: startGuard)
+    static let shared: PrivacyHost = {
+        let host = PrivacyHost(curtain: MacCurtain(), startGuard: startGuard)
+        // macOS waits up to 30 seconds for this before it sleeps. `finish` takes far less, and nothing while no
+        // screen is black.
+        _ = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: nil) { _ in host.finish() }
+        return host
+    }()
 
     private let queue = DispatchQueue(label: "glide.privacy", qos: .userInteractive)
     private var machine: PrivacyMachine
     private var timer: DispatchSourceTimer?
-    /// Told when the screens are what they were before.
-    private var waiting: [DispatchSemaphore] = []
+    /// Told when the machine is in that state.
+    private var waiting: [(over: DispatchSemaphore, state: KeyPath<PrivacyMachine, Bool>)] = []
 
     init(curtain: PrivacyCurtain, startGuard: @escaping () -> PrivacyWatcher?) {
         machine = PrivacyMachine(curtain: curtain, startGuard: startGuard, die: { abort() }, log: { log($0) })
@@ -34,23 +40,25 @@ final class PrivacyHost {
     /// session starts all the same: the desktop is in plain sight then, and every viewer was let in by the
     /// Mac's owner. Blocks for a bounded time, and only while the screens are black.
     func claim(viewer: Data, able: Bool) {
-        wait { m, now in m.claim(viewer: viewer, able: able, now: now) }
+        wait(for: \.isOver) { m, now in m.claim(viewer: viewer, able: able, now: now) }
     }
 
-    /// Glide quits, or the Mac goes to sleep: nobody finds an unlocked desktop. Bounded, like `claim`.
+    /// Glide quits, or the Mac goes to sleep: nobody finds an unlocked desktop. Bounded, like `claim`. Also waits
+    /// until the black is gone and everybody was told, since nothing may come after this. The main thread closes the
+    /// windows meanwhile, also if it is the one that waits here.
     func finish() {
-        wait { m, now in
+        wait(for: \.isOff) { m, now in
             m.finish(now: now)
-            return m.isOver
+            return m.isOff
         }
     }
 
-    private func wait(_ done: @escaping (inout PrivacyMachine, TimeInterval) -> Bool) {
+    private func wait(for state: KeyPath<PrivacyMachine, Bool>, _ done: @escaping (inout PrivacyMachine, TimeInterval) -> Bool) {
         let over = DispatchSemaphore(value: 0)
         run { [self] m, now in
-            if done(&m, now) { over.signal() } else { waiting.append(over) }
+            if done(&m, now) { over.signal() } else { waiting.append((over, state)) }
         }
-        _ = over.wait(timeout: .now() + PrivacyMachine.lockLimit + 1)
+        _ = MainWork.shared.wait(for: over, limit: PrivacyMachine.lockLimit + 1)
     }
 
     private func run(_ f: @escaping (inout PrivacyMachine, TimeInterval) -> Void) {
@@ -62,9 +70,10 @@ final class PrivacyHost {
 
     private func step() {
         machine.tick(now: ProcessInfo.processInfo.systemUptime)
-        if machine.isOver {
-            waiting.forEach { $0.signal() }
-            waiting = []
+        waiting.removeAll { w in
+            guard machine[keyPath: w.state] else { return false }
+            w.over.signal()
+            return true
         }
         if machine.isOff {
             timer?.cancel()
@@ -185,10 +194,11 @@ private final class MacCurtain: PrivacyCurtain {
         input = nil
         let turn = cover_
         cover_ = nil
-        // Not waited for: the main thread may be the one that waits for this, or hang.
+        // Not waited for: the main thread may hang.
         gone.value = false
-        DispatchQueue.main.async { [screens, gone] in
+        MainWork.shared.add { [screens, gone] in
             screens.close()
+            CATransaction.flush()  // the main thread may not come back to its run loop: Glide quits
             gone.value = true
             guard let turn else { return }
             DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { CaptureCover.end(turn) }
@@ -214,7 +224,7 @@ private final class MacCurtain: PrivacyCurtain {
     private func onMain(_ f: @escaping () -> Bool) -> Bool {
         let done = DispatchSemaphore(value: 0)
         let result = Locked(false)
-        DispatchQueue.main.async {
+        MainWork.shared.add {
             result.value = f()
             done.signal()
         }

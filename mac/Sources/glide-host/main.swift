@@ -489,8 +489,8 @@ if GlideAppBundle.command(argv0: CommandLine.arguments[0]) == .viewer {
 
 if viewerOnly {
     // Never the host: its exit must not unlink the running Glide's control socket, restore
-    // displays or release input it never touched, or end managed sessions.
-    HostShutdown.steps = .init(armBackstop: HostShutdown.real.armBackstop, unlinkSocket: {}, restoreDisplays: { _ in }, endManaged: {})
+    // displays or release input it never touched, or end the sessions of that Glide.
+    HostShutdown.steps = HostShutdown.viewerOnly
 }
 
 if !viewerOnly, AppUpdates.mustWait {

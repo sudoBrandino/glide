@@ -322,7 +322,7 @@ final class ManagedHost: @unchecked Sendable {
 
     /// Quitting (menu Quit / Restart): ends managed sessions at the cloud (the person at this Mac
     /// ended them) and sends queued audit events, waiting at most `timeout` in all. Runs once
-    /// (quit paths may call it twice).
+    /// (quit paths may call it twice). Their files ended before, so the audit has what was sent (HostShutdown).
     func prepareToExit(timeout: TimeInterval = 2) {
         guard !exiting else { return }
         exiting = true
@@ -333,8 +333,6 @@ final class ManagedHost: @unchecked Sendable {
             if let s = r.session {
                 r.endedByHostUser = true
                 audit?.localEnd(sessionId: sid, byHostUser: true)
-                group.enter()
-                s.endFiles { group.leave() }  // before the audit is sent below
                 s.end()
             }
             if let c = device?.client {

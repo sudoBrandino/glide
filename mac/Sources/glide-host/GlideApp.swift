@@ -442,9 +442,6 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         // Not halfway through installing (Instance.installAndRelaunch): the old copy may be
         // stopped and the new one not yet in place.
         if Instance.installing.isSet { log("quit: ignored while installing"); return .terminateCancel }
-        for s in sessions.sessions { s.endFiles() }
-        for w in filesWindows.values { w.end() }
-        ManagedViewer.shared.prepareToExit(active: sessions.sessions.compactMap(\.cloud))
         // Cmd-Q, logout, shutdown: the same steps as every exit (Shutdown.swift); AppKit exits.
         HostShutdown.prepare(reason: "application quit")
         if quitUntilLogin { Self.stopLaunchdJob() }
@@ -453,6 +450,15 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         Hosting.shared.finishLoginItem()
         return .terminateNow
     }
+
+    /// Glide quits (HostShutdown, on every way out): ends the transfers of every window to another computer.
+    func endFiles(_ all: DispatchGroup) {
+        for s in sessions.sessions { all.enter(); s.endFiles { all.leave() } }
+        for w in filesWindows.values { all.enter(); w.end { all.leave() } }
+    }
+
+    /// The same for the sessions through Glide Cloud.
+    var managedSessions: [CloudConnector] { sessions.sessions.compactMap(\.cloud) }
 
     /// launchd would start Glide again (KeepAlive) after it quits: unload the job until the next
     /// login. When this process is that job, launchd sends it SIGTERM, which exits it the usual way.
