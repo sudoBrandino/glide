@@ -286,6 +286,10 @@ panel Glide shows next to System Settings into the list (up to macOS 26), or add
 button (choose `Glide.app` in Applications). **Settings → This Computer** shows both
 permissions, with an **Allow…** button for each that is missing.
 
+If Glide is already switched on in the list and Glide still says it's missing, that was allowed for an earlier Glide with
+another signature. Switching it off and on doesn't help: click on the name **Glide**, click **−** below the list, then **+**,
+and choose Glide in Applications.
+
 **On macOS 27** the page **Accessibility** has another name. In 27.0 to 27.2 it is **Device Control and Data Access**, with the
 same switch. From 27.3 on it is **System & App Protection Override**, and Glide doesn't belong under **Accessibility**,
 which is still there for assistive apps:

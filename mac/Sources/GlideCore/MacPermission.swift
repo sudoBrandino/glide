@@ -57,7 +57,19 @@ public struct MacPermission: Equatable, Sendable {
     }
 
     /// What `tccutil reset` clears, so that macOS asks from the beginning. It keeps chosen apps as a permission of their own.
+    /// All of it is Glide's entry, so it is gone from the list as well (`clearsFirst`).
     public var resets: [String] { ["Accessibility"] + (perApp ? ["AccessibilityPerTarget"] : []) }
+
+    /// Whether "Allow…" clears it before it asks. Only from 27.3 on, where the steps add Glide with + in any case, and where
+    /// what was allowed for chosen apps is in the way. In a list with switches Glide would disappear: macOS lists an app
+    /// when it shows its question for it, one at a time, and Glide's first question is often still open then.
+    public var clearsFirst: Bool { perApp }
+
+    /// A grant of an earlier Glide with another signature looks switched on, and doesn't count for this one. The entry keeps
+    /// the signature it was made for, also when it is switched off and on (seen on 27.3.1); only a new entry gets the new one.
+    public static let alreadyOn = "Already on? Select it, click \u{2212}, then + and choose Glide."
+    /// The same, where Glide's icon is dragged into the list.
+    public static let alreadyOnDrag = "Already on? Select it and click \u{2212} first."
 
     /// Shown instead when it was allowed for some apps only.
     public static let someApps = MacPermission(
@@ -77,7 +89,7 @@ public struct MacPermission: Equatable, Sendable {
             return .init(name: "Accessibility", steps: [], title: "Glide not in the list?", why: why + "Switch on Glide in the list that opens, or drag it in if it isn't listed.")
         case (27, ..<3):
             return .init(name: "Device Control and Data Access", steps: [switchOn], title: allow, why: why + "Switch on Glide in the list that opens.",
-                         note: "Not in the list? Click + below it and choose Glide in Applications.")
+                         note: alreadyOn + " Not in the list? Click + below it and choose Glide in Applications.")
         default:
             let name = "System & App Protection Override"
             return .init(name: name, steps: [
@@ -99,7 +111,7 @@ public struct MacPermission: Equatable, Sendable {
         let pane = "Privacy_ScreenCapture"
         if v.majorVersion < 27 { return .init(name: name, pane: pane, steps: [], title: "Glide not in the list?", why: why + ", or drag it in if it isn't listed.") }
         return .init(name: name, pane: pane, steps: [switchOn, Step("Click", "Quit & Reopen")], title: allow, why: why + ".",
-                     note: "Not in the first list? Click + below it and choose Glide in Applications.")
+                     note: alreadyOn + " Not in the first list? Click + below it and choose Glide in Applications.")
     }
 
     public static let control = control(on: ProcessInfo.processInfo.operatingSystemVersion)

@@ -41,6 +41,16 @@ import Testing
         #expect(w.now(trusted: true, at: 2.4) { true } == .someApps)
     }
 
+    /// "Allow…" once took Glide off the list that it opened.
+    @Test func onlyAPageWithoutSwitchesIsCleared() {
+        for (major, minor) in [(14, 0), (26, 9), (27, 0), (27, 2), (27, 3), (28, 0)] {
+            let v = OperatingSystemVersion(majorVersion: major, minorVersion: minor, patchVersion: 0), p = MacPermission.control(on: v)
+            #expect(!MacPermission.screen(on: v).clearsFirst)
+            #expect(p.clearsFirst == (p.steps.first?.button == "+"), "Glide is added there in any case")
+            for q in [p, .screen(on: v)] where !q.steps.isEmpty && !q.clearsFirst { #expect(q.note?.contains(MacPermission.alreadyOn) == true) }
+        }
+    }
+
     @Test func theScreenIsStillASwitch() {
         for major in [14, 26, 27, 28] {
             let p = MacPermission.screen(on: .init(majorVersion: major, minorVersion: 3, patchVersion: 0))

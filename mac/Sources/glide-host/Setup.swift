@@ -136,13 +136,7 @@ final class SetupModel: ObservableObject {
     }
 
     func requestScreen() {
-        // A grant made for an earlier build (signed ad hoc) can look switched on without applying;
-        // clear it so macOS asks again. Nothing is lost: the permission is missing either way.
-        Instance.run("/usr/bin/tccutil", ["reset", "ScreenCapture", Instance.bundleID])
-        if !CGRequestScreenCaptureAccess() {
-            Self.openPrivacy("Privacy_ScreenCapture")
-            PermissionDragHelper.shared.show(MacPermission.screen) { [weak self] in self?.screen == .ok ? .all : .missing }
-        }
+        ScreenAccess.request { [weak self] in self?.screen == .ok }
     }
 
     func requestAccessibility() {
