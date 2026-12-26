@@ -98,7 +98,7 @@ final class WalkThrough: XCTestCase {
         try tap(e, item)
     }
 
-    /// The menu that is open.
+    /// The menu that is open, or the list in the sheet.
     @MainActor
     private var menu: XCUIElement { app.collectionViews.firstMatch }
 
@@ -141,7 +141,7 @@ final class WalkThrough: XCTestCase {
         try session()
         try more("Gestures")
         pause(1)
-        stays(lastGesture, in: app, "\(what), the gestures")
+        stays(lastGesture, in: menu, "\(what), the gestures")
         try tap(app.buttons["close"], "Close")
         pause(1)
         XCUIDevice.shared.orientation = isPad ? .landscapeLeft : .portrait
@@ -558,7 +558,7 @@ final class WalkThrough: XCTestCase {
         try tap(app.buttons["Gestures"], "Gestures")
         pause(1)
         shot("large-gestures")
-        stays(lastGesture, in: app, "largest text, the gestures")
+        stays(lastGesture, in: menu, "largest text, the gestures")
         try bar()
         let end = app.buttons["disconnect"]
         shot("large-bar")
