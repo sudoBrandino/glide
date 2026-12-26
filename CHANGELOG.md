@@ -34,7 +34,7 @@ need somebody there.
   for both permissions once more. Until somebody allows them there, nobody can see or control this Mac. `install.sh` says
   so first, and asks when you run it over SSH or from another computer. If Glide is already in those two lists, remove it
   there and allow it again.
-<!-- BEFORE THE TAG, only if it was seen: "Later updates keep both permissions." at the end of the entry above -->
+  <!-- BEFORE THE TAG, only if it was seen: "Later updates keep both permissions." at the end of the entry above -->
 - **Mac, replacing the app by hand: open Glide once before you restart.** macOS doesn't start the new app at login until it
   has run once. With the `.dmg`, macOS may say once, right after the new Glide opens, that Glide quit unexpectedly. That's
   Glide renewing its login entry: click **Ignore**, Glide is running.

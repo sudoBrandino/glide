@@ -484,9 +484,9 @@ cmd_notes() {
       echo
     fi
     # What Glide is, for anyone who lands on the release page first.
-    echo "Glide is an open source remote desktop for your own computers: Mac, Windows and, as a preview,"
-    echo "Linux. It connects them directly, over your network or Tailscale, end-to-end encrypted: see the"
-    echo "[README](https://github.com/sudoBrandino/glide#readme)."
+    echo "Glide is an open source remote desktop between your own computers: Mac, Windows PC and, as a preview, Linux."
+    echo "Each can control the others. It connects them directly, over your network or Tailscale, end-to-end encrypted:"
+    echo "see the [README](https://github.com/sudoBrandino/glide#readme)."
     echo
     echo "$body"
     echo
@@ -534,7 +534,8 @@ cmd_notes() {
     fi
     echo
     echo "**Upgrading from Glide Host:** Glide.app replaces Glide Host.app (and Glide Viewer.app) and keeps"
-    echo "its settings, paired devices and permissions; a Mac that was being controlled stays that way."
+    echo "its settings and paired devices. macOS asks for both permissions once more; after that, a Mac that was being"
+    echo "controlled can be controlled again."
     echo
     if [[ $signed == 1 ]]; then
       echo "**Windows:** run the PowerShell line below, or download the zip and run \`Glide.exe\` (code-signed). Add a computer and click Connect."
