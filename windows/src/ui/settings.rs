@@ -1278,7 +1278,7 @@ impl<'a, 'b> Card<'a, 'b> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::settings::Settings as Values;
     use crate::ui::caption::{Caption, Part};
@@ -1404,7 +1404,11 @@ mod tests {
 
     /// What a screen reader's press does, with only the frames that are asked for.
     fn invoke(w: &mut Window, v: &mut Settings, what: Id) -> Vec<Action> {
-        let ask = egui::accesskit::ActionRequest { action: egui::accesskit::Action::Click, target_tree: egui::accesskit::TreeId::ROOT, target_node: what.accesskit_id(), data: None };
+        press_node(w, v, what.accesskit_id())
+    }
+
+    fn press_node(w: &mut Window, v: &mut Settings, target_node: egui::accesskit::NodeId) -> Vec<Action> {
+        let ask = egui::accesskit::ActionRequest { action: egui::accesskit::Action::Click, target_tree: egui::accesskit::TreeId::ROOT, target_node, data: None };
         let mut out = Vec::new();
         let mut events = vec![Event::AccessKitActionRequest(ask)];
         for _ in 0..200 {
@@ -1414,6 +1418,73 @@ mod tests {
             }
         }
         out
+    }
+
+    /// Presses every button and switch of every page, each on a page of its own, and says yes when it asks
+    /// first. With what each press asked for, there is the page as it was then.
+    pub(crate) fn every_press() -> Vec<(Settings, Vec<Action>)> {
+        let mut full = facts();
+        let h = full.host.as_mut().unwrap();
+        (h.pairing_left, h.updates, h.files_open) = (Some(95), Some(true), vec![(7, "MacBook Pro".into())]);
+        h.firewall.as_mut().unwrap().can_repair = true;
+        h.secure = Some(Secure { allowed: vec![Allowed { key: "a".into(), name: "MacBook Pro".into(), may: "Lock screen".into() }], can_set_up: true, ..Default::default() });
+        full.addon_missing = true;
+        full.updates = crate::update::shown::tests::moments().into_iter().find(|(n, ..)| *n == "new").map(|(_, card, _)| card);
+        let mut out = Vec::new();
+        for place in view(Place::General).places() {
+            // Small: nobody looks at it.
+            let mut w = Window::new(DARK, (880.0, 2400.0), 0.5);
+            let fresh = || Settings::new(full.clone(), view(place).draft, place);
+            let mut v = fresh();
+            w.surface.enable_accessibility();
+            w.settle(|ui| _ = v.ui(ui));
+            let tree = w.frame(0.1, Vec::new(), |ui| _ = v.ui(ui)).tree.expect("it is described");
+            let presses = |n: &egui::accesskit::Node| n.supports_action(egui::accesskit::Action::Click) && !n.is_disabled();
+            for node in tree.nodes.iter().filter(|(_, n)| presses(n)).map(|(i, _)| *i) {
+                let mut v = fresh();
+                w.frame(0.4, Vec::new(), |ui| _ = v.ui(ui));
+                let mut asked = press_node(&mut w, &mut v, node);
+                if v.ask.is_some() {
+                    asked.extend(invoke(&mut w, &mut v, id("ask").with("yes")));
+                }
+                if !asked.is_empty() {
+                    out.push((v, asked));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_button_asks_for_something() {
+        let all: Vec<Action> = every_press().into_iter().flat_map(|(_, a)| a).collect();
+        for a in [
+            Action::CopyAddress,
+            Action::CopyKey,
+            Action::CopyViewerKey,
+            Action::Allow(false),
+            Action::ShowFiles(false),
+            Action::EndFiles(7),
+            Action::AllowPower(false),
+            Action::AllowPrivacy(false),
+            Action::Pairing(false),
+            Action::Remove("a".into()),
+            Action::AnywhereOff,
+            Action::CheckFirewall,
+            Action::RepairFirewall,
+            Action::AllowSecure,
+            Action::RemoveSecure("a".into()),
+            Action::Unpair("studio.example.ts.net:7420".into()),
+            Action::Save,
+            Action::Browse,
+            Action::Reset,
+            Action::OpenConfig,
+            Action::Licenses,
+            Action::GetAddon,
+            Action::Update(Do::Install),
+        ] {
+            assert!(all.contains(&a), "{a:?} isn't among {all:?}");
+        }
     }
 
     #[test]

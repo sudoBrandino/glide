@@ -81,13 +81,6 @@ impl FileWindow {
 
 impl Inner {
     fn work(&self, jobs: Receiver<(FolderMsg, u64)>) {
-        // An empty card reader is an error to answer, not a question for the person here.
-        #[cfg(windows)]
-        // SAFETY: about this thread only.
-        unsafe {
-            use windows::Win32::System::Diagnostics::Debug::{SetThreadErrorMode, SEM_FAILCRITICALERRORS};
-            let _ = SetThreadErrorMode(SEM_FAILCRITICALERRORS, None);
-        }
         let mut looked = false;
         for (m, open) in jobs {
             if let Err((s, why)) = self.check() {

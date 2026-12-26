@@ -608,9 +608,10 @@ pub const USER_CLI_PATHS_BY_DEFAULT: bool = cfg!(debug_assertions);
 
 /// Candidate executable paths for the local `tailscale` CLI (unit-tested for both Windows and
 /// Unix). Without `allow_user_paths` only system locations: `%ProgramFiles%` (writable by
-/// administrators only) on Windows, the app and `/usr/local/bin` on macOS. With it also
-/// `GLIDE_TAILSCALE_CLI`, `%LOCALAPPDATA%`, Homebrew and `PATH`, which the user (or anything
-/// running as the user) controls: debug builds and CLI listings the user typed.
+/// administrators only) on Windows, the app and `/usr/local/bin` on macOS, `/usr/bin` (where the
+/// packages of Linux put it) and `/usr/local/bin` on Linux. With it also `GLIDE_TAILSCALE_CLI`,
+/// `%LOCALAPPDATA%`, Homebrew and `PATH`, which the user (or anything running as the user) controls:
+/// debug builds and CLI listings the user typed.
 pub fn candidate_cli_paths(env: impl Fn(&str) -> Option<String>, is_windows: bool, allow_user_paths: bool) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     let mut push = |p: PathBuf| {
@@ -640,6 +641,7 @@ pub fn candidate_cli_paths(env: impl Fn(&str) -> Option<String>, is_windows: boo
         }
     } else {
         push(PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale"));
+        push(PathBuf::from("/usr/bin/tailscale"));
         push(PathBuf::from("/usr/local/bin/tailscale"));
         if allow_user_paths {
             push(PathBuf::from("/opt/homebrew/bin/tailscale"));
@@ -1313,8 +1315,10 @@ mod tests {
         let mac_env = |k: &str| (k == "PATH").then(|| "/usr/bin:/custom/bin".into());
         assert_eq!(
             candidate_cli_paths(mac_env, false, false),
-            [PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale"), PathBuf::from("/usr/local/bin/tailscale")]
+            ["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/usr/bin/tailscale", "/usr/local/bin/tailscale"].map(PathBuf::from)
         );
+        // A released Glide finds what a Linux distribution's package installs, with no help from PATH.
+        assert_eq!(find_cli_with(|_| None, false, false, |p| p == Path::new("/usr/bin/tailscale")), Some("/usr/bin/tailscale".into()));
         let mac_user = candidate_cli_paths(mac_env, false, true);
         assert!(mac_user.contains(&PathBuf::from("/opt/homebrew/bin/tailscale")));
         assert!(mac_user.contains(&PathBuf::from("/custom/bin/tailscale")));

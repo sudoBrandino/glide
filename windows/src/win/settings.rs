@@ -303,8 +303,15 @@ impl Window {
                 let text = self.view.borrow().facts.fingerprint.clone();
                 self.copy(h, Action::CopyViewerKey, Some(text));
             }
-            Action::CopyAddress => self.copy(h, Action::CopyAddress, self.view.borrow().facts.host.as_ref().and_then(|x| x.address.clone())),
-            Action::CopyKey => self.copy(h, Action::CopyKey, self.view.borrow().facts.host.as_ref().and_then(|x| x.key.clone())),
+            // Not inside the call: what is borrowed there stays so until `copy` is done.
+            Action::CopyAddress => {
+                let text = self.view.borrow().facts.host.as_ref().and_then(|x| x.address.clone());
+                self.copy(h, Action::CopyAddress, text);
+            }
+            Action::CopyKey => {
+                let text = self.view.borrow().facts.host.as_ref().and_then(|x| x.key.clone());
+                self.copy(h, Action::CopyKey, text);
+            }
             Action::Close => ui_window::close(h),
             Action::Update(what) => super::update::choose(what),
             Action::Allow(on) => self.host(|x| {
@@ -372,8 +379,10 @@ impl Window {
 
     fn copy(&self, h: HWND, what: Action, text: Option<String>) {
         let Some(text) = text else { return };
+        // First: Windows may bring this window other messages meanwhile.
+        let copied = unsafe { copy_text(h, &text) };
         let mut v = self.view.borrow_mut();
-        if unsafe { copy_text(h, &text) } {
+        if copied {
             v.copied(what);
         } else {
             v.say("Another program is using the clipboard. Try again.".into(), true);
@@ -502,4 +511,65 @@ pub(super) unsafe fn copy_text(h: HWND, text: &str) -> bool {
     }
     let _ = CloseClipboard();
     ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The window behind `view`, with nothing to save and without this computer's part.
+    fn window(view: View) -> Window {
+        let saved = logic::validate(&view.draft).expect("the draft holds");
+        Window {
+            view: RefCell::new(view),
+            actions: RefCell::default(),
+            saved: RefCell::new(saved),
+            host: None,
+            owner: HWND::default(),
+            window: Cell::default(),
+            running: Running::default(),
+            config_path: None,
+            default_dir: String::new(),
+            restart: RefCell::default(),
+            dumped: Cell::new(0),
+        }
+    }
+
+    /// Whether it reaches beyond this window: another program, the settings of whoever runs this, or the
+    /// app around it. A new action has to be put on one side.
+    fn beyond(a: &Action) -> bool {
+        match a {
+            Action::Browse | Action::OpenConfig | Action::Licenses | Action::GetAddon => true,
+            Action::Unpair(_) | Action::Reset => true,
+            Action::Pairing(_) | Action::EndFiles(_) | Action::Update(_) => true,
+            Action::Save | Action::CopyViewerKey | Action::CopyAddress | Action::CopyKey | Action::CopyFirewall | Action::Close => false,
+            Action::Allow(_) | Action::ShowFiles(_) | Action::AllowPower(_) | Action::AllowPrivacy(_) | Action::Remove(_) => false,
+            Action::Anywhere(_) | Action::AnywhereOff | Action::AnywhereSeen => false,
+            Action::CheckFirewall | Action::RepairFirewall | Action::RepairNow | Action::AllowSecure | Action::RemoveSecure(_) => false,
+        }
+    }
+
+    /// What is still borrowed while an action borrows it again ends Glide, and only when somebody presses
+    /// that button. So all of them are pressed here.
+    #[test]
+    fn every_button_does_its_work() {
+        // A window that is gone can't open the clipboard: whoever runs this keeps theirs.
+        let gone = unsafe {
+            let h = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap();
+            DestroyWindow(h).unwrap();
+            h
+        };
+        let mut done = Vec::new();
+        for (view, asked) in crate::ui::settings::tests::every_press() {
+            let w = window(view);
+            for a in asked.into_iter().filter(|a| !beyond(a)) {
+                w.do_action(gone, a.clone());
+                assert!(w.view.try_borrow_mut().is_ok(), "{a:?} gave it back");
+                done.push(a);
+            }
+        }
+        for a in [Action::CopyAddress, Action::CopyKey, Action::CopyViewerKey, Action::Save] {
+            assert!(done.contains(&a), "{a:?} isn't among {done:?}");
+        }
+    }
 }

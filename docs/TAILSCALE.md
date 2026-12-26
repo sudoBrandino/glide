@@ -14,6 +14,7 @@ Glide runs the local Tailscale CLI (`tailscale status --json`) with a 2.5 s time
 |---|---|
 | **macOS** | `/Applications/Tailscale.app/Contents/MacOS/Tailscale`, `/usr/local/bin/tailscale`. The resolved file and every folder above it must be owned by root and writable by no one else (only `/Applications` itself may be admin-group writable); Glide runs the resolved path. |
 | **Windows** | `%ProgramFiles%\Tailscale\tailscale.exe`, `%ProgramW6432%\Tailscale\tailscale.exe` |
+| **Linux** | `/usr/bin/tailscale` (where the distributions' and Tailscale's own packages put it), `/usr/local/bin/tailscale` |
 
 `GLIDE_TAILSCALE_CLI`, Homebrew (`/opt/homebrew/bin`), `%LOCALAPPDATA%` and `PATH` are also searched, first the override, in debug builds and by the CLI listings you type (`--tailscale`, `--tailscale-status`, the host console's `tailscale`). They are not used by the apps in release builds: Glide on the Mac runs the CLI every minute with its screen-recording and input permissions, which a user-replaceable binary would inherit.
 

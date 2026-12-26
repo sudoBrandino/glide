@@ -1472,11 +1472,9 @@ fn run_ui(first: Activation) -> ExitCode {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        TRAY.with(|t| {
-            if let Some(t) = t.borrow_mut().take() {
-                t.remove();
-            }
-        });
+        if let Some(t) = TRAY.take() {
+            t.remove();
+        }
     }
     ExitCode::SUCCESS
 }
@@ -1813,11 +1811,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_UPDATE_LEAVE => {
             // Whatever window is open: its loop runs inside this one, so ending it takes the process.
             stop_agent(Duration::from_secs(5));
-            TRAY.with(|t| {
-                if let Some(t) = t.borrow_mut().take() {
-                    t.remove();
-                }
-            });
+            if let Some(t) = TRAY.take() {
+                t.remove();
+            }
             std::process::exit(0);
         }
         WM_REFRESH => {

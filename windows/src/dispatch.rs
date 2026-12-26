@@ -3,7 +3,22 @@
 use crate::app_args::{self, Role};
 use std::process::ExitCode;
 
+/// What Windows would ask about in a window of its own and wait for ("There is no disk in the drive", a
+/// started program with a missing library) is an error that the caller gets instead: nobody may be
+/// there to click it away, and while files are looked through it would come for every empty card reader.
+/// Programs started from this one take it over. A crash is reported as before.
+#[cfg(windows)]
+fn no_questions_from_windows() {
+    use windows::Win32::System::Diagnostics::Debug::{GetErrorMode, SetErrorMode, SEM_FAILCRITICALERRORS, THREAD_ERROR_MODE};
+    // SAFETY: no pointers, and no other thread runs yet.
+    unsafe {
+        SetErrorMode(THREAD_ERROR_MODE(GetErrorMode()) | SEM_FAILCRITICALERRORS);
+    }
+}
+
 pub fn main(argv: Vec<String>) -> ExitCode {
+    #[cfg(windows)]
+    no_questions_from_windows();
     let role = app_args::role(&argv);
     #[cfg(windows)]
     {
