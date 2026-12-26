@@ -513,7 +513,9 @@ has to be installed the old way once.
 **From 0.9 to 1.0 on a Mac: do it when you're at that Mac.** 1.0 is signed with another certificate, so macOS asks for
 both permissions once more, and until somebody allows them there, nobody can see or control it. `install.sh` says so,
 and asks first when you run it over SSH or from another computer. **Replacing the app by hand? Open Glide once before
-you restart:** macOS doesn't start the new app at login until it has run once.
+you restart:** macOS doesn't start the new app at login until it has run once. With the `.dmg`, macOS may
+say once, right after the new Glide opens, that Glide quit unexpectedly: that's Glide renewing its login entry. Click
+Ignore; Glide is running.
 
 **With the installer.** Run the installer again (`install.sh` or `install.ps1`, see [Quick install](#quick-install)), or
 `brew upgrade glide-host && glide-setup`. An update restarts Glide, which ends any session it
