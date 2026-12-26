@@ -1230,6 +1230,9 @@ impl Waiter for ThreadWaiter {
 }
 
 #[cfg(test)]
+pub(crate) mod fuzz;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::protocol::{FILE_CAPS_SEND, FILE_SEND_WINDOW};
