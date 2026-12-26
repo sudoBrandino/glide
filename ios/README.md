@@ -26,7 +26,7 @@ Xcode Cloud builds, signs and numbers what goes to TestFlight; no key or passwor
 maintainers. Such a build is started by hand and never by a pull request. Build only from the public `main`: the
 source of every build that somebody gets has to be public.
 
-The version is the one in `VERSION`, the build number is Xcode Cloud's. **Settings** in the app shows both.
+The version is the one in `VERSION`, without a suffix such as `-rc.1`, which Apple refuses. The build number is Xcode Cloud's. **Settings** in the app shows both.
 
 ## Test
 
