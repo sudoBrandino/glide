@@ -30,10 +30,22 @@ enum ControlAccess {
 
     /// Asks for it from the beginning, with the steps beside System Settings.
     static func request() {
-        // A grant made for an earlier build, or for chosen apps only, is in the way. Nothing is lost: it's missing.
-        for service in MacPermission.control.resets { Instance.run("/usr/bin/tccutil", ["reset", service, Instance.bundleID]) }
+        // Nothing is lost: it's missing.
+        if MacPermission.control.clearsFirst { for service in MacPermission.control.resets { Instance.run("/usr/bin/tccutil", ["reset", service, Instance.bundleID]) } }
         _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
         SetupModel.openPrivacy("Privacy_Accessibility")
         PermissionDragHelper.shared.show(MacPermission.control, again: request) { now }
+    }
+}
+
+/// The permission to show the screen (`MacPermission.screen`).
+enum ScreenAccess {
+    /// Opens the list, with the steps beside it. It never clears what is there: that would take Glide off the list
+    /// (`MacPermission.clearsFirst`), and leave nothing to switch on.
+    static func request(granted: @escaping () -> Bool) {
+        if !CGRequestScreenCaptureAccess() {
+            SetupModel.openPrivacy(MacPermission.screen.pane)
+            PermissionDragHelper.shared.show(MacPermission.screen) { granted() ? .all : .missing }
+        }
     }
 }
