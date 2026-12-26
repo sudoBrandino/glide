@@ -606,17 +606,17 @@ enum Instance {
             }
             // Signed ad hoc and not notarized: Gatekeeper would block the copy while it's quarantined.
             run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", stage.path])
-            var stopped: [ScriptAgent] = []
+            // A login item or LaunchAgent restarts the host it runs (KeepAlive): stop those first, so
+            // nothing runs the old copy while it's replaced. Also when no other host answered: up to
+            // 1.0.0-rc.1 one could run without its control socket.
+            let stopped = agents.filter(notMine).filter { bootout($0) }
+            // The login item of the app that is replaced. launchd is asked, not macOS's record: that
+            // one says "not found" to a copy on a .dmg.
+            if launchdLabel != bundleID, isLoaded(bundleID) {
+                run("/bin/launchctl", ["bootout", "gui/\(getuid())/\(bundleID)"])
+                log("install: stopped the login item's job")
+            }
             if stopRunning {
-                // A login item or LaunchAgent restarts the host it runs (KeepAlive): stop those
-                // first, so nothing runs the old copy while it's replaced.
-                stopped = agents.filter(notMine).filter { bootout($0) }
-                // The login item of the app that is replaced. launchd is asked, not macOS's record: that
-                // one says "not found" to a copy on a .dmg.
-                if isLoaded(bundleID) {
-                    run("/bin/launchctl", ["bootout", "gui/\(getuid())/\(bundleID)"])
-                    log("install: stopped the login item's job")
-                }
                 stopLegacyLoginItems()
                 if !stopOtherHost() {
                     // Still running: leave it be, and its LaunchAgents as they were.
@@ -624,8 +624,6 @@ enum Instance {
                     try? fm.removeItem(at: stage)
                     return "The running Glide didn't quit. Quit it from its menu, then try again."
                 }
-            } else {
-                stopped = agents.filter(notMine).filter { bootout($0) }
             }
             let existed = ConfigFile.entryExists(dest)
             // One atomic step: the new copy takes the destination's place and the old app ends up at
