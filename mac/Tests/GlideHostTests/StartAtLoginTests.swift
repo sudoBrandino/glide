@@ -1,3 +1,4 @@
+import Foundation
 import GlideCore
 import Testing
 
@@ -47,5 +48,64 @@ import Testing
             == "turned off in System Settings, or not allowed there yet (the organization's LaunchAgent)")
         // `item` counts this one as on: the plist is there. The log says that macOS didn't answer.
         #expect(StartAtLogin.summary(systemAgent: nil, scriptAgent: .unknown, own: .off) == "unknown, macOS doesn't say (the install script's LaunchAgent)")
+    }
+
+    // MARK: After an update
+
+    private typealias S = StartAtLogin
+
+    /// What `launchctl print` says, as seen in a virtual Mac (27.3.1): the parts that count.
+    @Test func theJobIsReadFromLaunchd() {
+        let head = "gui/501/dev.brandino.glide.host = {\n\tactive count = 1\n\tpath = (submitted by smd.91)\n"
+        #expect(S.job(nil) == .none)
+        #expect(S.job(head + "\tstate = running\n\tpid = 812\n\tlast exit code = (never exited)\n}") == .running)
+        #expect(S.job(head + "\tstate = spawn scheduled\n\tjob state = spawn failed\n\tlast exit code = 78: EX_CONFIG\n\tproperties = needs LWCR update | has LWCR\n}") == .refused)
+        #expect(S.job(head + "\tstate = spawn scheduled\n\tlast exit code = 78: EX_CONFIG\n}") == .refused)
+        #expect(S.job(head + "\tstate = spawn scheduled\n\tlast exit code = 0\n}") == .waiting)
+        // It runs again after a refused start: what counts is now.
+        #expect(S.job(head + "\tstate = running\n\tlast exit code = 78: EX_CONFIG\n}") == .running)
+    }
+
+    @Test func theAppsOwnItemIsRegisteredAgainUnlessLaunchdRunsIt() {
+        for older in [true, false] {
+            #expect(S.renewal(item: .on, byLaunchd: false, job: .none, agentIsOlder: older) == .register)
+            #expect(S.renewal(item: .on, byLaunchd: false, job: .refused, agentIsOlder: older) == .register)
+            #expect(S.renewal(item: .on, byLaunchd: false, job: .running, agentIsOlder: older) == .nothing)
+            #expect(S.renewal(item: .on, byLaunchd: true, job: .running, agentIsOlder: older) == .nothing)
+        }
+    }
+
+    @Test func aLaunchAgentIsWrittenAgainOncePerBuild() {
+        #expect(S.renewal(item: .onViaScript, byLaunchd: true, job: .running, agentIsOlder: true) == .rewrite)
+        #expect(S.renewal(item: .onViaScript, byLaunchd: true, job: .running, agentIsOlder: false) == .nothing)
+        #expect(S.renewal(item: .onViaScript, byLaunchd: false, job: .none, agentIsOlder: true) == .rewriteAndStart)
+        #expect(S.renewal(item: .onViaScript, byLaunchd: false, job: .refused, agentIsOlder: false) == .rewriteAndStart)
+        // Quit and opened by hand, the same build.
+        #expect(S.renewal(item: .onViaScript, byLaunchd: false, job: .none, agentIsOlder: false) == .nothing)
+        // Turned off by an installer of 0.5.0 to 0.9.6: another build brings it back, the same one doesn't.
+        #expect(S.renewal(item: .notStarting, byLaunchd: false, job: .none, agentIsOlder: true) == .rewriteAndStart)
+        #expect(S.renewal(item: .notStarting, byLaunchd: false, job: .refused, agentIsOlder: false) == .nothing)
+    }
+
+    @Test func whatAPersonOrAnOrganizationDecidedStays() {
+        for item in [S.Item.needsApproval, .managed, .off] {
+            for byLaunchd in [true, false] { for job in [S.Job.none, .running, .refused, .waiting] { for older in [true, false] {
+                #expect(S.renewal(item: item, byLaunchd: byLaunchd, job: job, agentIsOlder: older) == .nothing)
+            } } }
+        }
+    }
+
+    @Test func theAgentIsTheInstallScripts() throws {
+        let p = "/Applications/Glide.app/Contents/MacOS/Glide"
+        let data = try PropertyListSerialization.data(fromPropertyList: S.agent(label: "dev.brandino.glide.host", program: p, log: "/tmp/x.log"), format: .xml, options: 0)
+        let a = try #require(try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        // The keys in install.sh's own text.
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let script = try String(contentsOf: root.appendingPathComponent("install.sh"), encoding: .utf8)
+        let from = try #require(script.range(of: "cat > \"$new_plist\" <<PLIST")), to = try #require(script.range(of: "</plist>", range: from.upperBound..<script.endIndex))
+        for key in a.keys { #expect(script[from.upperBound..<to.lowerBound].contains("<key>\(key)</key>"), "\(key)") }
+        #expect(script[from.upperBound..<to.lowerBound].components(separatedBy: "\n  <key>").count - 1 == a.count)
+        #expect(a["ProgramArguments"] as? [String] == [p])
+        #expect((a["KeepAlive"] as? [String: Any])?["PathState"] as? [String: Bool] == [p: true])
     }
 }

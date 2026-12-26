@@ -361,19 +361,21 @@ enum Instance {
         return HostInstance.launchctlPath(r.output)
     }
 
-    /// The login item is on, yet this copy was opened by hand and no other host runs: launchd
-    /// didn't start it. Usually that's after an update: when it registers, macOS records a launch
-    /// requirement tied to that exact build (for apps not signed by an Apple developer team), and
-    /// refuses a newer build with EX_CONFIG until it registers again. Registering again starts it,
-    /// and it takes over from this copy (handoff). Call once this host's control socket is up.
-    /// Not when the install script's LaunchAgent starts the host (registering would add a second
-    /// job under the same label), and not from a copy outside Applications (the login item would
-    /// then point at a download or a translocated copy).
-    /// False when macOS refused it: the login item is off then.
-    static func reviveLoginItemIfNeeded() -> Bool {
+    /// What launchd has under this app's label.
+    static var loginJob: StartAtLogin.Job {
+        let r = run("/bin/launchctl", ["print", "gui/\(getuid())/\(bundleID)"])
+        return StartAtLogin.job(r.status == 0 ? r.output : nil)
+    }
+
+    /// Registers the app's own login item again (StartAtLogin.renewal says when): launchd starts it at
+    /// once, and it takes over from this copy (handoff). Call once this host's control socket is up.
+    /// Not when a LaunchAgent starts the host (registering would add a second job under the same
+    /// label), and not from a copy outside Applications (the login item would then point at a download
+    /// or a translocated copy). False when macOS refused it: the login item is off then.
+    static func registerLoginItemAgain() -> Bool {
         guard launchdLabel == nil, isAppBundle, isInApplications, !isTranslocated, !hasSystemAgent, !hasScriptAgent,
               loginService.status == .enabled else { return true }
-        log("login item: on, but not running; registering it again (it starts and takes over from this copy)")
+        log("login item: on, but launchd doesn't run it; registering it again (it starts and takes over from this copy)")
         do {
             try loginService.unregister()
             try loginService.register()
@@ -382,6 +384,67 @@ enum Instance {
             log("login item: re-registering failed: \(error.localizedDescription)")
             return loginService.status != .notRegistered && loginService.status != .notFound
         }
+    }
+
+    /// The LaunchAgent under this app's label, if it starts this app.
+    private static var ownScriptAgent: ScriptAgent? {
+        scriptAgents().first { a in
+            HostInstance.samePath(a.url.path, scriptAgentURL.path) && a.label == bundleID
+                && a.program.map { GlideAppBundle.startsApp(program: $0, app: bundlePath) } == true
+        }
+    }
+
+    /// The LaunchAgent's file was last written before this app's program was put in its place.
+    static var scriptAgentIsOlder: Bool {
+        func changed(_ path: String) -> Double? {
+            var s = stat()
+            return stat(path, &s) == 0 ? Double(s.st_ctimespec.tv_sec) + Double(s.st_ctimespec.tv_nsec) / 1e9 : nil
+        }
+        guard let a = ownScriptAgent, let program = Bundle.main.executablePath,
+              let file = changed(a.url.path), let app = changed(program) else { return false }
+        return file < app
+    }
+
+    /// Writes the LaunchAgent's file again, as it is: macOS then looks at the program it starts. With
+    /// `start`, launchd starts Glide from it, and that takes over from this copy.
+    static func renewScriptAgent(start: Bool) {
+        guard let a = ownScriptAgent else { return }
+        do { try Data(contentsOf: a.url).write(to: a.url, options: .atomic) } catch {
+            log("login item: couldn't write \(a.url.path) again: \(error.localizedDescription)")
+            return
+        }
+        log("login item: another build of Glide; wrote \(a.url.path) again, so macOS starts this one at login")
+        if start { load(a) }
+    }
+
+    /// Loads the LaunchAgent anew. launchd can refuse for a moment after a bootout.
+    private static func load(_ a: ScriptAgent) {
+        if isLoaded(a.label) { _ = bootout(a) }
+        for i in 1...5 {
+            if bootstrap(a) { return }
+            if i < 5 { Thread.sleep(forTimeInterval: Double(i)) }
+        }
+    }
+
+    /// The way back when macOS doesn't start the app's own login item: the LaunchAgent install.sh
+    /// would write, in its place. True once launchd has it.
+    static func replaceLoginItemWithAgent() -> Bool {
+        guard launchdLabel == nil, isAppBundle, isInApplications, !isTranslocated, !hasSystemAgent, !hasScriptAgent,
+              loginService.status != .requiresApproval, let program = Bundle.main.executablePath else { return false }
+        // First: macOS would go on starting the app's own item, and later this call could turn the agent off.
+        try? unregisterAppLoginItem()
+        let out = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/glide-host.log").path
+        do {
+            let data = try PropertyListSerialization.data(fromPropertyList: StartAtLogin.agent(label: bundleID, program: program, log: out), format: .xml, options: 0)
+            try FileManager.default.createDirectory(at: scriptAgentURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: scriptAgentURL, options: .atomic)
+        } catch {
+            log("login item: couldn't write \(scriptAgentURL.path): \(error.localizedDescription)")
+            return false
+        }
+        log("login item: macOS doesn't start it; \(scriptAgentURL.path) starts Glide at login instead")
+        if let a = ownScriptAgent { load(a) }
+        return true
     }
 
     /// install.sh's LaunchAgent still starts `Glide Host.app`, which is gone: an upgrade that

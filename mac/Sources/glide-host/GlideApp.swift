@@ -74,13 +74,14 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         if hosting.keepsAppRunning {
             // Each ad-hoc-signed build needs new grants; without them hosting is useless.
             if hosting.isOn, ControlAccess.settled() != .all || Hosting.permissionsMissing { showSettings(tab: .thisComputer) }
-            // The switch is on: Glide starts at login. After an update the login item may be
-            // registered but refused by launchd, or point at the app's old name (Instance.swift;
-            // ensureLoginItem registers it again then).
-            if Instance.launchdLabel == nil {
-                DispatchQueue.main.async {
+            // The switch is on: Glide starts at login. After an update macOS may still have the entry
+            // of the Glide before, or one that points at the app's old name.
+            DispatchQueue.main.async {
+                if Instance.launchdLabel == nil {
                     Instance.retargetStaleScriptAgent()
                     if let p = hosting.ensureLoginItem() { log("login item: \(p)") }
+                } else {
+                    hosting.renewLoginItem()
                 }
             }
             hosting.watchStartAtLogin()

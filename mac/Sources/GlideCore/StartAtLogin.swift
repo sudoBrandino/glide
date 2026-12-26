@@ -71,6 +71,75 @@ public enum StartAtLogin {
         allowed && refused && item == .off && !inUse
     }
 
+    // MARK: After an update
+
+    // macOS stores with each entry which program it may start: up to 0.9 exactly the build that was
+    // there, from 1.0 on every Glide of the same Apple developer team. A program that doesn't fit is
+    // killed as it starts ("Launch Constraint Violation"), at the next login too, while the entry still
+    // says "enabled". So whether Glide starts is read from launchd, never from the entry.
+    //
+    // - A LaunchAgent: macOS reads it again, with the new program, when its file is written again.
+    // - The app's own item: registering takes the old entry as it was. Only the start that fails makes
+    //   macOS store the new program, and registering once more after that brings it into launchd. So
+    //   the first update from 0.9 can need it twice (measured on macOS 27.3.1).
+
+    /// What launchd has under Glide's label.
+    public enum Job: Equatable, Sendable {
+        case none
+        case running
+        /// macOS didn't let it start.
+        case refused
+        /// Loaded, and neither: it's about to start, say.
+        case waiting
+    }
+
+    /// `print`: what `launchctl print` said; nil when there is no such job.
+    public static func job(_ print: String?) -> Job {
+        guard let print else { return .none }
+        let lines = Set(print.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) })
+        if lines.contains("state = running") { return .running }
+        // 78, EX_CONFIG: launchd couldn't start the program.
+        let refused = lines.contains("job state = spawn failed") || lines.contains { $0.hasPrefix("last exit code = 78") }
+        return refused ? .refused : .waiting
+    }
+
+    public enum Renewal: Equatable, Sendable {
+        case nothing
+        /// Write the LaunchAgent's file again.
+        case rewrite
+        /// The same, and let launchd start Glide from it.
+        case rewriteAndStart
+        /// Turn the app's own item off and on.
+        case register
+    }
+
+    /// What this Glide has to do so that macOS starts it at the next login.
+    /// `byLaunchd`: launchd started this copy. `agentIsOlder`: the LaunchAgent's file is older than the
+    /// program, so macOS hasn't looked at this program yet.
+    public static func renewal(item: Item, byLaunchd: Bool, job: Job, agentIsOlder: Bool) -> Renewal {
+        switch item {
+        // Turned off in System Settings stays off; the organization's LaunchAgent belongs to its installer.
+        case .needsApproval, .managed, .off: return .nothing
+        case .on:
+            // launchd started this very program: it fits.
+            return !byLaunchd && (job == .none || job == .refused) ? .register : .nothing
+        case .onViaScript, .notStarting:
+            if byLaunchd || job == .running || job == .waiting { return agentIsOlder ? .rewrite : .nothing }
+            return agentIsOlder || (item == .onViaScript && job == .refused) ? .rewriteAndStart : .nothing
+        }
+    }
+
+    /// Seconds until Glide looks whether launchd could start it, after each time it registered its own
+    /// item. When even the last one was refused, it writes a LaunchAgent instead.
+    public static let looksAfter: [Double] = [5, 15, 60]
+
+    /// The LaunchAgent install.sh writes (install_files there).
+    public static func agent(label: String, program: String, log: String) -> [String: Any] {
+        ["Label": label, "ProgramArguments": [program], "RunAtLoad": true, "KeepAlive": ["PathState": [program: true]],
+         "ThrottleInterval": 5, "ProcessType": "Interactive", "LimitLoadToSessionType": "Aqua",
+         "StandardOutPath": log, "StandardErrorPath": log]
+    }
+
     /// What macOS says, for the log: people who can't reach their Mac after a restart send that.
     /// The parameters are those of `item`.
     public static func summary(systemAgent: Record?, scriptAgent: Record?, own: Record) -> String {

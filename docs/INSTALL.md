@@ -526,7 +526,9 @@ as a file); add `--force` (Mac) or `-Force` (PC) to update anyway and end the se
    point the agent's two `…/Contents/MacOS/glide-host` paths at `Glide.app/Contents/MacOS/Glide`,
    which `install.sh` does for you), and load the agent again:
    `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.brandino.glide.host.plist`
-   (or log out and back in). Coming from 0.4.x or earlier, the agent was
+   (or open Glide). **Open Glide once after updating, before you restart**, also when you dragged it in from the
+   `.dmg`: 1.0 is signed with another certificate than 0.9, and macOS may refuse to start it at login until it has
+   run once. Then nobody could reach this Mac. Coming from 0.4.x or earlier, the agent was
    `io.github.sudobrandino.glide.host.plist`: `install.sh` moves it to the new label for you.
 2. A release signed ad hoc counts as a new app for macOS, which may ignore the old permissions
    (Developer ID and "Glide Release Signing" builds keep them). If capture or input stops working, remove *Glide* from **Screen
@@ -604,7 +606,7 @@ host rotates it at 10 MiB and keeps the previous one as `glide-host.log.1`); on 
 | Symptom | What to do |
 |---|---|
 | macOS says *Glide* "is damaged" or "can't be opened" | The quarantine flag is still set: `xattr -dr com.apple.quarantine ~/Applications/Glide.app` ([2.1](#21-unzip-and-clear-the-quarantine-flag)) |
-| Glide isn't running after a restart | An installer of 0.5.0 to 0.9.6 may have turned off its entry in macOS's login items. Open Glide, then install a newer version with the current `install.sh`; with Homebrew, `brew upgrade` to 0.9.7 or later and then run `glide-setup`. If Glide is turned off in System Settings → General → Login Items, turn it on there |
+| Glide isn't running after a restart | Open Glide. If you had replaced the app by hand and restarted before opening it, that was the reason ([Update](#5-update)). An installer of 0.5.0 to 0.9.6 may have turned off its entry in macOS's login items: then install a newer version with the current `install.sh`; with Homebrew, `brew upgrade` to 0.9.7 or later and then run `glide-setup`. If Glide is turned off in System Settings → General → Login Items, turn it on there |
 | No menu-bar icon | Check that the agent is loaded: `launchctl print gui/$(id -u)/dev.brandino.glide.host`. Read the log for errors |
 | Black screen, or "Screen recording NOT granted" in the log | Grant Screen Recording ([2.3](#23-grant-screen-recording-and-accessibility)), then **Restart Glide**. After an update, remove and re-add the grant |
 | The picture works but the mouse and keyboard don't | Grant Accessibility to *Glide* ([2.3](#23-grant-screen-recording-and-accessibility)) |

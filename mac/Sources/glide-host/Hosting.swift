@@ -128,22 +128,16 @@ final class Hosting {
     func ensureLoginItem() -> String? {
         guard !testMode, !viewerOnly, Instance.isAppBundle else { return nil }
         switch Instance.loginItem {
-        case .on:
-            // Registered, yet launchd doesn't run it (this copy was opened by hand): after an update
-            // the registration can be refused, or belong to the replaced Glide Host.app (same bundle
-            // id and plist name). Registering again makes it this app's (Instance.swift).
-            if Instance.launchdLabel == nil, !Instance.isLoaded(Instance.bundleID), !Instance.reviveLoginItemIfNeeded() {
-                return loginItemWasRefused()
-            }
-            return nil
-        case .onViaScript, .managed: return nil
-        case .notStarting: return Self.notStartingText
+        case .on, .onViaScript, .notStarting: return renewLoginItem()
+        case .managed: return nil
         case .needsApproval:
             return "Allow Glide in System Settings → General → Login Items, so it starts when you log in."
         case .off:
             do {
                 try Instance.enableLoginItem()
                 loginItemRefused = false
+                // macOS may have had the entry from an earlier Glide, turned off.
+                if Instance.launchdLabel == nil { lookAtLoginItem(after: StartAtLogin.looksAfter[0]) }
                 return Instance.loginItem == .needsApproval ? "Allow Glide in System Settings → General → Login Items, so it starts when you log in." : nil
             } catch {
                 // The same answer every minute goes into the log once.
@@ -152,6 +146,58 @@ final class Hosting {
                 return loginItemWasRefused()
             }
         }
+    }
+
+    /// The entry is there. After an update it may still be for the Glide before, and macOS doesn't start
+    /// this one then: it is renewed (StartAtLogin.renewal). Every start of Glide asks for this, however
+    /// it was started. Returns a problem to show, or nil.
+    @discardableResult
+    func renewLoginItem() -> String? {
+        guard state.on, !testMode, !viewerOnly, Instance.isAppBundle, !Instance.installing.isSet else { return nil }
+        let item = Instance.loginItem, byLaunchd = Instance.launchdLabel != nil, job = Instance.loginJob
+        switch StartAtLogin.renewal(item: item, byLaunchd: byLaunchd, job: job, agentIsOlder: Instance.scriptAgentIsOlder) {
+        case .nothing: break
+        case .rewrite: Instance.renewScriptAgent(start: false)
+        case .rewriteAndStart: DispatchQueue.global().async { Instance.renewScriptAgent(start: true) }
+        case .register: if !Instance.registerLoginItemAgain() { return loginItemWasRefused() }
+        }
+        if item == .on, !byLaunchd, job != .running { lookAtLoginItem(after: StartAtLogin.looksAfter[0]) }
+        return item == .notStarting ? Self.notStartingText : nil
+    }
+
+    /// How often the app's own item was registered again and refused all the same.
+    private var loginItemKilled = 0
+    private var loginItemLook: DispatchWorkItem?
+
+    /// Did launchd start Glide? It then takes over from this copy, and this isn't reached.
+    private func lookAtLoginItem(after seconds: Double) {
+        loginItemLook?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            guard let self, self.state.on, Instance.loginItem == .on else { return }
+            switch Instance.loginJob {
+            case .running: self.loginItemKilled = 0; return
+            case .waiting: self.lookAtLoginItem(after: 60); return
+            case .none, .refused: break
+            }
+            guard !self.inUse else { self.lookAtLoginItem(after: 60); return }
+            self.loginItemKilled += 1
+            let looks = StartAtLogin.looksAfter
+            if self.loginItemKilled < looks.count {
+                if Instance.registerLoginItemAgain() { self.lookAtLoginItem(after: looks[self.loginItemKilled]) } else { _ = self.loginItemWasRefused() }
+            } else {
+                DispatchQueue.global().async { _ = Instance.replaceLoginItemWithAgent() }
+            }
+        }
+        loginItemLook = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: w)
+    }
+
+    /// Someone is connected, controls another computer from here, or is busy in Glide's windows: not the
+    /// moment for launchd's Glide to take over from this one.
+    private var inUse: Bool {
+        let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
+        return HostStatus.shared.snapshot.viewer != nil || Instance.viewerSessionsOpen.isSet
+            || Instance.installing.isSet || (NSApp.isActive && idle < 30)
     }
 
     static let refusedText = "Glide won't start when you log in yet: macOS still has an old entry for it. Glide tries again by itself; until then, open Glide after you log in."
@@ -170,11 +216,7 @@ final class Hosting {
         loginItemRetry?.cancel()
         let w = DispatchWorkItem { [weak self] in
             guard let self, self.state.on, self.loginItemRefused else { return }
-            // Someone is connected, controls another computer from here, or is busy in Glide's windows.
-            let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
-            let inUse = HostStatus.shared.snapshot.viewer != nil || Instance.viewerSessionsOpen.isSet
-                || Instance.installing.isSet || (NSApp.isActive && idle < 30)
-            if StartAtLogin.triesAgain(allowed: self.state.on, refused: self.loginItemRefused, item: Instance.loginItem, inUse: inUse) {
+            if StartAtLogin.triesAgain(allowed: self.state.on, refused: self.loginItemRefused, item: Instance.loginItem, inUse: self.inUse) {
                 self.ensureLoginItem()
                 self.checkStartAtLogin()
             } else if Instance.loginItem == .off {
