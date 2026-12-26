@@ -528,15 +528,15 @@ enum Instance {
     ///   app to the Trash, copy this one there and start it. A failed copy puts the old app back
     ///   and starts it again.
     /// The install script's LaunchAgents are only removed once the new version is in place; the
-    /// one that starts the installed copy under this app's label is kept (it now starts this
-    /// version at login).
+    /// one that starts the installed copy under this app's label is kept (the new version, opened
+    /// here, renews it, so that it starts this version at login).
     static func installAndRelaunch(to dest: URL, stopRunning: Bool, runningPath: String?) -> String {
         installing.set(true)
         defer { installing.set(false); HostShutdown.runDeferredSignal() }
         let plan = HostInstance.installPlan(destination: dest.path, bundlePath: bundlePath, otherHostRunning: stopRunning)
         log("install: \(bundlePath) → \(dest.path) (\(plan))")
         let agents = scriptAgents()
-        var keep = agents.filter { HostInstance.keepsAgent(label: $0.label, program: $0.program, bundleID: bundleID, installedApp: dest.path) }
+        let keep = agents.filter { HostInstance.keepsAgent(label: $0.label, program: $0.program, bundleID: bundleID, installedApp: dest.path) }
         // The running copy is `Glide Host.app` (an earlier release) and this one installs as
         // `Glide.app` next to it: the old app goes to the Trash once this one is in place, and
         // install.sh's LaunchAgent that started it starts Glide.app instead.
@@ -639,16 +639,19 @@ enum Instance {
             }
             if existed { trashReplaced(stage, name: dest.lastPathComponent) }
             removeAgents(stale.filter(notMine))
-            keep += retarget.compactMap { retargetAgent($0, to: dest) }
+            var written = retarget.compactMap { retargetAgent($0, to: dest) }
             // Stopped above (stopOtherHost): nothing runs from it any more.
             if stopRunning, let oldApp { trashLegacyApp(oldApp) }
-            if let legacy, let moved = migrateLegacyAgent(legacy, plist: legacyPlist) { keep.append(moved) }
+            if let legacy, let moved = migrateLegacyAgent(legacy, plist: legacyPlist) { written.append(moved) }
             // This process is the running host moving itself: run the exit steps (control socket
-            // removed, displays back) before the kept LaunchAgent starts the new copy, so its
+            // removed, displays back) before a LaunchAgent starts the new copy, so its
             // control socket isn't ours and it doesn't take over displays we still hold.
             if !stopRunning { HostShutdown.prepare(reason: "moved to \(dest.path)") }
-            // The kept LaunchAgent starts the installed copy, now this version (RunAtLoad).
-            let launchdStartsIt = !keep.filter { bootstrap($0) }.isEmpty
+            // A LaunchAgent written just now starts the installed copy, this version (RunAtLoad). One that
+            // was there already doesn't: the app's own login item may be the one in charge at login, and
+            // only a Glide opened by hand can find out and renew it (Hosting.renewLoginItem). That one
+            // then has launchd start it.
+            let launchdStartsIt = !written.filter { bootstrap($0) }.isEmpty
             if !stopRunning {
                 // This process is the running host: leave it to launchd, or open the copy once gone.
                 finishInstall(dest, launchdStartsIt ? .newRunning : .openNew, isHost: true,
