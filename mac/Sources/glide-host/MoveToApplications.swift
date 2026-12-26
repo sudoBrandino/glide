@@ -1,0 +1,114 @@
+import AppKit
+import GlideCore
+
+/// Glide opened from its disk image, or as a download that macOS runs from a place of its own: the first
+/// thing it does is offer to move to Applications (main.swift), before a window, the switch or a permission.
+/// A login item and permissions given to such a copy would point at an app that is gone once the image is.
+enum MoveToApplications {
+    static let isNeeded = Instance.isAppBundle && Instance.launchdLabel == nil
+        && (Instance.isTranslocated || (!Instance.isInApplications && onReadOnlyVolume(Instance.bundlePath)))
+
+    /// Why this copy can't be controlled, or nil. Settings asks to move instead (`toBeControlled`).
+    static var refusal: String? {
+        isNeeded ? "Glide must be in Applications before this Mac can be controlled. Quit Glide, open it again and choose Move to Applications." : nil
+    }
+
+    static func onReadOnlyVolume(_ path: String) -> Bool {
+        var s = statfs()
+        return statfs(path, &s) == 0 && s.f_flags & UInt32(MNT_RDONLY) != 0
+    }
+
+    /// At the start, on the main thread, before anything of Glide runs. Doesn't return when the one in
+    /// Applications takes over; does when the user would rather go on from here.
+    static func offer() {
+        NSApp.setActivationPolicy(.regular)
+        var over = false
+        guard ask(done: { problem in
+            let a = NSAlert()
+            a.messageText = "Glide couldn't be moved"
+            a.informativeText = "\(problem)\n\nYou can also drag Glide to Applications in the Finder."
+            a.runModal()
+            over = true
+        }) else { return log("move: not now") }
+        // The app's own loop doesn't run yet; moving needs this thread for the exit steps.
+        while !over { RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1)) }
+    }
+
+    /// The user switched on "Allow this computer to be controlled" in a copy that can't be. Moving takes the
+    /// switch along: Glide in Applications starts with it on.
+    static func toBeControlled(failed: @escaping (String) -> Void) { ask(toBeControlled: true, done: failed) }
+
+    /// False when the user would rather not. `done` gets the problem when moving failed; otherwise the
+    /// Glide in Applications takes over from this one.
+    @discardableResult
+    private static func ask(toBeControlled: Bool = false, done: @escaping (String) -> Void) -> Bool {
+        let old = installed()
+        let choice = HostInstance.moveOffer(version: GlideVersion.display, installed: old.map { version(at: $0) ?? "?" },
+                                            opensInPlace: old.map { HostInstance.opensInPlace(quarantine: quarantine(at: $0)) } ?? false)
+        let a = NSAlert()
+        var text = toBeControlled ? "This Mac can only be controlled by a Glide that stays on it: macOS gives its permissions to the app at its place. After the move it is switched on." : ""
+        switch choice {
+        case .openInstalled:
+            if !toBeControlled { openInstalled(old) }
+            a.messageText = "Open the Glide in Applications?"
+            a.addButton(withTitle: "Open")
+        case .move:
+            a.messageText = "Move Glide to Applications?"
+            if !toBeControlled { text = "Glide isn't installed yet. In Applications it stays on this Mac, can start when you log in, and keeps the permissions you give it." }
+            a.addButton(withTitle: "Move to Applications")
+        case let .replace(v):
+            a.messageText = "Replace the Glide in Applications?"
+            text += (text.isEmpty ? "" : " ") + "There is Glide \(v). This is \(GlideVersion.display). Your settings and paired devices stay."
+            a.addButton(withTitle: "Replace")
+        }
+        if let ends = Instance.live.replacingEnds { text += " \(ends)" }
+        a.informativeText = text
+        a.addButton(withTitle: "Not Now")
+        NSApp.activate(ignoringOtherApps: true)
+        guard a.runModal() == .alertFirstButtonReturn else { return false }
+        if toBeControlled {
+            do { try HostConfig.update { $0.allowControl = true } } catch {
+                done(HostConfig.notSavedText(error, what: "the setting"))
+                return true
+            }
+        }
+        if choice == .openInstalled { openInstalled(old) }
+        let dest = Instance.installDestination(existing: old?.path)
+        DispatchQueue.global().async {
+            let problem = Instance.installAndRelaunch(to: dest, stopRunning: false, runningPath: nil)  // returns only on failure
+            DispatchQueue.main.async {
+                if toBeControlled { try? HostConfig.update { $0.allowControl = false } }
+                done(problem)
+            }
+        }
+        return true
+    }
+
+    private static func openInstalled(_ app: URL?) -> Never {
+        log("move: this version is in Applications already; opening \(app?.path ?? "it")")
+        HostShutdown.prepare(reason: "opening the one in Applications")
+        if let app { Instance.openOnceGone(app) }
+        exit(0)
+    }
+
+    /// Glide in a folder where it can be replaced: Applications, or the one in the user's home.
+    private static func installed() -> URL? {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return [URL(fileURLWithPath: "/Applications"), home.appendingPathComponent("Applications")]
+            .filter { FileManager.default.isWritableFile(atPath: $0.path) }
+            .map { $0.appendingPathComponent(GlideAppBundle.fileName) }
+            .first { Instance.bundleID(at: $0) == Instance.bundleID }
+    }
+
+    private static func version(at app: URL) -> String? {
+        let info = NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist")) as? [String: Any]
+        guard let v = info?["CFBundleShortVersionString"] as? String else { return nil }
+        return (info?["GlideCommit"] as? String).flatMap { $0.isEmpty ? nil : "\(v) (\($0))" } ?? v
+    }
+
+    private static func quarantine(at app: URL) -> String? {
+        var b = [UInt8](repeating: 0, count: 256)
+        let n = getxattr(app.path, "com.apple.quarantine", &b, b.count, 0, 0)
+        return n > 0 ? String(decoding: b[..<n], as: UTF8.self) : nil
+    }
+}

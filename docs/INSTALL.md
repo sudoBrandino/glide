@@ -85,7 +85,8 @@ window lists your computers.
 **Mac**
 
 1. Download `Glide-<version>-macos-universal.dmg`, open it and drag **Glide** to
-   **Applications**.
+   **Applications**. Or double-click Glide there and choose **Move to Applications**: Glide installs itself, opens
+   again, and you can skip to step 3.
 2. Open Glide from Applications. A notarized release (see *Signed builds* above) just opens.
    Otherwise, the first time macOS says it can't check it: open **System Settings → Privacy &
    Security**, scroll down and click **Open Anyway**.

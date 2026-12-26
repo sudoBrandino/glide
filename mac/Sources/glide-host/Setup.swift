@@ -110,6 +110,14 @@ final class SetupModel: ObservableObject {
     // MARK: Actions
 
     func install() {
+        if installer != nil, let open = HostInstance.parseSessions(Instance.send("sessions") ?? ""), let ends = open.replacingEnds {
+            let a = NSAlert()
+            a.messageText = "Replace Glide now?"
+            a.informativeText = ends
+            a.addButton(withTitle: "Replace")
+            a.addButton(withTitle: "Cancel")
+            guard a.runModal() == .alertFirstButtonReturn else { return }
+        }
         let dest = Instance.installDestination(existing: installer?.path)
         let stop = installer != nil, running = installer?.path
         busy = stop && Instance.installsInPlace(existing: running) ? "Restarting Glide…" : "Installing…"

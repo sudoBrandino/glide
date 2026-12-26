@@ -293,22 +293,55 @@ build_pkg() {
   echo "wrote $pkg"
 }
 
-# The download most people use: open it, drag Glide to Applications, open it from there. Its
-# window lists the computers to control; Settings → This Computer lets this Mac be controlled.
+# Spotlight or a virus scanner may still look at an image that was just mounted.
+detach_image() {
+  local try
+  for try in 1 2 3 4 5; do
+    hdiutil detach -quiet "$1" && return 0
+    sleep "$try"
+  done
+  hdiutil detach -force "$1"
+}
+
+# The download most people use: open it, drag Glide to Applications (or double-click it and let it move
+# itself), open it from there. Its window lists the computers to control; Settings → This Computer lets
+# this Mac be controlled. tools/disk_image.py makes the window what it is, without a Finder.
 cmd_dmg() {
   [[ "$(uname)" == Darwin ]] || die "dmg needs macOS (hdiutil)"
-  local zip="" dmg="" stage=""
+  local zip="" dmg="" stage="" at="" look="$ROOT/mac/Resources/disk-image"
   for zip in "$OUT"/"$MAC_PREFIX"-*.zip; do
     [[ -e "$zip" ]] || die "no $MAC_PREFIX-*.zip in $OUT (run: tools/release.sh host)"
     dmg="${zip%.zip}.dmg"
     stage="$(mktemp -d)"
-    ditto -x -k "$zip" "$stage"
-    [[ -d "$stage/$MAC_APP" ]] || die "$zip holds no $MAC_APP"
-    ln -s /Applications "$stage/Applications"
+    at="$stage/mounted"
+    mkdir "$stage/files" "$at"
+    ditto -x -k "$zip" "$stage/files"
+    [[ -d "$stage/files/$MAC_APP" ]] || die "$zip holds no $MAC_APP"
+    ln -s /Applications "$stage/files/Applications"
+    cp "$ROOT/mac/Resources/AppIcon.icns" "$stage/files/.VolumeIcon.icns"
+    # One picture for sharp and for ordinary screens.
+    tiffutil -cathidpicheck "$look/background.png" "$look/background@2x.png" -out "$stage/files/.background.tiff"
     rm -f "$dmg"
-    hdiutil create -quiet -volname "Glide $VERSION" -srcfolder "$stage" -fs HFS+ -format UDZO -ov "$dmg"
-    rm -rf "$stage"
+    hdiutil create -quiet -volname Glide -srcfolder "$stage/files" -fs HFS+ -format UDRW "$stage/new.dmg"
+    hdiutil attach -quiet -readwrite -noverify -nobrowse -noautoopen -mountpoint "$at" "$stage/new.dmg"
+    # FinderInfo's bit for "has its own icon" (.VolumeIcon.icns).
+    if ! { "$ROOT/tools/disk_image.py" "$at" Glide \
+        && xattr -wx com.apple.FinderInfo 0000000000000000040000000000000000000000000000000000000000000000 "$at"; }; then
+      hdiutil detach -quiet -force "$at"
+      die "couldn't lay out $dmg"
+    fi
+    detach_image "$at"
+    hdiutil convert -quiet "$stage/new.dmg" -format UDZO -o "$dmg"
     hdiutil verify -quiet "$dmg"
+    # The app in the image is the one in the zip, to the byte and with nothing added to it.
+    hdiutil attach -quiet -readonly -noverify -nobrowse -noautoopen -mountpoint "$at" "$dmg"
+    if ! { diff -r "$stage/files/$MAC_APP" "$at/$MAC_APP" && codesign --verify --strict --deep "$at/$MAC_APP" \
+        && [[ -s "$at/.DS_Store" && -s "$at/.background.tiff" ]]; }; then
+      hdiutil detach -quiet -force "$at"
+      die "$dmg doesn't hold the app of $zip"
+    fi
+    detach_image "$at"
+    rm -rf "$stage"
     # With a Developer ID the DMG is signed too, so it can be notarized and stapled itself.
     if [[ "$GLIDE_SIGN_ID" == "Developer ID Application:"* ]]; then
       local id="$GLIDE_SIGN_ID" kc=()
