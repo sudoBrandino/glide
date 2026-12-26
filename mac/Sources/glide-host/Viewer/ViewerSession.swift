@@ -741,7 +741,10 @@ final class ViewerSession: NSObject, KeySink {
         case .stopped: typingStopped()
         }
         if !typing.isOn { typingTimer?.invalidate(); typingTimer = nil }
+        if typing.isOverWithGaps() { textIsMissing() }
     }
+
+    private func textIsMissing() { toast.show(ClipboardTyping.missing, seconds: 8) }
 
     private func typingStopped() {
         send(.releaseAll)
@@ -1938,6 +1941,9 @@ final class ViewerSession: NSObject, KeySink {
             pcInput.caps = c
             syncLocks()
             renderControls()
+        case .textMissing:
+            guard phase == .streaming else { return }
+            if typing.missed() { textIsMissing() }
         case let .pad(m):
             guard phase == .streaming else { return }
             pads.host(m)

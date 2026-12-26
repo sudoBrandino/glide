@@ -38,6 +38,8 @@ pub(crate) enum Event {
     Cursor,
     /// The host's InputCaps arrived (§3.6).
     InputCaps,
+    /// Not all of a typed text was seen on the host (§3.6): `typing::Typing::missed`.
+    TextMissing,
     /// The host said what it is (§3.8, `Shared::host_type`).
     HostType,
     /// The host shows another screen, or its desktop again (§3.7, `Shared::host_screen`). Also right
@@ -2066,6 +2068,10 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
                 shared.input_caps.store(flags, Ordering::Relaxed);
                 platform.post(Event::InputCaps);
             }
+            NetEvent::Msg(HostMsg::TextMissing) => {
+                crate::viewer_log!("the host didn't see all of a typed text arrive");
+                platform.post(Event::TextMissing);
+            }
             NetEvent::Msg(HostMsg::PowerCaps(c)) => {
                 crate::viewer_log!("power: actions {:#x}, privacy {:#x}, {} network card(s)", c.actions, c.privacy, c.cards.len());
                 // Glide Cloud's computers aren't in this network, and nothing is kept about them.
@@ -2426,6 +2432,7 @@ mod tests {
                 Event::Disconnected => "disconnected",
                 Event::Cursor => "cursor",
                 Event::InputCaps => "input caps",
+                Event::TextMissing => "text missing",
                 Event::HostType => "host type",
                 Event::HostScreen => "host screen",
                 Event::Displays => "displays",

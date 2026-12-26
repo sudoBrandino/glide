@@ -1020,6 +1020,8 @@ public enum HostMessage {
     case displayChanged(id: UInt32, reason: UInt8, requested: UInt32)
     /// §3.6, only to viewers with caps bit 12, after ServerHello.
     case inputCaps(InputCaps)
+    /// §3.6: not all of the viewer's typed text was seen where it went.
+    case textMissing
     /// §3.7, only to viewers with caps bit 21: what the host's screen shows.
     case hostState(HostScreenState)
     /// §3.8, to every viewer: the first message after ServerHello.
@@ -1128,6 +1130,7 @@ public enum HostMessage {
             var w = ByteWriter(capacity: 10); w.u8(0x07); w.u32(id); w.u8(reason); w.u32(requested); return w.data
         case let .inputCaps(c):
             var w = ByteWriter(capacity: 5); w.u8(0x44); w.u32(c.rawValue); return w.data
+        case .textMissing: return Data([0x45])
         case let .hostState(s):
             var w = ByteWriter(capacity: 3); w.u8(0x46); w.u8(s.screen.rawValue); w.u8(s.access.rawValue); return w.data
         case let .hostType(t):
@@ -1193,6 +1196,7 @@ public enum HostMessage {
             return .displayList(streamed: streamed, selected: selected, displays: try (0..<n).map { _ in try DisplayDescriptor.read(&r) })
         case 0x07: return .displayChanged(id: try r.u32(), reason: try r.u8(), requested: try r.u32())
         case 0x44: return .inputCaps(InputCaps(rawValue: try r.u32()))
+        case 0x45: return .textMissing
         case 0x46: return .hostState(HostScreenState(screen: HostScreen(rawValue: try r.u8()) ?? .protected, access: HostScreenAccess(rawValue: try r.u8())))
         case 0x47: return .hostType(HostType(rawValue: try r.u8()) ?? .unknown)
         case AwayServer.messageType: return .awayServer(try AwayServer.read(&r))

@@ -28,7 +28,7 @@ use super::saver;
 use crate::host::log;
 use crate::host::session::{Hold, InputSink, OutputInfo, VIEWER_SILENT};
 use crate::host::stream::InputEvent;
-use crate::host::typist::{Keys, Typist};
+use crate::host::typist::{Field, Handed, Keys, Typist};
 use crate::protocol::{
     INPUT_CAPS_CONSUMER, INPUT_CAPS_LOCKS, INPUT_CAPS_PEN, INPUT_CAPS_RELATIVE, INPUT_CAPS_SCROLL, INPUT_CAPS_TEXT, INPUT_CAPS_TOUCH, LOCK_CAPS, LOCK_NUM, MOUSE_BACK, MOUSE_FORWARD, MOUSE_LEFT, MOUSE_MIDDLE,
     MOUSE_RIGHT,
@@ -37,12 +37,12 @@ use crate::win::pipe::{current_integrity, process_integrity};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
-use windows::Win32::UI::Controls::EM_GETSEL;
+use windows::Win32::Foundation::{GetLastError, ERROR_ACCESS_DENIED, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::UI::Controls::{EM_GETLINECOUNT, EM_GETSEL};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowThreadProcessId, SendMessageTimeoutW, SetCursorPos, WindowFromPoint, GUITHREADINFO,
-    SMTO_NORMAL, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_GETTEXTLENGTH, WM_NULL, XBUTTON1, XBUTTON2,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GetWindowLongW, GetWindowThreadProcessId, SendMessageTimeoutW, SetCursorPos, WindowFromPoint, ES_MULTILINE, ES_PASSWORD, GUITHREADINFO,
+    GWL_STYLE, SMTO_NORMAL, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_CHAR, WM_GETTEXTLENGTH, WM_NULL, XBUTTON1, XBUTTON2,
 };
 
 pub struct Injector {
@@ -292,27 +292,14 @@ fn unit_input(unit: u16, down: bool) -> INPUT {
     INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } }
 }
 
-/// Types with SendInput.
+/// Belong to a text (HID usages). The typing knows when a field has got to them.
+const RETURN: u16 = 0x28;
+const TAB: u16 = 0x2B;
+
+/// Types on this PC.
 struct TypedKeys {
     /// Windows didn't take it.
     refused: Arc<AtomicBool>,
-    /// The text field that got the last unit, and where its caret was before.
-    field: Option<(HWND, (isize, isize))>,
-    pressed: Instant,
-    /// The caret of the field doesn't move, whatever is typed (it takes no letters, or is full).
-    still: bool,
-}
-
-// SAFETY: a window's handle, only used to send it messages, which any thread may.
-unsafe impl Send for TypedKeys {}
-
-/// The caret of a field stays where it is for so long: it doesn't take that character.
-const NOT_TAKEN: Duration = Duration::from_secs(2);
-
-impl TypedKeys {
-    fn new(refused: Arc<AtomicBool>) -> TypedKeys {
-        TypedKeys { refused, field: None, pressed: Instant::now(), still: false }
-    }
 }
 
 /// The window with the keyboard.
@@ -328,7 +315,8 @@ fn ask(w: HWND, msg: u32) -> Option<isize> {
     let mut answer = 0;
     // SAFETY: the message carries no pointers, and `answer` is a valid out pointer.
     let ok = unsafe { SendMessageTimeoutW(w, msg, WPARAM(0), LPARAM(0), SMTO_NORMAL, 250, Some(&mut answer)) }.0 != 0;
-    ok.then_some(answer as isize)
+    // 32 bits, also below zero.
+    ok.then_some(answer as u32 as i32 as isize)
 }
 
 /// Windows' own text fields, also as Notepad (`RichEditD2DPT`) and Windows Forms name them.
@@ -337,49 +325,57 @@ fn is_field(class: &str) -> bool {
     c == "edit" || c.starts_with("richedit") || c.contains(".edit.") || c.contains(".richedit")
 }
 
-/// Where the caret of the text field `w` is, and how much text it has: one of them changes with every character.
-/// None: it isn't one.
-fn caret(w: HWND) -> Option<(isize, isize)> {
+/// The text field `w` and its caret. None: it isn't one, or doesn't answer.
+fn field(w: HWND) -> Option<Field> {
     let mut class = [0u16; 100];
     // SAFETY: a valid buffer.
     let n = unsafe { GetClassNameW(w, &mut class) } as usize;
     if !is_field(&String::from_utf16_lossy(&class[..n])) {
         return None;
     }
-    Some((ask(w, EM_GETSEL)?, ask(w, WM_GETTEXTLENGTH)?))
+    // The start of the selection, or -1 where a text is too long for the message.
+    let caret = match ask(w, EM_GETSEL)? {
+        -1 => -1,
+        both => both & 0xFFFF,
+    };
+    let len = ask(w, WM_GETTEXTLENGTH)?;
+    let count = ask(w, EM_GETLINECOUNT)?;
+    // SAFETY: reads a number of the window.
+    let style = unsafe { GetWindowLongW(w, GWL_STYLE) };
+    Some(Field { id: w.0 as isize, caret, len, count, lines: style & ES_MULTILINE != 0, keys: style & ES_PASSWORD != 0 })
 }
 
 impl Keys for TypedKeys {
-    fn press(&mut self, unit: u16) -> bool {
-        // It would be a shortcut now.
-        if shortcut_held() {
-            return false;
+    fn field(&mut self) -> Option<Field> {
+        focused().and_then(field)
+    }
+
+    fn hand(&mut self, field: &Field, unit: u16) -> Handed {
+        // SAFETY: the message carries no pointers; a window that is gone is refused.
+        let answered = unsafe { SendMessageTimeoutW(HWND(field.id as *mut _), WM_CHAR, WPARAM(unit as usize), LPARAM(1), SMTO_NORMAL, 1000, None) }.0 != 0;
+        // SAFETY: the last error of this thread, right after the call.
+        match (answered, unsafe { GetLastError() }) {
+            (true, _) => Handed::Taken,
+            (_, ERROR_ACCESS_DENIED) => Handed::Refused,
+            _ => Handed::Waits,
         }
-        self.still &= self.pressed.elapsed() < Duration::from_secs(1);
-        // The first half of an emoji doesn't show yet.
-        let shows = !self.still && !(0xD800..0xDC00).contains(&unit);
-        self.field = if shows { focused().and_then(|w| Some((w, caret(w)?))) } else { None };
+    }
+
+    fn press(&mut self, unit: u16) -> bool {
         // Down and up in one call: nothing of the PC's own keyboard comes between them, and none stays down.
         let keys = [unit_input(unit, true), unit_input(unit, false)];
-        self.pressed = Instant::now();
         // SAFETY: a slice of initialized INPUTs and their size.
         let sent = unsafe { SendInput(&keys, std::mem::size_of::<INPUT>() as i32) } == 2;
         self.refused.fetch_or(!sent, Ordering::SeqCst);
         sent
     }
 
-    fn arrived(&mut self) -> bool {
+    fn shortcut(&mut self) -> bool {
+        shortcut_held()
+    }
+
+    fn answers(&mut self) -> bool {
         let Some(w) = focused() else { return true };
-        if let Some((field, before)) = self.field.filter(|(f, _)| *f == w) {
-            if caret(field).is_some_and(|c| c != before) {
-                return true;
-            }
-            if self.pressed.elapsed() < NOT_TAKEN {
-                return false;
-            }
-            self.still = true;
-        }
-        // Whether it looks for messages at all. That it has read the last one doesn't follow from it.
         let from = Instant::now();
         ask(w, WM_NULL);
         from.elapsed() < Duration::from_millis(200)
@@ -428,7 +424,7 @@ impl Injector {
             wheel_x: WheelAccumulator::default(),
             wheel_y: WheelAccumulator::default(),
             pointers: Pointers::new(output),
-            typist: Typist::new(TypedKeys::new(refused.clone())),
+            typist: Typist::new(TypedKeys { refused: refused.clone() }),
             refused,
             output,
             other: None,
@@ -587,10 +583,12 @@ impl Injector {
         press_locks(&mut self.locks);
         match *ev {
             InputEvent::Touch(ref contacts) => {
+                self.typist.follows();
                 let r = self.pointers.touch(on, contacts);
                 self.pointed(r);
             }
             InputEvent::Pen(ref p) => {
+                self.typist.follows();
                 let r = self.pointers.pen(on, p);
                 self.pointed(r);
             }
@@ -600,6 +598,7 @@ impl Injector {
                 self.send(&[mouse(ax, ay, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)]);
             }
             InputEvent::MouseButton { button, down } => {
+                self.typist.follows();
                 let before = self.held.holds(Release::Button(button));
                 if self.held.button(button, down) {
                     if down {
@@ -635,8 +634,14 @@ impl Injector {
             InputEvent::Key { usage, down } => {
                 let Some(code) = hid_to_key(usage) else { return };
                 let before = self.held.holds(Release::Key(usage));
-                self.typist.follows();
+                let breaks = matches!(usage, RETURN | TAB);
+                if !breaks {
+                    self.typist.follows();
+                }
                 if self.held.key(usage, down) {
+                    if down && breaks {
+                        self.typist.follows_break(usage == TAB);
+                    }
                     if down {
                         self.press(Release::Key(usage), key_input(code, true), before);
                     } else {
@@ -688,6 +693,7 @@ impl Injector {
         // Refused (the secure desktop): then nothing touches any more either.
         let _ = self.pointers.release_all();
         if !all.is_empty() {
+            self.typist.follows();
             log(&format!("input: releasing {} keys/buttons", all.len()));
         }
         self.release(&all);
@@ -760,8 +766,11 @@ impl InputSink for Injector {
         self.retry_releases();
         press_locks(&mut self.locks);
     }
+    fn text_missing(&mut self) -> bool {
+        self.typist.missing()
+    }
     fn viewer_silent(&mut self) {
-        self.typist.stop();
+        self.typist.give_up();
         let keys = self.held.typing();
         if keys.is_empty() {
             return;
@@ -1017,7 +1026,7 @@ mod tests {
                 let to = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
                 inj.send(&[mouse(x, y, 0, to), mouse(0, 0, 0, MOUSEEVENTF_LEFTDOWN), mouse(0, 0, 0, MOUSEEVENTF_LEFTUP)]);
                 std::thread::sleep(Duration::from_millis(500));
-                field = focused().filter(|w| in_front() == top && caret(*w).is_some());
+                field = focused().filter(|w| in_front() == top && super::field(*w).is_some());
                 field.is_some()
             });
             field.unwrap()
@@ -1027,10 +1036,12 @@ mod tests {
         assert!(!store || class(text) == "RichEditD2DPT", "not Windows 11's");
         assert_eq!(text_of(text), "", "an empty page");
 
-        let line = "Typed: Zz 19 ÄÖÜ ß € @ \\ { } | ~ ^ 👋 字 and the rest of a line, x-y.z_1 (2+3)=5; 'ok'? #end!";
+        // Notepad's autocorrection looks at each word of the second one when the next begins.
+        let some = ["Typed: Zz 19 ÄÖÜ ß € @ \\ { } | ~ ^ 👋 字 and the rest of a line, x-y.z_1 (2+3)=5; 'ok'? #end!", "morning river Über käme window (two) yellow Größe 50% paper 👋 table stone a+b=c garden seven cloud letter Straße"];
         let done = |inj: &Injector| pump_until("typed", || !inj.hold().on);
         let (mut typed, mut lines, mut lost) = (String::new(), 0, 0);
-        while lines < 20 {
+        while lines < 40 {
+            let line = some[lines % 2];
             let from = Instant::now();
             for piece in line.chars().collect::<Vec<_>>().chunks(20) {
                 inj.handle(&InputEvent::Text(crate::protocol::InputText::new(piece.iter().collect()).unwrap()));
@@ -1048,6 +1059,7 @@ mod tests {
                 got = text_of(text);
             }
             if got == wanted {
+                assert!(!inj.text_missing());
                 println!("line {lines}: {} characters in {took:?}", line.chars().count());
                 assert!(took < Duration::from_secs(6), "{took:?}");
                 (typed, lines) = (got, lines + 1);
@@ -1057,6 +1069,7 @@ mod tests {
             let thief = in_front();
             assert!(thief != top, "line {lines}, with the keyboard in a {:?}: {got:?}", focused().map(class));
             println!("line {lines}: a {} took the keyboard", class(thief));
+            inj.text_missing();
             lost += 1;
             assert!(lost < 5, "Notepad doesn't keep the keyboard");
             text = field(&mut inj);

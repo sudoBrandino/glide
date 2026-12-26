@@ -677,6 +677,9 @@ impl View {
             typing::Next::Send(m) => self.send(m),
             typing::Next::Stopped => self.typing_stopped(),
         }
+        if self.typing.over_with_gaps() {
+            self.note(typing::MISSING);
+        }
     }
 
     fn typing_stopped(&self) {
@@ -1749,6 +1752,11 @@ impl View {
             E::Cursor => return look(),
             // Both may come before the connection counts as made.
             E::InputCaps | E::HostType => self.meet_host(wins),
+            E::TextMissing => {
+                if self.typing.missed() {
+                    self.note(typing::MISSING);
+                }
+            }
             // The session shows the card and holds the input back.
             E::HostScreen => {
                 look();

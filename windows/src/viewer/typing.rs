@@ -24,6 +24,8 @@ const TAB: u16 = 0x2B;
 
 pub const STARTED: &str = "Typing the clipboard. Any key or click stops it";
 pub const STOPPED: &str = "Stopped typing. The rest of the clipboard wasn’t typed";
+/// The other computer didn't see all of it arrive.
+pub const MISSING: &str = "Some of the typed text may be missing. Compare it with the original";
 
 #[derive(Clone, PartialEq, Eq)]
 enum Step {
@@ -205,11 +207,14 @@ pub struct Typing {
     /// What stopped it, and what was pressed since then, until all of it is let go of: so Ctrl+C types no "c".
     held: Vec<u32>,
     held_at: Option<Instant>,
+    /// Some of it may be missing: said when it is over, so that nobody has to watch for it.
+    missed: bool,
 }
 
 impl Typing {
     /// `connection`: the one it was chosen for.
     pub fn start(&mut self, text: Text, window: isize, connection: u64, now: Instant) {
+        self.missed = false;
         self.run = Some(Run { text: text.steps, window, connection, due: now, starts: Some(now + START) });
     }
 
@@ -219,7 +224,19 @@ impl Typing {
 
     /// True: there was something left to type.
     pub fn stop(&mut self) -> bool {
+        self.missed = false; // that the rest is missing is said anyway
         self.run.take().is_some()
+    }
+
+    /// The other computer didn't see all of a typed text arrive. True: say so now (`MISSING`).
+    pub fn missed(&mut self) -> bool {
+        self.missed = true;
+        self.over_with_gaps()
+    }
+
+    /// Asked after `step`. True once: it is over, and `MISSING` has to be said.
+    pub fn over_with_gaps(&mut self) -> bool {
+        !self.is_on() && std::mem::take(&mut self.missed)
     }
 
     /// How long until `step` has something.
@@ -230,7 +247,7 @@ impl Typing {
     pub fn step(&mut self, here: Now, now: Instant) -> Next {
         let Some(r) = &mut self.run else { return Next::Wait };
         if here.connection != Some(r.connection) {
-            self.run = None;
+            self.stop();
             return Next::Wait; // the window says already that the connection is lost
         }
         if here.window != Some(r.window) || !here.takes {
@@ -238,7 +255,7 @@ impl Typing {
                 r.due = now + PACE;
                 return Next::Wait;
             }
-            self.run = None;
+            self.stop();
             return Next::Stopped;
         }
         if now < r.due {
@@ -441,6 +458,26 @@ mod tests {
                 assert_eq!((t.step(Now { connection: other, ..HERE }, now + PACE), t.is_on()), (Next::Wait, false));
             }
         }
+    }
+
+    #[test]
+    fn what_is_missing_is_said_once_when_it_is_over() {
+        let (mut t, now) = (Typing::default(), Instant::now());
+        let text = Text::new(&"x".repeat(30)).unwrap();
+        t.start(text.clone(), 7, 3, now);
+        t.step(HERE, now);
+        assert!(!t.missed() && !t.over_with_gaps(), "still typing");
+        t.step(HERE, now + PACE);
+        assert!(!t.is_on() && t.over_with_gaps() && !t.over_with_gaps());
+        assert!(t.missed(), "the other computer is behind, or somebody typed on a phone's keyboard");
+        t.start(text.clone(), 7, 3, now);
+        t.missed();
+        t.press(1, true, now);
+        assert!(!t.over_with_gaps(), "stopped: that says enough");
+        t.start(text, 7, 3, now);
+        t.missed();
+        t.step(Now { connection: None, ..HERE }, now);
+        assert!(!t.over_with_gaps());
     }
 
     #[test]

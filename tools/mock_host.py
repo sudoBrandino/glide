@@ -508,6 +508,7 @@ def _raises(f):
 # ---------------------------------------------------------------- input extensions (§3.6)
 
 CAP_INPUT_EXT = 1 << 12
+MSG_TEXT_MISSING = 0x45  # host -> viewer: not all of a typed text was seen
 INPUT_CAPS_SCROLL, INPUT_CAPS_RELATIVE, INPUT_CAPS_LOCKS, INPUT_CAPS_CONSUMER, INPUT_CAPS_TEXT = 1, 2, 4, 8, 16
 TEXT_MAX = 256
 SCROLL_PRECISE = 1
@@ -550,6 +551,8 @@ def input_decode(m):
     t = m[0]
     if t == 0x44 and len(m) == 5:
         return "caps", {"flags": struct.unpack("<I", m[1:5])[0]}
+    if t == MSG_TEXT_MISSING:
+        return "text_missing", {}
     if t == 0x17 and len(m) == 10:
         dx, dy = struct.unpack("<ff", m[2:10])
         return "scroll", {"flags": m[1], "dx": dx, "dy": dy}
@@ -582,6 +585,7 @@ def input_vectors():
         ("LockState", lock_state(LOCK_CAPS)),
         ("ConsumerKey", consumer_key(0xCD, True)),
         ("Text", typed_text("\u00df\u00e9\u5b57\U0001f469\u200d\U0001f4bb")),
+        ("TextMissing", bytes([MSG_TEXT_MISSING])),
     ]
 
 
@@ -609,6 +613,7 @@ def input_selftest(check):
             "locks": lambda: lock_state(f["locks"]),
             "consumer": lambda: consumer_key(f["usage"], f["down"]),
             "text": lambda: typed_text(f["text"]),
+            "text_missing": lambda: bytes([MSG_TEXT_MISSING]),
         }[kind]()
         check(re == b, f"{name} decode/encode roundtrip")
     check(input_decode(bytes([0x19, 7, 1, 2]))[0] == "key_extra_unknown", "KeyExtra unknown kind is skippable")

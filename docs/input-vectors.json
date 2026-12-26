@@ -7,6 +7,7 @@
   {"name": "MouseDelta", "hex": "180500fdff"},
   {"name": "LockState", "hex": "190001"},
   {"name": "ConsumerKey", "hex": "1901cd0001"},
-  {"name": "Text", "hex": "19021200c39fc3a9e5ad97f09f91a9e2808df09f92bb"}
+  {"name": "Text", "hex": "19021200c39fc3a9e5ad97f09f91a9e2808df09f92bb"},
+  {"name": "TextMissing", "hex": "45"}
  ]
 }

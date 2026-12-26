@@ -144,6 +144,8 @@ pub const MSG_CURSOR_SHAPE: u8 = 0x42;
 pub const MSG_CURSOR_SHAPE_REF: u8 = 0x43;
 /// Host → viewer (§3.6): `u32 flags` (INPUT_CAPS_*), only to viewers with CAP_INPUT_EXT.
 pub const MSG_INPUT_CAPS: u8 = 0x44;
+/// Host → viewer (§3.6): not all of a typed text was seen where it went. Only after the viewer's Text.
+pub const MSG_TEXT_MISSING: u8 = 0x45;
 /// Host → viewer (§3.7): `u8 screen` (HOST_SCREEN_*), `u8 access` (HOST_ACCESS_*), only to viewers
 /// with CAP_HOST_STATE.
 pub const MSG_HOST_STATE: u8 = 0x46;
@@ -1295,6 +1297,8 @@ pub enum HostMsg {
     DisplayChanged { display_id: u32, reason: u8, requested: u32 },
     /// §3.6: the input-extension messages this host accepts (`INPUT_CAPS_*`).
     InputCaps { flags: u32 },
+    /// §3.6: a character of the viewer's text wasn't seen in the field, or the rest of it wasn't typed.
+    TextMissing,
     /// §3.7: what the host's screen shows (`HOST_SCREEN_*`) and what the viewer can do with it
     /// (`HOST_ACCESS_*`).
     HostState { screen: u8, access: u8 },
@@ -1755,6 +1759,7 @@ impl HostMsg {
             }
             MSG_DISPLAY_CHANGED => HostMsg::DisplayChanged { display_id: r.u32()?, reason: r.u8()?, requested: r.u32()? },
             MSG_INPUT_CAPS => HostMsg::InputCaps { flags: r.u32()? },
+            MSG_TEXT_MISSING => HostMsg::TextMissing,
             MSG_HOST_STATE => HostMsg::HostState { screen: r.u8()?, access: r.u8()? },
             MSG_HOST_TYPE => HostMsg::HostType(HostType::from_wire(r.u8()?)),
             MSG_POWER_CAPS => HostMsg::PowerCaps(crate::power::PowerCaps::read(&mut r)?),
@@ -1878,6 +1883,7 @@ impl HostMsg {
                 Writer::new(MSG_DISPLAY_CHANGED).u32(*display_id).u8(*reason).u32(*requested).finish()
             }
             HostMsg::InputCaps { flags } => Writer::new(MSG_INPUT_CAPS).u32(*flags).finish(),
+            HostMsg::TextMissing => vec![MSG_TEXT_MISSING],
             HostMsg::HostState { screen, access } => vec![MSG_HOST_STATE, *screen, *access],
             HostMsg::HostType(t) => vec![MSG_HOST_TYPE, t.wire()],
             HostMsg::AwayServer(a) => a.encode(),
@@ -2276,6 +2282,8 @@ mod tests {
         let caps = HostMsg::InputCaps { flags: INPUT_CAPS_SCROLL | INPUT_CAPS_RELATIVE | INPUT_CAPS_LOCKS | INPUT_CAPS_CONSUMER | INPUT_CAPS_TEXT };
         assert_eq!(caps.encode(), get("InputCaps"));
         assert_eq!(HostMsg::decode(get("InputCaps")).unwrap(), caps);
+        assert_eq!(HostMsg::TextMissing.encode(), get("TextMissing"));
+        assert_eq!(HostMsg::decode(get("TextMissing")).unwrap(), HostMsg::TextMissing);
         let cases = [
             ("ScrollPrecise", ClientMsg::Scroll { flags: SCROLL_PRECISE, dx: 0.0, dy: 0.25 }),
             ("ScrollDiscrete", ClientMsg::Scroll { flags: 0, dx: -1.0, dy: 0.0 }),
@@ -2284,7 +2292,7 @@ mod tests {
             ("ConsumerKey", ClientMsg::ConsumerKey { usage: 0xCD, down: true }),
             ("Text", ClientMsg::Text(InputText::new("ßé字👩\u{200D}💻".into()).unwrap())),
         ];
-        assert_eq!(cases.len() + 1, msgs.len(), "one case per reference message");
+        assert_eq!(cases.len() + 2, msgs.len(), "one case per reference message");
         for (name, m) in cases {
             let want = get(name);
             assert_eq!(m.encode(), want, "{name}");
