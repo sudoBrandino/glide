@@ -62,7 +62,7 @@ public struct MacPermission: Equatable, Sendable {
 
     /// Whether "Allow…" clears it before it asks. Only from 27.3 on, where the steps add Glide with + in any case, and where
     /// what was allowed for chosen apps is in the way. In a list with switches Glide would disappear: macOS lists an app
-    /// that asked, but the running Glide has asked already, and asking again doesn't bring it back.
+    /// when it shows its question for it, one at a time, and Glide's first question is often still open then.
     public var clearsFirst: Bool { perApp }
 
     /// A grant of an earlier Glide with another signature looks switched on, and doesn't count for this one. The entry keeps
