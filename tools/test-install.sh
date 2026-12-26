@@ -382,7 +382,30 @@ for signal in TERM HUP KILL; do
   check "  and the LaunchAgent" test -f "$PLIST"
   check "  no staging folder left" no_stage "$HOME/Applications"
 done
-rm -f "$T/own-item"
+# Stopped after the new app is in, before its LaunchAgent is: the one from before is still kept.
+cat > "$T/bin/plutil" <<SHIM
+#!/bin/bash
+if [[ "\$1" == -lint && -e "$T/lint" ]]; then
+  how="\$(cat "$T/lint")"; rm "$T/lint"
+  [[ "\$how" == fail ]] || kill "-\$how" "\$PPID"
+  exit 1
+fi
+exec /usr/bin/plutil "\$@"
+SHIM
+chmod +x "$T/bin/plutil"
+for how in fail KILL; do
+  other_build "late-$how"; touch "$T/own-item"; echo enabled > "$STATE"
+  cp "$PLIST" "$T/before.plist"; echo "$how" > "$T/lint"
+  check "an update that ends before the new LaunchAgent is written ($how)" bash -c '! "$0" --yes --no-start --app "$1" --dir "$2" >"$3" 2>&1' "$ROOT/install.sh" "$STUBSRC" "$HOME/Applications" "$T/out"
+  check "  at that point" test ! -e "$T/lint"
+  check "  the new app is in" cmp -s "$APP/Contents/MacOS/Glide" "$STUBSRC/Contents/MacOS/Glide"
+  if [[ $how == KILL ]]; then
+    check "  the next run brings the LaunchAgent back first" bash -c '"$0" --yes --no-start --app "$1" --dir "$2" >"$3" 2>&1; grep -q "LaunchAgents/.* is back" "$3"' "$ROOT/install.sh" "$STUBSRC" "$HOME/Applications" "$T/out"
+  fi
+  check "  the LaunchAgent is there as before" cmp -s "$PLIST" "$T/before.plist"
+  check "  no staging folder left" no_stage "$HOME/Applications"
+done
+rm -f "$T/own-item" "$T/bin/plutil"
 
 # The app's own item under its own label (1.0 and later): two entries, and only the LaunchAgent stays.
 other_build own-4; touch "$T/own-job"; rm -f "$PLIST"; echo enabled > "$STATE"; echo enabled > "$T/own-state"

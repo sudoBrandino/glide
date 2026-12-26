@@ -871,7 +871,7 @@ install_files() {
   stop_agent "$(own_label "$LABEL")"
   if [[ $renew == 1 ]]; then
     forget_entry
-    if [[ $IN_PLACE == 1 ]]; then put_back "$STAGE/previous" "$APP"; rm -rf "$STAGE"; STAGE=""; fi
+    if [[ $IN_PLACE == 1 ]]; then put_back "$STAGE/previous" "$APP"; fi
   fi
   if [[ $IN_PLACE != 1 ]]; then
     if [[ -e "$APP" ]]; then
@@ -881,7 +881,8 @@ install_files() {
       [[ -d "$STAGE/previous" ]] && mv "$STAGE/previous" "$APP"
       die "could not move the new app into place; the old one is back"
     fi
-    rm -rf "$STAGE"; STAGE=""
+    # Not all of STAGE yet: the LaunchAgent of before may be in it (forget_entry).
+    rm -rf "$STAGE/previous"
     ok "$APP"
   fi
   # Builds that aren't notarized (ad hoc or self-signed: forks, local builds, releases without the
@@ -890,6 +891,7 @@ install_files() {
   xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
   if [[ $OWN_OFF == 0 ]]; then write_agent; fi
   FILES_DONE=1
+  if [[ -n "$STAGE" ]]; then rm -rf "$STAGE"; STAGE=""; fi
   # Glide.app does what Glide Host.app and Glide Viewer.app did: both go (settings, pairings and
   # the viewer's saved computers stay in ~/Library/Application Support/Glide). Only now that the
   # LaunchAgent starts Glide.app: until then the old agent still starts Glide Host.app. Only apps
