@@ -863,7 +863,7 @@ impl Store {
     }
 }
 
-/// Apply only changed fields to the current file, including individual changes to keyed maps.
+/// Apply only changed fields to the current file. Lists and keyed maps aren't one field: only what changed in them.
 fn merge_config(before: &Config, after: &Config, disk: &Config) -> io::Result<Config> {
     fn object(config: &Config) -> Map<String, Value> {
         serde_json::to_value(config).expect("config serializes").as_object_mut().map(std::mem::take).expect("config object")
@@ -878,12 +878,18 @@ fn merge_config(before: &Config, after: &Config, disk: &Config) -> io::Result<Co
             }
         }
     }
+    let was = (before, after, disk);
     let kept = after.paired_keys();
     let forgotten: Vec<_> = before.paired_keys().into_iter().filter(|k| !kept.contains(k)).collect();
     let mut before = object(before);
     let mut after = object(after);
     let mut disk = object(disk);
-    for key in ["pinned_hosts", "windows", "last_display", "all_displays"] {
+    // These have their own rules (below); until then they are as in the file.
+    for key in ["connections", "pinned_hosts", "allowed_peers", "usb_shared"] {
+        before.remove(key);
+        after.remove(key);
+    }
+    for key in ["windows", "last_display", "all_displays"] {
         let prior = before.remove(key).expect("config map");
         let updated = after.remove(key).expect("config map");
         let current = disk.get_mut(key).and_then(Value::as_object_mut).expect("config map");
@@ -898,6 +904,16 @@ fn merge_config(before: &Config, after: &Config, disk: &Config) -> io::Result<Co
     }
     merge(&before, &after, &mut disk);
     let mut merged: Config = serde_json::from_value(Value::Object(disk))?;
+    let (before, after, disk) = was;
+    crate::connections::merge(before, after, disk, &mut merged);
+    merged.merge_pins(before, after);
+    merged.allowed_peers = crate::peers::merge_allowed(&before.allowed_peers, &after.allowed_peers, &disk.allowed_peers);
+    // Each device is shared or not by itself.
+    let has = |list: &[String], id: &String| list.iter().any(|i| i.eq_ignore_ascii_case(id));
+    merged.usb_shared.retain(|id| has(&after.usb_shared, id) || !has(&before.usb_shared, id));
+    let shared = after.usb_shared.iter().filter(|id| !has(&before.usb_shared, id) && !has(&disk.usb_shared, id));
+    merged.usb_shared.extend(shared.cloned());
+    merged.usb_shared.truncate(USB_SHARED_MAX);
     // A computer forgotten here is forgotten at the addresses, too, that another process has added meanwhile.
     for key in forgotten {
         merged.forget_key(&key);
@@ -1348,6 +1364,174 @@ mod tests {
         let left = |s: &Store| s.config.pinned_hosts.keys().cloned().collect::<Vec<_>>();
         assert_eq!(left(&Store::open(Some(dir.clone())).0), ["other:7420"]);
         assert_eq!(left(&one), ["other:7420"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The app's store and those of two sessions, all opened with the computers Studio (10.0.0.1, the active one) and
+    /// Office (10.0.0.2), both paired.
+    fn three_stores(tag: &str) -> (PathBuf, [Store; 3]) {
+        let dir = crate::cloud::store::temp_dir(tag);
+        let mut app = Store::open(Some(dir.clone())).0;
+        for (i, name) in [(1, "Studio"), (2, "Office")] {
+            app.update(|c| _ = saved(c, name, &format!("10.0.0.{i}")));
+            app.pin_host(&format!("10.0.0.{i}:7420"), &[i; 32], name).unwrap();
+        }
+        let again = || Store::open(Some(dir.clone())).0;
+        let stores = [again(), again(), again()];
+        (dir, stores)
+    }
+
+    fn saved(c: &mut Config, name: &str, address: &str) -> String {
+        crate::connections::add(c, &crate::connections::Draft { name: name.into(), address: address.into(), ..Default::default() }).unwrap()
+    }
+
+    fn change(c: &mut Config, id: &str, f: impl FnOnce(&mut crate::connections::Draft)) {
+        let mut d = crate::connections::Draft::from_saved(crate::connections::get(c, id).unwrap());
+        f(&mut d);
+        crate::connections::update(c, id, &d).unwrap();
+    }
+
+    /// A session with the computer at `address` starts, `secs` after some time.
+    fn used(s: &mut Store, address: &str, secs: u64) {
+        s.update(|c| crate::connections::touch(c, &format!("{address}:7420"), std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000 + secs)));
+    }
+
+    /// Each computer as "id name address", with "*" for a star and the last seconds of when it was used.
+    fn list(dir: &Path) -> Vec<String> {
+        let c = Store::open(Some(dir.to_path_buf())).0.config;
+        c.connections.iter().map(|s| format!("{} {} {}{}{}", s.id, s.name, s.address, if s.favorite { " *" } else { "" }, s.last_connected.as_ref().map(|t| format!(" {}", &t[14..19])).unwrap_or_default())).collect()
+    }
+
+    fn in_use(dir: &Path) -> (Option<String>, Option<String>) {
+        let c = Store::open(Some(dir.to_path_buf())).0.config;
+        (c.active_connection, c.host)
+    }
+
+    /// A window to a computer had the list of when it was opened, and wrote that back: what was added meanwhile was gone.
+    #[test]
+    fn a_session_keeps_what_was_added_and_changed_meanwhile() {
+        let (dir, [mut app, mut one, _]) = three_stores("store-added");
+        app.update(|c| _ = saved(c, "Laptop", "10.0.0.3"));
+        app.update(|c| change(c, "c1", |d| (d.name, d.favorite, d.group) = ("Big Mac".into(), true, "Home".into())));
+        app.update(|c| change(c, "c2", |d| d.address = "10.0.0.22".into()));
+        used(&mut one, "10.0.0.1", 1);
+        used(&mut one, "10.0.0.2", 2);
+        let all = ["c1 Big Mac 10.0.0.1 * 00:01", "c2 Office 10.0.0.22", "c3 Laptop 10.0.0.3"];
+        assert_eq!(list(&dir), all, "it isn't at 10.0.0.2 any more, and the session has seen that by then");
+        assert_eq!(one.config, load(&dir.join(CONFIG_FILE)).config, "the session has them too");
+        assert_eq!(one.config.connections[1].moved_from.as_deref(), Some("10.0.0.2:7420"));
+        // The newer name wins, wherever it was given; what else changed there stays.
+        one.update(|c| change(c, "c1", |d| d.name = "Studio 2".into()));
+        app.update(|c| change(c, "c1", |d| d.favorite = false));
+        assert_eq!(list(&dir)[0], "c1 Studio 2 10.0.0.1 00:01");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_deleted_computer_stays_deleted() {
+        let (dir, [mut app, mut one, mut two]) = three_stores("store-deleted");
+        app.update(|c| _ = crate::connections::remove(c, "c1").unwrap());
+        used(&mut one, "10.0.0.1", 1);
+        // Another session of it begins at that moment.
+        two.update(|c| _ = crate::connections::activate(c, "c2"));
+        two.update(|c| _ = crate::connections::activate(c, "c1"));
+        assert_eq!(list(&dir), ["c2 Office 10.0.0.2"]);
+        assert_eq!(in_use(&dir), (Some("c2".into()), Some("10.0.0.2".into())));
+        // The last one, while the other process still has it in use and changes it.
+        let mut one = Store::open(Some(dir.clone())).0;
+        app.update(|c| _ = crate::connections::remove(c, "c2").unwrap());
+        one.update(|c| change(c, "c2", |d| d.address = "10.0.0.9".into()));
+        assert_eq!((list(&dir), in_use(&dir)), (vec![], (None, None)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_the_computer_that_another_window_made_the_active_one() {
+        let (dir, [mut app, mut one, _]) = three_stores("store-deleted-active");
+        one.update(|c| _ = crate::connections::activate(c, "c2").unwrap());
+        app.update(|c| _ = crate::connections::remove(c, "c2").unwrap());
+        assert_eq!(list(&dir), ["c1 Studio 10.0.0.1"]);
+        assert_eq!(in_use(&dir), (Some("c1".into()), Some("10.0.0.1".into())));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_sessions_both_count_as_used() {
+        let (dir, [_, mut one, mut two]) = three_stores("store-two");
+        two.update(|c| _ = crate::connections::activate(c, "c2").unwrap());
+        used(&mut two, "10.0.0.2", 2);
+        used(&mut one, "10.0.0.1", 1);
+        // Its store says by now that the other one is active.
+        used(&mut one, "10.0.0.1", 5);
+        assert_eq!(list(&dir), ["c1 Studio 10.0.0.1 00:05", "c2 Office 10.0.0.2 00:02"]);
+        assert_eq!(in_use(&dir), (Some("c2".into()), Some("10.0.0.2".into())));
+        // Two with the same one: the later time, whichever is saved last.
+        used(&mut two, "10.0.0.1", 3);
+        assert_eq!(list(&dir)[0], "c1 Studio 10.0.0.1 00:05");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Ids are counted up from those in the list, so two processes can give the same one, and a deleted one comes again.
+    #[test]
+    fn the_same_id_isnt_always_the_same_computer() {
+        let (dir, [mut app, mut one, mut two]) = three_stores("store-ids");
+        app.update(|c| _ = saved(c, "Laptop", "10.0.0.3"));
+        one.update(|c| {
+            let id = saved(c, "Desk", "10.0.0.4");
+            crate::connections::activate(c, &id).unwrap();
+        });
+        // Both found the same one.
+        two.update(|c| _ = saved(c, "Laptop", "10.0.0.3"));
+        let all = ["c1 Studio 10.0.0.1", "c2 Office 10.0.0.2", "c3 Laptop 10.0.0.3", "c4 Desk 10.0.0.4"];
+        assert_eq!(list(&dir), all);
+        assert_eq!(in_use(&dir), (Some("c4".into()), Some("10.0.0.4".into())));
+        let mut app = Store::open(Some(dir.clone())).0;
+        app.update(|c| {
+            crate::connections::remove(c, "c4").unwrap();
+        });
+        app.update(|c| _ = saved(c, "New", "10.0.0.5"));
+        used(&mut one, "10.0.0.4", 1);
+        assert_eq!(list(&dir), ["c1 Studio 10.0.0.1", "c2 Office 10.0.0.2", "c3 Laptop 10.0.0.3", "c4 New 10.0.0.5"], "the new one wasn't used");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A session goes on for a while after its computer was unpaired, and notes things about it.
+    #[test]
+    fn an_unpaired_computer_stays_unpaired() {
+        let (dir, [mut app, mut one, mut two]) = three_stores("store-unpaired");
+        let pins = || Store::open(Some(dir.clone())).0.config.pinned_hosts;
+        app.forget_host("10.0.0.1:7420").unwrap();
+        one.remember_host("10.0.0.1:7420", &[1; 32], Some(7421), Some("mac"));
+        one.update(|c| _ = c.wake.insert("10.0.0.1:7420".into(), vec![Value::from("card")]));
+        two.update(|c| _ = c.recognize("10.8.0.1:7420", &[1; 32], None).unwrap());
+        assert_eq!(pins().keys().collect::<Vec<_>>(), ["10.0.0.2:7420"]);
+        assert!(Store::open(Some(dir.clone())).0.config.wake.is_empty());
+        // What two sessions note about the same one both stays.
+        let again = || Store::open(Some(dir.clone())).0;
+        let (mut one, mut two) = (again(), again());
+        one.remember_host("10.0.0.2:7420", &[2; 32], Some(7421), Some("windows"));
+        two.remember_place("10.0.0.2:7420", &[2; 32], vec!["office.local".into()], None);
+        let p = pins()["10.0.0.2:7420"].clone();
+        assert_eq!((p.port, p.system.as_deref(), p.network_names.len()), (Some(7421), Some("windows"), 1));
+        // Paired again with a new key: an old session doesn't bring the old one back, a new pairing counts.
+        let mut one = again();
+        app.forget_host("10.0.0.2:7420").unwrap();
+        app.pin_host("10.0.0.2:7420", &[9; 32], "Office").unwrap();
+        one.remember_host("10.0.0.2:7420", &[2; 32], Some(7430), None);
+        assert_eq!((pins().len(), pins()["10.0.0.2:7420"].key_bytes()), (1, Some([9; 32])));
+        two.pin_host("10.0.0.2:7420", &[8; 32], "Office").unwrap();
+        assert_eq!(pins()["10.0.0.2:7420"].key_bytes(), Some([8; 32]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_processes_keep_each_others_usb_devices() {
+        let (dir, [mut app, mut one, mut two]) = three_stores("store-usb");
+        app.update(|c| c.usb_shared = vec!["USB\\A".into(), "USB\\B".into()]);
+        one.update(|c| c.usb_shared.push("usb\\b".into()));
+        two.update(|c| c.usb_shared.push("USB\\C".into()));
+        app.update(|c| c.usb_shared.retain(|i| i != "USB\\A"));
+        assert_eq!(Store::open(Some(dir.clone())).0.config.usb_shared, ["USB\\B", "USB\\C"]);
         let _ = fs::remove_dir_all(&dir);
     }
 
