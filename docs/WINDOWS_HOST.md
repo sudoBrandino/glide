@@ -13,7 +13,7 @@ Mac host, and the Mac viewer is a Noise **initiator** like the Windows viewer.
 
 ## Set up both directions
 
-1. On Windows, open **Glide** (Start menu) and click **Settings**, then **This computer**, or
+1. On Windows, open **Glide** (Start menu) and click **This computer**, or
    choose **This computer…** from the Glide icon in the notification area. Turn on **Allow
    this computer to be controlled**. Glide starts its host agent, shows where it listens
    (with this PC's Tailscale name first, if it has one), and starts Glide at sign-in for as
@@ -21,12 +21,13 @@ Mac host, and the Mac viewer is a Noise **initiator** like the Windows viewer.
 2. The page checks Windows Firewall. If it offers **Repair**, review the program
    and port before approving the Windows administrator prompt. **Check again** refreshes
    the result. Glide and its host agent keep running as your usual user.
-3. On the Mac, open Glide. Select the PC in its computer list, either saved or discovered on Tailscale. **Test Connection** tries
-   its TCP port without starting a session. A reply only establishes TCP reachability.
-4. For a new pairing, click **Pair a computer** on the PC (This computer, or **Pair a
-   computer…** in the tray menu), then **Connect** on the Mac within the countdown. The Mac
-   shows six digits. Type them on the PC, and confirm on the Mac. If the PC refuses them, cancel.
-   Paired computers are listed on the same page, with **Unpair**.
+3. Click **Pair a computer** on the PC (This computer, or the tray menu). The other computer has 2 minutes to connect.
+4. Open Glide on the other computer. If the PC isn't in its list yet, add it by its address. Then click **Connect** (on
+   Windows and Linux: **Pair**). It shows six digits. Type them on the PC, and confirm on the other computer. If the
+   PC refuses them, cancel. Paired computers are listed under This computer, with **Unpair**.
+
+If they don't reach each other, **More → Test Connection** in the Mac's list tries the PC's TCP port without starting a session.
+A reply only establishes TCP reachability.
 
 The firewall check looks at enabled inbound rules for `Glide.exe` and its port (TCP 7421, and
 7420 too when one of your saved computers uses reverse connect). Repair can disable a local TCP
@@ -44,7 +45,7 @@ check reports them until **Repair** turns them off. For
 managed installations, ask the administrator about firewall and sign-in changes: the
 `AllowControl` policy can turn the switch on or off for you and grey it out.
 
-These settings are separate from Glide's connection to the Mac on TCP 7420. Each direction
+These settings are separate from controlling other computers from this PC. Each direction
 has its own pairing.
 
 ## Status
@@ -131,7 +132,7 @@ Glide brings no display driver of its own; [why, and what there is](design/FITTE
   seen but not answered, and Glide doesn't point that out.
 - **Elevated windows:** Windows blocks input to windows running as administrator. The host
   agent refuses to start elevated (Glide started with "Run as administrator", or a scheduled
-  task with "Run with highest privileges"), because paired Macs could then control administrator
+  task with "Run with highest privileges"), because paired computers could then control administrator
   windows: it logs why and exits. `Glide.exe --host-agent --allow-elevated` accepts that. With
   UAC turned off it starts as before.
 - **A hidden screen isn't hidden completely:** the Start menu, notifications, administrator prompts and the
@@ -182,13 +183,13 @@ and without an open inbound port:
   PC" (Decline is the default; it declines by itself after 50 s). Otherwise it accepts unless another
   session is running.
 - The viewer key the cloud grants is accepted for that one session only, and never added to the paired
-  Macs.
+  computers.
 - The session's permissions apply here too: a view-only session can't send input, and clipboard and file
   data are refused in directions the session doesn't allow.
 - While a managed session runs, Glide's tray menu shows who is connected and offers **End the managed
   session**.
-- The organization can turn LAN mode off (the host stops listening on 7421) and local pairing off (Pair New
-  Mac… is disabled). `DisableLANMode` = 1 in the policy key turns LAN mode off locally.
+- The organization can turn LAN mode off (the host stops listening on 7421) and local pairing off (**Pair a
+  computer** is disabled). `DisableLANMode` = 1 in the policy key turns LAN mode off locally.
 
 For every user of a PC, the MSI (`packaging/windows/wix/Glide.wxs`) and Group Policy set:
 
@@ -207,8 +208,8 @@ Without any of them the switch starts off, managed or not. See
 The Windows host listens on **TCP 7421** by default, not 7420. With reverse connect on for a saved
 computer, Glide's viewer side listens on 7420 for a Mac host that dials in (§0), so the two
 would otherwise collide. Such a call shows a notification ("*Studio* wants to connect") and opens
-the computer's window only when you click it, unless **Open automatically when this computer
-calls** is on for it. A viewer finds the port by itself when an address has none. The firewall
+the computer's window only when you click it, unless **Open without asking when it
+connects** is on for it. A viewer finds the port by itself when an address has none. The firewall
 rules are **Glide** (`Glide.exe`, TCP 7421) and, only while reverse connect is used, **Glide
 (reverse connect)** (`Glide.exe`, TCP 7420).
 
@@ -257,12 +258,12 @@ just added has a neutral icon.
 | Action | How | What it does |
 |---|---|---|
 | Connect | Return, double-click, **Connect** | Opens a session window; several can be open at once, and connecting to a computer that already has one brings it forward |
-| Add | **Add…**, Connection → Add Computer… (⌘N) | Name, address, port (blank: Glide finds it), group, favorite. At the top are the computers nearby that wait to be paired; a click fills in the form |
-| Edit | **Edit…**, right-click | Same form. A blank name becomes the address; names are unique (case-insensitive) |
-| Duplicate | **Duplicate**, right-click | A copy named "NAME (copy)", never used |
-| Remove | **Remove…**, Delete key, right-click | Asks first. Also forgets the computer's pinned key and the display you last chose on it, unless another saved connection is the same computer |
-| Combine | right-click, if two entries are the same computer | Asks first. Keeps the other entry, and this one's address as another way to the computer |
-| Unpair | **Unpair…**, right-click | Asks first. Forgets the computer's pinned key, for every address it was reached at, and the display you last chose on it; the next connection pairs again with a 6-digit code |
+| Add | **Add Computer…**, Connection → Add Computer… (⌘N) | Name, address, port (blank: Glide finds it), group, favorite. At the top are the computers nearby that wait to be paired; a click fills in the form |
+| Edit | **More → Edit…**, right-click | Same form. A blank name becomes the address; names are unique (case-insensitive) |
+| Duplicate | **More → Duplicate**, right-click | A copy named "NAME (copy)", never used |
+| Remove | **More → Remove…**, Delete key, right-click | Asks first. Also forgets the computer's pinned key and the display you last chose on it, unless another saved connection is the same computer |
+| Combine | **More → Combine with “NAME”…**, right-click, if two entries are the same computer | Asks first. Keeps the other entry, and this one's address as another way to the computer |
+| Unpair | **More → Unpair…**, right-click | Asks first. Forgets the computer's pinned key, for every address it was reached at, and the display you last chose on it; the next connection pairs again with a 6-digit code |
 
 These follow the same rules as the computer list in the Windows Glide window. An address that doesn't
 parse, or a connection whose `platform` this viewer doesn't know, is listed but can't be opened.
@@ -518,7 +519,8 @@ rules, with Glide 0.9.9 or later on it. There, Ctrl+Alt+Shift+X cancels.
 
 It works the same for a Linux computer, and the other way round when that computer controls the Mac. It needs Glide 1.0
 or later and macOS 15 or later on the Mac. With macOS 14, or without that permission, the files go to its download folder:
-press ⌃⌥⇧V in the session, or on a computer that controls the Mac choose **Files → Send files copied here**.
+press ⌃⌥⇧V in the session, or on a PC that controls the Mac choose **Files → Send files to the Mac…** (on Linux: **Send
+files copied here to the Mac**).
 A paste goes on after a lost connection only with 1.0 or later on both, and only of files copied on a Windows or Linux
 computer. Of files copied on a Mac it ends with an error; copy them again there.
 

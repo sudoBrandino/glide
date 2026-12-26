@@ -1,6 +1,6 @@
 # Security policy
 
-Glide gives a remote machine full control of a Mac's screen, keyboard, mouse, clipboard and
+Glide gives another computer full control of a computer's screen, keyboard, mouse, clipboard and
 files, so security reports are taken seriously.
 
 ## Reporting a vulnerability

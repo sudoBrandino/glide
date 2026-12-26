@@ -6,6 +6,12 @@ without open ports, and an audit log. How managed mode works is specified in
 [ENTERPRISE.md](ENTERPRISE.md); what it protects in [THREAT_MODEL.md](THREAT_MODEL.md#managed-mode-glide-cloud).
 For a single personal install, see [INSTALL.md](INSTALL.md) instead.
 
+> [!IMPORTANT]
+> **Glide Cloud is still being built.** Enrollment, the device heartbeat and audit events work today. Sign-in, relayed
+> sessions and the admin console aren't finished, so don't roll out anything that needs them yet. What this guide says
+> about them is how they are planned. The installers, updating, and the policies that need no Glide Cloud
+> (such as `AllowControl`) work without it: leave out the Cloud URL and the enrollment token.
+
 ## Contents
 
 1. [What you deploy](#1-what-you-deploy)
@@ -23,9 +29,9 @@ From each [release](https://github.com/sudoBrandino/glide/releases):
 
 | File | Installs | Signed |
 |---|---|---|
-| `Glide-<version>-macos-universal.pkg` | `/Applications/Glide.app` (controls other computers, and lets the Mac be controlled; also carries the `glide-host` and `glide-viewer` commands) and the LaunchAgent `/Library/LaunchAgents/dev.brandino.glide.host.plist`, which starts it in every user's session. With that agent, *Allow this computer to be controlled* is on and locked. It replaces `Glide Host.app` and `Glide Viewer.app` of releases up to 0.7 | Developer ID Installer; the app with Developer ID Application, hardened runtime; notarized and stapled |
+| `Glide-<version>-macos-universal.pkg` | `/Applications/Glide.app` (controls other computers, and lets the Mac be controlled; also carries the `glide-host` and `glide-viewer` commands) and the LaunchAgent `/Library/LaunchAgents/dev.brandino.glide.host.plist`, which starts it in every user's session. With that agent, *Allow this computer to be controlled* is on and locked. It replaces `Glide Host.app` and `Glide Viewer.app` of releases up to 0.7 | From 1.0 on: Developer ID Installer; the app with Developer ID Application, hardened runtime; notarized and stapled. Earlier ones aren't notarized |
 | `Glide-<version>-macos-universal.zip` | `Glide.app` alone, without the LaunchAgent: for Macs that only control other computers (deploy the app, e.g. as a Jamf/Intune app from the zip or DMG; the switch starts off) | as above |
-| `Glide-<version>-windows-x64.msi` | `C:\Program Files\Glide\Glide.exe` (controls a Mac, and lets the PC be controlled), one Start menu entry, optional firewall rules and sign-in start | Authenticode (Azure Artifact Signing), timestamped |
+| `Glide-<version>-windows-x64.msi` | `C:\Program Files\Glide\Glide.exe` (controls other computers, and lets the PC be controlled), one Start menu entry, optional firewall rules and sign-in start | Not code-signed: check it with `SHA256SUMS` and its attestation before you distribute it ([code signing policy](CODE_SIGNING.md)) |
 | `SHA256SUMS` | checksums of every file | build provenance attestation: `gh attestation verify <file> --repo sudoBrandino/glide` |
 
 And from this repository:
@@ -37,7 +43,7 @@ And from this repository:
 
 A device becomes managed as soon as it finds a **Glide Cloud URL** and an **enrollment token** in
 its managed configuration: it enrolls itself on start, and from then on its sessions go through
-Glide Cloud. Each app installation is its own device (a Mac with both apps is two devices).
+Glide Cloud. Controlling others and being controlled enroll separately, so a computer that does both is two devices.
 
 ## 2. Prerequisites
 
@@ -80,7 +86,7 @@ Overview (the MDM-specific steps are in [packaging/mdm/README.md](../packaging/m
    `DisableLANMode`.
 2. **Upload and scope the profiles** first: PPPC, managed login items, managed preferences.
 3. **Deploy the pkg** on Macs that people connect *to* (it can also control other computers).
-   On Macs used only to control Windows PCs, deploy `Glide.app` from the zip instead: without the
+   On Macs used only to control other computers, deploy `Glide.app` from the zip instead: without the
    pkg's LaunchAgent, nobody can connect to them until a user turns the switch on.
 
 | | Jamf Pro | Microsoft Intune | Kandji |
@@ -124,7 +130,7 @@ Per-machine install to `C:\Program Files\Glide`. Properties:
 The MSI installs `Glide.exe` (with `glide-client.exe` and `glide-host.exe`, small programs that
 start it, for 0.7 scripts) and one Start menu entry, **Glide**. Without `DISABLELANMODE=1` it adds
 inbound Windows Firewall rules for LAN connections, scoped to `Glide.exe`, Domain and Private
-profiles: **Glide** on TCP 7421 (a Mac controls this PC), and with `REVERSECONNECT=1` **Glide
+profiles: **Glide** on TCP 7421 (another computer controls this PC), and with `REVERSECONNECT=1` **Glide
 (reverse connect)** on TCP 7420. Managed sessions don't need them (they are outbound only).
 Upgrading from 0.7 removes its shortcuts, sign-in entries and firewall rules
 (`glide-client.exe` 7420, `glide-host.exe` 7421) with the old version. Because 0.7 always added
@@ -218,8 +224,9 @@ any SSO app.
 - **Bandwidth.** A session is a video stream through the relay. With the automatic bitrate the
   encoder aims at about 0.2 bits per pixel per frame while the screen changes: roughly 25 Mbit/s
   at 1080p and 60 fps, up to about 100 Mbit/s at 4K, and far less for a still screen.
-- **LAN mode** (direct connections, as in personal use) uses TCP 7420 (Mac host; Windows viewer)
-  and 7421 (Windows host) inside the network. Turn it off by org setting or `DisableLANMode` if
+- **LAN mode** (direct connections, as in personal use) uses one port on the computer being controlled: 7420 on a Mac,
+  7421 on Windows, 7422 on Linux. TCP carries everything, and UDP the picture where it gets through. A Windows PC that
+  lets a Mac dial it (reverse connect) also listens on TCP 7420. Turn LAN mode off by org setting or `DisableLANMode` if
   you want every session to go through Glide Cloud's sign-in, policy and audit.
 
 ## 6. Verify
@@ -241,7 +248,6 @@ The host's menu bar menu says "Managed by <organization>" once it has enrolled.
 ```powershell
 Get-ItemProperty HKLM:\SOFTWARE\Policies\Glide
 Get-ItemProperty HKLM:\SOFTWARE\Glide\Installer
-Get-AuthenticodeSignature "C:\Program Files\Glide\Glide.exe" | Format-List Status, SignerCertificate
 Get-NetFirewallRule -DisplayName 'Glide*' | Format-Table DisplayName, Profile, Enabled
 ```
 
@@ -257,7 +263,7 @@ Common problems:
 | "host offline" | The host app runs (Mac: LaunchAgent; Windows: `HOSTAUTOSTART=1` or start it); WebSockets allowed by the proxy |
 | Session starts but stays black (Mac) | Screen Recording not yet allowed by the user |
 | No remote input (Mac) | PPPC profile installed and its code requirement matches the deployed app (`codesign -dr - /Applications/Glide.app`) |
-| SmartScreen warning on Windows | The file is signed (check above); a new signing identity needs some downloads to build reputation |
+| SmartScreen warning on Windows | The `.msi` and the programs in it aren't code-signed. Compare the hash with `SHA256SUMS`, or run `gh attestation verify <file> --repo sudoBrandino/glide` |
 
 ## 7. Update
 

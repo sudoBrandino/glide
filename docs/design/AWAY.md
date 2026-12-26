@@ -206,6 +206,8 @@ Could someone who runs a server use the hosts connected to it to flood somebody 
 - An answer counts only with the 64 random bits of the question. A paired computer gone bad can forge the source of its packets, but it can't make
   somebody else's address look as if it had answered, so the session is never sent there.
 - The server names the STUN servers. A host asks at most 4, three small questions each, and only during a real call, on public addresses.
+  So a server can also make up the "own" address that a computer learns from them. The computer passes it on, and the paired one sends its few
+  small packets there, within the same limits as above.
 - Rings are limited per viewer and in total, and at most 2 tunnels wait for their first packet, one for each viewer. A viewer has at most 3 of the 4
   tunnels, so another one always finds a place.
 - A link from another computer must be `https`, so it can't point a computer at a program of its own.

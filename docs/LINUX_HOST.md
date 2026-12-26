@@ -115,6 +115,7 @@ The same without the window. Run these on the PC, as yourself and not with `sudo
 | `glide host pair` | Pairs another computer |
 | `glide host paired` | Lists the paired computers |
 | `glide host unpair NAME` | Removes one |
+| `glide host files on`, `glide host files off` | Lets paired computers open this PC's folders [in a window](USER_GUIDE.md#files-window), or not |
 | `glide host anywhere LINK` | Lets paired computers reach this one from anywhere, through [your own small server](USER_GUIDE.md#from-anywhere-with-your-own-server) |
 | `glide host anywhere`, `glide host anywhere off` | Shows which server that is, or turns it off |
 
@@ -236,14 +237,14 @@ for every computer. On Linux:
   black monitor can't show a text that says so. While a color filter such as hyprsunset runs, it can't start: only
   one program can use the monitors' color tables.
   [More limits](USER_GUIDE.md#hide-the-screen).
-- To turn it off, set `"power": {"enabled": false}` or `"privacyScreen": {"enabled": false}` in
-  `~/.config/glide/host.json`. Both apply at once.
+- To turn it off, use the two switches under **This computer** in Glide's window, or set `"power": {"enabled": false}` or
+  `"privacyScreen": {"enabled": false}` in `~/.config/glide/host.json`. Both apply at once.
 
 ## Control another computer
 
 Allow it on the other computer first: in Glide's settings on a Mac or a Windows PC, or
 [as above](#let-other-computers-in) on Linux. Then open **Glide** from the launcher here (from Glide 1.0 on)
-and choose **Add computer**. A computer in the same network that waits to be paired shows up there; for any other,
+and choose **Add computer**. A computer in the same network that waits to be paired shows up there ([needs Avahi](#in-a-terminal)); for any other,
 enter its address. If both are on the same Tailscale network, it is already in the list. Enter or a double-click
 connects; each computer gets a window of its own. If two entries are the same computer, their menu (right-click)
 offers to combine them. **Settings** is on the same window and in the menu of each connection, and changes hold
@@ -259,11 +260,12 @@ The address is the other computer's name or IP address. Glide finds out by itsel
 PC or a Linux PC answers there; add `:PORT` only if Glide uses another port there. If both computers are on Tailscale, Glide uses that by itself.
 
 In the same network you don't need the address: start pairing on the other computer, run `glide connect` alone,
-and choose from the list. This uses Avahi, too ([above](#let-other-computers-in)).
+and choose from the list. This uses Avahi, too ([above](#in-a-terminal)).
 
-**The first time,** let the other computer accept a new one: **Glide → Pair New Viewer…** on a Mac,
-**This computer → Pair a computer** on a Windows PC, `glide host pair` on Linux. Both sides then show, or
-ask for, the same six digits. Confirm only if they match.
+**The first time,** let the other computer accept a new one: **Settings → This Computer → Pair New Viewer…** on a Mac,
+**This computer → Pair a computer** on a Windows or Linux PC (or `glide host pair` on Linux). Then click **Pair** here. This
+computer shows six digits. A Mac shows them, too: compare. A Windows or Linux PC asks for them: type them there. Confirm
+only if they match.
 
 The window belongs to the other computer: while it has the keyboard, Super+1 or Super+W go there too. Move
 the mouse to the middle of the window's upper edge for the bar with the menu, full screen and close.
@@ -297,7 +299,7 @@ says so too; without a program that shows notifications with buttons (Omarchy ha
 and Macs can't take a microphone yet.
 
 **Files and folders:** drag them from a file manager onto the window, or copy them and choose **Files → Send
-files copied here** in the menu. The other computer saves them. On a Windows PC or a Mac (macOS 15 or later) you can also
+files copied here to …** in the menu. The other computer saves them. On a Windows PC or a Mac (macOS 15 or later) you can also
 paste files you copied here straight into any folder; clipboard sync has to be on. Hyprland and Sway don't pass on drags from
 programs that run under Xwayland: copy there instead. To get files, copy them there and paste them here in any
 folder of the file manager, with clipboard sync on (not on GNOME). Or press Ctrl+Alt+Shift+V: then they land in the folder `Glide` in your Downloads folder, readable only by you, and Glide
@@ -316,10 +318,10 @@ Glide also runs on GNOME and KDE Plasma 6, with their Wayland sessions. X11 sess
 with test programs on the other side. The same on Fedora 45 with KDE Plasma 6.8; there GNOME 51.2 only without a
 screen: picture, input and clipboard. No computer with a real graphics card was tested, and no older version.
 
-### Install it on Ubuntu or Fedora
+### Build it on Ubuntu or Fedora
 
-There is no package for them yet. Build Glide on the computer from this repository's source, with a
-current [Rust](https://rustup.rs):
+From Glide 1.0 on, there is [a package](#install) for them. To build Glide on the computer from this repository's source
+instead, you need a current [Rust](https://rustup.rs):
 
 ```sh
 # Ubuntu 26.04
@@ -335,7 +337,7 @@ sudo install -Dm644 packaging/linux/glide-host.service -t /usr/lib/systemd/user
 sudo install -Dm644 packaging/linux/dev.brandino.glide.desktop -t /usr/share/applications
 ```
 
-**Fedora's own FFmpeg doesn't work with Glide yet:** its H.264 encoder wants the picture in another form.
+On Fedora, H.264 needs [one more package](#fedora-and-h264).
 
 Then log out and in once. KDE lets a program show and control the screen without a question only if its launcher
 entry, the last of those files, says so. The entry names `/usr/bin/glide`, so Glide has to be there.
