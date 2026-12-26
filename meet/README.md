@@ -13,13 +13,16 @@ your screen or your files: it can't read a session, change it or start one. What
 
 ```
 git clone https://github.com/sudoBrandino/glide && cd glide/meet/docker
+echo GLIDE_MEET_HOST=meet.example.org > .env
 docker compose build meet
 (umask 077; docker compose run --rm --no-deps meet init https://meet.example.org --docker > config.toml)
 sudo chown 65532 config.toml
-echo GLIDE_MEET_HOST=meet.example.org > .env
 docker compose up -d
 docker compose exec meet /glide-meet link
 ```
+
+Put the name of your machine in both places where it says `meet.example.org`. Docker Compose needs `.env` for every one of these commands,
+so write it first.
 
 The program runs in its container as a user of its own (65532) without any rights. So `config.toml`, which has the access key,
 belongs to that user, and nobody else on the machine can read it. Other containers often use the same number, so don't give them this folder.

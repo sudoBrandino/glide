@@ -93,7 +93,7 @@ relays or a peer relay (another device in your tailnet set up to forward traffic
 
 To reach your computers from anywhere without Tailscale, you can give Glide the link of a meeting point: a small server
 that you or somebody you know runs ([its README](../meet/README.md)). Glide has none built in, and its maintainers
-run none. Without a link, nothing in this section happens.
+run none. Without a link, nothing in this section happens. The iPhone and iPad app has no meeting point.
 
 You enter the link on one computer. Computers paired with it take it over the next time they are connected. A computer that is now
 reachable through a server it got this way says so, with the server's name and the computer it came from, until you have
