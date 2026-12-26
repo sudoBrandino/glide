@@ -7,11 +7,15 @@ use crate::update::shown::{Do, Shown};
 use egui::accesskit::{Live, Role};
 use egui::{pos2, vec2, Align2, Id, Pos2, Rect, Stroke, StrokeKind, Ui, WidgetInfo};
 
-/// Draws it from `at` down, `width` wide. Returns how high it was, and what was chosen.
-pub fn show(ui: &mut Ui, key: Id, at: Pos2, width: f32, s: &Shown) -> (f32, Option<Do>) {
+/// Draws it from `at` down, `width` wide. Returns how high it was, and what was chosen. `aside`: the
+/// window has something else to do first, so no button here is the blue one.
+pub fn show(ui: &mut Ui, key: Id, at: Pos2, width: f32, s: &Shown, aside: bool) -> (f32, Option<Do>) {
     let c = Palette::of(ui.ctx());
     let mut chosen = None;
-    let shown: Vec<(Do, Button)> = s.buttons.iter().enumerate().map(|(i, (what, label))| (*what, Button::new(label, if i == 0 && !matches!(what, Do::Cancel | Do::Look | Do::Site) { Kind::Primary } else { Kind::Secondary }))).collect();
+    let shown: Vec<(Do, Button)> = s.buttons.iter().enumerate().map(|(i, (what, label))| {
+        let first = i == 0 && !matches!(what, Do::Cancel | Do::Look | Do::Site);
+        (*what, Button::new(label, if first && !aside { Kind::Primary } else if i == 0 || !aside { Kind::Secondary } else { Kind::Quiet }))
+    }).collect();
     let widths: Vec<f32> = shown.iter().map(|(_, b)| b.width(ui.painter())).collect();
     let all: f32 = widths.iter().sum::<f32>() + 8.0 * widths.len().saturating_sub(1) as f32;
     let cross = if s.close.is_some() { 36.0 } else { 0.0 };
@@ -24,7 +28,7 @@ pub fn show(ui: &mut Ui, key: Id, at: Pos2, width: f32, s: &Shown) -> (f32, Opti
     if s.busy.is_some() {
         w::spinner(ui, mid, 7.0, c.muted);
     } else {
-        icons::INFO.draw(ui.painter(), mid, 19.0, if c.contrast { c.text } else if s.problem { c.warning } else { c.accent });
+        icons::INFO.draw(ui.painter(), mid, 19.0, if c.contrast { c.text } else if s.problem { c.warning } else { c.muted });
     }
     let mut y = at.y + 1.0;
     let head = w::paragraph(ui, key.with("title"), pos2(text_at, y), &s.title, Type::Strong, c.text, room);
@@ -38,7 +42,7 @@ pub fn show(ui: &mut Ui, key: Id, at: Pos2, width: f32, s: &Shown) -> (f32, Opti
         y += 8.0;
         let bar = Rect::from_min_size(pos2(text_at, y), vec2(room, 4.0));
         ui.painter().rect_filled(bar, 2.0, c.border);
-        ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(room * done.clamp(0.0, 1.0), 4.0)), 2.0, c.accent);
+        ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(room * done.clamp(0.0, 1.0), 4.0)), 2.0, c.accent_ink);
         let r = ui.interact(bar, key.with("bar"), egui::Sense::hover());
         r.widget_info(|| WidgetInfo::labeled(Role::ProgressIndicator, true, format!("{} %", (done * 100.0) as u32)));
         y += 4.0;
@@ -90,7 +94,7 @@ const IN: f32 = 16.0;
 pub fn banner(ui: &mut Ui, key: Id, at: Pos2, width: f32, s: &Shown) -> (f32, Option<Do>) {
     let c = Palette::of(ui.ctx());
     let under = ui.painter().add(egui::Shape::Noop);
-    let (h, chosen) = show(ui, key, at + vec2(IN, IN), width - 2.0 * IN, s);
+    let (h, chosen) = show(ui, key, at + vec2(IN, IN), width - 2.0 * IN, s, true);
     let r = Rect::from_min_size(at, vec2(width, h + 2.0 * IN));
     ui.painter().set(under, egui::epaint::RectShape::new(r, R_CARD, c.surface, Stroke::new(1.0, c.border), StrokeKind::Outside));
     (r.height(), chosen)

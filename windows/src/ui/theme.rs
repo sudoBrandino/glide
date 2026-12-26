@@ -1,6 +1,6 @@
-//! Glide's colors, type and spacing in its own windows. The colors are the brand's
-//! (`brand/tokens.json`; a test compares them), in dark and light, and Windows' own system colors
-//! while a contrast theme is on.
+//! Glide's colors, type and spacing in its own windows, in dark and light: gray surfaces, one blue for
+//! what to do next, and the brand's colors for the mark and for good, attention and danger
+//! (`brand/tokens.json`; a test compares them). Windows' own system colors while a contrast theme is on.
 
 use egui::{Color32, Context, FontFamily, FontId, Id};
 
@@ -26,9 +26,12 @@ pub struct Palette {
     pub text: Color32,
     pub muted: Color32,
     pub faint: Color32,
+    /// Under white words: a button, a switch that is on.
     pub accent: Color32,
     pub accent_hover: Color32,
     pub accent_press: Color32,
+    /// Blue words, icons and lines on the window itself.
+    pub accent_ink: Color32,
     /// The tint behind an icon or a chosen item.
     pub accent_muted: Color32,
     pub on_accent: Color32,
@@ -37,22 +40,26 @@ pub struct Palette {
     pub danger: Color32,
 }
 
+/// The blue of the mark on a dark ground.
+pub const MARK_DARK: Color32 = c(0x4F7DFF);
+
 pub const DARK: Palette = Palette {
     dark: true,
     contrast: false,
-    bg: c(0x080B11),
-    surface: c(0x0F141F),
-    subtle: c(0x161D2B),
-    elevated: c(0x1C2436),
-    border: c(0x222B3D),
-    border_strong: c(0x33415C),
-    text: c(0xF5F7FA),
-    muted: c(0x9AA5B8),
-    faint: c(0x7B879C),
-    accent: c(0x4F7DFF),
-    accent_hover: c(0x6E96FF),
-    accent_press: c(0x3A64E6),
-    accent_muted: c(0x1A2B54),
+    bg: c(0x0A0A0C),
+    surface: c(0x131316),
+    subtle: c(0x1B1B20),
+    elevated: c(0x26262C),
+    border: c(0x29292F),
+    border_strong: c(0x3D3D47),
+    text: c(0xF5F5F7),
+    muted: c(0xA1A1AA),
+    faint: c(0x8E8E98),
+    accent: c(0x2E5BE3),
+    accent_hover: c(0x3B68EE),
+    accent_press: c(0x244BC4),
+    accent_ink: c(0x6690FF),
+    accent_muted: c(0x182140),
     on_accent: c(0xFFFFFF),
     success: c(0x22C55E),
     warning: c(0xF59E0B),
@@ -62,18 +69,19 @@ pub const DARK: Palette = Palette {
 pub const LIGHT: Palette = Palette {
     dark: false,
     contrast: false,
-    bg: c(0xF7F8FC),
+    bg: c(0xF7F7F8),
     surface: c(0xFFFFFF),
-    subtle: c(0xEEF1F7),
-    elevated: c(0xE6EAF3),
-    border: c(0xD8DFEB),
-    border_strong: c(0xB5C1D6),
-    text: c(0x0B101B),
-    muted: c(0x47546B),
-    faint: c(0x59677E),
+    subtle: c(0xF3F3F5),
+    elevated: c(0xE8E8EC),
+    border: c(0xDEDEE3),
+    border_strong: c(0xB9B9C2),
+    text: c(0x111114),
+    muted: c(0x52525B),
+    faint: c(0x63636D),
     accent: c(0x2450E0),
     accent_hover: c(0x3662F0),
     accent_press: c(0x1B3FB8),
+    accent_ink: c(0x2450E0),
     accent_muted: c(0xE5ECFF),
     on_accent: c(0xFFFFFF),
     success: c(0x15803D),
@@ -109,6 +117,7 @@ impl Palette {
             accent: s.highlight,
             accent_hover: s.highlight,
             accent_press: s.highlight,
+            accent_ink: s.highlight,
             accent_muted: s.window,
             on_accent: s.highlight_text,
             success: s.text,
@@ -127,7 +136,7 @@ impl Palette {
             v.weak_text_color = Some(self.faint);
             v.selection.bg_fill = if self.contrast { self.accent } else { self.accent.gamma_multiply(0.40) };
             v.selection.stroke.color = if self.contrast { self.on_accent } else { self.text };
-            v.text_cursor.stroke = egui::Stroke::new(1.5, self.accent);
+            v.text_cursor.stroke = egui::Stroke::new(1.5, self.accent_ink);
             s.interaction.selectable_labels = false;
             s.spacing.item_spacing = egui::Vec2::ZERO;
             // A thin bar over the edge, wider under the pointer; nothing around it.
@@ -217,30 +226,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn colors_are_the_brand_tokens() {
+    fn the_brands_colors_are_its_tokens() {
         let t: serde_json::Value = serde_json::from_str(include_str!("../../../brand/tokens.json")).unwrap();
-        for (name, p) in [("dark", DARK), ("light", LIGHT)] {
-            for (token, color) in [
-                ("bg", p.bg),
-                ("surface", p.surface),
-                ("surfaceSubtle", p.subtle),
-                ("surfaceElevated", p.elevated),
-                ("border", p.border),
-                ("borderStrong", p.border_strong),
-                ("text", p.text),
-                ("textMuted", p.muted),
-                ("textSubtle", p.faint),
-                ("accent", p.accent),
-                ("accentBright", p.accent_hover),
-                ("accentDeep", p.accent_press),
-                ("accentMuted", p.accent_muted),
-                ("onAccent", p.on_accent),
-                ("success", p.success),
-                ("warning", p.warning),
-                ("danger", p.danger),
-            ] {
+        for (name, p, mark) in [("dark", DARK, MARK_DARK), ("light", LIGHT, LIGHT.accent)] {
+            for (token, color) in [("accent", mark), ("onAccent", p.on_accent), ("success", p.success), ("warning", p.warning), ("danger", p.danger)] {
                 let hex = format!("#{:02X}{:02X}{:02X}", color.r(), color.g(), color.b());
                 assert_eq!(t["colors"][name][token], hex.as_str(), "{name}.{token}");
+            }
+        }
+    }
+
+    /// The contrast of two colors, as WCAG counts it.
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let light = |c: Color32| {
+            let [r, g, b, _] = egui::Rgba::from(c).to_array();
+            0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
+        };
+        let (a, b) = (light(a), light(b));
+        a.max(b) / a.min(b)
+    }
+
+    /// Every pair of colors that words are drawn in reaches AA (4.5), and what isn't words 3.
+    #[test]
+    fn words_can_be_read() {
+        for (name, p) in [("dark", DARK), ("light", LIGHT)] {
+            for (i, blue) in [p.accent, p.accent_hover, p.accent_press].into_iter().enumerate() {
+                assert!(contrast(p.on_accent, blue) >= 4.5, "{name}: white on blue {i}: {}", contrast(p.on_accent, blue));
+            }
+            for (i, ground) in [p.bg, p.surface, p.subtle].into_iter().enumerate() {
+                for (what, ink) in [("text", p.text), ("muted", p.muted), ("faint", p.faint), ("blue", p.accent_ink), ("good", p.success)] {
+                    assert!(contrast(ink, ground) >= 4.5, "{name}: {what} on ground {i}: {}", contrast(ink, ground));
+                }
+                assert!(contrast(p.accent, ground) >= 3.0, "{name}: a blue button on ground {i}");
+            }
+            for ink in [p.text, p.muted, p.faint] {
+                assert!(contrast(ink, p.elevated) >= 4.5, "{name}: on what is chosen: {}", contrast(ink, p.elevated));
             }
         }
     }

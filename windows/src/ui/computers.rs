@@ -140,7 +140,9 @@ pub struct Computers {
 
 const SIDE: f32 = 224.0;
 const PAD: f32 = 32.0;
-const ROW: f32 = 66.0;
+const ROW: f32 = 60.0;
+/// Where a row's words begin, after its dot.
+const WORDS: f32 = 42.0;
 
 fn is_org(r: &Row) -> bool {
     r.id.starts_with(crate::cloud::viewer::ROW_PREFIX)
@@ -391,12 +393,12 @@ impl Computers {
         let c = Palette::of(ui.ctx());
         w::sidebar(ui, r);
         let p = ui.painter();
-        icons::mark(p, Rect::from_center_size(pos2(r.left() + 35.0, r.top() + 42.0), vec2(30.0, 30.0)), &c);
-        w::text(p, pos2(r.left() + 58.0, r.top() + 42.0), Align2::LEFT_CENTER, "Glide", Type::Wordmark, c.text);
+        icons::mark(p, Rect::from_center_size(pos2(r.left() + 35.0, r.top() + w::TITLE), vec2(30.0, 30.0)), &c);
+        w::text(p, pos2(r.left() + 58.0, r.top() + w::TITLE), Align2::LEFT_CENTER, "Glide", Type::Wordmark, c.text);
 
-        let mut y = r.top() + 84.0;
+        let mut y = r.top() + 94.0;
         let mut place = |ui: &Ui, name: &str, key: &'static str, icon: Icon, here: bool| {
-            let at = Rect::from_min_size(pos2(r.left() + 12.0, y), vec2(r.width() - 24.0, 38.0));
+            let at = Rect::from_min_size(pos2(r.left() + 12.0, y), vec2(r.width() - 24.0, w::NAV));
             y += 42.0;
             w::nav(ui, id(key), at, name, icon, here).clicked()
         };
@@ -407,40 +409,28 @@ impl Computers {
             }
         }
 
-        let sharing = !self.facts.sharing.0.is_empty();
         // Both are settings, so they stand together, away from the page that is shown here.
-        let at = Rect::from_min_size(pos2(r.left() + 12.0, r.bottom() - if sharing { 94.0 } else { 50.0 }), vec2(r.width() - 24.0, 38.0));
-        if w::nav(ui, id("nav-this"), at.translate(vec2(0.0, -42.0)), "This computer", icons::THIS_COMPUTER, false).clicked() {
+        let at = Rect::from_min_size(pos2(r.left() + 12.0, r.bottom() - 12.0 - w::NAV), vec2(r.width() - 24.0, w::NAV));
+        // Whether this computer can be controlled: always in sight, one click from its settings.
+        let (text, tone) = &self.facts.sharing;
+        let about = (!text.is_empty()).then(|| w::wrapped_rows(ui.painter(), text, Type::Caption, c.muted, at.width() - 48.0, 2));
+        let high = w::NAV + about.as_ref().map_or(0.0, |g| g.size().y + 4.0);
+        let this = Rect::from_min_size(pos2(at.left(), at.top() - 4.0 - high), vec2(at.width(), high));
+        if w::nav(ui, id("nav-this"), this, "This computer", icons::THIS_COMPUTER, false).clicked() {
             out.push(Action::ThisComputer);
+        }
+        if let Some(about) = about {
+            w::described(ui, id("nav-this"), text);
+            ui.painter().galley(pos2(this.left() + 40.0, this.top() + w::NAV - 6.0), about, c.muted);
+            let mid = pos2(this.right() - 16.0, this.top() + w::NAV / 2.0);
+            match tone {
+                Tone::Idle => icons::ring(ui.painter(), mid, 4.0, c.faint),
+                Tone::Good => icons::dot(ui.painter(), mid, 4.0, c.success),
+                Tone::Attention => icons::dot(ui.painter(), mid, 4.0, c.warning),
+            }
         }
         if w::nav(ui, id("nav-settings"), at, "Settings", icons::SETTINGS, false).clicked() {
             out.push(Action::Settings);
-        }
-
-        // Whether this computer can be controlled: always in sight, one click from its settings.
-        let (text, tone) = &self.facts.sharing;
-        if text.is_empty() {
-            return;
-        }
-        let at = Rect::from_min_max(pos2(r.left() + 12.0, r.bottom() - 50.0), pos2(r.right() - 12.0, r.bottom() - 12.0));
-        let resp = ui.interact(at, id("sharing"), Sense::click());
-        resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, text));
-        let hover = w::ease(ui.ctx(), id("sharing").with("hover"), resp.hovered());
-        ui.painter().rect_filled(at, R_CONTROL, c.elevated.gamma_multiply(0.6 * hover));
-        let dot = match tone {
-            Tone::Idle => c.faint,
-            Tone::Good => c.success,
-            Tone::Attention => c.warning,
-        };
-        let mid = pos2(at.left() + 17.0, at.center().y);
-        if *tone != Tone::Idle && !c.contrast {
-            icons::dot(ui.painter(), mid, 7.0, dot.gamma_multiply(0.20));
-        }
-        icons::dot(ui.painter(), mid, 4.0, dot);
-        w::text_in(ui.painter(), pos2(at.left() + 34.0, at.center().y), Align2::LEFT_CENTER, text, Type::Caption, c.muted.lerp_to_gamma(c.text, hover), at.width() - 42.0);
-        w::focus_ring(ui, &resp, at, R_CONTROL);
-        if resp.clicked() {
-            out.push(Action::ThisComputer);
         }
     }
 
@@ -457,7 +447,7 @@ impl Computers {
         let nothing = self.rows.is_empty() && !filtered;
 
         // Title and actions.
-        let y = area.top() + 60.0;
+        let y = area.top() + w::TITLE;
         let title = w::heading(ui, id("title"), pos2(left, y), Align2::LEFT_CENTER, "Computers", Type::Title);
         let mut x = right;
         // Placed from the right, and shown from the left, which is how Tab goes through them.
@@ -466,7 +456,7 @@ impl Computers {
             x -= width + gap;
             at
         };
-        let add = Button::new("Add computer", Kind::Primary).icon(icons::PLUS);
+        let add = Button::new("Add computer", Kind::Secondary).icon(icons::PLUS);
         let add_at = (!nothing).then(|| place(add.width(ui.painter()), 8.0));
         let refresh_at = place(H_CONTROL, 4.0);
         // Without the sidebar, its places are here.
@@ -490,7 +480,7 @@ impl Computers {
             self.edit(None, Draft::new_default());
         }
         // Something about updates, above everything else.
-        let mut below = area.top() + 88.0;
+        let mut below = area.top() + 80.0;
         if let Some(s) = &self.facts.update {
             let (h, chosen) = super::updates::banner(ui, id("update"), pos2(left, below + 4.0), width, s);
             out.extend(chosen.map(Action::Update));
@@ -593,8 +583,10 @@ impl Computers {
                     y += ROW;
                     let round = egui::CornerRadius { nw: if i == 0 { 12 } else { 0 }, ne: if i == 0 { 12 } else { 0 }, sw: if i + 1 == rows.len() { 12 } else { 0 }, se: if i + 1 == rows.len() { 12 } else { 0 } };
                     self.row_ui(ui, at, round, r, out);
-                    if i > 0 {
-                        ui.painter().hline(left + 70.0..=right - 16.0, at.top(), Stroke::new(1.0, c.border.gamma_multiply(if c.contrast { 1.0 } else { 0.7 })));
+                    // None beside the selected one, which has its own edge.
+                    let chosen = |r: &Row| self.selected.as_ref() == Some(&r.id);
+                    if i > 0 && (c.contrast || !(chosen(r) || chosen(rows[i - 1]))) {
+                        ui.painter().hline(left + WORDS..=right - 16.0, at.top(), Stroke::new(1.0, c.border.gamma_multiply(if c.contrast { 1.0 } else { 0.7 })));
                     }
                 }
                 y += 18.0;
@@ -643,32 +635,28 @@ impl Computers {
         let hover = w::ease(ui.ctx(), me.with("hover"), over);
         let picked = w::ease(ui.ctx(), me.with("selected"), selected);
         let p = ui.painter();
-        let tint = c.subtle.lerp_to_gamma(c.accent_muted, if c.dark { 0.38 } else { 0.55 });
-        p.rect_filled(at, round, if c.contrast { Color32::TRANSPARENT } else { c.subtle.gamma_multiply(0.7 * hover).lerp_to_gamma(tint, picked) });
-        let ring = resp.has_focus() && keyboard_used(ui.ctx());
-        if picked > 0.0 && !ring {
-            let h = 26.0 * picked;
-            p.rect_filled(Rect::from_center_size(pos2(at.left() + 3.0, at.center().y), vec2(3.0, h)), 1.5, c.accent);
+        // What is selected is raised, with an edge of its own: not only another color.
+        if !c.contrast {
+            p.rect_filled(at, round, c.subtle.gamma_multiply(0.7 * hover * (1.0 - picked)));
+            p.rect(at.shrink(4.0), R_CONTROL, if c.dark { c.elevated } else { c.subtle }.gamma_multiply(picked), Stroke::new(1.0, c.border_strong.gamma_multiply(0.6 * picked)), StrokeKind::Inside);
         }
+        let ring = resp.has_focus() && keyboard_used(ui.ctx());
         if c.contrast && (selected || over) {
             p.rect_stroke(at.shrink(2.0), 8.0, Stroke::new(if selected { 2.0 } else { 1.0 }, c.accent), StrokeKind::Inside);
         }
 
-        // Picture.
-        let on = r.supported && r.online != Some(false);
-        let tile = Rect::from_center_size(pos2(at.left() + 36.0, at.center().y), vec2(40.0, 40.0));
-        let tile_fill = if on { c.accent_muted } else { c.elevated };
-        p.rect(tile, 10.0, if c.dark { tile_fill } else { tile_fill.lerp_to_gamma(c.surface, 0.75 * picked) }, Stroke::new(if c.contrast { 1.0 } else { 0.0 }, c.border), StrokeKind::Inside);
-        let laptop = ["book", "laptop", "air"].iter().any(|s| r.name.to_lowercase().contains(s));
-        let ink = if c.contrast { c.text } else if !on { c.faint } else if c.dark { c.accent_hover } else { c.accent };
-        if laptop { icons::LAPTOP } else { icons::DESKTOP }.draw(p, tile.center(), 21.0, ink);
-        if let Some(online) = r.online {
-            let at = tile.right_bottom() - vec2(3.0, 3.0);
-            icons::dot(p, at, 6.5, c.surface.lerp_to_gamma(tint, picked));
-            icons::dot(p, at, 4.0, if online { c.success } else { c.faint });
+        // Filled: green while it can be reached, gray while it is offline, small when nobody knows.
+        // A ring: not paired yet. The words at the right say the same.
+        let mid = pos2(at.left() + 23.0, at.center().y);
+        let ink = if r.active || r.online == Some(true) { c.success } else if c.contrast && r.online.is_none() { c.text } else { c.faint };
+        if !r.paired && !is_org(r) && r.online != Some(false) {
+            icons::ring(p, mid, 4.5, ink);
+        } else {
+            icons::dot(p, mid, if r.active || r.online.is_some() { 4.0 } else { 2.5 }, ink);
         }
 
-        // What to do with it: in sight on every row that can be used, strong on the selected one.
+        // What to do with it: in sight on every row that can be used, blue on the selected one, only
+        // words on the others until the pointer comes.
         let shown = w::ease(ui.ctx(), me.with("buttons"), over || selected);
         let items = !self.menu_items(r).is_empty();
         let center = at.center().y;
@@ -681,9 +669,9 @@ impl Computers {
         } else {
             "Connect"
         };
-        // One that is offline can still be tried, by a double-click or once it is selected.
-        let act = r.supported && (r.online != Some(false) || opening || open || shown > 0.0);
-        let kind = if selected && !opening { Kind::Primary } else { Kind::Secondary };
+        // One that is offline can still be tried.
+        let act = r.supported;
+        let kind = if selected && !opening { Kind::Primary } else if selected || over { Kind::Secondary } else { Kind::Quiet };
         let button = Button::new(label, kind).enabled(self.facts.in_use.as_ref() != Some(&r.id));
         let compact = at.width() < 430.0;
         let edge = at.right() - 12.0;
@@ -694,7 +682,7 @@ impl Computers {
         if act {
             let mut buttons = ui.new_child(egui::UiBuilder::new().id_salt(me.with("act")).max_rect(at));
             if r.online == Some(false) && !opening && !open {
-                buttons.multiply_opacity(shown);
+                buttons.multiply_opacity(0.65 + 0.35 * shown);
             }
             if button.show(&buttons, me.with("connect"), button_at).clicked() {
                 self.selected = Some(r.id.clone());
@@ -718,7 +706,7 @@ impl Computers {
                 ui.data_mut(|d| d.insert_temp(id("more"), more_at));
             }
             let mut quiet = ui.new_child(egui::UiBuilder::new().id_salt(me.with("fade")).max_rect(at));
-            quiet.multiply_opacity(0.55 + 0.45 * shown);
+            quiet.multiply_opacity(0.75 + 0.25 * shown);
             if w::icon_button(&quiet, me.with("more"), more_at, None, "More", true, selected && self.menu == Some(more_at)).clicked() {
                 self.selected = Some(r.id.clone());
                 self.menu = Some(more_at);
@@ -733,7 +721,7 @@ impl Computers {
 
         // Words.
         let p = ui.painter();
-        let left = at.left() + 70.0;
+        let left = at.left() + WORDS;
         let mut name_right = x;
         if !compact {
             let ink = match tone {
@@ -744,18 +732,18 @@ impl Computers {
             let a = w::text_in(p, pos2(x, center), Align2::RIGHT_CENTER, &aside, Type::Caption, if c.contrast { c.text } else { ink }, (x - left) * 0.5);
             name_right = a.left() - 16.0;
             if opening {
-                w::spinner(ui, pos2(a.left() - 15.0, center), 6.5, if c.contrast { c.text } else { c.accent });
+                w::spinner(ui, pos2(a.left() - 15.0, center), 6.5, if c.contrast { c.text } else { c.muted });
                 name_right -= 22.0;
             }
         }
-        let name = w::text_in(p, pos2(left, center - 10.0), Align2::LEFT_CENTER, &r.name, Type::Strong, if r.supported { c.text } else { c.muted }, name_right - left - 20.0);
+        let name = w::text_in(p, pos2(left, center - 10.0), Align2::LEFT_CENTER, &r.name, Type::Strong, if r.supported && (r.online != Some(false) || selected) { c.text } else { c.muted }, name_right - left - 20.0);
         if r.favorite {
             icons::star(p, pos2(name.right() + 12.0, center - 10.5), 14.0, star(&c));
         }
         let line = r.system.map(|s| format!("{} · {s}", r.address)).unwrap_or_else(|| r.address.clone());
         w::text_in(p, pos2(left, center + 11.0), Align2::LEFT_CENTER, &line, Type::Body, c.muted, name_right - left);
         if ring {
-            ui.painter().rect_stroke(at.shrink(3.0), 9.0, Stroke::new(2.0, if c.contrast { c.text } else { c.accent_hover }), StrokeKind::Inside);
+            ui.painter().rect_stroke(at.shrink(3.0), 9.0, Stroke::new(2.0, if c.contrast { c.text } else { c.accent_ink }), StrokeKind::Inside);
         }
     }
 
@@ -1134,7 +1122,7 @@ fn toggle(ui: &Ui, me: Id, at: Rect, name: &str, on: bool) -> Response {
     let hover = w::ease(ui.ctx(), me.with("hover"), r.hovered());
     let t = w::ease(ui.ctx(), me.with("on"), on);
     let p = ui.painter();
-    p.rect(at, R_CONTROL, c.surface.lerp_to_gamma(c.subtle, hover).lerp_to_gamma(c.accent_muted, t), Stroke::new(1.0, c.border.lerp_to_gamma(c.border_strong, hover).lerp_to_gamma(c.accent, t)), StrokeKind::Inside);
+    p.rect(at, R_CONTROL, c.surface.lerp_to_gamma(c.subtle, hover).lerp_to_gamma(c.elevated, t), Stroke::new(1.0, c.border.lerp_to_gamma(c.border_strong, hover).lerp_to_gamma(if c.contrast { c.accent } else { c.border_strong }, t)), StrokeKind::Inside);
     let mid = pos2(at.left() + 20.0, at.center().y);
     let ink = c.muted.lerp_to_gamma(c.text, hover.max(t));
     if on {
@@ -1172,8 +1160,8 @@ fn near(ui: &Ui, me: Id, at: Rect, n: &Near) -> Response {
     r.widget_info(|| WidgetInfo::labeled(Role::Button, new, format!("{}, {what}", n.found.name)));
     let hover = w::ease(ui.ctx(), me.with("hover"), new && r.hovered());
     let p = ui.painter();
-    p.rect(at, R_CONTROL, c.surface.lerp_to_gamma(c.subtle, hover), Stroke::new(1.0, c.border.lerp_to_gamma(c.accent, hover)), StrokeKind::Inside);
-    let ink = if !new { c.faint } else if c.contrast { c.text } else if c.dark { c.accent_hover } else { c.accent };
+    p.rect(at, R_CONTROL, c.surface.lerp_to_gamma(c.subtle, hover), Stroke::new(1.0, c.border.lerp_to_gamma(if c.contrast { c.accent } else { c.border_strong }, hover)), StrokeKind::Inside);
+    let ink = if !new { c.faint } else { c.muted };
     icons::DESKTOP.draw(p, pos2(at.left() + 24.0, at.center().y), 20.0, ink);
     let width = at.width() - 48.0 - 36.0;
     w::text_in(p, pos2(at.left() + 46.0, at.top() + 16.0), Align2::LEFT_CENTER, &n.found.name, Type::Label, if new { c.text } else { c.muted }, width);
@@ -1192,7 +1180,7 @@ fn link(ui: &Ui, me: Id, right: Pos2, name: &str) -> Response {
     let at = Align2::RIGHT_CENTER.anchor_size(right, vec2(size.x, 22.0));
     let r = ui.interact(at.expand2(vec2(4.0, 1.0)), me, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     r.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
-    let ink = if c.contrast { c.text } else if c.dark { c.accent_hover } else { c.accent };
+    let ink = if c.contrast { c.text } else { c.accent_ink };
     w::text(ui.painter(), right, Align2::RIGHT_CENTER, name, Type::Caption, ink);
     if r.hovered() || c.contrast {
         ui.painter().hline(at.x_range(), right.y + size.y / 2.0, Stroke::new(1.0, ink));
@@ -1221,8 +1209,8 @@ fn hint_height(ui: &Ui, text: &str, width: f32) -> f32 {
 
 fn hint_bar(ui: &Ui, at: Rect, text: &str, problem: bool) {
     let c = Palette::of(ui.ctx());
-    let ink = if problem { c.warning } else if c.dark { c.accent_hover } else { c.accent };
-    ui.painter().rect(at, R_CONTROL, if c.contrast { c.bg } else { c.accent_muted.gamma_multiply(if c.dark { 0.42 } else { 0.75 }) }, Stroke::new(1.0, if c.contrast { c.text } else { c.accent.gamma_multiply(0.28) }), StrokeKind::Inside);
+    let ink = if problem { c.warning } else { c.muted };
+    ui.painter().rect(at, R_CONTROL, c.surface, Stroke::new(1.0, c.border), StrokeKind::Inside);
     icons::INFO.draw(ui.painter(), pos2(at.left() + 22.0, at.top() + 20.5), 18.0, if c.contrast { c.text } else { ink });
     for (i, l) in wrap(ui, text, at.width() - 58.0).iter().enumerate() {
         w::text(ui.painter(), pos2(at.left() + 42.0, at.top() + 20.5 + 19.0 * i as f32), Align2::LEFT_CENTER, l, Type::Body, c.text);
@@ -1255,11 +1243,11 @@ fn picture(ui: &Ui, mid: Pos2, c: &Palette) {
     };
     let back = Rect::from_center_size(mid + vec2(22.0, -10.0), vec2(116.0, 76.0));
     let front = Rect::from_center_size(mid + vec2(-26.0, 12.0), vec2(116.0, 76.0));
-    screen(back, c.accent.gamma_multiply(if c.contrast { 1.0 } else { 0.75 }), if c.contrast { c.bg } else { c.accent_muted });
+    screen(back, c.accent_ink.gamma_multiply(if c.contrast { 1.0 } else { 0.75 }), if c.contrast { c.bg } else { c.accent_muted });
     screen(front, c.border_strong, c.surface);
     for (i, w) in [44.0, 64.0, 30.0].into_iter().enumerate() {
         let at = front.min + vec2(16.0, 19.0 + 15.0 * i as f32);
-        p.rect_filled(Rect::from_min_size(at, vec2(w, 5.0)), 2.5, if i == 1 { c.accent } else { c.border_strong });
+        p.rect_filled(Rect::from_min_size(at, vec2(w, 5.0)), 2.5, if i == 1 { c.accent_ink } else { c.border_strong });
     }
 }
 
@@ -1570,7 +1558,7 @@ mod tests {
         assert_eq!(v.selected.as_deref(), Some("b"));
         assert_eq!(press(&mut w, &mut v, vec![key(Key::Enter, Modifiers::NONE)]), vec![]);
         // Its button stops it.
-        let at = pos2(960.0 - 32.0 - 12.0 - 36.0 - 40.0, 276.0);
+        let at = w.place(row_id("b").with("connect")).center();
         let mut got = Vec::new();
         for e in click(at, egui::PointerButton::Primary) {
             w.frame(0.05, e, |ui| got.extend(v.ui(ui)));
@@ -1588,6 +1576,19 @@ mod tests {
             w.frame(0.05, e, |ui| got.extend(v.ui(ui)));
         }
         assert_eq!(got, vec![Action::Cancel("b".into())]);
+    }
+
+    /// Not only once the pointer is on the row: there may be none, or nobody who sees it.
+    #[test]
+    fn what_a_row_does_is_always_there() {
+        let mut w = Window::new(DARK, (960.0, 1000.0), 1.0);
+        let mut v = view();
+        press(&mut w, &mut v, vec![]);
+        for r in &v.rows {
+            let there = |what: &str| w.surface.ctx.read_response(row_id(&r.id).with(what)).is_some();
+            assert_eq!(there("connect"), r.supported, "{}", r.name);
+            assert_eq!(there("more"), !v.menu_items(r).is_empty(), "{}", r.name);
+        }
     }
 
     #[test]

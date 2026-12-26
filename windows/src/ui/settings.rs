@@ -437,11 +437,11 @@ impl Settings {
         let wide = r.width() > 100.0;
         let mut y = r.top() + 60.0;
         if wide {
-            w::text(ui.painter(), pos2(r.left() + 22.0, r.top() + 42.0), Align2::LEFT_CENTER, "Settings", Type::Wordmark, Palette::of(ui.ctx()).text);
-            y = r.top() + 84.0;
+            w::text(ui.painter(), pos2(r.left() + 22.0, r.top() + w::TITLE), Align2::LEFT_CENTER, "Settings", Type::Wordmark, Palette::of(ui.ctx()).text);
+            y = r.top() + 94.0;
         }
         if self.facts.back {
-            let at = Rect::from_min_size(pos2(r.left() + 12.0, y), vec2(r.width() - 24.0, 38.0));
+            let at = Rect::from_min_size(pos2(r.left() + 12.0, y), vec2(r.width() - 24.0, w::NAV));
             let resp = w::nav(ui, id("back"), at, "Computers", icons::CHEVRON_LEFT, false);
             if !wide {
                 w::tooltip(ui, &resp, "Computers");
@@ -452,7 +452,7 @@ impl Settings {
             y += 50.0;
         }
         for p in self.places() {
-            let at = Rect::from_min_size(pos2(r.left() + 12.0, y), vec2(r.width() - 24.0, 38.0));
+            let at = Rect::from_min_size(pos2(r.left() + 12.0, y), vec2(r.width() - 24.0, w::NAV));
             let resp = w::nav(ui, id("place").with(p.title()), at, p.title(), p.icon(), p == self.place);
             if !wide {
                 w::tooltip(ui, &resp, p.title());
@@ -469,8 +469,8 @@ impl Settings {
         let width = (area.width() - 2.0 * pad).min(720.0);
         let left = area.left() + ((area.width() - width) / 2.0).max(pad).round();
         let place = self.place;
-        w::heading(ui, id("title").with(place.title()), pos2(left, area.top() + 60.0), Align2::LEFT_CENTER, place.title(), Type::Title);
-        let view = Rect::from_min_max(pos2(area.left(), area.top() + 92.0), area.max);
+        w::heading(ui, id("title").with(place.title()), pos2(left, area.top() + w::TITLE), Align2::LEFT_CENTER, place.title(), Type::Title);
+        let view = Rect::from_min_max(pos2(area.left(), area.top() + 84.0), area.max);
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt(place.title()).max_rect(view));
         child.shrink_clip_rect(view);
         ScrollArea::vertical().id_salt("page").auto_shrink(false).show(&mut child, |ui| {
@@ -505,6 +505,9 @@ impl Settings {
         let Some(h) = self.facts.host.clone() else { return };
         let c = p.colors();
         let pc = self.facts.system.computer();
+        // One blue button: what to do first here.
+        let news = h.anywhere.as_ref().and_then(Anywhere::news).is_some();
+        let repair = !news && self.facts.system != System::Linux && h.firewall.as_ref().is_some_and(|f| f.can_repair);
         // Another computer turned something on here: said until somebody has read it.
         if let Some((title, text)) = h.anywhere.as_ref().and_then(Anywhere::news) {
             let can_turn_off = h.anywhere.as_ref().is_some_and(|a| a.server.is_some());
@@ -622,7 +625,7 @@ impl Settings {
         }
         let open = h.pairing_left.is_some();
         card.row(44.0, |ui, r| {
-            let b = Button::new(if open { "Stop pairing" } else { "Pair a computer" }, if open || !h.paired.is_empty() { Kind::Secondary } else { Kind::Primary }).enabled(open || h.can_pair);
+            let b = Button::new(if open { "Stop pairing" } else { "Pair a computer" }, if open || news || repair || !h.paired.is_empty() { Kind::Secondary } else { Kind::Primary }).enabled(open || h.can_pair);
             let bw = b.width(ui.painter());
             if b.show(ui, id("pair"), Rect::from_min_size(pos2(r.right() - bw, r.top() + 2.0), vec2(bw, H_CONTROL))).clicked() {
                 out.push(Action::Pairing(!open));
@@ -714,7 +717,7 @@ impl Settings {
                 }
                 let mut x = r.right();
                 if f.can_repair {
-                    let b = Button::new(if linux { "Allow Glide…" } else { "Repair" }, if linux { Kind::Secondary } else { Kind::Primary }).icon(icons::SHIELD).enabled(!f.busy);
+                    let b = Button::new(if linux { "Allow Glide…" } else { "Repair" }, if repair { Kind::Primary } else { Kind::Secondary }).icon(icons::SHIELD).enabled(!f.busy);
                     let bw = b.width(ui.painter());
                     if b.show(ui, id("repair"), Rect::from_min_size(pos2(x - bw, r.top()), vec2(bw, H_CONTROL))).clicked() {
                         out.push(Action::RepairFirewall);
@@ -799,7 +802,7 @@ impl Settings {
             p.title("Updates");
             let mut card = Card::new(p);
             card.row(20.0, |ui, r| {
-                let (h, chosen) = super::updates::show(ui, id("update"), r.min, r.width(), &u.state);
+                let (h, chosen) = super::updates::show(ui, id("update"), r.min, r.width(), &u.state, false);
                 out.extend(chosen.map(Action::Update));
                 h
             });
