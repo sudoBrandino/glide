@@ -579,11 +579,10 @@ mod tests {
         let clip = split_access_units(Codec::H264, include_bytes!("../../assets/h264_high_420_8.h264"));
         let mut d = Decoder::new(Kind::Processor).unwrap();
         d.open(Codec::H264).unwrap();
-        // SAFETY: the context that `open` made; nothing decodes yet.
-        unsafe {
-            assert_eq!((*d.ctx).max_pixels, i64::from(PIXELS_MAX));
-            (*d.ctx).max_pixels = 100;
-        }
+        // SAFETY: null or the context that `open` made; nothing else uses it meanwhile.
+        let ctx = unsafe { d.ctx.as_mut() }.unwrap();
+        assert_eq!(ctx.max_pixels, i64::from(PIXELS_MAX));
+        ctx.max_pixels = 100;
         assert!(d.decode_unit(&clip[0].data).is_err());
         assert_eq!(d.size(), None);
         d.open(Codec::H264).unwrap();
