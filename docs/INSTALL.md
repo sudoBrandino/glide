@@ -105,12 +105,10 @@ window lists your computers.
 Glide shows Settings → This Computer by itself when a permission is missing. Opening a newer
 download while Glide runs offers to replace it, keeping the settings and pairings.
 
-**Signing.** Releases are signed either with Glide's Apple Developer ID (notarized) or, before
-that is in place, with the project's own certificate, "Glide Release Signing". Both keep the
-signature's identity the same from release to release, so macOS keeps the Screen Recording and
-Accessibility grants across updates. The first notarized release after one without asks for both once more, because
-its signature is a new one. (Builds signed ad hoc, as pull-request builds are, need both
-again after every update.) Only the Developer ID avoids Gatekeeper's question on the first launch.
+**Signing.** From 1.0 on, releases are signed with Glide's Apple Developer ID and notarized; the ones before with the
+project's own certificate, "Glide Release Signing". macOS ties the Screen Recording and Accessibility grants to the
+certificate, so the first notarized release asks for both once more. (Builds signed ad hoc, as pull-request builds are,
+need both again after every update.) Only the Developer ID avoids Gatekeeper's question on the first launch.
 The first release with the bundle id `dev.brandino.glide.host` (earlier:
 `io.github.sudobrandino.glide.host`) asks for both permissions once more. After an update, open
 Glide once if it doesn't start at login by itself: macOS ties the login item to the exact
@@ -500,7 +498,7 @@ Details: [VIRTUAL_DISPLAY.md](VIRTUAL_DISPLAY.md).
 when there is one and what is new. **Update** installs it: Glide closes and opens again. Settings has the same
 under **Updates**, with **Look now**. It waits until nobody uses Glide on this computer, and if the new version
 doesn't run well, the old one comes back by itself. That version is offered again after three days, and
-Settings lets you try it before. Pairings, settings, "open at login" and the Mac's permissions stay.
+Settings lets you try it before. Pairings, settings and "open at login" stay.
 
 **The other computer, from here.** If the computer you control has an older Glide, the session's menu has
 **Update Glide There**. It gets the new version itself, restarts Glide, and you are connected again. It doesn't
@@ -533,8 +531,8 @@ as a file); add `--force` (Mac) or `-Force` (PC) to update anyway and end the se
    `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.brandino.glide.host.plist`
    (or open Glide). Coming from 0.4.x or earlier, the agent was
    `io.github.sudobrandino.glide.host.plist`: `install.sh` moves it to the new label for you.
-2. A release signed ad hoc counts as a new app for macOS, which may ignore the old permissions
-   (Developer ID and "Glide Release Signing" builds keep them). If capture or input stops working, remove *Glide* from **Screen
+2. A release with another certificate, or signed ad hoc, counts as a new app for macOS, which may ignore the old
+   permissions. If capture or input stops working, remove *Glide* from **Screen
    Recording** and **Accessibility** (macOS 27: [another name](#23-grant-screen-recording-and-accessibility)) in System Settings (the **−** button), then repeat
    [2.3](#23-grant-screen-recording-and-accessibility).
 3. PC: quit Glide (tray → **Quit Glide**) and replace `Glide.exe` (and the two forwarders) at
