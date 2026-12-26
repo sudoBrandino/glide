@@ -1,9 +1,11 @@
 name: CodeQL
 
-# Advanced setup replacing GitHub's default setup so superseded PR runs cancel and
-# PRs skip the languages they don't change: Swift takes ~21 min of a Mac, Rust ~6 min.
-# Every push to main and the weekly schedule still analyze all four (actions, python,
-# rust, swift).
+# Advanced setup replacing GitHub's default setup so superseded runs cancel and PRs skip
+# what they don't need. Every push to main and the weekly schedule analyze all four languages
+# (actions, python, rust, swift). A PR analyzes Rust (~6 min) only when it changes Rust, and
+# never Swift: that takes a Mac for ~21 min, and there are five. So a finding in Swift code
+# shows up after the merge. Only a PR that changes this workflow or .github/codeql/ runs all
+# four, so that a broken setup shows before the merge.
 # Third-party actions are pinned to commit SHAs; Dependabot keeps them current.
 on:
   push:
@@ -16,7 +18,9 @@ on:
 
 concurrency:
   group: codeql-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # Also on main: everything but a PR analyzes all languages, so the newer run covers the older
+  # one. But running an old run on main again mustn't cancel the run of a newer commit.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.run_attempt == 1 }}
 
 permissions:
   contents: read
@@ -59,7 +63,7 @@ jobs:
             [ -n "$base" ] && git diff --quiet "$base" HEAD -- "$@" .github/workflows/codeql.yml .github/codeql/
           }
           swift=true others='"actions", "python"'
-          if unchanged mac/; then swift=false; fi
+          if unchanged; then swift=false; fi  # only this workflow and its configuration
           if ! unchanged '*.rs' '*Cargo.toml' '*Cargo.lock' '*rust-toolchain.toml' '*.cargo/*'; then others+=', "rust"'; fi
           echo "swift=$swift others=[$others]"
           { echo "swift=$swift"; echo "others=[$others]"; } >> "$GITHUB_OUTPUT"
