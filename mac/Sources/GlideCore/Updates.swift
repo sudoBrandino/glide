@@ -14,7 +14,7 @@ public struct MacCopy: Equatable, Sendable {
     public var installed = true
     /// Signed with a certificate, so that a new version can be known by it. Not a build of one's own.
     public var signed = true
-    /// Both of the project's keys are in the app, and there is a download for this kind of Mac.
+    /// Both of the project’s keys are in the app.
     public var updatable = true
     /// This user may replace it without being asked for a password.
     public var writable = true
@@ -243,6 +243,11 @@ public struct UpdateList: Equatable, Sendable {
         return false
     }
 
+    /// The download for a Mac: the one for all Macs, or one for Apple silicon alone, if that is all there is.
+    public func forMac(appleSilicon: Bool) -> Download? {
+        files.first { $0.system == "macos-universal" } ?? (appleSilicon ? files.first { $0.system == "macos-arm64" } : nil)
+    }
+
     /// Strict: padded, and nothing but what encoding gives.
     static func base64(_ s: String) -> Data? {
         guard !s.isEmpty, let d = Data(base64Encoded: s), d.base64EncodedString() == s else { return nil }
@@ -252,7 +257,7 @@ public struct UpdateList: Equatable, Sendable {
     // MARK: Reading
 
     private static func downloadName(_ system: String, _ version: String) -> String? {
-        ["macos-arm64", "windows-x64"].contains(system) ? "Glide-\(version)-\(system).zip" : nil
+        ["macos-universal", "macos-arm64", "windows-x64"].contains(system) ? "Glide-\(version)-\(system).zip" : nil
     }
 
     private static func isHash(_ s: String) -> Bool {

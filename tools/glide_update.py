@@ -28,7 +28,10 @@ MAX_NOTE = 300
 MAX_DOWNLOAD = 200 << 20
 MAX_AGE = 366 * 86400  # "nothing newer" from an older list doesn't count
 MAX_AHEAD = 2 * 86400  # a list signed later than this from now isn't used
-NAMES = {"macos-arm64": "Glide-{}-macos-arm64.zip", "windows-x64": "Glide-{}-windows-x64.zip"}
+# Every download an app knows. "macos-arm64" is a Mac download for Apple silicon alone: no release has one since
+# 1.0, but the apps would take it, so that a later version could be offered as one.
+NAMES = {s: f"Glide-{{}}-{s}.zip" for s in ("macos-universal", "macos-arm64", "windows-x64")}
+RELEASED = ("macos-universal", "windows-x64")  # what a release has, and so its list
 VERSION = re.compile(r"(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})")
 MEMBER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 HASH = re.compile(r"[0-9a-f]{64}")
@@ -95,7 +98,8 @@ def make(directory, changelog, version, number, date):
     if not VERSION.fullmatch(version):
         raise SystemExit(f"error: {version} is not a release version (X.Y.Z)")
     files = []
-    for system, name in NAMES.items():
+    for system in RELEASED:
+        name = NAMES[system]
         path = os.path.join(directory, name.format(version))
         f = {"for": system, "name": name.format(version), "size": os.path.getsize(path), "sha256": sha256_file(path)}
         if system == "windows-x64":
@@ -416,7 +420,7 @@ def check(directory, keys, version, path):
         # Every Glide that sees a list of a later key never again takes one of the keys before it.
         raise SystemExit(f"error: signed with “{found['key']}”, but the first key of this release is “{keys[0][0]}”. If you really change to "
                          f"“{found['key']}”, it comes first in packaging/update-keys.txt (docs/RELEASING.md, “If the key leaks”)")
-    if found["version"] != version or set(found["files"]) != set(NAMES):
+    if found["version"] != version or set(found["files"]) != set(RELEASED):
         raise SystemExit(f"error: the list is for {found['version']} and {sorted(found['files'])}")
     for f in found["files"].values():
         p = os.path.join(directory, f["name"])
@@ -466,7 +470,7 @@ def fetch(tag, directory, commit=None, number=None, date=None, ask=gh, own=None)
         raise SystemExit(f"error: {newest} is out already, so {tag} is not a new version")
     if not draft and newest != tag:
         raise SystemExit(f"error: {newest} is newer than {tag}: only the newest release gets a new list")
-    for name in NAMES.values():
+    for name in (NAMES[s] for s in RELEASED):
         ask("release", "download", tag, "--repo", REPO, "--dir", directory, "--pattern", name.format(version))
         # Built by this repository's release workflow, from this tag and this commit, on GitHub's machines.
         ask("attestation", "verify", os.path.join(directory, name.format(version)), "--repo", REPO, "--source-ref", f"refs/tags/{tag}",
@@ -573,7 +577,7 @@ def vectors():
     def body(version="1.2.0", number=T, **more):
         h = lambda s: hashlib.sha256(s.encode()).hexdigest()
         o = {"type": "glide-update", "version": version, "date": "2027-01-15", "number": number, "files": [
-            {"for": "macos-arm64", "name": f"Glide-{version}-macos-arm64.zip", "size": 3400000, "sha256": h("mac")},
+            {"for": "macos-universal", "name": f"Glide-{version}-macos-universal.zip", "size": 6800000, "sha256": h("mac")},
             {"for": "windows-x64", "name": f"Glide-{version}-windows-x64.zip", "size": 5400000, "sha256": h("win"),
              "contents": [{"name": "Glide.exe", "size": 13000000, "sha256": h("exe")}, {"name": "README.txt", "size": 900, "sha256": h("readme")}]}],
             "notes": [{"kind": "new", "text": "Glide updates itself."}, {"kind": "fixed", "text": "A “quoted” name."}]}
@@ -641,12 +645,16 @@ def vectors():
     case("true as a number", changed(lambda o: o.update(number=True)))
     case("a date in words", changed(lambda o: o.update(date="yesterday")))
     case("another version's file", changed(lambda o: o["files"][1].update(name="Glide-1.1.0-windows-x64.zip")))
-    case("a path as a name", changed(lambda o: o["files"][0].update(name="../Glide-1.2.0-macos-arm64.zip")))
+    case("a path as a name", changed(lambda o: o["files"][0].update(name="../Glide-1.2.0-macos-universal.zip")))
     case("a file that is too large", changed(lambda o: o["files"][0].update(size=MAX_DOWNLOAD + 1)))
     case("an empty file", changed(lambda o: o["files"][0].update(size=0)))
     case("a short hash", changed(lambda o: o["files"][0].update(sha256="ab")))
     case("a hash in capitals", changed(lambda o: o["files"][0].update(sha256="AB" * 32)))
     case("a system twice", changed(lambda o: o["files"].append(dict(o["files"][0]))))
+    arm64 = {"for": "macos-arm64", "name": "Glide-1.2.0-macos-arm64.zip", "size": 3400000, "sha256": "ab" * 32}
+    case("a Mac download for Apple silicon alone", changed(lambda o: o["files"].__setitem__(0, arm64)))
+    case("both downloads for Macs", changed(lambda o: o["files"].insert(0, arm64)))
+    case("the other Mac download's name", changed(lambda o: o["files"][0].update(name=arm64["name"])))
     case("no files", changed(lambda o: o.update(files=[])))
     case("a system from later", changed(lambda o: o["files"].append({"for": "windows-arm64", "size": "?"})))
     case("fields from later", changed(lambda o: o.update(channel="stable")))
@@ -849,7 +857,8 @@ def selftest():
     want = {"a newer version": "newer", "signed with the spare key": "newer", "signed with another key": "signature", "the running version": "current",
             "a list behind the last one": "old", "nothing newer in an older list": "old", "something newer in an older list": "newer",
             "one byte changed": "signature", "signed without the first line": "signature", "another version's file": "format", "too long": "format",
-            "a system from later": "newer", "no Glide.exe": "format", "signed two days from now": "newer", "signed later than that": "future"}
+            "a system from later": "newer", "a Mac download for Apple silicon alone": "newer", "both downloads for Macs": "newer",
+            "the other Mac download's name": "format", "no Glide.exe": "format", "signed two days from now": "newer", "signed later than that": "future"}
     got = {c["name"]: c["result"] for c in v["cases"]}
     assert len(got) == len(v["cases"]), "a name twice"
     for k, r in want.items():
@@ -886,7 +895,7 @@ def selftest():
     # The whole way a release goes, with openssl as the signer.
     with tempfile.TemporaryDirectory() as d:
         p = lambda n: os.path.join(d, n)
-        with open(p("Glide-1.2.0-macos-arm64.zip"), "wb") as f:
+        with open(p("Glide-1.2.0-macos-universal.zip"), "wb") as f:
             f.write(next(mac_zips())[1])
         with zipfile.ZipFile(p("Glide-1.2.0-windows-x64.zip"), "w") as z:
             z.writestr("Glide.exe", "MZ")

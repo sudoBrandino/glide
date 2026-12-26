@@ -46,7 +46,7 @@ come from two different releases.
 ```
 glide-update-v1 <base64 Ed25519 signature>
 {"type":"glide-update","version":"1.0.1","date":"2027-01-20","number":1800000000,
- "files":[{"for":"macos-arm64","name":"Glide-1.0.1-macos-arm64.zip","size":3401952,"sha256":"…"},
+ "files":[{"for":"macos-universal","name":"Glide-1.0.1-macos-universal.zip","size":10745115,"sha256":"…"},
           {"for":"windows-x64","name":"Glide-1.0.1-windows-x64.zip","size":5469244,"sha256":"…",
            "contents":[{"name":"Glide.exe","size":13207552,"sha256":"…"}, …]}],
  "notes":[{"kind":"new","text":"…"},{"kind":"fixed","text":"…"}]}
@@ -59,6 +59,10 @@ break in front. The app checks it **before** it parses anything. Limits: 64 KiB 
 - `version` is `X.Y.Z`. Release candidates are never offered.
 - `number` is when the list was signed, in seconds since 1970. It only ever rises. A list from more than two days
   ahead of the computer's clock is refused.
+- `for` is the system: `macos-universal` (one app for Apple silicon and Intel) and `windows-x64`. The apps also know
+  `macos-arm64`, a Mac download for Apple silicon alone. No release has one since 1.0, but a later one could be
+  offered that way. A Mac takes `macos-universal` if it is there, and `macos-arm64` only on Apple silicon. Systems an
+  app doesn't know are skipped.
 - `contents` names every file inside the Windows download. Windows files carry no signature of their own, so
   this is what the unpacked files are checked against. On the Mac the app's code signature covers every file.
 - `name` must be the exact name for that version and system. The address is built from version and name, never

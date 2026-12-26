@@ -103,7 +103,7 @@ pub struct Member {
 /// One download.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Download {
-    /// `macos-arm64`, `windows-x64`.
+    /// `macos-universal`, `macos-arm64`, `windows-x64`.
     pub system: &'static str,
     pub name: String,
     pub size: u64,
@@ -152,11 +152,8 @@ const MAX_AHEAD: u64 = 2 * 86400;
 
 /// The name of a version's download.
 fn download_name(system: &str, version: &str) -> Option<(&'static str, String)> {
-    match system {
-        "macos-arm64" => Some(("macos-arm64", format!("Glide-{version}-macos-arm64.zip"))),
-        "windows-x64" => Some(("windows-x64", format!("Glide-{version}-windows-x64.zip"))),
-        _ => None,
-    }
+    let system = ["macos-universal", "macos-arm64", "windows-x64"].into_iter().find(|s| *s == system)?;
+    Some((system, format!("Glide-{version}-{system}.zip")))
 }
 
 /// Strict base64: padded, and nothing but what encoding gives.

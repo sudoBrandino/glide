@@ -270,7 +270,11 @@ public final class Updater: @unchecked Sendable {
     /// GitHub answers with the newest release that is published and isn't a candidate.
     public static let latest = releases + "/latest/download/glide-update.txt"
     static let releases = "https://github.com/sudoBrandino/glide/releases"
-    static let systemName = "macos-arm64"
+    #if arch(arm64)
+    public static let isAppleSilicon = true
+    #else
+    public static let isAppleSilicon = false
+    #endif
     /// A viewer's next request gets the same answer for this long, whatever it was: asking often costs
     /// this computer nothing.
     static let again: TimeInterval = 60
@@ -494,7 +498,7 @@ public final class Updater: @unchecked Sendable {
         let v = list.version
         // It would only go back again. Somebody here can still try.
         if asked.viewer != nil, !memory.viewerMay(v, now: time) { return set(s, UpdateDoing(.wentBack, version: v, why: "it didn’t run well here before")) }
-        guard let file = list.files.first(where: { $0.system == Self.systemName }) else { throw UpdateFailure(.unchecked, "\(v) has no download for the Mac") }
+        guard let file = list.forMac(appleSilicon: Self.isAppleSilicon) else { throw UpdateFailure(.unchecked, "\(v) has no download for this Mac") }
         s.log("update: Glide \(v), asked for by \(asked.viewer ?? "somebody here")")
         set(s, UpdateDoing(.downloading, version: v))
         var last = Date()
