@@ -711,6 +711,10 @@ impl Late {
             away: self.away.as_ref().and_then(|a| a.reach().in_words()),
             files_open: self.slot.files_open().into_iter().map(|(id, name)| crate::ipc::FilesOpen { id, name }).collect(),
             hold: self.updates.hold() || self.slot.copies_files(),
+            #[cfg(target_os = "linux")]
+            outdated: crate::linux::replaced::outdated(),
+            #[cfg(not(target_os = "linux"))]
+            outdated: false,
             name: host_name.to_string(),
             key: self.fingerprint.clone(),
         }
@@ -1363,6 +1367,17 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     let _ = late.set(Late { ctx: ctx.clone(), lan: lan.clone(), cloud: cloud.clone(), away: away.clone(), slot: slot.clone(), local_address, explicit_bind, fingerprint: fp.clone(), updates });
     #[cfg(any(windows, target_os = "linux"))]
     link.push_status(true);
+    #[cfg(target_os = "linux")]
+    {
+        let (slot, ctx, link) = (slot.clone(), ctx.clone(), link.clone());
+        use crate::linux::{replaced, stopped};
+        // Also what somebody at this computer decided and only this process knows.
+        let used = move || {
+            let now = std::time::Instant::now();
+            slot.in_use(replaced::is_shut_out()) || ctx.window.in_use(now) || crate::host::privacy::in_use(now) || stopped::only_here()
+        };
+        replaced::watch(used, move || link.push_status(true));
+    }
 
     // Console commands (and typed pairing codes), when there is a console (or input from the caller).
     let stdin = std::io::stdin();

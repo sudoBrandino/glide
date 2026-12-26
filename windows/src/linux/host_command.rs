@@ -204,6 +204,9 @@ fn status() -> Result<(), String> {
             if !matches!(s.host_session, HostSession::None | HostSession::Files) {
                 say!("Somebody is connected right now.");
             }
+            if s.outdated {
+                say!("{}", outdated(service));
+            }
         }
     }
     say!("Paired computers: {}", config()?.paired_viewers.len());
@@ -218,6 +221,15 @@ fn status() -> Result<(), String> {
         say!("{n}");
     }
     Ok(())
+}
+
+/// An update has replaced the files the host runs from.
+fn outdated(service: bool) -> &'static str {
+    if service {
+        "Glide was updated. The host still runs the old version, and starts again with the new one once nobody is connected."
+    } else {
+        "Glide was updated. The host still runs the old version, until you end it and start it again."
+    }
 }
 
 fn away_file() -> Result<std::path::PathBuf, String> {

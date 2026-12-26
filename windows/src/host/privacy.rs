@@ -10,7 +10,7 @@ use super::log;
 use crate::power::{PRIVACY_ASKED, PRIVACY_ENDED_LOCALLY, PRIVACY_FAILED, PRIVACY_LOCKED, PRIVACY_NOT_ALLOWED, PRIVACY_NOT_LOCKED, PRIVACY_NO_GUARD, PRIVACY_TAKEN_BACK};
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How long the screens stay black without a session, waiting for the same viewer.
@@ -137,13 +137,17 @@ impl Machine {
         e
     }
 
+    fn keeps(&self) -> Keeps {
+        Keeps { hides: !self.off(), taken_back: self.taken_back }
+    }
+
     fn turn_on(&mut self, viewer: ViewerKey, now: Instant) {
         match self.state {
             // It knows that already, or its end is told.
             State::On { .. } | State::Locking { .. } | State::Going { .. } => return,
             State::Off => {}
         }
-        if self.taken_back.is_some_and(|t| now.saturating_duration_since(t) < LEFT_ALONE) {
+        if left_alone(self.taken_back, now) {
             log("privacy screen: refused: somebody at this computer took it back a short while ago");
             return self.tell(false, PRIVACY_TAKEN_BACK);
         }
@@ -376,6 +380,30 @@ enum Cmd {
 pub struct Privacy(Mutex<mpsc::Sender<Cmd>>);
 
 static HOST: OnceLock<Privacy> = OnceLock::new();
+static KEEPS: Mutex<Keeps> = Mutex::new(Keeps { hides: false, taken_back: None });
+
+/// What would be lost if this process ended.
+#[derive(Clone, Copy)]
+struct Keeps {
+    /// The screens here are black, or are just being shown again. Also after the session, for the viewer to come back.
+    hides: bool,
+    taken_back: Option<Instant>,
+}
+
+impl Keeps {
+    fn anything(self, now: Instant) -> bool {
+        self.hides || left_alone(self.taken_back, now)
+    }
+}
+
+/// The screens here are hidden, or no viewer may hide them for a while: a host that starts again would forget that.
+pub fn in_use(now: Instant) -> bool {
+    KEEPS.lock().unwrap_or_else(PoisonError::into_inner).anything(now)
+}
+
+fn left_alone(taken_back: Option<Instant>, now: Instant) -> bool {
+    taken_back.is_some_and(|t| now.saturating_duration_since(t) < LEFT_ALONE)
+}
 
 /// Started by the first session that offers it.
 pub fn host(curtain: impl FnOnce() -> Box<dyn Curtain>) -> &'static Privacy {
@@ -427,6 +455,7 @@ impl Privacy {
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 }
                 m.tick(now);
+                *KEEPS.lock().unwrap_or_else(PoisonError::into_inner) = m.keeps();
                 if m.over() {
                     waiting.clear(); // dropping them answers
                 }
@@ -944,10 +973,11 @@ mod tests {
             m.ended(1, now);
             m.began([2; 32], session(2, tell), now + LOCK_LIMIT);
             m.turn_on([2; 32], now + LEFT_ALONE - SEC);
+            assert!(m.keeps().anything(now + LEFT_ALONE - SEC) && !m.keeps().anything(now + LEFT_ALONE), "a restart would forget it");
             assert!(!desk.lock().unwrap().black);
             assert_eq!((t.lock().unwrap().clone(), other.lock().unwrap().clone()), (vec![(false, PRIVACY_TAKEN_BACK)], vec![(false, PRIVACY_TAKEN_BACK)]));
             m.turn_on([2; 32], now + LEFT_ALONE);
-            assert!(desk.lock().unwrap().black);
+            assert!(desk.lock().unwrap().black && m.keeps().anything(now + LEFT_ALONE));
         }
     }
 

@@ -202,6 +202,10 @@ pub struct AgentStatus {
     /// the session isn't the one that asked.
     #[serde(default)]
     pub hold: bool,
+    /// An update has replaced the files this host runs from (`linux::replaced`). Left out otherwise: an app of another
+    /// version may not know it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outdated: bool,
     /// This PC's name as the other computer sees it.
     pub name: String,
     /// This PC's key fingerprint.
@@ -683,6 +687,7 @@ mod tests {
             Msg::AgentStatus {
                 status: AgentStatus {
                     hold: true,
+                    outdated: true,
                     port: 7421,
                     lan_allowed: true,
                     pairing_allowed: true,
