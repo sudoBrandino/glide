@@ -412,6 +412,7 @@ final class PairingController: NSObject, @unchecked Sendable {
     /// quit (HostShutdown, up to 10 s later). So this one tries again: without its socket, installers,
     /// updates and another copy of Glide would take it for not running.
     private func startControlSocket(_ s: ControlServer, attempt: Int) {
+        guard !HostShutdown.done else { return }  // both on the main thread
         do { try s.start(); server = s; log("control: listening on \(Self.socketPath)") }
         catch ControlError.inUse(let path) {
             if attempt == 0 { log("control: not available yet: \(ControlError.inUse(path)); trying again") }

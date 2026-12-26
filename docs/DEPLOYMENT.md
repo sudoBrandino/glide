@@ -97,7 +97,8 @@ then the Mac can enroll and be listed, but sessions show no picture. Accessibili
 System Settings of macOS 27.3 and later calls it **System & App Protection Override**) is granted by the profile.
 
 If a logged-in user has a Glide they installed themselves, with its own login item, the pkg's preinstall makes macOS
-forget that item. That takes about a minute and a half, once. Its postinstall starts the host for whoever is logged in and removes per-user LaunchAgents left
+forget that item. That takes about a minute and a half, once, and their Glide is put aside meanwhile: if the
+installation was cut off then (a power cut, say), run it again. Its postinstall starts the host for whoever is logged in and removes per-user LaunchAgents left
 by earlier personal installs (including the label `io.github.sudobrandino.glide.host` of releases up to 0.4.x), so
 exactly one host runs. It also removes `Glide Host.app`
 and `Glide Viewer.app` of releases up to 0.7 (checked by bundle id). Settings and pairings in
