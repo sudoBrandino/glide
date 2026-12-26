@@ -312,6 +312,8 @@ jobs:
       - name: cargo test (host, FFmpeg and Wayland modules)
         run: |
           cargo test --locked --features linux-desktop --lib -- host:: linux:: test_input::
+          # These skip themselves without a session bus.
+          dbus-run-session -- cargo test --locked --features linux-desktop --lib -- host::linux::bus::
       - name: Build
         run: |
           cargo build --locked --features linux-desktop --bin Glide
