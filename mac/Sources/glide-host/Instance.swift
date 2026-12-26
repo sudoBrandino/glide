@@ -245,7 +245,16 @@ enum Instance {
         var errorDescription: String? { "Glide is started at login by your organization (\(Instance.systemAgentURL.path)); its login item can't be changed here." }
     }
 
-    static var loginService: SMAppService { SMAppService.agent(plistName: "\(bundleID).plist") }
+    /// launchd's label of the app's own login item. Up to 1.0's release candidates it was the bundle id,
+    /// which the LaunchAgents of install.sh and the .pkg still have (StartAtLogin, "After an update").
+    static var loginLabel: String { StartAtLogin.ownLabel(bundleID: bundleID) }
+    /// Every label Glide may run under now.
+    static var jobLabels: [String] { [loginLabel, bundleID] }
+
+    static var loginService: SMAppService { SMAppService.agent(plistName: "\(loginLabel).plist") }
+    /// The same under its earlier label. Never registered any more; it's in the app so that it can be turned off.
+    /// macOS says the same of it as of a LaunchAgent with that label.
+    static var earlierLoginService: SMAppService { SMAppService.agent(plistName: "\(bundleID).plist") }
     static var scriptAgentURL: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/\(bundleID).plist")
     }
@@ -266,7 +275,7 @@ enum Instance {
     private static var loginRecords: (system: StartAtLogin.Record?, script: StartAtLogin.Record?, own: StartAtLogin.Record) {
         (hasSystemAgent ? record(SMAppService.statusForLegacyPlist(at: systemAgentURL)) : nil,
          hasScriptAgent ? record(SMAppService.statusForLegacyPlist(at: scriptAgentURL)) : nil,
-         record(loginService.status))
+         StartAtLogin.own(now: record(loginService.status), earlier: record(earlierLoginService.status)))
     }
 
     /// What starts Glide at login, and whether macOS will.
@@ -282,9 +291,15 @@ enum Instance {
     }
 
     /// The app's own registration (SMAppService) as macOS reports it, whatever else starts the
-    /// host: `--login-item status` prints it as `app-login-item=` for install.sh and the .pkg.
-    static var appLoginItemStatus: String {
-        switch loginService.status {
+    /// host: `--login-item status` prints it as `app-login-item=` for install.sh and the .pkg. That can
+    /// be about their LaunchAgent; `own-login-item=` never is, but doesn't know the earlier label.
+    static var appLoginItemStatus: String { word(isRegistered(loginService) ? loginService.status : earlierLoginService.status) }
+    static var ownLoginItemStatus: String { word(loginService.status) }
+
+    private static func isRegistered(_ s: SMAppService) -> Bool { s.status == .enabled || s.status == .requiresApproval }
+
+    private static func word(_ s: SMAppService.Status) -> String {
+        switch s {
         case .enabled: return "enabled"
         case .requiresApproval: return "requiresApproval"
         case .notRegistered: return "notRegistered"
@@ -310,8 +325,24 @@ enum Instance {
         if isAppBundle, !isInApplications || isTranslocated {
             throw LoginItemRefused(errorDescription: "Move Glide to Applications first, so it can start at login.")
         }
-        try loginService.register()
+        try registerOwnItem()
         log("login item: registered (\(loginService.status.rawValue))")
+    }
+
+    /// Turns the app's own item on, also when it was on already: launchd starts Glide then. Nothing may be
+    /// left under the earlier label: it would start a second Glide at login.
+    private static func registerOwnItem() throws {
+        if earlierLoginService.status == .enabled {
+            do {
+                try earlierLoginService.unregister()
+                log("login item: turned off the one of an earlier Glide")
+            } catch {
+                // After a LaunchAgent with that label macOS can refuse, and turn it off all the same.
+                guard earlierLoginService.status != .enabled else { throw error }
+            }
+        }
+        if loginService.status == .enabled { try loginService.unregister() }
+        try loginService.register()
     }
 
     /// Stop starting at login, however it's set up for this user: the app's own login item and the
@@ -321,7 +352,12 @@ enum Instance {
     static func disableLoginItem() throws {
         let removedScript = removeScriptAgent()
         do {
-            try unregisterAppLoginItem()
+            // This copy's own job last: that ends it.
+            let items = [loginService, earlierLoginService]
+            for s in launchdLabel == loginLabel ? items.reversed() : items where isRegistered(s) {
+                try s.unregister()
+                log("login item: unregistered")
+            }
         } catch {
             // macOS can report the script's LaunchAgent as this app's login item, and then refuse
             // to unregister what the app never registered ("Requestor lacks required entitlement").
@@ -331,14 +367,21 @@ enum Instance {
     }
 
     /// Unregister the app's own login item only (SMAppService); nothing when it isn't registered.
-    /// `--login-item unregister`: install.sh and the .pkg, which keep their own LaunchAgent.
+    /// `--login-item unregister`: install.sh and the .pkg, which keep their own LaunchAgent. What is there
+    /// under the earlier label can be that LaunchAgent, so it's left alone when the app has its own item.
     static func unregisterAppLoginItem() throws {
-        switch loginService.status {
-        case .enabled, .requiresApproval:
-            try loginService.unregister()
-            log("login item: unregistered")
-        default:
-            return
+        guard let s = [loginService, earlierLoginService].first(where: isRegistered) else { return }
+        try s.unregister()
+        log("login item: unregistered")
+    }
+
+    /// A LaunchAgent starts Glide, the organization's or install.sh's: an own item from before would start a
+    /// second one. Not from the Glide that runs as that item (it would end); the next one does it.
+    static func removeOwnItemNextToAgent() {
+        guard hasSystemAgent || (hasScriptAgent && launchdLabel == bundleID), launchdLabel != loginLabel,
+              loginService.status == .enabled else { return }
+        do { try loginService.unregister(); log("login item: turned the app's own off, a LaunchAgent starts Glide") } catch {
+            log("login item: \(error.localizedDescription)")
         }
     }
 
@@ -366,28 +409,30 @@ enum Instance {
         return HostInstance.launchctlPath(r.output)
     }
 
-    /// What launchd has under this app's label.
+    /// What launchd has under this app's labels.
     static var loginJob: StartAtLogin.Job {
-        let r = run("/bin/launchctl", ["print", "gui/\(getuid())/\(bundleID)"])
-        return StartAtLogin.job(r.status == 0 ? r.output : nil)
+        let jobs = jobLabels.map { label in
+            let r = run("/bin/launchctl", ["print", "gui/\(getuid())/\(label)"])
+            return StartAtLogin.job(r.status == 0 ? r.output : nil)
+        }
+        return jobs.first { $0 == .running } ?? jobs.first { $0 != .none } ?? .none
     }
 
     /// Registers the app's own login item again (StartAtLogin.renewal says when): launchd starts it at
     /// once, and it takes over from this copy (handoff). Call once this host's control socket is up.
-    /// Not when a LaunchAgent starts the host (registering would add a second job under the same
-    /// label), and not from a copy outside Applications (the login item would then point at a download
-    /// or a translocated copy). False when macOS refused it: the login item is off then.
+    /// Not when a LaunchAgent starts the host (registering would add a second job), and not from a copy
+    /// outside Applications (the login item would then point at a download or a translocated copy).
+    /// False when macOS refused it: the login item is off then.
     static func registerLoginItemAgain() -> Bool {
         guard launchdLabel == nil, isAppBundle, isInApplications, !isTranslocated, !hasSystemAgent, !hasScriptAgent,
-              loginService.status == .enabled else { return true }
+              loginItem == .on else { return true }
         log("login item: on, but launchd doesn't run it; registering it again (it starts and takes over from this copy)")
         do {
-            try loginService.unregister()
-            try loginService.register()
+            try registerOwnItem()
             return true
         } catch {
             log("login item: re-registering failed: \(error.localizedDescription)")
-            return loginService.status != .notRegistered && loginService.status != .notFound
+            return isRegistered(loginService) || isRegistered(earlierLoginService)
         }
     }
 
@@ -432,23 +477,20 @@ enum Instance {
         if start { load(a) }
     }
 
-    /// Takes the LaunchAgent's file away and registers the app's own item. True when macOS took that: the
-    /// own item was in charge, and it starts Glide at login from now on. Otherwise the file is back.
+    /// Takes the LaunchAgent's file away and registers the app's own item. True when macOS took that: it
+    /// starts Glide at login from now on. Otherwise the file is back.
     static func ownItemInsteadOfScriptAgent() -> Bool {
         guard launchdLabel == nil, isAppBundle, isInApplications, !isTranslocated, !hasSystemAgent,
               let a = ownScriptAgent, let data = try? Data(contentsOf: a.url), removeScriptAgent() else { return false }
         do {
-            // macOS says "enabled" for the LaunchAgent that was there too, and turns that off here. But then
-            // it refuses to register an own item; the file, written again, turns it on again.
+            try registerOwnItem()
             if loginService.status == .enabled {
-                try loginService.unregister()
-                try loginService.register()
-                log("login item: the app's own login item was there too; registered it again (it starts and takes over from this copy)")
+                log("login item: the app's own login item instead (it starts and takes over from this copy)")
                 return true
             }
-            log("login item: only the LaunchAgent; putting it back")
+            log("login item: macOS doesn't take the app's own (\(ownLoginItemStatus)); putting the LaunchAgent back")
         } catch {
-            log("login item: only the LaunchAgent (\(error.localizedDescription)); putting it back")
+            log("login item: macOS doesn't take the app's own (\(error.localizedDescription)); putting the LaunchAgent back")
         }
         do { try data.write(to: a.url, options: .atomic) } catch {
             log("login item: couldn't write \(a.url.path): \(error.localizedDescription)")
@@ -469,9 +511,9 @@ enum Instance {
     /// would write, in its place. True once launchd has it.
     static func replaceLoginItemWithAgent() -> Bool {
         guard launchdLabel == nil, isAppBundle, isInApplications, !isTranslocated, !hasSystemAgent, !hasScriptAgent,
-              loginService.status != .requiresApproval, let program = Bundle.main.executablePath else { return false }
+              loginItem != .needsApproval, let program = Bundle.main.executablePath else { return false }
         // First: macOS would go on starting the app's own item, and later this call could turn the agent off.
-        try? unregisterAppLoginItem()
+        try? disableLoginItem()
         let out = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/glide-host.log").path
         do {
             let data = try PropertyListSerialization.data(fromPropertyList: StartAtLogin.agent(label: bundleID, program: program, log: out), format: .xml, options: 0)
@@ -581,7 +623,9 @@ enum Instance {
             // The old app's own login item restarts the old app: stop it too (this copy registers
             // its own once it runs).
             if oldApp != nil, isLoaded(bundleID) { run("/bin/launchctl", ["bootout", "gui/\(getuid())/\(bundleID)"]) }
-            let launchdStartsIt = isLoaded(bundleID)
+            // The own item of a Glide up to 0.9 would only start that build. This one, opened by hand, has its own.
+            if let from = loadedJobPath(bundleID), !from.hasSuffix(".plist") { run("/bin/launchctl", ["bootout", "gui/\(getuid())/\(bundleID)"]) }
+            let launchdStartsIt = jobLabels.contains(where: isLoaded)
             log("install: in place; asking the running host to quit (\(launchdStartsIt ? "launchd restarts this version" : "then opening this copy"))")
             send("quit")
             var outcome = waitForTakeover(installed: dest, launchdStartsIt: launchdStartsIt)
@@ -627,8 +671,8 @@ enum Instance {
             let stopped = agents.filter(notMine).filter { bootout($0) }
             // The login item of the app that is replaced. launchd is asked, not macOS's record: that
             // one says "not found" to a copy on a .dmg.
-            if launchdLabel != bundleID, isLoaded(bundleID) {
-                run("/bin/launchctl", ["bootout", "gui/\(getuid())/\(bundleID)"])
+            for label in jobLabels where launchdLabel != label && isLoaded(label) {
+                run("/bin/launchctl", ["bootout", "gui/\(getuid())/\(label)"])
                 log("install: stopped the login item's job")
             }
             if stopRunning {

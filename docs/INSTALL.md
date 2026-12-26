@@ -526,9 +526,7 @@ has to be installed the old way once.
 **From 0.9 to 1.0 on a Mac: do it when you're at that Mac.** 1.0 is signed with another certificate, so macOS asks for
 both permissions once more, and until somebody allows them there, nobody can see or control it. `install.sh` says so,
 and asks first when you run it over SSH or from another computer. **Replacing the app by hand? Open Glide once before
-you restart:** macOS doesn't start the new app at login until it has run once. With the `.dmg`, macOS may
-say once, right after the new Glide opens, that Glide quit unexpectedly: that's Glide renewing its login entry. Click
-Ignore; Glide is running.
+you restart:** macOS doesn't start the new app at login until it has run once.
 
 **With the installer.** Run the installer again (`install.sh` or `install.ps1`, see [Quick install](#quick-install)), or
 `brew upgrade glide-host && glide-setup`. An update restarts Glide, which ends any session it
@@ -565,7 +563,8 @@ Glide Viewer.app: deleting it also removes the viewer's saved connections and ke
 delete everything in it except `viewer.json`, `viewer-key` and `cloud-viewer.json`). By hand:
 
 ```sh
-launchctl bootout gui/$(id -u)/dev.brandino.glide.host
+launchctl bootout gui/$(id -u)/dev.brandino.glide.host        # started by install.sh
+launchctl bootout gui/$(id -u)/dev.brandino.glide.host.login  # started by the app's own login item
 rm -f ~/Library/LaunchAgents/dev.brandino.glide.host.plist
 rm -rf ~/Applications/Glide.app ~/Applications/Glide\ Host.app
 # Optional: settings, keys and pairings (Glide Viewer.app's too, see above); the logs; the privacy grants
@@ -624,7 +623,7 @@ host rotates it at 10 MiB and keeps the previous one as `glide-host.log.1`); on 
 |---|---|
 | macOS says *Glide* "is damaged" or "can't be opened" | The quarantine flag is still set: `xattr -dr com.apple.quarantine ~/Applications/Glide.app` ([2.1](#21-unzip-and-clear-the-quarantine-flag)) |
 | Glide isn't running after a restart | Open Glide. If you had replaced the app by hand and restarted before opening it, that was the reason ([Update](#5-update)). An installer of 0.5.0 to 0.9.6 may have turned off its entry in macOS's login items: then install a newer version with the current `install.sh`; with Homebrew, `brew upgrade` to 0.9.7 or later and then run `glide-setup`. If Glide is turned off in System Settings → General → Login Items, turn it on there |
-| No menu-bar icon | Check that the agent is loaded: `launchctl print gui/$(id -u)/dev.brandino.glide.host`. Read the log for errors |
+| No menu-bar icon | Check that the login item is loaded: `launchctl print gui/$(id -u)/dev.brandino.glide.host`, or `….glide.host.login` if you turned it on in the app. Read the log for errors |
 | Black screen, or "Screen recording NOT granted" in the log | Grant Screen Recording ([2.3](#23-grant-screen-recording-and-accessibility)), then **Restart Glide**. After an update, remove and re-add the grant |
 | The picture works but the mouse and keyboard don't | Grant Accessibility to *Glide* ([2.3](#23-grant-screen-recording-and-accessibility)) |
 | "capture unavailable" in the log | The display is asleep, locked or being reconfigured. The host wakes it and retries every 2 s |
