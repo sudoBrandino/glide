@@ -356,6 +356,11 @@ right-click the exe → **Properties** → tick **Unblock** → OK, or in PowerS
 Get-ChildItem "$env:LOCALAPPDATA\Glide\*.exe" | Unblock-File
 ```
 
+**Smart App Control.** Where it is on (Windows 11), it can block Glide from the `.zip` because it isn't signed, and
+there is no **Run anyway** for a single app. If it does, use the app from the
+[Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW): that one is signed by Microsoft. To see whether it is on:
+**Windows Security → App & browser control → Smart App Control settings**.
+
 **Firewall.** Controlling another computer needs no inbound rule: Glide dials it. Glide listens on
 TCP 7420 only for a computer with reverse connect on (**Let the other computer connect to this PC**
 under **More options** in Add/Edit, off for computers you add), while Glide runs (its window or its notification-area

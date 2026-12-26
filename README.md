@@ -102,6 +102,10 @@ You need Glide on both computers. It takes a few minutes.
 > **Windows warns you about the `.zip`,** because it isn't signed yet: SmartScreen shows an unknown publisher. Click
 > **More info**, then **Run anyway**. The app from the Microsoft Store opens
 > without that. On a Mac, macOS only asks once whether to open an app from the internet.
+>
+> On Windows 11, **Smart App Control** can block Glide from the `.zip` without offering **Run anyway**. If it does, use the app from
+> the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW): that one is signed by Microsoft.
+>
 > To check a file first, compare it with `SHA256SUMS` in the release, or run
 > `gh attestation verify <file> --repo sudoBrandino/glide`.
 
