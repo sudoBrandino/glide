@@ -25,8 +25,9 @@ sound and every display come along. From elsewhere it works with Tailscale, or w
 doesn't run a public one.
 
 Much of this is new. [What works today](https://github.com/sudoBrandino/glide#what-works-today) says what hasn't been
-tried on real computers yet. Linux is still a preview. Administrator prompts and sign-in screens of a Windows PC still
-need somebody there.
+tried on real computers yet, such as hiding the screen, waking and restarting, the microphone, and a PC without a
+graphics card. Linux is still a preview. Administrator prompts and sign-in screens of a Windows PC still need somebody
+there.
 
 **Before you update**
 

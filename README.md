@@ -158,12 +158,12 @@ computers yet says so here. Left: where you sit. Top: what you use.
 |---|---|
 | **Full-color sharp text** | The computer you use must send it: a Mac with Apple silicon, or a PC with an NVIDIA graphics card. Yours must show it: most Macs with Apple silicon, or a PC with a recent NVIDIA or Intel graphics card and Microsoft's HEVC Video Extensions. Otherwise you get the fast video only |
 | **A Mac without a monitor** | Works, and is new: it passes its self-test on real hardware and is still being checked in everyday use |
-| **A PC without a graphics card** | New: it can be used, and can show other computers. The processor makes the picture, so a large display is less smooth |
+| **A PC without a graphics card** | New, not yet tried on a real one. It can be used, and can show other computers. The processor makes the picture, so a large display is less smooth |
 | **Every display at once** | New. Not yet tried with several real monitors, and [not on every Linux desktop](docs/USER_GUIDE.md#every-display-at-once) |
 | **Away from home** | With [Tailscale](docs/TAILSCALE.md), or new: [a small server of your own](meet/README.md). It only introduces your computers, and carries encrypted data where they can't connect directly. **Glide doesn't offer a public one.** Not on iPhone and iPad yet, and not yet tried between real home networks |
-| **Microphone** | New: programs on a Linux computer can use yours. Macs and Windows PCs can't take one yet |
+| **Microphone** | New, not yet tried on real computers. Programs on a Linux computer can use yours. Macs and Windows PCs can't take one yet |
 | **Game controllers, touch and pen** | New, not yet tried with real devices. A Mac takes pens, and touch as a mouse, but no controllers. A Windows PC takes controllers only if the ViGEmBus driver is already there. [All the details](docs/USER_GUIDE.md#game-controllers-touch-and-pen) |
-| **Hiding the screen** | New. Not on GNOME or KDE Plasma. [What it can't hide](docs/USER_GUIDE.md#hide-the-screen) |
+| **Waking, locking, restarting, and hiding the screen** | New, not yet tried on real computers. Hiding doesn't work on GNOME or KDE Plasma. [What it can't hide](docs/USER_GUIDE.md#hide-the-screen) |
 | **Administrator prompts and sign-in screens on Windows** | Not yet. Glide says when the PC shows one, and somebody there has to answer it |
 | **iPhone and iPad** | An app is in testing. It can't be downloaded yet |
 
