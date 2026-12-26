@@ -23,14 +23,22 @@ AWAY=()   # "user|copy|place", user "" for root
 # In a user's home as that user, never as root (see rm_as).
 as() { local user="$1"; shift; if [[ -n "$user" ]]; then with_timeout 60 sudo -n -u "$user" "$@" </dev/null; else "$@"; fi; }
 
-# Takes PLACE away and keeps a copy next to it, under a name macOS doesn't take for an app or a
-# LaunchAgent. The original goes: macOS would find it again wherever it is moved.
+# Takes PLACE away and keeps a copy. The original goes: macOS would find it again wherever it is moved.
+# Every admin's programs can write to /Applications, so nothing there may lead root elsewhere: root
+# keeps its copies in its own home (the same volume), first moves PLACE there, which follows no link, and
+# only then looks at what it is. What is in a user's home stays there, next to its place.
 take_away() { # take_away USER PLACE
-  local user="$1" place="$2" copy=""
-  copy="$(as "$user" mktemp -d "$(dirname "$place")/.glide-pkg.XXXXXX")" && [[ -n "$copy" ]] || return 1
-  if ! as "$user" ditto "$place" "$copy/whole"; then as "$user" rm -rf "$copy"; return 1; fi
+  local user="$1" place="$2" copy="" in="/private/var/root"
+  if [[ -n "$user" ]]; then in="$(dirname "$place")"; fi
+  copy="$(as "$user" mktemp -d "$in/.glide-pkg.XXXXXX")" && [[ -n "$copy" ]] || return 1
   AWAY+=("$user|$copy|$place")
-  as "$user" mv "$place" "$copy/gone" && as "$user" rm -rf "$copy/gone"
+  as "$user" mv "$place" "$copy/gone" || return 1
+  if [[ -L "$copy/gone" ]] || ! as "$user" ditto "$copy/gone" "$copy/whole"; then
+    as "$user" rm -rf "$copy/whole"
+    as "$user" mv "$copy/gone" "$copy/whole"   # goes back as it was
+    return 1
+  fi
+  as "$user" rm -rf "$copy/gone"
 }
 
 # shellcheck disable=SC2329 # at the end, however that comes (trap)
@@ -38,8 +46,14 @@ put_back() {
   local a="" user="" copy="" place=""
   for a in ${AWAY[@]+"${AWAY[@]}"}; do
     IFS='|' read -r user copy place <<<"$a"
-    [[ -e "$place" ]] || as "$user" mv "$copy/whole" "$place" || log "could not put $place back; it is in $copy"
-    [[ -e "$place" ]] && as "$user" rm -rf "$copy"
+    # Something else is there meanwhile: it isn't touched. -h: never into a folder that a link names.
+    if [[ -e "$copy/whole" || -L "$copy/whole" ]]; then
+      if [[ -e "$place" || -L "$place" ]] || ! as "$user" mv -h "$copy/whole" "$place"; then
+        log "could not put $place back; it is in $copy"
+        continue
+      fi
+    fi
+    as "$user" rm -rf "$copy"
   done
   AWAY=()
 }
@@ -59,7 +73,7 @@ own_item() { # own_item UID USER HOME APP
 main() {
   [[ "${3:-/}" == "/" ]] || exit 0
   # Left by an installation that was cut off; the package brings the app again.
-  rm -rf /Applications/.glide-pkg.*
+  rm -rf /private/var/root/.glide-pkg.*
   local uid="" user="" home="" app="" plist=""
   for uid in $(gui_uids); do
     user="$(id -un "$uid" 2>/dev/null)" || continue
