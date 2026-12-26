@@ -725,8 +725,8 @@ copy_aside() { # copy_aside APP NAME: a whole copy in STAGE, or none
 }
 forget_entry() {
   local i="" wait="${GLIDE_ENTRY_WAIT:-80}"
-  info "macOS has to forget its login entry for the Glide of before, or it won't start this one after a"
-  info "restart. This happens once and takes about $wait seconds; Glide is off meanwhile."
+  info "macOS has to forget the old version's login entry, or it won't start this one after a restart."
+  info "That takes about a minute and a half, once. Glide is off meanwhile; please let this run."
   copy_aside "$APP" previous
   copy_aside "$REPLACED_APP" replaced
   printf '%s\n' "$$" "previous|$APP" "replaced|$REPLACED_APP" "agent.plist|$PLIST" > "$STAGE/places"
@@ -734,7 +734,10 @@ forget_entry() {
   if [[ -f "$PLIST" ]]; then mv "$PLIST" "$STAGE/agent.plist"; fi
   if [[ -d "$APP" ]]; then mv "$APP" "$STAGE/gone" && rm -rf "$STAGE/gone"; fi
   if [[ -d "$REPLACED_APP" ]]; then mv "$REPLACED_APP" "$STAGE/gone" && rm -rf "$STAGE/gone"; fi
-  for ((i = 0; i < wait; i++)); do sleep 1; done
+  for ((i = 1; i <= wait; i++)); do
+    sleep 1
+    if ((i % 20 == 0 && i < wait)); then info "${D}$((wait - i)) seconds more…${N}"; fi
+  done
   put_back "$STAGE/replaced" "$REPLACED_APP"   # goes to the Trash once the new app is in
 }
 
