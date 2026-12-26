@@ -42,23 +42,27 @@ enum MoveToApplications {
     /// Glide in Applications takes over from this one.
     @discardableResult
     private static func ask(toBeControlled: Bool = false, done: @escaping (String) -> Void) -> Bool {
-        let old = installed()
-        let choice = HostInstance.moveOffer(version: GlideVersion.display, installed: old.map { version(at: $0) ?? "?" },
-                                            opensInPlace: old.map { HostInstance.opensInPlace(quarantine: quarantine(at: $0)) } ?? false)
+        let choice = HostInstance.moveOffer(version: GlideVersion.display, installed: installed())
+        var old: String?
         let a = NSAlert()
         var text = toBeControlled ? "This Mac can only be controlled by a Glide that stays on it: macOS gives its permissions to the app at its place. After the move it is switched on." : ""
         switch choice {
-        case .openInstalled:
-            if !toBeControlled { openInstalled(old) }
+        case let .openInstalled(same):
+            if !toBeControlled { openInstalled(same.path) }
             a.messageText = "Open the Glide in Applications?"
             a.addButton(withTitle: "Open")
+        case let .move(beside: other?):
+            a.messageText = "Move Glide to your own Applications folder?"
+            text += (text.isEmpty ? "" : " ") + "Only an administrator can replace the Glide \(other.version) in this Mac's Applications folder. This is \(GlideVersion.display); it goes to the one in your home folder, just for you."
+            a.addButton(withTitle: "Move to Applications")
         case .move:
             a.messageText = "Move Glide to Applications?"
             if !toBeControlled { text = "Glide isn't installed yet. In Applications it stays on this Mac, can start when you log in, and keeps the permissions you give it." }
             a.addButton(withTitle: "Move to Applications")
-        case let .replace(v):
+        case let .replace(other):
+            old = other.path
             a.messageText = "Replace the Glide in Applications?"
-            text += (text.isEmpty ? "" : " ") + "There is Glide \(v). This is \(GlideVersion.display). Your settings and paired devices stay."
+            text += (text.isEmpty ? "" : " ") + "There is Glide \(other.version). This is \(GlideVersion.display). Your settings and paired devices stay."
             a.addButton(withTitle: "Replace")
         }
         if let ends = Instance.live.replacingEnds { text += " \(ends)" }
@@ -72,8 +76,8 @@ enum MoveToApplications {
                 return true
             }
         }
-        if choice == .openInstalled { openInstalled(old) }
-        let dest = Instance.installDestination(existing: old?.path)
+        if case let .openInstalled(same) = choice { openInstalled(same.path) }
+        let dest = Instance.installDestination(existing: old)
         DispatchQueue.global().async {
             let problem = Instance.installAndRelaunch(to: dest, stopRunning: false, runningPath: nil)  // returns only on failure
             DispatchQueue.main.async {
@@ -84,20 +88,23 @@ enum MoveToApplications {
         return true
     }
 
-    private static func openInstalled(_ app: URL?) -> Never {
-        log("move: this version is in Applications already; opening \(app?.path ?? "it")")
+    private static func openInstalled(_ path: String) -> Never {
+        log("move: this version is in Applications already; opening \(path)")
         HostShutdown.prepare(reason: "opening the one in Applications")
-        if let app { Instance.openOnceGone(app) }
+        Instance.openOnceGone(URL(fileURLWithPath: path))
         exit(0)
     }
 
-    /// Glide in a folder where it can be replaced: Applications, or the one in the user's home.
-    private static func installed() -> URL? {
+    /// Glide in Applications, then the one in the user's home. Without administrator rights only the second can
+    /// be replaced.
+    private static func installed() -> [HostInstance.Installed] {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        return [URL(fileURLWithPath: "/Applications"), home.appendingPathComponent("Applications")]
-            .filter { FileManager.default.isWritableFile(atPath: $0.path) }
-            .map { $0.appendingPathComponent(GlideAppBundle.fileName) }
-            .first { Instance.bundleID(at: $0) == Instance.bundleID }
+        return [URL(fileURLWithPath: "/Applications"), home.appendingPathComponent("Applications")].compactMap { folder in
+            let app = folder.appendingPathComponent(GlideAppBundle.fileName)
+            guard Instance.bundleID(at: app) == Instance.bundleID else { return nil }
+            return .init(path: app.path, version: version(at: app) ?? "?", replaceable: FileManager.default.isWritableFile(atPath: folder.path),
+                         opensInPlace: HostInstance.opensInPlace(quarantine: quarantine(at: app)))
+        }
     }
 
     private static func version(at app: URL) -> String? {

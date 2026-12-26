@@ -193,17 +193,32 @@ public enum HostInstance {
 
     /// What Glide offers when it is opened from its disk image or straight from a download.
     public enum MoveOffer: Equatable, Sendable {
-        case move
-        /// Another version (this one) is in Applications.
-        case replace(String)
-        /// Dragged there already, and the icon in the image was double-clicked after that.
-        case openInstalled
+        /// `beside`: a Glide in Applications that this user can't replace; this one goes to their own folder.
+        case move(beside: Installed?)
+        /// Another version than this one.
+        case replace(Installed)
+        /// This version is there already: dragged before the icon in the image was double-clicked, or put
+        /// there by an administrator.
+        case openInstalled(Installed)
     }
 
-    /// `installed`: the version in Applications; `opensInPlace`: macOS runs that copy where it is.
-    public static func moveOffer(version: String, installed: String?, opensInPlace: Bool) -> MoveOffer {
-        guard let installed else { return .move }
-        return installed == version && opensInPlace ? .openInstalled : .replace(installed)
+    /// A Glide in Applications, or in the user's own Applications folder.
+    public struct Installed: Equatable, Sendable {
+        public let path: String, version: String
+        /// This user can replace it.
+        public let replaceable: Bool
+        /// macOS runs it where it is.
+        public let opensInPlace: Bool
+
+        public init(path: String, version: String, replaceable: Bool, opensInPlace: Bool) {
+            (self.path, self.version, self.replaceable, self.opensInPlace) = (path, version, replaceable, opensInPlace)
+        }
+    }
+
+    public static func moveOffer(version: String, installed: [Installed]) -> MoveOffer {
+        if let same = installed.first(where: { $0.version == version && $0.opensInPlace }) { return .openInstalled(same) }
+        if let old = installed.first(where: \.replaceable) { return .replace(old) }
+        return .move(beside: installed.first)
     }
 
     /// macOS runs a quarantined app from a place of its own until the user has moved it in the Finder,

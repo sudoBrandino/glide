@@ -11,12 +11,25 @@ import Testing
 @Suite struct OneAppTests {
     /// Opened from the disk image: move, replace another version, or open the one that was dragged over before.
     @Test func openedFromTheDiskImage() {
-        let offer = { HostInstance.moveOffer(version: "1.0.0 (abc1234)", installed: $0, opensInPlace: $1) }
-        #expect(offer(nil, false) == .move)
-        #expect(offer("0.9.7 (1234567)", true) == .replace("0.9.7 (1234567)"))
-        #expect(offer("1.0.0 (abc1234)", true) == .openInstalled)
+        typealias Installed = HostInstance.Installed
+        let new = "1.0.0 (abc1234)"
+        func app(_ version: String, own: Bool = false, replaceable: Bool = true, opensInPlace: Bool = true) -> Installed {
+            .init(path: (own ? "/Users/me" : "") + "/Applications/Glide.app", version: version, replaceable: replaceable, opensInPlace: opensInPlace)
+        }
+        func offer(_ installed: Installed...) -> HostInstance.MoveOffer { HostInstance.moveOffer(version: new, installed: installed) }
+        #expect(offer() == .move(beside: nil))
+        #expect(offer(app("0.9.7")) == .replace(app("0.9.7")))
+        #expect(offer(app(new)) == .openInstalled(app(new)))
         // macOS would run that copy from somewhere else again, and it would come back here: put in place anew.
-        #expect(offer("1.0.0 (abc1234)", false) == .replace("1.0.0 (abc1234)"))
+        #expect(offer(app(new, opensInPlace: false)) == .replace(app(new, opensInPlace: false)))
+        // Without administrator rights: the administrator's is opened if it is this version. Otherwise the user's own
+        // folder, where an older one is replaced.
+        let theirs = app(new, replaceable: false), older = app("0.9.7", replaceable: false)
+        #expect(offer(theirs) == .openInstalled(theirs))
+        #expect(offer(theirs, app("0.9.7", own: true)) == .openInstalled(theirs))
+        #expect(offer(older) == .move(beside: older))
+        #expect(offer(older, app("0.9.6", own: true)) == .replace(app("0.9.6", own: true)))
+        #expect(offer(older, app(new, own: true)) == .openInstalled(app(new, own: true)))
 
         // It runs from Applications: shown, not replaced by itself. Another version still offers to replace.
         let running = HostInstance.parse(HostInstance.reply(version: "1.0.0 (abc1234)", agent: false, path: "/Applications/Glide.app"))
