@@ -558,7 +558,7 @@ inspect_app() {
   else
     ok "installing Glide $NEW_VERSION ($SRC_DESC)"
   fi
-  [[ -n "$REPLACED_APP" ]] && info "$APP_NAME replaces $REPLACED_APP (settings, pairings and permissions stay)"
+  [[ -n "$REPLACED_APP" ]] && info "$APP_NAME replaces $REPLACED_APP (settings and pairings stay)"
   if [[ $IN_PLACE != 1 && -n "$FOUND_APP" && "$(dirname "$FOUND_APP")" != "$HOME/Applications" ]]; then
     info "into $(dirname "$APP"), where it is installed now (--dir picks another folder)"
   fi
