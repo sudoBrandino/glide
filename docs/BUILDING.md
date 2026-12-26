@@ -108,5 +108,8 @@ Without the feature `linux-desktop` the crate builds on any Linux, with no scree
   - on Arch Linux, the Linux host's checks and tests in one job, its package in another;
   - on Windows, the tests in one job and a native MSVC build with a `--probe` smoke test in another;
   - the vector regeneration check.
+- **Security analysis** (CodeQL, `.github/workflows/codeql.yml`) runs on every push to `main` and once a week, for all languages.
+  A pull request gets it for Python, the workflows and, when it changes Rust, for Rust. Swift is analyzed after the merge: it
+  needs a Mac for about 20 minutes. Look at the repository's *Security* tab after merging a change in `mac/`.
 
 See [`CONTRIBUTING.md`](../CONTRIBUTING.md) for the checks to run before you send a pull request.
