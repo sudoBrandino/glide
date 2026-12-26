@@ -16,6 +16,41 @@ Write for testers and users: say what changed for them, not how.
 
 ## [Unreleased]
 
+## [1.0.0-rc.2] - 2026-12-26
+
+The second test version of 1.0.0, not for everyday use. It has everything listed under 1.0.0-rc.1, and this.
+
+### Changed
+
+- Mac: Glide leads you through macOS 27's new way to allow the mouse and keyboard. The permission that was called
+  Accessibility is now "System & App Protection Override" (27.3) and takes several clicks; Glide shows them beside
+  System Settings, and its panel no longer covers a button there. If only some apps
+  were allowed ("Choose Apps"), Glide says so and starts again, instead of showing "Allowed" while clicks do nothing.
+- Mac: **update from 0.9 to 1.0 when you're at the Mac.** 1.0 is signed with another certificate, so macOS asks for both
+  permissions once more. `install.sh` says so before it changes anything, and asks first when you run it over SSH or
+  from another computer. It also leads you to the permission for the mouse and keyboard, which macOS 27.3 no longer
+  asks about by itself.
+
+### Fixed
+
+- Linux: after an update, the host starts again with the new version by itself, once nobody is connected. Before, it
+  went on with the old one until the next login, and on some versions of KDE the other computer got no picture until
+  then. An open Glide window says that it still runs the old version.
+- Mac: after an update from 0.9 to 1.0, macOS could refuse to start Glide at the next login. Glide, `install.sh`
+  and the `.pkg` now renew its entry in macOS's login items. If you replace the app by hand, **open Glide once after
+  updating, before you restart**: until it has run, it can't renew anything. When you update with the `.dmg`,
+  macOS may say once, right after the new Glide opens, that Glide quit unexpectedly. That's part of the renewal: click
+  Ignore, Glide is running.
+- Mac: uninstalling with `--purge` said that it removed the Screen Recording and Accessibility permissions, but macOS
+  kept them. They are removed now, or the uninstaller says how to do it.
+- Mac: opening a new Glide from the `.dmg` after quitting the old one ran it from there and installed nothing, so the old
+  one was back after a restart. Glide now offers to move itself to Applications.
+- Mac: when one Glide took over from another, at login or after an update, it could run without answering the installer,
+  updates and other copies of Glide until it was restarted.
+- Mac: pasting copied files keeps working after the other computer stopped answering in the middle of a paste. Finder
+  reports an error in time, and Glide says after a few seconds that it's waiting for the other computer. If a paste ends
+  early, Glide names the file that isn't complete, because Finder can leave it there at its full size.
+
 ## [1.0.0-rc.1] - 2026-12-25
 
 A test version of 1.0.0, not for everyday use. 0.9.8 was never published; its changes are listed below.
