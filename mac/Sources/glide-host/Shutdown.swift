@@ -1,4 +1,5 @@
 import Foundation
+import GlideCore
 
 /// The one way out of a running host. Every exit path runs the same steps, once: menu Quit and
 /// Restart, Cmd-Q / logout / shutdown (`applicationShouldTerminate`), SIGTERM / SIGINT / SIGHUP /

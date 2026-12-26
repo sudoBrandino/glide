@@ -61,8 +61,8 @@ final class FilesWindow: NSObject, @unchecked Sendable {
     /// Files are on their way in this window. Any thread (`Instance.live`).
     var moves: Bool { link.moves }
 
-    /// Glide quits: no half file stays. `done` once that is so.
-    func end(_ done: @escaping () -> Void) { link.onState = { _ in }; link.end(done) }
+    /// The window closes, or Glide quits: no half file stays. `done` once that is so.
+    func end(_ done: (() -> Void)? = nil) { link.onState = { _ in }; link.end(done) }
 
     // MARK: Building
 
