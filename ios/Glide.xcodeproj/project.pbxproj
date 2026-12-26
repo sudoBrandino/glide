@@ -261,7 +261,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "# The version is the VERSION file's, as everywhere in Glide.\nset -eu\n/usr/libexec/PlistBuddy -c \"Set :CFBundleShortVersionString $(tr -d '[:space:]' < \"$SRCROOT/../VERSION\")\" \"$TARGET_BUILD_DIR/$INFOPLIST_PATH\"\n";
+			shellScript = "# The version is the VERSION file's, as everywhere in Glide. Apple takes only numbers and dots, so a -rc.1 goes.\nset -eu\nversion=$(tr -d '[:space:]' < \"$SRCROOT/../VERSION\")\n/usr/libexec/PlistBuddy -c \"Set :CFBundleShortVersionString ${version%%-*}\" \"$TARGET_BUILD_DIR/$INFOPLIST_PATH\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
