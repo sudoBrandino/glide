@@ -65,7 +65,7 @@ unicode-bidi = { version = "0.3", default-features = false, features = ["hardcod
 # The signature on the list of a release's files (src/update); on the curve25519-dalek above.
 ed25519-dalek = { version = "3", default-features = false }
 # Unpacks an update that is already checked (src/update/zip.rs); `png` brings it along.
-miniz_oxide = "0.8"
+miniz_oxide = "0.9"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2" # poll a UDP socket and a wake descriptor in headless builds
