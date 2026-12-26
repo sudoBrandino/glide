@@ -1,16 +1,14 @@
 #!/bin/bash
 # preinstall of the Glide .pkg (tools/release.sh pkg). Runs as root before the payload is in place.
-# It turns off the login item an app installed earlier registered for itself (Start at Login, or
-# "Allow this computer to be controlled" in Glide): the system-wide LaunchAgent in the package starts
-# Glide instead, and the login item could start the earlier copy.
+# The system-wide LaunchAgent in the package is to start Glide. A login item that an app installed
+# earlier registered for itself (Start at Login, or "Allow this computer to be controlled" in Glide)
+# has the same label, and macOS keeps one entry for both, with the program it may start: up to 0.9
+# exactly that build. It stays in charge, and macOS then kills the new Glide at login. So macOS has to
+# drop the entry, which it does one minute after the app and its LaunchAgents have gone: they are away
+# for that long, and back before the payload comes (install.sh does the same: forget_entry there).
 #
-# This has to happen now. macOS keeps one record for the login item and for the LaunchAgent (same
-# label), so once the LaunchAgent is there, turning off the one turns off the other. For the same
-# reason nothing happens when a LaunchAgent is there already, or unless launchd runs the app's own
-# item now: macOS can still report the record of a LaunchAgent that was removed. An item the user
-# turned off in System Settings stays as it is.
-#
-# Only for users who are logged in now; launchd starts one job per label for the others too. It never
+# Nothing happens when a LaunchAgent is in charge, whose entry macOS renews with the package's file, or
+# when the user turned Glide off in System Settings. Only for users who are logged in now. It never
 # stops the installation. Output goes to /var/log/install.log.
 #
 # Arguments from Installer: $1 package path, $2 destination, $3 target volume.
@@ -19,36 +17,78 @@ set -u
 # shellcheck source=packaging/macos/scripts/host/common.sh
 . "$(dirname "$0")/common.sh"
 
+WAIT="${GLIDE_ENTRY_WAIT:-80}"   # seconds
+AWAY=()   # "user|copy|place", user "" for root
+
+# In a user's home as that user, never as root (see rm_as).
+as() { local user="$1"; shift; if [[ -n "$user" ]]; then with_timeout 60 sudo -n -u "$user" "$@" </dev/null; else "$@"; fi; }
+
+# Takes PLACE away and keeps a copy next to it, under a name macOS doesn't take for an app or a
+# LaunchAgent. The original goes: macOS would find it again wherever it is moved.
+take_away() { # take_away USER PLACE
+  local user="$1" place="$2" copy=""
+  copy="$(as "$user" mktemp -d "$(dirname "$place")/.glide-pkg.XXXXXX")" && [[ -n "$copy" ]] || return 1
+  if ! as "$user" ditto "$place" "$copy/whole"; then as "$user" rm -rf "$copy"; return 1; fi
+  AWAY+=("$user|$copy|$place")
+  as "$user" mv "$place" "$copy/gone" && as "$user" rm -rf "$copy/gone"
+}
+
+# shellcheck disable=SC2329 # at the end, however that comes (trap)
+put_back() {
+  local a="" user="" copy="" place=""
+  for a in ${AWAY[@]+"${AWAY[@]}"}; do
+    IFS='|' read -r user copy place <<<"$a"
+    [[ -e "$place" ]] || as "$user" mv "$copy/whole" "$place" || log "could not put $place back; it is in $copy"
+    [[ -e "$place" ]] && as "$user" rm -rf "$copy"
+  done
+  AWAY=()
+}
+
+# Is there an entry for USER's own login item that the package's Glide wouldn't start from?
+own_item() { # own_item UID USER HOME APP
+  local uid="$1" user="$2" home="$3" app="$4" from="" status=""
+  status="$(with_timeout 15 launchctl asuser "$uid" sudo -u "$user" "$app/Contents/MacOS/glide-host" --login-item status 2>/dev/null)"
+  grep -qx 'app-login-item=enabled' <<<"$status" || return 1
+  # In charge: then the job has no plist as its path but "(submitted by smd…)".
+  from="$(launchctl print "gui/$uid/$LABEL" 2>/dev/null | sed -n 's/^[[:space:]]*path = //p' | head -n 1)"
+  if [[ -n "$from" ]]; then [[ "$from" != *.plist ]]; return; fi
+  # Not running now. Without a LaunchAgent the entry can only be the app's own.
+  [[ ! -e "$AGENT" && ! -e "$home/Library/LaunchAgents/$LABEL.plist" ]]
+}
+
 main() {
-  [[ "${3:-/}" == "/" && ! -e "$AGENT" ]] || exit 0
-  local uid="" user="" home="" app="" status="" out="" from=""
+  [[ "${3:-/}" == "/" ]] || exit 0
+  # Left by an installation that was cut off; the package brings the app again.
+  rm -rf /Applications/.glide-pkg.*
+  local uid="" user="" home="" app="" plist=""
   for uid in $(gui_uids); do
     user="$(id -un "$uid" 2>/dev/null)" || continue
     home="$(home_of "$user")"
     [[ -n "$home" && -d "$home" ]] || continue
-    # install.sh's LaunchAgent: postinstall removes it.
-    [[ ! -e "$home/Library/LaunchAgents/$LABEL.plist" ]] || continue
-    # The app's own item has no plist as its path: "(submitted by smd…)".
-    from="$(launchctl print "gui/$uid/$LABEL" 2>/dev/null | sed -n 's/^[[:space:]]*path = //p' | head -n 1)"
-    [[ -n "$from" && "$from" != *.plist ]] || continue
+    plist="$home/Library/LaunchAgents/$LABEL.plist"
     for app in "$APP" "$home/Applications/Glide.app" "/Applications/Glide Host.app" "$home/Applications/Glide Host.app"; do
       [[ -x "$app/Contents/MacOS/glide-host" ]] || continue
       # As the user and with a time limit: the user controls what is in their home.
       [[ "$(with_timeout 5 sudo -n -u "$user" /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist" 2>/dev/null)" == "$LABEL" ]] || continue
-      status="$(with_timeout 15 launchctl asuser "$uid" sudo -u "$user" "$app/Contents/MacOS/glide-host" --login-item status 2>/dev/null)"
-      grep -qx 'app-login-item=enabled' <<<"$status" || continue
-      # Turning it off stops the Glide it started.
+      own_item "$uid" "$user" "$home" "$app" || break   # one entry per label, whichever copy is asked
       if user_has_live_session "$uid" "$user" "$home"; then
-        log "Glide has a live session for $user; leaving its login item on"
-      elif out="$(with_timeout 15 launchctl asuser "$uid" sudo -u "$user" "$app/Contents/MacOS/glide-host" --login-item unregister 2>&1)"; then
-        log "turned off the login item of $app for $user"
-      else
-        log "could not turn off the login item of $app for $user: $(head -n 1 <<<"$out")"
+        log "Glide has a live session for $user; leaving its login item as it is"
+        break
       fi
-      break   # one record per label, whichever copy is asked
+      bootout_wait "$uid" "$LABEL"
+      if [[ -e "$plist" ]]; then take_away "$user" "$plist"; fi
+      if [[ -e "$AGENT" ]]; then take_away "" "$AGENT"; fi
+      if [[ "$app" == "$home/"* ]]; then take_away "$user" "$app"; else take_away "" "$app"; fi
+      log "the login item of $app for $user is in charge; macOS has to forget it"
+      break
     done
   done
+  [[ ${#AWAY[@]} -gt 0 ]] || exit 0
+  log "waiting $WAIT s for that"
+  for ((uid = 0; uid < WAIT; uid++)); do sleep 1; done
   exit 0
 }
 
+trap put_back EXIT
+trap 'exit 1' HUP INT TERM
 main "$@"

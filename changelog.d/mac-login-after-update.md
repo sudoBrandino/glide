@@ -7,8 +7,8 @@
 
 ### Fixed
 
-- Mac: after an update from 0.9 to 1.0, macOS could refuse to start Glide at the next login. Glide and `install.sh` now
-  renew its entry in macOS's login items. If you replace the app by hand, **open Glide once after updating, before you
+- Mac: after an update from 0.9 to 1.0, macOS could refuse to start Glide at the next login. Glide, `install.sh`
+  and the `.pkg` now renew its entry in macOS's login items. If you replace the app by hand, **open Glide once after updating, before you
   restart**: until it has run, it can't renew anything. macOS may say once that Glide quit unexpectedly; it starts
   again by itself.
 - Mac: uninstalling with `--purge` said that it removed the Screen Recording and Accessibility permissions, but macOS kept
