@@ -4261,8 +4261,12 @@ pub(crate) mod tests {
         fn connect(&self) {
             let (tx, hold) = (self.tx.clone(), self.hold.clone());
             let send = move |m: &FileMsg, _| {
+                // Before it is sent: whoever gets it may call `hold` at once, and that is for the next one.
+                let held = *hold.0.lock().unwrap();
                 let _ = tx.send(m.clone());
-                let _held = hold.1.wait_while(hold.0.lock().unwrap(), |h| *h).unwrap();
+                if held {
+                    drop(hold.1.wait_while(hold.0.lock().unwrap(), |h| *h).unwrap());
+                }
                 Ok(())
             };
             self.s.connected_to(Arc::new(send), None, Some(Who { key: [9; 32], user: None }));
