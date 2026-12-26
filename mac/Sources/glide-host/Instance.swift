@@ -610,11 +610,14 @@ enum Instance {
             if stopRunning {
                 // A login item or LaunchAgent restarts the host it runs (KeepAlive): stop those
                 // first, so nothing runs the old copy while it's replaced.
-                if loginService.status == .enabled, isLoaded(bundleID) {
+                stopped = agents.filter(notMine).filter { bootout($0) }
+                // The login item of the app that is replaced. launchd is asked, not macOS's record: that
+                // one says "not found" to a copy on a .dmg.
+                if isLoaded(bundleID) {
                     run("/bin/launchctl", ["bootout", "gui/\(getuid())/\(bundleID)"])
+                    log("install: stopped the login item's job")
                 }
                 stopLegacyLoginItems()
-                stopped = agents.filter(notMine).filter { bootout($0) }
                 if !stopOtherHost() {
                     // Still running: leave it be, and its LaunchAgents as they were.
                     stopped.forEach { bootstrap($0) }
@@ -665,19 +668,21 @@ enum Instance {
         }
     }
 
-    /// The app swapped out of the destination (now at the hidden `old`) goes to the Trash under its
-    /// usual name; deleted when the Trash refuses it.
+    /// The app swapped out of the destination (now at the hidden `old`): a copy goes to the Trash under
+    /// its usual name, and the app itself is deleted. macOS's login entry follows an app that is moved,
+    /// and would start the old Glide from the Trash; once it's gone, the entry means the app at its place.
     private static func trashReplaced(_ old: URL, name: String) {
         let fm = FileManager.default
         let holder = old.deletingLastPathComponent().appendingPathComponent(".glide-replaced-\(UUID().uuidString)", isDirectory: true)
-        var item = old
-        if (try? fm.createDirectory(at: holder, withIntermediateDirectories: false)) != nil,
-           (try? fm.moveItem(at: old, to: holder.appendingPathComponent(name))) != nil {
-            item = holder.appendingPathComponent(name)
-        }
-        do { try fm.trashItem(at: item, resultingItemURL: nil); log("install: moved the previous copy to the Trash") } catch {
-            try? fm.removeItem(at: item)
-            log("install: deleted the previous copy (Trash: \(error.localizedDescription))")
+        let copy = holder.appendingPathComponent(name)
+        let copied = (try? fm.createDirectory(at: holder, withIntermediateDirectories: false)) != nil && (try? fm.copyItem(at: old, to: copy)) != nil
+        do {
+            try fm.removeItem(at: old)
+            if copied { try? fm.trashItem(at: copy, resultingItemURL: nil) }
+            log("install: deleted the previous copy\(copied && !fm.fileExists(atPath: copy.path) ? "; one like it is in the Trash" : "")")
+        } catch {
+            log("install: couldn't delete the previous copy (\(error.localizedDescription)); moving it to the Trash")
+            try? fm.trashItem(at: old, resultingItemURL: nil)
         }
         try? fm.removeItem(at: holder)
     }
