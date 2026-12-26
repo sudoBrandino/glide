@@ -185,7 +185,7 @@ struct PairingPage: View {
                     // As large as the screen lets them be: they are read from an arm's length, next to the other screen.
                     let size = inRow ? min(g.size.width / (wide ? 4.6 : 5), g.size.height * 0.42) : min(g.size.width / 2.05, g.size.height * 0.27)
                     (inRow ? AnyLayout(HStackLayout(spacing: size * 0.35)) : AnyLayout(VStackLayout(alignment: .leading, spacing: -size * 0.12))) {
-                        ForEach(digits, id: \.self) { Text($0) }
+                        ForEach(digits.indices, id: \.self) { Text(digits[$0]) }
                     }
                     .font(.system(size: size, weight: .semibold).monospacedDigit())
                     .lineLimit(1).minimumScaleFactor(0.5)
@@ -254,7 +254,8 @@ struct HelpSheet: View {
             .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .topBarTrailing) { CloseButton { dismiss() } } }
         }
-        .presentationDetents([.medium, .large])
+        // Half of an iPad on its side is too low for the four steps of pairing.
+        .presentationDetents([UIDevice.current.userInterfaceIdiom == .pad ? .height(480) : .medium, .large])
         // Not of glass: the words behind it would show through these.
         .presentationBackground(scheme == .dark ? Color(white: 0.11) : .white)
     }

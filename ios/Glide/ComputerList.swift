@@ -29,6 +29,8 @@ struct ComputerList: View {
                 StartPage(nearby: nearby, pair: pair, settings: { open(.settings) }, add: { open(.add) })
             } else { list }
         }
+        // Only a sheet has a field: what is behind it stays where it is.
+        .ignoresSafeArea(.keyboard)
         .background(Theme.page.ignoresSafeArea())
         .background(WindowReader { window = $0 })
         .sheet(item: $sheet) { s in
@@ -147,11 +149,12 @@ private struct ComputerTile<Actions: View>: View {
     var connect: () -> Void
     var details: () -> Void
     @ViewBuilder var actions: Actions
+    @State private var press = PressLength()
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Button(action: connect) {
+            Button { if press.isTap(at: ProcessInfo.processInfo.systemUptime) { connect() } } label: {
                 Group {
                     if let picture { Image(uiImage: picture).resizable().aspectRatio(contentMode: .fill) } else { Ribbons() }
                 }
@@ -159,7 +162,11 @@ private struct ComputerTile<Actions: View>: View {
                 .saturation(isSilent ? 0 : 1).opacity(isSilent ? 0.45 : 1)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(ScreenButton())
+            .buttonStyle(ScreenButton { down in
+                press.press(down, at: ProcessInfo.processInfo.systemUptime)
+                // After the button has acted.
+                if !down { DispatchQueue.main.async { press.forget() } }
+            })
             .contextMenu { actions }
             .accessibilityLabel(computer.name).accessibilityValue(when).accessibilityHint("Connects")
             .accessibilityIdentifier("computer")
@@ -200,7 +207,10 @@ private struct ComputerTile<Actions: View>: View {
 }
 
 private struct ScreenButton: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View { configuration.label.opacity(configuration.isPressed ? 0.75 : 1) }
+    var pressed: (Bool) -> Void
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.opacity(configuration.isPressed ? 0.75 : 1).onChange(of: configuration.isPressed) { _, down in pressed(down) }
+    }
 }
 
 /// Before the first computer: the ones nearby, and how to make one show up.
