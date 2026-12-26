@@ -54,6 +54,8 @@ public final class FileClipHost: @unchecked Sendable {
         let out: FileOutgoing
         let files: [FileSource]
         let first: Int
+        /// Bytes from `first` on. Added up once: every acknowledgement shows how far it is.
+        let total: UInt64
         var acked: UInt64 = 0
         /// Every file was sent; only the viewer's FileDone or FileCancel is left.
         var allSent = false
@@ -63,6 +65,7 @@ public final class FileClipHost: @unchecked Sendable {
             self.id = id
             self.first = first
             files = c.files
+            total = FileClipHost.size(c.files[first...])
             out = FileOutgoing(id: id, c, first: first, strict: true)
         }
     }
@@ -91,13 +94,18 @@ public final class FileClipHost: @unchecked Sendable {
     /// What is on the clipboard now, and the copies whose paste was cancelled here (`Peer.host`).
     private var current: UInt32?
     private var cancelled: Set<UInt32> = []
+    /// What the other computer sent and `queue` hasn't come to yet.
+    let waiting: FileBacklog
     private var pumpScheduled = false
     private var stopped = false
     private let lock = NSLock()
     private var lastClip: UInt32 = 0
     private var progressSnapshot: [FileTransferEngine.Progress] = []
 
-    public init(limits: FileLimits, peer: Peer = .viewer) { self.limits = limits; self.peer = peer }
+    public init(limits: FileLimits, peer: Peer = .viewer) {
+        self.limits = limits; self.peer = peer
+        waiting = FileBacklog(limits, transfers: Self.maxFetches)
+    }
 
     /// Is `m` for this class rather than for the transfer engine?
     public static func wants(_ m: FileMessage, from peer: Peer = .viewer) -> Bool {
@@ -147,7 +155,13 @@ public final class FileClipHost: @unchecked Sendable {
         }
     }
 
-    public func handle(_ m: FileMessage) { queue.async { [self] in if !stopped { handleOnQueue(m) } } }
+    public func handle(_ m: FileMessage) {
+        guard waiting.enter(m) else { return }
+        queue.async { [self] in
+            waiting.leave(m)
+            if !stopped { handleOnQueue(m) }
+        }
+    }
 
     /// Re-check the bulk gate now (a chunk left the connection's send queue).
     public func kick() { queue.async { [self] in pump() } }
@@ -345,8 +359,7 @@ public final class FileClipHost: @unchecked Sendable {
 
     private func publishProgress() {
         let p = fetches.map { f in
-            FileTransferEngine.Progress(incoming: false, files: f.files.count - f.first, done: f.acked,
-                                        total: f.files[f.first...].reduce(0) { $0 + $1.entry.size })
+            FileTransferEngine.Progress(incoming: false, files: f.files.count - f.first, done: f.acked, total: f.total)
         }
         lock.lock(); progressSnapshot = p; lock.unlock()
     }

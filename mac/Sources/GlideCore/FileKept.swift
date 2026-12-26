@@ -10,8 +10,25 @@ public struct FilePeer: Hashable, Sendable {
 }
 
 extension FileMessage {
-    /// What names a transfer after a lost connection: the SHA-256 of its `FileOffer` message.
+    /// What names a transfer after a lost connection: the SHA-256 of its `FileOffer` message. This goes through the whole
+    /// list, so a transfer keeps it (`OfferHash`).
     var fingerprint: Data { Data(SHA256.hash(data: encoded)) }
+}
+
+/// The `fingerprint` of one offer: made when it is first needed, and then kept. The list can have thousands of files, and
+/// each message about a kept transfer compares it.
+struct OfferHash {
+    private var value: Data?
+    /// How often it was made, for tests.
+    private(set) var made = 0
+
+    mutating func of(_ offer: @autoclosure () -> FileMessage) -> Data {
+        if let value { return value }
+        let v = offer().fingerprint
+        value = v
+        made += 1
+        return v
+    }
 }
 
 /// Transfers that a lost connection cut short, until the other computer is back (PROTOCOL.md §6.9). In
@@ -25,15 +42,27 @@ public final class KeptTransfers: @unchecked Sendable {
     struct Out {
         var who: FilePeer
         var og: FileOutgoing
+        /// `og.fingerprint`: known before the lock is taken.
+        let offer: Data
         /// These files were copied here, so a locked Mac keeps them (`FileTransferEngine.withheldCopied`).
         var copied: Bool
         var until: TimeInterval
+        init(who: FilePeer, og: FileOutgoing, copied: Bool, until: TimeInterval) {
+            self.who = who; self.og = og; self.copied = copied; self.until = until
+            offer = og.fingerprint
+        }
     }
 
     struct In {
         var who: FilePeer
         var inc: FileIncoming
+        /// `inc.fingerprint`, likewise.
+        let offer: Data
         var until: TimeInterval
+        init(who: FilePeer, inc: FileIncoming, until: TimeInterval) {
+            self.who = who; self.inc = inc; self.until = until
+            offer = inc.fingerprint
+        }
     }
 
     /// Items the viewer hasn't offered yet, or whose offer wasn't answered.
@@ -156,11 +185,11 @@ public final class KeptTransfers: @unchecked Sendable {
     // Both looks under one lock. Between two, the last connection could leave it here and be gone, and the transfer
     // would be given up.
     func find(out who: FilePeer, id: UInt32, offer: Data) -> Found<Out> {
-        lock.withLock { find(&out, who) { $0.until > $1 && $0.who == who && $0.og.id == id && $0.og.offer.fingerprint == offer } }
+        lock.withLock { find(&out, who) { $0.until > $1 && $0.who == who && $0.og.id == id && $0.offer == offer } }
     }
 
     func find(in who: FilePeer, id: UInt32, offer: Data) -> Found<In> {
-        lock.withLock { find(&inc, who) { $0.until > $1 && $0.who == who && $0.inc.id == id && $0.inc.fingerprint == offer } }
+        lock.withLock { find(&inc, who) { $0.until > $1 && $0.who == who && $0.inc.id == id && $0.offer == offer } }
     }
 
     private func find<K>(_ all: inout [K], _ who: FilePeer, _ pick: (K, TimeInterval) -> Bool) -> Found<K> {
@@ -178,7 +207,7 @@ public final class KeptTransfers: @unchecked Sendable {
 
     func hasOut(_ who: FilePeer) -> Bool { lock.withLock { out.contains { $0.who == who } } }
     /// Asks `f` about the transfer from `who`.
-    func withIn<T>(_ who: FilePeer, _ f: (FileIncoming) -> T) -> T? { lock.withLock { inc.first { $0.who == who }.map { f($0.inc) } } }
+    func withIn<T>(_ who: FilePeer, _ f: (In) -> T) -> T? { lock.withLock { inc.first { $0.who == who }.map(f) } }
     /// Does something for `who` wait?
     func waits(for who: FilePeer) -> Bool { lock.withLock { out.contains { $0.who == who } || inc.contains { $0.who == who } } }
     /// Is anything kept?
