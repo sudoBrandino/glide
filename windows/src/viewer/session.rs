@@ -973,15 +973,9 @@ fn paused_status(target: &Target, shared: &Shared, ever_connected: bool) -> Stri
     }
 }
 
-/// A session started: stamp the active saved connection's "last used" (Connections window, tray
-/// order). Only when this viewer's target *is* that connection: a host given on the command line
-/// overrides it for this run, and must not make another entry look recently used.
+/// A session started: stamp its saved connection's "last used" (Connections window, tray order).
 fn record_last_use(store: &Mutex<Store>, pin_target: &str) {
-    let mut store = store.lock().unwrap();
-    let c = &store.config;
-    if crate::connections::active(c).map(|s| s.pin_key(c.listen_port)).as_deref() == Some(pin_target) {
-        store.update(|c| crate::connections::touch_active(c, std::time::SystemTime::now()));
-    }
+    store.lock().unwrap().update(|c| crate::connections::touch(c, pin_target, std::time::SystemTime::now()));
 }
 
 pub(crate) fn set_status(s: &Session, text: Option<String>) {

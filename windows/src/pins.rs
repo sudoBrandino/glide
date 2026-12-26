@@ -157,6 +157,39 @@ impl Config {
         }
     }
 
+    /// The pins after this process changed them from `before` to `after`, on top of those in the file by now
+    /// (`self`, see `connections::merge`). Only a new pairing pairs: what a session noticed about its computer, also
+    /// that it is known at another address, doesn't bring it back when it was unpaired meanwhile, and doesn't
+    /// replace a newer pairing.
+    pub fn merge_pins(&mut self, before: &Config, after: &Config) {
+        fn pairing(p: &PinnedHost) -> (&str, &str) {
+            (&p.key, &p.paired)
+        }
+        let had: HashSet<_> = before.pinned_hosts.values().map(pairing).collect();
+        let paired = self.paired_keys();
+        self.pinned_hosts.retain(|t, _| after.pinned_hosts.contains_key(t) || !before.pinned_hosts.contains_key(t));
+        for (target, a) in &after.pinned_hosts {
+            match before.pinned_hosts.get(target) {
+                Some(b) if a == b => {}
+                Some(b) if pairing(a) == pairing(b) => {
+                    if let Some(p) = self.pinned_hosts.get_mut(target).filter(|p| p.key == a.key) {
+                        // All of them, so that a new one isn't forgotten here.
+                        let PinnedHost { key: _, paired: _, name, away, network_names, found_at, port, system } = a.clone();
+                        macro_rules! changed {
+                            ($($f:ident),+) => { $(if b.$f != $f { p.$f = $f; })+ };
+                        }
+                        changed!(name, away, network_names, found_at, port, system);
+                    }
+                }
+                // Unpaired meanwhile.
+                _ if had.contains(&pairing(a)) && !a.key_bytes().is_some_and(|k| paired.contains(&k)) => {}
+                _ => _ = self.pinned_hosts.insert(target.clone(), a.clone()),
+            }
+        }
+        // They go with the pairing.
+        self.wake.retain(|target, _| self.pinned_hosts.contains_key(target));
+    }
+
     fn forget_place(&mut self, target: &str) {
         for s in self.connections.iter_mut().filter(|s| s.moved_from.as_deref() == Some(target)) {
             s.moved_from = None;

@@ -327,8 +327,6 @@ pub fn activate(c: &mut Config, id: &str) -> Result<bool, String> {
         return Err(format!("“{}” is a {} connection, which this viewer can't open", s.name, s.platform));
     }
     let before = (c.host.clone(), c.accept_incoming);
-    let host = Some(s.address.trim().to_string()).filter(|a| !a.is_empty());
-    let accept = s.accept_incoming;
     // Inbound admission: trust on first use pins the first Mac that connects in
     // (`allowed_peers` = that one address), and only a Mac whose key is pinned may roam past it.
     // A Mac this viewer hasn't paired with yet could then never connect in to pair, so
@@ -337,13 +335,79 @@ pub fn activate(c: &mut Config, id: &str) -> Result<bool, String> {
     if s.pairing(c).is_none() && crate::peers::is_roamable(&c.allowed_peers) && s.target(c.listen_port) != current_target(c) {
         c.allowed_peers.clear();
     }
+    mirror(c, id);
+    Ok(before != (c.host.clone(), c.accept_incoming))
+}
+
+/// `id` is the one in use: `host` / `accept_incoming` say what its entry says.
+fn mirror(c: &mut Config, id: &str) {
+    let Some(s) = get(c, id) else { return };
+    let (host, accept) = (Some(s.address.trim().to_string()).filter(|a| !a.is_empty()), s.accept_incoming);
     c.host = host;
     // Listen-only keeps the user's accept setting; it means nothing without an address.
     if c.host.is_some() {
         c.accept_incoming = accept;
     }
     c.active_connection = Some(id.to_string());
-    Ok(before != (c.host.clone(), c.accept_incoming))
+}
+
+/// The app and every session have the list in memory, and each saves what it changed (`before` to `after`) on top of
+/// what is in the file by now (`disk`). `merged` is `disk` with all other changes. Computer by computer and field by
+/// field: what was added stays, what was deleted stays deleted, and an older name or star doesn't come back.
+pub fn merge(before: &Config, after: &Config, disk: &Config, merged: &mut Config) {
+    // An id is free again once its computer is deleted, so it alone doesn't say that it is the same one.
+    let same = |a: &SavedConnection, b: &SavedConnection| a.id == b.id && (a.name == b.name || a.address.trim().eq_ignore_ascii_case(b.address.trim()));
+    let mut in_use = if after.active_connection != before.active_connection { &after.active_connection } else { &disk.active_connection }.clone();
+    for b in before.connections.iter().filter(|b| get(after, &b.id).is_none()) {
+        merged.connections.retain(|s| !same(s, b));
+    }
+    for a in &after.connections {
+        if let Some(b) = get(before, &a.id) {
+            // Not there: deleted meanwhile.
+            if let Some(s) = merged.connections.iter_mut().find(|s| same(s, b)) {
+                apply_changes(b, a, s);
+            }
+        } else if !merged.connections.iter().any(|s| same(s, a)) {
+            let mut s = a.clone();
+            if get(merged, &a.id).is_some() {
+                // Another process added another computer with it.
+                s.id = next_id(merged);
+                if after.active_connection.as_ref() == Some(&a.id) {
+                    in_use = Some(s.id.clone());
+                }
+            }
+            merged.connections.push(s);
+        }
+    }
+    let there = |id: &Option<String>| id.clone().filter(|id| get(merged, id).is_some());
+    let next = || merged.connections.iter().find(|s| s.is_supported()).map(|s| s.id.clone());
+    let none = in_use.is_none() && disk.active_connection.is_none();
+    match there(&in_use).or_else(|| there(&disk.active_connection)).or_else(|| next().filter(|_| !none)) {
+        Some(id) => mirror(merged, &id),
+        // An address without its entry would bring a deleted computer back.
+        None if none => merged.host = disk.host.clone(),
+        None => (merged.active_connection, merged.host) = (None, None),
+    }
+}
+
+/// What changed from `before` to `after`, done to the same entry as another process left it.
+fn apply_changes(before: &SavedConnection, after: &SavedConnection, s: &mut SavedConnection) {
+    // All of them, so that a new one isn't forgotten here.
+    let SavedConnection { id: _, name, platform, address, accept_incoming, open_when_called, group, favorite, last_connected, moved_from } = after.clone();
+    // Where it was moved from belongs to the address it has now.
+    if before.address != address {
+        (s.address, s.moved_from) = (address, moved_from);
+    } else if before.moved_from != moved_from && s.address == address {
+        s.moved_from = moved_from;
+    }
+    // Two sessions with it: the later one. Both in UTC.
+    if before.last_connected != last_connected {
+        s.last_connected = s.last_connected.take().max(last_connected);
+    }
+    macro_rules! changed {
+        ($($f:ident),+) => { $(if before.$f != $f { s.$f = $f; })+ };
+    }
+    changed!(name, platform, accept_incoming, open_when_called, group, favorite);
 }
 
 /// The target `host` / `accept_incoming` / `listen_port` describe (what a plain launch uses).
@@ -434,9 +498,11 @@ fn unique_name(c: &Config, base: &str) -> String {
     (2..).map(|k| format!("{base} ({k})")).find(|n| !taken(n)).unwrap_or_default()
 }
 
-/// Record that a session with the active connection just started.
-pub fn touch_active(c: &mut Config, now: std::time::SystemTime) {
-    let Some(id) = c.active_connection.clone() else { return };
+/// Record that a session with the computer of `pin_target` just started. It needn't be the active one: another window
+/// may have made its own computer that meanwhile. A host given on the command line that isn't saved stamps nothing.
+pub fn touch(c: &mut Config, pin_target: &str, now: std::time::SystemTime) {
+    let is_it = |s: &&SavedConnection| s.is_supported() && s.pin_key(c.listen_port) == pin_target;
+    let Some(id) = active(c).filter(is_it).or_else(|| c.connections.iter().find(is_it)).map(|s| s.id.clone()) else { return };
     if let Some(s) = c.connections.iter_mut().find(|s| s.id == id) {
         s.last_connected = Some(crate::config::rfc3339_utc(now));
     }
@@ -942,7 +1008,9 @@ mod tests {
         let mut c = Config::default();
         add(&mut c, &draft("Studio", "192.168.1.20")).unwrap();
         let t = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-        touch_active(&mut c, t);
+        touch(&mut c, "192.168.1.99:7420", t);
+        assert!(active(&c).unwrap().last_connected.is_none(), "it isn't saved");
+        touch(&mut c, "192.168.1.20:7420", t);
         let s = active(&c).unwrap().last_connected.clone().unwrap();
         assert_eq!(parse_rfc3339(&s), Some(1_800_000_000));
         assert_eq!(relative_time(&s, t + Duration::from_secs(5)), "Just now");

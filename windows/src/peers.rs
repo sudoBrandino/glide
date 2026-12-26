@@ -109,6 +109,15 @@ pub fn is_roamable(allowed: &[String]) -> bool {
     matches!(allowed, [one] if !one.contains('/') && parse_net(one).is_ok())
 }
 
+/// `allowed_peers` after this process changed it from `before` to `after`, while the file says `disk` by now. It is one
+/// decision, so it isn't put together from both: trust on first use gives way to what was set meanwhile, and what
+/// somebody wrote counts.
+pub fn merge_allowed(before: &[String], after: &[String], disk: &[String]) -> Vec<String> {
+    let by_itself = |l: &[String]| l.is_empty() || is_roamable(l);
+    let keeps = before == after || (before != disk && by_itself(before) && by_itself(after));
+    if keeps { disk } else { after }.to_vec()
+}
+
 /// How `allowed_peers` changed after an authenticated inbound session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PinChange {
@@ -591,6 +600,24 @@ mod tests {
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    /// The first computer that connects doesn't open a list that somebody has written meanwhile.
+    #[test]
+    fn a_written_list_of_addresses_wins() {
+        let l = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        for (before, after, disk, wanted) in [
+            ("", "10.0.0.5", "", "10.0.0.5"),
+            ("", "10.0.0.5", "192.168.1.0/24", "192.168.1.0/24"),
+            ("10.0.0.5", "10.0.0.6", "10.0.0.5", "10.0.0.6"),
+            ("10.0.0.5", "10.0.0.6", "192.168.1.0/24", "192.168.1.0/24"),
+            ("10.0.0.5", "", "10.0.0.5 10.0.0.7", "10.0.0.5 10.0.0.7"),
+            ("10.0.0.5", "", "10.0.0.5", ""),
+            ("", "10.0.0.0/8", "192.168.1.5", "10.0.0.0/8"),
+            ("10.0.0.0/8", "10.0.0.0/8", "10.0.0.0/8 192.168.1.5", "10.0.0.0/8 192.168.1.5"),
+        ] {
+            assert_eq!(merge_allowed(&l(before), &l(after), &l(disk)), l(wanted), "{before:?} to {after:?}, on {disk:?}");
+        }
     }
 
     #[test]
