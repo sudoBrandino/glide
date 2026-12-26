@@ -140,7 +140,7 @@ import Testing
         #expect(try FilePasteTests.all(r.reader(l, 1)) == r.there.files[1])
         r.flushed()
         #expect(!r.paste.waits)
-        #expect(r.events.now.allSatisfy { if case .failed = $0 { false } else { true } }, "nobody hears of an error")
+        #expect(r.events.now.allSatisfy { switch $0 { case .failed, .broken: false; default: true } }, "nobody hears of an error")
         #expect(r.pasted == [.pasted(files: 2, bytes: 3_000_050, names: ["f0", "f1"])] || r.pasted.count == 2)
     }
 

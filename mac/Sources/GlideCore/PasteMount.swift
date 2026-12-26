@@ -19,6 +19,8 @@ public final class PasteMount: @unchecked Sendable {
         var mount: @Sendable (_ dir: String) -> Bool
         /// Reads a file in the mounted folder. Blocks for as long as macOS asks the person whether Glide may.
         var read: @Sendable (_ file: String) -> Look
+        /// Whether it is still mounted. Never waits.
+        var isMounted: @Sendable (_ dir: String) -> Bool
         /// Where the folder goes: only this user can look in there.
         var parent: URL
     }
@@ -43,11 +45,19 @@ public final class PasteMount: @unchecked Sendable {
     private enum State { case off, mounting, on(Mounted) }
 
     private struct Mounted {
-        let root: URL, socket: NfsSocket, remove: @Sendable () -> Void
+        let root: URL, socket: NfsSocket, remove: @Sendable () -> Void, since = FilePaste.now()
+        var dir: String { root.deletingLastPathComponent().path }
     }
 
     /// Nothing was pasted for this long and nothing can be: the folder goes. A program may still have a path in it.
     var linger: TimeInterval = 120
+
+    /// How often it is checked that macOS still has the folder.
+    var checks: TimeInterval = 2
+    /// macOS gave the folder up by itself, so the paths that programs got lead nowhere. `prepare` makes a new one. Set
+    /// before the first `prepare`; called on any thread. Not if it went at once, or this would never end.
+    public var gone: (@Sendable () -> Void)?
+    var livesFor: TimeInterval = 10
 
     private let paste: FilePaste
     private let folder: PasteFolder
@@ -95,6 +105,7 @@ public final class PasteMount: @unchecked Sendable {
         let (known, late): (Answer?, Bool) = locked {
             guard !ended else { return (.over, false) }
             wanted = true
+            _ = dropIfGone()
             if case .on = state, allowed { return (.ready, false) }
             waiting.append(Waiter(asking: asking, ready: ready))
             switch state {
@@ -117,7 +128,7 @@ public final class PasteMount: @unchecked Sendable {
         Thread.detachNewThread { [weak self, read = system.read] in
             // One at a time, so that macOS asks one question, however many sessions there are.
             let l = Self.reads.withLock { read(file) }
-            self?.looked(l)
+            self?.looked(l, m.root)
         }
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + asksAfter) { [weak self] in
             guard let self else { return }
@@ -130,11 +141,11 @@ public final class PasteMount: @unchecked Sendable {
         }
     }
 
-    private func looked(_ l: Look) {
+    private func looked(_ l: Look, _ root: URL) {
         let (tell, gone): ([Waiter], Mounted?) = locked {
             looking = false
             defer { waiting = []; check() }
-            guard case let .on(m) = state else { return (waiting, nil) }  // `end` told them
+            guard case let .on(m) = state, m.root == root else { return (waiting, nil) }  // `end` told them
             allowed = l == .may
             if l != .mayNot { Self.count(refused: l == .broken) }
             guard l == .broken else { return (waiting, nil) }
@@ -148,11 +159,39 @@ public final class PasteMount: @unchecked Sendable {
 
     private static func count(refused: Bool) { lock.withLock { refusals = refused ? refusals + 1 : 0 } }
 
+    /// With the lock held. Whether macOS has given the folder up. While a read is on its way, that one says it.
+    private func dropIfGone(_ broken: Bool = false) -> Bool {
+        guard case let .on(m) = state, !looking, broken || !system.isMounted(m.dir) else { return false }
+        (state, allowed) = (.off, false)
+        queue.async { Self.remove(m) }
+        if wanted, FilePaste.now() - m.since >= livesFor, let gone { DispatchQueue.global(qos: .userInitiated).async { gone() } }
+        return true
+    }
+
+    /// With the lock held: looks now and then, as long as there is a folder.
+    private func watch(_ root: URL) {
+        queue.asyncAfter(deadline: .now() + checks) { [weak self] in
+            self?.locked {
+                guard let self, case let .on(m) = self.state, m.root == root, !self.dropIfGone() else { return }
+                self.watch(root)
+            }
+        }
+    }
+
     /// `no` hears, on any thread, if Glide may not read there any more. What runs isn't held up.
     public func recheck(_ no: @escaping @Sendable () -> Void) {
         guard let m: Mounted = locked({ if case let .on(m) = state { m } else { nil } }) else { return }
         let file = m.root.appendingPathComponent(PasteFolder.probe).path
-        Thread.detachNewThread { [read = system.read] in if read(file) == .mayNot { no() } }
+        Thread.detachNewThread { [weak self, read = system.read] in
+            switch read(file) {
+            case .may: break
+            case .mayNot: no()
+            case .broken: self?.locked {
+                guard let self, case let .on(now) = self.state, now.root == m.root else { return }
+                _ = self.dropIfGone(true)
+            }
+            }
+        }
     }
 
     /// Something says that Glide may not read there after all: the next `prepare` finds out.
@@ -194,6 +233,7 @@ public final class PasteMount: @unchecked Sendable {
             if !ended, let m {
                 (state, allowed) = (.on(m), false)
                 look(m)
+                watch(m.root)
                 return ([], nil, false)
             }
             defer { waiting = [] }
@@ -253,6 +293,10 @@ public final class PasteMount: @unchecked Sendable {
         case .failure: return .failure(.told)
         }
         let root: URL? = locked {
+            if !ended, dropIfGone() {
+                state = .mounting
+                queue.async { [self] in mount() }
+            }
             while case .mounting = state { guard cond.wait(until: end) else { break } }
             if case let .on(m) = state { return m.root }
             return nil
@@ -306,10 +350,11 @@ extension PasteMount.System {
         // leave it alone, and with `soft` macOS shows no question about a server that doesn't answer.
         // Nobody waits for ever, also if Glide is there but frozen (mount_nfs(8), and Apple's published source): `soft`
         // ends each request after some tries, and `deadtimeout` seconds after macOS first found that nobody answers, it
-        // gives up the whole mount by itself, so all programs get an error. That is about a minute in all.
-        // The 45 s must not be less: to macOS, the second "try later" in a row (after 34 s, see `PasteFolder`) is no
-        // answer either, and a paste may wait for the connection for 60 s.
-        let options = ["vers=3", "ro", "nosuid", "nodev", "soft", "intr", "nolocks", "deadtimeout=45", "rsize=\(NfsAnswers.readMax)", "readahead=1",
+        // gives up the whole mount by itself, so all programs get an error. That is a little more than a minute in all.
+        // The 60 s must not be less: `PasteFolder` ends a read that nothing comes for with an error after 55 s. Until then
+        // it says "try later", and without `mutejukebox` macOS takes the second of these in a row (after 34 s) for a
+        // server that doesn't answer.
+        let options = ["vers=3", "ro", "nosuid", "nodev", "soft", "intr", "nolocks", "mutejukebox", "deadtimeout=60", "rsize=\(NfsAnswers.readMax)", "readahead=1",
                        "proto=ticotsord", "port=\(dir)/s", "mountport=\(dir)/s", "nobrowse", "nfc", "acregmin=60", "acdirmin=60"]
         let p = Process(), over = DispatchSemaphore(value: 0)
         p.executableURL = URL(fileURLWithPath: "/sbin/mount_nfs")
@@ -329,6 +374,15 @@ extension PasteMount.System {
         let n = b.withUnsafeMutableBytes { Foundation.read(fd, $0.baseAddress, $0.count) }
         if n < 0 { return why() }
         return Data(b.prefix(n)) == PasteFolder.probeBytes ? .may : .broken
+    }, isMounted: { dir in
+        // macOS's list, not the folder: that could wait. `dir` has a name of its own, and macOS writes what is before it
+        // in another way.
+        let end = "/" + (dir as NSString).lastPathComponent + "/m"
+        #if canImport(Darwin)
+        return HostDisks.Mounts.now().all.contains { $0.at.hasSuffix(end) }
+        #else
+        return false
+        #endif
     }, parent: FileManager.default.temporaryDirectory)
 
     /// The end of the pipe that says Glide is there.

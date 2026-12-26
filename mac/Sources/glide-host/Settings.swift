@@ -84,6 +84,8 @@ final class SettingsModel: ObservableObject {
     /// Screen Recording is granted, but this process started before the grant.
     @Published private(set) var screenNeedsRestart = false
     @Published private(set) var accessibility: Check = .unknown
+    /// macOS allowed it for some apps only.
+    @Published private(set) var someApps = false
     @Published private(set) var addresses: [(address: String, interface: String)] = []
     /// viewer.json (General): nil while it can't be read.
     @Published private(set) var viewer: ViewerConfig? = ViewerConfig()
@@ -160,8 +162,9 @@ final class SettingsModel: ObservableObject {
     /// on). A fresh process sees a new Screen Recording grant; this one only after a relaunch, so a
     /// child (this app's own binary, so macOS answers for Glide) checks every few seconds.
     private func refreshPermissions() {
-        let ax: Check = AXIsProcessTrusted() ? .ok : .missing
+        let access = ControlAccess.now, ax: Check = access == .all ? .ok : .missing
         if ax != accessibility { accessibility = ax }
+        if (access == .someApps) != someApps { someApps.toggle() }
         let ts = status.managed?.lanAllowed == false ? nil : status.tailscale
         let a = Tailscale.orderedLocalAddresses(tailscale: ts, lan: Instance.localAddresses(), preferTailscale: config.prefersTailscale)
         if a.map(\.address) != addresses.map(\.address) { addresses = a }
@@ -261,15 +264,12 @@ final class SettingsModel: ObservableObject {
         Instance.run("/usr/bin/tccutil", ["reset", "ScreenCapture", Instance.bundleID])
         if !CGRequestScreenCaptureAccess() {
             SetupModel.openPrivacy("Privacy_ScreenCapture")
-            PermissionDragHelper.shared.show(permission: "Screen Recording") { [weak self] in self?.screen == .ok }
+            PermissionDragHelper.shared.show(MacPermission.screen) { [weak self] in self?.screen == .ok ? .all : .missing }
         }
     }
 
     func requestAccessibility() {
-        Instance.run("/usr/bin/tccutil", ["reset", "Accessibility", Instance.bundleID])
-        _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
-        SetupModel.openPrivacy("Privacy_Accessibility")
-        PermissionDragHelper.shared.show(permission: "Accessibility") { AXIsProcessTrusted() }
+        ControlAccess.request()
     }
 
     // MARK: Viewer preferences (General)
@@ -979,9 +979,9 @@ struct SettingsView: View {
             }
             if m.allowControl {
                 Section {
-                    permissionRow("Screen Recording", m.screen, why: "Needed to show this Mac's screen. Switch on Glide in the list that opens.",
+                    permissionRow("Screen Recording", m.screen, why: MacPermission.screen.why,
                                   restart: m.screenNeedsRestart) { m.requestScreen() }
-                    permissionRow("Accessibility", m.accessibility, why: "Needed for the other computer's mouse and keyboard. Switch on Glide in the list that opens.") { m.requestAccessibility() }
+                    permissionRow(MacPermission.control.name, m.accessibility, why: m.someApps ? MacPermission.someApps.why : MacPermission.control.why) { m.requestAccessibility() }
                 } header: {
                     Text("Permissions")
                 }

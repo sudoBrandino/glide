@@ -88,7 +88,7 @@ You need Glide on both computers. It takes a few minutes.
 1. **On the Mac,** download the `.dmg` from the
    [latest release](https://github.com/sudoBrandino/glide/releases/latest), drag Glide to
    Applications and open it. In **Settings → This Computer**, turn on **Allow this computer to be
-   controlled** and grant the two permissions it asks for: Screen Recording and Accessibility.
+   controlled** and grant the two permissions it asks for. Glide shows you where.
 2. **On the PC,** download the Windows `.zip`, extract it to a folder you'll keep and run
    `Glide.exe`. Add your Mac by its address, or pick it from your Tailscale devices.
 3. **Pair them.** On the Mac click **Pair New Viewer…**, and on the PC click **Pair**. If both

@@ -362,7 +362,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
 
         var warnings: [String] = []
         if !CGPreflightScreenCaptureAccess() { warnings.append("Screen Recording") }
-        if !AXIsProcessTrusted() { warnings.append("Accessibility") }
+        if !ControlAccess.all { warnings.append(MacPermission.control.name) }
         warningItem.title = "⚠︎ Missing permission: " + warnings.joined(separator: ", ")
         warningItem.isHidden = warnings.isEmpty
         loginWarningItem.isHidden = !Hosting.shared.wontStartAtLogin

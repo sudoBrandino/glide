@@ -668,7 +668,7 @@ enum Instance {
             log("install: couldn't write \(url.path): \(error.localizedDescription)")
             return nil
         }
-        for service in ["ScreenCapture", "Accessibility"] { run("/usr/bin/tccutil", ["reset", service, old.label]) }
+        for service in ["ScreenCapture"] + MacPermission.control.resets { run("/usr/bin/tccutil", ["reset", service, old.label]) }
         log("install: moved LaunchAgent \(old.label) → \(bundleID)")
         return ScriptAgent(label: bundleID, url: url, program: old.program)
     }

@@ -162,6 +162,36 @@ import Testing
         folder.stop()
     }
 
+    /// The other computer is there but sends nothing, for example because macOS asks somebody there. The kernel asks again
+    /// and again, as macOS does, and gets an error before macOS would give up the whole folder.
+    @Test(.timeLimit(.minutes(1))) func aStandstillEndsWithAnError() async throws {
+        let silent = FilesGoOnTests.Box(true)
+        let r = try Rig([("a", 1_000_000)]) { silent.now ? FilePasteTests.noContents($0) : $0 }
+        (r.folder.patience, r.folder.limit, r.folder.hold, r.from.paste.quietAfter) = (0.2, 1.5, 1, 0.3)
+        _ = r.folder.place(try r.from.listing())
+        let id = try r.id("1/a"), folder = r.folder, t0 = FilePaste.now(), told = FilesGoOnTests.Box(0)
+        @Sendable func kernel(_ at: UInt64, _ pause: UInt64) async -> Result<Data, NfsStatus> {
+            while true {
+                let a = await withCheckedContinuation { c in folder.read(id, offset: at, count: 1000) { c.resume(returning: $0) } }
+                guard a == .failure(.tryLater) else { return a }
+                told.with { $0 += 1 }
+                try? await Task.sleep(nanoseconds: pause * 1_000_000)
+            }
+        }
+        async let one = kernel(0, 100), two = kernel(1000, 1300)
+        #expect(await one == .failure(.io))
+        #expect(FilePaste.now() - t0 >= 1.5 && FilePaste.now() - t0 < 5)
+        #expect(await two == .failure(.io), "it asked later, and nothing is fetched for it again")
+        #expect(told.now >= 2 && r.from.fetches().count == 1)
+        #expect(r.from.events.now.contains(.broken("Paste stopped: the other computer stopped answering. If “a” was left behind, it isn't complete.")))
+        #expect(r.from.events.now.filter { $0 == .quiet }.count == 1, "the person heard long before")
+        silent.with { $0 = false }
+        let t1 = FilePaste.now()
+        #expect(await kernel(0, 100) == .failure(.io) && FilePaste.now() - t1 < 0.5, "Finder's second try doesn't wait again")
+        try? await Task.sleep(nanoseconds: 1_200_000_000)
+        #expect(await kernel(0, 100) == .success(FilePasteTests.contents(0, 1000)), "the next try has a new chance")
+    }
+
     @Test func aCopyThatCantGoOnFails() async throws {
         let r = PasteGoesOnTests.Rig([1_000_000])
         r.there.stopsAfter = 300_000

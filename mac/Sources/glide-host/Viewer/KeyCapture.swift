@@ -107,8 +107,8 @@ final class KeyCapture {
     private func startTap() {
         guard tap == nil else { return }
         guard AXIsProcessTrusted() else {
-            viewerLog("Accessibility permission not granted: system shortcuts (⌘Tab, ⌘Space, …) stay with this Mac. "
-                + "Grant it in System Settings → Privacy & Security → Accessibility to send them to the other computer.")
+            viewerLog("\(MacPermission.control.name) permission not granted: system shortcuts (⌘Tab, ⌘Space, …) stay with this Mac. "
+                + "Grant it in \(MacPermission.control.path) to send them to the other computer.")
             return
         }
         let types = [CGEventType.keyDown.rawValue, CGEventType.keyUp.rawValue, CGEventType.flagsChanged.rawValue, systemDefinedEvent]

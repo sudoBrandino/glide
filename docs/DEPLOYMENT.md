@@ -93,8 +93,8 @@ Overview (the MDM-specific steps are in [packaging/mdm/README.md](../packaging/m
 What the user still does: **Screen Recording.** Apple does not let an MDM grant it; the PPPC
 profile only allows a *standard* user to switch it on. At the first start, Glide opens
 **Settings → This Computer**, which shows **Screen Recording → Allow…**, which opens the right page in System Settings. Until
-then the Mac can enroll and be listed, but sessions show no picture. Accessibility (remote input)
-is granted by the profile.
+then the Mac can enroll and be listed, but sessions show no picture. Accessibility (remote input;
+System Settings of macOS 27.3 and later calls it **System & App Protection Override**) is granted by the profile.
 
 The pkg's preinstall turns off the login item of a Glide that users installed themselves, for whoever is
 logged in. Its postinstall starts the host for whoever is logged in and removes per-user LaunchAgents left

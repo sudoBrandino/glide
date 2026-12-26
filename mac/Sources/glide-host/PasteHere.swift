@@ -141,6 +141,12 @@ final class PasteHere: @unchecked Sendable {
         self.event = event
         paste = FilePaste(end, limits: limits) { event.say($0) }
         self.mount = mount(paste)
+        self.mount.gone = { [weak self] in
+            DispatchQueue.main.async {
+                log("files: macOS gave up the folder for copied files. They are offered again")
+                self?.changed()
+            }
+        }
         event.changed = { [weak self] in DispatchQueue.main.async { self?.changed() } }
     }
 

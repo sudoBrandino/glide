@@ -238,7 +238,8 @@ if let i = args.firstIndex(of: "--encode-bench") {  // offline; never captures o
 if args.contains("--permission-status") {
     // Read-only, for install.sh: a fresh process sees a new Screen Recording grant, which the
     // --request-permissions process only sees after a relaunch.
-    print("screen-recording=\(CGPreflightScreenCaptureAccess() ? "granted" : "missing") accessibility=\(AXIsProcessTrusted() ? "granted" : "missing")")
+    let control = switch ControlAccess.settled() { case .all: "granted"; case .someApps: "some-apps"; case .missing: "missing" }
+    print("screen-recording=\(CGPreflightScreenCaptureAccess() ? "granted" : "missing") accessibility=\(control)")
     exit(0)
 }
 if let v = takeValue("--login-item") {  // the setup window's Start at Login, for scripts/uninstall
@@ -259,17 +260,17 @@ if let v = takeValue("--login-item") {  // the setup window's Start at Login, fo
 }
 if args.contains("--request-permissions") {
     // Run from the app bundle so macOS attributes the grants to Glide itself.
-    let screen0 = CGPreflightScreenCaptureAccess(), ax0 = AXIsProcessTrusted()
-    print("Screen Recording: \(screen0 ? "granted" : "missing"), Accessibility: \(ax0 ? "granted" : "missing")")
+    let screen0 = CGPreflightScreenCaptureAccess(), ax0 = ControlAccess.settled() == .all
+    print("Screen Recording: \(screen0 ? "granted" : "missing"), \(MacPermission.control.name): \(ax0 ? "granted" : "missing")")
     if !screen0 { CGRequestScreenCaptureAccess() }
     if !ax0 { _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary) }
     let deadline = Date().addingTimeInterval(600)
     while Date() < deadline {
         // Screen Recording only reflects a new grant after relaunch; Accessibility updates live.
-        if AXIsProcessTrusted() && (screen0 || CGPreflightScreenCaptureAccess()) { break }
+        if ControlAccess.all && (screen0 || CGPreflightScreenCaptureAccess()) { break }
         Thread.sleep(forTimeInterval: 1)
     }
-    print("Accessibility: \(AXIsProcessTrusted() ? "granted" : "missing"); Screen Recording: \(CGPreflightScreenCaptureAccess() ? "granted" : "grant pending (takes effect on next launch)")")
+    print("\(MacPermission.control.name): \(ControlAccess.all ? "granted" : "missing"); Screen Recording: \(CGPreflightScreenCaptureAccess() ? "granted" : "grant pending (takes effect on next launch)")")
     exit(0)
 }
 
@@ -306,7 +307,7 @@ if args.contains("--drag-helper-preview") {  // opens System Settings' Screen Re
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     SetupModel.openPrivacy("Privacy_ScreenCapture")
-    PermissionDragHelper.shared.show(permission: "Screen Recording") { false }
+    PermissionDragHelper.shared.show(MacPermission.screen) { .missing }
     DispatchQueue.main.asyncAfter(deadline: .now() + 90) { exit(0) }
     app.run()
 }

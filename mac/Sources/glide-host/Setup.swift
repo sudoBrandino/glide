@@ -7,7 +7,7 @@ import SwiftUI
 ///
 /// 1. Install: copy the app into Applications (or replace the running copy).
 /// 2. Start at login: the bundled LaunchAgent via SMAppService (KeepAlive, so it restarts on a crash).
-/// 3. Screen Recording + Accessibility, with live status and the right Settings page.
+/// 3. Screen Recording + Accessibility (`MacPermission`), with live status and the right Settings page.
 /// 4. Connection: this Mac's addresses for the PC, and the PC's address so the Mac can dial it
 ///    too. The host always listens as well, so whichever direction the network allows connects.
 /// 5. Pair a viewer (the pairing alert shows the code).
@@ -34,6 +34,8 @@ final class SetupModel: ObservableObject {
     /// Screen Recording is granted, but this process started before the grant.
     @Published var screenNeedsRestart = false
     @Published var accessibility: Check = .unknown
+    /// macOS allowed it for some apps only.
+    @Published var someApps = false
     @Published var addresses: [(address: String, interface: String)] = Instance.localAddresses()
     @Published var tailscalePeers: [TailscaleNode] = []
     @Published var pcAddress: String = HostConfig.load().connect ?? ""
@@ -74,7 +76,9 @@ final class SetupModel: ObservableObject {
     func refresh() {
         inApplications = Instance.isInApplications
         loginItem = Instance.loginItem
-        accessibility = AXIsProcessTrusted() ? .ok : .missing
+        let access = ControlAccess.now
+        accessibility = access == .all ? .ok : .missing
+        someApps = access == .someApps
         status = HostStatus.shared.snapshot
         paired = TrustStore.shared.list
         let problem = HostConfig.problem
@@ -137,15 +141,12 @@ final class SetupModel: ObservableObject {
         Instance.run("/usr/bin/tccutil", ["reset", "ScreenCapture", Instance.bundleID])
         if !CGRequestScreenCaptureAccess() {
             Self.openPrivacy("Privacy_ScreenCapture")
-            PermissionDragHelper.shared.show(permission: "Screen Recording") { [weak self] in self?.screen == .ok }
+            PermissionDragHelper.shared.show(MacPermission.screen) { [weak self] in self?.screen == .ok ? .all : .missing }
         }
     }
 
     func requestAccessibility() {
-        Instance.run("/usr/bin/tccutil", ["reset", "Accessibility", Instance.bundleID])
-        _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
-        Self.openPrivacy("Privacy_Accessibility")
-        PermissionDragHelper.shared.show(permission: "Accessibility") { AXIsProcessTrusted() }
+        ControlAccess.request()
     }
 
     func restartForScreen() { Instance.relaunch(reason: "Screen Recording granted (setup window)") }
@@ -187,7 +188,7 @@ final class SetupModel: ObservableObject {
     /// Show the window at launch? Until setup was finished once, and whenever a permission is
     /// missing (each ad-hoc-signed build needs new grants; without them the host is useless).
     static func shouldShowAtLaunch() -> Bool {
-        HostConfig.load().setupVersion == nil || !CGPreflightScreenCaptureAccess() || !AXIsProcessTrusted()
+        HostConfig.load().setupVersion == nil || !CGPreflightScreenCaptureAccess() || ControlAccess.settled() != .all
     }
 }
 
@@ -313,16 +314,16 @@ struct SetupView: View {
             title: "Screen Recording",
             detail: m.screenNeedsRestart ? "Allowed. Glide restarts to use it."
                 : m.screen == .ok ? "Allowed: the other computer can see this Mac's screen."
-                : "Needed to show this Mac's screen on the other computer. Switch on Glide in the list that opens, or drag it in if it isn't listed.") {
+                : MacPermission.screen.why) {
             if m.screenNeedsRestart { Button("Restart Glide") { m.restartForScreen() }.keyboardShortcut(.defaultAction) }
             else if m.screen == .missing { Button("Allow…") { m.requestScreen() } }
         }
     }
 
     private var accessibilityRow: some View {
-        Row(state: m.accessibility == .ok ? .done : .todo, title: "Accessibility",
+        Row(state: m.accessibility == .ok ? .done : .todo, title: MacPermission.control.name,
             detail: m.accessibility == .ok ? "Allowed: the other computer's mouse and keyboard control this Mac."
-                : "Needed for the other computer's mouse and keyboard. Switch on Glide in the list that opens, or drag it in if it isn't listed.") {
+                : m.someApps ? MacPermission.someApps.why : MacPermission.control.why) {
             if m.accessibility != .ok { Button("Allow…") { m.requestAccessibility() } }
         }
     }

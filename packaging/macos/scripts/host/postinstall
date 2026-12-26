@@ -74,6 +74,7 @@ main() {
   for l in $LEGACY_LABELS; do
     tccutil reset ScreenCapture "$l" >/dev/null 2>&1 || true
     tccutil reset Accessibility "$l" >/dev/null 2>&1 || true
+    tccutil reset AccessibilityPerTarget "$l" >/dev/null 2>&1 || true
   done
 
   # 2. Each logged-in user: stop older jobs, then start the host under the system-wide agent. Never

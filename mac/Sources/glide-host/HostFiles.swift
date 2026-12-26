@@ -234,7 +234,12 @@ final class SessionFiles: @unchecked Sendable {
 
     /// Nobody is connected: a paste that waited is over.
     private static let unheard: (FilePaste.Event) -> Void = { e in
-        guard case let .failed(why) = e else { return }
+        let why: String
+        switch e {
+        case let .failed(w): why = w
+        case let .broken(w): why = w; HostNotifier.shared.cantPaste(w)
+        default: return
+        }
         glideFilesLog("files: \(failedText)")
         HostStatus.shared.addTransfer(.init(incoming: true, files: 0, bytes: 0, items: [], ok: false, text: why, date: Date()))
         HostStatus.shared.update { _ in }
@@ -293,7 +298,13 @@ final class SessionFiles: @unchecked Sendable {
         case let .failed(why):
             log(Self.failedText)
             HostStatus.shared.addTransfer(.init(incoming: true, files: 0, bytes: 0, items: [], ok: false, text: why, date: Date()))
+        case let .broken(why):
+            on(FilePaste.Event.failed(why))
+            return HostNotifier.shared.cantPaste(why)
         case .info: log("a note about a paste (not logged: it can name files)")
+        case .quiet:
+            log("a paste waits: the viewer is connected but sends nothing")
+            HostNotifier.shared.cantPaste(FilePaste.quietText)
         }
         HostStatus.shared.update { _ in }  // refresh the menu
     }

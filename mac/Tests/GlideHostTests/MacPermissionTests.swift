@@ -1,0 +1,64 @@
+import Foundation
+@testable import GlideCore
+import Testing
+
+/// Apple's names for the permission to use the mouse and keyboard (https://support.apple.com/en-us/149699).
+@Suite struct MacPermissionTests {
+    @Test(arguments: [(14, 0, "Accessibility", 0), (26, 9, "Accessibility", 0), (27, 0, "Device Control and Data Access", 1), (27, 2, "Device Control and Data Access", 1),
+                      (27, 3, "System & App Protection Override", 5), (27, 10, "System & App Protection Override", 5), (28, 0, "System & App Protection Override", 5)])
+    func theMouseAndKeyboardHaveTheNameThatTheMacShows(major: Int, minor: Int, name: String, steps: Int) {
+        let p = MacPermission.control(on: .init(majorVersion: major, minorVersion: minor, patchVersion: 1))
+        #expect(p.name == name && p.path.hasSuffix("→ " + name) && p.steps.count == steps)
+        #expect(p.why.contains("Switch on Glide") == (steps < 5), "a switch before 27.3")
+        #expect(p.why.contains("drag") == (major < 27), "the lists don't take a dragged app since 27")
+    }
+
+    /// "Choose Apps" instead of "Override System Protections": macOS says "trusted", and the clicks do nothing.
+    @Test func someAppsAreNotEnough() {
+        let new = MacPermission.control(on: .init(majorVersion: 27, minorVersion: 3, patchVersion: 1))
+        var w = MacPermission.Watch(new)
+        #expect(w.now(trusted: false, at: 0) { Issue.record("asked without the permission"); return true } == .missing)
+        #expect(w.now(trusted: true, at: 1) { true } == .missing && w.unsure, "never \"allowed\" in between")
+        #expect(w.now(trusted: true, at: 1.5) { true } == .missing)
+        #expect(w.now(trusted: true, at: 2.1) { true } == .someApps && !w.unsure)
+        #expect(w.now(trusted: true, at: 2.2) { true } == .someApps)
+        #expect(w.now(trusted: true, at: 2.3) { false } == .all)
+        #expect(new.resets == ["Accessibility", "AccessibilityPerTarget"])
+        for (major, minor) in [(14, 0), (26, 4), (27, 2)] {
+            let old = MacPermission.control(on: .init(majorVersion: major, minorVersion: minor, patchVersion: 0))
+            var w = MacPermission.Watch(old)
+            #expect(w.now(trusted: true, at: 0) { Issue.record("asked where it can't be limited"); return true } == .all && old.resets == ["Accessibility"])
+        }
+    }
+
+    @Test func oneRefusalTakesNothingAway() {
+        var w = MacPermission.Watch(MacPermission.control(on: .init(majorVersion: 27, minorVersion: 3, patchVersion: 1)))
+        #expect(w.now(trusted: true, at: 0) { true } == .all && w.unsure)
+        #expect(w.now(trusted: true, at: 0.9) { true } == .all && w.unsure)
+        #expect(w.now(trusted: true, at: 1.1) { false } == .all && !w.unsure)
+        #expect(w.now(trusted: true, at: 1.3) { true } == .all, "begins anew")
+        #expect(w.now(trusted: true, at: 2.4) { true } == .someApps)
+    }
+
+    @Test func theScreenIsStillASwitch() {
+        for major in [14, 26, 27, 28] {
+            let p = MacPermission.screen(on: .init(majorVersion: major, minorVersion: 3, patchVersion: 0))
+            #expect(p.why.contains("Switch on Glide") && p.why.contains("drag") == p.steps.isEmpty && p.steps.isEmpty == (major < 27))
+        }
+    }
+
+    /// The sizes from a Mac with macOS 27.3.1 and a small screen.
+    @Test func theHelperLeavesTheButtonsFree() {
+        let screen = CGRect(x: 0, y: 80, width: 1280, height: 690), window = CGRect(x: 270, y: 108, width: 740, height: 624)
+        let sheet = CGRect(x: 370, y: 84, width: 540, height: 596), size = CGSize(width: 250, height: 330)
+        for windows in [[window], [sheet, window], [window.offsetBy(dx: 262, dy: 0)], [window.offsetBy(dx: -262, dy: 0)]] {
+            let place = CGRect(origin: HelperPlace.origin(size, windows: windows, visible: screen), size: size)
+            #expect(screen.contains(place) && !windows.contains { $0.intersects(place) }, "\(windows)")
+        }
+        // Too wide to fit beside the window, but beside the sheet.
+        let wide = CGSize(width: 300, height: 330), at = CGRect(origin: HelperPlace.origin(wide, windows: [sheet, window], visible: screen), size: wide)
+        #expect(screen.contains(at) && !at.intersects(sheet))
+        // A window over the whole screen: it stays on the screen.
+        #expect(screen.contains(CGRect(origin: HelperPlace.origin(size, windows: [screen], visible: screen), size: size)))
+    }
+}

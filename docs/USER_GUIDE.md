@@ -410,7 +410,7 @@ Tailscale or on one address takes no server from others. Computers that an organ
 ## Mac reference
 
 **Permissions.** The host needs **Screen Recording** to capture and **Accessibility** to inject
-input. Grant both to *Glide*, not to Terminal:
+input (on macOS 27 it has [another name](INSTALL.md#23-grant-screen-recording-and-accessibility)). Grant both to *Glide*, not to Terminal:
 
 ```sh
 open -n -a ~/Applications/Glide.app --args --request-permissions

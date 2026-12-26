@@ -41,7 +41,12 @@ public final class FilePaste: @unchecked Sendable {
         /// `current` changed.
         case changed
         case failed(String)
+        /// The same in the middle of a file. The program that pastes may leave it there at its full size: Finder does with
+        /// one of up to 8 MiB, from any network volume, and only this says that it isn't complete.
+        case broken(String)
         case info(String)
+        /// Something here pastes, and the other computer is connected but sends nothing (`quietText`).
+        case quiet
         /// These files were pasted (for the audit).
         case pasted(files: Int, bytes: UInt64, names: [String])
     }
@@ -85,6 +90,8 @@ public final class FilePaste: @unchecked Sendable {
 
     /// A fetch nobody reads from is ended after this long.
     var idleFetch: TimeInterval = 10
+    /// The person hears that nothing arrives after this long.
+    var quietAfter: TimeInterval = 5
     /// A read fails when nothing arrived for this long.
     var readTimeout: TimeInterval = 60
     var listingTimeout: TimeInterval = 20
@@ -148,7 +155,7 @@ public final class FilePaste: @unchecked Sendable {
     private var cancelled: Set<UInt32> = []
     private var fetches: [Fetch] = []
     private var lastFetch: UInt32 = 0
-    private var lastFailure: (clip: UInt32, at: TimeInterval)?
+    private var lastFailure: (clip: UInt32, at: TimeInterval)?, lastQuiet: (clip: UInt32, at: TimeInterval)?
     private var ticking = false
     /// The other computer's side of this connection, once it is known.
     private var who: FilePeer?
@@ -438,12 +445,26 @@ public final class FilePaste: @unchecked Sendable {
         post(.ack(id: f.id, bytes: acked))
     }
 
-    private func report(_ clip: UInt32, _ e: Failure) {
+    /// `file`: the one that was being read.
+    private func report(_ clip: UInt32, _ e: Failure, file: String? = nil) {
         // The program that pastes goes on with the next file: one notice will do.
         if let l = lastFailure, l.clip == clip, Self.now() - l.at < 10 { return }
-        guard let text = Self.text(e) else { return }
+        guard let text = Self.text(e) ?? file.map({ _ in "Paste cancelled" }) else { return }
         lastFailure = (clip, Self.now())
-        tell(.failed(text))
+        tell(file.map { .broken(Self.unfinished(text, $0)) } ?? .failed(text))
+    }
+
+    public static let quietText = "The other computer hasn't sent the copied files yet. If it's a Mac, it may be asking there whether Glide may read them"
+
+    /// Once for a paste, also if it is of many files.
+    private func quiet(_ clip: UInt32) {
+        if let l = lastQuiet, l.clip == clip, Self.now() - l.at < 60 { return }
+        lastQuiet = (clip, Self.now())
+        tell(.quiet)
+    }
+
+    static func unfinished(_ text: String, _ file: String) -> String {
+        "\(text)\(text.hasSuffix(".") ? "" : ".") If “\(short(file))” was left behind, it isn't complete."
     }
 
     /// Nil: the user did it.
@@ -649,7 +670,7 @@ public final class FilePaste: @unchecked Sendable {
         private var verified = false
         private var failed: Failure?
         /// Under the lock of `p`.
-        private var stopped = false
+        private var stopped = false, gaveUp = false
 
         fileprivate init(_ p: FilePaste, _ l: Listing, _ index: Int) {
             self.p = p; listing = l; self.index = index; size = l.files[index].size
@@ -663,6 +684,9 @@ public final class FilePaste: @unchecked Sendable {
 
         /// Nobody waits for it any more: a read that waits ends as cancelled.
         func stop() { p.locked { stopped = true; p.cond.broadcast() } }
+
+        /// It took too long for the program that waits: a read that waits ends with why, and the person hears it.
+        func giveUp() { p.locked { gaveUp = true; p.cond.broadcast() } }
 
         /// `count` bytes, fewer only at the end of the file. Waits for the network. After an error every further
         /// call fails the same way.
@@ -707,6 +731,10 @@ public final class FilePaste: @unchecked Sendable {
             var since = start
             while true {
                 if stopped { throw end(.cancelled, FileStatus.cancelled) }
+                if gaveUp {
+                    if case .waits = p.standing(listing) { throw end(.lost, FileStatus.cancelled) }
+                    throw end(.timedOut, FileStatus.cancelled)
+                }
                 if fetch == nil {
                     switch p.standing(listing) {
                     case .good: fetch = try p.attach(listing, index, taken)
@@ -742,6 +770,7 @@ public final class FilePaste: @unchecked Sendable {
                     last = max(since, p.fetches[i].lastRx)
                     patience = p.fetches[i].patience
                 }
+                if FilePaste.now() - last >= p.quietAfter { p.quiet(listing.clip) }
                 if FilePaste.now() - last >= patience { throw end(.timedOut, FileStatus.cancelled) }
                 _ = p.cond.wait(until: Date(timeIntervalSinceNow: min(0.5, p.readTimeout)))
             }
@@ -762,7 +791,8 @@ public final class FilePaste: @unchecked Sendable {
         }
 
         private func end(_ e: Failure, _ reason: UInt8) -> Failure {
-            p.report(listing.clip, e)
+            // Stopped: nobody reads it any more.
+            p.report(listing.clip, e, file: stopped ? nil : FileNames.parts(listing.items[listing.files[index].item].path).last)
             if let id = fetch { p.drop(id, reason) }
             fetch = nil
             return e

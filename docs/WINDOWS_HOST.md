@@ -506,6 +506,11 @@ rules, with Glide 0.9.9 or later on it. There, Ctrl+Alt+Shift+X cancels.
 - If the PC takes longer than 5 seconds to list what you copied, Glide says so. Paste again in a moment.
 - If the connection is lost, a paste waits for up to a minute and goes on where it was. If Glide isn't connected again
   by then, Finder says that it couldn't copy the file.
+- If the other computer is connected but sends nothing, Glide says so after a few seconds, and the paste ends in the
+  same way after a minute. On a Mac, macOS may be asking there whether Glide may read the Desktop, Documents or Downloads
+  folder. Allow it there; if the paste has ended by then, paste again.
+- When a paste ends early, Finder may leave the file it was copying, at its full size but not complete (small files, from
+  any network volume). Glide names that file. Pasting it again replaces it.
 - A pasted file is checked against what the PC read, and marked as downloaded from the internet. The limits of the Mac
   (8 GiB and 10,000 files for one copy) hold here too.
 - It needs clipboard sync and file exchange on both computers. While the PC is locked, nothing copied there can be
@@ -514,7 +519,8 @@ rules, with Glide 0.9.9 or later on it. There, Ctrl+Alt+Shift+X cancels.
 It works the same for a Linux computer, and the other way round when that computer controls the Mac. It needs Glide 1.0
 or later and macOS 15 or later on the Mac. With macOS 14, or without that permission, the files go to its download folder:
 press ⌃⌥⇧V in the session, or on a computer that controls the Mac choose **Files → Send files copied here**.
-A paste goes on after a lost connection only with 1.0 or later on both.
+A paste goes on after a lost connection only with 1.0 or later on both, and only of files copied on a Windows or Linux
+computer. Of files copied on a Mac it ends with an error; copy them again there.
 
 ### Relative mouse
 
