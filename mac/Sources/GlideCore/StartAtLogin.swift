@@ -82,6 +82,9 @@ public enum StartAtLogin {
     // - The app's own item: registering takes the old entry as it was. Only the start that fails makes
     //   macOS store the new program, and registering once more after that brings it into launchd. So
     //   the first update from 0.9 can need it twice (measured on macOS 27.3.1).
+    // - Both (install.sh wrote its LaunchAgent while the app's own item was on): the own item stays in
+    //   charge at login, and writing the file again doesn't renew it. Until the next login macOS shows
+    //   nothing of that, so with another build the file goes away first; what is on then is the own item.
 
     /// What launchd has under Glide's label.
     public enum Job: Equatable, Sendable {
@@ -109,6 +112,9 @@ public enum StartAtLogin {
         case rewrite
         /// The same, and let launchd start Glide from it.
         case rewriteAndStart
+        /// Take the LaunchAgent's file away. If the app's own item is on then: `register`. If not, the
+        /// file comes back: `rewriteAndStart`.
+        case ownItemElseRewrite
         /// Turn the app's own item off and on.
         case register
     }
@@ -125,7 +131,10 @@ public enum StartAtLogin {
             return !byLaunchd && (job == .none || job == .refused) ? .register : .nothing
         case .onViaScript, .notStarting:
             if byLaunchd || job == .running || job == .waiting { return agentIsOlder ? .rewrite : .nothing }
-            return agentIsOlder || (item == .onViaScript && job == .refused) ? .rewriteAndStart : .nothing
+            // Not older, but refused: written for this program already, and macOS has renewed its entry
+            // when that start failed.
+            if item == .onViaScript { return agentIsOlder ? .ownItemElseRewrite : job == .refused ? .rewriteAndStart : .nothing }
+            return agentIsOlder ? .rewriteAndStart : .nothing
         }
     }
 

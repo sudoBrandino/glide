@@ -78,7 +78,9 @@ import Testing
     @Test func aLaunchAgentIsWrittenAgainOncePerBuild() {
         #expect(S.renewal(item: .onViaScript, byLaunchd: true, job: .running, agentIsOlder: true) == .rewrite)
         #expect(S.renewal(item: .onViaScript, byLaunchd: true, job: .running, agentIsOlder: false) == .nothing)
-        #expect(S.renewal(item: .onViaScript, byLaunchd: false, job: .none, agentIsOlder: true) == .rewriteAndStart)
+        // The app's own item may be the one in charge: that is asked first.
+        #expect(S.renewal(item: .onViaScript, byLaunchd: false, job: .none, agentIsOlder: true) == .ownItemElseRewrite)
+        #expect(S.renewal(item: .onViaScript, byLaunchd: false, job: .refused, agentIsOlder: true) == .ownItemElseRewrite)
         #expect(S.renewal(item: .onViaScript, byLaunchd: false, job: .refused, agentIsOlder: false) == .rewriteAndStart)
         // Quit and opened by hand, the same build.
         #expect(S.renewal(item: .onViaScript, byLaunchd: false, job: .none, agentIsOlder: false) == .nothing)

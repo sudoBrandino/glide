@@ -417,6 +417,19 @@ enum Instance {
         if start { load(a) }
     }
 
+    /// Takes the LaunchAgent's file away and asks macOS again. True when the app's own item is on
+    /// without it; it starts Glide at login from now on. Otherwise the file is back as it was.
+    static func leaveScriptAgentForOwnItem() -> Bool {
+        guard launchdLabel == nil, isAppBundle, isInApplications, !isTranslocated, !hasSystemAgent,
+              let a = ownScriptAgent, let data = try? Data(contentsOf: a.url), removeScriptAgent() else { return false }
+        if loginService.status == .enabled { return true }
+        log("login item: without the LaunchAgent it's \(loginItemSummary); putting the LaunchAgent back")
+        do { try data.write(to: a.url, options: .atomic) } catch {
+            log("login item: couldn't write \(a.url.path): \(error.localizedDescription)")
+        }
+        return false
+    }
+
     /// Loads the LaunchAgent anew. launchd can refuse for a moment after a bootout.
     private static func load(_ a: ScriptAgent) {
         if isLoaded(a.label) { _ = bootout(a) }

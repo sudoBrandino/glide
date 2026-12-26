@@ -154,9 +154,16 @@ final class Hosting {
     @discardableResult
     func renewLoginItem() -> String? {
         guard state.on, !testMode, !viewerOnly, Instance.isAppBundle, !Instance.installing.isSet else { return nil }
-        let item = Instance.loginItem, byLaunchd = Instance.launchdLabel != nil, job = Instance.loginJob
-        switch StartAtLogin.renewal(item: item, byLaunchd: byLaunchd, job: job, agentIsOlder: Instance.scriptAgentIsOlder) {
-        case .nothing: break
+        var item = Instance.loginItem
+        let byLaunchd = Instance.launchdLabel != nil, job = Instance.loginJob
+        var renewal = StartAtLogin.renewal(item: item, byLaunchd: byLaunchd, job: job, agentIsOlder: Instance.scriptAgentIsOlder)
+        if renewal == .ownItemElseRewrite {
+            let own = Instance.leaveScriptAgentForOwnItem()
+            renewal = own ? .register : .rewriteAndStart
+            if own { item = .on }
+        }
+        switch renewal {
+        case .nothing, .ownItemElseRewrite: break
         case .rewrite: Instance.renewScriptAgent(start: false)
         case .rewriteAndStart: DispatchQueue.global().async { Instance.renewScriptAgent(start: true) }
         case .register: if !Instance.registerLoginItemAgain() { return loginItemWasRefused() }
