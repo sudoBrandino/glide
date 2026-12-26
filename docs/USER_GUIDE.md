@@ -25,10 +25,10 @@ New versions of Glide, on this computer and on the one you control: [Update](INS
 
 Security v2 ([`PROTOCOL.md`](PROTOCOL.md) §1–2):
 
-- **Handshake:** Noise_XX_25519_ChaChaPoly_SHA256. Each side has a long-term key: the Mac's in
-  `~/Library/Application Support/Glide/host-key`, the PC's DPAPI-encrypted in `identity.dpapi`.
+- **Handshake:** Noise_XX_25519_ChaChaPoly_SHA256. Each side has a long-term key, for example a Mac's in
+  `~/Library/Application Support/Glide/host-key` and a Windows PC's, DPAPI-encrypted, in `identity.dpapi`.
   No password exists, so there is nothing to guess offline.
-- **Pinning:** the Mac only accepts viewers in its paired list; the viewer only accepts the Mac key
+- **Pinning:** the host only accepts viewers in its paired list; the viewer only accepts the host key
   it paired with ("HOST KEY CHANGED" otherwise, and it aborts before revealing its own key).
 - **Record layer:** ChaCha20-Poly1305 with the Noise transport keys and per-direction counters.
   Any failure to decrypt closes the connection.
@@ -36,29 +36,29 @@ Security v2 ([`PROTOCOL.md`](PROTOCOL.md) §1–2):
 
 ### Pairing (once per viewer)
 
-1. On the Mac: Glide menu → **Pair New Viewer…** (opens a 2-minute window), or headless:
-   `glide-host --pair` in a terminal.
-2. Start/reconnect the viewer. It shows a 6-digit code; the Mac shows the same code in an alert
-   (or the terminal asks you to type the code shown on the PC).
+1. On the computer you want to control, open the pairing window, which stays open for 2 minutes. On a Mac:
+   **Settings → This Computer → Pair New Viewer…**, or the same in Glide's menu-bar icon, or `glide-host --pair` in a
+   terminal. On a Windows PC: **This computer → Pair a computer**. On Linux: `glide host pair`.
+2. Start/reconnect the viewer. It shows a 6-digit code. A Mac shows the same code in an alert (or the terminal asks you
+   to type it). A Windows or Linux PC asks you to type it there.
 3. Confirm on **both** sides only if the codes match. The keys are then pinned; later connections
    need no interaction.
 
-Without a screen on the Mac: `glide-host --pair` (non-interactive) then, once the PC shows the
+Without a screen on the Mac: `glide-host --pair` (non-interactive) then, once the viewer shows the
 code, `glide-host --pair-code NNNNNN` — the host checks the typed code itself.
-To unpair: **Unpair…** in Glide's computer list on the PC; Mac menu → *Paired Viewers ▸ name ▸ Unpair…*
-(or `glide-host --unpair NAME`).
+To unpair: **Unpair…** in Glide's computer list on the viewer, and on the host under *This computer*. A Mac also has it
+in the menu-bar icon → *Paired Viewers ▸ name ▸ Unpair…* (or `glide-host --unpair NAME`).
 
-Keep Glide on a trusted LAN and prefer the host-dials setup with a firewall rule that admits only
-the Mac.
+Keep Glide on a network you trust, and don't forward its port to the internet.
 
 ## Host menu bar and display mode
 
 `Glide.app` (built by `tools/make-host-app.sh`, installed as a LaunchAgent by
 `tools/install-host.sh`) shows a menu-bar item while *Allow this computer to be controlled* is on: state icon (waiting / dialing / connected / paused /
-problem), viewer name + IP, stream mode, resolution, fps / Mbps / encode ms, and actions (Disconnect,
-Pause, Connect to *address* / Stop Connecting to *address*, Send Files to Viewer…, Recent Transfers, Pair New Viewer…, Paired Viewers ▸ name ▸ Unpair…,
+problem), viewer name + IP, stream mode, resolution, fps / Mbps / encode ms, and actions (Disconnect Viewer,
+Pause (Refuse Connections), Connect to *address* / Stop Connecting to *address*, Send Files to Viewer…, File Transfers or Recent Transfers, Pair New Viewer…, Paired Viewers ▸ name ▸ Unpair…,
 Display Mode, Virtual Display, Open Glide, Settings… (⌘,), Open Log, Allow This Computer to Be Controlled (unchecking it
-turns hosting off), Restart, Quit Glide, which asks first and stops the agent until the next login).
+turns hosting off), Restart Glide, Quit Glide, which asks first and stops the agent until the next login).
 With the switch on and no window open, Glide runs in the menu bar only; opening a window brings back
 its Dock icon. The last security event ("Rejected unknown viewer …", "Paired …") is shown as an
 info row.
@@ -89,12 +89,12 @@ Glide.exe --viewer --connection "Studio Mac"  :: use a saved connection (and mak
 (`glide-client.exe ARGS` = `Glide.exe --viewer ARGS`), so 0.7 shortcuts and scripts keep working.
 
 - **F11** or **Alt+Enter** toggles borderless fullscreen.
-- `--mode fast|sharp|hybrid` picks the mode. The default is `hybrid` when the GPU decodes HEVC
+- `Glide.exe --viewer --mode fast|sharp|hybrid` picks the mode. The default is `hybrid` when the GPU decodes HEVC
   4:4:4.
-- `--no-ctrl-as-cmd` turns off the Ctrl→Cmd remap.
-- **Saved connections:** Glide menu or tray → *Computers…* manages the Macs this viewer knows
+- `Glide.exe --viewer --no-ctrl-as-cmd` turns off the Ctrl→Cmd remap.
+- **Saved connections:** Glide menu or tray → *Computers…* manages the computers this viewer knows
   (config `connections` / `active_connection`); tray → *Connect to* switches between them, and
-  `--list-connections` prints them.
+  `Glide.exe --viewer --list-connections` prints them.
 - The viewer keeps its window open across disconnects and reconnects on its own.
 
 See [`windows/README.md`](../windows/README.md) for every flag, `--probe`, `--bench` and the test
@@ -102,13 +102,13 @@ hooks.
 
 ### Sound and your microphone
 
-The Mac's sound plays on the PC. On a fast local network it is sent as it is; on a slow or distant connection Glide
-compresses it (Opus). How much of it waits on the PC follows the network by itself.
+The other computer's sound plays on yours. On a fast local network it is sent as it is; on a slow or distant connection
+Glide compresses it (Opus). How much of it waits on your side follows the network by itself.
 
-With a **Linux** computer, **Use your microphone on the other computer** in the menu lets its programs use the PC's microphone, for calls
+With a **Linux** computer, **Use your microphone on the other computer** in the menu lets its programs use your microphone, for calls
 or dictation. It is off in every new session. A microphone stays in the bar while it's on, and is red
-while a program there listens; click it to turn it off. It also goes off when the PC is locked or sleeps. If Windows doesn't let Glide listen, allow it in **Settings
-> Privacy & security > Microphone**. Macs and Windows PCs [can't take a microphone yet](design/MICROPHONE.md).
+while a program there listens; click it to turn it off. It also goes off when your computer is locked or sleeps. If the system doesn't let Glide listen, allow it: on Windows
+in **Settings > Privacy & security > Microphone**, on a Mac in **System Settings → Privacy & Security → Microphone**. Macs and Windows PCs [can't take a microphone yet](design/MICROPHONE.md).
 
 ### Where pasting doesn't work
 
@@ -159,7 +159,7 @@ After 0.9.8, on both computers. What you connect to the computer in front of you
   while your computer is locked, the controller stays with your computer.
 - If a controller can't work there, Glide says why when you press a button.
 - To keep controllers on your own computer, turn off **Use game controllers on the other computer** in
-  Glide's settings. On Linux that's `"controllers": false` in `~/.config/glide/config.json`.
+  Glide's settings.
 - **Controlling a Windows PC:** Windows takes controllers from another computer only through a driver. Glide uses
   ViGEmBus if another program has already installed it. It is no longer maintained, so Glide doesn't install it.
 
@@ -180,7 +180,7 @@ controlled. Both need the same recent version of Glide. A view-only session has 
 ### Wake a sleeping computer
 
 Connect as usual. If the computer doesn't answer for 2 seconds, Glide wakes it and connects as soon as it is up.
-In the computer list, **Wake** in its menu (on a Mac: the **…** button) does only the first part.
+In the computer list, **Wake** in its menu (on a Mac also the **More** button) does only the first part.
 
 Glide learns what it needs the first time you're connected, so there is nothing to set up in Glide. It works only
 when both computers are in the same network. Neither Tailscale nor a [meeting point](#from-anywhere-with-your-own-server)
@@ -239,27 +239,27 @@ Good to know, on every computer:
 
 ### Turn it off
 
-On the computer being controlled: **Settings → Sharing** on a Mac, **This computer** in Glide's settings on Windows,
-`~/.config/glide/host.json` on Linux. There is one switch for the power commands and waking, and one for hiding the
+On the computer being controlled: **Settings → Sharing** on a Mac, **This computer** in Glide's window on Windows and
+Linux (without the window: [the settings file](LINUX_HOST.md#power-and-hiding-the-screen)). There is one switch for the power commands and waking, and one for hiding the
 screen. Both apply at once.
 
 ## File transfer
 
 Files and folders go both ways over the session's encrypted connection ([PROTOCOL.md §6](PROTOCOL.md)):
 
-- **PC → Mac:** drag files or folders from Explorer onto the Glide window, or use the Glide menu's
+- **From a PC to a Mac it controls:** drag files or folders from Explorer onto the Glide window, or use the Glide menu's
   *Files ▸ Send files to the Mac…* / *Send folder to the Mac…* (multi-select pickers). They land in
   `~/Downloads/Glide/` on the Mac, which posts a notification ("Received 3 files", click to show
   in Finder; the first time macOS asks to allow Glide's notifications) and lists them under
   the menu bar's *Recent Transfers*. Mails and attachments from Outlook, and files inside an open zip,
   can be dragged in the same way. Some programs can only hand such files over while Glide waits: the session window
   stands still until they are done. If a program never finishes, close that program.
-- **Mac → PC:** menu bar → *Send Files to Viewer…* (files and folders, multi-select), or copy
+- **From that Mac to the PC:** menu bar → *Send Files to Viewer…* (files and folders, multi-select), or copy
   files in Finder (Cmd+C) and press **Ctrl+Alt+Shift+V** in the viewer (Glide menu: *Files ▸
   Receive files copied on the Mac*). They land in
   `%USERPROFILE%\Downloads\Glide\`; a Windows notification opens the folder when clicked. While the
   Mac is locked, or clipboard sync is off in its **Settings → Sharing**, Ctrl+Alt+Shift+V gets nothing and says why.
-- **Mac → PC, into any folder:** copy files or folders in Finder (Cmd+C), then press **Ctrl+V** in
+- **From that Mac into any folder of the PC:** copy files or folders in Finder (Cmd+C), then press **Ctrl+V** in
   Windows Explorer. Their contents are sent only when you paste. Needs clipboard sync on, and
   Glide 0.9.4 or later on both computers.
 - **Into any folder of a Windows or Linux PC that you control:** copy files or folders on your own computer, in
@@ -275,7 +275,7 @@ Files and folders go both ways over the session's encrypted connection ([PROTOCO
 - **A Mac that controls a PC** sends and gets files too, by drag, from the Controls menu or with ⌃⌥⇧V: see
   [WINDOWS_HOST.md](WINDOWS_HOST.md#file-transfer).
 - **A window with the files of another computer** (Mac, Windows or Linux), on a Mac: right-click a paired computer in the list and
-  choose *Show Files*, or *Files ▸ Show Files on the PC* (or *Mac*) in a session's Controls menu. Its screen isn't needed.
+  choose *Show Files*, or *Files ▸ Show Files on the PC* (for a Mac or Linux computer: *on the Other Computer*) in a session's Controls menu. Its screen isn't needed.
   Double-click folders to open them; drag files out to get them and in to put them there, or use the buttons.
   Nothing is overwritten. It needs this version on both computers. More:
   [The files of this computer in a window](#files-window).
@@ -290,7 +290,7 @@ Files and folders go both ways over the session's encrypted connection ([PROTOCO
   `:` streams, trailing dots, control or bidi characters), nothing is ever overwritten
   (`a (2).txt`, `Photos (2)`), each file is written to a temp file and renamed only after its
   SHA-256 verifies (in a synced folder, a program such as Dropbox may upload that temp file while it is
-  still arriving; OneDrive doesn't), files are marked as downloaded (macOS quarantine, Windows Mark-of-the-Web),
+  still arriving; OneDrive and iCloud Drive don't), files are marked as downloaded (macOS quarantine, Windows Mark-of-the-Web),
   and nothing received is ever opened automatically. Symlinks and special files are never sent.
 - Chunks only use spare capacity: the host pauses them while video is backed up, and on the viewer
   an input event never waits behind more than one 256 KiB chunk.
@@ -312,10 +312,11 @@ of these folders.
   that this computer looked at files. After three in 5 minutes the others are told together. Another one says when files were put on this computer and how many, with *Show*. If notifications are
   turned off, or no program on your Linux desktop shows them (`notify-send`), only the icon, Settings and `glide host` say it.
   A Mac does the same as Windows, with its menu-bar icon and menu.
-- **Turn it off:** Settings → This computer → *Show files to paired computers*; on a Mac Settings → Sharing; on Linux `glide host files off`. It counts
+- **Turn it off:** Settings → This computer → *Show files to paired computers*; on a Mac Settings → Sharing; on Linux also `glide host files off`. It counts
   at once, also for a window that is open. Sending files in a session keeps working.
 - **While this computer is locked,** or its sign-in screen shows, nothing is listed, sent or saved.
-- **Left out:** Glide's own settings and keys, links to other places, and drives on the network. Files that are only in
+- **Left out:** Glide's own settings and keys, drives on the network, and links that lead out of these folders. A link
+  from one of them to another works. Files that are only in
   the cloud (OneDrive, iCloud Drive) are listed, and are fetched only when somebody gets them.
 - **On a Mac,** macOS asks you once whether Glide may see the Desktop, Documents, Downloads or a disk. Until you allow it,
   the other computer is told that it has no access. What other apps keep for themselves (`Containers` and
@@ -373,10 +374,11 @@ falls back to TCP if UDP is blocked:
 | Side | Listens | Dials | Turn listening off |
 |---|---|---|---|
 | **Host** | On :7420 | The PC, once it knows its address: `glide-host --connect PC[:PORT]`, `connect` in `host.json`, or the setup window | `"listen": false` in `host.json` (only with an address to connect to) |
-| **Viewer** | On :7420 (`listen_port`) for a computer with reverse connect on ("Let the Mac send its screen to this PC"; off for computers you add) | The Mac, once it knows its address: a saved computer in Glide, or `Glide.exe --viewer MAC[:PORT]` | Turn reverse connect off in Edit, `--no-listen`, or `"accept_incoming": false` |
+| **Viewer** | On :7420 (`listen_port`) for a computer with reverse connect on ("Let the other computer connect to this PC"; off for computers you add) | The Mac, once it knows its address: a saved computer in Glide, or `Glide.exe --viewer MAC[:PORT]` | Turn reverse connect off in Edit, `--no-listen`, or `"accept_incoming": false` |
 
 The viewer with no Mac address (`Glide.exe --viewer --listen [PORT]`)
-only listens. Dialers retry every 2 s while disconnected, a listening viewer accepts again after
+only listens. While disconnected, a viewer dials again every 2 s, and a Mac that dials a PC after 2 s at first and then up to
+10 s apart. A listening viewer accepts again after
 every disconnect, and there is one session at a time.
 
 **Example: a one-way firewall.** Say the Mac (192.168.1.50) is on a restricted network segment.
@@ -384,7 +386,7 @@ The firewall lets the Mac reach the PC (192.168.1.60) but blocks the other direc
 
 - The host has `connect` set to `192.168.1.60:7420` (the address in the setup window), and
   `"listen": false` so nothing listens on the Mac.
-- The viewer listens on 7420: `--listen 7420`, or the Mac saved with "Let the Mac send its screen
+- The viewer listens on 7420: `--listen 7420`, or the Mac saved with "Let the other computer connect
   to this PC" on (its dialing just fails).
 - A Windows Firewall rule on the PC admits only 192.168.1.50 to `Glide.exe` at a fixed path.
 
@@ -464,7 +466,7 @@ The host's key is `host-key` in the same folder (0600; created on first start). 
 - `--login-item on|off|unregister|status`: start the app at login (the switch does this itself)
 - `--agent-socket-path`, `--ssh-agent-setup`: print the SSH agent socket a session forwards the
   PC's agent on, and the lines that point `ssh` at it (docs/SECURITY_KEYS.md)
-- `--fps N` (default 60)
+- `--fps N` (default 120)
 - `--bitrate-kbps N` (0 means automatic)
 - `--max-width PX` (default 3840)
 - `--display ID`: the default display to stream (a `CGDirectDisplayID`; the host logs the list at
@@ -488,14 +490,14 @@ The host's key is `host-key` in the same folder (0600; created on first start). 
   rebuilding with a different identity loses them.
 - **Blurry picture.** Glide never upscales on the Mac: it captures at most the viewer window's
   physical width and tells the host whenever that changes (`ViewSize`). The Windows viewer's
-  **Stream resolution** setting (Match window, Up to 2560 wide, Up to 1920 wide) trades
+  **Picture size** setting (Match window, Up to 2560 wide, Up to 1920 wide) trades
   sharpness on big monitors for lower latency. Automatic leaves the Mac's physical display in its
   own mode and the viewer scales it; for a pixel-exact picture pick Crisp, Retina or Smooth (Glide
   switches the display and restores it on disconnect), or set the Mac display mode yourself so the
   captured size equals the viewer monitor:
   - **1440p monitor:** native 2560×1440 at 1x ("crisp") is the sharpest. "Looks like 2560×1440"
     HiDPI renders at 5120×2880 and gets downscaled, which is smoother but softer.
-  - **4K monitor:** "looks like 1920×1080" HiDPI is true Retina at 1:1.
+  - **4K monitor:** "looks like 1920×1080" HiDPI matches the monitor pixel for pixel.
   - **NVIDIA DSR/DLDSR:** with DSR on, Windows reports the DSR desktop size (for example
     3072×1728), so the host captures at that size and the GPU scales it down again. Turn DSR off
     for the Glide monitor, or pin the reported size with `GLIDE_VIEW=2560x1440`.
@@ -515,8 +517,8 @@ The host's key is `host-key` in the same folder (0600; created on first start). 
   You can wrap these in a small `glide-res crisp|smooth|retina` script. The host notices the mode
   change and re-captures on its own.
 - **Viewer says "Not paired" / "doesn't recognize this PC".** Pair it (Security → Pairing).
-- **Viewer says "HOST KEY CHANGED".** The Mac presented a different key than the one paired. If you
-  reset the host (deleted `host-key`), unpair on the viewer (tray → *Forget host*) and pair again;
+- **Viewer says "HOST KEY CHANGED".** The other computer showed a different key than the one paired. If you
+  reset or reinstalled Glide there, choose **Unpair…** for it in the viewer's computer list and pair again;
   otherwise treat it as an impersonation attempt.
 - **Viewer says the host "is probably still running Glide v1"** (or a v1 viewer says
   "unsupported protocol version 2"): update the other side.

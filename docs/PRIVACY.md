@@ -15,13 +15,13 @@ Glide has no telemetry, analytics, crash reporting or advertising. There is no
 Glide account. It looks for new versions of itself [only if you say so](#installing-and-updating).
 
 A computer announces itself in the local network (Bonjour/mDNS, `_glide._tcp`) only while its pairing window
-is open (**Pair New Viewer…**, two minutes at most), so that the device you pair can find it. That stops when
+is open (**Pair a computer**, on a Mac **Pair New Viewer…**, two minutes at most), so that the device you pair can find it. That stops when
 the window closes or a device is paired. The announcement carries the computer's name and port and nothing
 else: no version, no key, and no user name beyond what is in the computer's name. Like every announcement of
 this kind it also names the computer's local addresses. Outside pairing Glide announces nothing.
 With `--tailscale-only`, Glide never announces itself.
 
-Glide looks for such announcements only while you add a computer (**Add a computer**, or `glide connect` without an
+Glide looks for such announcements only while you add a computer (**Add computer**, or `glide connect` without an
 address on Linux). For that the system's own service asks the local network who offers `_glide._tcp`; Glide opens no
 port. Computers there can see that your computer asks. The question carries no name, version or key.
 
@@ -32,7 +32,7 @@ port. Computers there can see that your computer asks. The question carries no n
 | What | Sent to | When | How to stop it |
 |---|---|---|---|
 | Screen video, the sound the computer plays, cursor, clipboard (if on), files you transfer, the names, sizes and dates in the folders that the viewer opens | the viewer you paired | while a session runs | end the session, or quit Glide |
-| What your microphone hears | the Linux computer you control | only after you choose **Use your microphone** in that session, and only while a program there records | click the microphone in the bar, or disconnect. It also goes off when your computer is locked or sleeps |
+| What your microphone hears | the Linux computer you control | only after you choose **Use your microphone on the other computer** in that session, and only while a program there records | click the microphone in the bar, or disconnect. It also goes off when your computer is locked or sleeps |
 | The addresses of the computer's network cards, so that the other one can wake it later | the viewer you paired | when a session starts | turn off the power commands (Mac: Settings → Sharing; Windows: This computer) |
 | Wake packets with the address of the network card | your own network, for every device in it to see | when you press **Wake**, or connect to a computer that doesn't answer | don't connect |
 | Keyboard and mouse input, clipboard (if on), files you transfer, the viewer's screen size | the host you connect to | while a session runs | disconnect |
@@ -43,14 +43,15 @@ port. Computers there can see that your computer asks. The question carries no n
 | The start of a handshake (one-time keys, not the viewer's name) | the addresses of that computer's network cards that lie in the network you are in, at most four. Also with a VPN on, and then around it | when you connect to a paired computer, to take the direct way; on an iPhone or iPad also once the network changes in a session | turn off the power commands on that computer, and connect once |
 | A lookup of that name, and the start of a handshake (one-time keys, not the viewer's name) | the same, and the computer that answers to the name | when a paired computer doesn't answer at its saved private address, or another one does | as above, or remove the computer |
 | The computer's name, port and local addresses, as an announcement (Bonjour/mDNS) | everyone in the local network | while the pairing window is open | close the pairing window |
-| The question which computers wait to be paired (Bonjour/mDNS), and a lookup of the names found | everyone in the local network | while **Add a computer** is open, or with `glide connect` without an address | on Linux give the address; on a Mac turn off **Local Network** for Glide in System Settings (that also stops its connections in your network) |
+| The question which computers wait to be paired (Bonjour/mDNS), and a lookup of the names found | everyone in the local network | while **Add computer** is open, or with `glide connect` without an address | on Linux give the address; on a Mac turn off **Local Network** for Glide in System Settings (that also stops its connections in your network) |
 | A plain TCP connection attempt, no data | the address you typed | when you press **Test** | don't press Test |
 | The same at the three ports Glide uses (7420, 7421, 7422), to learn which one answers | the address you gave without a port | when you connect to a computer you haven't paired with yet, or press **Test** | give the port, such as `192.168.1.20:7421` |
 
 Every session is encrypted end to end (Noise XX with ChaCha20-Poly1305) between the two computers.
 The computers involved are always ones you name: an address you type, a saved connection (also by the
-name it has on your network, if its address changed), or a peer you pick from your Tailscale tailnet. A host listens for connections (Mac TCP 7420, and UDP 7420 for video; Windows
-host 7421, the same way; the Windows viewer listens on 7420 only when you let the Mac connect to the PC). A
+name it has on your network, if its address changed), or a peer you pick from your Tailscale tailnet. A computer that may be controlled listens for connections on one TCP port (7420 on a Mac, 7421 on
+Windows, 7422 on Linux), and sends the picture from the same UDP port where it can. A Windows PC you control others from listens on 7420 only when you let the
+other computer connect to it. A
 direct session needs a key pinned by pairing, or a new pairing during a window you open and a code
 confirmed on both screens. (Managed mode adds sessions that the organization's Glide Cloud
 authorizes instead; see below.) See [THREAT_MODEL.md](THREAT_MODEL.md).
@@ -61,7 +62,7 @@ The app only controls other computers. It follows the same rules as the other vi
 computers you add, and to nobody else. Its key is in the iPhone's or iPad's Keychain and never leaves the
 device. The saved computers (name, address, key fingerprint) stay in the app; like any app's data they are
 part of the device's own backup. What you copied on the device reaches the other computer only when you tap
-**Paste**, and the app takes what is copied there only when you tap **Copy**. iOS asks once whether Glide may
+**Paste**, and the app takes what is copied there only when you choose **Copy from** with that computer's name. iOS asks once whether Glide may
 find devices in the local network. It needs that to reach a computer there. While you add a computer,
 and on the first page as long as there is none, the app also asks that network (Bonjour) for computers that are waiting to be paired. It connects to none of
 them until you choose one.
@@ -139,7 +140,7 @@ Until you answer, nothing is sent. The request is a plain download of a public f
 no name, no number, no cookie and nothing else about you or the computer. GitHub sees your IP address,
 the time, and `Glide` as the name of the program. The list is the same for everybody.
 
-To stop it: Settings → **Look for new versions once a day**, and Settings → This Computer → **Let paired
+To stop it: Settings → General → **Look for new versions once a day**, and Settings → This Computer → **Let paired
 computers update Glide here**. Where something else updates Glide (the Microsoft Store, Homebrew, the
 `.msi` and `.pkg` packages, your organization, a Linux package manager), Glide never asks.
 
@@ -196,7 +197,7 @@ its operator API; later in the admin console).
 
 Settings, pairings, keys and any cloud enrollment (`~/Library/Application Support/Glide` on the
 Mac, `%APPDATA%\Glide` on Windows) and logs (`~/Library/Logs/glide-host.log`,
-`%LOCALAPPDATA%\Glide\app.log`, `viewer.log` and `host.log`, each with a previous `.1` copy; the
+`%LOCALAPPDATA%\Glide\app.log`, `viewer.log`, `host.log` and `update.log`, each with a previous `.1` copy; the
 Microsoft Store version keeps its files in its own app folder, which Windows removes with the app).
 Glide never uploads logs.
 
@@ -251,7 +252,7 @@ Glide changes your system's configuration only as part of something you choose. 
 |---|---|---|
 | Starts at login (Mac LaunchAgent or login item; Windows sign-in entry **Glide**) | you choose it in the setup window, in Windows' Settings (General: **Open Glide when I sign in**; always while **Allow this computer to be controlled** is on), or run an install script | the switch, and the note below it; macOS shows its background-item notice; `install.ps1` asks |
 | Screen Recording and Accessibility permissions (Mac; macOS 27.3 and later calls the second **System & App Protection Override**) | the setup window asks | macOS's own permission prompts |
-| Windows, This computer → **Repair**: adds an inbound rule *Glide* for `Glide.exe` on the host's TCP port (7421), and *Glide (reverse connect)* on 7420 while a saved computer uses reverse connect (Private and Domain), turns off the Block rule Windows created when its "allow access" prompt was dismissed, and removes Glide 0.7's rules for `glide-client.exe` and `glide-host.exe` in the same folder. Public-network rules, UDP, other blocks and policy are left alone. (Glide also checks the rules, read-only, when it starts with control allowed and tells you if the Mac can't get in.) | you click the button | a confirmation naming the program and ports, then UAC |
+| Windows, This computer → **Repair**: adds an inbound rule *Glide* for `Glide.exe` on the host's TCP port (7421), and *Glide (reverse connect)* on 7420 while a saved computer uses reverse connect (Private and Domain), turns off the Block rule Windows created when its "allow access" prompt was dismissed, and removes Glide 0.7's rules for `glide-client.exe` and `glide-host.exe` in the same folder. Public-network rules, UDP, other blocks and policy are left alone. (Glide also checks the rules, read-only, when it starts with control allowed and tells you if other computers can't get in.) | you click the button | a confirmation naming the program and ports, then UAC |
 | `install.ps1`: the same allow rules, scoped to Glide's ports, plus, if Tailscale is on a Public network, a *(Tailscale)* rule limited to the Tailscale adapter and tailnet addresses. It removes the program's Block rules and its earlier rules of the same name, and inbound rules for a same-named Glide exe in another folder (an older copy, or a second installation) | you answer yes | it asks first, then UAC |
 | Removes the "downloaded from the internet" mark from Glide's own files (macOS quarantine flag, Windows Mark of the Web) | `install.sh`, the Homebrew cask and `install.ps1`, as they install | documented in [INSTALL.md](INSTALL.md); no separate prompt |
 | A virtual display and display mode changes (Mac host) | during a session | on by default; the virtual display goes about 10 seconds after the session ends (on a Mac with no monitor it stays, as the only display, and you can choose to keep it always). The monitor's own mode is put back unless you chose to keep it. See [VIRTUAL_DISPLAY.md](VIRTUAL_DISPLAY.md) |
@@ -281,8 +282,8 @@ the size and frame rate of the picture, the sound format, when the other compute
 wasn't sent, they give the reason and at most its kind and size. They never say what is on the screen, what you
 type, which keys were held, what the clipboard contains, or the names of files or windows.
 
-`glide connect`, which controls another computer, writes its messages only to the terminal it runs in and keeps
-no log. They say the same kind of things, with a summary of the picture's speed and delays, and follow the same
+Glide's window, and `glide connect`, which controls another computer, keep no log of their own either. Their messages go
+to the terminal they were started from. Without one, the desktop may put them into the same journal. They say the same kind of things, with a summary of the picture's speed and delays, and follow the same
 limits.
 
 **How long it stays** is up to your journal's settings, not Glide's: usually until the journal reaches its size
