@@ -133,6 +133,8 @@ const PLACEMENT_TIMER: usize = 4;
 const TEST_ACTION_TIMER: usize = 5;
 /// The host's InputCaps arrived (§3.6): send the lock-key state.
 const WM_APP_INPUTCAPS: u32 = WM_APP + 0x40;
+/// Not all of a typed text was seen on the host (§3.6).
+const WM_APP_TEXTMISSING: u32 = WM_APP + 0x4F;
 /// What the host's screen shows changed (§3.7).
 const WM_APP_HOST_SCREEN: u32 = WM_APP + 0x41;
 /// The host is open to anyone there (§12.4).
@@ -3177,6 +3179,9 @@ fn type_on(hwnd: HWND) {
         typing::Next::Send(m) => m.into_iter().for_each(send),
         typing::Next::Stopped => typing_stopped(),
     }
+    if STATE.with(|s| s.borrow_mut().typing.over_with_gaps()) {
+        toast(typing::MISSING);
+    }
     let due = STATE.with(|s| s.borrow().typing.due_in(Instant::now()));
     // SAFETY: a timer of this window, on its thread.
     unsafe {
@@ -3601,6 +3606,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_TIMER if wparam.0 == TYPE_TIMER => {
             type_on(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_TEXTMISSING => {
+            if STATE.with(|s| s.borrow_mut().typing.missed()) {
+                toast(typing::MISSING);
+            }
             LRESULT(0)
         }
         WM_APP_INPUTCAPS => {
@@ -4261,6 +4272,7 @@ impl Platform for Win {
             Event::Disconnected => WM_APP_DISCONNECTED,
             Event::Cursor => WM_APP_CURSOR,
             Event::InputCaps => WM_APP_INPUTCAPS,
+            Event::TextMissing => WM_APP_TEXTMISSING,
             Event::Displays => WM_APP_DISPLAYS,
             Event::Panes => WM_APP_PANES,
             Event::HostScreen => WM_APP_HOST_SCREEN,

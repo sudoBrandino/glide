@@ -355,7 +355,7 @@ public enum ManagedPermissions {
         case .powerCaps, .powerResult, .privacyState: return p.control  // PROTOCOL.md §12.5
         case .hostApp, .updateState: return false  // §3.11: the organization updates its computers
         case .authResult, .pairReveal, .serverHello, .videoConfig, .sharpLayerConfig, .pong, .videoFrame, .cursorPos, .cursorShape,
-             .cursorShapeRef, .frameTiming, .displayInfo, .displayList, .displayChanged, .inputCaps, .hostState, .hostType, .udp, .stream:
+             .cursorShapeRef, .frameTiming, .displayInfo, .displayList, .displayChanged, .inputCaps, .textMissing, .hostState, .hostType, .udp, .stream:
             return true
         }
     }

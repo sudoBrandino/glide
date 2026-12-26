@@ -492,7 +492,7 @@ dimensions separately.
 | `0x42` | CursorShape | `u32 shape_id`, `u16 w`, `u16 h`, `u16 hot_x`, `u16 hot_y`, then `w*h*4` bytes BGRA, straight (non-premultiplied) alpha, top-down rows |
 | `0x43` | CursorShapeRef | `u32 shape_id` — switch to a previously sent shape |
 | `0x44` | InputCaps | `u32 flags` — which §3.6 input messages the host accepts (only to clients with caps bit 12) |
-| `0x45` | — | reserved for §3.6 |
+| `0x45` | TextMissing | (empty) — not all of a typed text was seen where it went, see §3.6 (only after `Text`; v1.30) |
 | `0x46` | HostState | `u8 screen`, `u8 access` — what the host's screen shows, see §3.7 (only to clients with caps bit 21) |
 | `0x47` | HostType | `u8 type` — what kind of computer the host is, see §3.8 |
 | `0x48` | AwayServer | where the host can be reached from anywhere — see §3.9 |
@@ -912,7 +912,7 @@ negotiated, so old peers on either side lose nothing:
 - The viewer sets `codec_caps` bit **12** in `ClientHello` when it implements this section.
 - A host that implements it answers such a viewer with **`InputCaps` (`0x44`)** once, after
   `ServerHello` (next to `ClipboardCaps` / `FileCaps`). It never sends `InputCaps` to a viewer
-  without bit 12. `0x45` is reserved.
+  without bit 12.
 - The viewer sends `0x17`–`0x19` **only** for features whose `InputCaps` bit is set. Without
   `InputCaps` (an older host) it keeps using `MouseWheel` / `Key` as before. (An older host logs
   and drops an unknown message after authentication, but viewers must not rely on that.)
@@ -998,6 +998,12 @@ Hosts ignore kinds they don't know.
   - A host may take its time to type it, so that programs keep up: a PC types one UTF-16 unit after another, about 45 a
     second, and waits for a program that is busy. The rest of the session doesn't wait for it, and neither do pointer
     moves. Keys, clicks and more text come after it, in order. `ReleaseAll` ends it: what isn't typed yet never is, nor are keys that waited for it.
+  - **Nothing is typed twice (v1.30).** A character that seems lost may only be late, so a host never types it again. A PC looks at
+    Windows' own text fields after each character. If one wasn't seen there within 2 seconds, or the host gave up on the
+    rest of a text because the program doesn't answer, it sends **`TextMissing` (`0x45`)**, without a body, at most once
+    for each text, and only to a viewer that sent `Text`. It isn't sent for what `ReleaseAll` ended. Where a host can't
+    tell, as in programs with text fields of their own, it says nothing. A viewer tells the person to compare the text with
+    the original, once it has sent all of it, and ignores bytes after the type.
   - A host that can't type a character leaves it out; it never types another one. A Mac and a PC type every
     character. A Linux host types those that a key of the layout in use has; on GNOME, on KDE and through
     the desktop's own question for remote control it doesn't set bit 4 yet.
@@ -1053,6 +1059,7 @@ MouseDelta {dx 5, dy -3}                  18 0500 fdff
 KeyExtra LockState {caps}                 19 00 01
 KeyExtra ConsumerKey {0xcd play, down}    19 01 cd00 01
 KeyExtra Text {"ßé字👩‍💻"}                 19 02 1200 c39f c3a9 e5ad97 f09f91a9 e2808d f09f92bb
+TextMissing                               45
 ```
 
 ## 3.7 Host screen state (v1.12)

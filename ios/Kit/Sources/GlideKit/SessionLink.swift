@@ -436,6 +436,7 @@ public final class SessionLink: @unchecked Sendable {
         case .stopped: typingStopped()
         }
         if typing.isOn { _ = after(ClipboardTyping.pace) { [weak self] in self?.typeOn() } }
+        if typing.isOverWithGaps() { onNotice(ClipboardTyping.missing) }
     }
 
     private func typingStopped() {
@@ -879,6 +880,7 @@ public final class SessionLink: @unchecked Sendable {
             input.caps = c
             state.caps = c
             publish()
+        case .textMissing: if typing.missed() { onNotice(ClipboardTyping.missing) }
         case let .clipboardCaps(formats, maxBytes):
             var clip = ViewerClipboard(on: false)
             clip.hello(ViewerHello.caps(clipboard: false, files: false, udp: false))

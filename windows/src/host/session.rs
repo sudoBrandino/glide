@@ -235,6 +235,11 @@ pub trait InputSink: Send {
     /// Nothing has come from the viewer for `VIEWER_SILENT`; asked again and again while that lasts.
     /// Releases the keys that would go on typing or acting (`Held::typing`).
     fn viewer_silent(&mut self) {}
+    /// Not all of a typed text was seen where it went, and nobody stopped it. Asked every `SCREEN_EVERY`; true once for
+    /// each text (§3.6).
+    fn text_missing(&mut self) -> bool {
+        false
+    }
     /// The session is over: releases everything the viewer held.
     fn finish(&mut self);
 }
@@ -1617,6 +1622,11 @@ impl<P: Platform> Video<P> {
         if !(std::mem::replace(&mut self.held, holds) || holds) {
             input.lock().unwrap_or_else(|e| e.into_inner()).retry_due();
         }
+        // Only a viewer that sent text can hear it.
+        if input.lock().unwrap_or_else(|e| e.into_inner()).text_missing() {
+            log(&format!("session {}: not all of a typed text was seen where it went", self.who));
+            self.out.send(HostMsg::TextMissing.encode());
+        }
         if let (Some(m), true) = (msg, self.tell_screen) {
             self.out.send(m.encode());
         }
@@ -2244,6 +2254,7 @@ pub(crate) mod tests {
         recovered: u32,
         retries: u32,
         silent: u32,
+        text_missing: bool,
         held_back: u32,
         /// The next `acquire` panics.
         broken: bool,
@@ -2657,6 +2668,9 @@ pub(crate) mod tests {
         }
         fn viewer_silent(&mut self) {
             self.desk().silent += 1;
+        }
+        fn text_missing(&mut self) -> bool {
+            std::mem::take(&mut self.desk().text_missing)
         }
         fn finish(&mut self) {
             self.desk().finished = true;
@@ -3500,6 +3514,27 @@ pub(crate) mod tests {
         desk.desk().unclear = true;
         assert_eq!(v.until_state(), (HOST_SCREEN_DESKTOP, 7), "nobody can tell any more");
         assert_eq!(desk.desk().recovered, 1);
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
+    #[test]
+    fn a_text_with_gaps_is_said_once() {
+        let desk = Fake::default();
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        v.config();
+        desk.desk().text_missing = true;
+        while v.recv() != HostMsg::TextMissing {}
+        let n = desk.desk().retries;
+        desk.wait("two more looks", |d| d.retries >= n + 2);
+        v.send(ClientMsg::Ping { client_time_us: 1 });
+        loop {
+            match v.recv() {
+                HostMsg::TextMissing => panic!("said again"),
+                HostMsg::Pong { .. } => break,
+                _ => {}
+            }
+        }
         v.stop.store(true, Ordering::SeqCst);
         v.join();
     }

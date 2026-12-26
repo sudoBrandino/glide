@@ -93,6 +93,24 @@ final class TypingTests: XCTestCase {
         XCTAssertEqual(t.press(2, down: true, at: 18), .passes, "its release was lost")
     }
 
+    func testWhatIsMissingIsSaidOnceWhenItIsOver() throws {
+        var t = ClipboardTyping()
+        let text = try ClipboardTyping.Text(String(repeating: "x", count: 30))
+        t.start(text, window: 7, connection: 3, at: 10)
+        _ = t.step(here, at: 10)
+        XCTAssertFalse(t.missed(), "still typing")
+        XCTAssertFalse(t.isOverWithGaps())
+        _ = t.step(here, at: 11)
+        XCTAssertFalse(t.isOn)
+        XCTAssertTrue(t.isOverWithGaps())
+        XCTAssertFalse(t.isOverWithGaps())
+        XCTAssertTrue(t.missed(), "typed on the phone's keyboard")
+        t.start(text, window: 7, connection: 3, at: 20)
+        _ = t.missed()
+        _ = t.press(1, down: true, at: 20)
+        XCTAssertFalse(t.isOverWithGaps(), "stopped: that says enough")
+    }
+
     func testEndsWithTheWindowTheDesktopAndTheConnection() throws {
         let text = try ClipboardTyping.Text(String(repeating: "x", count: 100))
         for gone in [ClipboardTyping.Now(window: nil, takes: true, connection: 3, host: .mac), .init(window: 8, takes: true, connection: 3, host: .mac), .init(window: 7, takes: false, connection: 3, host: .mac)] {

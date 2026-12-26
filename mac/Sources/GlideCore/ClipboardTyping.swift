@@ -20,6 +20,9 @@ public struct ClipboardTyping {
     public static let started = "Typing the clipboard. Any key or click stops it."
     public static let stopped = "Stopped typing. The rest of the clipboard wasn’t typed."
 
+    /// The other computer didn't see all of it arrive.
+    public static let missing = "Some of the typed text may be missing. Compare it with the original."
+
     enum Step: Equatable {
         case text(InputText), key(UInt16)
 
@@ -145,6 +148,8 @@ public struct ClipboardTyping {
     /// What stopped it, and what was pressed since then, until all of it is let go of: so Ctrl+C types no "c".
     private var held: Set<Int> = []
     private var heldAt = -Double.infinity
+    /// Some of it may be missing: said when it is over, so that nobody has to watch for it.
+    private var hasGaps = false
 
     public init() {}
 
@@ -152,24 +157,38 @@ public struct ClipboardTyping {
 
     /// `connection`: the one it was chosen for.
     public mutating func start(_ t: Text, window: Int, connection: Int, at now: TimeInterval) {
+        hasGaps = false
         run = Run(steps: t.steps[...], window: window, connection: connection, due: now, starts: now + Self.start)
     }
 
     /// True: there was something left to type.
     public mutating func stop() -> Bool {
-        defer { run = nil }
+        defer { (run, hasGaps) = (nil, false) }  // that the rest is missing is said anyway
         return run != nil
+    }
+
+    /// The other computer didn't see all of a typed text arrive. True: say so now (`missing`).
+    public mutating func missed() -> Bool {
+        hasGaps = true
+        return isOverWithGaps()
+    }
+
+    /// Asked after `step`. True once: it is over, and `missing` has to be said.
+    public mutating func isOverWithGaps() -> Bool {
+        guard !isOn, hasGaps else { return false }
+        hasGaps = false
+        return true
     }
 
     public mutating func step(_ here: Now, at now: TimeInterval) -> Next {
         guard var r = run else { return .wait }
         guard here.connection == r.connection else {
-            run = nil
+            _ = stop()
             return .wait  // the window says already that the connection is lost
         }
         guard here.window == r.window, here.takes else {
             if let t = r.starts, now < t { return .wait }
-            run = nil
+            _ = stop()
             return .stopped
         }
         guard now >= r.due else { return .wait }

@@ -84,13 +84,17 @@ private func inputWireTests(vectorsDir: URL) throws {
         "ConsumerKey": .keyExtra(.consumerKey(usage: 0xCD, down: true)),
         "Text": .keyExtra(.text(InputText("ßé字👩‍💻")!)),
     ]
-    check(client.count + 1 == v.messages.count, "input vectors: one case per reference message")
+    check(client.count + 2 == v.messages.count, "input vectors: one case per reference message")
     for m in v.messages {
         guard let want = Data(hex: m.hex) else { check(false, "input vector \(m.name) hex"); continue }
         if m.name == "InputCaps" {
             var ok = HostMessage.inputCaps(.all).encoded == want
             if case let .inputCaps(c)? = try? HostMessage.decode(want) { ok = ok && c == .all } else { ok = false }
             check(ok, "input vector InputCaps encode/decode")
+            continue
+        }
+        if m.name == "TextMissing" {
+            if case .textMissing? = try? HostMessage.decode(want) { check(HostMessage.textMissing.encoded == want, "input vector TextMissing encode/decode") } else { check(false, "input vector TextMissing decode") }
             continue
         }
         guard let msg = client[m.name] else { check(false, "input vector \(m.name) known"); continue }
