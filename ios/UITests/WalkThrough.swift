@@ -60,7 +60,8 @@ final class WalkThrough: XCTestCase {
             if b.exists { b.tap(); pause(1) }
         }
         // A touch on the picture puts the bar away.
-        if app.buttons["disconnect"].exists { app.descendants(matching: .any)["surface"].firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2)).tap(); pause(1) }
+        // The first one closes only the menu, if one is open.
+        for _ in 0..<3 where !controls.exists && app.buttons["disconnect"].exists { app.descendants(matching: .any)["surface"].firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2)).tap(); pause(1) }
         guard controls.waitForExistence(timeout: 30) else { throw Missing(what: "the session") }
     }
 
@@ -79,11 +80,80 @@ final class WalkThrough: XCTestCase {
         try tap(app.buttons["More"], "More")
         let gestures = app.buttons["Gestures"]
         // With the largest text it is several screens long, and has only the entries that can be seen.
-        if !gestures.waitForExistence(timeout: 3) { for _ in 0..<8 where !gestures.exists { app.swipeUp(velocity: .slow) } }
+        if !gestures.waitForExistence(timeout: 3) { for _ in 0..<8 where !gestures.exists { menu.swipeUp(velocity: .slow) } }
         guard gestures.exists else { throw Missing(what: "the menu") }
         XCTAssertFalse(app.keyboards.firstMatch.exists, "no keyboard with the menu")
         pause(0.5)
-        if let item { try tap(app.buttons[item], item) }
+        guard let item else { return }
+        for _ in 0..<8 where !app.buttons[item].exists { menu.swipeDown(velocity: .slow) }
+        try choose(item)
+    }
+
+    /// An entry of the open menu; one that has just unfolded can be below the edge.
+    @MainActor
+    private func choose(_ item: String) throws {
+        let e = app.buttons[item]
+        _ = e.waitForExistence(timeout: 2)
+        for _ in 0..<8 where !(e.exists && e.isHittable) { menu.swipeUp(velocity: .slow) }
+        try tap(e, item)
+    }
+
+    /// The menu that is open, or the list in the sheet.
+    @MainActor
+    private var menu: XCUIElement { app.collectionViews.firstMatch }
+
+    /// Scrolls to `last`. It has to stay there while the session goes on and changes, and be the one that a tap finds.
+    @MainActor
+    private func stays(_ last: XCUIElement, in list: XCUIElement, _ what: String) {
+        let fits = last.exists && last.isHittable
+        for _ in 0..<8 where !(last.exists && last.isHittable) { list.swipeUp(velocity: .slow); pause(0.5) }
+        guard last.exists, last.isHittable else { return XCTFail("\(what): the end can't be reached") }
+        // As far as it goes. Where all of a menu is in sight, a finger that moves over it chooses.
+        if !fits { list.swipeUp(velocity: .slow) }
+        pause(1)
+        let at = last.frame.minY
+        for s in 1...5 {
+            pause(1)
+            guard last.exists, last.isHittable, abs(last.frame.minY - at) < 2 else { return XCTFail("\(what): it moved by itself after \(s) s") }
+        }
+        print("STAYS \(what)\(fits ? ", without scrolling" : "")")
+    }
+
+    @MainActor
+    private var lastGesture: XCUIElement { app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Tap with three fingers'")).firstMatch }
+
+    /// Whatever is scrolled to its end stays there. With the numbers on, the session changes every second.
+    @MainActor
+    private func scrolledStays(_ isPad: Bool, _ what: String) throws {
+        let connection = app.buttons["Connection"]
+        XCUIDevice.shared.orientation = .landscapeLeft
+        pause(2)
+        try more()
+        stays(connection, in: menu, "\(what), the menu on its side")
+        shot("menu-end")
+        connection.tap()
+        try choose("Refresh the picture")
+        pause(1)
+        try more("Send keys")
+        pause(1)
+        stays(app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Lock screen'")).firstMatch, in: menu, "\(what), the shortcuts")
+        shot("shortcuts-end")
+        try session()
+        try more("Gestures")
+        pause(1)
+        stays(lastGesture, in: menu, "\(what), the gestures")
+        try tap(app.buttons["close"], "Close")
+        pause(1)
+        XCUIDevice.shared.orientation = isPad ? .landscapeLeft : .portrait
+        pause(2)
+    }
+
+    @MainActor
+    private func toggleNumbers() throws {
+        try more("Connection")
+        try choose("Show the numbers")
+        pause(2)
+        try session()
     }
 
     /// The mock host stands still, or goes on (ios/walk.sh does it).
@@ -215,11 +285,21 @@ final class WalkThrough: XCTestCase {
             appearance("light")
             try session()
             let left = controls.frame.midX < app.frame.midX
+            controls.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: left ? 0.03 : 0.97, dy: 0.995)))
+            pause(2)
+            XCTAssertGreaterThan(controls.frame.midY, app.frame.height * 0.8, "it stays at the bottom")
             controls.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: left ? 0.35 : 0.65, dy: 0.3)))
             pause(1)
             // Straight inward opens it; here the way was up and inward, so it moved.
             if !controls.exists { shot("pulled"); try session() } else { XCTAssertLessThan(controls.frame.midY, app.frame.midY) }
             shot("handle-moved")
+        }
+
+        step("menus stay") {
+            try toggleNumbers()
+            shot("numbers")
+            try scrolledStays(isPad, "with changes")
+            try toggleNumbers()
         }
 
         step("keyboard") {
@@ -469,10 +549,16 @@ final class WalkThrough: XCTestCase {
         guard app.descendants(matching: .any)["session-controls"].firstMatch.waitForExistence(timeout: 45) else { return XCTFail("no picture") }
         try more()
         shot("large-more")
-        reach(app.buttons["Gestures"])
+        try choose("Connection")
+        try choose("Show the numbers")
+        pause(1)
+        try more()
+        stays(app.buttons["Connection"], in: menu, "largest text, the menu")
+        shot("large-more-end")
         try tap(app.buttons["Gestures"], "Gestures")
         pause(1)
         shot("large-gestures")
+        stays(lastGesture, in: menu, "largest text, the gestures")
         try bar()
         let end = app.buttons["disconnect"]
         shot("large-bar")

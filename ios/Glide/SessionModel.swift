@@ -180,6 +180,14 @@ final class SessionModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: w)
     }
 
+    /// A menu of the bar opens: the bar doesn't slide away under it.
+    func keepBar() {
+        guard let w = barEnds else { return }
+        w.cancel()
+        barEnds = nil
+        Preferences.barShown = true
+    }
+
     /// The picture is touched: the bar isn't needed any more.
     func pictureTouched() {
         guard showsBar else { return }
