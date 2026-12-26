@@ -123,6 +123,8 @@ confirm() {
 # Helpers
 
 TMP="" STAGE=""
+# Until this script ends, Glide doesn't open its own window over the questions here (Instance.scriptIsAsking).
+ASKS=""
 # What install_files turned off, so a run that stops halfway (an error, Ctrl+C) can turn it back on
 # instead of leaving the Mac without a host at login: the app whose login item was removed, whether
 # the LaunchAgent was running, and whether the new LaunchAgent was written.
@@ -134,6 +136,7 @@ cleanup() {
   # To the end, also when the terminal is gone or Ctrl+C comes again.
   set +e; trap '' HUP INT TERM PIPE
   perm_stop 2>/dev/null || true   # Ctrl+C while waiting for the permissions
+  [[ -n "$ASKS" ]] && rm -f "$ASKS"
   [[ -n "$TMP" && -d "$TMP" ]] && rm -rf "$TMP"
   if [[ -n "$STAGE" && -d "$STAGE" ]]; then
     # Stopped between moving the old app aside and moving the new one in: put the old one back.
@@ -1500,7 +1503,11 @@ main() {
   install_files
   allow_control
   VIEWER_HINT=""
-  if [[ $INTERACTIVE == 1 ]]; then permissions; fi
+  if [[ $INTERACTIVE == 1 ]]; then
+    ASKS="$(config_dir)/installer-asks"
+    { echo $$ > "$ASKS"; } 2>/dev/null || ASKS=""
+    permissions
+  fi
   connection
   if [[ $OPT_NO_START == 1 ]]; then
     info "not started (--no-start). Start it with: launchctl bootstrap gui/$(id -u) \"$PLIST\""

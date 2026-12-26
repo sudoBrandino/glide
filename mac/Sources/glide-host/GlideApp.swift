@@ -77,7 +77,7 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
             let elsewhere = Instance.launchdLabel == nil && Instance.isAppBundle && !HostShutdown.testMode
                 && (!Instance.isInApplications || Instance.isTranslocated)
             // Each ad-hoc-signed build needs new grants; without them hosting is useless.
-            if elsewhere { showSetup() } else if hosting.isOn, ControlAccess.settled() != .all || Hosting.permissionsMissing { showSettings(tab: .thisComputer) }
+            if elsewhere { showSetup() } else { showMissingPermissions() }
             // The switch is on: Glide starts at login. After an update macOS may still have the entry
             // of the Glide before, or one that points at the app's old name.
             DispatchQueue.main.async {
@@ -92,6 +92,15 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         }
         launched = true
         updatePresence()
+    }
+
+    /// Not over the terminal while install.sh asks something there: the window would take the keyboard, and the answer.
+    private func showMissingPermissions() {
+        guard !Instance.scriptIsAsking() else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.showMissingPermissions() }
+            return
+        }
+        if Hosting.shared.isOn, ControlAccess.settled() != .all || Hosting.permissionsMissing { showSettings(tab: .thisComputer) }
     }
 
     /// Hosting turned on or off.

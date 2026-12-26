@@ -107,8 +107,9 @@ download while Glide runs offers to replace it, keeping the settings and pairing
 
 **Signing.** From 1.0 on, releases are signed with Glide's Apple Developer ID and notarized; the ones before with the
 project's own certificate, "Glide Release Signing". macOS ties the Screen Recording and Accessibility grants to the
-certificate, so the first notarized release asks for both once more. (Builds signed ad hoc, as pull-request builds are,
-need both again after every update.) Only the Developer ID avoids Gatekeeper's question on the first launch.
+certificate, so the first notarized release asks for both once more. Later updates keep them. (Builds signed ad hoc, as
+pull-request builds are, need both again after every update.) Only the Developer ID avoids Gatekeeper's question on the
+first launch.
 The first release with the bundle id `dev.brandino.glide.host` (earlier:
 `io.github.sudobrandino.glide.host`) asks for both permissions once more. After an update of
 0.9 or earlier by hand, open Glide once: macOS ties the login item to the exact build, and opening the new one
@@ -288,6 +289,9 @@ which is still there for assistive apps:
    everything on this Mac. If you clicked it, Glide says so: click **Allow…** there again (or **−** below the list) and begin again.
 3. Click **OK** for each of the five points (scroll down for the last ones), then **Allow System & App Protection Override**.
 4. Enter your Mac password and click **Modify Settings**.
+
+If System Settings shows another page beside Glide's steps, click **Open the Right Page** in them. (With the keyboard: switch
+to Glide with ⌘Tab and press Return.)
 
 macOS lists everything an app could do with this permission. Glide uses it for the mouse and keyboard, on every version
 of macOS:

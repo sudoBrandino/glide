@@ -149,6 +149,44 @@ check "  listening switched back on" test -z "$(listen)"
 check "--app naming the installed app sets it up in place" run --yes --no-start --app "$APP"
 check "  app still there" test -x "$APP/Contents/MacOS/glide-host"
 
+# With somebody at the terminal: until the last question is answered, a file tells Glide to keep its window back. (A
+# stand-in for open says that both permissions are there, so nothing is started or asked for.)
+cat > "$T/bin/open" <<'SHIM'
+#!/bin/bash
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == --stdout ]]; then echo "screen-recording=granted accessibility=granted" > "$2"; fi
+  shift
+done
+SHIM
+chmod +x "$T/bin/open"
+cat > "$T/ask.py" <<'PY'
+import os, pty, signal, sys
+signal.alarm(120)
+asks, command = sys.argv[1], sys.argv[2:]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(command[0], command)
+out, there = b"", ""
+while True:
+    try:
+        data = os.read(fd, 4096)
+    except OSError:
+        break
+    if not data:
+        break
+    out += data
+    if not there and b"The PC's address (" in out:
+        there = open(asks).read().strip() if os.path.exists(asks) else "no file"
+        os.write(fd, b"\n")
+sys.stdout.buffer.write(out)
+status = os.waitpid(pid, 0)[1]
+sys.exit(0 if status == 0 and there == str(pid) else f"status {status}, in the file: {there!r}, the installer: {pid}")
+PY
+check "while it asks, Glide knows" bash -c 'python3 -I "$0" "$1/installer-asks" "$2/install.sh" --no-start --app "$3" >"$4" 2>&1' \
+  "$T/ask.py" "$GLIDE_HOST_CONFIG_DIR" "$ROOT" "$SRC" "$T/out"
+check "  and not afterwards" test ! -e "$GLIDE_HOST_CONFIG_DIR/installer-asks"
+rm "$T/bin/open"
+
 # A copy that fails halfway must leave the installed app as it was (copy aside, then swap).
 mkdir -p "$T/shim"
 cat > "$T/shim/ditto" <<'SH'

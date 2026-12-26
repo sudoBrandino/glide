@@ -23,6 +23,7 @@ final class PermissionDragHelper {
     private var sawWindow = false
     /// Where the panel was put. Somewhere else: it was dragged away, and stays there.
     private var placed: NSPoint?
+    private var activated: NSObjectProtocol?
 
     static let settingsBundleID = "com.apple.systempreferences"
 
@@ -31,7 +32,8 @@ final class PermissionDragHelper {
     func show(_ permission: MacPermission, again: @escaping () -> Void = {}, access: @escaping () -> MacPermission.Access) {
         close()
         (self.access, self.again, wasMissing) = (access, again, false)
-        open(permission.steps.isEmpty ? dragPanel(permission) : stepsPanel(permission))
+        open(permission.steps.isEmpty ? dragPanel(permission)
+             : stepsPanel(permission, button: "Open the Right Page") { SetupModel.openPrivacy(permission.pane) })
     }
 
     private func open(_ p: NSPanel) {
@@ -41,10 +43,16 @@ final class PermissionDragHelper {
         panel = p
         position()
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
+        // It never takes the keyboard from System Settings by itself, but whoever switches to Glide has it here, unless
+        // another of Glide's windows is open.
+        activated = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            if let p = self?.panel, p.isVisible, !NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeMain }) { p.makeKey() }
+        }
     }
 
     func close() {
         timer?.invalidate(); timer = nil
+        activated.map(NotificationCenter.default.removeObserver); activated = nil
         panel?.orderOut(nil); panel = nil
     }
 
@@ -55,7 +63,7 @@ final class PermissionDragHelper {
         case .someApps where wasMissing:  // not what is still there from before
             close()
             wasMissing = false
-            open(stepsPanel(MacPermission.someApps, button: "Start Again"))
+            open(stepsPanel(MacPermission.someApps, button: "Start Again", again))
             return
         case .someApps: break
         }
@@ -100,18 +108,19 @@ final class PermissionDragHelper {
         }
     }
 
-    private func stepsPanel(_ permission: MacPermission, button: String? = nil) -> NSPanel {
-        let view = NSHostingView(rootView: PermissionSteps(permission: permission, button: button, again: { [weak self] in self?.again() }) { [weak self] in self?.close() })
+    private func stepsPanel(_ permission: MacPermission, button: String, _ action: @escaping () -> Void) -> NSPanel {
+        let view = NSHostingView(rootView: PermissionSteps(permission: permission, button: button, action: action) { [weak self] in self?.close() })
         let size = view.fittingSize, (p, bg) = makePanel(size.width, size.height)
         view.frame = bg.bounds
         bg.addSubview(view)
         p.isMovableByWindowBackground = true
+        p.title = permission.title  // for VoiceOver
         return p
     }
 
     private func makePanel(_ width: CGFloat, _ height: CGFloat) -> (NSPanel, NSView) {
-        let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
-                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let p = KeyPanel(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+                         styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         p.level = .floating
         p.isFloatingPanel = true
         p.hidesOnDeactivate = false  // Glide may be a background app; System Settings is active
@@ -166,11 +175,16 @@ final class PermissionDragHelper {
     @objc private func closeClicked() { close() }
 }
 
+/// Without a title bar a panel can't have the keyboard, unless it says so.
+private final class KeyPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+}
+
 /// What to click. Narrow, so that it fits beside System Settings on a small screen.
 struct PermissionSteps: View {
     let permission: MacPermission
-    let button: String?
-    let again: () -> Void
+    let button: String
+    let action: () -> Void
     let close: () -> Void
 
     var body: some View {
@@ -179,7 +193,7 @@ struct PermissionSteps: View {
                 Text(permission.title).font(.headline)
                 Spacer()
                 Button(action: close) { Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary) }
-                    .buttonStyle(.plain).accessibilityLabel("Close")
+                    .buttonStyle(.plain).keyboardShortcut(.cancelAction).accessibilityLabel("Close")
             }
             ForEach(Array(permission.steps.enumerated()), id: \.offset) { i, step in
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -191,7 +205,7 @@ struct PermissionSteps: View {
             if let note = permission.note {
                 Text(note).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            if let button { Button(button, action: again) }
+            Button(button, action: action).keyboardShortcut(.defaultAction).accessibilityHint(permission.path)
         }
         .padding(14)
         .frame(width: 250, alignment: .leading)

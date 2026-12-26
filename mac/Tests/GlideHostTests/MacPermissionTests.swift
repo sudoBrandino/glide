@@ -1,4 +1,5 @@
 import Foundation
+@testable import glide_host
 @testable import GlideCore
 import Testing
 
@@ -45,6 +46,43 @@ import Testing
             let p = MacPermission.screen(on: .init(majorVersion: major, minorVersion: 3, patchVersion: 0))
             #expect(p.why.contains("Switch on Glide") && p.why.contains("drag") == p.steps.isEmpty && p.steps.isEmpty == (major < 27))
         }
+    }
+
+    /// Behind macOS's question whether to quit Glide, System Settings stays on the page for the screen.
+    @Test func theRightPageComesHoweverLongTheQuestionIsRead() {
+        var a = PageAgain(question: true)
+        var opened = (0...60).filter { a.due(at: Double($0), windows: $0 < 45 ? 2 : 1) }
+        #expect(opened == [4, 8, 12, 16, 20, 45])
+        // Another sheet belongs to the steps.
+        #expect(!a.due(at: 61, windows: 2) && !a.due(at: 62, windows: 1))
+        a = PageAgain(question: true)
+        opened = (0...60).filter { a.due(at: Double($0), windows: $0 < 6 ? 2 : 1) }
+        #expect(opened == [4, 6, 8, 12, 16, 20])
+        a = PageAgain(question: true)
+        opened = (0...60).filter { a.due(at: Double($0), windows: $0 < 30 ? 2 : $0 < 40 ? 0 : 1) }
+        #expect(opened == [4, 8, 12, 16, 20, 40], "not while System Settings is hidden")
+        a = PageAgain(question: false)
+        #expect(!(0...60).contains { a.due(at: Double($0), windows: $0 % 9 == 0 ? 2 : 1) })
+    }
+
+    @Test func theStepsOpenTheirOwnPage() {
+        #expect(MacPermission.control.pane == "Privacy_Accessibility" && MacPermission.someApps.pane == "Privacy_Accessibility")
+        for major in [14, 27] { #expect(MacPermission.screen(on: .init(majorVersion: major, minorVersion: 3, patchVersion: 0)).pane == "Privacy_ScreenCapture") }
+    }
+
+    /// Glide's window would take the keyboard from the terminal.
+    @Test func glideWaitsWhileTheInstallScriptAsks() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("glide-asks-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        func asks(_ text: String, now: Date = Date()) throws -> Bool {
+            try text.write(to: dir.appendingPathComponent("installer-asks"), atomically: true, encoding: .utf8)
+            return Instance.scriptIsAsking(dir, now: now)
+        }
+        #expect(!Instance.scriptIsAsking(dir))
+        #expect(try asks("\(getpid())\n"))
+        #expect(try !asks("\(getpid())\n", now: Date() + 3601), "killed, and another program has its number")
+        #expect(try !asks("99999999\n") && !asks("") && !asks("-1\n"))
     }
 
     /// The sizes from a Mac with macOS 27.3.1 and a small screen.
