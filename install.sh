@@ -940,7 +940,7 @@ perm_status() {
   printf '%s' "$line"
 }
 
-PERM_PID="" PERM_OUT=""
+PERM_PID="" PERM_OUT="" PERMISSIONS_MISSING=0
 perm_request() { # background `glide-host --request-permissions`: shows the macOS prompts
   PERM_OUT="$(mktemp)"
   open -W -n -a "$APP" --stdout "$PERM_OUT" --stderr "$PERM_OUT" --args --request-permissions &
@@ -955,15 +955,16 @@ perm_stop() {
 }
 
 permissions() {
-  step "Screen Recording and Accessibility"
+  step "Permissions: the screen, then the mouse and keyboard"
   local status="" legacy=0 i="" granted=0
+  PERMISSIONS_MISSING=1
   status="$(perm_status)"
   # An update gets a new ad-hoc signature, so a grant made for the previous build can still show
   # as switched on in System Settings without applying. Clear such stale entries so that macOS
   # asks afresh. Nothing is lost: the permission is missing either way.
   if [[ -n "$status" ]]; then
     if [[ "$status" == *"screen-recording=granted"*"accessibility=granted"* ]]; then
-      ok "both granted"; return 0
+      PERMISSIONS_MISSING=0; ok "both granted"; return 0
     fi
     # Never cleared here: whoever updates may be sitting far away.
     if [[ "$status" == *"accessibility=some-apps"* ]]; then
@@ -991,7 +992,7 @@ permissions() {
     perm_request
     for i in $(seq 1 15); do kill -0 "$PERM_PID" 2>/dev/null || break; sleep 0.2; done
     if ! kill -0 "$PERM_PID" 2>/dev/null && [[ "$(head -1 "$PERM_OUT")" == *"Screen Recording: granted, Accessibility: granted"* ]]; then
-      perm_stop; rm -f "$PERM_OUT"; ok "both granted"; return 0
+      perm_stop; rm -f "$PERM_OUT"; PERMISSIONS_MISSING=0; ok "both granted"; return 0
     fi
   fi
   [[ -n "$PERM_PID" ]] || perm_request
@@ -1024,6 +1025,7 @@ permissions() {
   perm_stop
   rm -f "$PERM_OUT"
   if [[ $granted == 1 ]]; then
+    PERMISSIONS_MISSING=0
     ok "both granted"
   else
     warn "not granted yet. Without Screen Recording the viewer stays black; without"
@@ -1229,7 +1231,11 @@ entry_note() {
 }
 
 summary() {
-  printf '\n%s%sGlide %s is set up: this Mac can be controlled.%s\n' "$B" "$G" "$NEW_VERSION" "$N"
+  if [[ $PERMISSIONS_MISSING == 0 ]]; then
+    printf '\n%s%sGlide %s is set up: this Mac can be controlled.%s\n' "$B" "$G" "$NEW_VERSION" "$N"
+  else
+    printf '\n%sGlide %s is installed. This Mac can be controlled once both permissions are allowed.%s\n' "$B" "$NEW_VERSION" "$N"
+  fi
   info "App:      $APP"
   info "Log:      ~/Library/Logs/glide-host.log (menu bar → Open Log)"
   info "Settings: $(config_dir)/host.json"

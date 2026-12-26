@@ -268,12 +268,23 @@ if args.contains("--request-permissions") {
     if !screen0 { CGRequestScreenCaptureAccess() }
     Thread.detachNewThread {
         var screen = screen0, asked = ax0
+        // Right after the first grant, macOS's question whether to quit Glide lies over System Settings, and the
+        // page behind it doesn't change. So it is opened again a few times, but not for so long that it could
+        // come in the way of the password at the end of the steps.
+        var again: [Double] = screen0 ? [] : [4, 8, 12, 16, 20]
+        var askedAt = Date()
         let deadline = Date().addingTimeInterval(600)
         while Date() < deadline {
             // Only a fresh process sees a new Screen Recording grant.
             if !screen { screen = Instance.run(Bundle.main.executablePath ?? CommandLine.arguments[0], ["--permission-status"]).output.contains("screen-recording=granted") }
             if screen, ControlAccess.all { break }
-            if screen, !asked { asked = true; DispatchQueue.main.async { ControlAccess.request() } }
+            if screen, !asked {
+                asked = true; askedAt = Date()
+                DispatchQueue.main.async { ControlAccess.request() }
+            } else if asked, let next = again.first, Date().timeIntervalSince(askedAt) >= next {
+                again.removeFirst()
+                if ControlAccess.now == .missing { DispatchQueue.main.async { SetupModel.openPrivacy("Privacy_Accessibility") } }
+            }
             Thread.sleep(forTimeInterval: 1)
         }
         print("\(MacPermission.control.name): \(ControlAccess.all ? "granted" : "missing"); Screen Recording: \(screen ? "granted" : "missing")")
