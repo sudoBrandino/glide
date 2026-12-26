@@ -693,6 +693,11 @@ final class ComputerTests: XCTestCase {
         XCTAssertEqual(w.pairing("Box", type: .mac).title, "Does Box show these digits?")
         XCTAssertFalse(w.pairingWaits(for: .mac).contains("type"))
         XCTAssertTrue(w.start(on: .mac).last!.text.contains("compare"))
+        // The other computer's own names for it, and what else keeps this one out.
+        let steps = { (t: HostType) in w.start(on: t).map(\.text).joined(separator: "\n") }
+        XCTAssertTrue(steps(.mac).contains("Settings → This Computer") && steps(.mac).contains("Pair New Viewer…") && steps(.mac).contains("two permissions"))
+        XCTAssertTrue(steps(.windows).contains("Pair a computer") && steps(.windows).contains("firewall") && steps(.windows).contains("Repair"))
+        XCTAssertTrue(steps(.linux).contains("Pair a computer") && steps(.linux).contains("Allow Glide…") && steps(.linux).contains("glide host pair"))
         // Not known yet: both.
         let both = w.pairing("Box", type: .unknown).title
         XCTAssertTrue(both.contains("Type these digits") && both.contains("shows the same"))

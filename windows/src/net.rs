@@ -687,10 +687,10 @@ pub enum ConnectError {
 pub const HERE: &str = if cfg!(target_os = "linux") { "this computer" } else { "this PC" };
 
 /// How to let the other computer accept a new one. It hasn't said what it is before the two are paired.
-const ALLOW_PAIRING: &str = "There, choose Glide → Pair New Viewer… (Mac) or This computer → Pair a computer (Windows), or run “glide host pair” (Linux)";
+const ALLOW_PAIRING: &str = "There, choose Settings → This Computer → Pair New Viewer… (Mac) or This computer → Pair a computer (Windows), or run “glide host pair” (Linux)";
 
 /// How to forget the one that was paired.
-const FORGET: &str = if cfg!(target_os = "linux") { "run “glide forget ADDRESS” in a terminal, then pair again" } else { "use the tray menu: Forget host (unpair), then pair again" };
+const FORGET: &str = if cfg!(target_os = "linux") { "run “glide forget ADDRESS” in a terminal, then pair again" } else { "choose Unpair… for it in Glide’s list of computers, then pair again" };
 
 impl ConnectError {
     /// The attempt got an answer, not a connection failure: the host's AuthResult, or a pairing

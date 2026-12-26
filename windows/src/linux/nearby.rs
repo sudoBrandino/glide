@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 const FIRST: Duration = Duration::from_secs(8);
 const OTHERS: Duration = Duration::from_millis(1500);
 
-const NONE: &str = "No computer nearby waits to be paired. Start pairing on the other one (Glide → Pair New Viewer… on a Mac,
-This computer → Pair a computer on Windows, glide host pair on Linux) and try again, or give its address:
+const NONE: &str = "No computer nearby waits to be paired. Start pairing on the other one
+(Settings → This Computer → Pair New Viewer… on a Mac, This computer → Pair a computer on Windows,
+glide host pair on Linux) and try again, or give its address:
 glide connect ADDRESS";
 
 /// One line for each, with the number to type.

@@ -4,7 +4,7 @@ Drafts for the listing. Signing, the account, the seller's contact data and the 
 repository, and nothing personal belongs in this file.
 
 **Name:** Glide: Remote Desktop ("Glide Remote Desktop" is taken). Under the icon it says "Glide".
-**Subtitle (30):** Your computers, from anywhere
+**Subtitle (30):** Your computers, in your hand
 **Category:** Productivity; second: Utilities
 **Price:** free, no purchases
 **Age rating:** no objectionable content; no web browsing by the app itself
@@ -48,8 +48,8 @@ source. No account.
 **App privacy:** Data Not Collected. (The manifest is `Glide/PrivacyInfo.xcprivacy`.)
 
 **Notes for the review:** Glide needs a computer to connect to. The review team can install the free
-app from getglide.dev on a Mac, allow it to be controlled in Glide → Settings → This Computer, choose Glide →
-Pair New Viewer…, and tap Pair in the app, or type the address shown there. A video of pairing and a session helps, because
+app from getglide.dev on a Mac, allow it to be controlled in Glide → Settings → This Computer, choose Pair New
+Viewer… on the same page, and tap Pair in the app, or type the address shown there. A video of pairing and a session helps, because
 the review may have no second computer at hand.
 
 ## Encryption
