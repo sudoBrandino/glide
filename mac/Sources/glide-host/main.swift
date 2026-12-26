@@ -252,9 +252,11 @@ if let v = takeValue("--login-item") {  // the setup window's Start at Login, fo
         default: usage()
         }
         // Line 1 as before (install.sh of earlier releases matches it whole); line 2 is the app's
-        // own registration whatever else starts the host (install.sh, the .pkg).
+        // own registration whatever else starts the host (install.sh, the .pkg), line 3 only what 1.0
+        // and later registered (its own label).
         print("login-item=\(Instance.loginItem)")
         print("app-login-item=\(Instance.appLoginItemStatus)")
+        print("own-login-item=\(Instance.ownLoginItemStatus)")
         exit(0)
     } catch { print("error: \(error.localizedDescription)"); exit(1) }
 }

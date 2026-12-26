@@ -75,7 +75,7 @@ final class Hosting {
             return
         }
         let saved = ((try? ConfigFile.read(HostConfig.self, from: HostConfig.url)) ?? nil)?.allowControl
-        let registered = Instance.loginItem != .off || Instance.isLoaded(Instance.bundleID) || !Instance.scriptAgents().isEmpty
+        let registered = Instance.loginItem != .off || Instance.jobLabels.contains(where: Instance.isLoaded) || !Instance.scriptAgents().isEmpty
         state = AllowControl.initial(saved: saved, hostConfigExisted: hostConfigExisted, loginItemRegistered: registered,
                                      systemAgent: Instance.hasSystemAgent)
         log(AllowControl.describe(state))
@@ -129,7 +129,7 @@ final class Hosting {
         guard !testMode, !viewerOnly, Instance.isAppBundle else { return nil }
         switch Instance.loginItem {
         case .on, .onViaScript, .notStarting: return renewLoginItem()
-        case .managed: return nil
+        case .managed: return renewLoginItem()
         case .needsApproval:
             return "Allow Glide in System Settings → General → Login Items, so it starts when you log in."
         case .off:
@@ -155,6 +155,7 @@ final class Hosting {
     func renewLoginItem() -> String? {
         guard state.on, !testMode, !viewerOnly, Instance.isAppBundle, Instance.isInApplications, !Instance.isTranslocated,
               !Instance.installing.isSet else { return nil }
+        Instance.removeOwnItemNextToAgent()
         var item = Instance.loginItem
         let byLaunchd = Instance.launchdLabel != nil, job = Instance.loginJob
         var renewal = StartAtLogin.renewal(item: item, byLaunchd: byLaunchd, job: job, agentIsOlder: Instance.scriptAgentIsOlder)

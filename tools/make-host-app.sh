@@ -98,15 +98,17 @@ install -m 0644 "$ROOT/THIRD_PARTY_NOTICES.txt" "$OUT/Contents/Resources/THIRD_P
 # Whose updates this app takes (docs/design/UPDATES.md). Sealed by the signature like everything here.
 install -m 0644 "$ROOT/packaging/update-keys.txt" "$OUT/Contents/Resources/update-keys.txt"
 # The login item (registered with SMAppService while "Allow this computer to be controlled" is on).
-# Same label as the install script's LaunchAgent, so launchd never runs both. KeepAlive: restart
-# after a crash, and after "Restart Glide" / a Screen Recording grant (the app just exits).
+# Its label is Glide's own (StartAtLogin.ownLabel). Up to 0.9 it was the bundle id, like the install
+# script's LaunchAgent; that one is never registered any more, and is here so that Glide can turn it off.
+# KeepAlive: restart after a crash, and after "Restart Glide" / a Screen Recording grant (the app just exits).
 mkdir -p "$OUT/Contents/Library/LaunchAgents"
-cat > "$OUT/Contents/Library/LaunchAgents/$GLIDE_BUNDLE_ID.plist" <<PLIST
+for label in "$GLIDE_BUNDLE_ID.login" "$GLIDE_BUNDLE_ID"; do
+cat > "$OUT/Contents/Library/LaunchAgents/$label.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>$GLIDE_BUNDLE_ID</string>
+  <key>Label</key><string>$label</string>
   <key>BundleProgram</key><string>Contents/MacOS/Glide</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -116,7 +118,8 @@ cat > "$OUT/Contents/Library/LaunchAgents/$GLIDE_BUNDLE_ID.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-plutil -lint "$OUT/Contents/Library/LaunchAgents/$GLIDE_BUNDLE_ID.plist" >/dev/null
+plutil -lint "$OUT/Contents/Library/LaunchAgents/$label.plist" >/dev/null
+done
 # Hardened runtime entitlements: two (packaging/macos/glide-host.entitlements says why).
 # Restricted ones (USB redirection's virtual controller) only with a provisioning profile that
 # grants them, embedded before signing so the signature seals it.

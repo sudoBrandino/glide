@@ -3,6 +3,7 @@
 # package). Sourced by both, run as root.
 
 LABEL="dev.brandino.glide.host"
+OWN_LABEL="$LABEL.login"   # of the app's own login item since 1.0; up to 0.9 it was LABEL
 LEGACY_LABELS="io.github.sudobrandino.glide.host"   # bundle ids of releases up to 0.4.x
 APP="/Applications/Glide.app"
 AGENT="/Library/LaunchAgents/$LABEL.plist"
@@ -80,7 +81,7 @@ user_has_live_session() {
     reply="$(printf 'viewer-sessions\n' | with_timeout 3 sudo -n -u "$user" /usr/bin/nc -U -w 2 "$sock" 2>/dev/null | head -n 1 || true)"
     [[ "$reply" == "viewer-sessions open" ]] && return 0
   fi
-  for l in "$LABEL" $LEGACY_LABELS; do
+  for l in "$LABEL" "$OWN_LABEL" $LEGACY_LABELS; do
     pid="$(launchctl print "gui/$uid/$l" 2>/dev/null | awk '$1 == "pid" { print $3; exit }')"
     [[ "$pid" =~ ^[0-9]+$ ]] || continue
     lsof -nP -a -p "$pid" -iTCP:7420 -sTCP:ESTABLISHED >/dev/null 2>&1 && return 0

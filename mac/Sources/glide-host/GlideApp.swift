@@ -457,8 +457,7 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
     /// launchd would start Glide again (KeepAlive) after it quits: unload the job until the next
     /// login. When this process is that job, launchd sends it SIGTERM, which exits it the usual way.
     static func stopLaunchdJob() {
-        let label = Instance.launchdLabel ?? Instance.bundleID
-        guard Instance.launchdLabel != nil || Instance.isLoaded(label) else { return }
+        guard let label = Instance.launchdLabel ?? Instance.jobLabels.first(where: Instance.isLoaded) else { return }
         log("quit: until the next login (launchctl bootout gui/\(getuid())/\(label))")
         Instance.spawnDetached("/bin/launchctl", ["bootout", "gui/\(getuid())/\(label)"])
     }
