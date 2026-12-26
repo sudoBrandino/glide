@@ -1,6 +1,6 @@
 [package]
 name = "glide-client"
-version = "1.0.0-rc.1"
+version = "1.0.0-rc.2"
 edition = "2021"
 description = "Glide remote desktop viewer (Windows client)"
 license = "MIT"
