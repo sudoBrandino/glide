@@ -120,6 +120,8 @@ import Testing
         try await FilesGoOnTests.eventually("the person hears of it") { r.asked.now == 2 }
         r.mount.prepare(asking: { [asked = r.asked] in asked.with { $0 += 1 } }) { a in answers.with { $0.append(a) } }
         #expect(r.asked.now == 3, "the next copy hears it at once")
+        // One read at a time in the whole process, so another test's may come first.
+        try await FilesGoOnTests.eventually("Glide reads there") { !r.reads.now.isEmpty }
         try await Task.sleep(nanoseconds: 200_000_000)
         #expect(answers.now.isEmpty && r.reads.now.count == 1 && r.asked.now == 3, "one question")
         r.look.with { $0 = .may }

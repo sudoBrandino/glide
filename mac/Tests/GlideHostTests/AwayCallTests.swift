@@ -46,6 +46,10 @@ extension SessionBusyTests {
         }
 
         private func call(directly: Bool, turnOff: Bool = false) throws {
+            // GitHub's Intel Macs can stand still for a while with all the tests.
+            let usual = AwayCall.answerWithin
+            AwayCall.answerWithin = 60
+            defer { AwayCall.answerWithin = usual }
             let meeting = SmallMeeting(), link = try #require(AwayLink("https://meet.example.org/#" + String(repeating: "A", count: 26)))
             let factory: CloudWebSocketFactory = { _ in SmallMeeting.Socket(meeting) }
             let host = Curve25519.KeyAgreement.PrivateKey(), viewer = Curve25519.KeyAgreement.PrivateKey()
@@ -54,9 +58,12 @@ extension SessionBusyTests {
             let agent = AwayHost(own: host, hooks: .init(link: { off.isSet ? nil : link }, viewers: { [viewer.publicKey.rawRepresentation] }, session: { c, _ in hosts.add(c) },
                                                          changed: { if $0 == .ready { ready.signal() } }, log: { _ in }), factory: factory)
             defer { agent.stop() }
-            try #require(ready.wait(timeout: .now() + 10) == .success, "the host waits")
+            try #require(ready.wait(timeout: .now() + 60) == .success, "the host waits")
             _ = AwayCall(link, own: viewer, host: host.publicKey.rawRepresentation, factory: factory) { r in
-                if case let .success(c) = r { viewers.add(c) }
+                switch r {
+                case let .success(c): viewers.add(c)
+                case let .failure(e): Issue.record("no call: \(e)")
+                }
             }
             let v = try #require(viewers.next()), h = try #require(hosts.next())
             let there = try #require(SessionEnd(h)), here = try #require(SessionEnd(v))
@@ -220,7 +227,7 @@ private final class Ends: @unchecked Sendable {
     private var all: [AwayCarrier] = []
     func add(_ c: AwayCarrier) { lock.lock(); all.append(c); lock.unlock(); came.signal() }
     func next() -> AwayCarrier? {
-        guard came.wait(timeout: .now() + 10) == .success else { return nil }
+        guard came.wait(timeout: .now() + 60) == .success else { return nil }
         lock.lock(); defer { lock.unlock() }
         return all.removeFirst()
     }

@@ -30,8 +30,8 @@ public enum AwayNoCall: Error, Equatable, Sendable, CustomStringConvertible {
 /// The viewer's side: calls one host through a meeting point. Its session then runs over the carrier's
 /// local connection (`AwayCarrier.connect`) as over any other one, `ClientPreamble` first.
 public final class AwayCall: @unchecked Sendable {
-    /// The server gives a host 15 s.
-    private static let answerWithin: TimeInterval = 16
+    /// The server gives a host 15 s. Only the tests change it.
+    nonisolated(unsafe) static var answerWithin: TimeInterval = 16
 
     private let link: AwayLink, factory: CloudWebSocketFactory
     private let queue = DispatchQueue(label: "glide.away.call", qos: .userInteractive)
