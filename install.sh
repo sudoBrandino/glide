@@ -35,7 +35,8 @@
 #                          the permission and pairing steps. Refuses to update while a session
 #                          is live (a PC controlling this Mac, or this Mac controlling another
 #                          computer) unless --force is also given
-#   --force                with --yes or --uninstall: act even while a session is live (it disconnects)
+#   --force                with --yes or --uninstall: act even while a session is live (it disconnects),
+#                          and from another computer although macOS will ask for both permissions again
 #   --no-start             install without starting it
 #   --replace-other        remove other Glide LaunchAgents (older bundle ids) without asking
 #   --uninstall [--purge]  remove the app and the LaunchAgent; refuses while a session is live
@@ -590,6 +591,35 @@ live_sessions() {
   return 0
 }
 
+# macOS keeps the permissions of the app at OLD for the one at NEW: NEW is what OLD's signature
+# demands of a later version (the same certificate and bundle id).
+keeps_permissions() {
+  local need=""
+  need="$(codesign -d -r- "$1" 2>/dev/null | sed -n 's/^\(# \)\{0,1\}designated => //p' | head -n 1)"
+  [[ -n "$need" ]] && codesign --verify -R="$need" "$2" 2>/dev/null
+}
+
+# With another certificate macOS asks for both permissions once more, and only somebody at the Mac
+# can answer. Said before anything changes, and asked when this runs from another computer.
+check_permissions_stay() {
+  local old="$APP" from=""
+  [[ -d "$old" ]] || old="$REPLACED_APP"
+  [[ $IN_PLACE != 1 && -n "$old" && -d "$old" ]] || return 0
+  if keeps_permissions "$old" "$SRC_APP"; then return 0; fi
+  step "macOS will ask for both permissions once more"
+  info "Glide $NEW_VERSION is signed with another certificate than the Glide on this Mac. Until somebody at the"
+  info "Mac allows Screen Recording and the mouse and keyboard again, nobody can see or control it."
+  if [[ -n "${SSH_CONNECTION:-}${SSH_TTY:-}" ]]; then from="over SSH"
+  elif live_sessions | grep -qv '^this Mac is controlling'; then from="while another computer controls this Mac"; fi
+  [[ -n "$from" ]] || return 0
+  if [[ $INTERACTIVE == 1 ]]; then
+    confirm "This runs $from. Is somebody at the Mac to allow it?" n && return 0
+    die "nothing was changed. Run this again when somebody is at the Mac."
+  fi
+  if [[ $OPT_FORCE == 1 ]]; then warn "--force: updating anyway."; return 0; fi
+  die "not updating unattended $from: nobody could control this Mac afterwards. Run this again at the Mac, or add --force."
+}
+
 # Ask first; without an answer (--yes, no terminal) nothing is changed unless --force says so.
 # check_sessions [update|uninstall]
 check_sessions() {
@@ -873,9 +903,12 @@ permissions() {
     fi
   fi
   [[ -n "$PERM_PID" ]] || perm_request
-  info "macOS asks now. In each dialog choose ${B}Open System Settings${N}, then switch on"
-  info "${B}Glide${N} under Privacy & Security → Screen Recording, and → Accessibility"
-  info "(macOS 27.3 and later: System & App Protection Override → ${B}+${N} → Glide → ${B}Override System Protections${N})."
+  if [[ "$status" != *"screen-recording=granted"* ]]; then
+    info "macOS asks for Screen Recording now: choose ${B}Open System Settings${N}, then switch on ${B}Glide${N}."
+    info "After that Glide opens the page for the mouse and keyboard, with the steps beside it."
+  else
+    info "Glide opens the page for the mouse and keyboard now, with the steps beside it."
+  fi
   info "If macOS offers to quit and reopen Glide, choose ${B}Later${N}: the installer restarts it."
   info "${D}Waiting for both. Press Enter to skip.${N}"
   i=0
@@ -1343,6 +1376,7 @@ main() {
   preflight
   obtain_app
   inspect_app
+  check_permissions_stay
   check_sessions
   remove_other_agents
   install_files

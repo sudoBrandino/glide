@@ -1,5 +1,13 @@
+### Changed
+
+- Mac: **update from 0.9 to 1.0 when you're at the Mac.** 1.0 is signed with another certificate, so macOS asks for both
+  permissions once more. `install.sh` says so before it changes anything, and asks first when you run it over SSH or
+  from another computer. It also leads you to the permission for the mouse and keyboard, which macOS 27.3 no longer
+  asks about by itself.
+
 ### Fixed
 
-- Mac: after an update from 0.9 to 1.0, macOS could refuse to start Glide at the next login, because 1.0 is signed with
-  another certificate. Glide, `install.sh` and the `.pkg` now renew its entry in macOS's login items. If you replace the
-  app by hand, **open Glide once after updating, before you restart**: until it has run, it can't renew anything.
+- Mac: after an update from 0.9 to 1.0, macOS could refuse to start Glide at the next login. Glide and `install.sh` now
+  renew its entry in macOS's login items. If you replace the app by hand, **open Glide once after updating, before you
+  restart**: until it has run, it can't renew anything. macOS may say once that Glide quit unexpectedly; it starts
+  again by itself.

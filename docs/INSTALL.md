@@ -513,6 +513,11 @@ Glide leaves updating to whatever installed it, and says so: the Microsoft Store
 change, or one that runs as administrator, has to be updated by hand too. The first version that can update itself
 has to be installed the old way once.
 
+**From 0.9 to 1.0 on a Mac: do it when you're at that Mac.** 1.0 is signed with another certificate, so macOS asks for
+both permissions once more, and until somebody allows them there, nobody can see or control it. `install.sh` says so,
+and asks first when you run it over SSH or from another computer. **Replacing the app by hand? Open Glide once before
+you restart:** macOS doesn't start the new app at login until it has run once.
+
 **With the installer.** Run the installer again (`install.sh` or `install.ps1`, see [Quick install](#quick-install)), or
 `brew upgrade glide-host && glide-setup`. An update restarts Glide, which ends any session it
 runs: a computer controlling this one, or this one controlling another. If a session is live,
@@ -526,9 +531,7 @@ as a file); add `--force` (Mac) or `-Force` (PC) to update anyway and end the se
    point the agent's two `…/Contents/MacOS/glide-host` paths at `Glide.app/Contents/MacOS/Glide`,
    which `install.sh` does for you), and load the agent again:
    `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.brandino.glide.host.plist`
-   (or open Glide). **Open Glide once after updating, before you restart**, also when you dragged it in from the
-   `.dmg`: 1.0 is signed with another certificate than 0.9, and macOS may refuse to start it at login until it has
-   run once. Then nobody could reach this Mac. Coming from 0.4.x or earlier, the agent was
+   (or open Glide). Coming from 0.4.x or earlier, the agent was
    `io.github.sudobrandino.glide.host.plist`: `install.sh` moves it to the new label for you.
 2. A release signed ad hoc counts as a new app for macOS, which may ignore the old permissions
    (Developer ID and "Glide Release Signing" builds keep them). If capture or input stops working, remove *Glide* from **Screen
