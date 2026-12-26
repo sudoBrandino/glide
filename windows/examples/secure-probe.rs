@@ -167,7 +167,7 @@ mod probe {
                 say(format!("created {}", all.len()));
                 std::thread::sleep(Duration::from_secs(seconds.parse().unwrap()));
             }
-            ["flood", seconds] => flood(Duration::from_secs(seconds.parse().unwrap())),
+            ["flood", end] => flood(std::path::Path::new(end)),
             ["again", seconds] => again(Duration::from_secs(seconds.parse().unwrap())),
             // Another instance of a pipe, or the pipe before the service has it. Holds it.
             ["serve", pipe, seconds] => serve(pipe, seconds.parse().unwrap(), "D:(A;;GA;;;WD)"),
@@ -228,10 +228,11 @@ mod probe {
     }
 
     /// Connects everywhere without a pause, and never says anything.
-    fn flood(time: Duration) {
+    fn flood(end: &std::path::Path) {
+        let (end, start) = (end.to_owned(), Instant::now());
         let connect = move || {
-            let (start, mut n) = (Instant::now(), 0);
-            while start.elapsed() < time {
+            let mut n = 0;
+            while !end.exists() && start.elapsed() < Duration::from_secs(300) {
                 for place in 1..=PLACES {
                     let name = wide(&format!("{PIPE_A}{place}"));
                     let h = unsafe { CreateFileW(PCWSTR(name.as_ptr()), PIPE_CLIENT, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None) };
@@ -241,7 +242,7 @@ mod probe {
             n
         };
         say("flooding");
-        let all: Vec<_> = (0..4).map(|_| std::thread::spawn(connect)).collect();
+        let all: Vec<_> = (0..4).map(|_| std::thread::spawn(connect.clone())).collect();
         say(format!("got in: {}", all.into_iter().map(|t| t.join().unwrap()).sum::<u32>()));
     }
 

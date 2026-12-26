@@ -1037,20 +1037,22 @@ mod accept_tests {
 
     #[test]
     fn pairing_outlives_the_preauth_deadline() {
-        // Listen mode, unpaired: the user takes longer than the 300 ms pre-auth deadline to compare
-        // codes; the pairing phase must not be cut off.
+        // Listen mode, unpaired: the user takes longer than the pre-auth deadline to compare codes; the
+        // pairing phase must not be cut off. Everything before the prompt has to fit into the deadline,
+        // also on a busy computer.
+        let deadline = Duration::from_secs(4);
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         let abort = AtomicBool::new(false);
         let none = || Vec::<String>::new();
         let host = Identity::generate();
-        let ui = Arc::new(TestUi { delay: Duration::from_millis(800), ..Arc::try_unwrap(TestUi::new(true)).ok().unwrap() });
+        let ui = Arc::new(TestUi { delay: deadline + Duration::from_millis(500), ..Arc::try_unwrap(TestUi::new(true)).ok().unwrap() });
         let a = auth(&Identity::generate(), None, ui);
         let mut cfg = HostCfg::new(host.clone());
         cfg.pairing_open = true;
         let h = dial(addr, cfg);
         let mut b = Backoff::default();
-        let (conn, _) = accept_admitted(&l, &a, &hello(), &abort, &none, &mut b, Duration::from_millis(300)).unwrap().unwrap();
+        let (conn, _) = accept_admitted(&l, &a, &hello(), &abort, &none, &mut b, deadline).unwrap().unwrap();
         assert!(conn.paired && conn.host_key == host.public());
         assert!(matches!(h.join().unwrap(), Outcome::Streaming { paired_now: true, .. }));
     }
