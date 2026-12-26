@@ -401,19 +401,21 @@ cmd_viewer_zip() {
   sed 's/$/\r/' > "$stage/README.txt" <<EOF
 Glide $VERSION (Windows 10/11 x64), protocol v2, commit $GLIDE_BUILD_COMMIT
 
-Easiest: install with PowerShell (it keeps Glide in one folder, adds the Start menu entry and the
-firewall rules): https://github.com/sudoBrandino/glide/blob/v$VERSION/docs/INSTALL.md
+Glide from the Microsoft Store keeps itself up to date: https://apps.microsoft.com/detail/9P877TKWC1LW
+A PowerShell script installs this download in one folder, with the Start menu entry and the firewall
+rules: https://github.com/sudoBrandino/glide/blob/v$VERSION/docs/INSTALL.md
 
 Or run Glide.exe from a folder you keep. Its window lists your computers: add one by its
-name or address (or pick it from Tailscale) and click Connect. The first connection pairs the two:
+name or address (or pick it from Tailscale) and click Pair. That pairs the two, once:
 this PC shows a 6-digit code. A Mac shows it, too: compare. Windows and Linux ask for it: type it
 there. Then confirm on both. Settings: %APPDATA%\\Glide\\config.json.
 A GPU that decodes HEVC and the "HEVC Video Extensions" from the Microsoft Store make the picture
 better; Glide works without them.
 
 To use this PC from another computer: in Glide, This computer -> "Allow this computer to be
-controlled", then Pair a computer, and add this PC in Glide on the other one. The PC listens on TCP
-port 7421.
+controlled". If Windows asks about the firewall, allow Glide on private networks; if the page offers
+Repair, click it. Then Pair a computer, and add this PC in Glide on the other one. The PC listens on
+TCP port 7421.
 Guide: https://github.com/sudoBrandino/glide/blob/v$VERSION/docs/WINDOWS_HOST.md
 
 glide-client.exe and glide-host.exe only start Glide.exe (for shortcuts and scripts from 0.7).
@@ -538,16 +540,17 @@ cmd_notes() {
     echo "controlled can be controlled again."
     echo
     if [[ $signed == 1 ]]; then
-      echo "**Windows:** run the PowerShell line below, or download the zip and run \`Glide.exe\` (code-signed). Add a computer and click Connect."
+      echo "**Windows:** get Glide from the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW), run the PowerShell line below, or download the zip, extract it to a folder you'll keep and run \`Glide.exe\` (code-signed). Add a computer and click **Pair**."
     else
-      echo "**Windows:** run the PowerShell line below, or download the zip and run \`Glide.exe\`. Add a computer and click Connect."
+      echo "**Windows:** get Glide from the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW), run the PowerShell line below, or download the zip, extract it to a folder you'll keep and run \`Glide.exe\`. Add a computer and click **Pair**."
     fi
     echo
     echo "**Organizations:** the \`.pkg\` and \`.msi\` installers, configuration profiles and Group Policy"
     echo "templates are described in the [deployment guide]($blob/docs/DEPLOYMENT.md)."
     echo
     echo "**To use a PC from another computer:** in Glide on the PC, This computer → **Allow this computer to be"
-    echo "controlled**, then **Pair a computer**; then add the PC in Glide on the other one. From a Mac's terminal, \`glide-viewer\`"
+    echo "controlled**. If Windows asks about the firewall, allow Glide on private networks; if the page offers **Repair**, click it."
+    echo "Then **Pair a computer**, and add the PC in Glide on the other one. From a Mac's terminal, \`glide-viewer\`"
     echo "(Homebrew puts it on PATH; otherwise \`/Applications/Glide.app/Contents/MacOS/glide-viewer\`). See [WINDOWS_HOST.md](https://github.com/sudoBrandino/glide/blob/v$VERSION/docs/WINDOWS_HOST.md)."
     echo
     echo "From a terminal instead (same result): \`curl -fsSL https://raw.githubusercontent.com/sudoBrandino/glide/v$VERSION/install.sh | bash\`,"

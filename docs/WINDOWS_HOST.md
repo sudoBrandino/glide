@@ -139,8 +139,8 @@ Glide brings no display driver of its own; [why, and what there is](design/FITTE
   on-screen keyboard show above the black, because Windows draws them above every normal program. A touch screen or
   a pen can't be ignored, so using one takes the PC back, like Esc.
   [More limits](USER_GUIDE.md#hide-the-screen).
-- **One display at a time:** the main one, or the one picked on the Mac
-  ([Session controls](#session-controls)). Mirrored monitors count as one.
+- **Several displays:** Glide shows the main one, the one you pick, or with version 1.0 on both computers
+  [each in a window of its own](USER_GUIDE.md#every-display-at-once). Mirrored monitors count as one.
 - **Game controllers** need the ViGEmBus driver, which Glide uses if it is there but doesn't install
   ([why](design/CONTROLLERS.md#windows-vigembus-but-only-if-its-there)). Up to four, all as Xbox controllers.
 - **Touch and pen,** like the mouse, don't reach the windows of programs that run as administrator.

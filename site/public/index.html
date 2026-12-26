@@ -122,11 +122,11 @@
       </li>
       <li>
         <h3>On the one you want to use</h3>
-        <p>In Glide’s settings, under <b>This Computer</b>, turn on <b>Allow this computer to be controlled</b>. A Mac then needs two permissions from you, and Glide shows you where to give them. Then start pairing: <b>Pair New Viewer…</b> on a Mac, <b>Pair a computer</b> on Windows and Linux.</p>
+        <p>In Glide’s settings, under <b>This Computer</b>, turn on <b>Allow this computer to be controlled</b>. A Mac then needs two permissions from you, and Glide shows you where to give them. If Windows asks about the firewall, allow Glide on private networks; if the page offers <b>Repair</b> or <b>Allow Glide…</b>, click it. Then start pairing: <b>Pair New Viewer…</b> on a Mac, <b>Pair a computer</b> on Windows and Linux.</p>
       </li>
       <li>
         <h3>Where you sit</h3>
-        <p>Add a computer. In the same network the other one is already in the list, and one click fills in the form. Otherwise type its name or address, or pick it from your Tailscale devices. Then connect. You see six digits. A Windows or Linux PC asks for them: type them there. A Mac shows them, too: compare. Then confirm on both, or cancel if they differ or are refused.</p>
+        <p>Click <b>Add computer</b>. In the same network the other one shows up there, and one click fills in the form. Otherwise type its name or address, or pick it from your Tailscale devices. Add it, then click <b>Pair</b> (on a Mac, <b>Connect</b>). You see six digits. A Windows or Linux PC asks for them: type them there. A Mac shows them, too: compare. Then confirm on both, or cancel if they differ or are refused.</p>
       </li>
     </ol>
     <div class="more">
@@ -134,7 +134,7 @@
       <pre tabindex="0"><code>gh attestation verify &lt;file&gt; --repo sudoBrandino/glide</code></pre>
       <details>
         <summary>Install from a terminal</summary>
-        <h4>Mac</h4>
+        <h4>Mac, and Linux (preview)</h4>
         <pre tabindex="0"><code>curl -fsSL https://raw.githubusercontent.com/sudoBrandino/glide/main/install.sh | bash</code></pre>
         <h4>Mac, with Homebrew</h4>
         <pre tabindex="0"><code>brew install --cask sudobrandino/glide/glide-host &amp;&amp; glide-setup</code></pre>

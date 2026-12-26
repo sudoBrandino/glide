@@ -11,11 +11,7 @@ and not on a real graphics card.
 
 ## Install
 
-**The finished package comes with Glide 1.0.** As long as the
-[latest release](https://github.com/sudoBrandino/glide/releases/latest) is older than that,
-[build Glide yourself](#build-it-yourself). That takes a few commands and some minutes.
-
-From 1.0 on, there is a package for x86_64 PCs. Run this in a terminal, as yourself and not with `sudo`:
+There is a package for x86_64 PCs. Run this in a terminal, as yourself and not with `sudo`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sudoBrandino/glide/main/install.sh | bash
@@ -63,7 +59,7 @@ The FFmpeg of [RPM Fusion](https://rpmfusion.org) works too, and encodes with le
 
 Letting others in is off after installing: nothing listens.
 
-Open **Glide** from the launcher (from Glide 1.0 on) and choose **This computer**:
+Open **Glide** from the launcher and choose **This computer**:
 
 1. Turn on **Allow this computer to be controlled**. This also starts it each time you log in.
 2. If the page says that other computers may not get through yet, choose **Allow Glide…**. Glide shows what it
@@ -119,7 +115,7 @@ The same without the window. Run these on the PC, as yourself and not with `sudo
 | `glide host anywhere LINK` | Lets paired computers reach this one from anywhere, through [your own small server](USER_GUIDE.md#from-anywhere-with-your-own-server) |
 | `glide host anywhere`, `glide host anywhere off` | Shows which server that is, or turns it off |
 
-From Glide 1.0 on, the picture travels over UDP, from this PC's port 7422, so a lost packet doesn't hold up
+The picture travels over UDP, from this PC's port 7422, so a lost packet doesn't hold up
 the ones after it. That needs no firewall rule of its own: this PC sends first, and the firewall lets the answers in.
 Where UDP doesn't get through, the picture uses the TCP connection. To keep everything on TCP, set
 `"udp": {"enabled": false}` in `~/.config/glide/host.json` and restart the host with
@@ -422,9 +418,8 @@ It works as [above](#control-another-computer), with four differences on GNOME:
 
 Glide never looks for updates itself. The [releases page](https://github.com/sudoBrandino/glide/releases)
 has them, and with a GitHub account, **Watch → Custom → Releases** there sends you a message for each one. To
-update, run the same command as for [installing](#install) (from 1.0 on; before that, [build the newer
-release](#build-it-yourself)). If you have the latest release, it says so and changes nothing. `glide update` says
-which version you have. A computer that controls this one can't update it.
+update, run the same command as for [installing](#install). If you have the latest
+release, it says so and changes nothing. `glide update` says which version you have. A computer that controls this one can't update it.
 
 A host that is running goes on with the old version while somebody is connected, pairs, copies files or has hidden the
 screen. Once that is over and the package manager is done, it starts again with the new version by itself, within

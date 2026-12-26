@@ -130,9 +130,9 @@ need somebody there.
   driver. Not on a Mac yet. [How it works](docs/USER_GUIDE.md#game-controllers-touch-and-pen).
 - Fingers and pens work on the computer you control as what they are, with pressure and tilt. A Mac takes pens, and
   fingers there work as a mouse.
-- Programs on a Linux computer can use the microphone of the computer you sit at. **Use your microphone** turns it on; it
-  is off in every new session, a sign shows while it's on, and either side can turn it off. Windows PCs and Macs
-  [can't take a microphone yet](docs/design/MICROPHONE.md).
+- Programs on a Linux computer can use the microphone of the computer you sit at. **Use your microphone on the other
+  computer** in the session's menu turns it on; it is off in every new session, a sign shows while it's on, and either side
+  can turn it off. Windows PCs and Macs [can't take a microphone yet](docs/design/MICROPHONE.md).
 
 **Updates**
 

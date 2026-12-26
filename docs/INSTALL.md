@@ -413,7 +413,7 @@ There are no passwords. Two computers are paired once, with a 6-digit code:
    - **Mac:** **Settings → This Computer → Pair New Viewer…**, or the same in Glide's menu-bar icon. (Without a
      menu bar, for example over SSH: `~/Applications/Glide.app/Contents/MacOS/glide-host --pair`.)
    - **Windows:** **This computer → Pair a computer**.
-   - **Linux:** `glide host pair` in a terminal.
+   - **Linux:** **This computer → Pair a computer**, or `glide host pair` in a terminal.
 2. On the computer you sit at, click **Pair** next to the other one (on a Mac, **Connect**), or let it reconnect (see
    [4.2](#42-choose-who-connects)). It shows six digits.
 3. **A Mac you want to control shows six digits too:** compare them, and confirm on both sides if they are the same.

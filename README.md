@@ -90,12 +90,13 @@ You need Glide on both computers. It takes a few minutes.
      keeps it up to date, or download the `.zip`, extract it to a folder you'll keep and run `Glide.exe`.
    - **Linux** (preview): packages for Omarchy, Arch, Ubuntu, Debian and Fedora, [with a page of their own](docs/LINUX_HOST.md).
 2. **On the computer you want to use,** turn on **Allow this computer to be controlled** (in Settings, under
-   This Computer). A Mac then needs two permissions from you, and Glide shows you where to give them.
+   This Computer). A Mac then needs two permissions from you, and Glide shows you where to give them. If Windows asks
+   about the firewall, allow Glide on private networks; if the page offers **Repair** or **Allow Glide…**, click it.
 3. **Start pairing there:** **Pair New Viewer…** on a Mac, **Pair a computer** on Windows and Linux.
-4. **On the computer you sit at,** add a computer. In the same network, the other one is already in the list and one click
-   fills in the form. Otherwise type its name or address, or pick it from your Tailscale devices. Then connect. You see six
-   digits. A Windows or Linux PC asks for them: type them there. A Mac shows them, too: compare. Then confirm on both, or
-   cancel if they differ or are refused.
+4. **On the computer you sit at,** click **Add computer**. In the same network, the other one shows up there and one click
+   fills in the form. Otherwise type its name or address, or pick it from your Tailscale devices. Add it, then click **Pair**
+   (on a Mac, **Connect**). You see six digits. A Windows or Linux PC asks for them: type them there. A Mac shows them,
+   too: compare. Then confirm on both, or cancel if they differ or are refused.
 
 > [!IMPORTANT]
 > **Windows warns you about the `.zip`,** because it isn't signed yet: SmartScreen shows an unknown publisher. Click
@@ -115,7 +116,7 @@ You need Glide on both computers. It takes a few minutes.
 <br>
 
 ```sh
-# Mac
+# Mac, and Linux (preview)
 curl -fsSL https://raw.githubusercontent.com/sudoBrandino/glide/main/install.sh | bash
 
 # Mac, with Homebrew
@@ -155,7 +156,7 @@ computers yet says so here. Left: where you sit. Top: what you use.
 | **A Mac without a monitor** | Works, and is new: it passes its self-test on real hardware and is still being checked in everyday use |
 | **A PC without a graphics card** | New: it can be used, and can show other computers. The processor makes the picture, so a large display is less smooth |
 | **Every display at once** | New. Not yet tried with several real monitors, and [not on every Linux desktop](docs/USER_GUIDE.md#every-display-at-once) |
-| **Away from home** | With [Tailscale](docs/TAILSCALE.md), or new: [a small server of your own](meet/README.md). It only introduces your computers, and carries encrypted data where they can't connect directly. **Glide doesn't offer a public one.** Not yet tried between real home networks |
+| **Away from home** | With [Tailscale](docs/TAILSCALE.md), or new: [a small server of your own](meet/README.md). It only introduces your computers, and carries encrypted data where they can't connect directly. **Glide doesn't offer a public one.** Not on iPhone and iPad yet, and not yet tried between real home networks |
 | **Microphone** | New: programs on a Linux computer can use yours. Macs and Windows PCs can't take one yet |
 | **Game controllers, touch and pen** | New, not yet tried with real devices. A Mac takes pens, and touch as a mouse, but no controllers. A Windows PC takes controllers only if the ViGEmBus driver is already there. [All the details](docs/USER_GUIDE.md#game-controllers-touch-and-pen) |
 | **Hiding the screen** | New. Not on GNOME or KDE Plasma. [What it can't hide](docs/USER_GUIDE.md#hide-the-screen) |
@@ -262,7 +263,7 @@ from somewhere else, and Glide lists your Tailscale devices if it's installed. T
 <summary><b>Which ports does it use?</b></summary>
 <br>
 
-A computer that may be controlled listens on one port, TCP and UDP: 7420 on a Mac, 7421 on Windows, 7422 on
+A computer that may be controlled listens on one TCP port: 7420 on a Mac, 7421 on Windows, 7422 on
 Linux. You don't have to type it: Glide finds the right one. Video uses UDP and falls back to TCP if UDP is
 blocked. If only a Mac can reach your PC, and not the other way round, the Mac can
 [open the connection instead](docs/USER_GUIDE.md#network-model).
