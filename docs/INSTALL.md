@@ -535,7 +535,8 @@ has to be installed the old way once.
 
 **From 0.9 to 1.0 on a Mac: do it when you're at that Mac.** 1.0 is signed with another certificate, so macOS asks for
 both permissions once more, and until somebody allows them there, nobody can see or control it. `install.sh` says so,
-and asks first when you run it over SSH or from another computer. **Replacing the app by hand? Open Glide once before
+and asks first when you run it over SSH or from another computer. If Glide is already switched on in one of the two lists,
+that was for 0.9: select it, click **−**, then **+**, and choose Glide in Applications ([more](#23-grant-screen-recording-and-accessibility)). **Replacing the app by hand? Open Glide once before
 you restart:** macOS doesn't start the new app at login until it has run once.
 
 **With the installer.** Run the installer again (`install.sh` or `install.ps1`, see [Quick install](#quick-install)), or

@@ -537,8 +537,9 @@ cmd_notes() {
     fi
     echo
     echo "**Upgrading from Glide Host:** Glide.app replaces Glide Host.app (and Glide Viewer.app) and keeps"
-    echo "its settings and paired devices. macOS asks for both permissions once more; after that, a Mac that was being"
-    echo "controlled can be controlled again."
+    echo "its settings and paired devices. Coming from 0.9, macOS asks for both permissions once more. If Glide is already switched on"
+    echo "in one of the two lists, that was for 0.9: select it, click **−**, then **+**, and choose Glide in Applications. After that,"
+    echo "a Mac that was being controlled can be controlled again."
     echo
     if [[ $signed == 1 ]]; then
       echo "**Windows:** get Glide from the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW), run the PowerShell line below, or download the zip, extract it to a folder you'll keep and run \`Glide.exe\` (code-signed). Add a computer and click **Pair**."

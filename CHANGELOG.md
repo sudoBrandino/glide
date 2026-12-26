@@ -32,11 +32,12 @@ need somebody there.
 
 - **Mac: update from 0.9 when you're at that Mac.** 1.0 is signed with another certificate, now one from Apple, so macOS asks
   for both permissions once more. Until somebody allows them there, nobody can see or control this Mac. `install.sh` says
-  so first, and asks when you run it over SSH or from another computer. If Glide is already in those two lists, remove it
-  there and allow it again. Later updates keep both permissions.
+  so first, and asks when you run it over SSH or from another computer. Later updates keep both permissions.
+- **If Glide is already switched on in one of those two lists,** that was for 0.9 and doesn't count any more, and switching
+  it off and on doesn't help. Select **Glide** there, click **−**, then **+**, and choose Glide in Applications. The steps that
+  Glide shows beside System Settings say so, too.
 - **Mac, replacing the app by hand: open Glide once before you restart.** macOS doesn't start the new app at login until it
-  has run once. With the `.dmg`, macOS may say once, right after the new Glide opens, that Glide quit unexpectedly. That's
-  Glide renewing its login entry: click **Ignore**, Glide is running.
+  has run once.
 - **Linux:** a Glide that is running goes on with the old version until you sign out and in again. After this update it
   starts again by itself.
 - Most of what is new needs Glide 1.0 on both computers. Older versions still connect: protocol version 2 is unchanged.
@@ -114,7 +115,8 @@ need somebody there.
 - Copied text keeps its look on the other computer: fonts, colors, tables and links. Glide takes out what would load
   something or tell where the text came from: pictures inside it, scripts, links to files, the address of the page.
 - **Type the clipboard** in the session's menu types the text you copied, for fields that take no paste. Up to 5000
-  characters; any key or click stops it. Not on GNOME and KDE yet.
+  characters; any key or click stops it. If a program doesn't take all of it, Glide says that some may be missing. Not on
+  GNOME and KDE yet.
 
 **As if you were there**
 
@@ -171,7 +173,8 @@ need somebody there.
   the way through **Open Anyway** is gone.
 - Mac: Glide leads you through the new way macOS 27 allows the mouse and keyboard. The permission that was called
   Accessibility is **System & App Protection Override** from 27.3 on and takes several clicks, which Glide shows beside System
-  Settings. If only some apps were allowed (**Choose Apps**), Glide says so and starts again.
+  Settings. If System Settings stays on another page, **Open the Right Page** in these steps gets you there. If only some apps
+  were allowed (**Choose Apps**), Glide says so and starts again.
 - Windows: any PC can show another computer's screen. Microsoft's HEVC Video Extensions and a graphics card that decodes
   HEVC are no longer needed, only better; **Settings → Picture and sound** says if they would help. Without a graphics card
   you get at most 1920 pixels in width and 60 pictures a second.
@@ -191,6 +194,8 @@ need somebody there.
   to this PC instead**.
 - Windows: **Quit Glide** in the notification area closes everything, also open windows and connections. It asks once, and
   only while something is connected.
+- Windows: a calmer window. Gray surfaces instead of blue ones, one blue button at a time, and a dot instead of a picture for
+  each computer. **Connect** is a plain word until the pointer or the selection is on it.
 - Windows: clearer words in the settings, dates as your system writes them, and **This computer** next to **Settings** at the
   bottom of the window.
 - Texts no longer take the other computer for a Mac, or for a PC, where it can be either. When a computer doesn't answer,
@@ -258,12 +263,22 @@ need somebody there.
   back after a restart. Glide now offers to move itself to Applications.
 - When one Glide took over from another, at login or after an update, it could run without answering the installer, updates
   and other copies of Glide until it was restarted.
+- **Allow…** for Screen Recording could take Glide off the list that it opened, so there was nothing to switch on. Glide
+  stays in it now.
+- Right after an update, a Mac can be reached again within a second or two. It took about ten.
+- A folder that arrived only in part is called "(incomplete)" also when Glide is quit, restarted, updated or stopped at logout
+  in the middle of a transfer.
 - Uninstalling with `--purge` said that it removed the two permissions, but macOS kept them. They are removed now, or the
   uninstaller says how to do it.
 - The `.pkg` can no longer be held up by a program that a user put in their own Applications folder in Glide's place.
 
 **Windows app**
 
+- Computers that you add, rename, star or delete while a window to another computer is open stay that way. That window could
+  write its older list back, and a new computer was gone. One that you unpair meanwhile stays unpaired.
+- The buttons in **Settings → This computer** that copy this PC's address and key copy them. They ended Glide.
+- A full-screen window that comes to a monitor with another scale fills that monitor. It became too small or too large.
+- The buttons of a dialog stay in sight in a small window; only the fields above them scroll.
 - **Disconnect** while Glide is still connecting is no longer ignored, and closing a window always ends its session within a
   few seconds, even if the graphics driver no longer answers.
 - In a narrow window, a long name no longer pushes the bar's buttons out of view, and a long message is no longer cut off.
@@ -271,7 +286,9 @@ need somebody there.
   look.
 - Questions from the notification area open in the middle of the screen, not in its corner.
 - Names with Arabic digits, or with Latin words beside Arabic or Hebrew, are no longer drawn backwards.
-- A screen reader says for each **Unpair** button which computer it is for, and what its press opens appears at once.
+- `install.ps1` understands an IPv6 address without a port, and checks whether the Mac answers there.
+- A screen reader reads the explanations of more buttons and fields. For buttons such as **Unpair**, **Forget** and **Open…** it
+  says what they are for, Tab goes from left to right in the list of computers, and what a press opens appears at once.
   Before, a question or a form could stay invisible until the mouse was moved or a key pressed.
 - The log says how a session went when you end it by closing the window, too.
 
@@ -280,6 +297,8 @@ need somebody there.
 - After an update, Glide on a Linux computer that is controlled starts again with the new version by itself, once nobody is
   connected. Before, it went on with the old one until the next login. An open Glide window says that it still runs the
   old version.
+- If PipeWire stopped during a session and didn't come back, nobody could connect any more after that session ended, until
+  Glide was started again.
 
 ### Security
 
