@@ -142,7 +142,7 @@ final class PermissionDragHelper {
     }
 
     private func dragPanel(_ permission: MacPermission) -> NSPanel {
-        let width: CGFloat = 380, height: CGFloat = 96
+        let width: CGFloat = 380, height: CGFloat = 112
         let (p, bg) = makePanel(width, height)
 
         let app = Bundle.main.bundleURL
@@ -156,7 +156,7 @@ final class PermissionDragHelper {
         title.font = .boldSystemFont(ofSize: 13)
         title.frame = NSRect(x: textX, y: height - 16 - 18, width: textW, height: 18)
         bg.addSubview(title)
-        let body = NSTextField(wrappingLabelWithString: "Drag this icon into the \(permission.name) list, then switch Glide on.")
+        let body = NSTextField(wrappingLabelWithString: "Drag this icon into the \(permission.name) list, then switch Glide on. \(MacPermission.alreadyOn)")
         body.font = .systemFont(ofSize: 12)
         body.textColor = .secondaryLabelColor
         body.preferredMaxLayoutWidth = textW
