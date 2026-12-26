@@ -34,7 +34,10 @@ print(SMAppService.statusForLegacyPlist(at: URL(fileURLWithPath: CommandLine.arg
 SWIFT
 swiftc -o "$T/legacy" "$T/legacy.swift"
 app_state() { "$1/Contents/MacOS/glide-host" --login-item status | sed -n 's/^app-login-item=//p'; }
-job_path() { launchctl print "$DOMAIN/$LABEL" 2>/dev/null | sed -n 's/^[[:space:]]*path = //p' | head -n 1; }
+OWN_LABEL="$LABEL.login"   # the app's own login item
+# The LaunchAgent's job, else that of the app's own item.
+job_path() { { launchctl print "$DOMAIN/$LABEL" 2>/dev/null || launchctl print "$DOMAIN/$OWN_LABEL" 2>/dev/null; } | sed -n 's/^[[:space:]]*path = //p' | head -n 1; }
+own_off() { [[ "$("$1/Contents/MacOS/glide-host" --login-item status | sed -n 's/^own-login-item=//p')" != enabled ]]; }
 show() { echo "     $1: app says $(app_state "$2"), plist $( [[ -f "$3" ]] && "$T/legacy" "$3" || echo none ), job from $(job_path)"; }
 # macOS notices a changed folder a moment later, and on a busy Mac much later: then the log says how long.
 becomes() { # becomes PLIST STATUS [SECONDS]; says what macOS reported instead
@@ -103,9 +106,13 @@ make_app() {
 </dict></plist>
 PLIST
   # The app's own login item, as in a release (tools/make-host-app.sh).
-  plutil -create xml1 "$dir/Contents/Library/LaunchAgents/$LABEL.plist"
-  plutil -insert Label -string "$LABEL" "$dir/Contents/Library/LaunchAgents/$LABEL.plist"
-  plutil -insert BundleProgram -string Contents/MacOS/Glide "$dir/Contents/Library/LaunchAgents/$LABEL.plist"
+  local l="" p=""
+  for l in "$OWN_LABEL" "$LABEL"; do
+    p="$dir/Contents/Library/LaunchAgents/$l.plist"
+    plutil -create xml1 "$p"
+    plutil -insert Label -string "$l" "$p"
+    plutil -insert BundleProgram -string Contents/MacOS/Glide "$p"
+  done
   codesign --force --sign - --identifier "$LABEL" "$dir" 2>/dev/null
 }
 make_app 99.0.1; make_app 99.0.2; make_app 99.0.3
@@ -122,6 +129,7 @@ one_glide() { # one_glide APP: one Glide runs, and it is that one
 }
 clear_all() {
   launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+  launchctl bootout "$DOMAIN/$OWN_LABEL" 2>/dev/null || true
   rm -f "$PLIST"; sudo rm -f "$AGENT"
   sleep 1
   for a in "$SYSAPP" "$APP"; do
@@ -150,12 +158,13 @@ if own_item; then
   show "before" "$APP" "$PLIST"
   check "install.sh" install_app "$V2"
   show "after it" "$APP" "$PLIST"
+  check "  the app's own login item is off: it would start a second Glide" own_off "$APP"
   check "  macOS starts Glide at login" starts_at_login "$PLIST"
   check "  launchd runs it from the LaunchAgent" test "$(job_path)" == "$PLIST"
   check "  one Glide runs" one_glide "$APP"
   clear_all
   own_item || true
-  launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+  launchctl bootout "$DOMAIN/$OWN_LABEL" 2>/dev/null || true
   sleep 2
   show "before, on but not running" "$APP" "$PLIST"
   check "install.sh, the same version" install_app "$V1"
@@ -171,6 +180,7 @@ if own_item; then
   show "before" "$APP" "$PLIST"
   check "the .pkg" pkg "$V2"
   show "after it" "$SYSAPP" "$AGENT"
+  check "  the app's own login item is off" own_off "$SYSAPP"
   check "  macOS starts Glide at login" starts_at_login "$AGENT"
   check "  launchd runs it from the LaunchAgent" test "$(job_path)" == "$AGENT"
   check "  one Glide runs, the package's" one_glide "$SYSAPP"

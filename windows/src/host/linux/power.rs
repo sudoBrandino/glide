@@ -185,9 +185,12 @@ fn display(get: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
 /// any program this name, or lock its own desktop.
 fn runs_in(proc: &Path, name: &str, uid: u32, here: Option<PathBuf>) -> bool {
     let Ok(all) = std::fs::read_dir(proc) else { return false };
+    // The name in /proc is the program's, cut off after 15 characters.
+    let short = name.get(..15).unwrap_or(name);
+    // Then others may share it (Omarchy's all begin alike). A script's own name is an argument of its shell.
+    let whole = |p: &Path| std::fs::read(p.join("cmdline")).is_ok_and(|c| c.split(|b| *b == 0).take(2).any(|a| Path::new(OsStr::from_bytes(a)).file_name() == Some(OsStr::new(name))));
     all.flatten().map(|p| p.path()).any(|p| {
-        // The name in /proc is the program's, cut off after 15 characters.
-        if !std::fs::read_to_string(p.join("comm")).is_ok_and(|c| c.trim_end() == name) {
+        if !std::fs::read_to_string(p.join("comm")).is_ok_and(|c| c.trim_end() == short) || short != name && !whole(&p) {
             return false;
         }
         // The file's owner isn't enough: it is root for a program that may check passwords.
@@ -279,14 +282,31 @@ pub fn lock_after_crash(again: u32) -> Result<(), String> {
     try_lock([1, 0].get(again as usize).copied().unwrap_or(again))
 }
 
-/// Outside of Glide's own service: when that stops, systemd ends everything in it, and a desktop whose
-/// locker dies stays locked without a way to unlock it.
-fn start(name: &'static str) -> Result<(), String> {
-    let args: &[&str] = if name == "swaylock" { &["-f", "-c", "000000"] } else { &[] };
-    let scope = ["--user", "--scope", "--quiet", "--collect", "--", name];
+/// What a locker needs to find this desktop. Glide's service has it from systemd, a Glide started by hand may not.
+const DESKTOP: [&str; 7] = ["WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "HYPRLAND_INSTANCE_SIGNATURE", "SWAYSOCK", "OMARCHY_PATH", "XDG_CONFIG_HOME", "PATH"];
+
+/// systemd starts the locker, as a service of its own. When Glide's stops, systemd ends everything in it, and a
+/// desktop whose locker dies stays locked without a way to unlock it. And a locker that Glide starts itself
+/// (also with `--scope`) may do no more than Glide's service (`NoNewPrivileges`): it can't check a password then.
+fn locker_command(name: &str, is_set: impl Fn(&str) -> bool) -> Command {
     let mut c = Command::new("systemd-run");
-    c.args(scope).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // What a locker started may go on after it, as after a scope's first program.
+    c.args(["--user", "--quiet", "--collect", "--property=ExitType=cgroup"]);
+    // Only the names: systemd-run takes the values from its own environment.
+    c.args(DESKTOP.iter().filter(|k| is_set(k)).map(|k| format!("--setenv={k}")));
     if name == "swaylock" {
+        // It has started when the screen is locked, however long that takes.
+        c.args(["--property=Type=forking", "--property=TimeoutStartSec=infinity", "--", name, "-f", "-c", "000000"]);
+    } else {
+        c.args(["--property=Type=exec", "--", name]);
+    }
+    c
+}
+
+fn start(name: &'static str) -> Result<(), String> {
+    let mut c = locker_command(name, |k| std::env::var_os(k).is_some());
+    if name == "swaylock" {
+        c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         STARTING.store(true, std::sync::atomic::Ordering::SeqCst);
         let (tx, done) = std::sync::mpsc::channel();
         let wait = move || {
@@ -297,10 +317,7 @@ fn start(name: &'static str) -> Result<(), String> {
         std::thread::Builder::new().name("glide-locker".into()).spawn(wait).map_err(|e| e.to_string())?;
         return done.recv_timeout(ANSWER).unwrap_or_else(|_| Err("swaylock doesn't answer".into()));
     }
-    let mut child = c.spawn().map_err(|e| format!("systemd-run: {e}"))?;
-    // It stays until somebody signs in.
-    let _ = std::thread::Builder::new().name("glide-locker".into()).spawn(move || drop(child.wait()));
-    Ok(())
+    run(&mut c)
 }
 
 /// The IPv4 addresses by network interface.
@@ -369,6 +386,40 @@ mod tests {
         assert!(!counts("swaylock", 1001, Some(env)), "another account's program with that name");
         assert!(!counts("swaylock", 1000, Some("XDG_RUNTIME_DIR=/run/user/1000\0WAYLAND_DISPLAY=wayland-2\0")), "another desktop");
         assert!(!counts("sway", 1000, Some(env)));
+    }
+
+    #[test]
+    fn a_long_name_is_found_and_not_mistaken() {
+        let proc = std::env::temp_dir().join(format!("glide-proc-long-{}", std::process::id()));
+        let runs = |cmdline: &str| {
+            let p = proc.join("42");
+            std::fs::create_dir_all(&p).unwrap();
+            // As the kernel cuts it off.
+            std::fs::write(p.join("comm"), "omarchy-system-\n").unwrap();
+            std::fs::write(p.join("status"), "Uid:\t1000\t1000\t1000\t1000\n").unwrap();
+            std::fs::write(p.join("cmdline"), cmdline).unwrap();
+            let r = runs_in(&proc, "omarchy-system-lock", 1000, None);
+            std::fs::remove_dir_all(&proc).unwrap();
+            r
+        };
+        assert!(runs("/bin/bash\0/usr/bin/omarchy-system-lock\0"));
+        assert!(!runs("/bin/bash\0/usr/bin/omarchy-system-lid-close\0"));
+        assert!(!runs("/bin/bash\0/usr/bin/omarchy-system-wake\0omarchy-system-lock\0"));
+    }
+
+    /// Never a child of Glide's own service: neither its end nor its limits are the locker's.
+    #[test]
+    fn systemd_starts_the_locker() {
+        let args = |name: &str| locker_command(name, |k| k != "SWAYSOCK").get_args().map(|a| a.to_str().unwrap().to_string()).collect::<Vec<_>>();
+        for name in ["hyprlock", "omarchy-system-lock", "swaylock"] {
+            let a = args(name);
+            let own = a.iter().position(|x| x == "--").unwrap();
+            assert_eq!(a[own + 1], name);
+            assert!(a.contains(&"--user".into()) && !a.contains(&"--scope".into()), "{a:?}");
+            assert!(a.contains(&"--setenv=WAYLAND_DISPLAY".into()) && !a.contains(&"--setenv=SWAYSOCK".into()), "{a:?}");
+            // swaylock's first process ends when the screen is locked, and that must not end the rest.
+            assert_eq!(a.contains(&"--property=Type=forking".into()), name == "swaylock");
+        }
     }
 
     #[test]

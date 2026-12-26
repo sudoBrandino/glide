@@ -3,11 +3,11 @@
 use dbus::arg::{AppendAll, PropMap, ReadAll, RefArg, Variant};
 use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
 use dbus::blocking::SyncConnection;
-use dbus::channel::{BusType, Channel, Sender};
+use dbus::channel::{BusType, Channel, MatchingReceiver, Sender};
 use dbus::message::MatchRule;
 use dbus::{Message, Path};
 use std::os::fd::BorrowedFd;
-use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Duration;
 
 /// The desktop answers at once, or it hangs.
@@ -28,11 +28,17 @@ impl Bus {
         let mut c = Channel::get_private(BusType::Session).map_err(|e| format!("no session bus: {}", text(e)))?;
         // For `socket`.
         c.set_watch_enabled(true);
-        Ok(Bus(c.into(), Mutex::default()))
+        Ok(Bus::over(c.into()))
     }
 
     pub fn system() -> Result<Bus, String> {
-        SyncConnection::new_system().map(|c| Bus(c, Mutex::default())).map_err(|e| format!("no system bus: {}", text(e)))
+        SyncConnection::new_system().map(Bus::over).map_err(|e| format!("no system bus: {}", text(e)))
+    }
+
+    fn over(c: SyncConnection) -> Bus {
+        // Several matches may want the same signal: `on` and `owner` add their own.
+        c.set_signal_match_mode(true);
+        Bus(c, Mutex::default())
     }
 
     fn turn(&self) -> MutexGuard<'_, ()> {
@@ -76,21 +82,48 @@ impl Bus {
 
     /// Calls `f` with every `signal` that the program behind the name `from` sends. Any program can send a
     /// signal that looks the same, even one in a sandbox. The bus passes on only those of `from`, except
-    /// for those addressed to this connection: their sender is looked at here. `f` can't use the bus.
+    /// for those addressed to this connection: their sender is looked at here. The program may also start
+    /// later, or start again. `f` can't use the bus.
     pub fn on<A: ReadAll + 'static>(&self, from: &str, path: Option<&str>, interface: &str, signal: &str, mut f: impl FnMut(A, &Message) + Send + Sync + 'static) -> Result<(), String> {
-        let owner = self.call::<(String,)>("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner", (from,)).ok().map(|o| o.0);
+        let owner = self.owner(from)?;
         let mut rule = MatchRule::new_signal(interface, signal).with_sender(from);
         if let Some(p) = path {
             rule = rule.with_path(Path::new(p)?);
         }
         let told = move |args: A, _: &SyncConnection, m: &Message| {
-            if m.destination().is_none() || m.sender().is_some_and(|s| owner.as_deref() == Some(&*s)) {
+            if m.destination().is_none() || m.sender().is_some_and(|s| owner.is(&s)) {
                 f(args, m);
             }
             true
         };
         let _turn = self.turn();
         self.0.add_match(rule.static_clone(), told).map(|_| ()).map_err(text)
+    }
+
+    /// Who has the name `of`, now and from now on. The bus tells of a new owner before it passes on anything from it.
+    fn owner(&self, of: &str) -> Result<Owner, String> {
+        const DBUS: &str = "org.freedesktop.DBus";
+        let owner = Owner::default();
+        let (o, name) = (owner.clone(), of.to_string());
+        let changed = move |m: Message, _: &SyncConnection| {
+            // The rule lets through what others address to this connection.
+            if let (Some(DBUS), Ok((n, _, new))) = (m.sender().as_deref(), m.read3::<String, String, String>()) {
+                if n == name {
+                    *o.held() = Some(new);
+                }
+            }
+            true
+        };
+        {
+            let _turn = self.turn();
+            let rule = MatchRule::new_signal(DBUS, "NameOwnerChanged").with_sender(DBUS);
+            self.0.add_match_no_cb(&format!("{},arg0='{of}'", rule.match_str())).map_err(text)?;
+            self.0.start_receive(rule, Box::new(changed));
+        }
+        let now = self.call::<(String,)>(DBUS, "/org/freedesktop/DBus", DBUS, "GetNameOwner", (of,)).map_or(String::new(), |o| o.0);
+        // What was told meanwhile is newer.
+        owner.held().get_or_insert(now);
+        Ok(owner)
     }
 
     /// Reads signals that have come in and hands them to their matches, without waiting for more.
@@ -140,6 +173,20 @@ impl Bus {
     }
 }
 
+/// The connection that has a name; an empty one = nobody has it; None = not known yet.
+#[derive(Clone, Default)]
+struct Owner(Arc<Mutex<Option<String>>>);
+
+impl Owner {
+    fn held(&self) -> MutexGuard<'_, Option<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is(&self, sender: &str) -> bool {
+        self.held().as_deref() == Some(sender)
+    }
+}
+
 /// `a{sv}`.
 pub fn options<const N: usize>(all: [(&str, Box<dyn RefArg>); N]) -> PropMap {
     all.into_iter().map(|(k, v)| (k.to_string(), Variant(v))).collect()
@@ -170,6 +217,43 @@ mod tests {
             done.store(true, std::sync::atomic::Ordering::Relaxed);
             assert_eq!(lost, None, "a call had no answer");
         });
+    }
+
+    /// As the portal answers: with a signal to this connection alone, and maybe from a program that only the
+    /// question started.
+    #[test]
+    fn hears_a_program_that_starts_later_or_again() {
+        let Ok(bus) = Bus::session() else { return eprintln!("skipped: no session bus") };
+        let name = format!("dev.brandino.glide.Test{}", std::process::id());
+        let all: [Arc<Mutex<Vec<String>>>; 2] = Default::default();
+        // Two that listen to the same program.
+        for (signal, to) in ["Response", "Closed"].into_iter().zip(all.clone()) {
+            bus.on(&name, None, "dev.brandino.glide.Test", signal, move |(what,): (String,), _| to.lock().unwrap().push(what)).unwrap();
+        }
+        let say = |from: &Bus, what: &str| {
+            for signal in ["Response", "Closed"] {
+                let mut m = Message::new_signal("/a", "dev.brandino.glide.Test", signal).unwrap().append1(what);
+                m.set_destination(Some(bus.0.unique_name()));
+                from.0.send(m).unwrap();
+            }
+            // The bus has passed them on once it answers.
+            assert!(from.has("org.freedesktop.DBus"));
+        };
+        let take = |b: &Bus| b.0.request_name(name.as_str(), false, false, true).unwrap();
+        let (first, second) = (Bus::session().unwrap(), Bus::session().unwrap());
+        say(&first, "nobody yet");
+        take(&first);
+        say(&first, "started later");
+        say(&second, "somebody else");
+        first.0.release_name(name.as_str()).unwrap();
+        say(&first, "not any more");
+        take(&second);
+        say(&second, "started again");
+        assert!(bus.has("org.freedesktop.DBus"));
+        bus.read().unwrap();
+        for a in all {
+            assert_eq!(*a.lock().unwrap(), ["started later", "started again"]);
+        }
     }
 
     #[test]

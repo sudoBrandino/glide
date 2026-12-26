@@ -91,6 +91,8 @@ public final class ViewerFiles: @unchecked Sendable {
     private var caps: UInt32?
     /// Files copied here. nil while the other computer can't paste them.
     private var copied: FileClipHost?
+    /// The clips whose list was asked for, until `beforeListing` has looked.
+    private var looking: Set<UInt32> = []
 
     /// `send(message, onSent)`: `onSent` (chunks) runs once the bytes left the send queue.
     /// `canSendBulk`: whether another chunk would hold up nothing else. Called on the transfer queue.
@@ -201,18 +203,36 @@ public final class ViewerFiles: @unchecked Sendable {
     }
 
     /// The connection is over. What was sent and received until now is still reported. `lost`: transfers go
-    /// on when it is back, if the other computer can. Else they end, also those that waited already.
-    public func stop(lost: Bool = false) {
-        engine.stop(lost: lost) { withExtendedLifetime(self) {} }
-        pasting?.stop { withExtendedLifetime(self) {} }
-        if lost { paste?.lost() } else { paste?.disconnected() }
+    /// on when it is back, if the other computer can. Else they end, also those that waited already. `done`: no half
+    /// file is left then, unless it waits for the connection, and everything was reported.
+    public func stop(lost: Bool = false, _ done: (() -> Void)? = nil) {
+        let told = DispatchGroup()
+        told.enter()
+        engine.stop(lost: lost) { told.leave() }
+        if let c = pasting {
+            told.enter()
+            c.stop { told.leave() }
+        }
+        if let paste {
+            if lost { paste.lost() } else { paste.disconnected() }
+            told.enter()
+            paste.flush { told.leave() }
+        }
+        told.notify(queue: engine.queue) { withExtendedLifetime(self) { done?() } }
     }
 
     public func handle(_ m: FileMessage) {
         if let paste, paste.wants(m) { return paste.handle(m) }
         if FileClipHost.wants(m, from: .host) {
             guard let c = pasting else { return }
-            if case .clipList = m { return beforeListing { c.handle(m) } }
+            if case let .clipList(clip) = m {
+                // One answer for all who ask meanwhile (§6.7). Twice as many clips as are remembered.
+                guard lock.withLock({ looking.count < 2 * FileClipHost.clipsKept && looking.insert(clip).inserted }) else { return }
+                return beforeListing { [self] in
+                    lock.withLock { _ = looking.remove(clip) }
+                    c.handle(m)
+                }
+            }
             return c.handle(m)
         }
         switch m {

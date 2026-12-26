@@ -121,14 +121,15 @@ impl<D: PointerDevice> Contacts<D> {
 
     /// Cancels what is on this display: it isn't sent any more, or another one takes its place.
     pub fn leave(&mut self, on: u8) -> Result<(), String> {
-        self.cancel(|f| f.on == on)?;
-        if self.pen.as_ref().is_some_and(|p| p.on == on) { self.lift() } else { Ok(()) }
+        let fingers = self.cancel(|f| f.on == on);
+        // Also after an error: the pen is a device of its own.
+        fingers.and(if self.pen.as_ref().is_some_and(|p| p.on == on) { self.lift() } else { Ok(()) })
     }
 
     /// Cancels everything.
     pub fn release_all(&mut self) -> Result<(), String> {
-        self.cancel(|_| true)?;
-        self.lift()
+        let fingers = self.cancel(|_| true);
+        fingers.and(self.lift())
     }
 
     fn cancel(&mut self, which: impl Fn(&Finger) -> bool) -> Result<(), String> {
@@ -142,10 +143,8 @@ impl<D: PointerDevice> Contacts<D> {
     pub fn expire(&mut self, now: Instant) -> Result<bool, String> {
         let old = |t: Instant| now.saturating_duration_since(t) >= EXPIRE_AFTER;
         let before = (self.fingers.len(), self.pen.is_some());
-        self.cancel(|f| old(f.heard))?;
-        if self.pen.as_ref().is_some_and(|p| old(p.heard)) {
-            self.lift()?;
-        }
+        let fingers = self.cancel(|f| old(f.heard));
+        fingers.and(if self.pen.as_ref().is_some_and(|p| old(p.heard)) { self.lift() } else { Ok(()) })?;
         Ok(before != (self.fingers.len(), self.pen.is_some()))
     }
 
@@ -338,5 +337,25 @@ mod tests {
         t.device.broken = false;
         t.touch(0, &[c(1, Moved, 0.6)], now).unwrap();
         assert_eq!(frames(&mut t).len(), 1, "it has to come down again");
+    }
+
+    #[test]
+    fn the_pen_is_lifted_although_the_fingers_fail() {
+        type End = fn(&mut Contacts<Fake>, Instant) -> Result<(), String>;
+        let start = Instant::now();
+        let ends: [End; 3] = [|t, _| t.release_all(), |t, _| t.leave(1), |t, now| t.expire(now).map(drop)];
+        for end in ends {
+            let mut t = Contacts::new(Fake::default());
+            t.touch(1, &[c(1, Down, 0.5)], start).unwrap();
+            t.pen(1, &PenState { flags: PEN_TOUCHES, ..PenState::GONE }, start).unwrap();
+            t.device.broken = true;
+            assert!(end(&mut t, start + EXPIRE_AFTER).is_err(), "the error is told");
+            assert!(!t.any() && !t.device.pen.last().unwrap().in_range());
+            // Nothing is left that would be said again.
+            t.device.broken = false;
+            let said = t.device.pen.len();
+            t.refresh().unwrap();
+            assert_eq!(t.device.pen.len(), said);
+        }
     }
 }

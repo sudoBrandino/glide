@@ -30,7 +30,9 @@ public final class SessionControls {
     public var takesText = false
     public var remap = true
     /// Whether the picture is on another screen: then this one is only a trackpad, without zoom.
-    public var isRemote = false { didSet { touch.zoomed = !isRemote && viewport.overflows } }
+    public var isRemote = false { didSet { if isRemote != oldValue { modeChanged() } } }
+    /// What the user chose. `mode` is what counts now.
+    private var chosen: TouchMode
 
     public var send: (LinkInput) -> Void = { _ in }
     /// The picture has to be drawn at another place, or the pointer.
@@ -77,14 +79,20 @@ public final class SessionControls {
     /// This device has moved the pointer.
     private var hasPointed = false
 
-    public init(mode: TouchMode) { touch = TouchEngine(mode: mode) }
+    public init(mode: TouchMode) { (chosen, touch) = (mode, TouchEngine(mode: mode)) }
 
     public var mode: TouchMode { touch.mode }
     public func setMode(_ m: TouchMode) {
+        chosen = m
+        modeChanged()
+    }
+    private func modeChanged() {
+        rolling = nil
         perform(touch.cancel())
         stay()
-        touch.mode = m
-        pointerIsUnderFinger = m == .direct
+        touch.mode = isRemote ? .trackpad : chosen
+        touch.zoomed = !isRemote && viewport.overflows
+        pointerIsUnderFinger = mode == .direct
         isAiming = false
         onLayout()
     }
@@ -126,7 +134,11 @@ public final class SessionControls {
 
     // MARK: Touches
 
-    public func began(_ t: [TouchEngine.Touch], _ now: TimeInterval) { perform(touch.began(t, now)); aim(now) }
+    public func began(_ t: [TouchEngine.Touch], _ now: TimeInterval) {
+        // On a trackpad the Pencil is a finger: there is nothing under it to draw on.
+        perform(touch.began(isRemote ? t.map { .init(id: $0.id, point: $0.point) } : t, now))
+        aim(now)
+    }
     public func moved(_ t: [TouchEngine.Touch], _ now: TimeInterval) {
         let was = touch.isPinching, actions = touch.moved(t, now)
         if touch.isPinching, !was { pinchBegan() }
@@ -275,9 +287,12 @@ public final class SessionControls {
     // MARK: A mouse or trackpad on the iPad, and a hovering Pencil
 
     public func hover(_ p: CGPoint) {
-        guard !isRemote else { return }
         pointerIsUnderFinger = false
-        point(to: viewport.normalized(p))
+        guard isRemote else { return point(to: viewport.normalized(p)) }
+        // This screen stands for the whole monitor, so the mouse reaches every corner there.
+        let b = viewport.bounds
+        guard b.width > 0, b.height > 0 else { return }
+        point(to: CGPoint(x: (p.x - b.minX) / b.width, y: (p.y - b.minY) / b.height))
     }
 
     /// `mask`: `UIEvent.buttonMask`, 0 when all are up.

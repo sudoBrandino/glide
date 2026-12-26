@@ -11,10 +11,10 @@ final class SessionController: UIViewController {
     private lazy var surface = SurfaceView(model)
     private lazy var top = UIHostingController(rootView: SessionOverlay(model: model))
     private lazy var holder = OverlayHolder(top.view) { [weak self] in self?.model.touchable ?? [] }
-    private let cover = UIHostingController(rootView: Cover())
     private var changes: Set<AnyCancellable> = []
     private var background = UIBackgroundTaskIdentifier.invalid
     private var mouse: GCMouse?
+    private var refusal: DispatchWorkItem?
 
     init(_ model: SessionModel) {
         self.model = model
@@ -60,7 +60,7 @@ final class SessionController: UIViewController {
 
         model.$showsKeyboard.removeDuplicates().sink { [weak self] on in self?.surface.showKeyboard(on) }.store(in: &changes)
         model.$state.map(\.asksForPassword).removeDuplicates().sink { [weak self] on in self?.surface.typesSecret = on }.store(in: &changes)
-        model.$isCaptured.removeDuplicates().sink { [weak self] _ in DispatchQueue.main.async { self?.setNeedsUpdateOfPrefersPointerLocked() } }.store(in: &changes)
+        model.$isCaptured.removeDuplicates().sink { [weak self] on in DispatchQueue.main.async { self?.captureChanged(on) } }.store(in: &changes)
         model.$showsBar.removeDuplicates().sink { [weak self] _ in DispatchQueue.main.async { self?.barChanged() } }.store(in: &changes)
         model.$showsHelp.removeDuplicates().sink { [weak self] on in
             // The sheet gets the keys, then the picture again.
@@ -135,9 +135,6 @@ final class SessionController: UIViewController {
 
     @objc private func leaves(_ n: Notification) {
         guard isMine(n) else { return }
-        // iOS photographs the app now, for the app switcher.
-        cover.view.frame = view.bounds
-        view.addSubview(cover.view)
         model.isCaptured = false
         if background == .invalid {
             background = UIApplication.shared.beginBackgroundTask(withName: "session") { [weak self] in
@@ -157,7 +154,6 @@ final class SessionController: UIViewController {
 
     @objc private func activated(_ n: Notification) {
         guard isMine(n) else { return }
-        cover.view.removeFromSuperview()
         surface.takeKeys()
     }
 
@@ -177,9 +173,24 @@ final class SessionController: UIViewController {
 
     // MARK: The mouse belongs to the other computer
 
+    /// iPadOS gives the mouse away only to an app that fills the screen, and doesn't say no.
+    private func captureChanged(_ on: Bool) {
+        setNeedsUpdateOfPrefersPointerLocked()
+        refusal?.cancel()
+        guard on else { return }
+        let w = DispatchWorkItem { [weak self] in
+            guard let self, self.model.isCaptured, !self.isLocked else { return }
+            self.model.isCaptured = false
+            self.model.say("Make Glide fill the screen to capture the pointer.")
+        }
+        refusal = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7, execute: w)
+    }
+
+    private var isLocked: Bool { view.window?.windowScene?.pointerLockState?.isLocked ?? false }
+
     @objc private func lockChanged(_ n: Notification) {
-        let locked = view.window?.windowScene?.pointerLockState?.isLocked ?? false
-        if locked { captureMouse() } else {
+        if isLocked { captureMouse() } else {
             releaseMouse()
             if model.isCaptured { model.isCaptured = false }
         }
@@ -231,14 +242,4 @@ private final class OverlayHolder: UIView {
     required init?(coder: NSCoder) { nil }
 
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool { areas().contains { $0.contains(point) } }
-}
-
-/// What the app switcher shows instead of the other computer's screen.
-private struct Cover: View {
-    var body: some View {
-        ZStack {
-            Theme.page.ignoresSafeArea()
-            Ribbons().aspectRatio(ScreenRows.unseen, contentMode: .fit)
-        }
-    }
 }

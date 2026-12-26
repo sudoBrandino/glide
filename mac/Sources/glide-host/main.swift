@@ -252,9 +252,11 @@ if let v = takeValue("--login-item") {  // the setup window's Start at Login, fo
         default: usage()
         }
         // Line 1 as before (install.sh of earlier releases matches it whole); line 2 is the app's
-        // own registration whatever else starts the host (install.sh, the .pkg).
+        // own registration whatever else starts the host (install.sh, the .pkg), line 3 only what 1.0
+        // and later registered (its own label).
         print("login-item=\(Instance.loginItem)")
         print("app-login-item=\(Instance.appLoginItemStatus)")
+        print("own-login-item=\(Instance.ownLoginItemStatus)")
         exit(0)
     } catch { print("error: \(error.localizedDescription)"); exit(1) }
 }
@@ -489,8 +491,8 @@ if GlideAppBundle.command(argv0: CommandLine.arguments[0]) == .viewer {
 
 if viewerOnly {
     // Never the host: its exit must not unlink the running Glide's control socket, restore
-    // displays or release input it never touched, or end managed sessions.
-    HostShutdown.steps = .init(armBackstop: HostShutdown.real.armBackstop, unlinkSocket: {}, restoreDisplays: { _ in }, endManaged: {})
+    // displays or release input it never touched, or end the sessions of that Glide.
+    HostShutdown.steps = HostShutdown.viewerOnly
 }
 
 if !viewerOnly, AppUpdates.mustWait {

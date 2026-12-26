@@ -226,7 +226,10 @@ final class UpdateHelper: UpdateHands {
         guard UpdateSignature.version(of: new) == list.version else { throw UpdateFolder.Problem("the new app isn’t Glide \(list.version)") }
     }
 
-    private var job: String { "gui/\(getuid())/\(Instance.bundleID)" }
+    /// launchd would start Glide again.
+    private func stopJobs() {
+        for label in Instance.jobLabels where Instance.isLoaded(label) { Instance.run("/bin/launchctl", ["bootout", "gui/\(getuid())/\(label)"]) }
+    }
     private var isPidGone: Bool { pid == 0 || kill(pid, 0) != 0 }
 
     /// One question to the running Glide. One that hangs is asked no longer than this.
@@ -239,8 +242,7 @@ final class UpdateHelper: UpdateHands {
     }
 
     func quit() -> Bool {
-        // launchd would start it again.
-        if Instance.isLoaded(Instance.bundleID) { Instance.run("/bin/launchctl", ["bootout", job]) }
+        stopJobs()
         _ = ask("quit")
         let end = Date().addingTimeInterval(30)
         while Date() < end {
@@ -251,7 +253,7 @@ final class UpdateHelper: UpdateHands {
     }
 
     func end() {
-        if Instance.isLoaded(Instance.bundleID) { Instance.run("/bin/launchctl", ["bootout", job]) }
+        stopJobs()
         _ = ask("quit")
         for (signal, seconds) in [(nil, 8.0), (SIGTERM, 5.0), (SIGKILL, 5.0)] as [(Int32?, Double)] {
             if let signal { Self.running(program).forEach { kill($0, signal) } }

@@ -96,6 +96,15 @@ final class SoundPlayer: @unchecked Sendable {
         if needed { queue.async { self.apply() } }
     }
 
+    /// iOS stopped the output, for a call or an alarm: opens it anew (`LinkSound`).
+    func restart() {
+        state.withLock { changing = true }
+        queue.async {
+            self.close()
+            self.apply()
+        }
+    }
+
     /// The connection is over. Must be called: until then the output may call into this object.
     func end() {
         queue.async {

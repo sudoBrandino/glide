@@ -54,4 +54,19 @@ mod tests {
         }
         assert!((0..48).all(|n| answer(&question(28)[..n], v4).is_none()));
     }
+    /// Everybody can send this, from any address they like.
+    #[test]
+    fn fuzz_questions() {
+        let mut rng = crate::fuzz::Rng::new(2);
+        for _ in 0..crate::fuzz::rounds() {
+            let extra = 4 * rng.below(8);
+            let b = rng.mutate(&question(extra));
+            let from: SocketAddr = [([192, 0, 2, 1], 1).into(), ([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1], 65535).into(), ([0, 0, 0, 0, 0, 0xffff, 1, 2], 0).into()][rng.below(3)];
+            crate::fuzz::guard(&b, || {
+                if let Some(a) = answer(&b, from) {
+                    assert!(a.len() <= b.len() && a[4..20] == b[4..20]);
+                }
+            });
+        }
+    }
 }

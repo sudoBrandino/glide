@@ -167,6 +167,8 @@ impl InputGate {
     /// What to send of `m`, if anything.
     pub fn filter(&mut self, m: ClientMsg) -> Option<ClientMsg> {
         match m {
+            // About another display: the same. Fingers have their numbers for all windows together.
+            ClientMsg::OnStream(stream, m) => self.filter(*m).map(|m| m.on(stream)),
             ClientMsg::Touch(mut contacts) => {
                 contacts.retain(|c| match c.phase {
                     Phase::Down => {
@@ -351,10 +353,11 @@ mod tests {
     #[test]
     fn a_finger_and_a_pen_from_before_do_nothing_until_they_come_again() {
         use crate::pointer::{Contact, PenState, PEN_IN_RANGE, PEN_TOUCHES};
-        let touch = |list: &[(u8, Phase)]| ClientMsg::Touch(list.iter().map(|&(id, phase)| Contact { id, phase, x: 0.5, y: 0.5, pressure: 0 }).collect());
-        let pen = |flags| ClientMsg::Pen(PenState { flags, ..PenState::GONE });
-        let (draws, hovers) = (pen(PEN_IN_RANGE | PEN_TOUCHES), pen(PEN_IN_RANGE));
-        for close in [true, false] {
+        // On the main display and on another one.
+        for (close, on) in [(true, 0), (false, 0), (true, 2), (false, 2)] {
+            let touch = |list: &[(u8, Phase)]| ClientMsg::Touch(list.iter().map(|&(id, phase)| Contact { id, phase, x: 0.5, y: 0.5, pressure: 0 }).collect()).on(on);
+            let pen = |flags| ClientMsg::Pen(PenState { flags, ..PenState::GONE }).on(on);
+            let (draws, hovers) = (pen(PEN_IN_RANGE | PEN_TOUCHES), pen(PEN_IN_RANGE));
             let mut g = InputGate::default();
             assert!(g.filter(touch(&[(1, Phase::Down)])).is_some() && g.filter(draws.clone()).is_some());
             if close {
@@ -373,6 +376,25 @@ mod tests {
             assert_eq!(g.filter(draws.clone()), None);
             assert!(g.filter(hovers.clone()).is_some() && g.filter(draws.clone()).is_some());
         }
+    }
+
+    #[test]
+    fn other_displays_follow_the_same_rules() {
+        use crate::pointer::{Contact, PenState, PEN_IN_RANGE};
+        let finger = |id, phase| ClientMsg::Touch(vec![Contact { id, phase, x: 0.5, y: 0.5, pressure: 0 }]);
+        let mut g = InputGate::default();
+        assert!(g.filter(finger(1, Phase::Down)).is_some() && g.filter(finger(2, Phase::Down).on(3)).is_some());
+        g.set_open(false);
+        for m in [finger(2, Phase::Moved), finger(4, Phase::Down), ClientMsg::Pen(PenState { flags: PEN_IN_RANGE, ..PenState::GONE }), ClientMsg::MouseMove { x: 0.5, y: 0.5 }] {
+            assert_eq!(g.filter(m.on(3)), None);
+        }
+        // What isn't input goes on, still about its display.
+        for m in [ClientMsg::RequestKeyframe.on(3), ClientMsg::ViewSize { view_w: 1, view_h: 1 }.on(3)] {
+            assert_eq!(g.filter(m.clone()), Some(m));
+        }
+        g.set_open(true);
+        assert_eq!((g.filter(finger(1, Phase::Moved)), g.filter(finger(2, Phase::Moved).on(3))), (None, None));
+        assert_eq!(g.filter(finger(2, Phase::Down).on(3)), Some(finger(2, Phase::Down).on(3)));
     }
 
     #[test]

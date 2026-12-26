@@ -206,7 +206,7 @@ final class ViewerSession: NSObject, KeySink {
     private var filesOn: Bool
     /// Files copied on the other computer, for programs here to paste (§6.7). For all connections of this window.
     private lazy var pasteHere: PasteHere = {
-        let p = PasteHere(.viewer, limits: HostFileConfig(HostConfig.load().files).limits) { [weak self] e in DispatchQueue.main.async { self?.pasted(e) } }
+        let p = PasteHere(.viewer, limits: HostFileConfig(HostConfig.load().files).limits) { [weak self] e in MainWork.shared.add { self?.pasted(e) } }
         p.paste.turn(on: clip.on)
         return p
     }()
@@ -2706,10 +2706,10 @@ final class ViewerSession: NSObject, KeySink {
         runMenu(at: at, in: video, of: w)
     }
 
-    /// Glide quits: no half file stays.
-    func endFiles() {
+    /// Glide quits: no half file stays. `done` once that is so and the audit was told what was sent.
+    func endFiles(_ done: @escaping () -> Void) {
         PromisedDrop.cancel(self)
-        files?.stop()
+        if let files { files.stop(done) } else { done() }
         keptFiles.forget()
         pasteHere.end()
     }

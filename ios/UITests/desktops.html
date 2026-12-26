@@ -1,0 +1,96 @@
+<!doctype html><meta charset=utf-8>
+<!-- The drawn desktops of the walk's mock hosts: desktops.html#mac, #windows, #linux. Everything on them is made up.
+     To make the .h265 files again: take a picture of each at 1280x800 with a device scale of 2, then
+     ffmpeg -loop 1 -i mac.png -t 2 -r 30 -vf scale=out_color_matrix=bt709:out_range=tv,format=yuv420p -c:v libx265 -preset medium -crf 20 \
+       -x265-params keyint=60:min-keyint=60:bframes=0:repeat-headers=1:colorprim=bt709:transfer=bt709:colormatrix=bt709 desktop.h265
+     An upright iPhone shows 412 of the 1280 points at first, from 434 on, and further to the left after the walk's drag. -->
+<style>
+@font-face{font-family:Inter;src:url(../../brand/fonts/Inter-400.ttf);font-weight:400}
+@font-face{font-family:Inter;src:url(../../brand/fonts/Inter-500.ttf);font-weight:500}
+@font-face{font-family:Inter;src:url(../../brand/fonts/Inter-600.ttf);font-weight:600 700}
+@font-face{font-family:JB;src:url(../../brand/fonts/JetBrainsMono-400.ttf)}
+*{box-sizing:border-box;margin:0}body{width:1280px;height:800px;overflow:hidden;font:14px/1.4 Inter}
+section{position:absolute;inset:0;overflow:hidden;display:none}section:target{display:block}
+.w{position:absolute;overflow:hidden}h2{font-size:22px;font-weight:600;letter-spacing:-.02em}
+#mac .bar{position:absolute;inset:0 0 auto;height:26px;color:#fff;font-size:13px;font-weight:500;display:flex;gap:18px;align-items:center;padding:0 14px;background:#0002}
+#mac .w{border-radius:12px;box-shadow:0 18px 50px #0007,0 0 0 .5px #0006}
+.tl{display:flex;gap:8px}.tl i{width:12px;height:12px;border-radius:50%;background:#ff5f57}.tl i:nth-child(2){background:#febc2e}.tl i:nth-child(3){background:#28c840}
+.dock{position:absolute;bottom:10px;left:50%;transform:translateX(-50%);display:flex;gap:10px;padding:8px;border-radius:20px;background:#fff3;box-shadow:inset 0 0 0 .5px #fff5}
+.dock b{width:46px;height:46px;border-radius:11px}
+#windows{background:linear-gradient(160deg,#dcecf8,#9cc6e6 55%,#4f8fc4)}
+#windows .w{background:#fff;color:#1c2733;border-radius:8px;box-shadow:0 14px 44px #12324f55,0 0 0 1px #12324f22}
+td{padding:0 10px;height:33px;border-bottom:1px solid #e4eaf0;font-size:14.5px}td+td{text-align:right;font-variant-numeric:tabular-nums}
+#linux{background:#24322c;color:#c8c3b5;font:14px/1.6 JB}
+#linux .w{background:#1b1f1d;border:2px solid #39413c;padding:14px 16px;white-space:pre}
+</style>
+<section id=mac></section><section id=windows></section><section id=linux></section>
+<script>
+const $ = id => document.getElementById(id)
+let seed = 7; const R = () => (seed = (seed * 16807) % 2147483647) / 2147483647
+function ridge(w, h, y, amp, color) {
+  const n = [0, 1, 2, 3, 4, 5].map(o => [R() * 9, amp / 1.9 ** o, 2 ** o * 1.3]); let p = ''
+  for (let x = 0; x <= w; x += 6) { let v = y; for (const [a, b, c] of n) v += Math.sin(a + x / w * c * 6.28) * b * .6 - Math.abs(Math.sin(a * 2 + x / w * c * 4)) * b * .5; p += ` ${x},${v.toFixed(1)}` }
+  return `<polygon points="0,${h}${p} ${w},${h}" fill="${color}"/>`
+}
+/* A Mac: a garden plan and a note. */
+const beds = [[0, 0, 158, 92, '#7fa05b', 'Beans'], [0, 108, 158, 92, '#a8b84f', 'Lettuce'], [174, 0, 72, 200, '#c8553d', 'Tomato'], [258, 0, 72, 200, '#e2a33b', 'Squash'], [0, 268, 116, 172, '#5d8a6b', 'Kale'], [132, 312, 198, 128, '#8a6ea8', 'Lavender']]
+$('mac').innerHTML = `<svg width=1280 height=800 style="position:absolute"><defs><linearGradient id=s x1=0 y1=0 x2=0 y2=1><stop offset=0 stop-color="#27425e"/><stop offset=.45 stop-color="#c08a78"/><stop offset=.62 stop-color="#f0c08e"/></linearGradient></defs><rect width=1280 height=800 fill="url(#s)"/>
+${ridge(1280, 800, 470, 70, '#a5746f')}${ridge(1280, 800, 540, 70, '#7a5664')}${ridge(1280, 800, 620, 60, '#4b3d55')}${ridge(1280, 800, 700, 50, '#272a42')}</svg>
+<div class=bar><b style="font-weight:600">Garden</b><span>File</span><span>Edit</span><span>Bed</span><span>View</span><span>Window</span><span>Help</span><span style="margin-left:auto">Fri 25 Dec&ensp;09:41</span></div>
+<div class=w style="left:86px;top:62px;width:540px;height:610px;background:#fbfaf6;color:#26302a;display:flex">
+ <div style="width:164px;background:#eceae2;padding:16px 12px"><div class=tl style="margin:0 0 22px 4px"><i></i><i></i><i></i></div>
+ ${['Plan', 'Beds', 'Seeds', 'Harvest', 'Weather'].map((t, i) => `<div style="padding:7px 10px;border-radius:7px;${i ? '' : 'background:#4c7a53;color:#fff;font-weight:600'}">${t}</div>`).join('')}</div>
+ <div style="flex:1;padding:20px 23px"><h2>Spring 2027</h2><div style="color:#6b7268;margin-bottom:18px">6 beds, one path, one tree</div>
+ <svg width=330 height=450 style="overflow:visible"><rect x=-10 y=-10 width=350 height=460 rx=10 fill="#dfe6cf"/><path d="M-10 236 C70 220 170 270 340 238 V270 C200 302 90 254 -10 268Z" fill="#cdb893"/>
+ ${beds.map(([x, y, w, h, c, n]) => { let s = `<rect x=${x} y=${y} width=${w} height=${h} rx=6 fill="#6b4f3a"/>`; const a = Math.round(w / 37), b = Math.round((h - 20) / 36)
+   for (let i = 0; i < a; i++) for (let j = 0; j < b; j++) { const X = x + (i + .5) * w / a, Y = y + 2 + (j + .5) * (h - 24) / b, r = 11 + R() * 4; s += `<circle cx=${X} cy=${Y} r=${r} fill="${c}"/><circle cx=${X - 3} cy=${Y - 3} r=${r * .45} fill="#fff" opacity=.22 />` }
+   return s + `<rect x=${x + 5} y=${y + h - 24} width=${n.length * 7.7 + 12} height=19 rx=4 fill="#fbfaf6"/><text x=${x + 11} y=${y + h - 10} font-size=13 font-weight=600 fill="#26302a">${n}</text>` }).join('')}
+ <circle cx=300 cy=262 r=30 fill="#4e6b45"/><circle cx=290 cy=253 r=17 fill="#5f8053"/></svg></div></div>
+<div class=w style="left:700px;top:126px;width:470px;height:470px;background:#fff;color:#1d1d1f;padding:16px 30px"><div class=tl style="margin:0 0 24px -12px"><i></i><i></i><i></i></div><h2 style="font-size:26px;margin-bottom:14px">Before the frost ends</h2><div style="font-size:18px;line-height:1.5;color:#333">Start the tomatoes inside in the first week of March. The south window has room for two trays.<br><br>Order seeds: beans, kale, two kinds of squash.<br><br>The fence behind bed three needs a new post. Ask next door about the saw.</div></div>
+<div class=dock>${['#3478f6', '#f5f5f7', '#4c7a53', '#f7ce45', '#eb4d3d', '#8e8e93', '#1c1c1e', '#5e5ce6'].map(c => `<b style="background:linear-gradient(#fff3,#0002),${c}"></b>`).join('')}</div>`
+/* A Windows PC: what a new shop costs. */
+const rows = [['Chairs, oak', 12, 1776], ['Tables', 4, 1680], ['Lamps', 16, 632], ['Rugs', 3, 567], ['Shelves', 6, 534], ['Curtains', 8, 512], ['Paint, white', 9, 296], ['Plants', 14, 252], ['Mirrors', 2, 230], ['Delivery', 1, 210], ['Handles', 40, 168], ['Coat hooks', 24, 154]]
+const money = n => n.toLocaleString('en-US')
+$('windows').innerHTML = `<div class=w style="left:70px;top:44px;width:1140px;height:664px"><div style="height:42px;background:#1f6fb5;color:#fff;display:flex;align-items:center;padding:0 18px;font-weight:600">Shop opening<svg width=110 height=12 style="margin-left:auto" stroke="#fff" stroke-width=1.4 fill=none><path d="M4 6H15M50 1h10v10h-10zM95 1l10 10M105 1l-10 10"/></svg></div>
+<div style="position:absolute;left:26px;top:66px;width:310px"><h2 style="margin-bottom:20px">Where it goes</h2>${rows.slice(0, 8).map(([n, , t], i) => `<div style="margin-bottom:17px">${n}<div style="height:18px;margin-top:4px;border-radius:3px;width:${t / 1776 * 290}px;background:${i < 2 ? '#1f6fb5' : '#9fc4e3'}"></div></div>`).join('')}</div>
+<div style="position:absolute;left:372px;top:66px;width:396px"><h2 style="margin:0 10px 12px">Furniture and paint</h2><table style="border-collapse:collapse;width:100%"><tr style="font-weight:600;background:#e9f2fa"><td>Item<td>Count<td>Total</tr>${rows.map(([n, c, t]) => `<tr><td>${n}<td>${c}<td>${money(t)}</tr>`).join('')}<tr style="font-weight:600"><td>Sum<td><td>${money(rows.reduce((s, r) => s + r[2], 0))}</tr></table></div>
+<div style="position:absolute;left:804px;top:66px;width:310px"><h2 style="margin-bottom:16px">Before we open</h2>${['Paint the back room', 'Collect the lamps', 'Hang the sign', 'Ask Kim about the plants', 'Print the price list', 'Test the card reader', 'Order the flowers'].map((t, i) => `<div style="display:flex;gap:12px;align-items:center;padding:10px 0;font-size:16px;${i < 3 ? 'color:#6b7a88' : ''}"><svg width=20 height=20><rect x=1 y=1 width=18 height=18 rx=4 fill="${i < 3 ? '#1f6fb5' : '#fff'}" stroke="${i < 3 ? '#1f6fb5' : '#8a9aa9'}" stroke-width=1.5 />${i < 3 ? '<path d="M5 10l3.5 3.5L15 7" stroke="#fff" stroke-width=2 fill=none />' : ''}</svg>${t}</div>`).join('')}</div></div>
+<div style="position:absolute;inset:auto 0 0;height:50px;background:#eef5fbee;display:flex;justify-content:center;align-items:center;gap:16px">${['#1f6fb5', '#f3b32b', '#2aa198', '#5b6b7a', '#d5533c', '#7a5ac0'].map(c => `<b style="width:27px;height:27px;border-radius:6px;background:${c}"></b>`).join('')}<span style="position:absolute;right:18px;font-size:12px;text-align:right;color:#1c2733">09:41<br>25/12/2026</span></div>`
+/* A Linux computer: tiles, with code. */
+const K = (c, t) => `<span style="color:${c}">${t}</span>`, g = '#9fbf8f', o = '#dba36a', b = '#8fb3c4', d = '#7d857d', p = '#d98a7a'
+const code = `${K(p, 'use')} std::time::Duration;
+
+${K(d, '/// Opens the valve when the soil is dry')}
+${K(d, '/// and no rain is due.')}
+${K(p, 'pub async fn')} ${K(b, 'water')}(bed: &amp;Bed, sky: &amp;Forecast)
+    -> Result&lt;Liters> {
+    ${K(p, 'let')} dry = bed.${K(b, 'moisture')}().${K(p, 'await')}? &lt; bed.thirst;
+    ${K(p, 'if')} !dry || sky.${K(b, 'rain_within')}(${K(o, '6')}.${K(b, 'hours')}()) {
+        ${K(p, 'return')} Ok(Liters::ZERO);
+    }
+    ${K(p, 'let')} need = bed.area * bed.plant.${K(b, 'per_day')}();
+    bed.valve.${K(b, 'open_for')}(need.${K(b, 'secs')}()).${K(p, 'await')}?;
+    log::info!(${K(g, '"{}: {need} given"')}, bed.name);
+    Ok(need)
+}
+
+#[test]
+${K(p, 'fn')} ${K(b, 'rain_saves_water')}() {
+    ${K(p, 'let')} bed = Bed::${K(b, 'dry')}(${K(g, '"By the fence"')});
+    ${K(p, 'let')} sky = Forecast::${K(b, 'rain_in')}(${K(o, '2')}.${K(b, 'hours')}());
+    assert_eq!(${K(b, 'run')}(${K(b, 'water')}(&amp;bed, &amp;sky)), Ok(Liters::ZERO));
+}`.split('\n').map((l, i) => K(d, String(i + 1).padStart(2)) + '  ' + l).join('\n')
+$('linux').innerHTML = `<div style="position:absolute;inset:0 0 auto;height:30px;background:#151917;display:flex;align-items:center;padding:0 18px;gap:18px;font-size:13px"><b style="color:${g}">1</b><span>2</span><span>3</span><span style="margin:auto">Friday 09:41</span><span>82%</span></div>
+<div class=w style="left:14px;top:44px;width:720px;height:742px;border-color:${g};font-size:16px;line-height:1.75">${code}</div>
+<div class=w style="left:748px;top:44px;width:518px;height:360px">${K(g, '~/garden')} main
+$ make test
+
+${['rain_saves_water', 'dry_bed_gets_water', 'valve_closes', 'no_sensor', 'winter'].map(t => `test ${t.padEnd(20)} ${K(g, 'ok')}`).join('\n')}
+
+5 passed
+
+$ <span style="background:#c8c3b5">&nbsp;</span></div>
+<div class=w style="left:748px;top:418px;width:518px;height:368px">${[62, 31, 18, 44, 9, 27, 71, 12].map((v, i) => `cpu${i}  <span style="display:inline-block;width:330px;height:5px;background:#39413c;vertical-align:middle"><span style="display:block;height:5px;width:${v}%;background:${v > 60 ? p : v > 40 ? o : g}"></span></span>  ${String(v).padStart(3)}%`).join('\n')}
+
+mem   <span style="display:inline-block;width:330px;height:5px;background:#39413c;vertical-align:middle"><span style="display:block;height:5px;width:43%;background:${g}"></span></span>  13.8G</div>`
+</script>

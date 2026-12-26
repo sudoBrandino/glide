@@ -17,6 +17,7 @@ use crate::paste::End;
 use crate::protocol::{FileMsg, FILE_CHUNK_MAX, FILE_FETCH_ID_BITS, FILE_SEND_WINDOW};
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -56,9 +57,12 @@ enum Job {
     At { id: u32, status: u8 },
     /// No list of the last connection goes on.
     Forget,
-    Ack { id: u32, bytes: u64 },
+    /// `Inbox::acks` has something.
+    Acks,
     Done { id: u32, files: u32 },
     Cancel { id: u32, reason: u8 },
+    /// The other side sent more than may wait: its fetches end.
+    Overflow,
     /// Clipboard sync went off: every fetch ends and every clip is forgotten.
     Off,
     /// The user cancelled.
@@ -66,6 +70,21 @@ enum Job {
     Stop,
     /// The connection is lost: what goes on is sent there, if it is kept for this long.
     Lost(mpsc::Sender<Rest>, Duration),
+}
+
+/// Most messages of the other side that may wait for the worker, which waits itself while the line is slow. Who pastes
+/// needs a few for each fetch, and only `MAX_FETCHES` run at once.
+const JOBS_MAX: usize = 4096;
+/// Most fetches whose acknowledgement may wait. Only the last one of each counts.
+const ACKS_MAX: usize = 4 * MAX_FETCHES;
+
+/// What the other side sent and the worker hasn't taken yet.
+#[derive(Default)]
+struct Inbox {
+    jobs: AtomicUsize,
+    acks: Mutex<Vec<(u32, u64)>>,
+    /// `Job::Overflow` waits: what comes until then is dropped.
+    overflowed: AtomicBool,
 }
 
 /// What a lost connection leaves for the next one with the same side: the lists that were read. In memory only.
@@ -108,6 +127,7 @@ struct Shared {
     pasting: End,
     send: SendFn,
     jobs: mpsc::Sender<Job>,
+    inbox: Arc<Inbox>,
     clips: Arc<Mutex<Clips>>,
     /// The fetches that run.
     progress: Arc<Mutex<Vec<Progress>>>,
@@ -143,6 +163,7 @@ impl Copied {
         let (jobs, rx) = mpsc::channel();
         let (alive, ended) = mpsc::channel();
         let listing = Arc::<Mutex<HashSet<u32>>>::default();
+        let inbox = Arc::<Inbox>::default();
         let clips = Arc::new(Mutex::new(Clips { last: rest.last, current: None, on: true }));
         let progress = Arc::<Mutex<Vec<Progress>>>::default();
         let mut waiting = rest.lists;
@@ -159,6 +180,7 @@ impl Copied {
             open_at: None,
             notify: Box::new(notify),
             listing: listing.clone(),
+            inbox: inbox.clone(),
             clips: VecDeque::new(),
             waiting,
             fetches: vec![],
@@ -167,7 +189,7 @@ impl Copied {
             let _alive = alive;
             w.run(&rx);
         })?;
-        Ok(Copied(Arc::new(Shared { pasting, send, jobs, clips, progress, listing, ended: Mutex::new(ended) })))
+        Ok(Copied(Arc::new(Shared { pasting, send, jobs, inbox, clips, progress, listing, ended: Mutex::new(ended) })))
     }
 
     /// Is `m` for this module (rather than for `files::Service`)?
@@ -232,21 +254,50 @@ impl Copied {
 
     /// A message from the other side (receive thread; returns quickly).
     pub fn on_message(&self, m: FileMsg) {
-        self.job(match m {
+        let job = match m {
             FileMsg::ClipList { clip } => {
-                if !self.0.listing.lock().unwrap().insert(clip) {
-                    return;
+                let mut l = self.0.listing.lock().unwrap();
+                if !l.contains(&clip) && self.take(Job::List(clip)) {
+                    l.insert(clip);
                 }
-                Job::List(clip)
+                return;
             }
             FileMsg::ClipFetch { id, clip, first, offset } => Job::Fetch { id, clip, first, offset },
             FileMsg::Resume { id, offer, .. } => Job::GoOn { id, list: offer },
             FileMsg::ResumeAt { id, status, .. } => Job::At { id, status },
-            FileMsg::Ack { id, bytes } => Job::Ack { id, bytes },
+            FileMsg::Ack { id, bytes } => {
+                let mut acks = self.0.inbox.acks.lock().unwrap();
+                if let Some(a) = acks.iter_mut().find(|a| a.0 == id) {
+                    a.1 = a.1.max(bytes);
+                } else if acks.len() < ACKS_MAX {
+                    acks.push((id, bytes));
+                    if acks.len() == 1 {
+                        self.job(Job::Acks);
+                    }
+                }
+                return;
+            }
             FileMsg::Done { id, files } => Job::Done { id, files },
             FileMsg::Cancel { id, reason, .. } => Job::Cancel { id, reason },
             _ => return,
-        });
+        };
+        self.take(job);
+    }
+
+    /// A job from the other side. False = too many wait.
+    fn take(&self, j: Job) -> bool {
+        let i = &self.0.inbox;
+        if i.overflowed.load(Ordering::Relaxed) {
+            return false;
+        }
+        if i.jobs.load(Ordering::Relaxed) >= JOBS_MAX {
+            i.overflowed.store(true, Ordering::Relaxed);
+            self.job(Job::Overflow);
+            return false;
+        }
+        i.jobs.fetch_add(1, Ordering::Relaxed);
+        self.job(j);
+        true
     }
 
     /// Nothing goes on that the last connection left.
@@ -324,6 +375,7 @@ struct Worker {
     open_at: Option<Instant>,
     notify: Box<dyn Fn(Event) + Send>,
     listing: Arc<Mutex<HashSet<u32>>>,
+    inbox: Arc<Inbox>,
     clips: VecDeque<Clip>,
     /// Of the last connection, until the other side has said that they go on.
     waiting: Vec<Waiting>,
@@ -461,6 +513,9 @@ impl Worker {
     }
 
     fn handle(&mut self, j: Job) {
+        if matches!(j, Job::List(_) | Job::Fetch { .. } | Job::GoOn { .. } | Job::At { .. } | Job::Done { .. } | Job::Cancel { .. }) {
+            self.inbox.jobs.fetch_sub(1, Ordering::Relaxed);
+        }
         match j {
             Job::Copied(id, paths) => {
                 self.clips.push_back(Clip { id, paths, files: None, told: None });
@@ -482,9 +537,19 @@ impl Worker {
             Job::GoOn { id, list } => self.go_on_as_asked(id, list),
             Job::At { id, status } => self.answered(id, status),
             Job::Forget => self.waiting.clear(),
-            Job::Ack { id, bytes } => {
-                if let Some(f) = self.fetches.iter_mut().find(|f| f.out.id == id) {
-                    f.acked = f.acked.max(bytes.min(f.out.sent));
+            Job::Acks => {
+                for (id, bytes) in std::mem::take(&mut *self.inbox.acks.lock().unwrap()) {
+                    if let Some(f) = self.fetches.iter_mut().find(|f| f.out.id == id) {
+                        f.acked = f.acked.max(bytes.min(f.out.sent));
+                    }
+                }
+            }
+            Job::Overflow => {
+                self.inbox.overflowed.store(false, Ordering::Relaxed);
+                (self.notify)(Event::Info("the other side sent more messages about pastes than may wait".into()));
+                for f in std::mem::take(&mut self.fetches) {
+                    self.refuse(f.out.id, status::PROTOCOL, "flow control ignored");
+                    self.end(f, 0);
                 }
             }
             Job::Done { id, files } => {
@@ -719,7 +784,6 @@ mod tests {
     use super::*;
     use crate::paste::{Paste, PasteError, ThreadWaiter};
     use crate::protocol::FILE_CAPS_CLIP;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::OnceLock;
 
     struct Dir(PathBuf);
@@ -1341,5 +1405,45 @@ mod tests {
         says(&r, status::OK);
         assert_eq!(r.refused(HOST_ID, clip, 0).0, status::NOTHING);
         assert!(r.lost().until().is_none());
+    }
+
+    #[test]
+    fn what_waits_for_the_worker_has_a_limit() {
+        let d = Dir::new("queue-limit");
+        let hold = Arc::new((Mutex::new(true), std::sync::Condvar::new()));
+        let ((tx, msgs), h) = (mpsc::channel(), hold.clone());
+        let send = move |m: &FileMsg, _| {
+            let _ = tx.send(m.clone());
+            drop(h.1.wait_while(h.0.lock().unwrap(), |h| *h).unwrap());
+            Ok(())
+        };
+        let c = Copied::start(End::Viewer, Limits::default(), Arc::new(send), || false, |_| {}).unwrap();
+        c.on_message(FileMsg::ClipList { clip: 99 });
+        let next = || msgs.recv_timeout(Duration::from_secs(10)).expect("a message");
+        assert!(matches!(next(), FileMsg::ClipListing { clip: 99, status: status::NOTHING, .. }));
+        // The line is slow, and the worker waits for it.
+        let id = 0xC000_0001;
+        for i in 0..2 * JOBS_MAX as u32 {
+            c.on_message(FileMsg::Ack { id: id + i, bytes: 1 });
+            c.on_message(FileMsg::ClipFetch { id: id + i, clip: 99, first: 0, offset: 0 });
+        }
+        let inbox = &c.0.inbox;
+        assert_eq!((inbox.jobs.load(Ordering::Relaxed), inbox.acks.lock().unwrap().len()), (JOBS_MAX, ACKS_MAX));
+        *hold.0.lock().unwrap() = false;
+        hold.1.notify_all();
+        for _ in 0..JOBS_MAX {
+            assert!(matches!(next(), FileMsg::Cancel { reason: status::NOTHING, .. }));
+        }
+        while inbox.overflowed.load(Ordering::Relaxed) {
+            std::thread::yield_now();
+        }
+        // Then all is as before.
+        c.announce(vec![d.file("a.txt", b"abc")]);
+        assert!(matches!(next(), FileMsg::Clip { clip: 1, .. }));
+        c.on_message(FileMsg::ClipList { clip: 1 });
+        assert!(matches!(next(), FileMsg::ClipListing { clip: 1, status: status::OK, .. }));
+        c.on_message(FileMsg::ClipFetch { id, clip: 1, first: 0, offset: 0 });
+        assert!(matches!(next(), FileMsg::Chunk { .. }) && matches!(next(), FileMsg::End { .. }));
+        c.stop(Duration::from_secs(10));
     }
 }

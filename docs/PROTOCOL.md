@@ -1804,6 +1804,8 @@ implementations are checked against `docs/file-transfer-vectors.json`, generated
 4. **Flow control.** R sends `FileAck` after writing each chunk (and after each `FileEnd`). S keeps
    at most **1 MiB** of chunk data unacknowledged (`FILE_WINDOW`; Glide's senders use 512 KiB).
    A receiver may cancel (reason 9) if more than 4 MiB of chunks pile up unprocessed.
+   It may count 128 bytes for each message besides its data, if it allows 256 bytes more for each file of
+   the offer: small and empty files are sent without waiting.
 5. After the last file verifies, R sends `FileDone`. S reports success only on `FileDone`.
 6. Either side may send `FileCancel` at any time (user cancel, read/write error, the source file
    changed while it was being read — reason 10). Both then drop the transfer; R deletes the
@@ -3776,9 +3778,9 @@ unlocked.
 - **`PrivacySwitch {0}` shows the desktop** without locking.
 - **A locked computer has no privacy screen:** the lock protects the desktop, and whoever signs in at the computer
   must not find a black screen. The host ends it when the computer gets locked, and doesn't start it while it is.
-- **Glide quitting on the host** locks it, then shows the screen. **If Glide crashes,** the system takes the black
-  away at once, because it belongs to the process. A second process that only waits for this then locks the
-  computer. The desktop can be seen for a moment.
+- **Glide quitting on the host** locks it, then shows the screen. A Mac that goes to sleep does the same first.
+  **If Glide crashes,** the system takes the black away at once, because it belongs to the process. A second process
+  that only waits for this then locks the computer. The desktop can be seen for a moment.
 - **Without that second process, nothing is hidden** (`reason` 6). It first has to say, within 2 seconds, that it watches. If it ends
   while the screens are black, the host starts it again. If that fails, or the new one ends within 10 seconds, the
   host locks the computer and ends the privacy screen.

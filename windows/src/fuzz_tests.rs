@@ -174,10 +174,10 @@ impl Drop for SeedOnPanic {
     }
 }
 
-/// The RNG for one fuzz target (`salt` keeps targets independent), and the guard that reports
+/// The RNG for one fuzz target (`target` keeps them independent), and the guard that reports
 /// the seed if the test fails. Keep the guard alive for the whole test: `let (rng, _seed) = …`.
-fn fuzz_rng(salt: u64) -> (Rng, SeedOnPanic) {
-    (Rng::new(seed() ^ salt), SeedOnPanic)
+pub(crate) fn fuzz_rng(target: u64) -> (Rng, SeedOnPanic) {
+    (Rng::new(seed() ^ target), SeedOnPanic)
 }
 
 pub(crate) fn iters() -> usize {
@@ -185,7 +185,7 @@ pub(crate) fn iters() -> usize {
 }
 
 /// Runs `f`; on a panic, reports the target, seed and input before failing the test.
-fn guard<T>(target: &str, input: &[u8], f: impl FnOnce() -> T) -> T {
+pub(crate) fn guard<T>(target: &str, input: &[u8], f: impl FnOnce() -> T) -> T {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(v) => v,
         Err(e) => {
@@ -197,7 +197,7 @@ fn guard<T>(target: &str, input: &[u8], f: impl FnOnce() -> T) -> T {
     }
 }
 
-fn json(s: &str) -> serde_json::Value {
+pub(crate) fn json(s: &str) -> serde_json::Value {
     serde_json::from_str(s).unwrap()
 }
 
@@ -486,8 +486,11 @@ fn fuzz_formatted_text() {
             assert!(out.len() <= FORMATTED_MAX);
             for tag in out.split('<').skip(1).map(|t| t.split('>').next().unwrap()) {
                 let name = tag.split([' ', '/']).find(|n| !n.is_empty()).unwrap_or_default();
-                assert!(!["script", "img", "style", "svg", "iframe", "object", "link", "meta", "base"].contains(&name) && !tag.contains("url("), "{out}");
-                if let Some((_, to)) = tag.split_once("href=\"") {
+                assert!(!["script", "img", "style", "svg", "iframe", "object", "link", "meta", "base"].contains(&name), "{out}");
+                // In a link's address, "url(" is a part of a name like any other.
+                let link = tag.split_once(" href=\"").and_then(|(before, to)| Some((before, to, to.split_once('"')?.1)));
+                assert!(!link.map_or(tag.contains("url("), |(before, _, after)| before.contains("url(") || after.contains("url(")), "{out}");
+                if let Some((_, to, _)) = link {
                     assert!(["http://", "https://", "mailto:"].iter().any(|p| to.to_ascii_lowercase().starts_with(p)), "{out}");
                 }
             }

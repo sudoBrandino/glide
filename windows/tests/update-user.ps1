@@ -103,7 +103,13 @@ function Wait-Over([string]$Version, [int]$Seconds = 150) {
     Check "the update to $Version is over" (Wait-For { $n = Get-News; $n -and $n.version -eq $Version } $Seconds) (Get-News)
 }
 function Start-Glide([string]$In = $dir) { Start-Process "$In\Glide.exe" -ArgumentList '--background' }
-function Stop-All { @(Get-Helper) + @(Get-Glide) | Stop-Process -Force -ErrorAction SilentlyContinue; [void](Wait-For { -not (Get-Helper) -and -not (Get-Glide) }) }
+# Windows may hold a program's file for a moment after the program has ended.
+function Test-Free([string]$File) { try { if (Test-Path $File) { (New-Object IO.FileStream $File, 'Open', 'ReadWrite', 'None').Dispose() }; $true } catch { $false } }
+function Stop-All {
+    @(Get-Helper) + @(Get-Glide) | Stop-Process -Force -ErrorAction SilentlyContinue
+    [void](Wait-For { -not (Get-Helper) -and -not (Get-Glide) })
+    foreach ($f in "$dir\Glide.exe", "$dir\glide-client.exe", "$dir\.update\run\Glide.exe") { [void](Wait-For { Test-Free $f }) }
+}
 # The computer was switched off and somebody signs in: Windows takes the RunOnce value away and starts
 # it, and then what the Run key has.
 function Restart-Computer-Pretended {

@@ -35,7 +35,7 @@ struct SessionOverlay: View {
         .animation(.easeOut(duration: 0.2), value: model.state.phase)
         .animation(.easeOut(duration: 0.18), value: model.notice)
         .animation(.easeOut(duration: 0.12), value: model.isLeaving)
-        .sheet(isPresented: Binding(get: { model.showsHelp }, set: { if !$0 { model.showsHelp = false } })) { GestureSheet(mode: model.mode) }
+        .sheet(isPresented: Binding(get: { model.showsHelp }, set: { if !$0 { model.showsHelp = false } })) { GestureSheet(mode: model.isOnMonitor ? .trackpad : model.mode) }
     }
 
     @ViewBuilder private var live: some View {

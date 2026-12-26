@@ -17,6 +17,8 @@ pub(crate) use sender::{Event, Sender};
 pub(crate) use transport::{Change, Path};
 
 #[cfg(test)]
+pub(crate) mod fuzz;
+#[cfg(test)]
 mod line_tests;
 #[cfg(test)]
 mod sender_tests;

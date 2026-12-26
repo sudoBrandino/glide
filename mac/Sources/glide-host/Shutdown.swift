@@ -1,4 +1,5 @@
 import Foundation
+import GlideCore
 
 /// The one way out of a running host. Every exit path runs the same steps, once: menu Quit and
 /// Restart, Cmd-Q / logout / shutdown (`applicationShouldTerminate`), SIGTERM / SIGINT / SIGHUP /
@@ -10,16 +11,21 @@ import Foundation
 ///    on itself), so nothing stays pressed on this Mac after the host is gone,
 /// 1. remove the control socket (a new copy can start right away), and take passwords that sessions
 ///    synced off the clipboard,
-/// 2. give the displays back (virtual display removed, monitor modes restored; waits up to 1.5 s
+/// 2. end the file transfers of every session and Files window, in both directions (at most `filesTimeout`; a
+///    folder that arrived only in part is called "(incomplete)"), and delete the half files of those that wait for
+///    their connection, unless in test mode,
+/// 3. give the displays back (virtual display removed, monitor modes restored; waits up to 1.5 s
 ///    for the monitor to settle), unless in test mode,
-/// 3. end managed sessions at the cloud and send queued audit events (at most 2 s), unless in
-///    test mode, and delete the half files of transfers that wait for their viewer.
+/// 4. end managed sessions at the cloud, those this Mac controls included, and send queued audit events
+///    (at most 2 s), unless in test mode.
 /// A wedged step still exits: `backstop` after the first call, `_exit` (launchd's ExitTimeOut,
 /// after which it sends SIGKILL, is 20 s). Callers that refuse to quit while an install is in
 /// progress (menu, Cmd-Q, signals) check `Instance.installing` before calling.
 enum HostShutdown {
     static let backstop: TimeInterval = 10
     static let inputReleaseTimeout: TimeInterval = 0.5
+    static let filesTimeout: TimeInterval = 2
+    static let managedTimeout: TimeInterval = 2
 
     struct Steps {
         var armBackstop: () -> Void
@@ -29,19 +35,44 @@ enum HostShutdown {
         var releaseInput: () -> Void = {}
         var removeSecrets: () -> Void = { ClipboardSync.removeSecrets() }
         var showScreens: () -> Void = {}
+        var endFiles: () -> Void = {}
     }
 
     static let real = Steps(
         armBackstop: { DispatchQueue.global().asyncAfter(deadline: .now() + backstop) { _exit(0) } },
         unlinkSocket: { unlink(PairingController.socketPath); SSHAgentForwarding.shared.shutdown() },
         restoreDisplays: { restoreDisplaysBeforeExit(reason: $0) },
-        endManaged: { ManagedHost.shared.prepareToExit(); SessionFiles.forgetKept() },
+        endManaged: {
+            let start = ProcessInfo.processInfo.systemUptime
+            ManagedHost.shared.prepareToExit(timeout: managedTimeout)
+            endViewing(timeout: managedTimeout - (ProcessInfo.processInfo.systemUptime - start))
+        },
         releaseInput: {
             if !InputInjector.releaseEverywhere(timeout: inputReleaseTimeout) {
                 log("exit: releasing held input timed out after \(inputReleaseTimeout) s")
             }
         },
-        showScreens: { PrivacyHost.shared.finish() })
+        showScreens: { PrivacyHost.shared.finish() },
+        endFiles: { endAllFiles() })
+
+    /// Only for a process that controls other computers and never this one (main.swift).
+    static let viewerOnly = Steps(armBackstop: real.armBackstop, unlinkSocket: {}, restoreDisplays: { _ in },
+                                  endManaged: { endViewing(timeout: managedTimeout) }, endFiles: real.endFiles)
+
+    /// Main thread.
+    private static func endAllFiles() {
+        let all = DispatchGroup(), over = DispatchSemaphore(value: 0)
+        for s in Hosting.shared.server?.sessions.all ?? [] { all.enter(); s.endFiles { all.leave() } }
+        GlideAppDelegate.shared?.endFiles(all)
+        all.notify(queue: .global()) { over.signal() }
+        if !MainWork.shared.wait(for: over, limit: filesTimeout) { log("exit: ending file transfers timed out after \(filesTimeout) s") }
+        SessionFiles.forgetKept()
+    }
+
+    /// The managed sessions in which this Mac controls another computer. Main thread.
+    private static func endViewing(timeout: TimeInterval) {
+        ManagedViewer.shared.prepareToExit(active: GlideAppDelegate.shared?.managedSessions ?? [], timeout: max(0, timeout))
+    }
 
     private static let lock = NSLock()
     private static var stepsValue = real
@@ -73,6 +104,7 @@ enum HostShutdown {
         steps.unlinkSocket()
         steps.removeSecrets()
         guard !testMode else { return }
+        steps.endFiles()
         steps.restoreDisplays(reason)
         steps.endManaged()
     }

@@ -103,7 +103,7 @@ off and deletes all of them at once.
 - **Sound** follows the connection as on the Mac: PCM nearby, Opus on a slow or distant one (§3.2). The app announces
   Opus only if iOS gives it a decoder.
 - **External display:** the picture moves to the monitor, full size, and the device becomes a trackpad
-  and keyboard.
+  and keyboard, whatever the fingers do otherwise. For a mouse the device's screen stands for the whole monitor.
 - **Split View and Stage Manager** work at every size. Several windows can each hold a session.
 
 ## Touch

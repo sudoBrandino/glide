@@ -113,6 +113,7 @@ final class Client: @unchecked Sendable {
         func frame(seq: UInt32, captureUs: UInt64, data: Data) { heard("\(codec) \(data.count)") }
         func setMuted(_ on: Bool) {}
         func update() {}
+        func restart() {}
         func end() {}
     }
 

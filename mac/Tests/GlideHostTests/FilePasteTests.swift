@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 @testable import GlideCore
 import Testing
@@ -222,6 +223,49 @@ import Testing
         #expect(r.asked.now.count == 1, "one paste may ask several times")
         try await FilesGoOnTests.eventually("it is told once") { r.failures.count == 1 }
         #expect(r.paste.listing(gen: c.gen + 1, clip: c.id).failure == .lost)
+    }
+
+    /// Another copy comes with a number that was used before. A fetch names only the number, so the old list is over: its
+    /// fetch ends, with what arrived for it, and nothing of the new files passes for the old ones.
+    @Test(arguments: [FilePaste.End.viewer, .host], [false, true]) func theSameNumberForAnotherList(end: FilePaste.End, pushedOut: Bool) throws {
+        let files = FilesGoOnTests.Box([Data]()), asked = FilesGoOnTests.Box([FileMessage]())
+        let p = FilePaste(end, limits: FileLimits()) { _ in }
+        // Sends everything at once.
+        p.connected { [weak p] m in
+            asked.with { $0.append(m) }
+            let all = files.now
+            switch m {
+            case let .clipList(clip):
+                p?.handle(.clipListing(clip: clip, status: 0, detail: "", totalBytes: UInt64(all.reduce(0) { $0 + $1.count }), files: all.enumerated().map { FileEntry(path: "f\($0)", size: UInt64($1.count), mtimeMs: 1) }))
+            case let .clipFetch(id, _, first, _):
+                for (i, d) in all.enumerated().dropFirst(Int(first)) {
+                    p?.handle(.chunk(id: id, index: UInt32(i), offset: 0, data: d))
+                    p?.handle(.end(id: id, index: UInt32(i), sha256: Data(SHA256.hash(data: d))))
+                }
+            default: break
+            }
+        }
+        p.setCaps(end.capsBit)
+        func copy(_ clip: UInt32, _ d: [Data]) throws -> FilePaste.Listing {
+            files.with { $0 = d }
+            p.handle(.clip(clip: clip, items: UInt32(d.count)))
+            return try p.listing(gen: try #require(p.current).gen, clip: clip).get()
+        }
+        let before = [Self.contents(1, 10), Self.contents(2, 100_000), Self.contents(3, 10)], after = [Self.contents(4, 20), Self.contents(5, 50_000), Self.contents(6, 10)]
+        let old = try copy(7, before)
+        let half = try #require(p.reader(old, item: 1))
+        #expect(try half.read(0).isEmpty)
+        #expect(try Self.all(try #require(p.reader(old, item: 0))) == before[0])
+        #expect(p.busy, "its fetch waits for whoever reads the next file")
+        if pushedOut { for n in 1...4 as ClosedRange<UInt32> { _ = try copy(n, before) } }
+
+        let new = try copy(7, after)
+        #expect(!p.busy)
+        #expect(asked.now.contains { if case .cancel = $0 { true } else { false } })
+        #expect(throws: FilePaste.Failure.failed(FileStatus.sourceChanged, "")) { try half.read(1) }
+        #expect(throws: FilePaste.Failure.failed(FileStatus.sourceChanged, "")) { try p.reader(old, item: 2)?.read(1) }
+        for i in 0..<3 { #expect(try Self.all(try #require(p.reader(new, item: i))) == after[i]) }
+        p.disconnected()
     }
 
     @Test func namesAreSafeAndUnique() throws {

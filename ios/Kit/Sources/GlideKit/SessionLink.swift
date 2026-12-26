@@ -26,6 +26,8 @@ public protocol LinkSound: AnyObject {
     func frame(seq: UInt32, captureUs: UInt64, data: Data)
     func setMuted(_ on: Bool)
     func update()
+    /// iOS took the output away, and gives it back.
+    func restart()
     func end()
 }
 
@@ -321,6 +323,8 @@ public final class SessionLink: @unchecked Sendable {
             self.publish()
         }
     }
+
+    public func restartSound() { queue.async { self.sound?.restart() } }
 
     public func selectDisplay(_ id: UInt32) { queue.async { if self.state.displays != nil { self.write(.selectDisplay(id: id)) } } }
 

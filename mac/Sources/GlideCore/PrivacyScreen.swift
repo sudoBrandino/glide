@@ -46,6 +46,37 @@ public protocol PrivacyWatcher: AnyObject {
     func over()
 }
 
+/// What only the main thread may do, in the order it was asked for. It also gets done while the main thread itself
+/// waits for what comes of it: when Glide quits, or the Mac goes to sleep.
+public final class MainWork: @unchecked Sendable {
+    public static let shared = MainWork()
+    private let lock = NSLock()
+    private var todo: [() -> Void] = []
+
+    public init() {}
+
+    public func add(_ f: @escaping () -> Void) {
+        lock.withLock { todo.append(f) }
+        DispatchQueue.main.async { [self] in doAll() }
+    }
+
+    /// False: `over` didn't come within `limit`. Any thread. What was added before `over` is done then, if this is
+    /// the main thread.
+    public func wait(for over: DispatchSemaphore, limit: TimeInterval) -> Bool {
+        let end = DispatchTime.now() + limit
+        guard Thread.isMainThread else { return over.wait(timeout: end) == .success }
+        while true {
+            let came = over.wait(timeout: min(.now() + 0.01, end)) == .success
+            doAll()
+            if came { return true }
+            if DispatchTime.now() >= end { return false }
+        }
+    }
+
+    private func next() -> (() -> Void)? { lock.withLock { todo.isEmpty ? nil : todo.removeFirst() } }
+    private func doAll() { while let f = next() { f() } }
+}
+
 public struct PrivacyMachine {
     /// How long the screens stay black without a session, waiting for the same viewer.
     public static let grace: TimeInterval = 10

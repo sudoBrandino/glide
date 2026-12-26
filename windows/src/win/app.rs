@@ -3968,7 +3968,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_DPICHANGED => {
             if let Some(r) = (lparam.0 as *const RECT).as_ref() {
-                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right.saturating_sub(r.left), r.bottom.saturating_sub(r.top), SWP_NOZORDER | SWP_NOACTIVATE);
+                let to = views::at_new_scale(hwnd, config::Rect { l: r.left, t: r.top, r: r.right, b: r.bottom });
+                let _ = SetWindowPos(hwnd, None, to.l, to.t, to.w(), to.h(), SWP_NOZORDER | SWP_NOACTIVATE);
             }
             cbar::dpi_changed(hwnd);
             schedule_view_check(hwnd);

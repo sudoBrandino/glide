@@ -50,6 +50,20 @@ import Testing
         #expect(StartAtLogin.summary(systemAgent: nil, scriptAgent: .unknown, own: .off) == "unknown, macOS doesn't say (the install script's LaunchAgent)")
     }
 
+    /// The app's own item had the bundle id as its label up to 0.9. macOS has an entry for each.
+    @Test func theItemOfAnEarlierGlideCounts() {
+        #expect(S.ownLabel(bundleID: "dev.brandino.glide.host") == "dev.brandino.glide.host.login")
+        #expect(S.own(now: .unknown, earlier: .on) == .on)
+        #expect(S.own(now: .off, earlier: .on) == .on)
+        #expect(S.own(now: .on, earlier: .off) == .on)
+        #expect(S.own(now: .off, earlier: .off) == .off)
+        #expect(S.own(now: .unknown, earlier: .unknown) == .unknown)
+        // Turned off in System Settings before the update: Glide doesn't register the new one then.
+        #expect(S.own(now: .unknown, earlier: .turnedOffByUser) == .turnedOffByUser)
+        #expect(S.own(now: .turnedOffByUser, earlier: .on) == .turnedOffByUser)
+        #expect(S.own(now: .on, earlier: .turnedOffByUser) == .on)
+    }
+
     // MARK: After an update
 
     private typealias S = StartAtLogin

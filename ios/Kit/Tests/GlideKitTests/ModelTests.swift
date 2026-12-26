@@ -323,6 +323,48 @@ final class ViewportTests: XCTestCase {
         XCTAssertEqual(seen(), [], "the picture is on a monitor")
     }
 
+    /// The picture is on a monitor: in every mode the fingers do what they do on a trackpad.
+    func testOnAMonitorTheScreenIsATrackpad() {
+        for mode in TouchMode.allCases {
+            let c = SessionControls(mode: mode)
+            var sent: [LinkInput] = []
+            c.setContent(CGSize(width: 1600, height: 1000))
+            c.setBounds(CGRect(x: 0, y: 0, width: 1000, height: 700))
+            c.isRemote = true
+            c.send = { sent.append($0) }
+            func finger(_ kind: TouchEngine.Kind = .finger, hold: Double, to x: CGFloat, at t: TimeInterval) -> [LinkInput] {
+                sent = []
+                c.began([.init(id: 1, point: CGPoint(x: 100, y: 100), kind: kind)], t)
+                c.frame(t + hold)
+                if x != 100 { for i in 1...10 { c.moved([.init(id: 1, point: CGPoint(x: 100 + (x - 100) * CGFloat(i) / 10, y: 100), kind: kind)], t + hold + Double(i) / 60) } }
+                c.ended([1], t + hold + 0.2)
+                c.frame(t + hold + 1)
+                return sent
+            }
+            func moves(_ s: [LinkInput]) -> Int { s.filter { if case .move = $0 { true } else { false } }.count }
+            for kind in [TouchEngine.Kind.finger, .pencil] {
+                let at = c.pointer.position.x
+                let moved = finger(kind, hold: 0, to: 200, at: 10)
+                XCTAssertGreaterThan(c.pointer.position.x, at, "\(mode) \(kind)")
+                XCTAssertEqual(moves(moved), moved.count, "\(mode) \(kind): only moves")
+                // Long after the pointer moved, too.
+                let drag = finger(kind, hold: 0.5, to: 60, at: 20)
+                XCTAssertEqual(drag.filter { $0 == .button(0, down: true) }.count, 1)
+                XCTAssertEqual(drag.last, .button(0, down: false))
+                XCTAssertGreaterThan(moves(drag), 5, "\(mode) \(kind): it drags")
+                let here = c.pointer.position
+                XCTAssertTrue(finger(kind, hold: 0, to: 100, at: 30).contains(.button(0, down: true)))
+                XCTAssertEqual(c.pointer.position, here, "a tap clicks at the pointer")
+            }
+            c.hover(CGPoint(x: 1000, y: 0))
+            XCTAssertEqual(c.pointer.position, CGPoint(x: 1, y: 0), "a mouse reaches the corners")
+            c.setMode(mode)
+            XCTAssertEqual(c.mode, .trackpad)
+            c.isRemote = false
+            XCTAssertEqual(c.mode, mode, "as before the monitor")
+        }
+    }
+
     func testStartsAtTheOtherPointer() {
         let c = SessionControls(mode: .trackpad), screen = CGRect(x: 0, y: 62, width: 402, height: 778)
         c.setContent(CGSize(width: 2560, height: 1600))

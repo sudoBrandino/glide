@@ -1306,7 +1306,7 @@ final class Session: @unchecked Sendable {
             }
             guard !on, let self else { return }
             self.channel.queue.async {
-                guard !self.ended else { return }
+                guard !self.ended, self.mainClosed else { return }  // it may be open again
                 self.video.dropWaiting()  // nothing about this stream comes after "closed"
                 self.send(.stream(.state(stream: 0, open: false, display: 0, reason: StreamMessage.Reason.asked.rawValue)))
                 self.sendDisplayList()

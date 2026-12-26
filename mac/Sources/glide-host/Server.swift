@@ -809,9 +809,14 @@ final class Server: @unchecked Sendable {
         l.cancel()
     }
 
-    /// After a listener failure: listen again in 10 s, if still wanted and nothing listens.
+    /// Listener failures in a row (only touched on `listenerQueue`).
+    private var listenFailures = 0
+
+    /// After a listener failure: listen again, if still wanted and nothing listens. In 1 s for the
+    /// first ten times (the Glide this one takes over from is still quitting), then in 10 s.
     private func retryListening() {
-        DispatchQueue.global().asyncAfter(deadline: .now() + 10) { [weak self] in
+        listenFailures += 1
+        DispatchQueue.global().asyncAfter(deadline: .now() + (listenFailures <= 10 ? 1 : 10)) { [weak self] in
             guard let self else { return }
             self.lock.lock()
             let again = self.wantsListen && self.enabled && self.lanAllowed && self.listener == nil
@@ -876,6 +881,7 @@ final class Server: @unchecked Sendable {
             switch st {
             case .ready:
                 guard isCurrent() else { return }
+                self.listenFailures = 0
                 log("server: listening on \(bindDesc)")
                 HostStatus.shared.update { $0.listenPort = self.settings.port; $0.serverError = nil }
             case .failed(let e):
@@ -884,7 +890,7 @@ final class Server: @unchecked Sendable {
                 HostStatus.shared.update { $0.serverError = "Can't listen on \(bindDesc): \(e)"; $0.listenPort = nil }
                 // Port in use: another host (or app) has it, often an older Glide still quitting
                 // during an update. Glide.app also runs the computer list and viewer sessions, so
-                // it doesn't exit: it tries again every 10 s while hosting is on. A tailscale-only
+                // it doesn't exit: it keeps trying while hosting is on. A tailscale-only
                 // listener is rebuilt by the next Tailscale probe instead.
                 if !bindOnly { self.retryListening() }
             case .cancelled:

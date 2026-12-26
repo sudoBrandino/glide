@@ -143,11 +143,11 @@ final class FilesLink {
         connect()
     }
 
-    /// On purpose: nothing goes on later, and no half file stays.
-    func end() {
+    /// On purpose: nothing goes on later, and no half file stays. `done` once that is so.
+    func end(_ done: (() -> Void)? = nil) {
         cancelAway()
         endRace()
-        drop(lost: false)
+        drop(lost: false, done)
         kept.forget()
         state = .stopped("")
     }
@@ -544,8 +544,8 @@ final class FilesLink {
         state = .stopped(why)
     }
 
-    private func drop(lost: Bool) {
-        files?.stop(lost: lost)
+    private func drop(lost: Bool, _ done: (() -> Void)? = nil) {
+        if let files { files.stop(lost: lost, done) } else { done?() }
         files = nil
         attempt += 1
         timer?.cancel(); timer = nil

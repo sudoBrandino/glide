@@ -1,4 +1,3 @@
-import AVFoundation
 import Combine
 import GlideCore
 import GlideKit
@@ -51,7 +50,8 @@ final class SessionModel: ObservableObject {
     private var noticeEnds: DispatchWorkItem?
     private var sentZoom: CGFloat = 1
     private var zoomLater: DispatchWorkItem?
-    private var playing = false
+    private let id = UUID()
+    private var isOver = false
     private let network: NetworkMonitor
 
     init(_ setup: SessionLink.Setup, store: ComputerStore, kept: UIImage?) {
@@ -100,19 +100,35 @@ final class SessionModel: ObservableObject {
         controls.onHold = { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
     }
 
+    /// A window that iOS closes takes its session with it.
+    deinit {
+        let id = id
+        DispatchQueue.main.async { Self.release(id) }
+    }
+
+    private func release() {
+        isOver = true
+        Self.release(id)
+    }
+    private static func release(_ id: UUID) {
+        AppSound.shared.plays(id, nil)
+        AppModel.shared.streams(id, false)
+    }
+
     func start() {
         link.start()
         network.start()
     }
 
     private func apply(_ s: LinkState) {
+        guard !isOver else { return }
         let was = state
         state = s
         controls.host = s.host
         controls.takesText = s.caps.contains(.text)
         if let v = s.video, v != was.video { controls.setContent(CGSize(width: Int(v.width), height: Int(v.height))) }
         if s.overlay.card.isVisible, still == nil, s.hasStreamed { takeStill() } else if !s.overlay.card.isVisible, still != nil { still = nil }
-        UIApplication.shared.isIdleTimerDisabled = s.phase == .streaming
+        AppModel.shared.streams(id, s.phase == .streaming)
         if let entry { AppModel.shared.tried(entry, s) }
         if s.phase != .streaming {
             stats = nil
@@ -126,19 +142,8 @@ final class SessionModel: ObservableObject {
             if !Preferences.barShown { showBarOnce() }
         }
         if s.pairing != nil, was.pairing == nil { UIAccessibility.post(notification: .screenChanged, argument: nil) }
-        setPlaying(s.phase == .streaming && s.soundOffered && !s.muted)
+        AppSound.shared.plays(id, s.phase == .streaming && s.soundOffered && !s.muted ? link : nil)
         onLayout()
-    }
-
-    /// Sound plays next to other apps' sound, also with the ringer off: it was asked for by connecting.
-    private func setPlaying(_ on: Bool) {
-        guard on != playing else { return }
-        playing = on
-        let a = AVAudioSession.sharedInstance()
-        do {
-            if on { try a.setCategory(.playback, mode: .default, options: [.mixWithOthers]) }
-            try a.setActive(on, options: on ? [] : [.notifyOthersOnDeactivation])
-        } catch { viewerLog("audio session: \(error)") }
     }
 
     private func laidOut() {
@@ -288,8 +293,7 @@ final class SessionModel: ObservableObject {
     func close() {
         keepPicture()
         controls.releaseAll()
-        setPlaying(false)
-        UIApplication.shared.isIdleTimerDisabled = false
+        release()
         network.stop()
         link.close()
         onClose()

@@ -128,6 +128,10 @@ mod scanout;
 mod yuv;
 
 #[cfg(test)]
+mod fuzz_feed;
+#[cfg(test)]
+mod fuzz_more;
+#[cfg(test)]
 mod fuzz_tests;
 #[cfg(test)]
 pub(crate) mod testhost;

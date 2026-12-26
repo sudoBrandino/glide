@@ -67,7 +67,7 @@ public final class FilePaste: @unchecked Sendable {
         let clip: UInt32
         /// What names it after a lost connection: the SHA-256 of its message. Nil: it doesn't go on.
         fileprivate var offer: Data?
-        /// Why it can't be read any more, though it was kept.
+        /// Why it can't be read any more, though it was kept or the connection is still there.
         fileprivate var over: Failure?
         /// Every folder before what is in it.
         let items: [Item]
@@ -151,6 +151,9 @@ public final class FilePaste: @unchecked Sendable {
     private var negotiated = false, off = false
     private var announced: (id: UInt32, items: Int)?
     private var clips: [(id: UInt32, state: ListingState)] = []
+    /// The lists that somebody here may still have, also of clips that are no longer in `clips`.
+    private var lists: [Weak] = []
+    private struct Weak { weak var listing: Listing? }
     /// Cancelled in Glide: the rest of that paste fails too, until the clip is pasted again.
     private var cancelled: Set<UInt32> = []
     private var fetches: [Fetch] = []
@@ -309,8 +312,19 @@ public final class FilePaste: @unchecked Sendable {
     /// Where a list that a program has stands.
     private enum Standing { case good, waits, over(Failure) }
     private func standing(_ l: Listing) -> Standing {
+        if let e = l.over { return .over(e) }
         if gen == l.gen, send != nil { return .good }
-        return kept.contains { $0.listing === l } ? .waits : .over(l.over ?? .lost)
+        return kept.contains { $0.listing === l } ? .waits : .over(.lost)
+    }
+
+    /// `clip` is the number of another copy now. A fetch names only the number, so nothing more may be fetched for a list
+    /// that had it before: that would be files of the new one.
+    private func replace(_ clip: UInt32) {
+        let old = lists.compactMap(\.listing).filter { $0.clip == clip && $0.over == nil }
+        guard !old.isEmpty else { return }
+        let why = Failure.failed(FileStatus.sourceChanged, "")
+        old.forEach { $0.over = why }
+        stop(why) { f in old.contains { $0 === f.listing } }
     }
 
     /// Clipboard sync goes on or off (§5). Off ends every paste and forgets what was announced.
@@ -321,7 +335,7 @@ public final class FilePaste: @unchecked Sendable {
             // A program that already has the list gets no further file of it.
             cancelled.formUnion(clips.map(\.id)); clips = []
             forget(.cancelled)
-            stopAll()
+            stop(.cancelled)
             if announced != nil { announced = nil; tell(.changed) }
         }
     }
@@ -346,6 +360,7 @@ public final class FilePaste: @unchecked Sendable {
     }
 
     public func handle(_ m: FileMessage) {
+        if case .clipListing = m { return listed(m) }
         locked {
             guard negotiated else { return }
             switch m {
@@ -353,6 +368,7 @@ public final class FilePaste: @unchecked Sendable {
                 guard !off else { return }
                 if let i = kept.firstIndex(where: { $0.listing.clip == clip }) { drop(i) }
                 if items > 0 {
+                    replace(clip)
                     clips.removeAll { $0.id == clip }
                     clips.append((clip, .new))
                     if clips.count > Self.clipsKept { clips.removeFirst() }
@@ -362,19 +378,6 @@ public final class FilePaste: @unchecked Sendable {
                     announced = items > 0 ? (clip, min(Int(clamping: items), max(1, limits.maxFiles))) : nil
                     tell(.changed)
                 }
-            case let .clipListing(clip, status, detail, total, files):
-                guard let i = clips.firstIndex(where: { $0.id == clip }), case .requested = clips[i].state else { return }
-                switch status == FileStatus.ok ? Self.listing(end, gen, clip, total, files, limits) : .failure(FileFailure(status, detail)) {
-                case let .success(l):
-                    if goesOn { l.offer = m.fingerprint }
-                    clips[i].state = .ready(l)
-                    if !detail.isEmpty { tell(.info(Self.short(detail))) }
-                case let .failure(f):
-                    let e = Failure.failed(f.status, f.detail)
-                    clips[i].state = .failed(Self.now(), e)
-                    report(clip, e)
-                }
-                cond.broadcast()
             case let .chunk(id, index, offset, data): chunk(id, Int(index), offset, data)
             case let .end(id, index, sha):
                 guard let i = running(id) else { return }
@@ -410,6 +413,35 @@ public final class FilePaste: @unchecked Sendable {
                 }
             default: break
             }
+        }
+    }
+
+    /// The place of `clip` in `clips`, if the other computer was asked for its list.
+    private func requested(_ clip: UInt32) -> Int? {
+        clips.firstIndex { c in if c.id == clip, case .requested = c.state { true } else { false } }
+    }
+
+    /// The answer to `clipList`. A long list takes a while to check and to hash. Programs that read don't wait for that: it
+    /// is done without the lock.
+    private func listed(_ m: FileMessage) {
+        guard case let .clipListing(clip, status, detail, total, files) = m,
+              let (gen, limits, goesOn) = locked({ negotiated && requested(clip) != nil ? (gen, limits, goesOn) : nil }) else { return }
+        let list = status == FileStatus.ok ? Self.listing(end, gen, clip, total, files, limits) : .failure(FileFailure(status, detail))
+        if goesOn, case let .success(l) = list { l.offer = m.fingerprint }
+        locked {
+            guard self.gen == gen, let i = requested(clip) else { return }
+            switch list {
+            case let .success(l):
+                clips[i].state = .ready(l)
+                lists.removeAll { $0.listing == nil }
+                lists.append(Weak(listing: l))
+                if !detail.isEmpty { tell(.info(Self.short(detail))) }
+            case let .failure(f):
+                let e = Failure.failed(f.status, f.detail)
+                clips[i].state = .failed(Self.now(), e)
+                report(clip, e)
+            }
+            cond.broadcast()
         }
     }
 
@@ -517,10 +549,11 @@ public final class FilePaste: @unchecked Sendable {
         cond.broadcast()
     }
 
-    private func stopAll() {
-        for i in fetches.indices.reversed() {
+    /// Ends these fetches, and what arrived for them goes.
+    private func stop(_ why: Failure, _ which: (Fetch) -> Bool = { _ in true }) {
+        for i in fetches.indices.reversed() where which(fetches[i]) {
             fetches[i].queue = []
-            fail(i, .cancelled, tell: FileStatus.cancelled)
+            fail(i, why, tell: FileStatus.cancelled)
         }
         cond.broadcast()
     }
@@ -532,7 +565,7 @@ public final class FilePaste: @unchecked Sendable {
             let any = !fetches.isEmpty || !kept.isEmpty
             cancelled.formUnion(fetches.map(\.listing.clip))
             forget(.cancelled)
-            stopAll()
+            stop(.cancelled)
             // So that it can be pasted again: a program that has the paths doesn't ask for them twice.
             if let a = announced, cancelled.contains(a.id) { tell(.changed) }
             return any

@@ -26,6 +26,7 @@ final class AppModel: ObservableObject {
     let store: ComputerStore
     let words = DeviceWords(device: UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone")
     private let kept: KeptPictures
+    private var streaming: Set<UUID> = []
     private var config = ViewerConfig()
     private let network = NWPathMonitor()
     private var watch = NetworkWatch()
@@ -63,6 +64,14 @@ final class AppModel: ObservableObject {
     func key(_ c: SavedConnection) -> Data? { c.target.flatMap(config.pinnedKey) }
     func isPaired(_ c: SavedConnection) -> Bool { key(c) != nil }
     func picture(_ c: SavedConnection) -> UIImage? { key(c).flatMap { pictures[$0] } }
+    var showsPictures: Bool { !pictures.isEmpty }
+
+    /// The device doesn't lock itself while a session runs in any window.
+    func streams(_ id: UUID, _ on: Bool) {
+        if on { streaming.insert(id) } else { streaming.remove(id) }
+        UIApplication.shared.isIdleTimerDisabled = !streaming.isEmpty
+    }
+
     func isSaved(_ f: NearbyList.Found) -> Bool { f.saved(in: config) != nil }
 
     /// The picture of a session that ends, if it may be kept now.

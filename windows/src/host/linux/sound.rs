@@ -29,7 +29,7 @@ impl Sound {
     pub fn start(out: AudioOut, quiet: Arc<AtomicBool>) -> Result<Sound, String> {
         let (stop, stopped) = pw::channel::channel::<()>();
         let (ready, is_ready) = mpsc::channel();
-        let thread = std::thread::Builder::new().name("glide-sound".into()).spawn(move || run(out, quiet, stopped, ready)).map_err(|e| format!("thread: {e}"))?;
+        let thread = std::thread::Builder::new().name("glide-sound".into()).spawn(move || run(out, quiet, stopped, Some(ready))).map_err(|e| format!("thread: {e}"))?;
         let s = Sound { stop, thread: Some(thread) };
         is_ready.recv().map_err(|_| "the sound thread ended".to_string())??;
         Ok(s)
@@ -45,13 +45,17 @@ impl Drop for Sound {
     }
 }
 
+type Ready = Option<mpsc::Sender<Result<(), String>>>;
+
 /// Captures until stopped. `ready` hears whether it worked the first time; if not, that was it.
-fn run(out: AudioOut, quiet: Arc<AtomicBool>, stopped: pw::channel::Receiver<()>, ready: mpsc::Sender<Result<(), String>>) {
+fn run(out: AudioOut, quiet: Arc<AtomicBool>, stopped: pw::channel::Receiver<()>, mut ready: Ready) {
     pw::init();
     let main = match pw::main_loop::MainLoopRc::new(None) {
         Ok(m) => m,
         Err(e) => {
-            let _ = ready.send(Err(format!("PipeWire: {e}")));
+            if let Some(r) = ready {
+                let _ = r.send(Err(format!("PipeWire: {e}")));
+            }
             return;
         }
     };
@@ -64,7 +68,6 @@ fn run(out: AudioOut, quiet: Arc<AtomicBool>, stopped: pw::channel::Receiver<()>
         }
     });
     let out = Rc::new(RefCell::new(out));
-    let mut ready = Some(ready);
     let mut last_error = String::new();
     while !stop.get() {
         let Err(e) = capture(&main, &out, &quiet, &mut ready) else { continue };
@@ -76,12 +79,18 @@ fn run(out: AudioOut, quiet: Arc<AtomicBool>, stopped: pw::channel::Receiver<()>
             log(&format!("audio: {e}; retrying"));
             last_error = e;
         }
-        std::thread::sleep(RETRY);
+        // Not asleep: `stopped` is heard only while the loop runs, and the session's end waits for this thread.
+        let timer = main.loop_().add_timer({
+            let main = main.clone();
+            move |_| main.quit()
+        });
+        let _ = timer.update_timer(Some(RETRY), None);
+        main.run();
     }
 }
 
 /// Runs one connection to PipeWire until the loop is told to quit (Ok) or it fails.
-fn capture(main: &pw::main_loop::MainLoopRc, out: &Rc<RefCell<AudioOut>>, quiet: &Arc<AtomicBool>, ready: &mut Option<mpsc::Sender<Result<(), String>>>) -> Result<(), String> {
+fn capture(main: &pw::main_loop::MainLoopRc, out: &Rc<RefCell<AudioOut>>, quiet: &Arc<AtomicBool>, ready: &mut Ready) -> Result<(), String> {
     let err = |e: pw::Error| format!("PipeWire: {e}");
     let context = pw::context::ContextRc::new(main, None).map_err(err)?;
     let core = context.connect_rc(None).map_err(err)?;
@@ -167,4 +176,31 @@ fn capture(main: &pw::main_loop::MainLoopRc, out: &Rc<RefCell<AudioOut>>, quiet:
     main.run();
     let e = failed.borrow_mut().take();
     e.map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::Sealer;
+    use crate::host::audio::AudioSwitch;
+    use crate::net::Sender;
+
+    /// PipeWire went away in the middle of a session (here it is usually not there at all). What the session's
+    /// end waits for must not wait for PipeWire to come back.
+    #[test]
+    fn ends_without_pipewire() {
+        let tx = Sender::with_writer(Box::new(std::io::sink()), None, Sealer::new(&crate::handshake::random32()));
+        let out = AudioOut::new(tx, Arc::new(AudioSwitch::default()));
+        let (stop, stopped) = pw::channel::channel::<()>();
+        let thread = std::thread::spawn(move || run(out, Arc::new(AtomicBool::new(true)), stopped, None));
+        let s = Sound { stop, thread: Some(thread) };
+        // It waits before it tries again.
+        std::thread::sleep(RETRY / 4);
+        let (tx, ended) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(s);
+            let _ = tx.send(());
+        });
+        assert!(ended.recv_timeout(Duration::from_secs(10)).is_ok(), "still waiting for PipeWire");
+    }
 }
