@@ -417,13 +417,25 @@ enum Instance {
         if start { load(a) }
     }
 
-    /// Takes the LaunchAgent's file away and asks macOS again. True when the app's own item is on
-    /// without it; it starts Glide at login from now on. Otherwise the file is back as it was.
-    static func leaveScriptAgentForOwnItem() -> Bool {
+    /// Takes the LaunchAgent's file away and registers the app's own item. True when macOS took that: the
+    /// own item was in charge, and it starts Glide at login from now on. Otherwise the file is back.
+    static func ownItemInsteadOfScriptAgent() -> Bool {
         guard launchdLabel == nil, isAppBundle, isInApplications, !isTranslocated, !hasSystemAgent,
               let a = ownScriptAgent, let data = try? Data(contentsOf: a.url), removeScriptAgent() else { return false }
-        if loginService.status == .enabled { return true }
-        log("login item: without the LaunchAgent it's \(loginItemSummary); putting the LaunchAgent back")
+        do {
+            // macOS says "enabled" without the own item too, for the LaunchAgent that was there, but then
+            // it refuses to register one. First without turning anything off: that entry stays as it is.
+            if loginService.status == .enabled {
+                try loginService.register()
+                log("login item: the app's own login item is there too; registering it again (it starts and takes over from this copy)")
+                try loginService.unregister()
+                try loginService.register()
+                return true
+            }
+            log("login item: only the LaunchAgent; putting it back")
+        } catch {
+            log("login item: only the LaunchAgent (\(error.localizedDescription)); putting it back")
+        }
         do { try data.write(to: a.url, options: .atomic) } catch {
             log("login item: couldn't write \(a.url.path): \(error.localizedDescription)")
         }

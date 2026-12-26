@@ -158,9 +158,7 @@ final class Hosting {
         let byLaunchd = Instance.launchdLabel != nil, job = Instance.loginJob
         var renewal = StartAtLogin.renewal(item: item, byLaunchd: byLaunchd, job: job, agentIsOlder: Instance.scriptAgentIsOlder)
         if renewal == .ownItemElseRewrite {
-            let own = Instance.leaveScriptAgentForOwnItem()
-            renewal = own ? .register : .rewriteAndStart
-            if own { item = .on }
+            if Instance.ownItemInsteadOfScriptAgent() { item = .on } else { renewal = .rewriteAndStart }
         }
         switch renewal {
         case .nothing, .ownItemElseRewrite: break
