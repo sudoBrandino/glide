@@ -1,0 +1,151 @@
+/// Glide's set: neutral devices on a paper sweep. One still per --set shot=N, used as the
+/// backdrop of the film. glide_layout.blood says where the camera stands. It looks straight
+/// ahead, so every screen stays a rectangle.
+/// One unit is 10 cm. Shots: 0 all, 1 the monitor, 2 laptop and monitor, 3 the phone.
+namespace bloodshot.glide_set
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+
+@derive(Copy)
+priv struct Set {
+    shape: u64
+    shot: u64
+    panel: bloodshot.MeshId
+    sweep: bloodshot.MeshId
+    mon: bloodshot.MeshId
+    mon_glass: bloodshot.MeshId
+    small: bloodshot.MeshId
+    small_glass: bloodshot.MeshId
+    lid: bloodshot.MeshId
+    lid_glass: bloodshot.MeshId
+    deck: bloodshot.MeshId
+    well: bloodshot.MeshId
+    pad: bloodshot.MeshId
+    key: bloodshot.MeshId
+    neck: bloodshot.MeshId
+    foot: bloodshot.MeshId
+    box: bloodshot.MeshId
+    board: bloodshot.MeshId
+    mouse: bloodshot.MeshId
+    phone: bloodshot.MeshId
+    phone_glass: bloodshot.MeshId
+    cradle: bloodshot.MeshId
+}
+
+priv const DIST: f32 = 30.0
+
+priv fn keys(s: Set, mut sc: bloodshot.Scene3D, x: f32, y: f32, z: f32, w: f32, m: bloodshot.Material3D) {
+    let step = w / 15.0
+    for r in 0..5 {
+        for c in 0..15 {
+            sc.instance(s.key, bloodshot.Transform3D.at(v(x - w * 0.5 + (c.to_f32() + 0.5) * step, y, z + r.to_f32() * step)).scaled(step * 0.84, 1.0, step * 0.84), m)
+        }
+    }
+}
+
+impl bloodshot.Painter for Set {
+    fn draw(s: Set, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut view: ui.View<bloodshot.PreviewMsg>) {
+        view.stack("set", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v =>
+            let (ex, ey, high) = bloodshot.glide_layout.framing(s.shape, s.shot)
+            let cam = bloodshot.Camera3D.photograph(v(ex, ey, DIST), v(ex, ey, 0.0), DIST, high, DIST, 0.0)
+            s.place(mut stage.scene3d, cam, ex)
+        }
+    }
+}
+
+priv fn Set.place(s: Set, mut sc: bloodshot.Scene3D, cam: bloodshot.Camera3D, ex: f32) {
+            sc.begin_shutter(cam, cam, bloodshot.Trace3D {
+                spp: 256u32, bounces: 6u32, sample_key: .Some(7u64), denoise_passes: 2u32, coverage_filter: 0.6
+                environment: v(0.42, 0.44, 0.48), exposure: 1.75
+            })
+            let paper = bloodshot.Material3D { albedo: v(0.86, 0.875, 0.90), roughness: 0.9 }
+            let graphite = bloodshot.Material3D { albedo: v(0.030, 0.032, 0.037), roughness: 0.42 }
+            let silver = bloodshot.Material3D { albedo: v(0.47, 0.485, 0.51), roughness: 0.38, metallic: 0.35 }
+            let glass = bloodshot.Material3D { albedo: v(0.002, 0.0022, 0.003), roughness: 0.3, base_ior: 1.25 }
+            let cap = bloodshot.Material3D { albedo: v(0.07, 0.074, 0.085), roughness: 0.6 }
+            sc.instance(s.sweep, bloodshot.Transform3D {}, paper)
+            // Workshop: a large monitor, keyboard and mouse
+            sc.instance(s.mon, bloodshot.Transform3D.at(v(0.0, 3.05, -0.12)), graphite)
+            sc.instance(s.mon_glass, bloodshot.Transform3D.at(v(0.0, 3.05, -0.005)), glass)
+            sc.instance(s.neck, bloodshot.Transform3D.at(v(0.0, 0.95, -0.42)), graphite)
+            sc.instance(s.foot, bloodshot.Transform3D.at(v(0.0, 0.04, -0.35)), graphite)
+            sc.instance(s.board, bloodshot.Transform3D.at(v(-0.25, 0.06, 2.9)), silver)
+            keys(s, mut sc, -0.25, 0.135, 2.52, 2.75, cap)
+            sc.instance(s.mouse, bloodshot.Transform3D.at(v(1.75, 0.10, 2.9)), graphite)
+            // Studio: a laptop
+            sc.instance(s.lid, bloodshot.Transform3D.at(v(-5.35, 1.22, 0.55)), silver)
+            sc.instance(s.lid_glass, bloodshot.Transform3D.at(v(-5.35, 1.24, 0.592)), glass)
+            sc.instance(s.deck, bloodshot.Transform3D.at(v(-5.35, 0.07, 1.85)), silver)
+            sc.instance(s.well, bloodshot.Transform3D.at(v(-5.35, 0.132, 1.36)), cap)
+            keys(s, mut sc, -5.35, 0.145, 0.92, 3.1, graphite)
+            sc.instance(s.pad, bloodshot.Transform3D.at(v(-5.35, 0.136, 2.45)), silver)
+            // Attic: a smaller monitor on a small computer's side
+            // (left out where only its edge would show)
+            if s.shape == 0 || s.shot == 0 {
+                sc.instance(s.small, bloodshot.Transform3D.at(v(5.55, 2.25, -0.12)), graphite)
+                sc.instance(s.small_glass, bloodshot.Transform3D.at(v(5.55, 2.25, -0.005)), glass)
+                sc.instance(s.neck, bloodshot.Transform3D.at(v(5.55, 0.55, -0.42)).scaled(0.7, 0.75, 1.0), graphite)
+                sc.instance(s.foot, bloodshot.Transform3D.at(v(5.55, 0.04, -0.35)).scaled(0.72, 1.0, 0.8), graphite)
+                sc.instance(s.box, bloodshot.Transform3D.at(v(7.15, 0.27, 0.9)), silver)
+            }
+            // The phone stands far to the side, seen in its own shot only
+            sc.instance(s.phone, bloodshot.Transform3D.at(v(30.0, 1.72, 0.0)), graphite)
+            sc.instance(s.phone_glass, bloodshot.Transform3D.at(v(30.0, 1.72, 0.059)), glass)
+            sc.instance(s.cradle, bloodshot.Transform3D.at(v(30.0, 0.06, 0.05)), silver)
+
+            let up = v(0.0, 1.0, 0.0)
+            sc.area_light(s.panel, v(ex - 11.0, 15.0, 9.0), v(ex, 1.0, 0.0), up, 12.0, 9.0, v(3300.0, 3260.0, 3180.0))
+            sc.area_light(s.panel, v(ex + 13.0, 9.0, 8.0), v(ex, 1.0, 0.0), up, 5.0, 9.0, v(420.0, 445.0, 495.0))
+}
+
+priv fn ring(hx: f32, hy: f32, r: f32, inset: f32, z: f32) -> Vec<bloodshot.V3> {
+    [v(p.x, p.y, z) for p in bloodshot.path_rounded_rect_loop(hx - inset, hy - inset, r - inset, 240)]
+}
+
+/// A plate with round corners and softly broken edges, `deep` thick.
+priv fn rounded(hx: f32, hy: f32, r: f32, deep: f32) -> bloodshot.Mesh3D {
+    let e = if deep > 0.05 { 0.025 } else { 0.002 }
+    let h = deep * 0.5
+    bloodshot.mesh_loft([ring(hx, hy, r, e, -h), ring(hx, hy, r, e * 0.3, -h + e * 0.3), ring(hx, hy, r, 0.0, -h + e), ring(hx, hy, r, 0.0, h - e), ring(hx, hy, r, e * 0.3, h - e * 0.3), ring(hx, hy, r, e, h)], bloodshot.LoftSpec { cap: true })
+}
+
+priv fn scene(shape: u64, shot: u64) -> bloodshot.Scene<Set> fails { bloodshot.Error } {
+    let (w, h) = bloodshot.glide_layout.size(shape)
+    let g = bloodshot.Geometry3D {}
+    let set = Set {
+        shape, shot
+        panel: g.add(bloodshot.Mesh3D.panel()), sweep: g.add(bloodshot.Mesh3D.cyclorama(140.0, 24.0, -16.0, 9.0, 40.0))
+        mon: g.add(bloodshot.Mesh3D.slab(v(6.16, 3.54, 0.22), 0.05)), mon_glass: g.add(bloodshot.Mesh3D.slab(v(6.04, 3.42, 0.012), 0.004))
+        small: g.add(bloodshot.Mesh3D.slab(v(4.36, 2.52, 0.20), 0.05)), small_glass: g.add(bloodshot.Mesh3D.slab(v(4.24, 2.40, 0.012), 0.004))
+        lid: g.add(bloodshot.Mesh3D.slab(v(3.62, 2.22, 0.08), 0.038)), lid_glass: g.add(bloodshot.Mesh3D.slab(v(3.48, 2.06, 0.012), 0.004))
+        deck: g.add(bloodshot.Mesh3D.slab(v(3.62, 0.13, 2.5), 0.05)), well: g.add(bloodshot.Mesh3D.slab(v(3.2, 0.012, 1.12), 0.004))
+        pad: g.add(bloodshot.Mesh3D.slab(v(1.35, 0.008, 0.8), 0.003)), key: g.add(bloodshot.Mesh3D.slab(v(1.0, 0.03, 1.0), 0.012))
+        neck: g.add(bloodshot.Mesh3D.slab(v(0.95, 1.9, 0.12), 0.03)), foot: g.add(bloodshot.Mesh3D.slab(v(2.5, 0.07, 1.7), 0.03))
+        box: g.add(bloodshot.Mesh3D.slab(v(1.25, 0.52, 1.25), 0.12)), board: g.add(bloodshot.Mesh3D.slab(v(2.95, 0.12, 1.12), 0.05))
+        mouse: g.add(bloodshot.Mesh3D.slab(v(0.58, 0.20, 1.0), 0.098))
+        phone: g.add(rounded(0.75, 1.58, 0.21, 0.12)), phone_glass: g.add(rounded(0.725, 1.555, 0.19, 0.012))
+        cradle: g.add(bloodshot.Mesh3D.slab(v(1.1, 0.12, 1.1), 0.05))
+    }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Set")
+    seq.seek(bloodshot.ms(100))
+    bloodshot.Scene<Set> {
+        title: "Glide set", duration_ns: bloodshot.ms(100), rig: move set, geometry: move g
+        spec: bloodshot.CanvasSpec.hd1080p60().with_size_px(bloodshot.EvenPx((w * 2.0).to_u32()), bloodshot.EvenPx((h * 2.0).to_u32())), tl: seq.compile_timeline()?, audio: []
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        let params = try { bloodshot.FilmParams.parse(std.os.args())? } catch { u => return cli.report(u) }
+        try {
+            params.apply_cli_overrides()?
+            let shot = params.float(bloodshot.FloatParam { name: "shot", domain: .Camera, initial: 0.0, min: 0.0, max: 3.0, help: "0 all, 1 monitor, 2 laptop and monitor, 3 phone" })?
+            let shape = params.float(bloodshot.FloatParam { name: "shape", domain: .Camera, initial: 0.0, min: 0.0, max: 3.0, help: "0 wide, 1 square, 2 tall, 3 the loop" })?
+            match params.finish()? {
+                .Some(opts) => bloodshot.run_scene_cli(scene(shape.to_u64(), shot.to_u64())?, opts)
+                .None => 0u8
+            }
+        } catch { e => { std.sys.Stdio.eprintln("Glide set: ${e.detail}"); 1u8 } }
+    }
+}

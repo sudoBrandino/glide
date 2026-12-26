@@ -1,0 +1,449 @@
+/// Glide 1.0, the film. Someone sits at the Windows PC "Workshop" and uses the Mac "Studio".
+/// The backdrops are stills of glide_set.blood; every screen on them is a flat rectangle
+/// (glide_layout.blood), so Glide's own windows and our desktops lie on them in their real pixels.
+/// Run it from this folder: the pictures are img/, the type is ../fonts/. README.md has the commands.
+///   --set shape=0 wide, 1 square, 2 tall, 3 the loop     --set phone=1 with the shot of the phone
+namespace bloodshot.glide_film
+
+// ── What it says. Each line has two halves: side by side or one above the other. ───────────────
+priv const PROMISE: (str, str) = ("Sit at one computer.", "Use any other.")
+priv const PICK_IT: (str, str) = ("Pick a computer.", "")
+priv const PAIR_IT: (str, str) = ("Pair once,", "with six digits.")
+priv const OPEN_IT: (str, str) = ("Its screen,", "on yours.")
+priv const WORK_IT: (str, str) = ("As if you were there.", "")
+priv const ANY_OF: (str, str) = ("Any of them,", "from any of them.")
+priv const PHONE_TOO: (str, str) = ("And from", "your phone.")
+priv const SITE: str = "getglide.dev"
+priv const CLAIM: str = "Free. Open source. No account."
+
+// ── When. The cuts, in seconds. ────────────────────────────────────────────────────────────────
+priv const PICK: f32 = 4.6
+priv const PAIR: f32 = 7.0
+priv const OPEN: f32 = 11.0
+priv const WORK: f32 = 14.8
+priv const ANY: f32 = 18.4
+priv const PHONE: f32 = 23.8
+priv const PHONE_LEN: f32 = 2.6
+priv const CARD_LEN: f32 = 3.2
+priv const LOOP_LEN: f32 = 8.0
+// Moments the sound follows, in seconds of the film.
+priv const PRESS_PAIR: f32 = PICK + 1.9
+priv const PRESS_MATCH: f32 = PAIR + 3.4
+priv const OPENS: f32 = OPEN + 0.55
+priv const GRAB: f32 = WORK + 0.6
+priv const DROP: f32 = WORK + 1.75
+
+priv const INK: ui.Color = ui.Color.srgb(11u8, 16u8, 27u8, 1.0)
+priv const MUTED: ui.Color = ui.Color.srgb(71u8, 84u8, 107u8, 1.0)
+priv const ACCENT: ui.Color = ui.Color.srgb(36u8, 80u8, 224u8, 1.0)
+priv const PAPER: ui.Color = ui.Color.srgb(247u8, 248u8, 252u8, 1.0)
+priv const HEAD: u8 = 16u8
+priv const TEXT: u8 = 17u8
+priv const HEAD_FILE: str = "../fonts/PlusJakartaSans-700.ttf"
+priv const TEXT_FILE: str = "../fonts/Inter-500.ttf"
+
+// ── Pictures, by slot: 1 to 4 the backdrops, then img/SHAPE/*.png in this order. ───────────────
+priv const DUO: u32 = 5u32 // base, note, arrow: three parts of a session, each time in this order
+priv const LAP: u32 = 8u32
+priv const DUO_WORKSHOP: u32 = 10u32
+priv const DUO_LIST: u32 = 11u32
+priv const DUO_BAR: u32 = 12u32
+priv const LIST_CONNECT: u32 = 13u32 // the loop only
+priv const DUO_ATTIC: u32 = 14u32
+priv const MON: u32 = 15u32
+priv const NEAR: u32 = 18u32
+priv const MON_WORKSHOP: u32 = 20u32
+priv const MON_LIST: u32 = 21u32
+priv const NEAR_ATTIC: u32 = 22u32
+priv const ALL_START: u32 = 23u32
+priv const ALL_STUDIO: u32 = 24u32
+priv const ALL_WORK: u32 = 25u32
+priv const ALL_ATTIC: u32 = 26u32
+priv const STUDIO_WORK: u32 = 27u32
+priv const WORK_ATTIC: u32 = 28u32
+priv const ATTIC_STUDIO: u32 = 29u32
+priv const WALL: u32 = 30u32
+priv const COMPARE: u32 = 31u32
+priv const CODE: u32 = 32u32
+priv const ARROW: u32 = 33u32
+priv const PHONE_PIC: u32 = 34u32
+priv const LOCKUP: u32 = 35u32
+
+priv fn pictures(shape: u64) -> Vec<bloodshot.ImageSpec> {
+    let names = ["duo-base", "duo-note", "duo-arrow", "lap-base", "lap-note", "duo-workshop", "duo-list", "duo-bar", "duo-list-connect", "duo-attic", "mon-base", "mon-note", "mon-arrow", "near-base", "near-note", "mon-workshop", "mon-list", "near-attic", "all-start", "all-studio", "all-work", "all-attic", "all-studio-work", "all-work-attic", "all-attic-studio", "wall", "compare", "code", "arrow", "phone", "lockup"]
+    let dirs = ["wide", "square", "tall", "loop"]
+    let out: Vec<bloodshot.ImageSpec> = []
+    for i in 0..4 {
+        if shape == 3 && i != 2 { continue }
+        out.push(bloodshot.ImageSpec { slot: (i + 1).to_u32(), path: "img/plate-${shape}-${i}.png" })
+    }
+    for i in 0..names.len() {
+        if shape == 3 && i > 8 || shape != 3 && i == 8 { continue }
+        out.push(bloodshot.ImageSpec { slot: (i + 5).to_u32(), path: "img/${dirs[shape]}/${names[i]}.png" })
+    }
+    out
+}
+
+// ── Small tools ────────────────────────────────────────────────────────────────────────────────
+priv fn ez(t: f32, start: f32, dur: f32) -> f32 {
+    bloodshot.ease_at(bloodshot.Ease.Bezier { x1: 0.5, y1: 0.0, x2: 0.15, y2: 1.0 }, ui.clamp01((t - start) / dur))
+}
+priv fn fade(t: f32, start: f32, dur: f32) -> f32 { ui.clamp01((t - start) / dur) }
+priv fn mix(a: f32, b: f32, u: f32) -> f32 { a + (b - a) * u }
+priv fn between(a: ui.Rect, b: ui.Rect, u: f32) -> ui.Rect { ui.Rect.new(mix(a.x, b.x, u), mix(a.y, b.y, u), mix(a.w, b.w, u), mix(a.h, b.h, u)) }
+priv fn centred(cx: f32, cy: f32, w: f32, h: f32) -> ui.Rect { ui.Rect.new(cx - w * 0.5, cy - h * 0.5, w, h) }
+priv fn about(r: ui.Rect, k: f32) -> ui.Rect { centred(r.x + r.w * 0.5, r.y + r.h * 0.5, r.w * k, r.h * k) }
+
+/// What a shot needs to draw: the format, its size in points and the measured type.
+@derive(Copy)
+priv struct On { shape: u64, w: f32, h: f32 }
+priv fn On.full(o: On) -> ui.Rect { ui.Rect.new(0.0, 0.0, o.w, o.h) }
+priv fn On.pic(o: On, mut st: bloodshot.Stage, slot: u32, r: ui.Rect, alpha: f32) { st.image_clipped(slot, r, o.full(), alpha, false) }
+/// A slow push towards the devices: `by` in `over` seconds.
+priv fn On.push(o: On, t: f32, by: f32, over: f32) -> bloodshot.gpu.LayerTransform {
+    let k = 1.0 + by * t / over
+    bloodshot.gpu.LayerTransform { sx: k, sy: k, anchor_x: o.w * 0.5, anchor_y: o.h * 0.6 }
+}
+
+/// Where the line of a shot stands: middle or left edge, top of the first row, size, and whether
+/// its halves are two rows.
+priv struct Place { x: f32, y: f32, size: f32, rows: bool, left: bool = false }
+priv fn On.place(o: On, shot: u64) -> Place {
+    match o.shape * 10 + shot {
+        3 => Place { x: 64.0, y: 196.0, size: 52.0, rows: true, left: true }
+        4 => Place { x: 64.0, y: 124.0, size: 52.0, rows: true, left: true }
+        7 => Place { x: 96.0, y: 196.0, size: 52.0, rows: true, left: true }
+        0 | 1 | 2 | 5 | 6 => Place { x: 480.0, y: 63.0, size: 42.0, rows: false }
+        11 | 16 => Place { x: 270.0, y: 72.0, size: 44.0, rows: true }
+        13 => Place { x: 270.0, y: 32.0, size: 36.0, rows: false }
+        10 | 12 | 14 | 15 | 17 => Place { x: 270.0, y: 62.0, size: 44.0, rows: false }
+        21 | 26 => Place { x: 270.0, y: 236.0, size: 50.0, rows: true }
+        22 | 25 => Place { x: 270.0, y: 232.0, size: 50.0, rows: false }
+        24 => Place { x: 270.0, y: 218.0, size: 54.0, rows: true }
+        _ => Place { x: 270.0, y: 150.0, size: 54.0, rows: true }
+    }
+}
+
+/// One letter-spaced line, letter by letter at its measured place. The boxes are taller than the
+/// tool's own, which cut the tails off p and y in this face.
+priv fn letters(face: bloodshot.FaceTable, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, key: str, text: str, x: f32, y: f32, size: f32, ink: ui.Color) {
+    if ink.a <= 0.004 { return }
+    let tall = size * 0.3
+    let high = bloodshot.line_height(size) + 2.0 * tall
+    for k in 0..text.len() {
+        if text.byte(k) == ' ' { continue }
+        let left = x + face.edge(text, k, size) - 0.03 * size * k.to_f32()
+        let g = st.place_at(mut v, "$key$k", left, y - tall, size * 1.4, high)
+        let style = v.style(ui.Style { font: ui.Font.sized(size, face.face), color: .Some(ink) })
+        v.text_box("t", text[k..k + 1], ui.Sizing.Fixed { pt: size * 1.4 }, ui.Sizing.Fixed { pt: high }, style)
+        st.glide_last_at(v, 1.0)
+        v.end(move g)
+    }
+}
+priv fn tight(face: bloodshot.FaceTable, text: str, size: f32) -> f32 {
+    if text.len() == 0 { 0.0 } else { face.advance(text, size) - 0.03 * size * (text.len() - 1).to_f32() }
+}
+/// The line of a shot; its halves rise a little as they appear, at `at` and `then`.
+priv fn say(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, o: On, shot: u64, line: (str, str), t: f32, at: f32, then: f32) {
+    let p = o.place(shot)
+    let a = tight(f.head, line.0, p.size)
+    let b = tight(f.head, line.1, p.size)
+    // a full stop gets a little more air than a comma
+    let gap = p.size * (if line.0.len() > 0 && line.0.byte(line.0.len() - 1) == ',' { 0.19 } else { 0.26 })
+    let row = if b == 0.0 { a } else { a + gap + b }
+    let ax = if p.left { p.x } else if p.rows { p.x - a * 0.5 } else { p.x - row * 0.5 }
+    let bx = if p.left { p.x } else if p.rows { p.x - b * 0.5 } else { ax + a + gap }
+    let by = if p.rows { p.y + p.size * 1.16 } else { p.y }
+    letters(f.head, mut st, mut v, "a", line.0, ax, p.y + 10.0 * (1.0 - ez(t, at - 0.1, 0.8)), p.size, ui.Color { a: fade(t, at, 0.45), ..INK })
+    letters(f.head, mut st, mut v, "b", line.1, bx, by + 10.0 * (1.0 - ez(t, then - 0.1, 0.8)), p.size, ui.Color { a: fade(t, then, 0.45), ..INK })
+}
+priv fn small(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, key: str, text: str, x: f32, y: f32, size: f32, ink: ui.Color, alpha: f32) {
+    if alpha <= 0.0 { return }
+    f.body.type_line(mut v, mut st, key, text, x - f.body.advance(text, size) * 0.5, y, bloodshot.TypeStyle.new(size, TEXT, ui.Color { a: alpha, ..ink }), 0.0, 0)
+}
+
+/// The pointer: a picture of 44 units, its tip at (12, 8) of them.
+priv fn pointer(mut st: bloodshot.Stage, o: On, slot: u32, size: f32, x: f32, y: f32, alpha: f32) {
+    o.pic(mut st, slot, ui.Rect.new(x - size * 12.0 / 44.0, y - size * 8.0 / 44.0, size, size), alpha)
+}
+priv fn press(t: f32, at: f32) -> f32 { 1.0 - 0.1 * fade(t, at - 0.1, 0.1) * (1.0 - fade(t, at + 0.05, 0.15)) }
+
+/// Studio's desktop on `r`: the same picture, note and pointer wherever it is shown. Places are
+/// those of a 1280 x 720 desktop.
+priv fn studio(mut st: bloodshot.Stage, o: On, r: ui.Rect, base: u32, arrow: u32, nx: f32, ny: f32, px: f32, py: f32, alpha: f32) {
+    let k = r.w / 1280.0
+    o.pic(mut st, base, r, alpha)
+    if r.x + r.w > 0.0 { st.image_clipped(base + 1u32, ui.Rect.new(r.x + nx * k, r.y + ny * k, 450.0 * k, 480.0 * k), r, alpha, false) }
+    if arrow > 0u32 { pointer(mut st, o, arrow, 34.0 * k, r.x + px * k, r.y + py * k, alpha) }
+}
+priv const NOTE: (f32, f32) = (560.0, 196.0) // where the note lies at first
+priv const PUT: (f32, f32) = (828.0, 140.0) // where it is put down
+
+/// Glide's window on `screen`; `list` is one of its pictures.
+priv fn glide_window(mut st: bloodshot.Stage, o: On, screen: ui.Rect, list: u32) {
+    let w = screen.w * 0.7460
+    o.pic(mut st, list, centred(screen.x + screen.w * 0.5, screen.y + screen.h * 0.5 - screen.w * 0.014, w, w * 300.0 / 424.0), 1.0)
+}
+/// Glide's bar at the top of `screen`, `out` of it pulled down.
+priv fn bar(mut st: bloodshot.Stage, screen: ui.Rect, out: f32) {
+    let w = screen.w * 0.224
+    let h = w * 84.0 / 286.0
+    if out > 0.0 { st.image_clipped(DUO_BAR, ui.Rect.new(screen.x + screen.w * 0.5 - w * 0.5, screen.y - h * (1.0 - out), w, h), screen, 1.0, false) }
+}
+/// A session opens: from the size of Glide's window to the whole screen.
+priv fn opening(screen: ui.Rect, u: f32) -> ui.Rect { between(about(screen, 0.64), screen, u) }
+
+pub struct Film { pub shape: u64, pub phone: bool, pub head: bloodshot.FaceTable, pub body: bloodshot.FaceTable }
+
+impl bloodshot.Painter for Film {
+    fn draw(f: Film, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t = bloodshot.secs(sample.t_ns)
+        let card = if f.phone { PHONE + PHONE_LEN } else { PHONE }
+        let (w, h) = bloodshot.glide_layout.size(f.shape)
+        let o = On { shape: f.shape, w, h }
+        let root = v.style(ui.Style { bg: .Some(PAPER) })
+        v.stack("root", ui.Box { style: root, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            if f.shape == 3 { loop_shot(mut stage, o, t) }
+            else if t < PICK { promise(f, mut stage, mut v, o, t) }
+            else if t < PAIR { pick(f, mut stage, mut v, o, t - PICK) }
+            else if t < OPEN { pair(f, mut stage, mut v, o, t - PAIR) }
+            else if t < WORK { open(f, mut stage, mut v, o, t - OPEN) }
+            else if t < ANY { work(f, mut stage, mut v, o, t - WORK) }
+            else if t < PHONE { any(f, mut stage, mut v, o, t - ANY) }
+            else if t < card { phone(f, mut stage, mut v, o, t - PHONE) }
+            else { end_card(f, mut stage, mut v, o, t - card) }
+        }
+    }
+}
+
+// 1 ── Sit at one computer. Use any other.
+priv fn promise(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, o: On, t: f32) {
+    st.layer_begin(v, o.push(t, 0.018, 4.6))
+    o.pic(mut st, 1u32, o.full(), 1.0)
+    o.pic(mut st, ALL_WORK, bloodshot.glide_layout.workshop(o.shape, 0), fade(t, 0.7, 0.35))
+    o.pic(mut st, ALL_START, bloodshot.glide_layout.studio(o.shape, 0), fade(t, 2.2, 0.35))
+    o.pic(mut st, ALL_ATTIC, bloodshot.glide_layout.attic(o.shape, 0), fade(t, 2.45, 0.35))
+    st.layer_end(v)
+    st.layer_begin(v, bloodshot.gpu.LayerTransform.identity()) // layers lie above all else, so the type needs one too
+    say(f, mut st, mut v, o, 1, PROMISE, t, 0.55, 2.05)
+    st.layer_end(v)
+}
+
+// 2 ── Glide's list on Workshop; the pointer chooses Pair.
+priv fn pick(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, o: On, t: f32) {
+    let screen = bloodshot.glide_layout.workshop(o.shape, 1)
+    o.pic(mut st, 2u32, o.full(), 1.0)
+    if o.shape == 0 {
+        studio(mut st, o, bloodshot.glide_layout.studio(0, 1), NEAR, 0u32, NOTE.0, NOTE.1, 0.0, 0.0, 1.0)
+        o.pic(mut st, NEAR_ATTIC, bloodshot.glide_layout.attic(0, 1), 1.0)
+    }
+    o.pic(mut st, MON_WORKSHOP, screen, 1.0)
+    glide_window(mut st, o, screen, MON_LIST)
+    let u = ez(t, 0.35, 1.1)
+    let cx = screen.x + screen.w * mix(0.887, 0.7393, u)
+    let cy = screen.y + screen.h * 0.5 + screen.w * mix(0.198, -0.0869, u * u * 0.3 + u * 0.7)
+    pointer(mut st, o, MON + 2u32, screen.w * 0.0264 * press(t, PRESS_PAIR - PICK), cx, cy, 1.0)
+    say(f, mut st, mut v, o, 2, PICK_IT, t, 0.05, 0.05)
+}
+
+// 3 ── Six digits, once. The box with the digits lifts out of the window for a moment.
+priv fn pair(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, o: On, t: f32) {
+    let x: f32 = if o.shape == 0 { 448.0 } else { 35.0 }
+    let y: f32 = if o.shape == 0 { 49.0 } else if o.shape == 1 { 66.0 } else { 292.0 }
+    o.pic(mut st, WALL, centred(o.w * 0.5, o.h * 0.5, o.h * 16.0 / 9.0, o.h), 1.0)
+    let top = y + 12.0 * (1.0 - ez(t, -0.05, 0.6))
+    o.pic(mut st, COMPARE, ui.Rect.new(x, top, 470.0, 442.0), fade(t, 0.0, 0.2))
+    let lift = ez(t, 0.75, 0.6) - ez(t, 2.0, 0.5)
+    let shown = fade(t, 0.7, 0.12) * (1.0 - fade(t, 2.44, 0.12))
+    // 333.2 points wide in the window; the picture of it has 60 of 920 around it for the shadow
+    let code = centred(x + 235.0, top + 201.9, 333.2 * 920.0 / 800.0, 333.2 * 288.0 / 800.0)
+    o.pic(mut st, CODE, about(code, 1.0 + 0.2 * lift), shown)
+    let m = ez(t, 2.2, 0.95)
+    pointer(mut st, o, ARROW, 36.0 * press(t, PRESS_MATCH - PAIR), x + mix(252.0, 390.0, m), y + mix(471.0, 371.0, m), fade(t, 2.1, 0.15))
+    say(f, mut st, mut v, o, 3, PAIR_IT, t, 0.25, 0.4)
+}
+
+// 4 ── Studio opens on Workshop.
+priv fn open(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, o: On, t: f32) {
+    let big = bloodshot.glide_layout.workshop(o.shape, 2)
+    let m = ez(t, 1.9, 1.3)
+    let px = mix(420.0, 790.0, m)
+    let py = mix(560.0, 262.0, m)
+    let at = OPENS - OPEN
+    o.pic(mut st, 3u32, o.full(), 1.0)
+    if o.shape == 0 { o.pic(mut st, DUO_ATTIC, bloodshot.glide_layout.attic(0, 2), 1.0) }
+    o.pic(mut st, DUO_WORKSHOP, big, 1.0)
+    glide_window(mut st, o, big, DUO_LIST)
+    studio(mut st, o, bloodshot.glide_layout.studio(o.shape, 2), LAP, DUO + 2u32, NOTE.0, NOTE.1, px, py, 1.0)
+    let u = ez(t, at, 0.7)
+    if u > 0.0 {
+        studio(mut st, o, opening(big, u), DUO, DUO + 2u32, NOTE.0, NOTE.1, px, py, fade(t, at, 0.16))
+        bar(mut st, big, ez(t, 1.1, 0.35) * (1.0 - ez(t, 3.0, 0.35)))
+    }
+    say(f, mut st, mut v, o, 4, OPEN_IT, t, 0.3, 0.45)
+}
+
+// 5 ── Working in it: the note moves with the hand, on both screens.
+priv fn work(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, o: On, t: f32) {
+    let u = ez(t, GRAB - WORK, DROP - GRAB + 0.1)
+    let dx = mix(0.0, PUT.0 - NOTE.0, u)
+    let dy = mix(0.0, PUT.1 - NOTE.1, u * (2.0 - u))
+    let away = ez(t, 2.2, 1.1)
+    let px = 790.0 + dx - 330.0 * away
+    let py = 262.0 + dy + 190.0 * away
+    o.pic(mut st, 2u32, o.full(), 1.0)
+    if o.shape == 0 {
+        studio(mut st, o, bloodshot.glide_layout.studio(0, 1), NEAR, DUO + 2u32, NOTE.0 + dx, NOTE.1 + dy, px, py, 1.0)
+        o.pic(mut st, NEAR_ATTIC, bloodshot.glide_layout.attic(0, 1), 1.0)
+    }
+    studio(mut st, o, bloodshot.glide_layout.workshop(o.shape, 1), MON, MON + 2u32, NOTE.0 + dx, NOTE.1 + dy, px, py, 1.0)
+    say(f, mut st, mut v, o, 5, WORK_IT, t, 0.05, 0.05)
+}
+
+/// One device of shot 6: its own desktop, then another one opens on it, and the label says whose.
+priv fn swap(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, o: On, r: ui.Rect, own: u32, other: u32, name: str, shows: str, t: f32, at: f32, names: bool) {
+    if names {
+        let size: f32 = if o.shape == 0 { 17.0 } else { 14.0 }
+        let (_, ey, high) = bloodshot.glide_layout.framing(o.shape, 0)
+        let y = o.h * 0.5 + ey * o.h / high + (if o.shape == 0 { 34.0 } else { 26.0 })
+        small(f, mut st, mut v, name, name, r.x + r.w * 0.5, y, size, INK, fade(t, 0.2, 0.4))
+        small(f, mut st, mut v, shows, shows, r.x + r.w * 0.5, y + size * 1.4, size, ACCENT, fade(t, at + 0.25, 0.35))
+    } else {
+        o.pic(mut st, own, r, 1.0)
+        let u = ez(t, at, 0.7)
+        if u > 0.0 { o.pic(mut st, other, opening(r, u), fade(t, at, 0.16)) }
+    }
+}
+priv const SWAPS: (f32, f32, f32) = (0.9, 1.8, 2.7)
+// 6 ── Any of them, from any of them.
+priv fn any(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, o: On, t: f32) {
+    st.layer_begin(v, o.push(t, 0.014, PHONE - ANY))
+    o.pic(mut st, 1u32, o.full(), 1.0)
+    for pass in 0..2 {
+        if pass == 1 {
+            st.layer_end(v)
+            st.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+        }
+        swap(f, mut st, mut v, o, bloodshot.glide_layout.studio(o.shape, 0), ALL_STUDIO, STUDIO_WORK, "Mac", "showing Windows", t, SWAPS.0, pass == 1)
+        swap(f, mut st, mut v, o, bloodshot.glide_layout.workshop(o.shape, 0), ALL_WORK, WORK_ATTIC, "Windows", "showing Linux", t, SWAPS.1, pass == 1)
+        swap(f, mut st, mut v, o, bloodshot.glide_layout.attic(o.shape, 0), ALL_ATTIC, ATTIC_STUDIO, "Linux (preview)", "showing Mac", t, SWAPS.2, pass == 1)
+    }
+    say(f, mut st, mut v, o, 6, ANY_OF, t, 0.05, 0.2)
+    st.layer_end(v)
+}
+
+// 7 ── The phone.
+priv fn phone(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, o: On, t: f32) {
+    st.layer_begin(v, o.push(t, 0.012, 2.6))
+    o.pic(mut st, 4u32, o.full(), 1.0)
+    o.pic(mut st, PHONE_PIC, bloodshot.glide_layout.phone(o.shape), 1.0)
+    st.layer_end(v)
+    st.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+    say(f, mut st, mut v, o, 7, PHONE_TOO, t, 0.1, 0.25)
+    st.layer_end(v)
+}
+
+// 8 ── The name.
+priv fn end_card(f: Film, mut st: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>, o: On, t: f32) {
+    let x = o.w * 0.5
+    let y = o.h * 0.5
+    o.pic(mut st, LOCKUP, centred(x, y - 48.0, 330.0, 106.0), fade(t, 0.1, 0.4))
+    small(f, mut st, mut v, "url", SITE, x, y + 36.0, 30.0, ACCENT, fade(t, 0.45, 0.4))
+    small(f, mut st, mut v, "free", CLAIM, x, y + 92.0, 19.0, MUTED, fade(t, 0.7, 0.4))
+}
+
+// The loop ── Connect, move the note on the other computer, close; then the note is back where it was.
+priv fn loop_shot(mut st: bloodshot.Stage, o: On, t: f32) {
+    let big = bloodshot.glide_layout.workshop(3, 2)
+    let lap = bloodshot.glide_layout.studio(3, 2)
+    // the pointer's way over the big screen, in places of its 1280 x 720 desktop
+    let a = ez(t, 0.2, 0.9)
+    let b = ez(t, 2.4, 1.0)
+    let c = ez(t, 3.7, 1.2)
+    let d = ez(t, 5.1, 0.95)
+    let e = ez(t, 6.8, 1.1)
+    let (nx, ny) = (mix(NOTE.0, PUT.0, c), mix(NOTE.1, PUT.1, c * (2.0 - c)))
+    let px = mix(1010.0, 946.0, a) + (790.0 - 946.0) * b + (PUT.0 - NOTE.0) * c + (735.0 - 790.0 - PUT.0 + NOTE.0) * d + (1010.0 - 735.0) * e
+    let py = mix(560.0, 249.0, a) + (262.0 - 249.0) * b + (PUT.1 - NOTE.1) * c * (2.0 - c) + (18.0 - 262.0 - PUT.1 + NOTE.1) * d + (560.0 - 18.0) * e
+    let on = ez(t, 1.6, 0.7) - ez(t, 6.3, 0.6)
+    let here = t >= 1.6 && t < 6.9
+    o.pic(mut st, 3u32, o.full(), 1.0)
+    let arrow = if here { DUO + 2u32 } else { 0u32 }
+    studio(mut st, o, lap, LAP, arrow, nx, ny, px, py, 1.0)
+    // afterwards the note of the first moment fades in, so that the end meets the beginning
+    let back = fade(t, 7.1, 0.5)
+    if back > 0.0 { studio(mut st, o, lap, LAP, 0u32, NOTE.0, NOTE.1, 0.0, 0.0, back) }
+    o.pic(mut st, DUO_WORKSHOP, big, 1.0)
+    glide_window(mut st, o, big, if t >= 1.2 && t < 2.6 { DUO_LIST } else { LIST_CONNECT })
+    if on > 0.0 {
+        studio(mut st, o, opening(big, on), DUO, 0u32, nx, ny, 0.0, 0.0, if t < 4.0 { fade(t, 1.6, 0.16) } else { 1.0 - fade(t, 6.74, 0.16) })
+        bar(mut st, big, (ez(t, 2.1, 0.35) - ez(t, 3.2, 0.35) + ez(t, 5.6, 0.35)) * (if t < 6.3 { 1.0 } else { 0.0 }))
+    }
+    let k = big.w / 1280.0
+    pointer(mut st, o, DUO + 2u32, 34.0 * k * press(t, 1.15) * press(t, 6.2), big.x + px * k, big.y + py * k, 1.0)
+}
+
+// ── Sound: quiet clicks and one soft tone, made here. ──────────────────────────────────────────
+priv fn ns(s: f32) -> u64 { bloodshot.ms((s * 1000.0 + 0.5).to_u64()) }
+priv fn tone(mut tr: audio.sfx.Track, at: f32, gain: f64) {
+    tr.chime(ns(at), 293.66, 2600.0, 0.10, -0.12, gain)
+    tr.chime(ns(at + 0.03), 440.0, 2300.0, 0.06, 0.12, gain * 0.6)
+}
+priv fn sound(card: f32, path: str) needs { std.sys.Fs } fails { bloodshot.Error } {
+    let tr = audio.sfx.Track.new(ns(card + CARD_LEN), 48000u32)
+    tr.mouse_click(ns(PRESS_PAIR), 0.1, 0.5)
+    tr.mouse_click(ns(PRESS_MATCH), 0.2, 0.5)
+    tone(mut tr, OPENS, 0.11)
+    tr.key_tick(ns(GRAB), 0.05, 0.3)
+    tr.key_tick(ns(DROP), 0.15, 0.3)
+    tr.key_tick(ns(ANY + SWAPS.0), -0.4, 0.22)
+    tr.key_tick(ns(ANY + SWAPS.1), 0.0, 0.22)
+    tr.key_tick(ns(ANY + SWAPS.2), 0.4, 0.22)
+    tone(mut tr, card + 0.15, 0.09)
+    bloodshot.write_wav_i16(path, tr.master_clean(-26.0, -9.0))?
+}
+
+priv fn film(shape: u64, phone: bool) -> bloodshot.Scene<Film> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    let card = if phone { PHONE + PHONE_LEN } else { PHONE }
+    let len = if shape == 3 { LOOP_LEN } else { card + CARD_LEN }
+    let cuts: Vec<u64> = []
+    let clips: Vec<bloodshot.AudioClip> = []
+    if shape != 3 {
+        for c in [PICK, PAIR, OPEN, WORK, ANY, PHONE] { cuts.push(ns(c)) }
+        if phone { cuts.push(ns(card)) }
+        let wav = "img/.sound-${shape}-${phone}.wav"
+        sound(card, wav)?
+        clips.push(bloodshot.AudioClip.single(wav))
+    }
+    let .Some(head) = bloodshot.FaceTable.measure(HEAD) else { fail bloodshot.err(bloodshot.ErrorKind.Host, "../fonts is missing: run this from the film's folder") }
+    let .Some(body) = bloodshot.FaceTable.measure(TEXT) else { fail bloodshot.err(bloodshot.ErrorKind.Host, "../fonts is missing: run this from the film's folder") }
+    let (w, h) = bloodshot.glide_layout.size(shape)
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Promise")
+    seq.seek(ns(len))
+    bloodshot.Scene<Film> {
+        title: "Glide", duration_ns: ns(len), rig: Film { shape, phone, head: move head, body: move body }, tl: seq.compile_timeline()?
+        spec: bloodshot.CanvasSpec { shutter_samples: bloodshot.SubSamples(8u8), ..bloodshot.CanvasSpec.hd1080p60() }.with_size_px(bloodshot.EvenPx((w * 2.0).to_u32()), bloodshot.EvenPx((h * 2.0).to_u32()))
+        images: pictures(shape), cuts, audio: clips
+        fonts: [bloodshot.FontSpec { slot: HEAD, spec: HEAD_FILE.clone(), weight: 3u8 }, bloodshot.FontSpec { slot: TEXT, spec: TEXT_FILE.clone(), weight: 1u8 }]
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        let params = try { bloodshot.FilmParams.parse(std.os.args())? } catch { u => return cli.report(u) }
+        try {
+            params.apply_cli_overrides()?
+            let shape = params.float(bloodshot.FloatParam { name: "shape", domain: .Camera, initial: 0.0, min: 0.0, max: 3.0, help: "0 wide, 1 square, 2 tall, 3 the loop" })?
+            let phone = params.float(bloodshot.FloatParam { name: "phone", domain: .Camera, initial: 0.0, min: 0.0, max: 1.0, help: "1 with the shot of the phone, 0 without it" })?
+            match params.finish()? {
+                .Some(opts) => {
+                    let _ = bloodshot.register_font_file(HEAD_FILE, HEAD)
+                    let _ = bloodshot.register_font_file(TEXT_FILE, TEXT)
+                    bloodshot.run_scene_cli(film(shape.to_u64(), phone > 0.5)?, opts)
+                }
+                .None => 0u8
+            }
+        } catch { e => { std.sys.Stdio.eprintln("Glide film: ${e.detail}"); 1u8 } }
+    }
+}

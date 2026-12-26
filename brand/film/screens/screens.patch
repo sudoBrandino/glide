@@ -1,0 +1,110 @@
+--- a/windows/src/ui/prompt.rs
++++ b/windows/src/ui/prompt.rs
+@@ -446,6 +446,40 @@
+     }
+ 
+     #[test]
++    fn film() {
++        for (name, palette) in [("dark", DARK), ("light", LIGHT)] {
++            let steps = ["", "4", "48", "481", "4812", "48120", "481205"];
++            for (i, t) in steps.iter().enumerate() {
++                for hover in [false, true] {
++                    if hover && i < 6 { continue; }
++                    let mut q = typed();
++                    q.facts[0].1 = "Studio".into();
++                    let mut p = Shown::new(q);
++                    p.arm(true);
++                    p.typed = t.to_string();
++                    let caption = Caption { parts: vec![Part::Close], active: true, ..Default::default() };
++                    let mut w = Window::new(palette, (WIDTH, 300.0), 3.0);
++                    w.settle(|ui| _ = p.ui(ui));
++                    w.size.1 = p.height();
++                    w.settle(|ui| { let _ = p.ui(ui); caption.show(ui.ctx()); });
++                    if hover { let at = w.place(id("yes").with(0usize)).center(); eprintln!("{at:?}"); w.frame(0.3, vec![Event::PointerMoved(at)], |ui| { let _ = p.ui(ui); caption.show(ui.ctx()); }); w.settle(|ui| { let _ = p.ui(ui); caption.show(ui.ctx()); }); }
++                    w.save(&format!("film-typed-{i}{}-{name}", if hover { "h" } else { "" }));
++                }
++            }
++            let mut q = compare();
++            q.heading = "Pair this PC with the computer at studio.local:7420?".into();
++            let mut p = Shown::new(q);
++            p.arm(true);
++            let caption = Caption { parts: vec![Part::Close], active: true, ..Default::default() };
++            let mut w = Window::new(palette, (WIDTH, 300.0), 3.0);
++            w.settle(|ui| _ = p.ui(ui));
++            w.size.1 = p.height();
++            w.settle(|ui| { let _ = p.ui(ui); caption.show(ui.ctx()); });
++            w.save(&format!("film-compare-{name}"));
++        }
++    }
++
++    #[test]
+     fn a_stray_key_allows_nothing() {
+         let mut p = Shown::new(compare());
+         let mut w = open(&mut p);
+--- a/windows/src/ui/session.rs
++++ b/windows/src/ui/session.rs
+@@ -404,6 +404,21 @@
+     }
+ 
+     #[test]
++    fn film() {
++        let mut p = Panels::default();
++        let Some(dir) = std::env::var_os("GLIDE_UI_SHOTS") else { return };
++        for (n, l, f) in [("studio", "Studio", true), ("workshop", "Workshop", true), ("attic", "Attic", true)] {
++            let q = p.bar(&Bar { label: l.into(), connected: true, fullscreen: f, ..Default::default() }, 3.0, 3840);
++            // With its transparency: straight alpha from premultiplied.
++            let px: Vec<u8> = q.pixels.iter().flat_map(|v| { let a = v >> 24; let u = |s: u32| if a == 0 { 0 } else { (((v >> s) & 255) * 255 / a).min(255) as u8 }; [u(16), u(8), u(0), a as u8] }).collect();
++            let file = std::fs::File::create(std::path::Path::new(&dir).join(format!("film-bar-{n}.png"))).unwrap();
++            let mut e = png::Encoder::new(std::io::BufWriter::new(file), q.w, q.h);
++            e.set_color(png::ColorType::Rgba);
++            e.write_header().unwrap().write_image_data(&px).unwrap();
++        }
++    }
++
++    #[test]
+     fn pictures() {
+         let mut p = Panels::default();
+         let numbers: Vec<String> = ["Glide · Studio Mac", " 60 fps   decode 3.1 ms   rtt 2.4 ms", "24.6 Mbps UDP   3840x2160 HEVC 4:2:0", "mode hybrid [4:4:4]   sharp 12   rects 311", "view 2560x1440   Direct3D 11", "audio 58 ms   underruns 0"].map(String::from).into();
+--- a/windows/src/ui/computers.rs
++++ b/windows/src/ui/computers.rs
+@@ -1326,6 +1326,40 @@
+         vec![vec![Event::PointerMoved(at)], vec![b(true)], vec![b(false)]]
+     }
+ 
++    #[test]
++    fn film() {
++        let list = |here: &str, opening: bool, open: bool, paired: bool| -> Computers {
++            let all = [("studio", "Studio", "studio.local", "Mac"), ("workshop", "Workshop", "workshop.local", "Windows"), ("attic", "Attic", "attic.local", "Linux"), ("desk", "Front desk", "front-desk.local", "Windows")];
++            let rows = all.into_iter().filter(|r| r.0 != here).enumerate().map(|(i, (id, n, a, s))| {
++                let first = i == 0;
++                Row { online: Some(true), system: Some(s), active: first && open, paired: !first || paired, status: if first && !paired { "Not paired" } else { "Paired" }.into(), last_used: ["Just now", "Yesterday", "3 days ago"][i].into(), ..row(id, n, a) }
++            }).collect();
++            let mut f = facts();
++            f.groups = vec![];
++            if opening { f.opening = vec![all.iter().find(|r| r.0 != here).unwrap().0.into()]; }
++            let mut v = Computers::new(f);
++            v.set_rows(rows, None);
++            v
++        };
++        for (name, p) in [("dark", DARK), ("light", LIGHT)] {
++            for (what, mut v, at) in [
++                ("pair", list("workshop", false, false, false), None),
++                ("connect", list("workshop", false, false, true), None),
++                ("connect-hover", list("workshop", false, false, true), Some(pos2(700.0, 178.0))),
++                ("connecting", list("workshop", true, false, true), None),
++                ("open", list("workshop", false, true, true), None),
++            ] {
++                let mut w = Window::new(p, (820.0, 540.0), 3.0);
++                let caption = Caption { parts: vec![Part::Minimize, Part::Maximize, Part::Close], active: true, ..Default::default() };
++                let mut ui = |ui: &mut Ui| { drop(v.ui(ui)); caption.show(ui.ctx()); };
++                w.settle(&mut ui);
++                if let Some(at) = at { w.frame(0.05, vec![Event::PointerMoved(at)], &mut ui); }
++                w.settle(&mut ui);
++                w.save(&format!("film-list-{what}-{name}"));
++            }
++        }
++    }
++
+     /// Pictures of every state, to look at (`GLIDE_UI_SHOTS`).
+     #[test]
+     fn pictures() {
