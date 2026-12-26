@@ -65,8 +65,11 @@ public struct MacPermission: Equatable, Sendable {
     /// that asked, but the running Glide has asked already, and asking again doesn't bring it back.
     public var clearsFirst: Bool { perApp }
 
-    /// A grant of an earlier Glide with another signature looks switched on, and doesn't count for this one.
-    public static let alreadyOn = "Already on? Switch it off and on again."
+    /// A grant of an earlier Glide with another signature looks switched on, and doesn't count for this one. The entry keeps
+    /// the signature it was made for, also when it is switched off and on (seen on 27.3.1); only a new entry gets the new one.
+    public static let alreadyOn = "Already on? Select it, click \u{2212}, then + and choose Glide."
+    /// The same, where Glide's icon is dragged into the list.
+    public static let alreadyOnDrag = "Already on? Select it and click \u{2212} first."
 
     /// Shown instead when it was allowed for some apps only.
     public static let someApps = MacPermission(
