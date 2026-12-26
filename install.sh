@@ -1227,7 +1227,7 @@ pairing() {
     info "${D}(Not set up yet? In PowerShell: irm https://raw.githubusercontent.com/$GLIDE_REPO/main/install.ps1 | iex)${N}"
     confirm "Open the pairing window now?" y || return 0
   fi
-  "$bin" --pair </dev/tty || warn "not paired. Pair later from the menu bar: Glide → Pair New Viewer…"
+  "$bin" --pair </dev/tty || warn "not paired. Pair later in Glide → Settings → This Computer → Pair New Viewer…"
 }
 
 # Last, so that it isn't missed.

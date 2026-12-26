@@ -296,7 +296,7 @@ struct WhereToPair: View {
             }
         }
         .padding(.top, 14)
-        .sheet(item: $shown) { s in HelpSheet(title: "On \(s.type.theOther)", lines: AppModel.shared.words.start(on: s.type)) }
+        .sheet(item: $shown) { s in HelpSheet(title: s.type == .linux ? "On the Linux computer" : "On \(s.type.theOther)", lines: AppModel.shared.words.start(on: s.type)) }
     }
 
     private var links: some View {

@@ -63,14 +63,15 @@ public struct DeviceWords: Equatable, Sendable {
     public func start(on type: HostType) -> [(title: String, text: String)] {
         let install = ("Install Glide there", "It is free: getglide.dev")
         let then = ("Come back here", "The computer shows up by itself if it is in the same network. Then "
-            + (type == .mac ? "you compare six digits, once." : "you type six digits there, once."))
+            + (type == .mac ? "you compare six digits, once." : "you type six digits there, once.") + " If it doesn’t show up, enter its address: that page has it.")
         switch type {
         case .mac:
-            return [install, ("Allow it to be controlled", "Glide → Settings → This Computer: turn on “Allow this computer to be controlled”."), ("Start pairing", "Glide → Pair New Viewer…"), then]
+            return [install, ("Allow it to be controlled", "Glide → Settings → This Computer: turn on “Allow this computer to be controlled”, and give Glide the two permissions it asks for."), ("Start pairing", "Choose Pair New Viewer… on the same page."), then]
         case .linux:
-            return [install, ("Allow it to be controlled", "In a terminal: glide host on"), ("Start pairing", "In a terminal: glide host pair"), then]
+            return [install, ("Allow it to be controlled", "Open Glide → This computer and turn on “Allow this computer to be controlled”. If you see Allow Glide…, choose it: it opens the firewall. (In a terminal: glide host on)"),
+                    ("Start pairing", "Choose Pair a computer on the same page. (In a terminal: glide host pair)"), then]
         case .windows, .unknown:
-            return [install, ("Allow it to be controlled", "Open Glide → This computer and turn on “Allow this computer to be controlled”."), ("Start pairing", "Choose Pair a computer on the same page."), then]
+            return [install, ("Allow it to be controlled", "Open Glide → This computer and turn on “Allow this computer to be controlled”. If Windows asks about the firewall, allow Glide on private networks. If the page offers Repair, choose that."), ("Start pairing", "Choose Pair a computer on the same page."), then]
         }
     }
 

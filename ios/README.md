@@ -10,6 +10,18 @@ Controls a Mac, a Windows PC or a Linux computer that runs Glide. How it works a
 | `Kit/Core/GlideCore` | a link to `mac/Sources/GlideCore`: the same files as in the Mac app |
 | `UITests/` | goes through the whole app once and takes pictures |
 
+## First connection
+
+1. On the computer you want to control, install Glide, open its page **This computer** (on a Mac: **Settings → This
+   Computer**) and turn on **Allow this computer to be controlled**. A Mac asks for two permissions, and Windows or Linux
+   may ask about the firewall.
+2. On the same page choose **Pair a computer** (on a Mac: **Pair New Viewer…**).
+3. In the app, allow it to find devices in your network. The computer shows up; tap **Pair**, or enter its address.
+4. The app shows six digits. A Mac shows them, too: compare. Windows and Linux ask for them: type them there.
+
+Both must be in the same network, or connected with a VPN such as Tailscale. The app can't use a
+[meeting point](../meet/README.md) yet.
+
 ## Build
 
 Open `Glide.xcodeproj` in Xcode 26 or newer (iOS 17 or newer on the device). A simulator needs no Apple

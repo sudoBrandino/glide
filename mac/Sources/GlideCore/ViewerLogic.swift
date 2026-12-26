@@ -354,7 +354,7 @@ public enum ViewerStatusText {
     public static func startPairing(_ type: HostType) -> String {
         switch type {
         case .windows: return "On the PC open Glide → This computer and choose Pair a computer"
-        case .mac: return "On the Mac choose Glide → Pair New Viewer…"
+        case .mac: return "On the Mac open Glide → Settings → This Computer and choose Pair New Viewer…"
         case .linux: return "On the other computer run “glide host pair”"
         case .unknown: return "On the other computer choose Pair a computer (Windows) or Pair New Viewer… (Mac), or run “glide host pair” (Linux)"
         }
