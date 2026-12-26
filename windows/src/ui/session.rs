@@ -203,7 +203,7 @@ impl Panels {
             p.rect(up, round, c.surface.lerp_to_gamma(c.subtle, 0.35).gamma_multiply(0.97), Stroke::new(1.0, c.border_strong), StrokeKind::Inside);
         };
         // Red, as everywhere, once somebody listens.
-        let heard = |c: &Palette| if b.microphone == Some(true) { c.danger } else { c.accent_hover };
+        let heard = |c: &Palette| if b.microphone == Some(true) { c.danger } else { c.accent_ink };
         if b.small {
             return self.picture(scale, |p, c| {
                 let r = Rect::from_min_size(pos2(AROUND, 0.0), vec2(SMALL, 30.0));
@@ -246,7 +246,7 @@ impl Panels {
             x += 13.0;
             for m in marks {
                 let usb = m == icons::USB;
-                m.draw(p, pos2(x + 8.0, my), 16.0, if m == icons::MICROPHONE { heard(c) } else { c.accent_hover });
+                m.draw(p, pos2(x + 8.0, my), 16.0, if m == icons::MICROPHONE { heard(c) } else { c.accent_ink });
                 x += 21.0;
                 if let Some(t) = count.as_ref().filter(|_| usb) {
                     x += text(p, pos2(x - 2.0, my), Align2::LEFT_CENTER, t, Type::Caption, c.muted).width() + 4.0;
@@ -307,7 +307,7 @@ impl Panels {
             card(p, r, 16.0, c, 0.97);
             p.rect_filled(Rect::from_center_size(mark, Vec2::splat(44.0)), R_CARD, c.accent.gamma_multiply(0.18));
             if !s.busy {
-                icons::DESKTOP.draw(p, mark, 22.0, c.accent_hover);
+                icons::DESKTOP.draw(p, mark, 22.0, c.accent_ink);
             }
             let x = mark.x + 22.0 + 18.0;
             // One or two short lines stand in the middle, beside the mark.
@@ -331,8 +331,8 @@ impl Panels {
         self.picture(scale, |p, c| {
             let r = Rect::from_min_size(Pos2::ZERO, Vec2::splat(28.0));
             match turn {
-                Some(t) => super::widgets::spinning(p, r.center(), 9.0, c.accent_hover, t),
-                None => [-7.0, 0.0, 7.0].into_iter().for_each(|x| icons::dot(p, r.center() + vec2(x, 0.0), 2.0, c.accent_hover)),
+                Some(t) => super::widgets::spinning(p, r.center(), 9.0, c.accent_ink, t),
+                None => [-7.0, 0.0, 7.0].into_iter().for_each(|x| icons::dot(p, r.center() + vec2(x, 0.0), 2.0, c.accent_ink)),
             }
             (r.size(), r)
         })

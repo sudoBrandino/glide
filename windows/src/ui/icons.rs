@@ -1,7 +1,7 @@
 //! Glide's icons: 24 × 24 line drawings, drawn as strokes so they are sharp at every scale and take
 //! any color. The brand mark is `brand/logo/glide-mark-*.svg`.
 
-use super::theme::Palette;
+use super::theme::{Palette, MARK_DARK};
 use egui::{pos2, vec2, Color32, ColorImage, Mesh, Painter, Pos2, Rect, Shape, TextureHandle, TextureOptions, Vec2};
 
 /// An SVG path of `M`, `L`, `H`, `V`, `C` and `Z` with absolute coordinates.
@@ -27,7 +27,8 @@ pub const THIS_COMPUTER: Icon = Icon("M 12.5 4.5 H 5.5 C 4.4 4.5 3.5 5.4 3.5 6.5
 pub const SETTINGS: Icon = Icon("M 4 8 H 12.8 M 17.8 8 H 20 M 17.8 8 C 17.8 9.4 16.7 10.5 15.3 10.5 C 13.9 10.5 12.8 9.4 12.8 8 C 12.8 6.6 13.9 5.5 15.3 5.5 C 16.7 5.5 17.8 6.6 17.8 8 Z M 4 16 H 6.2 M 11.2 16 H 20 M 11.2 16 C 11.2 17.4 10.1 18.5 8.7 18.5 C 7.3 18.5 6.2 17.4 6.2 16 C 6.2 14.6 7.3 13.5 8.7 13.5 C 10.1 13.5 11.2 14.6 11.2 16 Z");
 pub const ORGANIZATION: Icon = Icon("M 5 19.5 V 6 C 5 5.2 5.7 4.5 6.5 4.5 H 13 C 13.8 4.5 14.5 5.2 14.5 6 V 19.5 M 14.5 10 H 17.5 C 18.3 10 19 10.7 19 11.5 V 19.5 M 3 19.5 H 21 M 8.3 8.5 H 11.2 M 8.3 12 H 11.2 M 8.3 15.5 H 11.2");
 pub const KEYBOARD: Icon = Icon("M 5 6.5 H 19 C 20.1 6.5 21 7.4 21 8.5 V 15.5 C 21 16.6 20.1 17.5 19 17.5 H 5 C 3.9 17.5 3 16.6 3 15.5 V 8.5 C 3 7.4 3.9 6.5 5 6.5 Z M 6.8 10 H 7 M 10.2 10 H 10.4 M 13.6 10 H 13.8 M 17 10 H 17.2 M 8.5 14 H 15.5");
-pub const ADVANCED: Icon = Icon("M 9 7.5 L 4.5 12 L 9 16.5 M 15 7.5 L 19.5 12 L 15 16.5");
+/// Three sliders, upright: what is set by hand.
+pub const ADVANCED: Icon = Icon("M 5.5 4.5 V 12.3 M 5.5 16.7 V 19.5 M 7.7 14.5 C 7.7 15.7 6.7 16.7 5.5 16.7 C 4.3 16.7 3.3 15.7 3.3 14.5 C 3.3 13.3 4.3 12.3 5.5 12.3 C 6.7 12.3 7.7 13.3 7.7 14.5 Z M 12 4.5 V 6.3 M 12 10.7 V 19.5 M 14.2 8.5 C 14.2 9.7 13.2 10.7 12 10.7 C 10.8 10.7 9.8 9.7 9.8 8.5 C 9.8 7.3 10.8 6.3 12 6.3 C 13.2 6.3 14.2 7.3 14.2 8.5 Z M 18.5 4.5 V 10.8 M 18.5 15.2 V 19.5 M 20.7 13 C 20.7 14.2 19.7 15.2 18.5 15.2 C 17.3 15.2 16.3 14.2 16.3 13 C 16.3 11.8 17.3 10.8 18.5 10.8 C 19.7 10.8 20.7 11.8 20.7 13 Z");
 /// Windows asks for an administrator.
 pub const SHIELD: Icon = Icon("M 12 3.8 L 18.8 6.3 V 11.5 C 18.8 15.6 16.1 18.8 12 20.3 C 7.9 18.8 5.2 15.6 5.2 11.5 V 6.3 L 12 3.8 Z");
 pub const POWER: Icon = Icon("M 12 4 V 11.5 M 7.6 6.8 C 5.9 8.1 4.8 10.1 4.8 12.4 C 4.8 16.4 8 19.6 12 19.6 C 16 19.6 19.2 16.4 19.2 12.4 C 19.2 10.1 18.1 8.1 16.4 6.8");
@@ -215,9 +216,14 @@ pub fn dots(p: &Painter, center: Pos2, color: Color32) {
 
 /// The brand mark in the square `r`.
 pub fn mark(p: &Painter, r: Rect, c: &Palette) {
-    for (path, color) in MARK.into_iter().zip([c.text, c.accent]) {
+    for (path, color) in MARK.into_iter().zip([c.text, if c.dark && !c.contrast { MARK_DARK } else { c.accent }]) {
         stroke(p, path, 128.0, r.center(), r.width(), 14.5 * r.width() / 128.0, color);
     }
+}
+
+/// A ring as wide as a [`dot`] of `radius`.
+pub fn ring(p: &Painter, at: Pos2, radius: f32, color: Color32) {
+    p.circle_stroke(at, radius - 0.75, egui::Stroke::new(1.5, color));
 }
 
 /// A round dot: egui's own small circles have eight corners.

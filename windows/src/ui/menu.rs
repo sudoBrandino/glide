@@ -292,7 +292,7 @@ impl<C: Copy> Menu<C> {
                 let ink = if on { ink } else { c.faint };
                 p.rect_filled(row, 6.0, fill);
                 let my = row.center().y;
-                let mark = if c.contrast { ink } else { c.accent_hover };
+                let mark = if c.contrast { ink } else { c.accent_ink };
                 let quiet = if here && c.contrast { ink } else if on { c.muted } else { c.faint };
                 match (item, checked) {
                     (Item::Cmd { radio: true, .. }, Some(true)) => {

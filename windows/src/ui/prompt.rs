@@ -215,11 +215,11 @@ impl Shown {
     fn content(&mut self, ui: &mut Ui, r: Rect, enter: &mut bool) -> f32 {
         let c = Palette::of(ui.ctx());
         let (icon, ink) = match self.prompt.mark {
-            Mark::Info => (icons::INFO, c.accent),
+            Mark::Info => (icons::INFO, c.accent_ink),
             Mark::Attention => (icons::INFO, c.warning),
-            Mark::Pair => (icons::THIS_COMPUTER, c.accent),
-            Mark::Key => (icons::SHIELD, c.accent),
-            Mark::Organization => (icons::ORGANIZATION, c.accent),
+            Mark::Pair => (icons::THIS_COMPUTER, c.accent_ink),
+            Mark::Key => (icons::SHIELD, c.accent_ink),
+            Mark::Organization => (icons::ORGANIZATION, c.accent_ink),
         };
         let ink = if c.contrast { c.text } else { ink };
         badge(ui, Rect::from_min_size(r.min, vec2(40.0, 40.0)), icon, ink, &c);
@@ -286,8 +286,7 @@ impl Shown {
 fn badge(ui: &Ui, r: Rect, icon: Icon, ink: Color32, c: &Palette) {
     let fill = if c.contrast { c.surface } else { ink.gamma_multiply(if c.dark { 0.18 } else { 0.10 }) };
     ui.painter().rect(r, R_CARD, fill, Stroke::new(if c.contrast { 1.0 } else { 0.0 }, c.text), StrokeKind::Inside);
-    let bright = if c.dark && !c.contrast && ink == c.accent { c.accent_hover } else { ink };
-    icon.draw(ui.painter(), r.center(), 21.0, bright);
+    icon.draw(ui.painter(), r.center(), 21.0, ink);
 }
 
 /// Where the code is typed. Whether Enter was pressed in it.
@@ -322,7 +321,7 @@ fn code_field(ui: &mut Ui, at: Rect, typed: &mut String, c: &Palette) -> bool {
     let name = "The code the other computer shows";
     ui.ctx().accesskit_node_builder(me, |n| n.set_label(name));
     let focus = w::ease(ui.ctx(), me.with("focus"), e.has_focus());
-    let edge = c.border_strong.lerp_to_gamma(c.accent, focus);
+    let edge = c.border_strong.lerp_to_gamma(c.accent_ink, focus);
     ui.painter().rect_stroke(at, R_CONTROL, Stroke::new(1.0 + 0.5 * focus, edge), StrokeKind::Inside);
     if focus > 0.0 && !c.contrast {
         ui.painter().rect_stroke(at, R_CONTROL, Stroke::new(3.0, edge.gamma_multiply(0.22 * focus)), StrokeKind::Outside);

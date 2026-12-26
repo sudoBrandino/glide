@@ -124,7 +124,8 @@ pub fn described(ui: &Ui, id: Id, about: &str) {
 
 /// A title, which screen readers can jump to.
 pub fn heading(ui: &Ui, id: Id, at: Pos2, anchor: Align2, s: &str, t: Type) -> Rect {
-    let r = text(ui.painter(), at, anchor, s, t, Palette::of(ui.ctx()).text);
+    let c = Palette::of(ui.ctx());
+    let r = text(ui.painter(), at, anchor, s, t, if t == Type::Group { c.muted } else { c.text });
     ui.interact(r, id, Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::Heading, true, s));
     r
 }
@@ -133,7 +134,7 @@ pub fn heading(ui: &Ui, id: Id, at: Pos2, anchor: Align2, s: &str, t: Type) -> R
 pub fn focus_ring(ui: &Ui, r: &Response, rect: Rect, radius: f32) {
     if r.has_focus() && keyboard_used(ui.ctx()) {
         let c = Palette::of(ui.ctx());
-        ui.painter().rect_stroke(rect.expand(2.0), radius + 2.0, Stroke::new(2.0, if c.contrast { c.text } else { c.accent_hover }), StrokeKind::Outside);
+        ui.painter().rect_stroke(rect.expand(2.0), radius + 2.0, Stroke::new(2.0, if c.contrast { c.text } else { c.accent_ink }), StrokeKind::Outside);
     }
 }
 
@@ -345,7 +346,7 @@ impl Field<'_> {
         if let Some(i) = self.icon {
             i.draw(p, pos2(rect.left() + 18.0, rect.center().y), 16.0, c.faint.lerp_to_gamma(c.text, focus));
         }
-        let edge = if self.error { c.danger } else { c.border.lerp_to_gamma(c.border_strong, hover).lerp_to_gamma(c.accent, focus) };
+        let edge = if self.error { c.danger } else { c.border.lerp_to_gamma(c.border_strong, hover).lerp_to_gamma(c.accent_ink, focus) };
         p.rect_stroke(rect, R_CONTROL, Stroke::new(1.0 + 0.5 * focus, edge), StrokeKind::Inside);
         if focus > 0.0 && !c.contrast {
             p.rect_stroke(rect, R_CONTROL, Stroke::new(3.0, edge.gamma_multiply(0.22 * focus)), StrokeKind::Outside);
@@ -381,7 +382,7 @@ pub fn text_box(ui: &mut Ui, id: Id, rect: Rect, name: &str, value: &mut String,
     field_menu(ui, &e, value, out.cursor_range);
     ui.ctx().accesskit_node_builder(id, |n| n.set_label(name));
     let focus = ease(ui.ctx(), id.with("focus"), e.has_focus());
-    let edge = if error { c.danger } else { c.border.lerp_to_gamma(c.border_strong, hover).lerp_to_gamma(c.accent, focus) };
+    let edge = if error { c.danger } else { c.border.lerp_to_gamma(c.border_strong, hover).lerp_to_gamma(c.accent_ink, focus) };
     ui.painter().rect_stroke(rect, R_CONTROL, Stroke::new(1.0 + 0.5 * focus, edge), StrokeKind::Inside);
     if focus > 0.0 && !c.contrast {
         ui.painter().rect_stroke(rect, R_CONTROL, Stroke::new(3.0, edge.gamma_multiply(0.22 * focus)), StrokeKind::Outside);
@@ -393,12 +394,17 @@ pub fn text_box(ui: &mut Ui, id: Id, rect: Rect, name: &str, value: &mut String,
 pub fn segments(ui: &Ui, id: Id, rect: Rect, name: &str, all: &[&str], at: usize) -> Option<usize> {
     let c = Palette::of(ui.ctx());
     let p = ui.painter();
-    p.rect(rect, R_CONTROL, if c.contrast { c.surface } else { c.subtle }, Stroke::new(1.0, c.border), StrokeKind::Inside);
+    // A groove, and what holds raised in it. Only a contrast theme needs lines around them.
+    let edge = |x: Color32| Stroke::new(if c.contrast { 1.0 } else { 0.0 }, x);
+    p.rect(rect, R_CONTROL + 1.0, if c.contrast { c.surface } else if c.dark { c.bg } else { c.elevated }, edge(c.border), StrokeKind::Inside);
     let w = (rect.width() - 6.0) / all.len() as f32;
     let place = |i: f32| Rect::from_min_size(pos2(rect.left() + 3.0 + w * i, rect.top() + 3.0), vec2(w, rect.height() - 6.0));
     // The mark slides to what was chosen.
     let to = ui.ctx().animate_value_with_time(id.with("at"), at as f32, if motion(ui.ctx()) { FAST } else { 0.0 });
-    p.rect(place(to), R_CONTROL - 2.0, if c.contrast { c.accent } else { c.accent_muted }, Stroke::new(1.0, c.accent.gamma_multiply(0.6)), StrokeKind::Inside);
+    if !c.contrast {
+        p.add(egui::Shadow { offset: [0, 1], blur: 3, spread: 0, color: Color32::from_black_alpha(if c.dark { 110 } else { 44 }) }.as_shape(place(to), R_CONTROL - 2.0));
+    }
+    p.rect(place(to), R_CONTROL - 2.0, if c.contrast { c.accent } else if c.dark { c.elevated.lerp_to_gamma(c.border_strong, 0.4) } else { c.surface }, edge(c.accent), StrokeKind::Inside);
     ui.ctx().accesskit_node_builder(id, |n| {
         n.set_role(Role::RadioGroup);
         n.set_label(name);
@@ -412,11 +418,11 @@ pub fn segments(ui: &Ui, id: Id, rect: Rect, name: &str, all: &[&str], at: usize
         resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, i == at, format!("{name}: {label}")));
         let hover = ease(ui.ctx(), me.with("hover"), resp.hovered() && i != at);
         if hover > 0.0 {
-            p.rect_filled(r.shrink(1.0), R_CONTROL - 3.0, c.elevated.gamma_multiply(0.8 * hover));
+            p.rect_filled(r.shrink(1.0), R_CONTROL - 3.0, if c.dark { c.elevated } else { c.surface }.gamma_multiply(0.5 * hover));
         }
         let on = 1.0 - (to - i as f32).abs().min(1.0);
         let ink = c.muted.lerp_to_gamma(c.text, hover.max(on));
-        text_in(p, r.center(), Align2::CENTER_CENTER, label, Type::Label, if c.contrast && i == at { c.on_accent } else { ink }, w - 8.0);
+        text_in(p, r.center(), Align2::CENTER_CENTER, label, if i == at { Type::Label } else { Type::Body }, if c.contrast && i == at { c.on_accent } else { ink }, w - 8.0);
         focus_ring(ui, &resp, r, R_CONTROL - 2.0);
         if resp.clicked() && i != at {
             chosen = Some(i);
@@ -618,6 +624,11 @@ impl<A> Ask<A> {
     }
 }
 
+/// The height of a place in the sidebar.
+pub const NAV: f32 = 38.0;
+/// Where a window's title stands, beside the name above the places.
+pub const TITLE: f32 = 52.0;
+
 /// The ground of the places at a window's left.
 pub fn sidebar(ui: &Ui, r: Rect) {
     let c = Palette::of(ui.ctx());
@@ -626,7 +637,7 @@ pub fn sidebar(ui: &Ui, r: Rect) {
     p.vline(r.right() - 0.5, r.y_range(), Stroke::new(1.0, c.border.gamma_multiply(if c.contrast { 1.0 } else { 0.8 })));
 }
 
-/// A place in the sidebar.
+/// A place in the sidebar, named in the first line of `at`.
 pub fn nav(ui: &Ui, me: Id, at: Rect, name: &str, icon: Icon, here: bool) -> Response {
     let c = Palette::of(ui.ctx());
     let r = ui.interact(at, me, Sense::click());
@@ -636,10 +647,11 @@ pub fn nav(ui: &Ui, me: Id, at: Rect, name: &str, icon: Icon, here: bool) -> Res
     let rest = if here { c.elevated } else { c.elevated.gamma_multiply(0.6 * hover) };
     p.rect(at, R_CONTROL, rest, Stroke::new(if c.contrast && (here || hover > 0.0) { 1.0 } else { 0.0 }, c.accent), StrokeKind::Inside);
     let ink = if here { c.text } else { c.muted.lerp_to_gamma(c.text, hover) };
-    icon.draw(p, pos2(at.left() + 20.0, at.center().y), 19.0, if here && !c.contrast { if c.dark { c.accent_hover } else { c.accent } } else { ink });
+    let mid = at.top() + NAV / 2.0;
+    icon.draw(p, pos2(at.left() + 20.0, mid), 19.0, ink);
     // Only the icon where the bar is narrow.
     if at.width() > 80.0 {
-        text_in(p, pos2(at.left() + 40.0, at.center().y), Align2::LEFT_CENTER, name, Type::Label, ink, at.width() - 48.0);
+        text_in(p, pos2(at.left() + 40.0, mid), Align2::LEFT_CENTER, name, if here { Type::Label } else { Type::Body }, ink, at.width() - 48.0);
     }
     focus_ring(ui, &r, at, R_CONTROL);
     r
@@ -970,7 +982,7 @@ impl Rtl {
         });
         let color = c.accent.gamma_multiply(if c.contrast { 1.0 } else { 0.4 });
         p.set(under, egui::Shape::Vec(boxes.into_iter().map(|(l, r)| egui::Shape::rect_filled(Rect::from_x_y_ranges(l..=r, self.y), 0.0, color)).collect()));
-        p.vline(self.caret(to), self.y, Stroke::new(1.5, c.accent));
+        p.vline(self.caret(to), self.y, Stroke::new(1.5, c.accent_ink));
     }
 }
 
