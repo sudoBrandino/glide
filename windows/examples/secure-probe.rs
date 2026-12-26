@@ -111,6 +111,8 @@ mod probe {
                 pointer();
                 screenshot(file);
             }),
+            // Only whether it takes keys.
+            ["set-up-ready"] => on_set_up(keys),
             // Keys for it, as from the PC's own keyboard: "_" is Space, "|" is Tab, "^" opens the menu of what has the keys.
             ["set-up-keys", text] => on_set_up(|_| type_here(text)),
             // Windows says that it is the active one again, as when it comes back to the screen.
