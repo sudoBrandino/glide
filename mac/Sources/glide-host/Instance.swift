@@ -423,13 +423,12 @@ enum Instance {
         guard launchdLabel == nil, isAppBundle, isInApplications, !isTranslocated, !hasSystemAgent,
               let a = ownScriptAgent, let data = try? Data(contentsOf: a.url), removeScriptAgent() else { return false }
         do {
-            // macOS says "enabled" without the own item too, for the LaunchAgent that was there, but then
-            // it refuses to register one. First without turning anything off: that entry stays as it is.
+            // macOS says "enabled" for the LaunchAgent that was there too, and turns that off here. But then
+            // it refuses to register an own item; the file, written again, turns it on again.
             if loginService.status == .enabled {
-                try loginService.register()
-                log("login item: the app's own login item is there too; registering it again (it starts and takes over from this copy)")
                 try loginService.unregister()
                 try loginService.register()
+                log("login item: the app's own login item was there too; registered it again (it starts and takes over from this copy)")
                 return true
             }
             log("login item: only the LaunchAgent; putting it back")

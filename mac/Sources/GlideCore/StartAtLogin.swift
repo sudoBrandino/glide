@@ -84,8 +84,8 @@ public enum StartAtLogin {
     //   the first update from 0.9 can need it twice (measured on macOS 27.3.1).
     // - Both (install.sh wrote its LaunchAgent while the app's own item was on): the own item stays in
     //   charge at login, and writing the file again doesn't renew it. Until the next login macOS shows
-    //   nothing of that, so with another build the file goes away first. Registering the own item works then only if it
-    //   was there; next to the LaunchAgent's entry alone macOS refuses it.
+    //   nothing of that, so with another build the file goes away first. Turning the own item off and on
+    //   works then only if it was there; with only the LaunchAgent's entry macOS refuses it.
 
     /// What launchd has under Glide's label.
     public enum Job: Equatable, Sendable {
