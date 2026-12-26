@@ -943,6 +943,9 @@ PLIST
   # (glide-setup) counts as another build: what was there before isn't known. The same plist is left
   # alone for the build macOS already starts at login, and when the user turned Glide off in System
   # Settings.
+  # A slow Mac may still have the app's own item, which has a label of its own since 1.0: turned off here,
+  # or Glide would be started twice. This leaves the LaunchAgent alone (Instance.unregisterAppLoginItem).
+  if [[ "$(own_state "$APP")" == enabled ]]; then login_item_unregister "$APP" >/dev/null || true; fi
   state="$(login_state "$APP")"
   if [[ $renew == 1 && -n "$state" && "$state" != notFound ]]; then ENTRY_KEPT=1; fi
   if [[ -f "$PLIST" ]] && cmp -s "$new_plist" "$PLIST" &&

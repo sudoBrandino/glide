@@ -282,7 +282,9 @@ echo "\$0 \$*" >> "$T/paths.log"
 case "\$*" in
   "--login-item status") echo "login-item=onViaScript"; echo "app-login-item=\$(cat "$STATE")"
     [[ ! -e "$T/own-state" ]] || echo "own-login-item=\$(cat "$T/own-state")" ;;
-  "--login-item unregister"|"--login-item off") echo notRegistered > "$STATE" ;;
+  "--login-item unregister"|"--login-item off")   # its own item first, as the app does
+    if [[ "\$(cat "$T/own-state" 2>/dev/null)" == enabled ]]; then echo notRegistered > "$T/own-state"
+    else echo notRegistered > "$STATE"; fi ;;
   *) exec "$BIN" "\$@" ;;
 esac
 STUB
@@ -415,6 +417,13 @@ wait "$GONE_PID" 2>/dev/null || true
 check "  that item is stopped" test ! -e "$T/own-job"
 check "  the LaunchAgent is there" test -f "$PLIST"
 check "  nothing about an entry that was kept" bash -c '! grep -q "macOS kept its login entry" "$0"' "$T/out"
+other_build own-6; touch "$T/own-job"; rm -f "$PLIST"; echo enabled > "$STATE"; echo enabled > "$T/own-state"
+( gone && echo notFound > "$STATE" ) & GONE_PID=$!
+check "the same when macOS still has that item afterwards" start_run
+wait "$GONE_PID" 2>/dev/null || true
+check "  it is turned off: it would start a second Glide" test "$(cat "$T/own-state")" == notRegistered
+check "  the LaunchAgent isn't" test "$(cat "$STATE")" == notFound
+check "  and it is there" test -f "$PLIST"
 other_build own-5; rm -f "$PLIST"; echo requiresApproval > "$STATE"; echo requiresApproval > "$T/own-state"
 check "the same when the user turned that item off in System Settings" run --yes --no-start --app "$STUBSRC" --dir "$HOME/Applications"
 check "  the new build is in" cmp -s "$APP/Contents/MacOS/Glide" "$STUBSRC/Contents/MacOS/Glide"
