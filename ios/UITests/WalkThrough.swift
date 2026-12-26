@@ -2,7 +2,7 @@ import XCTest
 
 /// Goes once through the whole app against `tools/mock_host.py` and takes a picture at every stop
 /// (.github/workflows/ios.yml). Environment: HOST = the mock host's address, SHOTS = the folder for the pictures,
-/// ASKS = one that waits for permission.
+/// ASKS = one that waits for permission, WINDOWS = one more, a Windows PC.
 final class WalkThrough: XCTestCase {
     private let app = XCUIApplication()
     private var number = 0, failures = 0
@@ -71,6 +71,14 @@ final class WalkThrough: XCTestCase {
         try tap(controls, "the handle")
         guard app.buttons["disconnect"].waitForExistence(timeout: 5) else { throw Missing(what: "the bar") }
         pause(0.5)
+    }
+
+    /// Out of the session, to the list.
+    @MainActor
+    private func leave() throws {
+        try bar()
+        try tap(app.buttons["disconnect"], "Leave")
+        guard app.buttons["computer"].firstMatch.waitForExistence(timeout: 15) else { throw Missing(what: "the list") }
     }
 
     /// Opens the bar's menu, and chooses `item` in it.
@@ -484,23 +492,6 @@ final class WalkThrough: XCTestCase {
             XCTAssertFalse(app.buttons["Details of 127.0.0.1"].exists)
         }
 
-        // Five computers, light and dark.
-        step("many computers") {
-            for port in 10...13 {
-                try openSheet(app.buttons["Add a Computer"], "Add a Computer")
-                address.tap()
-                address.typeText("127.0.0.1:\(port)")
-                try tap(app.navigationBars.buttons["Connect"], "Connect")
-                try tap(app.buttons["Back to Computers"], "Back to Computers", within: 15)
-                pause(1)
-            }
-            shot("list-five")
-            appearance("dark")
-            pause(1)
-            shot("list-five-dark")
-            audit("list in the dark")
-        }
-
         // A Linux desktop that asks somebody there first, and takes only keys (ASKS: a mock host like that).
         step("asks there") {
             guard let asks = Self.env["ASKS"] else { return }
@@ -528,6 +519,46 @@ final class WalkThrough: XCTestCase {
             let us = app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'US keyboard'")).firstMatch
             XCTAssert(us.waitForExistence(timeout: 3), "letters may be wrong there")
             shot("us-letters-dark")
+        }
+
+        // A Windows PC as the third one. Each has a desktop of its own, and its last picture is in the list.
+        step("three computers") {
+            guard let windows = Self.env["WINDOWS"] else { return }
+            if !app.buttons["Add a Computer"].exists { try leave() }
+            appearance("light")
+            try openSheet(app.buttons["Add a Computer"], "Add a Computer")
+            address.tap()
+            address.typeText(windows)
+            try tap(app.navigationBars.buttons["Connect"], "Connect")
+            let match = app.buttons["pairing-yes"]
+            guard match.waitForExistence(timeout: 30) else { throw Missing(what: "the code") }
+            for _ in 0..<20 where !match.isEnabled { pause(0.5) }
+            match.tap()
+            guard controls.waitForExistence(timeout: 60) else { throw Missing(what: "the session") }
+            // A picture is kept once the computer has said for a while that this is its desktop.
+            pause(4)
+            shot("windows-session")
+            try leave()
+            for name in ["Studio Mac", "Linux PC", "Windows PC"] { XCTAssert(app.buttons[name].exists, "\(name) is in the list") }
+            pause(2)
+            shot("list-three")
+        }
+
+        // Five computers, light and dark.
+        step("many computers") {
+            for port in 10...11 {
+                try openSheet(app.buttons["Add a Computer"], "Add a Computer")
+                address.tap()
+                address.typeText("127.0.0.1:\(port)")
+                try tap(app.navigationBars.buttons["Connect"], "Connect")
+                try tap(app.buttons["Back to Computers"], "Back to Computers", within: 15)
+                pause(1)
+            }
+            shot("list-five")
+            appearance("dark")
+            pause(1)
+            shot("list-five-dark")
+            audit("list in the dark")
         }
     }
 
