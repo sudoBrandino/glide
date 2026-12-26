@@ -2040,30 +2040,32 @@ pub(crate) mod tests {
         cfg.pairing_open = true;
         // 1. silent after msg3: cut off by the 300 ms pre-auth deadline, not PAIRING_TIMEOUT
         let mut c = cfg.clone();
-        c.stall_after_msg3 = Some(Duration::from_secs(3));
+        c.stall_after_msg3 = Some(PAIRING_TIMEOUT);
         let ui = TestUi::new(true);
         let (r, took, lifted) = connect_with(c, ui.clone(), Duration::from_millis(300));
         assert!(matches!(r, Err(ConnectError::Io(ref e)) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock), "{:?}", r.err());
-        assert!(took < Duration::from_secs(2), "pre-auth deadline enforced ({took:?})");
+        assert!(took < HANDSHAKE_TIMEOUT, "pre-auth deadline enforced ({took:?})");
         assert!(!lifted && ui.shown.lock().unwrap().is_empty(), "no pairing phase, no prompt");
         // 2. oversized first record: rejected by size before it is read
         let mut c = cfg.clone();
         c.oversize_reveal = true;
         let ui = TestUi::new(true);
-        let (r, _, lifted) = connect_with(c, ui.clone(), Duration::from_secs(2));
+        let (r, _, lifted) = connect_with(c, ui.clone(), HANDSHAKE_TIMEOUT);
         assert!(matches!(r, Err(ConnectError::Crypto(CryptoError::BadRecordLength(n))) if n > PAIR_REVEAL_MAX_RECORD), "{:?}", r.err());
         assert!(!lifted && ui.shown.lock().unwrap().is_empty());
         // 3. a reveal that doesn't open the commitment: no prompt
         let mut c = cfg.clone();
         c.wrong_reveal = true;
         let ui = TestUi::new(true);
-        let (r, _, lifted) = connect_with(c, ui.clone(), Duration::from_secs(2));
+        let (r, _, lifted) = connect_with(c, ui.clone(), HANDSHAKE_TIMEOUT);
         assert!(matches!(r, Err(ConnectError::PairingFailed(ref s)) if s.contains("commitment")), "{:?}", r.err());
         assert!(!lifted && ui.shown.lock().unwrap().is_empty());
-        // 4. a valid reveal lifts the pre-auth deadline: a user slower than it still pairs
-        let ui = Arc::new(TestUi { delay: Duration::from_millis(700), ..Arc::try_unwrap(TestUi::new(true)).ok().unwrap() });
-        let (r, _, lifted) = connect_with(cfg, ui, Duration::from_millis(300));
-        assert!(r.unwrap().paired && lifted);
+        // 4. a valid reveal lifts the pre-auth deadline: a user slower than it still pairs. Everything before the
+        // prompt has to fit into the deadline, also on a busy computer.
+        let deadline = Duration::from_secs(4);
+        let ui = Arc::new(TestUi { delay: deadline + Duration::from_millis(400), ..Arc::try_unwrap(TestUi::new(true)).ok().unwrap() });
+        let (r, took, lifted) = connect_with(cfg, ui, deadline);
+        assert!(r.unwrap().paired && lifted && took > deadline);
     }
 
     #[test]

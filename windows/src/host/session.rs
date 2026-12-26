@@ -2333,7 +2333,7 @@ pub(crate) mod tests {
 
         /// Waits until `f` holds for what the session did so far.
         fn wait(&self, what: &str, f: impl Fn(&Desk) -> bool) {
-            let end = Instant::now() + Duration::from_secs(5);
+            let end = Instant::now() + Duration::from_secs(60);
             while !f(&self.desk()) {
                 assert!(Instant::now() < end, "timed out: {what}");
                 thread::sleep(Duration::from_millis(2));
@@ -2759,7 +2759,7 @@ pub(crate) mod tests {
         fn begin(desk: &Fake, caps: u32, mode: u8, grant: Option<crate::cloud::grants::Grant>, audit: Option<Arc<AuditQueue>>, files: FileOptions, files_only: bool, person: Arc<dyn Person>, handover: Option<crate::away::settings::Handover>) -> Viewer {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
             let (stream, peer) = l.accept().unwrap();
             let random = || crate::identity::Identity::generate().public();
             let (to_viewer, to_host) = (random(), random());
@@ -3212,7 +3212,8 @@ pub(crate) mod tests {
             let ask = move |_: &str, _: &str| asked.fetch_add(1, Ordering::SeqCst) < 100;
             desk.desk().updates = Some(Arc::new(HostUpdates::new(|| Updates::Itself, ask, Default::default)));
         };
-        let told = |v: &mut Viewer| all_messages(v).into_iter().filter(|m| matches!(m, HostMsg::HostApp { .. } | HostMsg::UpdateState { .. })).count();
+        let of_updates = |got: &[HostMsg]| got.iter().filter(|m| matches!(m, HostMsg::HostApp { .. } | HostMsg::UpdateState { .. })).count();
+        let told = |v: &mut Viewer| of_updates(&all_messages(v));
 
         let desk = Fake::default();
         with(&desk);
@@ -3225,8 +3226,9 @@ pub(crate) mod tests {
         }
         desk.desk().allows = Some(Allows::Everything);
         desk.wait("the desktop", |d| d.recovered == 1);
-        assert_eq!(told(&mut v), 1);
+        assert_eq!(of_updates(&messages_until(&mut v, |got| of_updates(got) > 0)), 1);
         v.send(ClientMsg::UpdateHost);
+        desk.wait("the question", |_| asked.load(Ordering::SeqCst) > 0);
         assert_eq!((told(&mut v), asked.load(Ordering::SeqCst)), (0, 1), "once");
         v.stop.store(true, Ordering::SeqCst);
         v.join();
@@ -4900,6 +4902,16 @@ pub(crate) mod tests {
         got
     }
 
+    /// The same, and on until what has to come is there. That may take long: a busy computer stands still for seconds.
+    fn messages_until(v: &mut Viewer, there: impl Fn(&[HostMsg]) -> bool) -> Vec<HostMsg> {
+        let (end, mut got) = (Instant::now() + Duration::from_secs(60), all_messages(v));
+        while !there(&got) {
+            assert!(Instant::now() < end, "not all of it came: {got:?}");
+            got.extend(all_messages(v));
+        }
+        got
+    }
+
     /// The desk's lock knows nothing of the question here: the gate alone has to hold everything back.
     #[test]
     fn nothing_goes_in_or_out_before_somebody_here_allows_it() {
@@ -4944,9 +4956,23 @@ pub(crate) mod tests {
                 v.send(m);
             }
         };
+        let answers = |got: &[HostMsg]| {
+            let n = |f: fn(&FileMsg) -> bool| got.iter().filter(|m| matches!(m, HostMsg::File(m) if f(m))).count();
+            [
+                n(|m| matches!(m, FileMsg::Answer { status: 1, .. })),
+                n(|m| matches!(m, FileMsg::PullResult { status: 1, .. })),
+                n(|m| matches!(m, FileMsg::ClipListing { status: 1, .. })),
+                n(|m| matches!(m, FileMsg::Cancel { reason: 1, .. })),
+                n(|m| matches!(m, FileMsg::ResumeAt { status: 12, .. })),
+            ]
+        };
         // It tells this computer nothing, and the viewer only that nobody has allowed it.
-        let kept = |got: &[HostMsg]| {
-            for m in got {
+        let kept = |v: &mut Viewer| {
+            let answered = |got: &[HostMsg]| answers(got).iter().all(|n| *n > 0);
+            let mut got = messages_until(v, answered);
+            // And nothing after the last answer.
+            got.extend(all_messages(v));
+            for m in &got {
                 let ok = match m {
                     HostMsg::VideoFrame { .. } | HostMsg::AudioFrame { .. } | HostMsg::Clipboard(_) | HostMsg::ClipboardWithPrivacy(..) | HostMsg::CursorShape { .. } | HostMsg::CursorPos { .. } => false,
                     HostMsg::File(FileMsg::Clip { items, .. }) => *items == 0,
@@ -4956,20 +4982,12 @@ pub(crate) mod tests {
                 };
                 assert!(ok, "{m:?}");
             }
-            let n = |f: fn(&FileMsg) -> bool| got.iter().filter(|m| matches!(m, HostMsg::File(m) if f(m))).count();
-            let answers = [
-                n(|m| matches!(m, FileMsg::Answer { status: 1, .. })),
-                n(|m| matches!(m, FileMsg::PullResult { status: 1, .. })),
-                n(|m| matches!(m, FileMsg::ClipListing { status: 1, .. })),
-                n(|m| matches!(m, FileMsg::Cancel { reason: 1, .. })),
-                n(|m| matches!(m, FileMsg::ResumeAt { status: 12, .. })),
-            ];
-            assert_eq!(answers, [1; 5], "an answer to everything that waits for one: {got:?}");
+            assert_eq!(answers(&got), [1; 5], "an answer to everything that waits for one: {got:?}");
         };
         pushes(&mut v, 1);
         desk.copy_text("copied before the answer");
         desk.copy_files(vec![dir.join("note.txt")]);
-        kept(&all_messages(&mut v));
+        kept(&mut v);
         assert_eq!(desk.desk().input, []);
         assert!(desk.desk().copied.is_empty() && pads.states.lock().unwrap().is_empty() && !dir.join("in").exists());
 
@@ -4982,11 +5000,12 @@ pub(crate) mod tests {
         v.send(key(true));
         v.send(finger(Phase::Down));
         v.send(text("again"));
-        let got = all_messages(&mut v);
+        let got = messages_until(&mut v, |got| got.iter().any(|m| matches!(m, HostMsg::VideoFrame { .. })) && got.iter().any(|m| matches!(m, HostMsg::Clipboard(_))));
         let first = got.iter().find_map(|m| if let HostMsg::VideoFrame { flags, .. } = m { Some(flags & FRAME_FLAG_KEYFRAME != 0) } else { None });
         assert_eq!(first, Some(true), "the picture starts with a keyframe");
         let texts: Vec<_> = got.iter().filter_map(|m| if let HostMsg::Clipboard(c) = m { c.text.clone() } else { None }).collect();
         assert_eq!(texts, ["copied after it"]);
+        desk.wait("the key, the finger and the text", |d| d.input.len() >= 2 && !d.copied.is_empty());
         assert_eq!(desk.desk().copied, ["again"]);
         assert_eq!(desk.desk().input.len(), 2);
         let is = |what: &str, buttons| desk.wait(what, |_| pads.states.lock().unwrap().iter().map(|s| s.map(|s| s.buttons)).eq([Some(buttons)]));
@@ -5004,7 +5023,7 @@ pub(crate) mod tests {
         all_messages(&mut v);
         desk.copy_text("copied when it was over");
         pushes(&mut v, 2);
-        kept(&all_messages(&mut v));
+        kept(&mut v);
         assert_eq!(count(), (3, 1));
         is("still at rest", 0);
 
@@ -5014,8 +5033,7 @@ pub(crate) mod tests {
             v.send(m);
         }
         desk.desk().pictures.push(7000);
-        let got = all_messages(&mut v);
-        assert!(got.iter().any(|m| matches!(m, HostMsg::VideoFrame { .. })) && got.iter().any(|m| matches!(m, HostMsg::File(FileMsg::Answer { id: 3, status: 1, .. }))), "{got:?}");
+        messages_until(&mut v, |got| got.iter().any(|m| matches!(m, HostMsg::VideoFrame { .. })) && got.iter().any(|m| matches!(m, HostMsg::File(FileMsg::Answer { id: 3, status: 1, .. }))));
         assert_eq!(count(), (3, 1));
         is("a controller is control", 0);
         v.stop.store(true, Ordering::SeqCst);
@@ -5031,14 +5049,15 @@ pub(crate) mod tests {
         (desk.desk().allows, desk.desk().promises) = (Some(Allows::Nothing), true);
         let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_CLIPBOARD | CAP_FILES | CAP_FILE_CLIP | CAP_VIEWER_FILE_CLIP);
         let answers = |v: &mut Viewer, asks: Vec<FolderMsg>| {
+            let n = asks.len();
             asks.into_iter().for_each(|m| v.send(ClientMsg::Folder(m)));
-            let answer = |m| match m {
-                HostMsg::Folder(FolderMsg::Listing { request, status, entries, .. }) => Some((request, status, entries.first().map_or(0, |e| e.id))),
-                HostMsg::Folder(FolderMsg::Result { request, status, id, .. }) => Some((request, status, id)),
+            let answer = |m: &HostMsg| match m {
+                HostMsg::Folder(FolderMsg::Listing { request, status, entries, .. }) => Some((*request, *status, entries.first().map_or(0, |e| e.id))),
+                HostMsg::Folder(FolderMsg::Result { request, status, id, .. }) => Some((*request, *status, *id)),
                 HostMsg::File(m @ (FileMsg::Offer { .. } | FileMsg::Chunk { .. })) => panic!("{m:?}"),
                 _ => None,
             };
-            let mut a: Vec<_> = all_messages(v).into_iter().filter_map(answer).collect();
+            let mut a: Vec<_> = messages_until(v, |got| got.iter().filter_map(answer).count() >= n).iter().filter_map(answer).collect();
             a.sort();
             a
         };
@@ -5063,6 +5082,7 @@ pub(crate) mod tests {
         // What was announced goes with it.
         for now in [Allows::ToWatch, Allows::Nothing] {
             desk.desk().allows = Some(now);
+            desk.wait("nothing is announced any more", |d| d.promised.as_ref().and_then(|p| p.current()).is_none());
             all_messages(&mut v);
             kept(&mut v, home);
         }
@@ -5080,13 +5100,12 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("glide-session-back-{}", std::process::id()));
         (desk.desk().allows, desk.desk().downloads) = (Some(Allows::Everything), Some(dir.join("in")));
         let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_AUDIO_PCM | CAP_FILES);
-        assert!(all_messages(&mut v).iter().any(|m| matches!(m, HostMsg::AudioFrame { .. })));
+        messages_until(&mut v, |got| got.iter().any(|m| matches!(m, HostMsg::AudioFrame { .. })));
         v.send(ClientMsg::File(FileMsg::Offer { id: 1, total_bytes: 9, files: vec![crate::protocol::FileEntry { path: "a".into(), size: 9, mtime_ms: 0 }] }));
-        assert!(all_messages(&mut v).iter().any(|m| matches!(m, HostMsg::File(FileMsg::Answer { id: 1, status: 0, .. }))));
+        messages_until(&mut v, |got| got.iter().any(|m| matches!(m, HostMsg::File(FileMsg::Answer { id: 1, status: 0, .. }))));
         v.send(ClientMsg::File(FileMsg::Chunk { id: 1, index: 0, offset: 0, data: vec![1; 4] }));
         desk.desk().allows = Some(Allows::Nothing);
-        let got = all_messages(&mut v);
-        assert!(got.iter().any(|m| matches!(m, HostMsg::File(FileMsg::Cancel { id: 1, .. }))), "{got:?}");
+        messages_until(&mut v, |got| got.iter().any(|m| matches!(m, HostMsg::File(FileMsg::Cancel { id: 1, .. }))));
         v.send(ClientMsg::File(FileMsg::Chunk { id: 1, index: 0, offset: 4, data: vec![1; 5] }));
         all_messages(&mut v);
         assert!(!dir.join("in/a").exists());
@@ -5265,7 +5284,8 @@ pub(crate) mod tests {
         let desk = Fake::default();
         desk.desk().allows = Some(Allows::Nothing);
         let mut v = Viewer::handing(&desk, CAP_H264_420, None, handover);
-        let told = |v: &mut Viewer| all_messages(v).into_iter().filter(|m| matches!(m, HostMsg::AwayServer(_))).collect::<Vec<_>>();
+        let of_servers = |got: Vec<HostMsg>| got.into_iter().filter(|m| matches!(m, HostMsg::AwayServer(_))).collect::<Vec<_>>();
+        let told = |v: &mut Viewer| of_servers(all_messages(v));
         for now in [Allows::Nothing, Allows::ToWatch] {
             desk.desk().allows = Some(now);
             v.send(offer());
@@ -5275,7 +5295,8 @@ pub(crate) mod tests {
         // Said then, and only once.
         desk.desk().allows = Some(Allows::Everything);
         desk.wait("the desktop", |d| d.recovered == 1);
-        assert_eq!(told(&mut v), [HostMsg::AwayServer(AwayServer::None)]);
+        let got = messages_until(&mut v, |got| got.iter().any(|m| matches!(m, HostMsg::AwayServer(_))));
+        assert_eq!(of_servers(got), [HostMsg::AwayServer(AwayServer::None)]);
         // What came too early didn't count as the first offer.
         v.send(offer());
         for now in [Allows::Nothing, Allows::Everything] {

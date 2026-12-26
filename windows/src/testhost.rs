@@ -129,7 +129,9 @@ pub fn serve_with(mut s: TcpStream, cfg: &HostCfg, stream: impl FnOnce(TcpStream
             return reject(&mut s, &mut send, crate::protocol::AUTH_PAIRING_CLOSED);
         }
         if let Some(d) = cfg.stall_after_msg3 {
-            std::thread::sleep(d);
+            // Or until the viewer has hung up.
+            s.set_read_timeout(Some(d)).unwrap();
+            let _ = s.read(&mut [0]);
             return Outcome::Closed("stalled".into());
         }
         if cfg.oversize_reveal {

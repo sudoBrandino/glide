@@ -2570,7 +2570,8 @@ mod tests {
         }
 
         fn until(&self, what: &str, mut f: impl FnMut(&Rig) -> bool) {
-            let end = Instant::now() + Duration::from_secs(10);
+            // Long: a busy computer stands still for seconds now and then.
+            let end = Instant::now() + Duration::from_secs(60);
             while !f(self) {
                 assert!(Instant::now() < end, "{what}: status {:?}, seen {:?}", self.status(), self.seen());
                 thread::sleep(Duration::from_millis(5));

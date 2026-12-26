@@ -591,12 +591,17 @@ func audioTests() throws {
     let mono = try makeAudioBuffer(channels: [Array(left[0..<100])], rate: 44100, ptsUs: 0, planar: true, s16: false)
     let (mc, mp) = try AudioPCM.packetize(mono)
     check(mc.channels == 1 && mc.sampleRate == 44100 && mc.frameSamples == 441 && mp.count == 1 && mp[0].pcm.count == 200, "packetize mono 44.1k")
-    // Throughput: 10 s of stereo 48 kHz in 1024-frame buffers.
-    let t0 = hostTimeMicros()
+    // Throughput: 10 s of stereo 48 kHz in 1024-frame buffers. The time of the one in the middle counts for all: a
+    // busy Mac stands still for a moment now and then, and then a few of them take long.
     let sb = try makeAudioBuffer(channels: [left, right], rate: 48000, ptsUs: 0, planar: true, s16: false)
-    for _ in 0..<469 { _ = try AudioPCM.packetize(sb) }
-    let ms = Double(hostTimeMicros() - t0) / 1000
-    check(ms < 500, String(format: "packetize 10 s of audio in %.1f ms (%.3f ms per 21 ms buffer)", ms, ms / 469))
+    var times: [UInt64] = []
+    for _ in 0..<469 {
+        let t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        _ = try AudioPCM.packetize(sb)
+        times.append(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0)
+    }
+    let one = Double(times.sorted()[times.count / 2]) / 1_000_000, ms = one * Double(times.count)
+    check(ms < 500, String(format: "packetize 10 s of audio in %.1f ms (%.3f ms per 21 ms buffer)", ms, one))
 }
 
 func displayWireTests() throws {

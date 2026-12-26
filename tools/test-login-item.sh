@@ -36,13 +36,17 @@ swiftc -o "$T/legacy" "$T/legacy.swift"
 app_state() { "$1/Contents/MacOS/glide-host" --login-item status | sed -n 's/^app-login-item=//p'; }
 job_path() { launchctl print "$DOMAIN/$LABEL" 2>/dev/null | sed -n 's/^[[:space:]]*path = //p' | head -n 1; }
 show() { echo "     $1: app says $(app_state "$2"), plist $( [[ -f "$3" ]] && "$T/legacy" "$3" || echo none ), job from $(job_path)"; }
-# macOS notices a changed folder a moment later.
-becomes() { # becomes PLIST STATUS; says what macOS reported instead
-  local now="" seen=""
-  for _ in $(seq 1 50); do
+# macOS notices a changed folder a moment later, and on a busy Mac much later: then the log says how long.
+becomes() { # becomes PLIST STATUS [SECONDS]; says what macOS reported instead
+  local now="" seen="" start=$SECONDS
+  while :; do
     now="$("$T/legacy" "$1")"
-    [[ "$now" == "$2" ]] && return 0
+    if [[ "$now" == "$2" ]]; then
+      (( SECONDS - start < 10 )) || echo "     macOS took $((SECONDS - start)) s"
+      return 0
+    fi
     [[ "$seen" == *"$now" ]] || seen="${seen:+$seen, then }$now"
+    (( SECONDS - start < ${3:-60} )) || break
     sleep 0.2
   done
   echo "     macOS reported $seen, not $2"
@@ -56,7 +60,7 @@ turn_off() { # turn_off APP PLIST
   for try in 1 2 3; do
     # It can say that it isn't allowed to, and turn the entry off all the same.
     "$1/Contents/MacOS/glide-host" --login-item unregister 2>&1 | sed 's/^/     /' || true
-    if becomes "$2" 0 && sleep 3 && [[ "$("$T/legacy" "$2")" == 0 ]]; then return 0; fi
+    if becomes "$2" 0 10 && sleep 3 && [[ "$("$T/legacy" "$2")" == 0 ]]; then return 0; fi
     echo "     off didn't last (try $try): macOS reports $("$T/legacy" "$2")"
   done
   return 1

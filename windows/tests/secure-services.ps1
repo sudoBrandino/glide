@@ -385,10 +385,12 @@ try {
     Check 'connections that say nothing' ($r[0] -eq 'connected: 300' -and $r[1] -eq 'open: 4' -and $r[2] -eq 'open later: 0') $r
     # Without a pause, at every pipe. Once alone, to compare.
     $alone = Probe admin 'again', '5'
-    $f = Start-Probe there 'flood', '25'
+    # Until the other one is done, however slow the machine is.
+    $f = Start-Probe there 'flood', "$work\flooded"
     Wait-Until { (Peek-Probe $f) -contains 'flooding' }
     $r = Probe admin 'again', '8'
     $still = -not $f.Process.HasExited
+    New-Item "$work\flooded" | Out-Null
     $f = Read-Probe $f
     $slow = [int][regex]::Match($r[0], 'longest (\d+) ms').Groups[1].Value
     Check "another session that connects without a pause doesn't keep this one out" ($still -and [int]($f[-1] -replace '\D') -gt 100 -and $r[0] -match 'failed 0,' -and $slow -lt 2000) "alone: $alone", "with it: $r", $f[-1]
