@@ -424,6 +424,18 @@ final class WalkThrough: XCTestCase {
             spoken("list", ["Studio Mac", "Details of Studio Mac", "Settings", "Add a Computer"])
         }
 
+        // Nothing of another computer's screen is in the app switcher.
+        step("app switcher") {
+            let home = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+            XCUIDevice.shared.press(.home)
+            pause(3)
+            home.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.999)).press(forDuration: 0.1, thenDragTo: home.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.55)), withVelocity: .slow, thenHoldForDuration: 1.5)
+            pause(2)
+            shot("app-switcher")
+            app.activate()
+            pause(2)
+        }
+
         step("details") {
             try tap(app.buttons["Details of Studio Mac"], "the details")
             pause(1)
