@@ -378,6 +378,18 @@ import Testing
         #expect(r.names("host").contains("folder (incomplete)"))
     }
 
+    /// Glide quits: what it waits for is really done by then.
+    @Test func aViewerThatQuitsLeavesNoHalfFolder() async throws {
+        let r = try Rig()
+        let s = r.connect(.after(2_000_000))
+        r.send(s, false)
+        try await Self.eventually("the line breaks") { s.down.now }
+        await withCheckedContinuation { c in s.viewer.stop { c.resume() } }
+        #expect(r.window.isEmpty && r.halfFiles("viewer") == 0)
+        #expect(r.names("viewer").contains("folder (incomplete)") && !r.names("viewer").contains("folder"))
+        await r.hangUp(s, lost: false)
+    }
+
     @Test(arguments: [true, false]) func waitsOnlySoLong(toHost: Bool) async throws {
         let r = try Rig(keepFor: 0.3)
         let s = r.connect(.after(2_000_000))

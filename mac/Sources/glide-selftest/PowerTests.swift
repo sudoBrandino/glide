@@ -202,6 +202,24 @@ private final class FakeWatcher: PrivacyWatcher {
     func over() { said += "." }
 }
 
+/// Quitting waits on the main thread for black windows that only the main thread can close. Runs there.
+private func mainWorkTests() {
+    let work = MainWork(), over = DispatchSemaphore(value: 0)
+    var did: [Int] = []
+    Thread.detachNewThread {
+        for i in 1...2 {
+            let one = DispatchSemaphore(value: 0)
+            work.add { did.append(Thread.isMainThread ? i : 0); one.signal() }
+            _ = work.wait(for: one, limit: 5)
+        }
+        work.add { did.append(3) }
+        over.signal()
+    }
+    check(work.wait(for: over, limit: 5) && did == [1, 2, 3], "main thread: does its work while it waits, in order \(did)")
+    let t = ProcessInfo.processInfo.systemUptime
+    check(!work.wait(for: over, limit: 0.05) && ProcessInfo.processInfo.systemUptime - t < 2, "main thread: waits no longer than allowed")
+}
+
 private func privacyMachineTests() {
     let a = Data([1]), b = Data([2])
     /// A machine with a session of `a`, and what that was told.
@@ -318,6 +336,7 @@ private func privacyMachineTests() {
     r = Rig(); r.on(); r.m.finish(now: 1); r.m.tick(now: 1.1)
     check(r.c.isLocked && !r.c.black && r.over, "privacy screen: quitting locks")
     privacyGuardTests()
+    mainWorkTests()
 
     r = Rig(); r.guarding = false; r.m.turnOn(viewer: a, now: 0)
     check(!r.c.black && r.told == ["06"] && r.m.isOff, "privacy screen: nothing is hidden without the second process")

@@ -24,10 +24,16 @@ private final class FakeDesk: PowerDesk {
 private final class FakeCurtain: PrivacyCurtain {
     private let mutex = NSLock()
     private var black = false, locked = false, taken = false
+    /// Its windows close on the main thread, as the real ones do. Whether it was locked by then.
+    var onMain = false
+    private(set) var lockedFirst = false
     var isBlack: Bool { mutex.withLock { black } }
     func takeBack() { mutex.withLock { taken = true } }
     func cover() -> String? { mutex.withLock { black = true }; return nil }
-    func uncover() { mutex.withLock { black = false } }
+    func uncover() {
+        let close = { [self] in mutex.withLock { lockedFirst = locked; black = false } }
+        if onMain { MainWork.shared.add(close) } else { close() }
+    }
     var isGone: Bool { !isBlack }
     var refusal: UInt8? { nil }
     func event() -> PrivacyEvent? { mutex.withLock { taken ? .takenBack : nil } }
@@ -36,10 +42,13 @@ private final class FakeCurtain: PrivacyCurtain {
 }
 
 private final class FakeWatcher: PrivacyWatcher {
+    private let lock = NSLock()
+    private var heard = ""
+    var said: String { lock.withLock { heard } }
     var isAlive: Bool { true }
     func beat() {}
-    func going() {}
-    func over() {}
+    func going() { lock.withLock { heard += "g" } }
+    func over() { lock.withLock { heard += "." } }
 }
 
 private final class Sent {
@@ -191,6 +200,23 @@ private func settled(_ isSo: () -> Bool) async {
         #expect(!curtain.isLocked && curtain.isBlack)
         host.claim(viewer: Data([2]), able: true)
         #expect(curtain.isLocked && !curtain.isBlack)
+    }
+
+    /// Quitting, and the Mac going to sleep, wait on the main thread.
+    @Test @MainActor func endsBeforeTheMainThreadGoesOn() async {
+        let watcher = FakeWatcher(), lock = NSLock()
+        var notes: [SessionPower.Note] = []
+        curtain.onMain = true
+        let host = PrivacyHost(curtain: curtain, startGuard: { watcher })
+        host.finish()
+        #expect(!curtain.isLocked, "nothing was hidden")
+        let s = session(host, audit: { n in lock.withLock { notes.append(n) } })
+        s.hide(true)
+        #expect(await sent.has(.privacyState(on: true, reason: PrivacyReason.asked)))
+        host.finish()
+        #expect(curtain.isLocked && curtain.lockedFirst && !curtain.isBlack)
+        #expect(watcher.said == "g.")
+        #expect(lock.withLock { notes } == [.hidden, .shown(reason: PrivacyReason.locked)])
     }
 
     @Test func turnedOffInTheSettings() async {

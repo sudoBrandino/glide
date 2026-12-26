@@ -3776,9 +3776,9 @@ unlocked.
 - **`PrivacySwitch {0}` shows the desktop** without locking.
 - **A locked computer has no privacy screen:** the lock protects the desktop, and whoever signs in at the computer
   must not find a black screen. The host ends it when the computer gets locked, and doesn't start it while it is.
-- **Glide quitting on the host** locks it, then shows the screen. **If Glide crashes,** the system takes the black
-  away at once, because it belongs to the process. A second process that only waits for this then locks the
-  computer. The desktop can be seen for a moment.
+- **Glide quitting on the host** locks it, then shows the screen. A Mac that goes to sleep does the same first.
+  **If Glide crashes,** the system takes the black away at once, because it belongs to the process. A second process
+  that only waits for this then locks the computer. The desktop can be seen for a moment.
 - **Without that second process, nothing is hidden** (`reason` 6). It first has to say, within 2 seconds, that it watches. If it ends
   while the screens are black, the host starts it again. If that fails, or the new one ends within 10 seconds, the
   host locks the computer and ends the privacy screen.
