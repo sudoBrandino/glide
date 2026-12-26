@@ -1,0 +1,91 @@
+namespace glide.core
+
+pub const MIN_RECORD_CIPHERTEXT: u64 = 17
+pub const MAX_RECORD_CIPHERTEXT: u64 = 33_554_432
+pub const MAX_PREAUTH_RECORD_CIPHERTEXT: u64 = 65_536
+
+/// Encrypted Glide v2 transport record layer (PROTOCOL.md §2.1).
+pub struct RecordChannel {
+    pub send: CipherState
+    pub recv: CipherState
+    pub preauth_limit: bool
+}
+
+pub fn RecordChannel.new(move send: CipherState, move recv: CipherState) -> RecordChannel {
+    RecordChannel { send, recv, preauth_limit: true }
+}
+
+pub fn RecordChannel.set_authenticated(mut ch: RecordChannel) {
+    ch.preauth_limit = false
+}
+
+/// Seal a plaintext message into a framed record: u32_le(len(ct)) || ChaCha20-Poly1305(ct+tag).
+pub fn RecordChannel.seal_record(mut ch: RecordChannel, plaintext: [u8]) -> Vec<u8> fails { NoiseError } {
+    if plaintext.is_empty() || plaintext.len() + TAGLEN > MAX_RECORD_CIPHERTEXT {
+        fail .InvalidLength
+    }
+    let empty_ad: [u8; 0] = []
+    let ct = ch.send.encrypt_with_ad(empty_ad, plaintext)?
+    let out = std.bytes.Bytes.with_capacity(4 + ct.len())
+    out.push_u32_le(ct.len().to_u32())
+    out.push_bytes(ct)
+    out.into_vec()
+}
+
+/// Open a complete framed record (4-byte length header + ciphertext + 16-byte tag).
+pub fn RecordChannel.open_record(mut ch: RecordChannel, framed: [u8]) -> Vec<u8> fails { NoiseError } {
+    if framed.len() < 4 + MIN_RECORD_CIPHERTEXT {
+        fail .ShortMessage
+    }
+    let r = std.bytes.Reader.new(framed[0..4])
+    let .Some(ct_len_u32) = r.u32_le() else { fail .ShortMessage }
+    let ct_len = ct_len_u32.to_u64()
+    let cap = if ch.preauth_limit { MAX_PREAUTH_RECORD_CIPHERTEXT } else { MAX_RECORD_CIPHERTEXT }
+    if ct_len < MIN_RECORD_CIPHERTEXT || ct_len > cap {
+        fail .InvalidLength
+    }
+    if framed.len() != 4 + ct_len {
+        fail .InvalidLength
+    }
+    let empty_ad: [u8; 0] = []
+    ch.recv.decrypt_with_ad(empty_ad, framed[4..(4 + ct_len)])?
+}
+
+/// Incremental TCP stream deframer for Glide v2 encrypted records.
+pub struct RecordBuffer {
+    pub buf: std.bytes.Bytes
+}
+
+pub fn RecordBuffer.new() -> RecordBuffer {
+    RecordBuffer { buf: std.bytes.Bytes.new() }
+}
+
+pub fn RecordBuffer.push(mut rb: RecordBuffer, chunk: [u8]) {
+    rb.buf.push_bytes(chunk)
+}
+
+pub fn RecordBuffer.buffered_len(rb: RecordBuffer) -> u64 {
+    rb.buf.len()
+}
+
+/// Attempt to extract and decrypt the next complete record from the stream buffer.
+pub fn RecordBuffer.next_plaintext(mut rb: RecordBuffer, mut ch: RecordChannel) -> Option<Vec<u8>> fails { NoiseError } {
+    if rb.buf.len() < 4 {
+        return .None
+    }
+    let hdr = std.bytes.Reader.new(rb.buf.view_of()[0..4])
+    let .Some(ct_len_u32) = hdr.u32_le() else { return .None }
+    let ct_len = ct_len_u32.to_u64()
+    let cap = if ch.preauth_limit { MAX_PREAUTH_RECORD_CIPHERTEXT } else { MAX_RECORD_CIPHERTEXT }
+    if ct_len < MIN_RECORD_CIPHERTEXT || ct_len > cap {
+        fail .InvalidLength
+    }
+    let total = 4 + ct_len
+    if rb.buf.len() < total {
+        return .None
+    }
+    let empty_ad: [u8; 0] = []
+    let pt = ch.recv.decrypt_with_ad(empty_ad, rb.buf.view_of()[4..total])?
+    rb.buf.consume(total)
+    .Some(pt)
+}

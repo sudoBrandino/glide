@@ -7,279 +7,96 @@
   </picture>
 </p>
 
-Glide is a free, open source remote desktop. Sit at your Windows PC and use your Mac: its screen,
-sound, clipboard and files, over a direct, encrypted connection between your own two computers.
-There is no account to create and nothing to subscribe to.
-
-<p>
-  <a href="https://getglide.dev/download/windows"><img src="brand/readme/download-windows.svg" height="60" alt="Download for Windows 10 or 11, 64-bit"></a>
-  <a href="https://getglide.dev/download/mac"><img src="brand/readme/download-mac.svg" height="60" alt="Download for Mac: macOS 14 or later, Apple silicon"></a>
-</p>
-
-[![Latest release](https://img.shields.io/github/v/release/sudoBrandino/glide?label=release&color=2450E0&labelColor=161D2B)](https://github.com/sudoBrandino/glide/releases/latest)
-[![CI](https://img.shields.io/github/actions/workflow/status/sudoBrandino/glide/ci.yml?branch=main&label=CI&labelColor=161D2B)](https://github.com/sudoBrandino/glide/actions/workflows/ci.yml)
-[![MIT license](https://img.shields.io/badge/license-MIT-2450E0?labelColor=161D2B)](LICENSE)
-
-[Website](https://getglide.dev) &nbsp;·&nbsp; [Quick start](#quick-start) &nbsp;·&nbsp; [What works today](#what-works-today) &nbsp;·&nbsp; [Compare](#how-it-compares) &nbsp;·&nbsp; [Questions](#questions) &nbsp;·&nbsp; [Docs](#documentation) &nbsp;·&nbsp; [Discussions](https://github.com/sudoBrandino/glide/discussions)
-
-<p align="center">
-  <a href="https://getglide.dev">
-    <picture>
-      <source media="(prefers-reduced-motion: reduce)" srcset="brand/readme/demo-clip-still.webp">
-      <img src="brand/readme/demo-clip.webp" width="100%" alt="A Mac inside a Glide window on a Windows PC. A tide chart is dragged aside, the pointer follows its curve, and a comment is typed in the code editor.">
-    </picture>
-  </a>
-  <br>
-  <sub>A real Glide session, recorded on a Windows PC: a Mac with two sample windows. The window frame around it is drawn.</sub>
-</p>
-
-## Text you can read all day
-
-Video is built for movies, so it throws away three quarters of the color detail. On a film you never
-notice. On code, a spreadsheet or a web page, colored letters smear.
-
-Glide does both. While the screen moves, it sends fast video. As soon as it settles, it sends the
-picture again with the full color of every pixel.
-
-<picture>
-  <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="brand/readme/sharpness-dark-small.svg">
-  <source media="(max-width: 640px)" srcset="brand/readme/sharpness-light-small.svg">
-  <source media="(prefers-color-scheme: dark)" srcset="brand/readme/sharpness-dark.svg">
-  <img src="brand/readme/sharpness-light.svg" width="100%" alt="The same four lines of code twice, enlarged. On the left, while the screen moves, colored letters are slightly smeared. On the right, a moment after it stops, they are crisp.">
-</picture>
-
-<sub>An illustration, not a screen recording: real text pixels, enlarged three times, with the same color reduction (4:2:0) applied on the left. <a href="brand/scripts/readme.mjs">How it's made</a>.</sub>
-
-## How it works
-
-<picture>
-  <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="brand/readme/lanes-dark-small.svg">
-  <source media="(max-width: 640px)" srcset="brand/readme/lanes-light-small.svg">
-  <source media="(prefers-color-scheme: dark)" srcset="brand/readme/lanes-dark.svg">
-  <img src="brand/readme/lanes-light.svg" width="100%" alt="Your Mac sends its screen and sound to your PC. Your PC sends keyboard and mouse back. Clipboard and files go both ways, directly over your network or Tailscale, encrypted end to end.">
-</picture>
-
-- **It feels like the PC you're sitting at.** Ctrl works as Cmd, so Ctrl+C copies. The Mac's pointer
-  is drawn as your Windows pointer, touchpads scroll smoothly, and F11 goes full screen.
-- **Things move between them.** Copy text or images on one and paste on the other. Drag files onto
-  the window to send them to the Mac; copy files in Finder and paste them in Windows Explorer. The
-  Mac's sound plays on your PC.
-- **Every display.** Switch between the Mac's monitors, or see them all at once, each in its own window. A Mac with no monitor,
-  or a laptop with its lid closed, gets a virtual one that matches yours.
-- **Private by design.** You pair the two computers once by comparing a six-digit code. After that
-  each only accepts the other's key. Glide has [no telemetry](docs/PRIVACY.md) and no account, and it
-  looks for new versions only if you say so.
-
-Under the hood both apps are native: Swift, ScreenCaptureKit and VideoToolbox on the Mac; Rust,
-Media Foundation and Direct3D 11 on Windows. [Architecture](docs/ARCHITECTURE.md) explains the
-pipeline, and [Protocol](docs/PROTOCOL.md) specifies every byte.
-
-## Quick start
-
-You need Glide on both computers. It takes a few minutes.
+# Glide — Pure Blood Rewrite (`rewrite/blood`)
 
 > [!IMPORTANT]
-> Glide isn't signed by Apple or Microsoft yet, so both systems warn you the first time.
-> **Mac:** open System Settings → Privacy & Security and click **Open Anyway**.
-> **Windows:** SmartScreen shows an unknown publisher; click **More info**, then **Run anyway**.
-> To check a file first, compare it with `SHA256SUMS` in the release, or run
-> `gh attestation verify <file> --repo sudoBrandino/glide`.
+> This branch (`rewrite/blood`) is a **clean-slate, 100% pure [Blood](https://github.com/anomalyco/blood) rewrite** of Glide (replacing the original Rust, Swift/ObjC, Python, JavaScript, and shell codebase with a zero-external-dependency Blood `v0.0.24` workspace). All original code remains preserved on `main`.
+>
+> **Experimental & security note:** Blood `v0.0.24` is a pre-alpha language/compiler and its built-in `std.crypto` has not undergone an independent cryptographic audit. Hardware GPU capture/encode/decode, OS input injection, and desktop windowing are modeled as typed Blood `service` interfaces backed by pure-Blood `.Synthetic`, `.Software`, `.Null`, and `.Headless` layers so the full protocol, transport, server, CLI, tools, and site build and run natively in pure Blood without C shims.
 
-1. **On the Mac,** download the `.dmg` from the
-   [latest release](https://github.com/sudoBrandino/glide/releases/latest), drag Glide to
-   Applications and open it. In **Settings → This Computer**, turn on **Allow this computer to be
-   controlled** and grant the two permissions it asks for. Glide shows you where.
-2. **On the PC,** download the Windows `.zip`, extract it to a folder you'll keep and run
-   `Glide.exe`. Add your Mac by its address, or pick it from your Tailscale devices.
-3. **Pair them.** On the Mac click **Pair New Viewer…**, and on the PC click **Pair**. If both
-   screens show the same six digits, confirm on both.
+Glide is a free, open source remote desktop with Noise XX end-to-end encryption, six-digit SAS pairing, hybrid fast-video + sharp-still framing, UDP datagram streaming with selective NACK retransmission, file transfer, clipboard sync, Away NAT traversal, and a self-hosted meeting point server.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="brand/readme/app-windows-dark.webp">
-  <img src="brand/readme/app-windows-light.webp" width="100%" alt="Glide on Windows, with a list of computers: three saved Macs, two office computers and one found on Tailscale. Each has a button, Connect or Pair, and a dot shows which are online.">
-</picture>
-<sub>Glide on Windows, with sample computers.</sub>
+## Workspace Layout
 
-<details>
-<summary><b>Install from a terminal instead</b></summary>
-<br>
+Every component lives in a single Blood workspace ([`workspace.blood`](workspace.blood)) with zero third-party Blood packages (`std` only):
+
+| Package | Path | Role |
+|---|---|---|
+| `glide.core` | [`pkg/core`](pkg/core) | Pure protocol core (`caps: []`): `Noise_XX_25519_ChaChaPoly_SHA256`, Glide v2 handshake/SAS/commitment, encrypted records, wire codec (`0x01`..`0xF6`), PC→HID scancode map, Annex-B parser, §3.5 display matcher & multi-display bitrate allocator, 64×32 hybrid tile diff & scheduler, audio jitter buffer, §6.3/§6.6 file path sanitizer & SHA-256 receive state, clipboard sync, pairing/pin store & auth backoff, Away v1 links/HKDF/AEAD/packets, Cloud policy & grants, SemVer & Ed25519 update verification |
+| `glide.udp` | [`pkg/udp`](pkg/udp) | Pure UDP video engine (`caps: []`): `0xC1` AEAD datagrams, 4096-seq replay window, fragmentation/reassembly, selective NACK retransmission, RTT & congestion rate controller |
+| `glide.ios` | [`pkg/ios`](pkg/ios) | Mobile/tablet session model, surface fitting, trackpad drag, soft keyboard `TypedText`, and `@export("glide_ios_*")` C ABI boundary |
+| `glide.meet` | [`apps/meet`](apps/meet) | Self-hosted Away meeting-point server (`glide-meet`): TOML config, per-IPv4/IPv6 `/64`/`/48` token buckets, RFC 8489 STUN Binding UDP responder, RFC 6455 WebSocket upgrade & frame codec, in-memory `Hub` state machine, live TCP/UDP server |
+| `glide.host` | [`apps/host`](apps/host) | Remote desktop host (`glide-host`): `DisplayCapture`, `VideoEncoder`, and `InputInjector` Blood `service` layers, JSON config + key persistence, TCP Noise XX server + pairing + session loop |
+| `glide.viewer` | [`apps/viewer`](apps/viewer) | Remote desktop viewer (`glide`): `VideoDecoder` and `CanvasPresenter` Blood `service` layers, hybrid canvas + p50 RTT HUD, multi-target config + pin store, TCP Noise XX client + live loopback `demo` |
+| `glide.tools` | [`apps/tools`](apps/tools) | Normative JSON test vector verifier (`docs/*.json`), protocol microbenchmarks, and end-to-end loopback `selftest` |
+| `glide.site` | [`apps/site`](apps/site) | Pure Blood static site builder (`site/dist` from `site/public` + `brand`) and HTTP server with `/download/*`, `/release.json`, `www` 301 redirect, and Safari HTTP `Range` (206/416) serving |
+
+## Quick Start
+
+Install Blood (`v0.0.24`+) and LLVM (`clang`/`lld-link`), then from the repository root:
 
 ```sh
-# Mac
-curl -fsSL https://raw.githubusercontent.com/sudoBrandino/glide/main/install.sh | bash
+# Type-check, lint, and run the entire test suite (including live TCP loopback & normative JSON vectors)
+blood check
+blood lint
+blood test
 
-# Mac, with Homebrew
-brew install --cask sudobrandino/glide/glide-host && glide-setup
+# Build all 5 native executables
+blood build glide.viewer.main -o target/bin/glide
+blood build glide.host.main   -o target/bin/glide-host
+blood build glide.meet.main   -o target/bin/glide-meet
+blood build glide.tools.main  -o target/bin/glide-tools
+blood build glide.site.main   -o target/bin/glide-site
 ```
 
-```powershell
-# Windows, in PowerShell
-irm https://raw.githubusercontent.com/sudoBrandino/glide/main/install.ps1 | iex
+On Windows, append `.exe` to output paths (see [`docs/BUILDING.md`](docs/BUILDING.md)).
+
+### Run the Built Binaries
+
+```sh
+# Run a live loopback Noise XX pairing + encrypted video + Ping/Pong session over real TCP
+./target/bin/glide demo
+
+# Verify every normative JSON test vector in docs/ + run loopback E2E
+./target/bin/glide-tools selftest
+
+# Run record encryption, 64x32 TileDiff, and UDP video microbenchmarks
+./target/bin/glide-tools bench 500
+
+# Generate a meeting-point server config and Away link
+./target/bin/glide-meet init https://meet.example.org --behind-proxy
+
+# Probe pure-Blood host capture/encode services
+./target/bin/glide-host probe
+
+# Build and serve getglide.dev in pure Blood
+./target/bin/glide-site build
+./target/bin/glide-site serve site/dist 8080
 ```
 
-The scripts check the download against the release's checksums. Read
-[`install.sh`](install.sh) or [`install.ps1`](install.ps1) before you run it.
+## Protocol & Vector Compatibility
 
-</details>
+All cryptographic and protocol state machines in `glide.core` and `glide.udp` are verified byte-for-byte against the repository's original normative JSON vectors in [`docs/`](docs/):
 
-The [install guide](docs/INSTALL.md) covers firewalls, updating, uninstalling and troubleshooting.
-
-## What works today
-
-Glide is young. Its author uses it every day on one pair of computers, an Apple silicon Mac and a
-PC with an NVIDIA GPU. It works well there and has had little testing elsewhere.
-
-| | Status | Needs |
-|---|---|---|
-| **Control a Mac from Windows** | Works | Mac: macOS 14 or later, Apple silicon or (from 0.9.9) Intel<br>PC: Windows 10 or 11 (x64). A GPU that decodes HEVC and Microsoft's HEVC Video Extensions make the picture sharper; up to version 0.9.8 Glide needs both |
-| **Full-color sharp text** | Works | A Mac with Apple silicon, a recent NVIDIA or Intel GPU in the PC, and Microsoft's HEVC Video Extensions. Otherwise Glide sends the fast video only |
-| **Mac without a monitor** | Works, new | Passes its self-test on real hardware; still being checked in everyday sessions |
-| **Control a PC from a Mac** | Preview | Picture, sound, keyboard, mouse, clipboard and files. Full-color sharp text after version 0.9.8, if the PC has an NVIDIA graphics card. Tested on one Mac and one PC. [Details](docs/WINDOWS_HOST.md) |
-| **Control a Linux PC** | Early preview | [Omarchy](https://omarchy.org), or GNOME and KDE Plasma. From 1.0 on, the release has packages for Arch, Ubuntu, Debian and Fedora. So far tried only in virtual machines. [Details](docs/LINUX_HOST.md) |
-| **Away from home** | With [Tailscale](docs/TAILSCALE.md), or new: [your own small server](meet/README.md) | Glide finds your Tailscale devices by itself. The server only introduces your computers, and carries encrypted data where they can't connect directly. There is no public one. Not yet tried between real home networks |
-
-Intel Macs are new in 0.9.9. No real one with a graphics encoder has been tried yet, only GitHub's virtual ones.
-[What they can do](docs/INSTALL.md#before-you-start).
-
-Not supported: Linux as the computer you sit at, phones and tablets, and more than one viewer at a time.
-
-The [roadmap](docs/ROADMAP.md) lists every feature and what's next, and the
-[changelog](CHANGELOG.md) says what changed in each release.
-
-## How it compares
-
-Glide does one job. If you need more than that, one of these may suit you better.
-
-| | Glide | Jump Desktop | Parsec | RustDesk |
-|---|---|---|---|---|
-| Open source | Yes, MIT | No[^jump-terms] | No[^parsec-price] | Yes, AGPL-3.0[^rd] |
-| Price | Free | Free on Windows; the Mac app is a one-time purchase[^jump-price] | Free for personal use; paid plans add features[^parsec-price] | Free; paid self-hosted plans[^rd-price] |
-| Account | None | Required[^jump-start] | Required[^parsec-account] | Needed to connect through its public server[^rd-login] |
-| Full color (4:4:4) from a Mac | Yes, once the picture settles | Yes[^jump-codec] | No, Windows hosts only[^parsec-444] | Has a 4:4:4 setting, off by default[^rd-444] |
-| Over the internet without a VPN | With your own server | Yes[^jump-net] | Yes[^parsec-net] | Yes[^rd-net] |
-| Phones and tablets | No | Yes[^jump-price] | Android[^parsec-444] | Yes[^rd-net] |
-
-<sub>From each project's own pages, read on 22 December 2026. Something out of date? <a href="https://github.com/sudoBrandino/glide/issues/new/choose">Tell us</a>.</sub>
-
-[^jump-terms]: [Jump Desktop terms](https://jumpdesktop.com/terms.html): a proprietary license for the executable.
-[^jump-price]: [Jump Desktop pricing](https://jumpdesktop.com/pricing-plans.html).
-[^jump-start]: [Jump Desktop quick start](https://docs.jumpdesktop.com/start/quick-start/).
-[^jump-codec]: [Jump Desktop codecs](https://docs.jumpdesktop.com/viewer/performance/codecs/).
-[^jump-net]: [Jump Desktop connectivity](https://docs.jumpdesktop.com/deployment/connectivity-options/).
-[^parsec-price]: [Parsec pricing](https://parsec.app/pricing); the software is licensed under Unity's terms of service.
-[^parsec-account]: [Parsec sign-up](https://support.parsec.app/hc/en-us/articles/32361325090836-Sign-Up).
-[^parsec-444]: [Parsec compatibility](https://support.parsec.app/hc/en-us/articles/32381568346644-Hardware-and-Software-Compatibility).
-[^parsec-net]: [Parsec connectivity](https://support.parsec.app/hc/en-us/articles/32381460716180-Parsec-Connectivity-Requirements).
-[^rd]: [RustDesk repository](https://github.com/rustdesk/rustdesk).
-[^rd-price]: [RustDesk pricing](https://rustdesk.com/pricing/).
-[^rd-login]: [RustDesk wiki: login on the public server](https://github.com/rustdesk/rustdesk/wiki/Login-required-for-public-server).
-[^rd-444]: [RustDesk client settings](https://rustdesk.com/docs/en/self-host/client-configuration/advanced-settings/). Its docs don't say whether this covers a Mac host.
-[^rd-net]: [RustDesk self-hosting](https://rustdesk.com/docs/en/self-host/) and [client docs](https://rustdesk.com/docs/en/client/).
-
-## Questions
-
-<details>
-<summary><b>Is it safe to leave my Mac open to remote control?</b></summary>
-<br>
-
-Control is off until you turn it on. Then only computers you've paired can connect: pairing needs
-someone at both screens to confirm the same six digits, and each side remembers the other's key.
-There is no password to guess. Everything is encrypted between the two computers. Keep Glide on a
-network you trust, on Tailscale or behind your own [meeting point](meet/README.md), and don't forward its port to the internet. The
-[threat model](docs/THREAT_MODEL.md) says what Glide protects against and what it doesn't.
-
-</details>
-
-<details>
-<summary><b>Why does Windows or macOS warn me about it?</b></summary>
-<br>
-
-The releases aren't code-signed by a certificate those systems know. The Mac app carries the
-project's own certificate and isn't notarized by Apple; the Windows files are unsigned. Each release
-says so at the top of its notes. Every file is built from this repository by GitHub Actions and has a
-build attestation you can check. See the [code signing policy](docs/CODE_SIGNING.md).
-
-</details>
-
-<details>
-<summary><b>The picture looks soft. Why?</b></summary>
-<br>
-
-Usually the Mac's resolution doesn't match your monitor's, so the picture is scaled. Pick **Crisp** or
-**Retina** under the Mac's display mode in the Glide menu. If text is sharp in black and white but
-smeared in color, your PC doesn't decode full-color HEVC: its GPU can't, or Microsoft's HEVC Video
-Extensions are missing (**Settings → Picture and sound** says so).
-[Troubleshooting](docs/USER_GUIDE.md#troubleshooting) has the steps for 1440p and 4K monitors.
-
-</details>
-
-<details>
-<summary><b>How fast is it?</b></summary>
-<br>
-
-On an M3 Pro, encoding a frame takes about 10.5 ms at 2560×1440 and about 22 ms at 4K. Those are
-measurements of one stage on one Mac, not end-to-end delay: the full screen-to-screen test on a real
-network hasn't been run yet. Glide's stats overlay shows the timing of each stage on your own
-hardware. [Latency](docs/LATENCY.md) has the method and all the numbers.
-
-</details>
-
-<details>
-<summary><b>Do I need Tailscale?</b></summary>
-<br>
-
-No. On the same network, add the Mac by its address. Tailscale is the easy way to reach it from
-somewhere else, and Glide lists your Tailscale devices if it's installed.
-
-</details>
-
-<details>
-<summary><b>Which ports does it use?</b></summary>
-<br>
-
-The Mac listens on port 7420, TCP and UDP. Video uses UDP and falls back to TCP if UDP is blocked. If
-only the Mac can reach the PC, the Mac can
-[open the connection instead](docs/USER_GUIDE.md#network-model). A PC you control from a Mac listens
-on port 7421: TCP only in 0.9.7, and video over UDP too from 0.9.8 on.
-
-</details>
+- [`docs/noise-vectors.json`](docs/noise-vectors.json) — upstream `cacophony`, `noise-c`, and `snow` `Noise_XX_25519_ChaChaPoly_SHA256` handshake + transport vectors
+- [`docs/test-vectors.json`](docs/test-vectors.json) & [`docs/test-vectors-rust.json`](docs/test-vectors-rust.json) — full Glide v2 pairing and reconnect transcripts, SAS codes, and encrypted records
+- [`docs/file-transfer-vectors.json`](docs/file-transfer-vectors.json) — §6.3/§6.6 path sanitization and collision-suffix vectors
+- [`docs/display-vectors.json`](docs/display-vectors.json) — §3.5 display identity matching and `ViewSize` valid/malformed wire vectors
+- [`docs/away-vectors.json`](docs/away-vectors.json) — Away v1 link parser and strict RFC host/port/base32 validation vectors
+- RFC 5769 STUN Binding test vector in [`apps/meet/meet_tests.blood`](apps/meet/meet_tests.blood)
 
 ## Documentation
 
-| Using Glide | How it's built |
+| Topic | Document |
 |---|---|
-| [Install guide](docs/INSTALL.md) | [Architecture](docs/ARCHITECTURE.md) |
-| [User guide](docs/USER_GUIDE.md): features, settings, troubleshooting | [Protocol](docs/PROTOCOL.md) and [threat model](docs/THREAT_MODEL.md) |
-| [Tailscale](docs/TAILSCALE.md) | [Latency](docs/LATENCY.md): measurements and method |
-| [Displays](docs/DISPLAY_MANAGEMENT.md) and the [virtual display](docs/VIRTUAL_DISPLAY.md) | [Building from source](docs/BUILDING.md) |
-| Control [a PC from a Mac](docs/WINDOWS_HOST.md) or [a Linux PC](docs/LINUX_HOST.md) (previews) | [Windows app reference](windows/README.md) |
-| [Security keys](docs/SECURITY_KEYS.md) (experimental) | [Roadmap](docs/ROADMAP.md) |
-| [For organizations](docs/DEPLOYMENT.md): MDM, Intune, Group Policy | [Brand guide](brand/BRAND_GUIDE.md) |
-
-## Contributing
-
-Bug reports, fixes and ideas are welcome, and so are reports that it just works on hardware the
-author doesn't have. Start with [CONTRIBUTING.md](CONTRIBUTING.md); everyone taking part follows the
-[code of conduct](CODE_OF_CONDUCT.md).
-
-- **Something's broken?** [Open an issue](https://github.com/sudoBrandino/glide/issues/new/choose).
-- **A question or an idea?** [Start a discussion](https://github.com/sudoBrandino/glide/discussions).
-- **A security problem?** Report it [privately](SECURITY.md), not in an issue.
-- **News?** Follow [@getglidedev on X](https://x.com/getglidedev).
-
-## Signing and privacy
-
-The Windows files are unsigned today, and the Mac app isn't notarized by Apple. Every download is
-built from this repository by GitHub Actions, listed in the release's `SHA256SUMS` and covered by a
-build attestation you can check. [`docs/CODE_SIGNING.md`](docs/CODE_SIGNING.md) says how releases are
-built, who approves them and how to verify a file.
-
-**Privacy:** this program will not transfer any information to other networked systems unless
-specifically requested by the user or the person installing or operating it. In normal use Glide
-talks only to the computers you pair; an organization's administrator can turn on managed mode,
-which also talks to Glide Cloud. Details: [`docs/PRIVACY.md`](docs/PRIVACY.md).
+| Building & testing with Blood | [`docs/BUILDING.md`](docs/BUILDING.md) |
+| Protocol specification | [`docs/PROTOCOL.md`](docs/PROTOCOL.md) |
+| Away / NAT traversal protocol | [`docs/AWAY_PROTOCOL.md`](docs/AWAY_PROTOCOL.md) |
+| Architecture | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) |
+| Threat model & privacy | [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md), [`docs/PRIVACY.md`](docs/PRIVACY.md) |
+| Website (`getglide.dev`) | [`site/README.md`](site/README.md) |
+| Brand assets | [`brand/BRAND_GUIDE.md`](brand/BRAND_GUIDE.md) |
 
 ## License
 
-[MIT](LICENSE). The bundled brand fonts are under the SIL Open Font License. What else Glide contains, and
-its licenses: [`THIRD_PARTY_NOTICES.txt`](THIRD_PARTY_NOTICES.txt).
+[MIT](LICENSE). Bundled brand fonts are under the SIL Open Font License.

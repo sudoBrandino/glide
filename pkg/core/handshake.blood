@@ -1,0 +1,294 @@
+namespace glide.core
+
+pub const PROTOCOL_VERSION: u16 = 2
+pub const DEFAULT_PORT: u16 = 7420
+pub const WINDOWS_HOST_PORT: u16 = 7421
+pub const LINUX_HOST_PORT: u16 = 7422
+
+pub const CLIENT_PREAMBLE_LEN: u64 = 24
+pub const HOST_PREAMBLE_LEN: u64 = 8
+pub const MAX_HANDSHAKE_MSG: u64 = 1024
+
+pub const ST_OK: u16 = 0
+pub const ST_UNSUPPORTED_VERSION: u16 = 1
+pub const ST_PAUSED: u16 = 2
+pub const ST_RATE_LIMITED: u16 = 3
+
+pub const HOST_FLAG_PAIRING_OPEN: u8 = 1
+pub const VIEWER_FLAG_PAIR_REQUEST: u8 = 1
+
+pub const AUTH_OK: u8 = 0
+pub const AUTH_UNKNOWN_VIEWER: u8 = 1
+pub const AUTH_PAIRING_CLOSED: u8 = 2
+pub const AUTH_DECLINED: u8 = 3
+pub const AUTH_TIMEOUT: u8 = 4
+pub const AUTH_BUSY: u8 = 5
+
+pub const COMMIT_LABEL: str = "glide-v2 pair commit"
+pub const SAS_LABEL: str = "glide-v2 sas"
+
+@derive(Copy, Eq, Show)
+pub struct ClientPreamble {
+    pub max_version: u16
+    pub min_version: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct HostPreamble {
+    pub version: u16
+    pub status: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct Msg2Payload {
+    pub version: u16
+    pub flags: u8
+    pub commitment: [u8; 32]
+}
+
+@derive(Eq, Show)
+pub struct Msg3Payload {
+    pub flags: u8
+    pub viewer_nonce: [u8; 32]
+    pub viewer_name: str
+}
+
+/// Generate a fresh X25519 (private, public) static identity keypair.
+pub fn generate_keypair() -> ([u8; 32], [u8; 32]) needs { std.sys.Random } fails { NoiseError } {
+    let raw = std.sys.Random.bytes(32) catch {
+        _ => fail .LowOrderKey
+    }
+    let priv_k = copy_32(raw)?
+    let pub_k = std.crypto.x25519_public(priv_k)
+    (priv_k, pub_k)
+}
+
+/// Draw 32 random bytes (for pairing nonces n_v / n_h or UDP keys).
+pub fn random_32() -> [u8; 32] needs { std.sys.Random } fails { NoiseError } {
+    let raw = std.sys.Random.bytes(32) catch {
+        _ => fail .LowOrderKey
+    }
+    copy_32(raw)?
+}
+
+/// Encode the 24-byte ClientPreamble ("GLD2" || max_v || min_v || 16 zero bytes).
+pub fn encode_client_preamble(max_version: u16, min_version: u16) -> [u8; 24] {
+    let out: [u8; 24] = [0; 24]
+    out[0] = 'G'
+    out[1] = 'L'
+    out[2] = 'D'
+    out[3] = '2'
+    out[4] = (max_version & 0xFF).to_u8()
+    out[5] = ((max_version >> 8) & 0xFF).to_u8()
+    out[6] = (min_version & 0xFF).to_u8()
+    out[7] = ((min_version >> 8) & 0xFF).to_u8()
+    out
+}
+
+/// Decode a 24-byte ClientPreamble.
+pub fn decode_client_preamble(data: [u8]) -> ClientPreamble fails { NoiseError } {
+    if data.len() != CLIENT_PREAMBLE_LEN {
+        fail .InvalidLength
+    }
+    if data[0] != 'G' || data[1] != 'L' || data[2] != 'D' || data[3] != '2' {
+        fail .MalformedPayload
+    }
+    let r = std.bytes.Reader.new(data[4..8])
+    let .Some(max_version) = r.u16_le() else { fail .InvalidLength }
+    let .Some(min_version) = r.u16_le() else { fail .InvalidLength }
+    ClientPreamble { max_version, min_version }
+}
+
+/// Check if the 4-byte prefix is legacy Glide v1 ("GLD1").
+pub fn is_legacy_v1_magic(data: [u8]) -> bool {
+    data.len() >= 4 && data[0] == 'G' && data[1] == 'L' && data[2] == 'D' && data[3] == '1'
+}
+
+/// Encode the 8-byte HostPreamble ("GLD2" || version || status).
+pub fn encode_host_preamble(version: u16, status: u16) -> [u8; 8] {
+    [
+        'G', 'L', 'D', '2',
+        (version & 0xFF).to_u8(),
+        ((version >> 8) & 0xFF).to_u8(),
+        (status & 0xFF).to_u8(),
+        ((status >> 8) & 0xFF).to_u8(),
+    ]
+}
+
+/// Decode an 8-byte HostPreamble.
+pub fn decode_host_preamble(data: [u8]) -> HostPreamble fails { NoiseError } {
+    if data.len() != HOST_PREAMBLE_LEN {
+        fail .InvalidLength
+    }
+    if data[0] != 'G' || data[1] != 'L' || data[2] != 'D' || data[3] != '2' {
+        fail .MalformedPayload
+    }
+    let r = std.bytes.Reader.new(data[4..8])
+    let .Some(version) = r.u16_le() else { fail .InvalidLength }
+    let .Some(status) = r.u16_le() else { fail .InvalidLength }
+    HostPreamble { version, status }
+}
+
+/// Negotiate version in [min_v, max_v] against host's supported version (2).
+pub fn negotiate_version(pre: ClientPreamble) -> Option<u16> {
+    if pre.min_version <= PROTOCOL_VERSION && PROTOCOL_VERSION <= pre.max_version {
+        .Some(PROTOCOL_VERSION)
+    } else {
+        .None
+    }
+}
+
+/// Frame a handshake message as u16 little-endian length || message (<= 1024 bytes).
+pub fn frame_handshake_msg(msg: [u8]) -> Vec<u8> fails { NoiseError } {
+    if msg.len() > MAX_HANDSHAKE_MSG {
+        fail .InvalidLength
+    }
+    let out = std.bytes.Bytes.with_capacity(2 + msg.len())
+    out.push_u16_le(msg.len().to_u16())
+    out.push_bytes(msg)
+    out.into_vec()
+}
+
+/// Encode msg2 payload (35 bytes: u16 version || u8 flags || [u8; 32] commitment).
+pub fn encode_msg2_payload(p: Msg2Payload) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(35)
+    out.push_u16_le(p.version)
+    out.push_byte(p.flags)
+    out.push_bytes(p.commitment)
+    out.into_vec()
+}
+
+/// Decode msg2 payload (35 bytes).
+pub fn decode_msg2_payload(data: [u8]) -> Msg2Payload fails { NoiseError } {
+    if data.len() != 35 {
+        fail .InvalidLength
+    }
+    let r = std.bytes.Reader.new(data)
+    let .Some(version) = r.u16_le() else { fail .InvalidLength }
+    let .Some(flags) = r.u8() else { fail .InvalidLength }
+    let .Some(commit_slice) = r.take(32) else { fail .InvalidLength }
+    let commitment = copy_32(commit_slice)?
+    Msg2Payload { version, flags, commitment }
+}
+
+/// Truncate a UTF-8 string to at most max_bytes on a valid char boundary.
+pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    let v: view str = s[0..cut]
+    v.to_owned()
+}
+
+/// Encode msg3 payload (1 + 32 + 2 + len(name) bytes; name truncated to <= 255 bytes).
+pub fn encode_msg3_payload(p: Msg3Payload) -> Vec<u8> {
+    let name = truncate_utf8(p.viewer_name, 255)
+    let out = std.bytes.Bytes.with_capacity(35 + name.len())
+    out.push_byte(p.flags)
+    out.push_bytes(p.viewer_nonce)
+    out.push_u16_le(name.len().to_u16())
+    out.push_str(name)
+    out.into_vec()
+}
+
+/// Decode msg3 payload.
+pub fn decode_msg3_payload(data: [u8]) -> Msg3Payload fails { NoiseError } {
+    if data.len() < 35 {
+        fail .InvalidLength
+    }
+    let r = std.bytes.Reader.new(data)
+    let .Some(flags) = r.u8() else { fail .InvalidLength }
+    let .Some(nonce_slice) = r.take(32) else { fail .InvalidLength }
+    let viewer_nonce = copy_32(nonce_slice)?
+    let .Some(name_len) = r.u16_le() else { fail .InvalidLength }
+    if name_len.to_u64() > 255 || r.remaining() != name_len.to_u64() {
+        fail .MalformedPayload
+    }
+    let .Some(name_bytes) = r.take(name_len.to_u64()) else { fail .InvalidLength }
+    let viewer_name = std.text.from_utf8_lossy(name_bytes)
+    Msg3Payload { flags, viewer_nonce, viewer_name }
+}
+
+/// Pairing commitment: SHA-256("glide-v2 pair commit" || n_h).
+pub fn pair_commitment(host_nonce: [u8; 32]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update(COMMIT_LABEL)
+    h.update(host_nonce)
+    h.finish()
+}
+
+/// Constant-time check that host_nonce opens commitment.
+pub fn verify_commitment(commitment: [u8; 32], host_nonce: [u8; 32]) -> bool {
+    let expected = pair_commitment(host_nonce)
+    std.crypto.ct_eq_fixed(commitment, expected)
+}
+
+priv fn push_3_digits(mut out: str, n: u32) {
+    let d0 = ((n / 100) % 10).to_u8() + '0'
+    let d1 = ((n / 10) % 10).to_u8() + '0'
+    let d2 = (n % 10).to_u8() + '0'
+    let buf = std.bytes.Bytes.with_capacity(3)
+    buf.push_byte(d0)
+    buf.push_byte(d1)
+    buf.push_byte(d2)
+    let digits = buf.to_str() ?? "000"
+    out.push(digits)
+}
+
+/// 6-digit Short Authentication String formatted as "NNN NNN" (PROTOCOL.md §2.4).
+pub fn compute_sas(handshake_hash: [u8; 32], viewer_nonce: [u8; 32], host_nonce: [u8; 32]) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(SAS_LABEL)
+    h.update(handshake_hash)
+    h.update(viewer_nonce)
+    h.update(host_nonce)
+    let d = h.finish()
+    let raw: u32 = (d[0].to_u32() << 24) | (d[1].to_u32() << 16) | (d[2].to_u32() << 8) | d[3].to_u32()
+    let code = raw % 1_000_000
+    let hi = code / 1000
+    let lo = code % 1000
+    let out: str = ""
+    push_3_digits(mut out, hi)
+    out.push(" ")
+    push_3_digits(mut out, lo)
+    out
+}
+
+/// Normalize a typed SAS code (strip spaces/hyphens) and compare in constant time.
+pub fn sas_matches(expected: str, typed: str) -> bool {
+    let a = std.bytes.Bytes.new()
+    for i in 0..expected.len() {
+        let b = expected.byte(i)
+        if b != ' ' && b != '-' {
+            a.push_byte(b)
+        }
+    }
+    let c = std.bytes.Bytes.new()
+    for i in 0..typed.len() {
+        let b = typed.byte(i)
+        if b != ' ' && b != '-' {
+            c.push_byte(b)
+        }
+    }
+    a.len() == 6 && std.crypto.ct_eq(a, c)
+}
+
+/// Public key fingerprint: first 8 bytes of SHA-256(pub_key) formatted as "aaaa bbbb cccc dddd".
+pub fn key_fingerprint(pub_key: [u8; 32]) -> str {
+    let digest = std.crypto.sha256(pub_key)
+    let hex = std.enc.hex_str(digest[0..8])
+    let out: str = ""
+    let p0: view str = hex[0..4]
+    let p1: view str = hex[4..8]
+    let p2: view str = hex[8..12]
+    let p3: view str = hex[12..16]
+    out.push(p0)
+    out.push(" ")
+    out.push(p1)
+    out.push(" ")
+    out.push(p2)
+    out.push(" ")
+    out.push(p3)
+    out
+}

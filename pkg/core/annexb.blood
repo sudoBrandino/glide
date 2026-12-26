@@ -1,0 +1,95 @@
+namespace glide.core
+
+@derive(Copy, Eq, Show)
+pub struct NalSpan {
+    pub start: u64
+    pub len: u64
+    pub nal_type: u8
+}
+
+/// Split an Annex-B elementary stream (3-byte 00 00 01 or 4-byte 00 00 00 01 start codes)
+/// into individual NAL spans (excluding start codes).
+pub fn split_annexb(data: [u8], codec: u8) -> Vec<NalSpan> {
+    let starts: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i + 3 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 {
+            if i + 4 <= data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
+                starts.push((i, i + 4))
+                i += 4
+                continue
+            }
+            if data[i + 2] == 1 {
+                starts.push((i, i + 3))
+                i += 3
+                continue
+            }
+        }
+        i += 1
+    }
+    let out: Vec<NalSpan> = []
+    for idx in 0..starts.len() {
+        let (_, body_start) = starts[idx]
+        let body_end = if idx + 1 < starts.len() { starts[idx + 1].0 } else { data.len() }
+        if body_end > body_start {
+            let hdr = data[body_start]
+            let nal_type: u8 = if codec == CODEC_HEVC {
+                (hdr >> 1) & 0x3F
+            } else {
+                hdr & 0x1F
+            }
+            out.push(NalSpan { start: body_start, len: body_end - body_start, nal_type })
+        }
+    }
+    out
+}
+
+/// True if an Annex-B frame carries in-band parameter sets and an IDR/IRAP slice.
+pub fn is_annexb_keyframe(data: [u8], codec: u8) -> bool {
+    let nals = split_annexb(data, codec)
+    if codec == CODEC_HEVC {
+        let has_vps = false
+        let has_sps = false
+        let has_pps = false
+        let has_irap = false
+        for n in nals {
+            if n.nal_type == 32 { has_vps = true }
+            if n.nal_type == 33 { has_sps = true }
+            if n.nal_type == 34 { has_pps = true }
+            if n.nal_type >= 16 && n.nal_type <= 21 { has_irap = true }
+        }
+        has_vps && has_sps && has_pps && has_irap
+    } else {
+        let has_sps = false
+        let has_pps = false
+        let has_idr = false
+        for n in nals {
+            if n.nal_type == 7 { has_sps = true }
+            if n.nal_type == 8 { has_pps = true }
+            if n.nal_type == 5 { has_idr = true }
+        }
+        has_sps && has_pps && has_idr
+    }
+}
+
+/// Pack a sequence of raw NAL payloads with 4-byte Annex-B start codes (00 00 00 01).
+pub fn pack_annexb(nals: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for n in nals {
+        if !n.is_empty() {
+            out.push_byte(0)
+            out.push_byte(0)
+            out.push_byte(0)
+            out.push_byte(1)
+            out.push_bytes(n)
+        }
+    }
+    out.into_vec()
+}
+
+/// Check H.264 Level 5.2 macroblock limit (PROTOCOL.md §3: <= 36864 16x16 blocks).
+pub fn fits_h264_level52(width: u16, height: u16) -> bool {
+    let mbs_w = (width.to_u64() + 15) / 16
+    let mbs_h = (height.to_u64() + 15) / 16
+    mbs_w * mbs_h <= 36_864
+}

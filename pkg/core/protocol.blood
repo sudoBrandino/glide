@@ -1,0 +1,1828 @@
+namespace glide.core
+
+// Capability bits in ClientHello.codec_caps (PROTOCOL.md §3).
+pub const CAP_HEVC_420: u32 = 1 << 0
+pub const CAP_HEVC_444: u32 = 1 << 1
+pub const CAP_H264_420: u32 = 1 << 2
+pub const CAP_CLIPBOARD: u32 = 1 << 8
+pub const CAP_AUDIO_PCM: u32 = 1 << 9
+pub const CAP_AUDIO_OPUS: u32 = 1 << 10
+pub const CAP_FILES: u32 = 1 << 11
+pub const CAP_INPUT_EXT: u32 = 1 << 12
+pub const CAP_DISPLAYS: u32 = 1 << 13
+pub const CAP_KEYBOARD_ANSI: u32 = 1 << 14
+pub const CAP_KEYBOARD_ISO: u32 = 2 << 14
+pub const CAP_KEYBOARD_JIS: u32 = 3 << 14
+pub const CAP_CLIPBOARD_PRIVACY: u32 = 1 << 16
+pub const CAP_SECURITY_KEYS: u32 = 1 << 17
+pub const CAP_USB: u32 = 1 << 18
+pub const CAP_UDP_VIDEO: u32 = 1 << 19
+pub const CAP_FILE_CLIP: u32 = 1 << 20
+pub const CAP_HOST_STATE: u32 = 1 << 21
+pub const CAP_VIEWER_FILE_CLIP: u32 = 1 << 22
+pub const CAP_SECURE_SCREENS: u32 = 1 << 23
+pub const CAP_CLIPBOARD_SWITCH: u32 = 1 << 24
+pub const CAP_POWER: u32 = 1 << 25
+pub const CAP_GAMEPADS: u32 = 1 << 26
+pub const CAP_MICROPHONE: u32 = 1 << 27
+pub const CAP_POINTER_INPUT: u32 = 1 << 28
+pub const CAP_ALL_DISPLAYS: u32 = 1 << 29
+
+// Message type tags (PROTOCOL.md §2.2, §3–§15).
+pub const MSG_CLIENT_HELLO: u8 = 0x01
+pub const MSG_SERVER_HELLO: u8 = 0x02
+pub const MSG_VIDEO_CONFIG: u8 = 0x03
+pub const MSG_SHARP_LAYER_CONFIG: u8 = 0x04
+pub const MSG_DISPLAY_INFO: u8 = 0x05
+pub const MSG_DISPLAY_LIST: u8 = 0x06
+pub const MSG_DISPLAY_CHANGED: u8 = 0x07
+pub const MSG_AUTH_RESULT: u8 = 0x08
+pub const MSG_PAIR_REVEAL: u8 = 0x09
+pub const MSG_PAIR_CONFIRM: u8 = 0x0A
+
+pub const MSG_MOUSE_MOVE: u8 = 0x10
+pub const MSG_MOUSE_BUTTON: u8 = 0x11
+pub const MSG_MOUSE_WHEEL: u8 = 0x12
+pub const MSG_KEY: u8 = 0x13
+pub const MSG_RELEASE_ALL: u8 = 0x14
+pub const MSG_VIEW_SIZE: u8 = 0x15
+pub const MSG_SET_DISPLAY_PREFERENCE: u8 = 0x16
+pub const MSG_SCROLL: u8 = 0x17
+pub const MSG_MOUSE_DELTA: u8 = 0x18
+pub const MSG_KEY_EXTRA: u8 = 0x19
+pub const MSG_SELECT_DISPLAY: u8 = 0x1A
+pub const MSG_TOUCH: u8 = 0x1B
+pub const MSG_PEN: u8 = 0x1C
+
+pub const MSG_REQUEST_KEYFRAME: u8 = 0x20
+pub const MSG_SET_MODE: u8 = 0x21
+pub const MSG_PING: u8 = 0x30
+pub const MSG_PONG: u8 = 0x31
+
+pub const MSG_VIDEO_FRAME: u8 = 0x40
+pub const MSG_CURSOR_POS: u8 = 0x41
+pub const MSG_CURSOR_SHAPE: u8 = 0x42
+pub const MSG_CURSOR_SHAPE_REF: u8 = 0x43
+pub const MSG_INPUT_CAPS: u8 = 0x44
+pub const MSG_TEXT_MISSING: u8 = 0x45
+pub const MSG_HOST_STATE: u8 = 0x46
+pub const MSG_HOST_TYPE: u8 = 0x47
+pub const MSG_AWAY_SERVER: u8 = 0x48
+pub const MSG_HOST_APP: u8 = 0x49
+pub const MSG_UPDATE_HOST: u8 = 0x49
+pub const MSG_UPDATE_STATE: u8 = 0x4A
+
+pub const MSG_CLIPBOARD: u8 = 0x50
+pub const MSG_CLIPBOARD_CAPS: u8 = 0x51
+pub const MSG_CLIPBOARD_SWITCH: u8 = 0x52
+pub const MSG_CLIPBOARD_TAKES: u8 = 0x53
+
+pub const MSG_AUDIO_CONFIG: u8 = 0x60
+pub const MSG_AUDIO_FRAME: u8 = 0x61
+pub const MSG_AUDIO_ENABLE: u8 = 0x62
+
+pub const MSG_FILE_CAPS: u8 = 0x70
+pub const MSG_FILE_OFFER: u8 = 0x71
+pub const MSG_FILE_ANSWER: u8 = 0x72
+pub const MSG_FILE_CHUNK: u8 = 0x73
+pub const MSG_FILE_END: u8 = 0x74
+pub const MSG_FILE_ACK: u8 = 0x75
+pub const MSG_FILE_CANCEL: u8 = 0x76
+pub const MSG_FILE_DONE: u8 = 0x77
+pub const MSG_FILE_PULL: u8 = 0x78
+pub const MSG_FILE_PULL_RESULT: u8 = 0x79
+pub const MSG_FILE_CLIP: u8 = 0x7A
+pub const MSG_FILE_CLIP_LIST: u8 = 0x7B
+pub const MSG_FILE_CLIP_LISTING: u8 = 0x7C
+pub const MSG_FILE_CLIP_FETCH: u8 = 0x7D
+pub const MSG_FILE_RESUME: u8 = 0x7E
+pub const MSG_FILE_RESUME_AT: u8 = 0x7F
+
+pub const MSG_LATENCY_ENABLE: u8 = 0x80
+pub const MSG_FRAME_TIMING: u8 = 0x81
+pub const MSG_LATENCY_REPORT: u8 = 0x82
+
+pub const MSG_SK_CAPS: u8 = 0x90
+pub const MSG_SK_ENABLE: u8 = 0x91
+pub const MSG_SK_OPEN: u8 = 0x92
+pub const MSG_SK_DATA: u8 = 0x93
+pub const MSG_SK_ACK: u8 = 0x94
+pub const MSG_SK_CLOSE: u8 = 0x95
+
+pub const MSG_UDP_OFFER: u8 = 0xB0
+pub const MSG_UDP_ANSWER: u8 = 0xB1
+pub const MSG_VIDEO_PATH: u8 = 0xB2
+pub const MSG_UDP_CLOSE: u8 = 0xB3
+
+pub const MSG_POWER_CAPS: u8 = 0xD0
+pub const MSG_POWER_COMMAND: u8 = 0xD1
+pub const MSG_POWER_RESULT: u8 = 0xD2
+pub const MSG_PRIVACY_SWITCH: u8 = 0xD3
+pub const MSG_PRIVACY_STATE: u8 = 0xD4
+
+pub const MSG_PAD_CAPS: u8 = 0xD8
+pub const MSG_PAD_ATTACH: u8 = 0xD9
+pub const MSG_PAD_STATE: u8 = 0xDA
+pub const MSG_PAD_DETACH: u8 = 0xDB
+pub const MSG_PAD_RUMBLE: u8 = 0xDC
+pub const MSG_PAD_RESULT: u8 = 0xDD
+
+pub const MSG_SOUND_CAPS: u8 = 0xE0
+pub const MSG_AUDIO_CODEC: u8 = 0xE1
+pub const MSG_MIC_CONFIG: u8 = 0xE2
+pub const MSG_MIC_FRAME: u8 = 0xE3
+pub const MSG_MIC_STATE: u8 = 0xE4
+
+pub const MSG_STREAM_CAPS: u8 = 0xE8
+pub const MSG_STREAM_OPEN: u8 = 0xE9
+pub const MSG_STREAM_CLOSE: u8 = 0xEA
+pub const MSG_STREAM_STATE: u8 = 0xEB
+pub const MSG_STREAM_DATA: u8 = 0xEC
+pub const MSG_STREAM_FOCUS: u8 = 0xED
+
+pub const MSG_FOLDER_OPEN: u8 = 0xF0
+pub const MSG_FOLDER_LISTING: u8 = 0xF1
+pub const MSG_FILES_GET: u8 = 0xF2
+pub const MSG_FILES_RESULT: u8 = 0xF3
+pub const MSG_FILES_PUT: u8 = 0xF4
+pub const MSG_FOLDER_NEW: u8 = 0xF5
+pub const MSG_FILES_HELLO: u8 = 0xF6
+
+// Video codec / chroma / frame flag constants
+pub const CODEC_HEVC: u8 = 1
+pub const CODEC_H264: u8 = 2
+pub const CHROMA_420: u8 = 0
+pub const CHROMA_444: u8 = 1
+pub const COLOR_BT709_LIMITED: u8 = 0
+
+pub const MODE_FAST: u8 = 0
+pub const MODE_SHARP: u8 = 1
+pub const MODE_HYBRID: u8 = 2
+
+pub const FRAME_FLAG_KEYFRAME: u8 = 1 << 0
+pub const FRAME_FLAG_REFRESH: u8 = 1 << 1
+pub const FRAME_FLAG_SHARP: u8 = 1 << 2
+pub const FRAME_FLAG_HAS_RECTS: u8 = 1 << 3
+
+// Display / host state / host type / input caps constants
+pub const DISPLAY_FLAG_MAIN: u8 = 1 << 0
+pub const DISPLAY_FLAG_BUILTIN: u8 = 1 << 1
+pub const DISPLAY_FLAG_HIDPI: u8 = 1 << 2
+pub const DISPLAY_FLAG_DEFAULT: u8 = 1 << 3
+
+pub const DISPLAY_REASON_SELECTED: u8 = 0
+pub const DISPLAY_REASON_UNAVAILABLE: u8 = 1
+pub const DISPLAY_REASON_FALLBACK: u8 = 2
+pub const DISPLAY_REASON_RESTORED: u8 = 3
+pub const DISPLAY_REASON_HOST: u8 = 4
+pub const DISPLAY_REASON_DEFAULT: u8 = 5
+
+pub const DISPLAY_PREF_AUTOMATIC: u8 = 0
+pub const DISPLAY_PREF_CRISP: u8 = 1
+pub const DISPLAY_PREF_SMOOTH: u8 = 2
+pub const DISPLAY_PREF_RETINA: u8 = 3
+pub const DISPLAY_PREF_MANUAL: u8 = 4
+
+pub const HOST_SCREEN_DESKTOP: u8 = 0
+pub const HOST_SCREEN_ADMIN_PROMPT: u8 = 1
+pub const HOST_SCREEN_LOCK: u8 = 2
+pub const HOST_SCREEN_PROTECTED: u8 = 3
+pub const HOST_SCREEN_OTHER_SESSION: u8 = 4
+
+pub const HOST_ACCESS_SHOWN: u8 = 1
+pub const HOST_ACCESS_INPUT: u8 = 2
+pub const HOST_ACCESS_UNSURE: u8 = 4
+
+pub const HOST_TYPE_UNKNOWN: u8 = 0
+pub const HOST_TYPE_MAC: u8 = 1
+pub const HOST_TYPE_WINDOWS: u8 = 2
+pub const HOST_TYPE_LINUX: u8 = 3
+
+pub const INPUT_CAP_SCROLL: u32 = 1 << 0
+pub const INPUT_CAP_MOUSE_DELTA: u32 = 1 << 1
+pub const INPUT_CAP_LOCK_STATE: u32 = 1 << 2
+pub const INPUT_CAP_CONSUMER_KEY: u32 = 1 << 3
+pub const INPUT_CAP_TEXT: u32 = 1 << 4
+pub const INPUT_CAP_TOUCH: u32 = 1 << 5
+pub const INPUT_CAP_PEN: u32 = 1 << 6
+
+pub const SCROLL_FLAG_PRECISE: u8 = 1 << 0
+pub const KEY_EXTRA_LOCK_STATE: u8 = 0
+pub const KEY_EXTRA_CONSUMER_KEY: u8 = 1
+pub const KEY_EXTRA_TEXT: u8 = 2
+
+pub const AUDIO_CODEC_OFF: u8 = 0
+pub const AUDIO_CODEC_PCM: u8 = 1
+pub const AUDIO_CODEC_OPUS: u8 = 2
+
+pub const SOUND_CAP_OPUS: u32 = 1 << 0
+pub const SOUND_CAP_MICROPHONE: u32 = 1 << 1
+
+@derive(Copy, Eq, Show)
+pub enum ProtoError {
+    Empty
+    Truncated
+    TrailingBytes
+    UnknownType { tag: u8 }
+    MalformedValue
+    Utf8Error
+    InvalidRange
+}
+
+@derive(Copy, Eq, Show)
+pub struct VideoConfig {
+    pub width: u16
+    pub height: u16
+    pub codec: u8
+    pub chroma: u8
+    pub color: u8
+    pub scale: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: u16
+    pub y: u16
+    pub w: u16
+    pub h: u16
+}
+
+@derive(Eq, Show)
+pub struct DisplayEntry {
+    pub id: u32
+    pub flags: u8
+    pub x: i32
+    pub y: i32
+    pub width: u16
+    pub height: u16
+    pub pixel_width: u16
+    pub pixel_height: u16
+    pub refresh: u16
+    pub vendor: u32
+    pub model: u32
+    pub serial: u32
+    pub name: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScreenSpec {
+    pub width: u16
+    pub height: u16
+    pub scale: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct TouchContact {
+    pub id: u8
+    pub phase: u8
+    pub x: f32
+    pub y: f32
+    pub pressure: u16
+}
+
+@derive(Copy, Eq, Show)
+pub struct PenState {
+    pub flags: u8
+    pub x: f32
+    pub y: f32
+    pub pressure: u16
+    pub tilt_x: i8
+    pub tilt_y: i8
+    pub rotation: u16
+}
+
+@derive(Eq, Show)
+pub struct ClipboardItem {
+    pub format: u8
+    pub data: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct FileEntry {
+    pub path: str
+    pub size: u64
+    pub mtime_ms: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct NetCard {
+    pub mac: [u8; 6]
+    pub kind: u8
+    pub wake: u8
+    pub ipv4: [u8; 4]
+}
+
+@derive(Copy, Eq, Show)
+pub struct PadStateData {
+    pub pad: u8
+    pub buttons: u32
+    pub left_trigger: u16
+    pub right_trigger: u16
+    pub left_x: i16
+    pub left_y: i16
+    pub right_x: i16
+    pub right_y: i16
+}
+
+/// Wire helpers for little-endian strings and f32s.
+pub fn push_wire_str(mut out: std.bytes.Bytes, s: str) {
+    let n = if s.len() > 65535 { 65535 } else { s.len() }
+    out.push_u16_le(n.to_u16())
+    out.push_bytes(std.bytes.of_str(s)[0..n])
+}
+
+pub fn read_wire_str_lossy(mut r: std.bytes.Reader) -> str fails { ProtoError } {
+    let .Some(len) = r.u16_le() else { fail .Truncated }
+    let .Some(raw) = r.take(len.to_u64()) else { fail .Truncated }
+    std.text.from_utf8_lossy(raw)
+}
+
+pub fn read_wire_str_strict(mut r: std.bytes.Reader) -> str fails { ProtoError } {
+    let .Some(len) = r.u16_le() else { fail .Truncated }
+    let .Some(raw) = r.take(len.to_u64()) else { fail .Truncated }
+    std.text.from_utf8_slice(raw) catch {
+        _ => fail .Utf8Error
+    }
+}
+
+pub fn push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+    out.push_u32_le(v.to_bits())
+}
+
+pub fn read_f32_le(mut r: std.bytes.Reader) -> f32 fails { ProtoError } {
+    let .Some(bits) = r.u32_le() else { fail .Truncated }
+    std.f32.from_bits(bits)
+}
+
+pub fn push_video_config(mut out: std.bytes.Bytes, vc: VideoConfig) {
+    out.push_u16_le(vc.width)
+    out.push_u16_le(vc.height)
+    out.push_byte(vc.codec)
+    out.push_byte(vc.chroma)
+    out.push_byte(vc.color)
+    push_f32_le(mut out, vc.scale)
+}
+
+pub fn read_video_config(mut r: std.bytes.Reader) -> VideoConfig fails { ProtoError } {
+    let .Some(width) = r.u16_le() else { fail .Truncated }
+    let .Some(height) = r.u16_le() else { fail .Truncated }
+    let .Some(codec) = r.u8() else { fail .Truncated }
+    let .Some(chroma) = r.u8() else { fail .Truncated }
+    let .Some(color) = r.u8() else { fail .Truncated }
+    let scale = read_f32_le(mut r)?
+    VideoConfig { width, height, codec, chroma, color, scale }
+}
+
+/// Validate a coordinate (finite and within [-1000, 1000]) per PROTOCOL.md §3.
+pub fn valid_coord(v: f32) -> bool {
+    v.is_finite() && v >= -1000.0 && v <= 1000.0
+}
+
+/// Validate a scroll/wheel delta (finite and within [-10000, 10000]).
+pub fn valid_wheel(v: f32) -> bool {
+    v.is_finite() && v >= -10000.0 && v <= 10000.0
+}
+
+/// Validate ViewSize optional screen & scale limits (PROTOCOL.md §3.3).
+pub fn normalize_screen_spec(raw_w: u16, raw_h: u16, raw_scale: u16) -> ScreenSpec {
+    let valid_dim = raw_w >= 320 && raw_w <= 16384 && raw_h >= 200 && raw_h <= 16384
+    let width: u16 = if valid_dim { raw_w } else { 0 }
+    let height: u16 = if valid_dim { raw_h } else { 0 }
+    let scale: u16 = if raw_scale >= 50 && raw_scale <= 500 { raw_scale } else { 0 }
+    ScreenSpec { width, height, scale }
+}
+
+/// Client -> Host messages.
+@derive(Eq, Show)
+pub enum ClientMsg {
+    PairConfirm { matched: bool }
+    ClientHello {
+        version: u16
+        codec_caps: u32
+        view_w: u16
+        view_h: u16
+        mode: u8
+        max_fps: u8
+        client_name: str
+    }
+    MouseMove { x: f32, y: f32 }
+    MouseButton { button: u8, down: bool }
+    MouseWheel { dx: f32, dy: f32 }
+    Key { hid_usage: u16, down: bool }
+    ReleaseAll
+    ViewSize { view_w: u16, view_h: u16, screen: Option<ScreenSpec> }
+    SetDisplayPreference { mode: u8 }
+    Scroll { flags: u8, dx: f32, dy: f32 }
+    MouseDelta { dx: i16, dy: i16 }
+    LockState { locks: u8 }
+    ConsumerKey { usage: u16, down: bool }
+    TypedText { text: str }
+    SelectDisplay { display_id: u32 }
+    Touch { contacts: Vec<TouchContact> }
+    Pen { state: PenState }
+    RequestKeyframe
+    SetMode { mode: u8, bitrate_kbps: u32, max_fps: u8 }
+    Ping { client_time_us: u64 }
+    AwayServer { state: u8, link: str }
+    UpdateHost
+    Clipboard { seq: u32, items: Vec<ClipboardItem> }
+    ClipboardSwitch { on: bool }
+    ClipboardTakes { formats: u32 }
+    AudioEnable { enabled: bool }
+    AudioCodec { codec: u8 }
+    FileOffer { transfer_id: u32, total_bytes: u64, entries: Vec<FileEntry> }
+    FileAnswer { transfer_id: u32, status: u8, detail: str }
+    FileChunk { transfer_id: u32, file_index: u32, offset: u64, data: Vec<u8> }
+    FileEnd { transfer_id: u32, file_index: u32, sha256: [u8; 32] }
+    FileAck { transfer_id: u32, bytes: u64 }
+    FileCancel { transfer_id: u32, reason: u8, detail: str }
+    FileDone { transfer_id: u32, files: u32 }
+    FilePull
+    FileClip { clip_id: u32, items: u32 }
+    FileClipList { clip_id: u32 }
+    FileClipFetch { fetch_id: u32, clip_id: u32, first_index: u32, offset: Option<u64> }
+    FileResume { transfer_id: u32, offer_sha256: [u8; 32], file_index: u32, offset: u64 }
+    LatencyEnable { flags: u8 }
+    LatencyReport {
+        samples: u16
+        flags: u8
+        host: u32
+        network: u32
+        queue: u32
+        decode: u32
+        render: u32
+        scanout: u32
+        total: u32
+        ground_truth: u32
+    }
+    UdpAnswer { status: u8, port: u16 }
+    UdpClose { epoch: u16, reason: u8 }
+    PowerCommand { action: u8 }
+    PrivacySwitch { on: bool }
+    PadAttach { pad: u8, kind: u8, features: u32 }
+    PadState { state: PadStateData }
+    PadDetach { pad: u8 }
+    FilesHello { version: u16, flags: u32, client_name: str }
+}
+
+/// Host -> Client messages.
+@derive(Eq, Show)
+pub enum HostMsg {
+    AuthResult { code: u8 }
+    PairReveal { host_nonce: [u8; 32] }
+    ServerHello { version: u16, host_name: str, video: VideoConfig }
+    VideoConfigMsg { video: VideoConfig }
+    SharpLayerConfig { video: VideoConfig }
+    DisplayInfo { preference: u8, mode_w: u16, mode_h: u16, hidpi: bool }
+    DisplayList { streamed_id: u32, selected_id: u32, displays: Vec<DisplayEntry> }
+    DisplayChanged { display_id: u32, reason: u8, requested_id: u32 }
+    Pong { client_time_us: u64, host_time_us: u64 }
+    VideoFrame {
+        frame_id: u32
+        capture_time_us: u64
+        flags: u8
+        rects: Vec<Rect>
+        data: Vec<u8>
+    }
+    CursorPos { x: f32, y: f32, visible: bool }
+    CursorShape { shape_id: u32, w: u16, h: u16, hot_x: u16, hot_y: u16, bgra: Vec<u8> }
+    CursorShapeRef { shape_id: u32 }
+    InputCaps { flags: u32 }
+    TextMissing
+    HostState { screen: u8, access: u8 }
+    HostType { kind: u8 }
+    AwayServer { state: u8, link: str }
+    HostApp { how: u8, version: str }
+    UpdateState { state: u8, percent: u8, version: str }
+    Clipboard { seq: u32, items: Vec<ClipboardItem> }
+    ClipboardCaps { formats: u32, max_bytes: u32 }
+    AudioConfig { codec: u8, sample_rate: u32, channels: u8, frame_samples: u16 }
+    AudioFrame { seq: u32, capture_time_us: u64, payload: Vec<u8> }
+    SoundCaps { flags: u32 }
+    FileCaps { flags: u32, max_total_bytes: u64, max_files: u32 }
+    FileOffer { transfer_id: u32, total_bytes: u64, entries: Vec<FileEntry> }
+    FileAnswer { transfer_id: u32, status: u8, detail: str }
+    FileChunk { transfer_id: u32, file_index: u32, offset: u64, data: Vec<u8> }
+    FileEnd { transfer_id: u32, file_index: u32, sha256: [u8; 32] }
+    FileAck { transfer_id: u32, bytes: u64 }
+    FileCancel { transfer_id: u32, reason: u8, detail: str }
+    FileDone { transfer_id: u32, files: u32 }
+    FilePullResult { status: u8, detail: str }
+    FileClip { clip_id: u32, items: u32 }
+    FileClipList { clip_id: u32 }
+    FileClipListing { clip_id: u32, status: u8, detail: str, total_bytes: u64, entries: Vec<FileEntry> }
+    FileClipFetch { fetch_id: u32, clip_id: u32, first_index: u32, offset: Option<u64> }
+    FileResumeAt { transfer_id: u32, status: u8, detail: str, file_index: u32, offset: u64 }
+    FrameTiming {
+        frame_id: u32
+        capture_us: u64
+        flags: u8
+        callback: u32
+        submit: u32
+        encoded: u32
+        enqueued: u32
+        sent: u32
+    }
+    UdpOffer {
+        version: u8
+        port: u16
+        conn_id: u32
+        max_datagram: u16
+        key_h2c: [u8; 32]
+        key_c2h: [u8; 32]
+    }
+    VideoPath { path: u8, epoch: u16, first_seq: u32 }
+    PowerCaps { actions: u8, flags: u8, privacy: u8, cards: Vec<NetCard> }
+    PowerResult { action: u8, status: u8 }
+    PrivacyState { on: bool, reason: u8 }
+    PadCaps { status: u8, max_pads: u8, features: u32 }
+    PadRumble { pad: u8, strong: u16, weak: u16 }
+    PadResult { pad: u8, result: u8 }
+}
+
+priv fn push_file_entries(mut out: std.bytes.Bytes, entries: Vec<FileEntry>) {
+    out.push_u32_le(entries.len().to_u32())
+    for e in entries {
+        push_wire_str(mut out, e.path)
+        out.push_u64_le(e.size)
+        out.push_u64_le(e.mtime_ms.to_u64())
+    }
+}
+
+priv fn read_file_entries(mut r: std.bytes.Reader) -> Vec<FileEntry> fails { ProtoError } {
+    let .Some(count) = r.u32_le() else { fail .Truncated }
+    if count > 100_000 {
+        fail .InvalidRange
+    }
+    let out: Vec<FileEntry> = []
+    for _i in 0..count.to_u64() {
+        let path = read_wire_str_lossy(mut r)?
+        let .Some(size) = r.u64_le() else { fail .Truncated }
+        let .Some(mtime_ms) = r.i64_le() else { fail .Truncated }
+        out.push(FileEntry { path, size, mtime_ms })
+    }
+    out
+}
+
+priv fn push_clipboard_items(mut out: std.bytes.Bytes, seq: u32, items: Vec<ClipboardItem>) {
+    out.push_byte(MSG_CLIPBOARD)
+    out.push_u32_le(seq)
+    out.push_byte(items.len().to_u8())
+    for it in items {
+        out.push_byte(it.format)
+        out.push_u32_le(it.data.len().to_u32())
+        out.push_bytes(it.data)
+    }
+}
+
+priv fn read_clipboard_items(mut r: std.bytes.Reader) -> (u32, Vec<ClipboardItem>) fails { ProtoError } {
+    let .Some(seq) = r.u32_le() else { fail .Truncated }
+    let .Some(count) = r.u8() else { fail .Truncated }
+    let items: Vec<ClipboardItem> = []
+    for _i in 0..count.to_u64() {
+        let .Some(format) = r.u8() else { fail .Truncated }
+        let .Some(len) = r.u32_le() else { fail .Truncated }
+        let .Some(raw) = r.take(len.to_u64()) else { fail .Truncated }
+        let data = std.bytes.Bytes.with_capacity(raw.len())
+        data.push_bytes(raw)
+        items.push(ClipboardItem { format, data: data.into_vec() })
+    }
+    (seq, items)
+}
+
+/// Encode a Client -> Host message into plaintext wire bytes (type byte || payload).
+pub fn encode_client_msg(msg: ClientMsg) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    match msg {
+        .PairConfirm { matched } => {
+            out.push_byte(MSG_PAIR_CONFIRM)
+            out.push_byte(if matched { 1 } else { 0 })
+        }
+        .ClientHello { version, codec_caps, view_w, view_h, mode, max_fps, client_name } => {
+            out.push_byte(MSG_CLIENT_HELLO)
+            out.push_u16_le(version)
+            out.push_u32_le(codec_caps)
+            out.push_u16_le(view_w)
+            out.push_u16_le(view_h)
+            out.push_byte(mode)
+            out.push_byte(max_fps)
+            push_wire_str(mut out, client_name)
+        }
+        .MouseMove { x, y } => {
+            out.push_byte(MSG_MOUSE_MOVE)
+            push_f32_le(mut out, x)
+            push_f32_le(mut out, y)
+        }
+        .MouseButton { button, down } => {
+            out.push_byte(MSG_MOUSE_BUTTON)
+            out.push_byte(button)
+            out.push_byte(if down { 1 } else { 0 })
+        }
+        .MouseWheel { dx, dy } => {
+            out.push_byte(MSG_MOUSE_WHEEL)
+            push_f32_le(mut out, dx)
+            push_f32_le(mut out, dy)
+        }
+        .Key { hid_usage, down } => {
+            out.push_byte(MSG_KEY)
+            out.push_u16_le(hid_usage)
+            out.push_byte(if down { 1 } else { 0 })
+        }
+        .ReleaseAll => out.push_byte(MSG_RELEASE_ALL)
+        .ViewSize { view_w, view_h, screen } => {
+            out.push_byte(MSG_VIEW_SIZE)
+            out.push_u16_le(view_w)
+            out.push_u16_le(view_h)
+            if screen is .Some(sc) {
+                out.push_u16_le(sc.width)
+                out.push_u16_le(sc.height)
+                out.push_u16_le(sc.scale)
+            }
+        }
+        .SetDisplayPreference { mode } => {
+            out.push_byte(MSG_SET_DISPLAY_PREFERENCE)
+            out.push_byte(mode)
+        }
+        .Scroll { flags, dx, dy } => {
+            out.push_byte(MSG_SCROLL)
+            out.push_byte(flags)
+            push_f32_le(mut out, dx)
+            push_f32_le(mut out, dy)
+        }
+        .MouseDelta { dx, dy } => {
+            out.push_byte(MSG_MOUSE_DELTA)
+            out.push_u16_le(dx.to_u16())
+            out.push_u16_le(dy.to_u16())
+        }
+        .LockState { locks } => {
+            out.push_byte(MSG_KEY_EXTRA)
+            out.push_byte(KEY_EXTRA_LOCK_STATE)
+            out.push_byte(locks)
+        }
+        .ConsumerKey { usage, down } => {
+            out.push_byte(MSG_KEY_EXTRA)
+            out.push_byte(KEY_EXTRA_CONSUMER_KEY)
+            out.push_u16_le(usage)
+            out.push_byte(if down { 1 } else { 0 })
+        }
+        .TypedText { text } => {
+            out.push_byte(MSG_KEY_EXTRA)
+            out.push_byte(KEY_EXTRA_TEXT)
+            push_wire_str(mut out, text)
+        }
+        .SelectDisplay { display_id } => {
+            out.push_byte(MSG_SELECT_DISPLAY)
+            out.push_u32_le(display_id)
+        }
+        .Touch { contacts } => {
+            out.push_byte(MSG_TOUCH)
+            out.push_byte(contacts.len().to_u8())
+            for c in contacts {
+                out.push_byte(c.id)
+                out.push_byte(c.phase)
+                push_f32_le(mut out, c.x)
+                push_f32_le(mut out, c.y)
+                out.push_u16_le(c.pressure)
+            }
+        }
+        .Pen { state } => {
+            out.push_byte(MSG_PEN)
+            out.push_byte(state.flags)
+            push_f32_le(mut out, state.x)
+            push_f32_le(mut out, state.y)
+            out.push_u16_le(state.pressure)
+            out.push_byte(state.tilt_x.to_u8())
+            out.push_byte(state.tilt_y.to_u8())
+            out.push_u16_le(state.rotation)
+        }
+        .RequestKeyframe => out.push_byte(MSG_REQUEST_KEYFRAME)
+        .SetMode { mode, bitrate_kbps, max_fps } => {
+            out.push_byte(MSG_SET_MODE)
+            out.push_byte(mode)
+            out.push_u32_le(bitrate_kbps)
+            out.push_byte(max_fps)
+        }
+        .Ping { client_time_us } => {
+            out.push_byte(MSG_PING)
+            out.push_u64_le(client_time_us)
+        }
+        .AwayServer { state, link } => {
+            out.push_byte(MSG_AWAY_SERVER)
+            out.push_byte(state)
+            if state == 1 {
+                push_wire_str(mut out, link)
+            }
+        }
+        .UpdateHost => out.push_byte(MSG_UPDATE_HOST)
+        .Clipboard { seq, items } => push_clipboard_items(mut out, seq, items)
+        .ClipboardSwitch { on } => {
+            out.push_byte(MSG_CLIPBOARD_SWITCH)
+            out.push_byte(if on { 1 } else { 0 })
+        }
+        .ClipboardTakes { formats } => {
+            out.push_byte(MSG_CLIPBOARD_TAKES)
+            out.push_u32_le(formats)
+        }
+        .AudioEnable { enabled } => {
+            out.push_byte(MSG_AUDIO_ENABLE)
+            out.push_byte(if enabled { 1 } else { 0 })
+        }
+        .AudioCodec { codec } => {
+            out.push_byte(MSG_AUDIO_CODEC)
+            out.push_byte(codec)
+        }
+        .FileOffer { transfer_id, total_bytes, entries } => {
+            out.push_byte(MSG_FILE_OFFER)
+            out.push_u32_le(transfer_id)
+            out.push_u64_le(total_bytes)
+            push_file_entries(mut out, entries)
+        }
+        .FileAnswer { transfer_id, status, detail } => {
+            out.push_byte(MSG_FILE_ANSWER)
+            out.push_u32_le(transfer_id)
+            out.push_byte(status)
+            push_wire_str(mut out, detail)
+        }
+        .FileChunk { transfer_id, file_index, offset, data } => {
+            out.push_byte(MSG_FILE_CHUNK)
+            out.push_u32_le(transfer_id)
+            out.push_u32_le(file_index)
+            out.push_u64_le(offset)
+            out.push_bytes(data)
+        }
+        .FileEnd { transfer_id, file_index, sha256 } => {
+            out.push_byte(MSG_FILE_END)
+            out.push_u32_le(transfer_id)
+            out.push_u32_le(file_index)
+            out.push_bytes(sha256)
+        }
+        .FileAck { transfer_id, bytes } => {
+            out.push_byte(MSG_FILE_ACK)
+            out.push_u32_le(transfer_id)
+            out.push_u64_le(bytes)
+        }
+        .FileCancel { transfer_id, reason, detail } => {
+            out.push_byte(MSG_FILE_CANCEL)
+            out.push_u32_le(transfer_id)
+            out.push_byte(reason)
+            push_wire_str(mut out, detail)
+        }
+        .FileDone { transfer_id, files } => {
+            out.push_byte(MSG_FILE_DONE)
+            out.push_u32_le(transfer_id)
+            out.push_u32_le(files)
+        }
+        .FilePull => out.push_byte(MSG_FILE_PULL)
+        .FileClip { clip_id, items } => {
+            out.push_byte(MSG_FILE_CLIP)
+            out.push_u32_le(clip_id)
+            out.push_u32_le(items)
+        }
+        .FileClipList { clip_id } => {
+            out.push_byte(MSG_FILE_CLIP_LIST)
+            out.push_u32_le(clip_id)
+        }
+        .FileClipFetch { fetch_id, clip_id, first_index, offset } => {
+            out.push_byte(MSG_FILE_CLIP_FETCH)
+            out.push_u32_le(fetch_id)
+            out.push_u32_le(clip_id)
+            out.push_u32_le(first_index)
+            if offset is .Some(off) && off > 0 {
+                out.push_u64_le(off)
+            }
+        }
+        .FileResume { transfer_id, offer_sha256, file_index, offset } => {
+            out.push_byte(MSG_FILE_RESUME)
+            out.push_u32_le(transfer_id)
+            out.push_bytes(offer_sha256)
+            out.push_u32_le(file_index)
+            out.push_u64_le(offset)
+        }
+        .LatencyEnable { flags } => {
+            out.push_byte(MSG_LATENCY_ENABLE)
+            out.push_byte(flags)
+        }
+        .LatencyReport { samples, flags, host, network, queue, decode, render, scanout, total, ground_truth } => {
+            out.push_byte(MSG_LATENCY_REPORT)
+            out.push_u16_le(samples)
+            out.push_byte(flags)
+            out.push_u32_le(host)
+            out.push_u32_le(network)
+            out.push_u32_le(queue)
+            out.push_u32_le(decode)
+            out.push_u32_le(render)
+            out.push_u32_le(scanout)
+            out.push_u32_le(total)
+            out.push_u32_le(ground_truth)
+        }
+        .UdpAnswer { status, port } => {
+            out.push_byte(MSG_UDP_ANSWER)
+            out.push_byte(status)
+            out.push_u16_le(port)
+        }
+        .UdpClose { epoch, reason } => {
+            out.push_byte(MSG_UDP_CLOSE)
+            out.push_u16_le(epoch)
+            out.push_byte(reason)
+        }
+        .PowerCommand { action } => {
+            out.push_byte(MSG_POWER_COMMAND)
+            out.push_byte(action)
+        }
+        .PrivacySwitch { on } => {
+            out.push_byte(MSG_PRIVACY_SWITCH)
+            out.push_byte(if on { 1 } else { 0 })
+        }
+        .PadAttach { pad, kind, features } => {
+            out.push_byte(MSG_PAD_ATTACH)
+            out.push_byte(pad)
+            out.push_byte(kind)
+            out.push_u32_le(features)
+        }
+        .PadState { state } => {
+            out.push_byte(MSG_PAD_STATE)
+            out.push_byte(state.pad)
+            out.push_u32_le(state.buttons)
+            out.push_u16_le(state.left_trigger)
+            out.push_u16_le(state.right_trigger)
+            out.push_u16_le(state.left_x.to_u16())
+            out.push_u16_le(state.left_y.to_u16())
+            out.push_u16_le(state.right_x.to_u16())
+            out.push_u16_le(state.right_y.to_u16())
+        }
+        .PadDetach { pad } => {
+            out.push_byte(MSG_PAD_DETACH)
+            out.push_byte(pad)
+        }
+        .FilesHello { version, flags, client_name } => {
+            out.push_byte(MSG_FILES_HELLO)
+            out.push_u16_le(version)
+            out.push_u32_le(flags)
+            push_wire_str(mut out, client_name)
+        }
+    }
+    out.into_vec()
+}
+
+/// Decode a Client -> Host message from wire bytes.
+pub fn decode_client_msg(data: [u8]) -> ClientMsg fails { ProtoError } {
+    if data.is_empty() {
+        fail .Empty
+    }
+    let r = std.bytes.Reader.new(data)
+    let .Some(tag) = r.u8() else { fail .Empty }
+    match tag {
+        0x0A => {
+            let .Some(v) = r.u8() else { fail .Truncated }
+            if v > 1 { fail .MalformedValue }
+            .PairConfirm { matched: v == 1 }
+        }
+        0x01 => {
+            let .Some(version) = r.u16_le() else { fail .Truncated }
+            let .Some(codec_caps) = r.u32_le() else { fail .Truncated }
+            let .Some(view_w) = r.u16_le() else { fail .Truncated }
+            let .Some(view_h) = r.u16_le() else { fail .Truncated }
+            let .Some(mode) = r.u8() else { fail .Truncated }
+            let .Some(max_fps) = r.u8() else { fail .Truncated }
+            let client_name = read_wire_str_lossy(mut r)?
+            .ClientHello { version, codec_caps, view_w, view_h, mode, max_fps, client_name }
+        }
+        0x10 => {
+            let x = read_f32_le(mut r)?
+            let y = read_f32_le(mut r)?
+            if !valid_coord(x) || !valid_coord(y) { fail .InvalidRange }
+            .MouseMove { x, y }
+        }
+        0x11 => {
+            let .Some(button) = r.u8() else { fail .Truncated }
+            let .Some(down) = r.u8() else { fail .Truncated }
+            .MouseButton { button, down: down != 0 }
+        }
+        0x12 => {
+            let dx = read_f32_le(mut r)?
+            let dy = read_f32_le(mut r)?
+            if !valid_wheel(dx) || !valid_wheel(dy) { fail .InvalidRange }
+            .MouseWheel { dx, dy }
+        }
+        0x13 => {
+            let .Some(hid_usage) = r.u16_le() else { fail .Truncated }
+            let .Some(down) = r.u8() else { fail .Truncated }
+            .Key { hid_usage, down: down != 0 }
+        }
+        0x14 => .ReleaseAll
+        0x15 => {
+            let .Some(view_w) = r.u16_le() else { fail .Truncated }
+            let .Some(view_h) = r.u16_le() else { fail .Truncated }
+            let rem = r.remaining()
+            if rem == 0 {
+                .ViewSize { view_w, view_h, screen: .None }
+            } else if rem < 6 {
+                fail .Truncated
+            } else {
+                let .Some(sw) = r.u16_le() else { fail .Truncated }
+                let .Some(sh) = r.u16_le() else { fail .Truncated }
+                let .Some(sc) = r.u16_le() else { fail .Truncated }
+                .ViewSize { view_w, view_h, screen: .Some(normalize_screen_spec(sw, sh, sc)) }
+            }
+        }
+        0x16 => {
+            let .Some(mode) = r.u8() else { fail .Truncated }
+            .SetDisplayPreference { mode }
+        }
+        0x17 => {
+            let .Some(flags) = r.u8() else { fail .Truncated }
+            let dx = read_f32_le(mut r)?
+            let dy = read_f32_le(mut r)?
+            if !valid_wheel(dx) || !valid_wheel(dy) { fail .InvalidRange }
+            .Scroll { flags, dx, dy }
+        }
+        0x18 => {
+            let .Some(dx) = r.i16_le() else { fail .Truncated }
+            let .Some(dy) = r.i16_le() else { fail .Truncated }
+            .MouseDelta { dx, dy }
+        }
+        0x19 => {
+            let .Some(kind) = r.u8() else { fail .Truncated }
+            match kind {
+                0 => {
+                    let .Some(locks) = r.u8() else { fail .Truncated }
+                    .LockState { locks }
+                }
+                1 => {
+                    let .Some(usage) = r.u16_le() else { fail .Truncated }
+                    let .Some(down) = r.u8() else { fail .Truncated }
+                    .ConsumerKey { usage, down: down != 0 }
+                }
+                2 => {
+                    let text = read_wire_str_strict(mut r)?
+                    if text.is_empty() || text.len() > 256 { fail .InvalidRange }
+                    .TypedText { text }
+                }
+                _ => fail .MalformedValue
+            }
+        }
+        0x1A => {
+            let .Some(display_id) = r.u32_le() else { fail .Truncated }
+            .SelectDisplay { display_id }
+        }
+        0x1B => {
+            let .Some(count) = r.u8() else { fail .Truncated }
+            if count == 0 || count > 10 { fail .InvalidRange }
+            if r.remaining() != count.to_u64() * 12 { fail .Truncated }
+            let contacts: Vec<TouchContact> = []
+            for _i in 0..count.to_u64() {
+                let .Some(id) = r.u8() else { fail .Truncated }
+                let .Some(phase) = r.u8() else { fail .Truncated }
+                if phase > 3 { fail .MalformedValue }
+                let x = read_f32_le(mut r)?
+                let y = read_f32_le(mut r)?
+                if !valid_coord(x) || !valid_coord(y) { fail .InvalidRange }
+                let .Some(pressure) = r.u16_le() else { fail .Truncated }
+                for prev in contacts {
+                    if prev.id == id { fail .MalformedValue }
+                }
+                contacts.push(TouchContact { id, phase, x, y, pressure })
+            }
+            .Touch { contacts }
+        }
+        0x1C => {
+            if r.remaining() != 15 { fail .Truncated }
+            let .Some(flags) = r.u8() else { fail .Truncated }
+            let x = read_f32_le(mut r)?
+            let y = read_f32_le(mut r)?
+            if !valid_coord(x) || !valid_coord(y) { fail .InvalidRange }
+            let .Some(pressure) = r.u16_le() else { fail .Truncated }
+            let .Some(tilt_x) = r.i8() else { fail .Truncated }
+            let .Some(tilt_y) = r.i8() else { fail .Truncated }
+            let .Some(rotation) = r.u16_le() else { fail .Truncated }
+            .Pen { state: PenState { flags, x, y, pressure, tilt_x, tilt_y, rotation } }
+        }
+        0x20 => .RequestKeyframe
+        0x21 => {
+            let .Some(mode) = r.u8() else { fail .Truncated }
+            let .Some(bitrate_kbps) = r.u32_le() else { fail .Truncated }
+            let .Some(max_fps) = r.u8() else { fail .Truncated }
+            .SetMode { mode, bitrate_kbps, max_fps }
+        }
+        0x30 => {
+            let .Some(client_time_us) = r.u64_le() else { fail .Truncated }
+            .Ping { client_time_us }
+        }
+        0x48 => {
+            let .Some(state) = r.u8() else { fail .Truncated }
+            let link = if state == 1 { read_wire_str_strict(mut r)? } else { "" }
+            .AwayServer { state, link }
+        }
+        0x49 => .UpdateHost
+        0x50 => {
+            let (seq, items) = read_clipboard_items(mut r)?
+            .Clipboard { seq, items }
+        }
+        0x52 => {
+            let .Some(on) = r.u8() else { fail .Truncated }
+            .ClipboardSwitch { on: on != 0 }
+        }
+        0x53 => {
+            let .Some(formats) = r.u32_le() else { fail .Truncated }
+            .ClipboardTakes { formats }
+        }
+        0x62 => {
+            let .Some(enabled) = r.u8() else { fail .Truncated }
+            .AudioEnable { enabled: enabled != 0 }
+        }
+        0xE1 => {
+            let .Some(codec) = r.u8() else { fail .Truncated }
+            .AudioCodec { codec }
+        }
+        0x71 => {
+            let .Some(transfer_id) = r.u32_le() else { fail .Truncated }
+            let .Some(total_bytes) = r.u64_le() else { fail .Truncated }
+            let entries = read_file_entries(mut r)?
+            .FileOffer { transfer_id, total_bytes, entries }
+        }
+        0x72 => {
+            let .Some(transfer_id) = r.u32_le() else { fail .Truncated }
+            let .Some(status) = r.u8() else { fail .Truncated }
+            let detail = read_wire_str_lossy(mut r)?
+            .FileAnswer { transfer_id, status, detail }
+        }
+        0x73 => {
+            let .Some(transfer_id) = r.u32_le() else { fail .Truncated }
+            let .Some(file_index) = r.u32_le() else { fail .Truncated }
+            let .Some(offset) = r.u64_le() else { fail .Truncated }
+            let rem = r.remaining()
+            if rem == 0 || rem > 262_144 { fail .InvalidRange }
+            let .Some(raw) = r.take(rem) else { fail .Truncated }
+            let b = std.bytes.Bytes.with_capacity(rem)
+            b.push_bytes(raw)
+            .FileChunk { transfer_id, file_index, offset, data: b.into_vec() }
+        }
+        0x74 => {
+            let .Some(transfer_id) = r.u32_le() else { fail .Truncated }
+            let .Some(file_index) = r.u32_le() else { fail .Truncated }
+            let .Some(raw) = r.take(32) else { fail .Truncated }
+            let sha256 = copy_32(raw) catch { _ => fail .Truncated }
+            .FileEnd { transfer_id, file_index, sha256 }
+        }
+        0x75 => {
+            let .Some(transfer_id) = r.u32_le() else { fail .Truncated }
+            let .Some(bytes) = r.u64_le() else { fail .Truncated }
+            .FileAck { transfer_id, bytes }
+        }
+        0x76 => {
+            let .Some(transfer_id) = r.u32_le() else { fail .Truncated }
+            let .Some(reason) = r.u8() else { fail .Truncated }
+            let detail = read_wire_str_lossy(mut r)?
+            .FileCancel { transfer_id, reason, detail }
+        }
+        0x77 => {
+            let .Some(transfer_id) = r.u32_le() else { fail .Truncated }
+            let .Some(files) = r.u32_le() else { fail .Truncated }
+            .FileDone { transfer_id, files }
+        }
+        0x78 => .FilePull
+        0x7A => {
+            let .Some(clip_id) = r.u32_le() else { fail .Truncated }
+            let .Some(items) = r.u32_le() else { fail .Truncated }
+            .FileClip { clip_id, items }
+        }
+        0x7B => {
+            let .Some(clip_id) = r.u32_le() else { fail .Truncated }
+            .FileClipList { clip_id }
+        }
+        0x7D => {
+            let .Some(fetch_id) = r.u32_le() else { fail .Truncated }
+            let .Some(clip_id) = r.u32_le() else { fail .Truncated }
+            let .Some(first_index) = r.u32_le() else { fail .Truncated }
+            let offset: Option<u64> = if r.remaining() >= 8 { r.u64_le() } else { .None }
+            .FileClipFetch { fetch_id, clip_id, first_index, offset }
+        }
+        0x7E => {
+            let .Some(transfer_id) = r.u32_le() else { fail .Truncated }
+            let .Some(raw) = r.take(32) else { fail .Truncated }
+            let offer_sha256 = copy_32(raw) catch { _ => fail .Truncated }
+            let .Some(file_index) = r.u32_le() else { fail .Truncated }
+            let .Some(offset) = r.u64_le() else { fail .Truncated }
+            .FileResume { transfer_id, offer_sha256, file_index, offset }
+        }
+        0x80 => {
+            let .Some(flags) = r.u8() else { fail .Truncated }
+            .LatencyEnable { flags }
+        }
+        0x82 => {
+            let .Some(samples) = r.u16_le() else { fail .Truncated }
+            let .Some(flags) = r.u8() else { fail .Truncated }
+            let .Some(host) = r.u32_le() else { fail .Truncated }
+            let .Some(network) = r.u32_le() else { fail .Truncated }
+            let .Some(queue) = r.u32_le() else { fail .Truncated }
+            let .Some(decode) = r.u32_le() else { fail .Truncated }
+            let .Some(render) = r.u32_le() else { fail .Truncated }
+            let .Some(scanout) = r.u32_le() else { fail .Truncated }
+            let .Some(total) = r.u32_le() else { fail .Truncated }
+            let .Some(ground_truth) = r.u32_le() else { fail .Truncated }
+            .LatencyReport { samples, flags, host, network, queue, decode, render, scanout, total, ground_truth }
+        }
+        0xB1 => {
+            let .Some(status) = r.u8() else { fail .Truncated }
+            let .Some(port) = r.u16_le() else { fail .Truncated }
+            .UdpAnswer { status, port }
+        }
+        0xB3 => {
+            let .Some(epoch) = r.u16_le() else { fail .Truncated }
+            let .Some(reason) = r.u8() else { fail .Truncated }
+            .UdpClose { epoch, reason }
+        }
+        0xD1 => {
+            let .Some(action) = r.u8() else { fail .Truncated }
+            .PowerCommand { action }
+        }
+        0xD3 => {
+            let .Some(on) = r.u8() else { fail .Truncated }
+            if on > 1 { fail .MalformedValue }
+            .PrivacySwitch { on: on == 1 }
+        }
+        0xD9 => {
+            let .Some(pad) = r.u8() else { fail .Truncated }
+            if pad > 15 { fail .InvalidRange }
+            let .Some(kind) = r.u8() else { fail .Truncated }
+            let .Some(features) = r.u32_le() else { fail .Truncated }
+            .PadAttach { pad, kind, features }
+        }
+        0xDA => {
+            let .Some(pad) = r.u8() else { fail .Truncated }
+            if pad > 15 { fail .InvalidRange }
+            let .Some(buttons) = r.u32_le() else { fail .Truncated }
+            let .Some(left_trigger) = r.u16_le() else { fail .Truncated }
+            let .Some(right_trigger) = r.u16_le() else { fail .Truncated }
+            let .Some(left_x) = r.i16_le() else { fail .Truncated }
+            let .Some(left_y) = r.i16_le() else { fail .Truncated }
+            let .Some(right_x) = r.i16_le() else { fail .Truncated }
+            let .Some(right_y) = r.i16_le() else { fail .Truncated }
+            .PadState {
+                state: PadStateData { pad, buttons, left_trigger, right_trigger, left_x, left_y, right_x, right_y },
+            }
+        }
+        0xDB => {
+            let .Some(pad) = r.u8() else { fail .Truncated }
+            if pad > 15 { fail .InvalidRange }
+            .PadDetach { pad }
+        }
+        0xF6 => {
+            let .Some(version) = r.u16_le() else { fail .Truncated }
+            let .Some(flags) = r.u32_le() else { fail .Truncated }
+            let client_name = read_wire_str_lossy(mut r)?
+            .FilesHello { version, flags, client_name }
+        }
+        _ => fail .UnknownType { tag }
+    }
+}
+
+/// Encode a Host -> Client message into plaintext wire bytes.
+pub fn encode_host_msg(msg: HostMsg) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    match msg {
+        .AuthResult { code } => {
+            out.push_byte(MSG_AUTH_RESULT)
+            out.push_byte(code)
+        }
+        .PairReveal { host_nonce } => {
+            out.push_byte(MSG_PAIR_REVEAL)
+            out.push_bytes(host_nonce)
+        }
+        .ServerHello { version, host_name, video } => {
+            out.push_byte(MSG_SERVER_HELLO)
+            out.push_u16_le(version)
+            push_wire_str(mut out, host_name)
+            push_video_config(mut out, video)
+        }
+        .VideoConfigMsg { video } => {
+            out.push_byte(MSG_VIDEO_CONFIG)
+            push_video_config(mut out, video)
+        }
+        .SharpLayerConfig { video } => {
+            out.push_byte(MSG_SHARP_LAYER_CONFIG)
+            push_video_config(mut out, video)
+        }
+        .DisplayInfo { preference, mode_w, mode_h, hidpi } => {
+            out.push_byte(MSG_DISPLAY_INFO)
+            out.push_byte(preference)
+            out.push_u16_le(mode_w)
+            out.push_u16_le(mode_h)
+            out.push_byte(if hidpi { 1 } else { 0 })
+        }
+        .DisplayList { streamed_id, selected_id, displays } => {
+            out.push_byte(MSG_DISPLAY_LIST)
+            out.push_u32_le(streamed_id)
+            out.push_u32_le(selected_id)
+            out.push_byte(displays.len().to_u8())
+            for d in displays {
+                out.push_u32_le(d.id)
+                out.push_byte(d.flags)
+                out.push_u32_le(d.x.to_u32())
+                out.push_u32_le(d.y.to_u32())
+                out.push_u16_le(d.width)
+                out.push_u16_le(d.height)
+                out.push_u16_le(d.pixel_width)
+                out.push_u16_le(d.pixel_height)
+                out.push_u16_le(d.refresh)
+                out.push_u32_le(d.vendor)
+                out.push_u32_le(d.model)
+                out.push_u32_le(d.serial)
+                push_wire_str(mut out, d.name)
+            }
+        }
+        .DisplayChanged { display_id, reason, requested_id } => {
+            out.push_byte(MSG_DISPLAY_CHANGED)
+            out.push_u32_le(display_id)
+            out.push_byte(reason)
+            out.push_u32_le(requested_id)
+        }
+        .Pong { client_time_us, host_time_us } => {
+            out.push_byte(MSG_PONG)
+            out.push_u64_le(client_time_us)
+            out.push_u64_le(host_time_us)
+        }
+        .VideoFrame { frame_id, capture_time_us, flags, rects, data } => {
+            out.push_byte(MSG_VIDEO_FRAME)
+            out.push_u32_le(frame_id)
+            out.push_u64_le(capture_time_us)
+            out.push_byte(flags)
+            if (flags & FRAME_FLAG_HAS_RECTS) != 0 {
+                out.push_u16_le(rects.len().to_u16())
+                for rc in rects {
+                    out.push_u16_le(rc.x)
+                    out.push_u16_le(rc.y)
+                    out.push_u16_le(rc.w)
+                    out.push_u16_le(rc.h)
+                }
+            }
+            out.push_bytes(data)
+        }
+        .CursorPos { x, y, visible } => {
+            out.push_byte(MSG_CURSOR_POS)
+            push_f32_le(mut out, x)
+            push_f32_le(mut out, y)
+            out.push_byte(if visible { 1 } else { 0 })
+        }
+        .CursorShape { shape_id, w, h, hot_x, hot_y, bgra } => {
+            out.push_byte(MSG_CURSOR_SHAPE)
+            out.push_u32_le(shape_id)
+            out.push_u16_le(w)
+            out.push_u16_le(h)
+            out.push_u16_le(hot_x)
+            out.push_u16_le(hot_y)
+            out.push_bytes(bgra)
+        }
+        .CursorShapeRef { shape_id } => {
+            out.push_byte(MSG_CURSOR_SHAPE_REF)
+            out.push_u32_le(shape_id)
+        }
+        .InputCaps { flags } => {
+            out.push_byte(MSG_INPUT_CAPS)
+            out.push_u32_le(flags)
+        }
+        .TextMissing => out.push_byte(MSG_TEXT_MISSING)
+        .HostState { screen, access } => {
+            out.push_byte(MSG_HOST_STATE)
+            out.push_byte(screen)
+            out.push_byte(access)
+        }
+        .HostType { kind } => {
+            out.push_byte(MSG_HOST_TYPE)
+            out.push_byte(kind)
+        }
+        .AwayServer { state, link } => {
+            out.push_byte(MSG_AWAY_SERVER)
+            out.push_byte(state)
+            if state == 1 {
+                push_wire_str(mut out, link)
+            }
+        }
+        .HostApp { how, version } => {
+            out.push_byte(MSG_HOST_APP)
+            out.push_byte(how)
+            push_wire_str(mut out, version)
+        }
+        .UpdateState { state, percent, version } => {
+            out.push_byte(MSG_UPDATE_STATE)
+            out.push_byte(state)
+            out.push_byte(percent)
+            push_wire_str(mut out, version)
+        }
+        .Clipboard { seq, items } => push_clipboard_items(mut out, seq, items)
+        .ClipboardCaps { formats, max_bytes } => {
+            out.push_byte(MSG_CLIPBOARD_CAPS)
+            out.push_u32_le(formats)
+            out.push_u32_le(max_bytes)
+        }
+        .AudioConfig { codec, sample_rate, channels, frame_samples } => {
+            out.push_byte(MSG_AUDIO_CONFIG)
+            out.push_byte(codec)
+            out.push_u32_le(sample_rate)
+            out.push_byte(channels)
+            out.push_u16_le(frame_samples)
+        }
+        .AudioFrame { seq, capture_time_us, payload } => {
+            out.push_byte(MSG_AUDIO_FRAME)
+            out.push_u32_le(seq)
+            out.push_u64_le(capture_time_us)
+            out.push_bytes(payload)
+        }
+        .SoundCaps { flags } => {
+            out.push_byte(MSG_SOUND_CAPS)
+            out.push_u32_le(flags)
+        }
+        .FileCaps { flags, max_total_bytes, max_files } => {
+            out.push_byte(MSG_FILE_CAPS)
+            out.push_u32_le(flags)
+            out.push_u64_le(max_total_bytes)
+            out.push_u32_le(max_files)
+        }
+        .FileOffer { transfer_id, total_bytes, entries } => {
+            out.push_byte(MSG_FILE_OFFER)
+            out.push_u32_le(transfer_id)
+            out.push_u64_le(total_bytes)
+            push_file_entries(mut out, entries)
+        }
+        .FileAnswer { transfer_id, status, detail } => {
+            out.push_byte(MSG_FILE_ANSWER)
+            out.push_u32_le(transfer_id)
+            out.push_byte(status)
+            push_wire_str(mut out, detail)
+        }
+        .FileChunk { transfer_id, file_index, offset, data } => {
+            out.push_byte(MSG_FILE_CHUNK)
+            out.push_u32_le(transfer_id)
+            out.push_u32_le(file_index)
+            out.push_u64_le(offset)
+            out.push_bytes(data)
+        }
+        .FileEnd { transfer_id, file_index, sha256 } => {
+            out.push_byte(MSG_FILE_END)
+            out.push_u32_le(transfer_id)
+            out.push_u32_le(file_index)
+            out.push_bytes(sha256)
+        }
+        .FileAck { transfer_id, bytes } => {
+            out.push_byte(MSG_FILE_ACK)
+            out.push_u32_le(transfer_id)
+            out.push_u64_le(bytes)
+        }
+        .FileCancel { transfer_id, reason, detail } => {
+            out.push_byte(MSG_FILE_CANCEL)
+            out.push_u32_le(transfer_id)
+            out.push_byte(reason)
+            push_wire_str(mut out, detail)
+        }
+        .FileDone { transfer_id, files } => {
+            out.push_byte(MSG_FILE_DONE)
+            out.push_u32_le(transfer_id)
+            out.push_u32_le(files)
+        }
+        .FilePullResult { status, detail } => {
+            out.push_byte(MSG_FILE_PULL_RESULT)
+            out.push_byte(status)
+            push_wire_str(mut out, detail)
+        }
+        .FileClip { clip_id, items } => {
+            out.push_byte(MSG_FILE_CLIP)
+            out.push_u32_le(clip_id)
+            out.push_u32_le(items)
+        }
+        .FileClipList { clip_id } => {
+            out.push_byte(MSG_FILE_CLIP_LIST)
+            out.push_u32_le(clip_id)
+        }
+        .FileClipListing { clip_id, status, detail, total_bytes, entries } => {
+            out.push_byte(MSG_FILE_CLIP_LISTING)
+            out.push_u32_le(clip_id)
+            out.push_byte(status)
+            push_wire_str(mut out, detail)
+            out.push_u64_le(total_bytes)
+            push_file_entries(mut out, entries)
+        }
+        .FileClipFetch { fetch_id, clip_id, first_index, offset } => {
+            out.push_byte(MSG_FILE_CLIP_FETCH)
+            out.push_u32_le(fetch_id)
+            out.push_u32_le(clip_id)
+            out.push_u32_le(first_index)
+            if offset is .Some(off) && off > 0 {
+                out.push_u64_le(off)
+            }
+        }
+        .FileResumeAt { transfer_id, status, detail, file_index, offset } => {
+            out.push_byte(MSG_FILE_RESUME_AT)
+            out.push_u32_le(transfer_id)
+            out.push_byte(status)
+            push_wire_str(mut out, detail)
+            out.push_u32_le(file_index)
+            out.push_u64_le(offset)
+        }
+        .FrameTiming { frame_id, capture_us, flags, callback, submit, encoded, enqueued, sent } => {
+            out.push_byte(MSG_FRAME_TIMING)
+            out.push_u32_le(frame_id)
+            out.push_u64_le(capture_us)
+            out.push_byte(flags)
+            out.push_u32_le(callback)
+            out.push_u32_le(submit)
+            out.push_u32_le(encoded)
+            out.push_u32_le(enqueued)
+            out.push_u32_le(sent)
+        }
+        .UdpOffer { version, port, conn_id, max_datagram, key_h2c, key_c2h } => {
+            out.push_byte(MSG_UDP_OFFER)
+            out.push_byte(version)
+            out.push_u16_le(port)
+            out.push_u32_le(conn_id)
+            out.push_u16_le(max_datagram)
+            out.push_bytes(key_h2c)
+            out.push_bytes(key_c2h)
+        }
+        .VideoPath { path, epoch, first_seq } => {
+            out.push_byte(MSG_VIDEO_PATH)
+            out.push_byte(path)
+            out.push_u16_le(epoch)
+            out.push_u32_le(first_seq)
+        }
+        .PowerCaps { actions, flags, privacy, cards } => {
+            out.push_byte(MSG_POWER_CAPS)
+            out.push_byte(actions)
+            out.push_byte(flags)
+            out.push_byte(privacy)
+            out.push_byte(cards.len().to_u8())
+            for c in cards {
+                out.push_bytes(c.mac)
+                out.push_byte(c.kind)
+                out.push_byte(c.wake)
+                out.push_bytes(c.ipv4)
+            }
+        }
+        .PowerResult { action, status } => {
+            out.push_byte(MSG_POWER_RESULT)
+            out.push_byte(action)
+            out.push_byte(status)
+        }
+        .PrivacyState { on, reason } => {
+            out.push_byte(MSG_PRIVACY_STATE)
+            out.push_byte(if on { 1 } else { 0 })
+            out.push_byte(reason)
+        }
+        .PadCaps { status, max_pads, features } => {
+            out.push_byte(MSG_PAD_CAPS)
+            out.push_byte(status)
+            out.push_byte(max_pads)
+            out.push_u32_le(features)
+        }
+        .PadRumble { pad, strong, weak } => {
+            out.push_byte(MSG_PAD_RUMBLE)
+            out.push_byte(pad)
+            out.push_u16_le(strong)
+            out.push_u16_le(weak)
+        }
+        .PadResult { pad, result } => {
+            out.push_byte(MSG_PAD_RESULT)
+            out.push_byte(pad)
+            out.push_byte(result)
+        }
+    }
+    out.into_vec()
+}
+
+/// Decode a Host -> Client message from wire bytes.
+pub fn decode_host_msg(data: [u8]) -> HostMsg fails { ProtoError } {
+    if data.is_empty() {
+        fail .Empty
+    }
+    let r = std.bytes.Reader.new(data)
+    let .Some(tag) = r.u8() else { fail .Empty }
+    match tag {
+        0x08 => {
+            let .Some(code) = r.u8() else { fail .Truncated }
+            .AuthResult { code }
+        }
+        0x09 => {
+            let .Some(raw) = r.take(32) else { fail .Truncated }
+            let host_nonce = copy_32(raw) catch { _ => fail .Truncated }
+            .PairReveal { host_nonce }
+        }
+        0x02 => {
+            let .Some(version) = r.u16_le() else { fail .Truncated }
+            let host_name = read_wire_str_lossy(mut r)?
+            let video = read_video_config(mut r)?
+            .ServerHello { version, host_name, video }
+        }
+        0x03 => .VideoConfigMsg { video: read_video_config(mut r)? }
+        0x04 => .SharpLayerConfig { video: read_video_config(mut r)? }
+        0x05 => {
+            let .Some(preference) = r.u8() else { fail .Truncated }
+            let .Some(mode_w) = r.u16_le() else { fail .Truncated }
+            let .Some(mode_h) = r.u16_le() else { fail .Truncated }
+            let .Some(hidpi) = r.u8() else { fail .Truncated }
+            .DisplayInfo { preference, mode_w, mode_h, hidpi: hidpi != 0 }
+        }
+        0x06 => {
+            let .Some(streamed_id) = r.u32_le() else { fail .Truncated }
+            let .Some(selected_id) = r.u32_le() else { fail .Truncated }
+            let .Some(count) = r.u8() else { fail .Truncated }
+            if count > 32 { fail .InvalidRange }
+            let displays: Vec<DisplayEntry> = []
+            for _i in 0..count.to_u64() {
+                let .Some(id) = r.u32_le() else { fail .Truncated }
+                let .Some(flags) = r.u8() else { fail .Truncated }
+                let .Some(x) = r.i32_le() else { fail .Truncated }
+                let .Some(y) = r.i32_le() else { fail .Truncated }
+                let .Some(width) = r.u16_le() else { fail .Truncated }
+                let .Some(height) = r.u16_le() else { fail .Truncated }
+                let .Some(pixel_width) = r.u16_le() else { fail .Truncated }
+                let .Some(pixel_height) = r.u16_le() else { fail .Truncated }
+                let .Some(refresh) = r.u16_le() else { fail .Truncated }
+                let .Some(vendor) = r.u32_le() else { fail .Truncated }
+                let .Some(model) = r.u32_le() else { fail .Truncated }
+                let .Some(serial) = r.u32_le() else { fail .Truncated }
+                let name = read_wire_str_lossy(mut r)?
+                displays.push(DisplayEntry {
+                    id, flags, x, y, width, height, pixel_width, pixel_height,
+                    refresh, vendor, model, serial, name,
+                })
+            }
+            .DisplayList { streamed_id, selected_id, displays }
+        }
+        0x07 => {
+            let .Some(display_id) = r.u32_le() else { fail .Truncated }
+            let .Some(reason) = r.u8() else { fail .Truncated }
+            let .Some(requested_id) = r.u32_le() else { fail .Truncated }
+            .DisplayChanged { display_id, reason, requested_id }
+        }
+        0x31 => {
+            let .Some(client_time_us) = r.u64_le() else { fail .Truncated }
+            let .Some(host_time_us) = r.u64_le() else { fail .Truncated }
+            .Pong { client_time_us, host_time_us }
+        }
+        0x40 => {
+            let .Some(frame_id) = r.u32_le() else { fail .Truncated }
+            let .Some(capture_time_us) = r.u64_le() else { fail .Truncated }
+            let .Some(flags) = r.u8() else { fail .Truncated }
+            let rects: Vec<Rect> = []
+            if (flags & FRAME_FLAG_HAS_RECTS) != 0 {
+                let .Some(n) = r.u16_le() else { fail .Truncated }
+                for _i in 0..n.to_u64() {
+                    let .Some(x) = r.u16_le() else { fail .Truncated }
+                    let .Some(y) = r.u16_le() else { fail .Truncated }
+                    let .Some(w) = r.u16_le() else { fail .Truncated }
+                    let .Some(h) = r.u16_le() else { fail .Truncated }
+                    rects.push(Rect { x, y, w, h })
+                }
+            }
+            let rem = r.remaining()
+            let .Some(raw) = r.take(rem) else { fail .Truncated }
+            let payload = std.bytes.Bytes.with_capacity(rem)
+            payload.push_bytes(raw)
+            .VideoFrame { frame_id, capture_time_us, flags, rects, data: payload.into_vec() }
+        }
+        0x41 => {
+            let x = read_f32_le(mut r)?
+            let y = read_f32_le(mut r)?
+            let .Some(visible) = r.u8() else { fail .Truncated }
+            .CursorPos { x, y, visible: visible != 0 }
+        }
+        0x42 => {
+            let .Some(shape_id) = r.u32_le() else { fail .Truncated }
+            let .Some(w) = r.u16_le() else { fail .Truncated }
+            let .Some(h) = r.u16_le() else { fail .Truncated }
+            let .Some(hot_x) = r.u16_le() else { fail .Truncated }
+            let .Some(hot_y) = r.u16_le() else { fail .Truncated }
+            if w > 256 || h > 256 { fail .InvalidRange }
+            let need = w.to_u64() * h.to_u64() * 4
+            let .Some(raw) = r.take(need) else { fail .Truncated }
+            let bgra = std.bytes.Bytes.with_capacity(need)
+            bgra.push_bytes(raw)
+            .CursorShape { shape_id, w, h, hot_x, hot_y, bgra: bgra.into_vec() }
+        }
+        0x43 => {
+            let .Some(shape_id) = r.u32_le() else { fail .Truncated }
+            .CursorShapeRef { shape_id }
+        }
+        0x44 => {
+            let .Some(flags) = r.u32_le() else { fail .Truncated }
+            .InputCaps { flags }
+        }
+        0x45 => .TextMissing
+        0x46 => {
+            let .Some(screen) = r.u8() else { fail .Truncated }
+            let .Some(access) = r.u8() else { fail .Truncated }
+            .HostState { screen, access }
+        }
+        0x47 => {
+            let .Some(kind) = r.u8() else { fail .Truncated }
+            .HostType { kind }
+        }
+        0x48 => {
+            let .Some(state) = r.u8() else { fail .Truncated }
+            let link = if state == 1 { read_wire_str_strict(mut r)? } else { "" }
+            .AwayServer { state, link }
+        }
+        0x49 => {
+            let .Some(how) = r.u8() else { fail .Truncated }
+            let version = read_wire_str_lossy(mut r)?
+            .HostApp { how, version }
+        }
+        0x4A => {
+            let .Some(state) = r.u8() else { fail .Truncated }
+            let .Some(percent) = r.u8() else { fail .Truncated }
+            let version = read_wire_str_lossy(mut r)?
+            .UpdateState { state, percent, version }
+        }
+        0x50 => {
+            let (seq, items) = read_clipboard_items(mut r)?
+            .Clipboard { seq, items }
+        }
+        0x51 => {
+            let .Some(formats) = r.u32_le() else { fail .Truncated }
+            let .Some(max_bytes) = r.u32_le() else { fail .Truncated }
+            .ClipboardCaps { formats, max_bytes }
+        }
+        0x60 => {
+            let .Some(codec) = r.u8() else { fail .Truncated }
+            let .Some(sample_rate) = r.u32_le() else { fail .Truncated }
+            let .Some(channels) = r.u8() else { fail .Truncated }
+            let .Some(frame_samples) = r.u16_le() else { fail .Truncated }
+            .AudioConfig { codec, sample_rate, channels, frame_samples }
+        }
+        0x61 => {
+            let .Some(seq) = r.u32_le() else { fail .Truncated }
+            let .Some(capture_time_us) = r.u64_le() else { fail .Truncated }
+            let rem = r.remaining()
+            let .Some(raw) = r.take(rem) else { fail .Truncated }
+            let payload = std.bytes.Bytes.with_capacity(rem)
+            payload.push_bytes(raw)
+            .AudioFrame { seq, capture_time_us, payload: payload.into_vec() }
+        }
+        0xE0 => {
+            let .Some(flags) = r.u32_le() else { fail .Truncated }
+            .SoundCaps { flags }
+        }
+        0x70 => {
+            let .Some(flags) = r.u32_le() else { fail .Truncated }
+            let .Some(max_total_bytes) = r.u64_le() else { fail .Truncated }
+            let .Some(max_files) = r.u32_le() else { fail .Truncated }
+            .FileCaps { flags, max_total_bytes, max_files }
+        }
+        0x71 => {
+            let .Some(transfer_id) = r.u32_le() else { fail .Truncated }
+            let .Some(total_bytes) = r.u64_le() else { fail .Truncated }
+            let entries = read_file_entries(mut r)?
+            .FileOffer { transfer_id, total_bytes, entries }
+        }
+        0x72 => {
+            let .Some(transfer_id) = r.u32_le() else { fail .Truncated }
+            let .Some(status) = r.u8() else { fail .Truncated }
+            let detail = read_wire_str_lossy(mut r)?
+            .FileAnswer { transfer_id, status, detail }
+        }
+        0x73 => {
+            let .Some(transfer_id) = r.u32_le() else { fail .Truncated }
+            let .Some(file_index) = r.u32_le() else { fail .Truncated }
+            let .Some(offset) = r.u64_le() else { fail .Truncated }
+            let rem = r.remaining()
+            if rem == 0 || rem > 262_144 { fail .InvalidRange }
+            let .Some(raw) = r.take(rem) else { fail .Truncated }
+            let b = std.bytes.Bytes.with_capacity(rem)
+            b.push_bytes(raw)
+            .FileChunk { transfer_id, file_index, offset, data: b.into_vec() }
+        }
+        0x74 => {
+            let .Some(transfer_id) = r.u32_le() else { fail .Truncated }
+            let .Some(file_index) = r.u32_le() else { fail .Truncated }
+            let .Some(raw) = r.take(32) else { fail .Truncated }
+            let sha256 = copy_32(raw) catch { _ => fail .Truncated }
+            .FileEnd { transfer_id, file_index, sha256 }
+        }
+        0x75 => {
+            let .Some(transfer_id) = r.u32_le() else { fail .Truncated }
+            let .Some(bytes) = r.u64_le() else { fail .Truncated }
+            .FileAck { transfer_id, bytes }
+        }
+        0x76 => {
+            let .Some(transfer_id) = r.u32_le() else { fail .Truncated }
+            let .Some(reason) = r.u8() else { fail .Truncated }
+            let detail = read_wire_str_lossy(mut r)?
+            .FileCancel { transfer_id, reason, detail }
+        }
+        0x77 => {
+            let .Some(transfer_id) = r.u32_le() else { fail .Truncated }
+            let .Some(files) = r.u32_le() else { fail .Truncated }
+            .FileDone { transfer_id, files }
+        }
+        0x79 => {
+            let .Some(status) = r.u8() else { fail .Truncated }
+            let detail = read_wire_str_lossy(mut r)?
+            .FilePullResult { status, detail }
+        }
+        0x7A => {
+            let .Some(clip_id) = r.u32_le() else { fail .Truncated }
+            let .Some(items) = r.u32_le() else { fail .Truncated }
+            .FileClip { clip_id, items }
+        }
+        0x7B => {
+            let .Some(clip_id) = r.u32_le() else { fail .Truncated }
+            .FileClipList { clip_id }
+        }
+        0x7C => {
+            let .Some(clip_id) = r.u32_le() else { fail .Truncated }
+            let .Some(status) = r.u8() else { fail .Truncated }
+            let detail = read_wire_str_lossy(mut r)?
+            let .Some(total_bytes) = r.u64_le() else { fail .Truncated }
+            let entries = read_file_entries(mut r)?
+            .FileClipListing { clip_id, status, detail, total_bytes, entries }
+        }
+        0x7D => {
+            let .Some(fetch_id) = r.u32_le() else { fail .Truncated }
+            let .Some(clip_id) = r.u32_le() else { fail .Truncated }
+            let .Some(first_index) = r.u32_le() else { fail .Truncated }
+            let offset: Option<u64> = if r.remaining() >= 8 { r.u64_le() } else { .None }
+            .FileClipFetch { fetch_id, clip_id, first_index, offset }
+        }
+        0x7F => {
+            let .Some(transfer_id) = r.u32_le() else { fail .Truncated }
+            let .Some(status) = r.u8() else { fail .Truncated }
+            let detail = read_wire_str_lossy(mut r)?
+            let .Some(file_index) = r.u32_le() else { fail .Truncated }
+            let .Some(offset) = r.u64_le() else { fail .Truncated }
+            .FileResumeAt { transfer_id, status, detail, file_index, offset }
+        }
+        0x81 => {
+            let .Some(frame_id) = r.u32_le() else { fail .Truncated }
+            let .Some(capture_us) = r.u64_le() else { fail .Truncated }
+            let .Some(flags) = r.u8() else { fail .Truncated }
+            let .Some(callback) = r.u32_le() else { fail .Truncated }
+            let .Some(submit) = r.u32_le() else { fail .Truncated }
+            let .Some(encoded) = r.u32_le() else { fail .Truncated }
+            let .Some(enqueued) = r.u32_le() else { fail .Truncated }
+            let .Some(sent) = r.u32_le() else { fail .Truncated }
+            .FrameTiming { frame_id, capture_us, flags, callback, submit, encoded, enqueued, sent }
+        }
+        0xB0 => {
+            let .Some(version) = r.u8() else { fail .Truncated }
+            let .Some(port) = r.u16_le() else { fail .Truncated }
+            let .Some(conn_id) = r.u32_le() else { fail .Truncated }
+            let .Some(max_datagram) = r.u16_le() else { fail .Truncated }
+            let .Some(h2c) = r.take(32) else { fail .Truncated }
+            let .Some(c2h) = r.take(32) else { fail .Truncated }
+            let key_h2c = copy_32(h2c) catch { _ => fail .Truncated }
+            let key_c2h = copy_32(c2h) catch { _ => fail .Truncated }
+            .UdpOffer { version, port, conn_id, max_datagram, key_h2c, key_c2h }
+        }
+        0xB2 => {
+            let .Some(path) = r.u8() else { fail .Truncated }
+            let .Some(epoch) = r.u16_le() else { fail .Truncated }
+            let .Some(first_seq) = r.u32_le() else { fail .Truncated }
+            .VideoPath { path, epoch, first_seq }
+        }
+        0xD0 => {
+            let .Some(actions) = r.u8() else { fail .Truncated }
+            let .Some(flags) = r.u8() else { fail .Truncated }
+            let .Some(privacy) = r.u8() else { fail .Truncated }
+            let .Some(n) = r.u8() else { fail .Truncated }
+            if n > 4 { fail .InvalidRange }
+            let cards: Vec<NetCard> = []
+            for _i in 0..n.to_u64() {
+                let .Some(m) = r.take(6) else { fail .Truncated }
+                let mac: [u8; 6] = [m[0], m[1], m[2], m[3], m[4], m[5]]
+                let .Some(kind) = r.u8() else { fail .Truncated }
+                let .Some(wake) = r.u8() else { fail .Truncated }
+                let .Some(ip) = r.take(4) else { fail .Truncated }
+                let ipv4: [u8; 4] = [ip[0], ip[1], ip[2], ip[3]]
+                cards.push(NetCard { mac, kind, wake, ipv4 })
+            }
+            .PowerCaps { actions, flags, privacy, cards }
+        }
+        0xD2 => {
+            let .Some(action) = r.u8() else { fail .Truncated }
+            let .Some(status) = r.u8() else { fail .Truncated }
+            .PowerResult { action, status }
+        }
+        0xD4 => {
+            let .Some(on) = r.u8() else { fail .Truncated }
+            let .Some(reason) = r.u8() else { fail .Truncated }
+            .PrivacyState { on: on != 0, reason }
+        }
+        0xD8 => {
+            let .Some(status) = r.u8() else { fail .Truncated }
+            let .Some(max_pads) = r.u8() else { fail .Truncated }
+            let .Some(features) = r.u32_le() else { fail .Truncated }
+            .PadCaps { status, max_pads, features }
+        }
+        0xDC => {
+            let .Some(pad) = r.u8() else { fail .Truncated }
+            let .Some(strong) = r.u16_le() else { fail .Truncated }
+            let .Some(weak) = r.u16_le() else { fail .Truncated }
+            .PadRumble { pad, strong, weak }
+        }
+        0xDD => {
+            let .Some(pad) = r.u8() else { fail .Truncated }
+            let .Some(result) = r.u8() else { fail .Truncated }
+            .PadResult { pad, result }
+        }
+        _ => fail .UnknownType { tag }
+    }
+}

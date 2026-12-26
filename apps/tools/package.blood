@@ -1,0 +1,12 @@
+Package {
+    name: "glide.tools"
+    version: "1.0.0"
+    entry: "glide.tools.main"
+    deps: [
+        Dep { name: "glide.core", caps: [] }
+        Dep { name: "glide.udp", caps: [] }
+        Dep { name: "glide.meet" }
+        Dep { name: "glide.host" }
+        Dep { name: "glide.viewer" }
+    ]
+}

@@ -1,0 +1,122 @@
+namespace glide.viewer
+
+@derive(std.Json, Eq, Show)
+pub struct SavedComputer {
+    pub name: str
+    pub target: str
+    pub key_hex: str
+    pub paired_at: str
+    pub ctrl_as_cmd: bool
+    pub away_link: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ViewerConfig {
+    pub viewer_name: str
+    pub default_mode: u8
+    pub max_fps: u8
+    pub enable_udp_video: bool
+    pub enable_clipboard: bool
+    pub enable_audio: bool
+    pub computers: Vec<SavedComputer>
+}
+
+pub fn ViewerConfig.default() -> ViewerConfig {
+    ViewerConfig {
+        viewer_name: "Glide-Viewer",
+        default_mode: glide.core.MODE_HYBRID,
+        max_fps: 60,
+        enable_udp_video: true,
+        enable_clipboard: true,
+        enable_audio: true,
+        computers: [],
+    }
+}
+
+pub fn ViewerConfig.to_pin_store(cfg: ViewerConfig) -> glide.core.PinStore {
+    let ps = glide.core.PinStore.new()
+    for c in cfg.computers {
+        if (try std.enc.hex_decode_vec(c.key_hex)).ok() is .Some(raw) {
+            if (try glide.core.copy_32(raw)).ok() is .Some(k) {
+                ps.pin(c.target, k, c.name, c.paired_at)
+            }
+        }
+    }
+    ps
+}
+
+pub fn ViewerConfig.save_computer(
+    mut cfg: ViewerConfig,
+    name: str,
+    target: str,
+    host_key: [u8; 32],
+    paired_at: str,
+) {
+    let hex = std.enc.hex_32(host_key)
+    for i in 0..cfg.computers.len() {
+        if cfg.computers[i].target == target {
+            cfg.computers[i].name = name.clone()
+            cfg.computers[i].key_hex = hex
+            cfg.computers[i].paired_at = paired_at.clone()
+            return
+        }
+    }
+    cfg.computers.push(SavedComputer {
+        name: name.clone(),
+        target: target.clone(),
+        key_hex: hex,
+        paired_at: paired_at.clone(),
+        ctrl_as_cmd: true,
+        away_link: "",
+    })
+}
+
+pub fn ViewerConfig.forget_target(mut cfg: ViewerConfig, target: str) -> u64 {
+    let target_key: Option<str> = .None
+    for c in cfg.computers {
+        if c.target == target || c.name == target {
+            target_key = .Some(c.key_hex.clone())
+            break
+        }
+    }
+    let removed: u64 = 0
+    let kept: Vec<SavedComputer> = []
+    for c in move std.mem.take(mut cfg.computers) {
+        let drop_it = c.target == target || c.name == target
+            || (target_key is .Some(k) && c.key_hex == k)
+        if drop_it {
+            removed += 1
+        } else {
+            kept.push(move c)
+        }
+    }
+    cfg.computers = kept
+    removed
+}
+
+pub fn load_or_create_viewer_key(path: str) -> ([u8; 32], [u8; 32]) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed, glide.core.NoiseError } {
+    if std.sys.Fs.exists(path)? {
+        let hex = std.sys.Fs.read_text(path)?
+        let raw = std.enc.hex_decode_vec(hex.trim())?
+        let priv_k = glide.core.copy_32(raw)?
+        let pub_k = std.crypto.x25519_public(priv_k)
+        return (priv_k, pub_k)
+    }
+    let (priv_k, pub_k) = glide.core.generate_keypair()?
+    let hex = std.enc.hex_32(priv_k)
+    std.sys.write_text(path, "$hex\n")?
+    (priv_k, pub_k)
+}
+
+pub fn save_viewer_config(path: str, cfg: ViewerConfig) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode(cfg)
+    std.sys.write_text(path, "$text\n")?
+}
+
+pub fn load_viewer_config(path: str) -> ViewerConfig needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !std.sys.Fs.exists(path)? {
+        return ViewerConfig.default()
+    }
+    let text = std.sys.Fs.read_text(path)?
+    std.json.decode<ViewerConfig>(text)?
+}

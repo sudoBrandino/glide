@@ -1,0 +1,380 @@
+namespace glide.core
+
+pub const FILE_WINDOW_BYTES: u64 = 1_048_576
+pub const FILE_SEND_WINDOW_BYTES: u64 = 524_288
+pub const FILE_CHUNK_MAX: u64 = 262_144
+pub const FILE_DEFAULT_MAX_BYTES: u64 = 8_589_934_592
+pub const FILE_DEFAULT_MAX_COUNT: u32 = 10_000
+pub const FILE_MAX_PATH_BYTES: u64 = 4096
+pub const FILE_MAX_COMPONENTS: u64 = 32
+pub const FILE_MAX_COMP_BYTES: u64 = 200
+
+pub const FILE_STATUS_OK: u8 = 0
+pub const FILE_STATUS_DECLINED: u8 = 1
+pub const FILE_STATUS_TOO_LARGE: u8 = 2
+pub const FILE_STATUS_UNSAFE_NAME: u8 = 3
+pub const FILE_STATUS_BUSY: u8 = 4
+pub const FILE_STATUS_DISK_FULL: u8 = 5
+pub const FILE_STATUS_IO_ERROR: u8 = 6
+pub const FILE_STATUS_CANCELLED: u8 = 7
+pub const FILE_STATUS_VERIFY_FAILED: u8 = 8
+pub const FILE_STATUS_PROTOCOL_ERROR: u8 = 9
+pub const FILE_STATUS_CHANGED: u8 = 10
+pub const FILE_STATUS_NOTHING: u8 = 11
+pub const FILE_STATUS_NOT_NOW: u8 = 12
+pub const FILE_STATUS_NO_ACCESS: u8 = 13
+
+priv fn is_ascii_letter(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn ascii_upper(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32 } else { b }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn is_forbidden_cp(cp: u32) -> bool {
+    if cp <= 0x1F || cp == 0x7F { return true }
+    if cp == '\\' || cp == ':' || cp == '*' || cp == '?' || cp == '"' || cp == '<' || cp == '>' || cp == '|' {
+        return true
+    }
+    if cp == 0x061C || cp == 0xFEFF { return true }
+    if cp >= 0x200B && cp <= 0x200F { return true }
+    if cp >= 0x202A && cp <= 0x202E { return true }
+    if cp >= 0x2060 && cp <= 0x2064 { return true }
+    if cp >= 0x2066 && cp <= 0x2069 { return true }
+    false
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn strip_trailing_dots_spaces(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let b = s.byte(end - 1)
+        if b == '.' || b == ' ' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    if end == 0 {
+        return "_"
+    }
+    let v: view str = s[0..end]
+    v.to_owned()
+}
+
+priv fn is_windows_device_name(comp: str) -> bool {
+    // Part before first '.', stripped of trailing spaces.
+    let dot_pos = comp.find(".") ?? comp.len()
+    let end = dot_pos
+    while end > 0 && comp.byte(end - 1) == ' ' {
+        end -= 1
+    }
+    if end < 3 {
+        return false
+    }
+    let stem_v: view str = comp[0..end]
+    let stem = stem_v.to_owned()
+    // Exact ASCII uppercase checks for CON, PRN, AUX, NUL, CONIN$, CONOUT$
+    let up = std.bytes.Bytes.with_capacity(stem.len())
+    for i in 0..stem.len() {
+        up.push_byte(ascii_upper(stem.byte(i)))
+    }
+    let up_s = up.to_str() ?? ""
+    if up_s == "CON" || up_s == "PRN" || up_s == "AUX" || up_s == "NUL" || up_s == "CONIN$" || up_s == "CONOUT$" {
+        return true
+    }
+    // COM0-COM9, LPT0-LPT9, COM¹²³, LPT¹²³
+    if up_s.starts_with("COM") || up_s.starts_with("LPT") {
+        let rest_v: view str = up_s[3..up_s.len()]
+        if rest_v.len() == 1 {
+            let d = rest_v.byte(0)
+            if d >= '0' && d <= '9' { return true }
+        }
+        // UTF-8 superscripts: ¹ = C2 B9, ² = C2 B2, ³ = C2 B3
+        if rest_v.len() == 2 && rest_v.byte(0) == 0xC2 {
+            let b1 = rest_v.byte(1)
+            if b1 == 0xB9 || b1 == 0xB2 || b1 == 0xB3 { return true }
+        }
+    }
+    false
+}
+
+priv fn last_dot_pos(s: str) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '.' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn sanitize_component(raw: str) -> str {
+    // Step 1: replace forbidden codepoints with '_'
+    let step1 = std.bytes.Bytes.with_capacity(raw.len())
+    for cp in raw.chars() {
+        if is_forbidden_cp(cp) {
+            step1.push_byte('_')
+        } else {
+            push_utf8_cp(mut step1, cp)
+        }
+    }
+    let s1 = step1.to_str() ?? "_"
+    // Step 2: strip trailing '.' and ' '
+    let s2 = strip_trailing_dots_spaces(s1)
+    // Step 3: prefix '_' for Windows device names
+    let s3: str = if is_windows_device_name(s2) {
+        let p: str = "_"
+        p.push(s2)
+        p
+    } else {
+        s2
+    }
+    // Step 4: truncate to <= 200 UTF-8 bytes preserving extension (from last '.' if >0 and <=32 bytes)
+    if s3.len() <= FILE_MAX_COMP_BYTES {
+        return s3
+    }
+    let ext_start: Option<u64> = match last_dot_pos(s3) {
+        .Some(pos) if pos > 0 && (s3.len() - pos) <= 32 => .Some(pos)
+        _ => .None
+    }
+    let cut_str: str = match ext_start {
+        .Some(pos) => {
+            let ext_len = s3.len() - pos
+            let budget = FILE_MAX_COMP_BYTES - ext_len
+            let stem_cut = s3.floor_char_boundary(budget)
+            let stem_v: view str = s3[0..stem_cut]
+            let ext_v: view str = s3[pos..s3.len()]
+            let combined: str = stem_v.to_owned()
+            combined.push(ext_v)
+            strip_trailing_dots_spaces(combined)
+        }
+        .None => {
+            let cut = s3.floor_char_boundary(FILE_MAX_COMP_BYTES)
+            let v: view str = s3[0..cut]
+            strip_trailing_dots_spaces(v.to_owned())
+        }
+    }
+    // Step 5: re-apply step 3 if cut exposed a device name
+    if is_windows_device_name(cut_str) {
+        let p: str = "_"
+        p.push(cut_str)
+        p
+    } else {
+        cut_str
+    }
+}
+
+/// Normative §6.3 path validator and sanitizer.
+/// Returns None if the path must be refused (status 3), else sanitized components.
+pub fn sanitize_path(path: str) -> Option<Vec<str>> {
+    if path.is_empty() || path.len() > FILE_MAX_PATH_BYTES {
+        return .None
+    }
+    let b0 = path.byte(0)
+    if b0 == '/' || b0 == '\\' {
+        return .None
+    }
+    if path.len() >= 2 && is_ascii_letter(b0) && path.byte(1) == ':' {
+        return .None
+    }
+    let raw_parts = path.split("/")
+    if raw_parts.len() > FILE_MAX_COMPONENTS {
+        return .None
+    }
+    let out: Vec<str> = []
+    for part in raw_parts {
+        if part.is_empty() || part == "." || part == ".." {
+            return .None
+        }
+        out.push(sanitize_component(part))
+    }
+    .Some(out)
+}
+
+/// Check that no path in an offer is both a file and a folder (case-insensitively, §6.3 rule 1).
+pub fn validate_offer_paths(entries: [FileEntry]) -> Option<Vec<Vec<str>>> {
+    let sanitized: Vec<Vec<str>> = []
+    let folder_keys: Set<str> = Set.new()
+    let file_keys: Set<str> = Set.new()
+    for e in entries {
+        let .Some(parts) = sanitize_path(e.path) else { return .None }
+        let prefix: str = ""
+        for i in 0..parts.len() {
+            let low = ascii_lower_str(parts[i])
+            if i > 0 { prefix.push("/") }
+            prefix.push(low)
+            if i + 1 < parts.len() {
+                if file_keys.contains(prefix) { return .None }
+                let _ = folder_keys.insert(prefix.clone())
+            } else {
+                if folder_keys.contains(prefix) { return .None }
+                let _ = file_keys.insert(prefix.clone())
+            }
+        }
+        sanitized.push(move parts)
+    }
+    .Some(sanitized)
+}
+
+/// Non-overwriting collision suffix (§6.3 step 3):
+/// a.txt + 2 -> "a (2).txt", .bashrc + 2 -> ".bashrc (2)", dir + 2 -> "My.Folder (2)".
+pub fn collision_suffix(name: str, n: u32, is_dir: bool) -> str {
+    if n <= 1 {
+        return name.clone()
+    }
+    let tag = " ($n)"
+    if is_dir {
+        let out = name.clone()
+        out.push(tag)
+        return out
+    }
+    match last_dot_pos(name) {
+        .Some(pos) if pos > 0 => {
+            let stem_v: view str = name[0..pos]
+            let ext_v: view str = name[pos..name.len()]
+            let out: str = stem_v.to_owned()
+            out.push(tag)
+            out.push(ext_v)
+            out
+        }
+        _ => {
+            let out = name.clone()
+            out.push(tag)
+            out
+        }
+    }
+}
+
+/// Windows receiver safety (§6.6): append ".txt" to shell-active file types.
+pub fn neutralize_windows_filename(name: str) -> str {
+    let low = ascii_lower_str(name)
+    if low == "desktop.ini"
+        || low.ends_with(".url")
+        || low.ends_with(".lnk")
+        || low.ends_with(".pif")
+        || low.ends_with(".scf")
+        || low.ends_with(".library-ms")
+        || low.ends_with(".searchconnector-ms")
+        || low.ends_with(".search-ms")
+        || low.ends_with(".settingcontent-ms")
+        || low.ends_with(".website")
+        || low.ends_with(".appref-ms")
+        || low.ends_with(".theme")
+        || low.ends_with(".themepack")
+        || low.ends_with(".deskthemepack")
+        || low.ends_with(".msstyles")
+    {
+        let out = name.clone()
+        out.push(".txt")
+        return out
+    }
+    name.clone()
+}
+
+/// Validate transfer_id sender range (§6.2): viewer uses bit 31 == 0 (nonzero), host uses bit 31 == 1.
+pub fn valid_transfer_id(transfer_id: u32, from_host: bool) -> bool {
+    if transfer_id == 0 {
+        return false
+    }
+    let host_bit = (transfer_id & 0x8000_0000) != 0
+    host_bit == from_host
+}
+
+/// In-memory verified file transfer receiver state machine (§6.4).
+pub struct FileReceiveState {
+    pub transfer_id: u32
+    pub entries: Vec<FileEntry>
+    pub current_index: u32
+    pub current_offset: u64
+    pub total_acked: u64
+    pub current_hash: std.crypto.Sha256
+    pub current_buf: std.bytes.Bytes
+    pub completed: Vec<(str, Vec<u8>)>
+}
+
+pub fn FileReceiveState.start(transfer_id: u32, move entries: Vec<FileEntry>) -> FileReceiveState {
+    FileReceiveState {
+        transfer_id,
+        entries,
+        current_index: 0,
+        current_offset: 0,
+        total_acked: 0,
+        current_hash: std.crypto.Sha256.new(),
+        current_buf: std.bytes.Bytes.new(),
+        completed: [],
+    }
+}
+
+/// Accept a contiguous FileChunk for the active file; returns updated cumulative acked bytes or status code.
+pub fn FileReceiveState.on_chunk(mut st: FileReceiveState, file_index: u32, offset: u64, data: [u8]) -> Result<u64, u8> {
+    if file_index != st.current_index || file_index.to_u64() >= st.entries.len() {
+        return .Err(FILE_STATUS_PROTOCOL_ERROR)
+    }
+    if offset != st.current_offset || data.is_empty() || data.len() > FILE_CHUNK_MAX {
+        return .Err(FILE_STATUS_PROTOCOL_ERROR)
+    }
+    let expected_size = st.entries[file_index.to_u64()].size
+    if offset + data.len() > expected_size {
+        return .Err(FILE_STATUS_PROTOCOL_ERROR)
+    }
+    st.current_hash.update(data)
+    st.current_buf.push_bytes(data)
+    st.current_offset += data.len()
+    st.total_acked += data.len()
+    .Ok(st.total_acked)
+}
+
+/// Verify SHA-256 and size on FileEnd; returns Ok(true) if the entire transfer is finished.
+pub fn FileReceiveState.on_end(mut st: FileReceiveState, file_index: u32, expected_sha256: [u8; 32]) -> Result<bool, u8> {
+    if file_index != st.current_index || file_index.to_u64() >= st.entries.len() {
+        return .Err(FILE_STATUS_PROTOCOL_ERROR)
+    }
+    let expected_size = st.entries[file_index.to_u64()].size
+    if st.current_offset != expected_size {
+        return .Err(FILE_STATUS_VERIFY_FAILED)
+    }
+    let actual_sha = st.current_hash.finish()
+    if !std.crypto.ct_eq_fixed(actual_sha, expected_sha256) {
+        return .Err(FILE_STATUS_VERIFY_FAILED)
+    }
+    let path = st.entries[file_index.to_u64()].path.clone()
+    let data = std.mem.replace(mut st.current_buf, std.bytes.Bytes.new()).into_vec()
+    st.completed.push((path, data))
+    st.current_index += 1
+    st.current_offset = 0
+    st.current_hash = std.crypto.Sha256.new()
+    .Ok(st.current_index.to_u64() == st.entries.len())
+}

@@ -1,0 +1,150 @@
+namespace glide.core
+
+pub const AUDIO_MAX_PCM_MS: u64 = 10
+pub const AUDIO_OPUS_FRAME_SAMPLES: u16 = 960
+pub const AUDIO_OPUS_MAX_BYTES: u64 = 1500
+pub const AUDIO_MIN_PLAYOUT_US: u64 = 18_000
+pub const AUDIO_MAX_PLAYOUT_US: u64 = 160_000
+pub const AUDIO_DROP_LATE_US: u64 = 200_000
+
+@derive(Copy, Eq, Show)
+pub enum JitterAction {
+    PlayNow
+    Hold { wait_us: u64 }
+    DropLate
+}
+
+/// Adaptive audio jitter buffer estimator (PROTOCOL.md §3.2).
+pub struct JitterEstimator {
+    pub period_us: u64
+    pub min_offset_us: i64
+    pub has_baseline: bool
+    pub max_lateness_10s_us: u64
+    pub target_delay_us: u64
+    pub last_seq: Option<u32>
+    pub lost_frames: u64
+    pub played_frames: u64
+    pub dropped_frames: u64
+}
+
+pub fn JitterEstimator.new(period_us: u64) -> JitterEstimator {
+    let base_target = std.num.clamp(period_us + 8_000, AUDIO_MIN_PLAYOUT_US, AUDIO_MAX_PLAYOUT_US)
+    JitterEstimator {
+        period_us,
+        min_offset_us: 0,
+        has_baseline: false,
+        max_lateness_10s_us: 0,
+        target_delay_us: base_target,
+        last_seq: .None,
+        lost_frames: 0,
+        played_frames: 0,
+        dropped_frames: 0,
+    }
+}
+
+/// Observe an incoming AudioFrame and decide whether to play, hold, or drop.
+pub fn JitterEstimator.observe(mut j: JitterEstimator, seq: u32, capture_time_us: u64, arrival_us: u64) -> JitterAction {
+    if j.last_seq is .Some(prev) {
+        if seq > prev + 1 {
+            j.lost_frames += (seq - prev - 1).to_u64()
+        }
+    }
+    j.last_seq = .Some(seq)
+
+    let offset = arrival_us.to_i64() - capture_time_us.to_i64()
+    if !j.has_baseline || offset < j.min_offset_us {
+        j.min_offset_us = offset
+        j.has_baseline = true
+    }
+    let lateness = (offset - j.min_offset_us).to_u64()
+    if lateness > AUDIO_DROP_LATE_US {
+        j.dropped_frames += 1
+        return .DropLate
+    }
+    if lateness > j.max_lateness_10s_us {
+        j.max_lateness_10s_us = lateness
+    }
+    let desired = j.max_lateness_10s_us + j.period_us + 8_000
+    j.target_delay_us = std.num.clamp(desired, AUDIO_MIN_PLAYOUT_US, AUDIO_MAX_PLAYOUT_US)
+    j.played_frames += 1
+    if lateness + 2_500 < j.target_delay_us {
+        .Hold { wait_us: j.target_delay_us - lateness }
+    } else {
+        .PlayNow
+    }
+}
+
+/// Validate PCM s16le payload length (multiple of 2 * channels, <= 10 ms at sample_rate).
+pub fn validate_pcm_frame(payload_len: u64, sample_rate: u32, channels: u8) -> bool {
+    if channels == 0 || channels > 8 || sample_rate == 0 {
+        return false
+    }
+    let frame_bytes = channels.to_u64() * 2
+    if payload_len == 0 || payload_len % frame_bytes != 0 {
+        return false
+    }
+    let samples = payload_len / frame_bytes
+    let max_samples = sample_rate.to_u64() * AUDIO_MAX_PCM_MS / 1000
+    samples <= max_samples
+}
+
+/// Validate Opus packet bounds (RFC 6716 / PROTOCOL.md §3.2: 1..=1500 bytes, 48 kHz, 1-2 ch).
+pub fn validate_opus_frame(payload_len: u64, sample_rate: u32, channels: u8) -> bool {
+    sample_rate == 48_000 && (channels == 1 || channels == 2) && payload_len >= 1 && payload_len <= AUDIO_OPUS_MAX_BYTES
+}
+
+/// Viewer PCM <-> Opus codec selector (PROTOCOL.md §3.2).
+pub struct SoundCodecPolicy {
+    pub host_supports_opus: bool
+    pub via_meeting_point: bool
+    pub current_codec: u8
+    pub opus_bitrate_kbps: u32
+    pub return_cooldown_us: u64
+    pub last_trouble_us: u64
+}
+
+pub fn SoundCodecPolicy.new(host_supports_opus: bool, via_meeting_point: bool) -> SoundCodecPolicy {
+    let start_codec = if host_supports_opus && via_meeting_point { AUDIO_CODEC_OPUS } else { AUDIO_CODEC_PCM }
+    SoundCodecPolicy {
+        host_supports_opus,
+        via_meeting_point,
+        current_codec: start_codec,
+        opus_bitrate_kbps: 128,
+        return_cooldown_us: 60_000_000,
+        last_trouble_us: 0,
+    }
+}
+
+/// Update codec decision given min RTT over last 8 pings and whether loss/queue trouble occurred.
+/// Returns Some(new_codec) if the viewer should send AudioCodec.
+pub fn SoundCodecPolicy.update(mut p: SoundCodecPolicy, now_us: u64, min_rtt_us: u64, had_loss: bool) -> Option<u8> {
+    if !p.host_supports_opus {
+        return .None
+    }
+    if p.via_meeting_point {
+        if p.current_codec != AUDIO_CODEC_OPUS {
+            p.current_codec = AUDIO_CODEC_OPUS
+            return .Some(AUDIO_CODEC_OPUS)
+        }
+        return .None
+    }
+    if min_rtt_us >= 30_000 || had_loss {
+        p.last_trouble_us = now_us
+        if had_loss && p.current_codec == AUDIO_CODEC_OPUS && p.opus_bitrate_kbps > 32 {
+            p.opus_bitrate_kbps = std.num.max(32, p.opus_bitrate_kbps / 2)
+        }
+        if p.current_codec != AUDIO_CODEC_OPUS {
+            p.current_codec = AUDIO_CODEC_OPUS
+            return .Some(AUDIO_CODEC_OPUS)
+        }
+        return .None
+    }
+    if p.current_codec == AUDIO_CODEC_OPUS && min_rtt_us < 15_000 {
+        if now_us >= p.last_trouble_us + p.return_cooldown_us {
+            p.current_codec = AUDIO_CODEC_PCM
+            p.return_cooldown_us = std.num.min(960_000_000, p.return_cooldown_us * 2)
+            return .Some(AUDIO_CODEC_PCM)
+        }
+    }
+    .None
+}

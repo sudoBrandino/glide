@@ -1,0 +1,12 @@
+Workspace {
+    members: [
+        "pkg/core"
+        "pkg/udp"
+        "pkg/ios"
+        "apps/meet"
+        "apps/host"
+        "apps/viewer"
+        "apps/tools"
+        "apps/site"
+    ]
+}

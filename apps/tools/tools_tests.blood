@@ -1,0 +1,20 @@
+namespace glide.tools
+
+test "glide-tools verifies every real JSON vector file in docs/" {
+    provide { std.sys.Host } {
+        let rep = verify_all_vectors("docs")?
+        assert rep.noise_vectors == 3
+        assert rep.transcript_sessions == 4
+        assert rep.file_paths_checked >= 55
+        assert rep.file_suffixes_checked == 6
+        assert rep.display_viewsizes_checked == 12
+        assert rep.away_links_checked >= 15
+    }
+}
+
+test "glide-tools microbenchmark runs cleanly" {
+    provide { std.sys.Clock.Fixed } {
+        let r = run_benchmarks(10)
+        assert r.record_ops == 10 && r.tilediff_frames == 10 && r.udp_frames == 10
+    }
+}

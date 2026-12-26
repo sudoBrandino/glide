@@ -1,0 +1,66 @@
+namespace glide.host
+
+test "HostSession handles ClientHello, hybrid sharp frames, input, clipboard, and SHA-256 file transfer" {
+    provide { DisplayCapture.Synthetic, VideoEncoder.Software, InputInjector.Null } {
+        let cfg = HostConfig.default()
+        let sess = HostSession.new(cfg, "WorkPC", [0x33; 32])
+        let caps = glide.core.CAP_HEVC_420 | glide.core.CAP_HEVC_444 | glide.core.CAP_CLIPBOARD
+            | glide.core.CAP_FILES | glide.core.CAP_INPUT_EXT | glide.core.CAP_DISPLAYS
+            | glide.core.CAP_AUDIO_PCM | glide.core.CAP_AUDIO_OPUS | glide.core.CAP_HOST_STATE
+
+        let replies = sess.on_client_msg(1_000_000, .ClientHello {
+            version: 2,
+            codec_caps: caps,
+            view_w: 1920,
+            view_h: 1080,
+            mode: glide.core.MODE_HYBRID,
+            max_fps: 60,
+            client_name: "WorkPC",
+        })
+        assert replies.len() >= 10
+        assert replies[0] is .ServerHello { .. }
+        assert replies[1] is .HostType { .. }
+
+        // Delta frame triggers dirty rects and after quiet delay produces a 4:4:4 sharp frame
+        let delta = sess.produce_video_frame(1_050_000, false)
+        assert delta.len() == 1 && delta[0] is .VideoFrame { .. }
+        let sharp = sess.maybe_produce_sharp(1_300_000)
+        assert sharp is .Some(.VideoFrame { .. })
+
+        // Ping -> Pong
+        let pong = sess.on_client_msg(1_400_000, .Ping { client_time_us: 777 })
+        assert pong.len() == 1 && pong[0] == .Pong { client_time_us: 777, host_time_us: 1_400_000 }
+
+        // File transfer offer -> chunk -> end -> FileDone
+        let content = std.bytes.of_str("Glide rewritten in Blood!")
+        let clen = content.len()
+        let sha = std.crypto.sha256(content)
+        let ans = sess.on_client_msg(1_500_000, .FileOffer {
+            transfer_id: 1,
+            total_bytes: clen,
+            entries: [glide.core.FileEntry { path: "notes/hello.txt", size: clen, mtime_ms: 0 }],
+        })
+        assert ans.len() == 1 && ans[0] == .FileAnswer { transfer_id: 1, status: glide.core.FILE_STATUS_OK, detail: "" }
+        let ack = sess.on_client_msg(1_501_000, .FileChunk { transfer_id: 1, file_index: 0, offset: 0, data: content })
+        assert ack.len() == 1 && ack[0] == .FileAck { transfer_id: 1, bytes: clen }
+        let fin = sess.on_client_msg(1_502_000, .FileEnd { transfer_id: 1, file_index: 0, sha256: sha })
+        assert fin.len() == 2 && fin[1] == .FileDone { transfer_id: 1, files: 1 }
+        assert sess.received_files.len() == 1 && sess.received_files[0].0 == "notes/hello.txt"
+    }
+}
+
+test "HostConfig JSON round-trip and key file persistence under MemFs" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let (priv_k, pub_k) = load_or_create_host_key("host-key")?
+        let (priv2, pub2) = load_or_create_host_key("host-key")?
+        assert priv_k == priv2 && pub_k == pub2
+
+        let cfg = HostConfig.default()
+        cfg.add_paired_viewer("Brandon-PC", pub_k, "2026-12-26T22:00:00Z")
+        save_host_config("host.json", cfg)?
+        let loaded = load_host_config("host.json")?
+        assert loaded.is_viewer_paired(pub_k)
+        assert loaded.unpair_viewer("Brandon-PC") == 1
+        assert !loaded.is_viewer_paired(pub_k)
+    }
+}

@@ -1,0 +1,64 @@
+namespace glide.viewer
+
+test "HybridCanvas applies base, sharp, dirty rect patches, and computes p50 RTT" {
+    provide { VideoDecoder.Software, CanvasPresenter.Headless } {
+        let c = HybridCanvas.new()
+        let vc = glide.core.VideoConfig {
+            width: 2560,
+            height: 1440,
+            codec: glide.core.CODEC_HEVC,
+            chroma: glide.core.CHROMA_420,
+            color: glide.core.COLOR_BT709_LIMITED,
+            scale: 2.0,
+        }
+        c.apply_video_config(vc)
+        c.apply_sharp_config(glide.core.VideoConfig { chroma: glide.core.CHROMA_444, ..vc })
+        c.apply_frame(1, glide.core.FRAME_FLAG_KEYFRAME, [], [0, 0, 0, 1, 0x26, 0x01])
+        assert c.base_frames_decoded == 1 && !c.has_sharp_pixels
+
+        c.apply_frame(2, glide.core.FRAME_FLAG_KEYFRAME | glide.core.FRAME_FLAG_SHARP, [], [0, 0, 0, 1, 0x26, 0x04])
+        assert c.sharp_frames_decoded == 1 && c.has_sharp_pixels
+
+        c.apply_frame(3, glide.core.FRAME_FLAG_HAS_RECTS, [glide.core.Rect { x: 0, y: 0, w: 64, h: 32 }], [0, 0, 0, 1, 0x02, 0x01])
+        assert c.base_frames_decoded == 2 && c.patch_rects_applied == 1 && c.has_sharp_pixels
+
+        c.record_rtt(1500)
+        c.record_rtt(900)
+        c.record_rtt(2400)
+        assert c.p50_rtt_us() == 1500
+    }
+}
+
+test "ViewerConfig persistence, pinning, and forget_target under MemFs" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let (priv_k, pub_k) = load_or_create_viewer_key("viewer-key")?
+        let (priv2, _) = load_or_create_viewer_key("viewer-key")?
+        assert priv_k == priv2
+
+        let cfg = ViewerConfig.default()
+        cfg.save_computer("MacStudio", "192.168.1.50:7420", pub_k, "2026-12-26")
+        cfg.save_computer("MacStudio-TS", "100.64.0.5:7420", pub_k, "2026-12-26")
+        save_viewer_config("config.json", cfg)?
+        let loaded = load_viewer_config("config.json")?
+        assert loaded.computers.len() == 2
+        // Forgetting one entry forgets the same computer key across all targets (§2.3 rule 5)
+        assert loaded.forget_target("MacStudio") == 2
+        assert loaded.computers.is_empty()
+    }
+}
+
+test "Live loopback TCP end-to-end Noise XX pairing, video frames, Ping/Pong, and HUD" {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        VideoDecoder.Software,
+        CanvasPresenter.Headless,
+        glide.host.DisplayCapture.Synthetic,
+        glide.host.VideoEncoder.Software,
+        glide.host.InputInjector.Null,
+    } {
+        let hud = run_loopback_demo()?
+        assert hud.contains("Blood-Demo-Host")
+        assert hud.contains("frames=2 base")
+    }
+}

@@ -1,34 +1,28 @@
-# getglide.dev
+# getglide.dev (Blood Edition)
 
-One static page and a very small Cloudflare Worker.
+Static website assets plus a pure Blood builder and HTTP server (`apps/site`, package `glide.site`).
 
 | Path | What it is |
 |---|---|
-| `public/` | The page and its styles. `clip.mp4` is the demo clip, played by `clip.js`; `version.js` fills in the newest version |
-| `src/worker.js` | `/download/windows` and `/download/mac` redirect to the latest GitHub release; `/release.json` gives its version; `/clip.mp4` answers the byte ranges Safari needs |
-| `src/www.js` | A second Worker (`www.jsonc`) that redirects www.getglide.dev to getglide.dev |
-| `build.mjs` | Copies `public/` and the brand files it uses into `dist/`. Colors, fonts and icons come from [`brand/`](../brand/BRAND_GUIDE.md) |
-| `test/` | Checks links, downloads, fonts and page size |
+| `site/public/` | Static HTML, CSS, `robots.txt`, `_headers`, and `clip.mp4` / `clip-poster.webp` |
+| `apps/site/builder.blood` | Copies `site/public/` and required `brand/` assets (tokens, favicons, fonts, OG card, screenshots) into `site/dist/` |
+| `apps/site/server.blood` | Serves `site/dist/` over HTTP with `/download/windows`, `/download/mac`, `/release.json`, `www.getglide.dev` → `getglide.dev` 301 redirect, and Safari HTTP `Range` (`206 Partial Content` / `416`) support |
+| `apps/site/site_tests.blood` | Tests dynamic routes, byte-range slicing, redirects, and site builds |
 
-There is nothing to install. With Node 24:
+## Build, Test, and Serve
+
+From the repository root:
 
 ```sh
-node --test site/test/*.test.mjs
-cd site && npx wrangler dev
+# Test the site package
+blood test apps/site
+
+# Build the pure Blood glide-site binary
+blood build glide.site.main -o target/bin/glide-site
+
+# Build site/dist/ from site/public/ and brand/
+./target/bin/glide-site build
+
+# Serve site/dist/ locally on http://127.0.0.1:8080
+./target/bin/glide-site serve site/dist 8080
 ```
-
-A merge to `main` that touches `site/` or `brand/` runs [`site.yml`](../.github/workflows/site.yml).
-It deploys when the repository has a `CLOUDFLARE_API_TOKEN` secret (a token from Cloudflare's "Edit
-Cloudflare Workers" template), and otherwise stops after the tests. To deploy by hand, run
-`npx wrangler deploy` and `npx wrangler deploy -c www.jsonc` in `site/`.
-
-Say only what the README and docs say, and call previews and unsigned builds what they are. When
-something changes there, change it here too.
-
-The picture of the Windows app comes from `brand/readme/`, in light and dark. It is a real
-screenshot with sample computers; replace it when the app looks different.
-
-The clip is a real recording; only the window frame around it is drawn, and its caption says so. To
-replace it, swap `clip.mp4` and `clip-poster.webp` (one of its frames) in `public/`, and update the
-caption and the video's `aria-label`. A video under another name also needs its path in
-`run_worker_first` in `wrangler.jsonc`.

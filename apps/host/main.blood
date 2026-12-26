@@ -1,0 +1,138 @@
+namespace glide.host
+
+priv fn print_host_usage() needs { std.sys.Stdio } {
+    let msg = """
+glide-host (Blood edition) — Unified cross-platform Glide host
+
+Usage:
+  glide-host serve [--port PORT] [--pair] [--name NAME] [--config host.json]
+  glide-host paired [--config host.json]
+  glide-host unpair <NAME|KEY> [--config host.json]
+  glide-host probe
+"""
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(msg))
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, DisplayCapture.Synthetic, VideoEncoder.Software, InputInjector.Null } {
+        let args = std.os.args()
+        if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+            print_host_usage()
+            return 0
+        }
+        let cmd = args[0]
+        let cfg_path: str = "host.json"
+        let port_override: Option<u16> = .None
+        let pair_mode = false
+        let name_override: Option<str> = .None
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--config" && i + 1 < args.len() {
+                cfg_path = args[i + 1].clone()
+                i += 2
+            } else if args[i] == "--port" && i + 1 < args.len() {
+                if (try std.num.parse_u64(args[i + 1])).ok() is .Some(p) && p <= 65535 {
+                    port_override = .Some(p.to_u16())
+                }
+                i += 2
+            } else if args[i] == "--name" && i + 1 < args.len() {
+                name_override = .Some(args[i + 1].clone())
+                i += 2
+            } else if args[i] == "--pair" {
+                pair_mode = true
+                i += 1
+            } else {
+                i += 1
+            }
+        }
+
+        if cmd == "probe" {
+            let displays = DisplayCapture.list_displays()
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("glide-host probe: host_type=${current_host_type()} default_port=${default_host_port()} displays=${displays.len()}\n"))
+            for d in displays {
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("  display #${d.id}: ${d.name} ${d.pixel_width}x${d.pixel_height}@${d.refresh / 100}Hz\n"))
+            }
+            return 0
+        }
+
+        let cfg = load_host_config(cfg_path) catch {
+            _ => {
+                std.sys.Stdio.eprintln("error: failed to load $cfg_path")
+                return 1
+            }
+        }
+        if port_override is .Some(p) { cfg.port = p }
+        if name_override is .Some(n) { cfg.host_name = n }
+
+        if cmd == "paired" {
+            if cfg.paired_viewers.is_empty() {
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("No paired viewers.\n"))
+            } else {
+                for v in cfg.paired_viewers {
+                    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${v.name}\t${v.key_hex}\t${v.paired_at}\n"))
+                }
+            }
+            return 0
+        }
+
+        if cmd == "unpair" {
+            if args.len() < 2 {
+                std.sys.Stdio.eprintln("error: unpair requires a viewer name or key hex")
+                return 2
+            }
+            let removed = cfg.unpair_viewer(args[1])
+            let _ = try save_host_config(cfg_path, cfg)
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("removed $removed paired viewer(s)\n"))
+            return 0
+        }
+
+        if cmd == "serve" {
+            let (host_priv, host_pub) = load_or_create_host_key("host-key") catch {
+                _ => {
+                    std.sys.Stdio.eprintln("error: could not load/create host-key")
+                    return 1
+                }
+            }
+            let fp = glide.core.key_fingerprint(host_pub)
+            let addr = std.sys.SocketAddr.localhost(cfg.port)
+            let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {
+                reuse_addr: true,
+                reuse_port: false,
+                v6_only: .None,
+                backlog: 16,
+            }) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("error: could not listen on port ${cfg.port}")
+                    return 1
+                }
+            }
+            defer std.sys.Net.close_quiet(move listener)
+            let bound_port = std.sys.Net.local_port(listener) ?? cfg.port
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("glide-host '${cfg.host_name}' listening on 127.0.0.1:$bound_port (fingerprint: $fp, pairing=$pair_mode)\n"))
+            let pairing = glide.core.PairingController.new()
+            if pair_mode {
+                pairing.open_window(std.sys.Clock.now() / 1000)
+            }
+            loop {
+                let fd = std.sys.Net.accept(listener) catch { std.sys.IoError { .. } => break }
+                defer std.sys.Net.close_quiet(move fd)
+                let res = try accept_glide_connection(fd, host_priv, mut cfg, mut pairing, pair_mode)
+                match move res {
+                    .Ok((ch, session, sas)) => {
+                        if sas is .Some(code) {
+                            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("paired viewer '${session.viewer_name}' (SAS $code)\n"))
+                            let _ = try save_host_config(cfg_path, cfg)
+                        }
+                        let _ = try serve_host_session(fd, mut ch, mut session, 0)
+                    }
+                    .Err(_) => ()
+                }
+            }
+            return 0
+        }
+
+        std.sys.Stdio.eprintln("unknown command: $cmd")
+        print_host_usage()
+        2
+    }
+}

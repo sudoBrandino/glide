@@ -1,0 +1,257 @@
+namespace glide.udp
+
+/// Stored frame in the host's retransmission buffer (§9.3).
+pub struct RetxMessage {
+    pub msg_seq: u32
+    pub flags: u8
+    pub payload: Vec<u8>
+    pub frag_count: u16
+    pub last_sent_us: u64
+}
+
+/// Host-side UDP video sender state machine (§9.3–§9.8):
+/// Fragmentation, retransmission buffer, NACK handling, RTT tracking, and loss/delay rate control.
+pub struct UdpVideoSender {
+    pub conn_id: u32
+    pub key_h2c: [u8; 32]
+    pub key_c2h: [u8; 32]
+    pub max_datagram: u16
+    pub epoch: u16
+    pub next_pkt_seq: u64
+    pub next_msg_seq: u32
+    pub replay: ReplayWindow
+    pub srtt_us: u64
+    pub has_rtt: bool
+    pub target_kbps: u32
+    pub min_kbps: u32
+    pub max_kbps: u32
+    pub buffer: Vec<RetxMessage>
+    pub buffer_bytes: u64
+    pub last_feedback_seq: u64
+    pub need_resync: bool
+    pub last_resync_msg_seq: Option<u32>
+}
+
+pub fn UdpVideoSender.new(
+    conn_id: u32,
+    key_h2c: [u8; 32],
+    key_c2h: [u8; 32],
+    max_datagram: u16,
+    epoch: u16,
+) -> UdpVideoSender {
+    UdpVideoSender {
+        conn_id,
+        key_h2c,
+        key_c2h,
+        max_datagram,
+        epoch,
+        next_pkt_seq: 0,
+        next_msg_seq: 0,
+        replay: ReplayWindow.new(),
+        srtt_us: 40_000,
+        has_rtt: false,
+        target_kbps: 40_000,
+        min_kbps: 2_000,
+        max_kbps: 200_000,
+        buffer: [],
+        buffer_bytes: 0,
+        last_feedback_seq: 0,
+        need_resync: false,
+        last_resync_msg_seq: .None,
+    }
+}
+
+/// Start a new epoch (resets msg_seq to 0; packet seq & replay window persist across epochs).
+pub fn UdpVideoSender.start_epoch(mut s: UdpVideoSender, new_epoch: u16) {
+    s.epoch = new_epoch
+    s.next_msg_seq = 0
+    s.buffer.clear()
+    s.buffer_bytes = 0
+    s.need_resync = false
+    s.last_resync_msg_seq = .None
+}
+
+/// Fragment and seal a VideoFrame message into encrypted UDP datagrams.
+pub fn UdpVideoSender.enqueue_frame(
+    mut s: UdpVideoSender,
+    now_us: u64,
+    is_resync: bool,
+    is_independent: bool,
+    frame_bytes: [u8],
+) -> Vec<Vec<u8>> fails { Error } {
+    if frame_bytes.is_empty() || frame_bytes.len() > 33_554_432 {
+        fail .BadPayload
+    }
+    let fsize = frag_payload_size(s.max_datagram)
+    let fcount_u64 = (frame_bytes.len() + fsize - 1) / fsize
+    if fcount_u64 > 65535 {
+        fail .BadPayload
+    }
+    let fcount = fcount_u64.to_u16()
+    let msg_seq = s.next_msg_seq
+    s.next_msg_seq += 1
+
+    let flags: u8 = (if is_resync { FRAG_FLAG_RESYNC } else { 0u8 })
+        | (if is_independent { FRAG_FLAG_INDEPENDENT } else { 0u8 })
+    if is_resync {
+        s.last_resync_msg_seq = .Some(msg_seq)
+        s.need_resync = false
+    }
+
+    let datagrams: Vec<Vec<u8>> = []
+    let sent_lo = (now_us & 0xFFFF_FFFF).to_u32()
+    for i in 0..fcount_u64 {
+        let start = i * fsize
+        let end = std.num.min(start + fsize, frame_bytes.len())
+        let piece = std.bytes.Bytes.with_capacity(end - start)
+        piece.push_bytes(frame_bytes[start..end])
+        let pl = encode_udp_payload(.Fragment {
+            flags,
+            epoch: s.epoch,
+            msg_seq,
+            msg_len: frame_bytes.len().to_u32(),
+            frag_index: i.to_u16(),
+            frag_count: fcount,
+            sent_us: sent_lo,
+            data: piece.into_vec(),
+        })
+        let dgram = seal_datagram(s.key_h2c, s.conn_id, s.next_pkt_seq, pl)?
+        s.next_pkt_seq += 1
+        datagrams.push(move dgram)
+    }
+
+    // Store copy in retransmission buffer (cap at 32 MiB).
+    let saved = std.bytes.Bytes.with_capacity(frame_bytes.len())
+    saved.push_bytes(frame_bytes)
+    s.buffer_bytes += frame_bytes.len()
+    s.buffer.push(RetxMessage {
+        msg_seq,
+        flags,
+        payload: saved.into_vec(),
+        frag_count: fcount,
+        last_sent_us: now_us,
+    })
+    s.prune_buffer(now_us)
+    datagrams
+}
+
+priv fn UdpVideoSender.prune_buffer(mut s: UdpVideoSender, now_us: u64) {
+    let kept: Vec<RetxMessage> = []
+    let total: u64 = 0
+    for m in move std.mem.take(mut s.buffer) {
+        let expired = now_us > m.last_sent_us + 1_000_000
+        if !expired && total + m.payload.len() <= 33_554_432 {
+            total += m.payload.len()
+            kept.push(move m)
+        }
+    }
+    s.buffer = kept
+    s.buffer_bytes = total
+}
+
+/// Build an encrypted Probe datagram.
+pub fn UdpVideoSender.make_probe(mut s: UdpVideoSender, probe_id: u64, now_us: u64) -> Vec<u8> fails { Error } {
+    let pl = encode_udp_payload(.Probe { probe_id, sent_us: now_us })
+    let dgram = seal_datagram(s.key_h2c, s.conn_id, s.next_pkt_seq, pl)?
+    s.next_pkt_seq += 1
+    dgram
+}
+
+/// Process an inbound datagram from the viewer; returns any ProbeAck or retransmission datagrams to send.
+pub fn UdpVideoSender.on_datagram(mut s: UdpVideoSender, now_us: u64, datagram: [u8]) -> Vec<Vec<u8>> fails { Error } {
+    let (seq, raw) = open_datagram(s.key_c2h, s.conn_id, mut s.replay, datagram)?
+    let pl = decode_udp_payload(raw)?
+    let out: Vec<Vec<u8>> = []
+    match pl {
+        .Probe { probe_id, sent_us } => {
+            let ack = encode_udp_payload(.ProbeAck { probe_id, sent_us })
+            let d = seal_datagram(s.key_h2c, s.conn_id, s.next_pkt_seq, ack)?
+            s.next_pkt_seq += 1
+            out.push(move d)
+        }
+        .ProbeAck { probe_id: _, sent_us } => {
+            if now_us >= sent_us {
+                let sample = now_us - sent_us
+                if !s.has_rtt {
+                    s.srtt_us = sample
+                    s.has_rtt = true
+                } else {
+                    s.srtt_us = (s.srtt_us * 7 + sample) / 8
+                }
+            }
+        }
+        .Feedback { epoch, next_seq, highest_rx: _, rx_packets: _, rx_bytes: _, queue_delay_us, resync_after, nacks } => {
+            if epoch != s.epoch || (s.last_feedback_seq != 0 && seq <= s.last_feedback_seq) {
+                return out
+            }
+            s.last_feedback_seq = seq
+            // Drop acknowledged messages (< next_seq)
+            let kept: Vec<RetxMessage> = []
+            let bytes: u64 = 0
+            for m in move std.mem.take(mut s.buffer) {
+                if m.msg_seq >= next_seq {
+                    bytes += m.payload.len()
+                    kept.push(move m)
+                }
+            }
+            s.buffer = kept
+            s.buffer_bytes = bytes
+
+            // Check resync request
+            if resync_after != UDP_NO_RESYNC {
+                let already = if s.last_resync_msg_seq is .Some(rseq) { rseq > resync_after } else { false }
+                if !already {
+                    s.need_resync = true
+                }
+            }
+
+            // Delay/loss rate controller
+            if !nacks.is_empty() || queue_delay_us > 20_000 {
+                let cut = (s.target_kbps.to_u64() * 85 / 100).to_u32()
+                s.target_kbps = std.num.max(s.min_kbps, cut)
+            } else if queue_delay_us < 5_000 {
+                let grow = (s.target_kbps.to_u64() * 105 / 100).to_u32()
+                s.target_kbps = std.num.min(s.max_kbps, grow)
+            }
+
+            // Generate retransmissions for requested NACK ranges
+            let fsize = frag_payload_size(s.max_datagram)
+            let sent_lo = (now_us & 0xFFFF_FFFF).to_u32()
+            for nr in nacks {
+                for m in s.buffer {
+                    if m.msg_seq == nr.msg_seq {
+                        let first = nr.first_frag.to_u64()
+                        let last = if nr.count == UDP_WHOLE_MESSAGE {
+                            m.frag_count.to_u64()
+                        } else {
+                            std.num.min(first + nr.count.to_u64(), m.frag_count.to_u64())
+                        }
+                        let idx = first
+                        while idx < last {
+                            let start = idx * fsize
+                            let end = std.num.min(start + fsize, m.payload.len())
+                            let piece = std.bytes.Bytes.with_capacity(end - start)
+                            piece.push_bytes(m.payload[start..end])
+                            let rpl = encode_udp_payload(.Fragment {
+                                flags: m.flags | FRAG_FLAG_RETX,
+                                epoch: s.epoch,
+                                msg_seq: m.msg_seq,
+                                msg_len: m.payload.len().to_u32(),
+                                frag_index: idx.to_u16(),
+                                frag_count: m.frag_count,
+                                sent_us: sent_lo,
+                                data: piece.into_vec(),
+                            })
+                            let d = seal_datagram(s.key_h2c, s.conn_id, s.next_pkt_seq, rpl)?
+                            s.next_pkt_seq += 1
+                            out.push(move d)
+                            idx += 1
+                        }
+                    }
+                }
+            }
+        }
+        .Fragment { .. } => fail .BadPayload
+    }
+    out
+}

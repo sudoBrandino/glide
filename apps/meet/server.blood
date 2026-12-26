@@ -1,0 +1,150 @@
+namespace glide.meet
+
+/// Process one UDP STUN request on an open datagram socket (returns true if answered).
+pub fn serve_stun_once(
+    sock: std.os.Fd,
+    mut limiter: StunLimiter,
+) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.with_capacity(600)
+    let info = std.sys.Net.recv_from(sock, mut rx, 600)?
+    let now_us = std.sys.Clock.now() / 1000
+    if !limiter.take(now_us, info.addr.ip()) {
+        return false
+    }
+    if stun_answer(rx, info.addr) is .Some(reply) {
+        let _ = std.sys.Net.send_to(sock, info.addr, reply)?
+        return true
+    }
+    false
+}
+
+/// Serve one incoming TCP client on an already-accepted socket against `hub` (single-step helper for live/test servers).
+pub fn handle_meet_tcp_client(
+    fd: std.os.Fd,
+    peer_ip: std.sys.IpAddr,
+    config: MeetConfig,
+    mut hub: Hub,
+) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let got = std.sys.Net.recv_upto(fd, mut rx, 8192)?
+    if got == 0 { return }
+    let head = std.text.from_utf8_lossy(rx)
+    let effective_ip = peer_ip
+    if config.is_proxy(peer_ip) {
+        for line in head.lines() {
+            let trimmed = line.trim()
+            if trimmed.starts_with("X-Forwarded-For:") || trimmed.starts_with("x-forwarded-for:") {
+                let raw_v: view str = trimmed[16..trimmed.len()]
+                let first = raw_v.trim().split(",")[0].trim()
+                if (try std.sys.IpAddr.parse(first)).ok() is .Some(parsed_ip) {
+                    effective_ip = parsed_ip
+                }
+            }
+        }
+    }
+    match handle_http_request(head, config.keys) {
+        .Greeting { response } => {
+            std.sys.Net.send(fd, std.bytes.of_str(response))?
+            return
+        }
+        .Reject { status: _, response } => {
+            std.sys.Net.send(fd, std.bytes.of_str(response))?
+            return
+        }
+        .Upgrade { key_index, response } => {
+            std.sys.Net.send(fd, std.bytes.of_str(response))?
+            let now_us = std.sys.Clock.now() / 1000
+            let conn_id = hub.join(now_us, effective_ip, key_index)
+            defer hub.leave(conn_id)
+            // Flush initial Welcome frame
+            for msg in hub.drain_outbox(conn_id) {
+                std.sys.Net.send(fd, encode_ws_server_frame(WS_OP_BINARY, msg))?
+            }
+            let ws_buf = std.bytes.Bytes.new()
+            loop {
+                let n = std.sys.Net.recv_upto(fd, mut ws_buf, 16_384)?
+                if n == 0 { break }
+                loop {
+                    let frame_opt = decode_ws_frame(mut ws_buf, HUB_MAX_MESSAGE) catch {
+                        WsError.PayloadTooLarge => {
+                            let _ = try std.sys.Net.send(fd, encode_ws_server_frame(WS_OP_CLOSE, [0x03, 0xF1]))
+                            return
+                        }
+                        WsError.MalformedFrame | WsError.BadRequest | WsError.Unauthorized | WsError.NotFound => {
+                            let _ = try std.sys.Net.send(fd, encode_ws_server_frame(WS_OP_CLOSE, [0x03, 0xEA]))
+                            return
+                        }
+                    }
+                    let .Some(frame) = frame_opt else { break }
+                    if frame.opcode == WS_OP_CLOSE {
+                        let _ = try std.sys.Net.send(fd, encode_ws_server_frame(WS_OP_CLOSE, []))
+                        return
+                    } else if frame.opcode == WS_OP_PING {
+                        std.sys.Net.send(fd, encode_ws_server_frame(WS_OP_PONG, frame.payload))?
+                    } else if frame.opcode == WS_OP_TEXT {
+                        let txt = std.text.from_utf8_lossy(frame.payload)
+                        if txt == "ping" {
+                            std.sys.Net.send(fd, encode_ws_server_frame(WS_OP_TEXT, std.bytes.of_str("pong")))?
+                        }
+                    } else if frame.opcode == WS_OP_BINARY {
+                        let t_us = std.sys.Clock.now() / 1000
+                        hub.on_message(t_us, conn_id, frame.payload) catch {
+                            HubCloseReason.Malformed => {
+                                let _ = try std.sys.Net.send(fd, encode_ws_server_frame(WS_OP_CLOSE, [0x03, 0xEA]))
+                                return
+                            }
+                            HubCloseReason.TooMany => {
+                                let _ = try std.sys.Net.send(fd, encode_ws_server_frame(WS_OP_CLOSE, [0x03, 0xF0]))
+                                return
+                            }
+                        }
+                        for out in hub.drain_outbox(conn_id) {
+                            std.sys.Net.send(fd, encode_ws_server_frame(WS_OP_BINARY, out))?
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Run the live glide-meet TCP server loop on the first configured listen address.
+pub fn run_meet_server(config: MeetConfig) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let bind_addr = config.listen[0]
+    let listener = std.sys.Net.listen(bind_addr, std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        v6_only: .None,
+        backlog: 128,
+    })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    std.sys.Stdio.write_out(std.bytes.of_str("glide-meet listening on ${bind_addr.ip().text()}:$port\n"))?
+    let hub = Hub.new(std.sys.Clock.now() / 1000, config.limits, config.relay, config.stun_servers(), config.keys.len())
+    loop {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try handle_meet_tcp_client(fd, bind_addr.ip(), config, mut hub)
+        let c = hub.counts()
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("hub stats: conns=${c.connections} calls=${c.calls} rings=${c.rings}\n"))
+    }
+}
+
+/// Run the live UDP STUN Binding responder on the first configured `stun_listen` address.
+pub fn run_stun_server(config: MeetConfig) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let bind_addr = if config.stun_listen.is_empty() {
+        std.sys.SocketAddr.localhost(3478)
+    } else {
+        config.stun_listen[0]
+    }
+    let family = if bind_addr.ip() is .V4(_) { std.sys.IpFamily.V4 } else { std.sys.IpFamily.V6 }
+    let sock = std.sys.Net.socket(family, std.sys.SockKind.Datagram)?
+    defer std.sys.Net.close_quiet(move sock)
+    std.sys.Net.bind(sock, bind_addr)?
+    let port = std.sys.Net.local_port(sock)?
+    std.sys.Stdio.write_out(std.bytes.of_str("glide-meet STUN listening on ${bind_addr.ip().text()}:$port\n"))?
+    let limiter = StunLimiter.new(std.sys.Clock.now() / 1000)
+    loop {
+        let _ = serve_stun_once(sock, mut limiter)?
+    }
+}

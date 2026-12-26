@@ -1,0 +1,79 @@
+namespace glide.meet
+
+pub const STUN_COOKIE: u32 = 0x2112_A442
+pub const STUN_BINDING_REQUEST: u16 = 0x0001
+pub const STUN_BINDING_RESPONSE: u16 = 0x0101
+pub const STUN_ATTR_XOR_MAPPED: u16 = 0x0020
+
+/// Answer an RFC 8489 STUN Binding request with XOR-MAPPED-ADDRESS.
+/// Enforces anti-amplification: never returns a response longer than the question!
+pub fn stun_answer(question: [u8], from: std.sys.SocketAddr) -> Option<Vec<u8>> {
+    if question.len() < 20 || question.len() > 548 {
+        return .None
+    }
+    let r = std.bytes.Reader.new(question[0..8])
+    let .Some(msg_type) = r.u16_be() else { return .None }
+    let .Some(msg_len) = r.u16_be() else { return .None }
+    let .Some(cookie) = r.u32_be() else { return .None }
+    if msg_type != STUN_BINDING_REQUEST
+        || msg_len.to_u64() + 20 != question.len()
+        || cookie != STUN_COOKIE
+    {
+        return .None
+    }
+
+    let tx_and_cookie = question[4..20]
+    let xport: u16 = from.port() ^ ((STUN_COOKIE >> 16).to_u16())
+
+    // Canonicalize IPv4-mapped IPv6 to IPv4 (RFC 5769 / meet/src/stun.rs).
+    let canon_ip = match from.ip() {
+        .V4(v4) => std.sys.IpAddr.V4(v4)
+        .V6(v6) => {
+            let o = v6.octets()
+            let v4m = o[0] == 0 && o[1] == 0 && o[2] == 0 && o[3] == 0
+                && o[4] == 0 && o[5] == 0 && o[6] == 0 && o[7] == 0
+                && o[8] == 0 && o[9] == 0 && o[10] == 0xFF && o[11] == 0xFF
+            if v4m {
+                std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([o[12], o[13], o[14], o[15]]))
+            } else {
+                std.sys.IpAddr.V6(v6)
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(44)
+    match canon_ip {
+        .V4(v4) => {
+            let oct = v4.octets()
+            out.push_u16_be(STUN_BINDING_RESPONSE)
+            out.push_u16_be(12)
+            out.push_bytes(tx_and_cookie)
+            out.push_u16_be(STUN_ATTR_XOR_MAPPED)
+            out.push_u16_be(8)
+            out.push_byte(0)
+            out.push_byte(1)
+            out.push_u16_be(xport)
+            for i in 0..4 {
+                out.push_byte(oct[i] ^ tx_and_cookie[i])
+            }
+        }
+        .V6(v6) => {
+            let oct = v6.octets()
+            out.push_u16_be(STUN_BINDING_RESPONSE)
+            out.push_u16_be(24)
+            out.push_bytes(tx_and_cookie)
+            out.push_u16_be(STUN_ATTR_XOR_MAPPED)
+            out.push_u16_be(20)
+            out.push_byte(0)
+            out.push_byte(2)
+            out.push_u16_be(xport)
+            for i in 0..16 {
+                out.push_byte(oct[i] ^ tx_and_cookie[i])
+            }
+        }
+    }
+    if out.len() > question.len() {
+        return .None
+    }
+    .Some(out.into_vec())
+}

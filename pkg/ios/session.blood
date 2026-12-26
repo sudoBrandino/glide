@@ -1,0 +1,93 @@
+namespace glide.ios
+
+@derive(Copy, Eq, Show)
+pub enum TouchMode {
+    Trackpad
+    DirectTouch
+}
+
+@derive(Copy, Eq, Show)
+pub struct SurfaceLayout {
+    pub draw_x: f32
+    pub draw_y: f32
+    pub draw_w: f32
+    pub draw_h: f32
+}
+
+/// Compute aspect-preserving letterboxed video surface rectangle on an iPhone/iPad screen.
+pub fn fit_surface(screen_w: f32, screen_h: f32, video_w: u16, video_h: u16) -> SurfaceLayout {
+    if screen_w <= 0.0 || screen_h <= 0.0 || video_w == 0 || video_h == 0 {
+        return SurfaceLayout { draw_x: 0.0, draw_y: 0.0, draw_w: 0.0, draw_h: 0.0 }
+    }
+    let vw = video_w.to_f32()
+    let vh = video_h.to_f32()
+    let scale = std.f32.min(screen_w / vw, screen_h / vh)
+    let dw = vw * scale
+    let dh = vh * scale
+    SurfaceLayout {
+        draw_x: (screen_w - dw) * 0.5,
+        draw_y: (screen_h - dh) * 0.5,
+        draw_w: dw,
+        draw_h: dh,
+    }
+}
+
+/// Map a screen pixel coordinate inside SurfaceLayout to normalized 0..1 host display coordinates (PROTOCOL.md §3).
+pub fn screen_to_normalized(layout: SurfaceLayout, px: f32, py: f32) -> (f32, f32) {
+    if layout.draw_w <= 0.0 || layout.draw_h <= 0.0 {
+        return (0.0, 0.0)
+    }
+    let nx = std.f32.clamp((px - layout.draw_x + 0.5) / layout.draw_w, 0.0, 1.0)
+    let ny = std.f32.clamp((py - layout.draw_y + 0.5) / layout.draw_h, 0.0, 1.0)
+    (nx, ny)
+}
+
+/// iOS viewer session state (surface, touch mode, virtual key row, overlay visibility).
+pub struct IosSessionState {
+    pub connected: bool
+    pub host_name: str
+    pub video_w: u16
+    pub video_h: u16
+    pub touch_mode: TouchMode
+    pub overlay_visible: bool
+    pub key_row_visible: bool
+    pub pointer_x: f32
+    pub pointer_y: f32
+    pub pending_outgoing: Vec<Vec<u8>>
+}
+
+pub fn IosSessionState.new() -> IosSessionState {
+    IosSessionState {
+        connected: false,
+        host_name: "",
+        video_w: 1920,
+        video_h: 1080,
+        touch_mode: .Trackpad,
+        overlay_visible: true,
+        key_row_visible: false,
+        pointer_x: 0.5,
+        pointer_y: 0.5,
+        pending_outgoing: [],
+    }
+}
+
+/// Convert a relative trackpad drag into a clamped MouseMove wire message.
+pub fn IosSessionState.trackpad_drag(mut s: IosSessionState, dx: f32, dy: f32) {
+    s.pointer_x = std.f32.clamp(s.pointer_x + dx, 0.0, 1.0)
+    s.pointer_y = std.f32.clamp(s.pointer_y + dy, 0.0, 1.0)
+    s.pending_outgoing.push(glide.core.encode_client_msg(.MouseMove { x: s.pointer_x, y: s.pointer_y }))
+}
+
+/// Emit validated KeyExtra TypedText chunks from the iOS soft keyboard (PROTOCOL.md §3.6).
+pub fn IosSessionState.send_soft_keyboard_text(mut s: IosSessionState, text: str) -> bool {
+    if !glide.core.validate_typed_text(text) {
+        return false
+    }
+    s.pending_outgoing.push(glide.core.encode_client_msg(.TypedText { text: text.clone() }))
+    true
+}
+
+/// Drain encoded ClientMsg payloads ready to seal onto the RecordChannel.
+pub fn IosSessionState.drain_outgoing(mut s: IosSessionState) -> Vec<Vec<u8>> {
+    std.mem.replace(mut s.pending_outgoing, [])
+}

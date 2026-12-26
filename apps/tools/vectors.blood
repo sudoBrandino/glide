@@ -1,0 +1,306 @@
+namespace glide.tools
+
+@derive(Eq, Show)
+pub struct VectorReport {
+    pub noise_vectors: u64
+    pub transcript_sessions: u64
+    pub file_paths_checked: u64
+    pub file_suffixes_checked: u64
+    pub display_viewsizes_checked: u64
+    pub away_links_checked: u64
+}
+
+@derive(Eq, Show)
+pub struct VectorError {
+    pub detail: str
+}
+
+priv fn hex32_v(s: str) -> [u8; 32] fails { VectorError } {
+    let raw = std.enc.hex_decode_vec(s) catch { _ => fail VectorError { detail: "bad hex32" } }
+    glide.core.copy_32(raw) catch { _ => fail VectorError { detail: "wrong len for hex32" } }
+}
+
+priv fn hex_vec_v(s: str) -> Vec<u8> fails { VectorError } {
+    std.enc.hex_decode_vec(s) catch { _ => fail VectorError { detail: "bad hex" } }
+}
+
+priv fn j_str(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(sub) {
+        return sub.as_str()
+    }
+    .None
+}
+
+priv fn j_u64(v: std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(sub) {
+        return sub.as_u64()
+    }
+    .None
+}
+
+priv fn j_bool(v: std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(sub) {
+        return sub.as_bool()
+    }
+    .None
+}
+
+/// Replay all upstream Noise_XX_25519_ChaChaPoly_SHA256 vectors in docs/noise-vectors.json.
+pub fn verify_noise_vectors_file(path: str) -> u64 needs { std.sys.Fs, std.sys.Random } fails { VectorError } {
+    let raw = std.sys.Fs.read_text(path) catch { _ => fail VectorError { detail: "cannot read $path" } }
+    let root = std.json.Value.parse(raw) catch { _ => fail VectorError { detail: "invalid JSON in $path" } }
+    let .Some(vs) = root.get_view("vectors") else { fail VectorError { detail: "missing vectors array" } }
+    let count: u64 = 0
+    let len = vs.len()
+    for vi in 0..len {
+        let .Some(v) = vs.at_view(vi) else { continue }
+        let prologue = hex_vec_v(j_str(v, "init_prologue") ?? "")?
+        let init_s = hex32_v(j_str(v, "init_static") ?? "")?
+        let init_e = hex32_v(j_str(v, "init_ephemeral") ?? "")?
+        let resp_s = hex32_v(j_str(v, "resp_static") ?? "")?
+        let resp_e = hex32_v(j_str(v, "resp_ephemeral") ?? "")?
+        let ini = glide.core.HandshakeXX.new(true, init_s, prologue, .Some(init_e))
+        let res = glide.core.HandshakeXX.new(false, resp_s, prologue, .Some(resp_e))
+
+        let send_i = glide.core.CipherState.empty()
+        let recv_i = glide.core.CipherState.empty()
+        let send_r = glide.core.CipherState.empty()
+        let recv_r = glide.core.CipherState.empty()
+        let empty_ad: [u8; 0] = []
+
+        let .Some(msgs) = v.get_view("messages") else { fail VectorError { detail: "missing messages" } }
+        for mi in 0..msgs.len() {
+            let .Some(m) = msgs.at_view(mi) else { continue }
+            let pt = hex_vec_v(j_str(m, "payload") ?? "")?
+            let ct = hex_vec_v(j_str(m, "ciphertext") ?? "")?
+            let init_sends = (mi % 2) == 0
+            if mi < 3 {
+                let got_ct = if init_sends {
+                    ini.write_message(pt) catch { _ => fail VectorError { detail: "ini write failed" } }
+                } else {
+                    res.write_message(pt) catch { _ => fail VectorError { detail: "res write failed" } }
+                }
+                if got_ct != ct { fail VectorError { detail: "noise handshake ciphertext mismatch at vec $vi msg $mi" } }
+                let got_pt = if init_sends {
+                    res.read_message(got_ct) catch { _ => fail VectorError { detail: "res read failed" } }
+                } else {
+                    ini.read_message(got_ct) catch { _ => fail VectorError { detail: "ini read failed" } }
+                }
+                if got_pt != pt { fail VectorError { detail: "noise handshake plaintext mismatch" } }
+                if mi == 2 {
+                    if ini.handshake_hash() != res.handshake_hash() {
+                        fail VectorError { detail: "handshake hash mismatch between peers" }
+                    }
+                    if j_str(v, "handshake_hash") is .Some(want_h) {
+                        if std.enc.hex_32(ini.handshake_hash()) != want_h {
+                            fail VectorError { detail: "handshake hash mismatch against vector $vi" }
+                        }
+                    }
+                    let (si, ri) = ini.split() catch { _ => fail VectorError { detail: "ini split failed" } }
+                    let (sr, rr) = res.split() catch { _ => fail VectorError { detail: "res split failed" } }
+                    send_i = si
+                    recv_i = ri
+                    send_r = sr
+                    recv_r = rr
+                }
+            } else {
+                let got_ct = if init_sends {
+                    send_i.encrypt_with_ad(empty_ad, pt) catch { _ => fail VectorError { detail: "send_i enc failed" } }
+                } else {
+                    send_r.encrypt_with_ad(empty_ad, pt) catch { _ => fail VectorError { detail: "send_r enc failed" } }
+                }
+                if got_ct != ct { fail VectorError { detail: "transport ciphertext mismatch at vec $vi msg $mi" } }
+                let got_pt = if init_sends {
+                    recv_r.decrypt_with_ad(empty_ad, got_ct) catch { _ => fail VectorError { detail: "recv_r dec failed" } }
+                } else {
+                    recv_i.decrypt_with_ad(empty_ad, got_ct) catch { _ => fail VectorError { detail: "recv_i dec failed" } }
+                }
+                if got_pt != pt { fail VectorError { detail: "transport plaintext mismatch" } }
+            }
+        }
+        count += 1
+    }
+    count
+}
+
+/// Replay every Glide v2 handshake + record transcript in docs/test-vectors*.json.
+pub fn verify_transcript_file(path: str) -> u64 needs { std.sys.Fs, std.sys.Random } fails { VectorError } {
+    let raw = std.sys.Fs.read_text(path) catch { _ => fail VectorError { detail: "cannot read $path" } }
+    let root = std.json.Value.parse(raw) catch { _ => fail VectorError { detail: "invalid JSON in $path" } }
+    let v_s = hex32_v(j_str(root, "viewer_static") ?? "")?
+    let h_s = hex32_v(j_str(root, "host_static") ?? "")?
+    let v_pub = std.crypto.x25519_public(v_s)
+    let h_pub = std.crypto.x25519_public(h_s)
+    if glide.core.key_fingerprint(v_pub) != (j_str(root, "viewer_fingerprint") ?? "") {
+        fail VectorError { detail: "viewer fingerprint mismatch in $path" }
+    }
+    if glide.core.key_fingerprint(h_pub) != (j_str(root, "host_fingerprint") ?? "") {
+        fail VectorError { detail: "host fingerprint mismatch in $path" }
+    }
+    let .Some(sessions) = root.get_view("sessions") else { fail VectorError { detail: "missing sessions" } }
+    let count: u64 = 0
+    for si in 0..sessions.len() {
+        let .Some(s) = sessions.at_view(si) else { continue }
+        let v_e = hex32_v(j_str(s, "viewer_ephemeral") ?? "")?
+        let h_e = hex32_v(j_str(s, "host_ephemeral") ?? "")?
+        let c_pre = hex_vec_v(j_str(s, "client_preamble") ?? "")?
+        let m2_pl = hex_vec_v(j_str(s, "msg2_payload") ?? "")?
+        let m3_pl = hex_vec_v(j_str(s, "msg3_payload") ?? "")?
+
+        let v_hs = glide.core.HandshakeXX.new(true, v_s, c_pre, .Some(v_e))
+        let h_hs = glide.core.HandshakeXX.new(false, h_s, c_pre, .Some(h_e))
+        let empty: [u8; 0] = []
+        let m1 = v_hs.write_message(empty) catch { _ => fail VectorError { detail: "m1 write" } }
+        if std.enc.hex_str(m1) != (j_str(s, "msg1") ?? "") { fail VectorError { detail: "msg1 mismatch" } }
+        let _ = h_hs.read_message(m1) catch { _ => fail VectorError { detail: "m1 read" } }
+        let m2 = h_hs.write_message(m2_pl) catch { _ => fail VectorError { detail: "m2 write" } }
+        if std.enc.hex_str(m2) != (j_str(s, "msg2") ?? "") { fail VectorError { detail: "msg2 mismatch" } }
+        let _ = v_hs.read_message(m2) catch { _ => fail VectorError { detail: "m2 read" } }
+        let m3 = v_hs.write_message(m3_pl) catch { _ => fail VectorError { detail: "m3 write" } }
+        if std.enc.hex_str(m3) != (j_str(s, "msg3") ?? "") { fail VectorError { detail: "msg3 mismatch" } }
+        let _ = h_hs.read_message(m3) catch { _ => fail VectorError { detail: "m3 read" } }
+        if std.enc.hex_32(v_hs.handshake_hash()) != (j_str(s, "handshake_hash") ?? "") {
+            fail VectorError { detail: "handshake_hash mismatch" }
+        }
+        if j_str(s, "sas") is .Some(want_sas) {
+            let n_v = hex32_v(j_str(s, "viewer_nonce") ?? "")?
+            let n_h = hex32_v(j_str(s, "host_nonce") ?? "")?
+            if glide.core.compute_sas(v_hs.handshake_hash(), n_v, n_h) != want_sas {
+                fail VectorError { detail: "SAS mismatch" }
+            }
+        }
+        let (vs, vr) = v_hs.split() catch { _ => fail VectorError { detail: "v split" } }
+        let (hs_s, hs_r) = h_hs.split() catch { _ => fail VectorError { detail: "h split" } }
+        let v_ch = glide.core.RecordChannel.new(move vs, move vr)
+        let h_ch = glide.core.RecordChannel.new(move hs_s, move hs_r)
+        let .Some(recs) = s.get_view("records") else { fail VectorError { detail: "missing records" } }
+        for ri in 0..recs.len() {
+            let .Some(r) = recs.at_view(ri) else { continue }
+            let dir = j_str(r, "dir") ?? ""
+            let pt = hex_vec_v(j_str(r, "plaintext") ?? "")?
+            let want_rec = j_str(r, "record") ?? ""
+            if dir == "c2s" {
+                let sealed = v_ch.seal_record(pt) catch { _ => fail VectorError { detail: "c2s seal" } }
+                if std.enc.hex_str(sealed) != want_rec { fail VectorError { detail: "c2s record mismatch" } }
+                let opened = h_ch.open_record(sealed) catch { _ => fail VectorError { detail: "c2s open" } }
+                if opened != pt { fail VectorError { detail: "c2s plaintext mismatch" } }
+            } else {
+                let sealed = h_ch.seal_record(pt) catch { _ => fail VectorError { detail: "s2c seal" } }
+                if std.enc.hex_str(sealed) != want_rec { fail VectorError { detail: "s2c record mismatch" } }
+                let opened = v_ch.open_record(sealed) catch { _ => fail VectorError { detail: "s2c open" } }
+                if opened != pt { fail VectorError { detail: "s2c plaintext mismatch" } }
+            }
+        }
+        count += 1
+    }
+    count
+}
+
+/// Verify ALL path sanitization and collision-suffix vectors in docs/file-transfer-vectors.json.
+pub fn verify_file_vectors_file(path: str) -> (u64, u64) needs { std.sys.Fs } fails { VectorError } {
+    let raw = std.sys.Fs.read_text(path) catch { _ => fail VectorError { detail: "cannot read $path" } }
+    let root = std.json.Value.parse(raw) catch { _ => fail VectorError { detail: "invalid JSON in $path" } }
+    let .Some(paths) = root.get_view("paths") else { fail VectorError { detail: "missing paths" } }
+    let p_count: u64 = 0
+    for i in 0..paths.len() {
+        let .Some(row) = paths.at_view(i) else { continue }
+        let inp = j_str(row, "in") ?? ""
+        let got = glide.core.sanitize_path(inp)
+        let .Some(want_v) = row.get_view("out") else { fail VectorError { detail: "missing out" } }
+        if want_v.is_null() {
+            if got.is_some() { fail VectorError { detail: "expected refuse for path case $i" } }
+        } else {
+            let .Some(parts) = got else { fail VectorError { detail: "expected accept for path case $i" } }
+            if parts.len() != want_v.len() { fail VectorError { detail: "component count mismatch at path case $i" } }
+            for j in 0..parts.len() {
+                let .Some(w_item) = want_v.at_view(j) else { fail VectorError { detail: "missing item" } }
+                if parts[j] != (w_item.as_str() ?? "") {
+                    fail VectorError { detail: "sanitized mismatch at path case $i comp $j" }
+                }
+            }
+        }
+        p_count += 1
+    }
+    let .Some(sufs) = root.get_view("suffix") else { fail VectorError { detail: "missing suffix" } }
+    let s_count: u64 = 0
+    for i in 0..sufs.len() {
+        let .Some(row) = sufs.at_view(i) else { continue }
+        let name = j_str(row, "name") ?? ""
+        let n = (j_u64(row, "n") ?? 1).to_u32()
+        let is_dir = j_bool(row, "dir") ?? false
+        let want = j_str(row, "out") ?? ""
+        if glide.core.collision_suffix(name, n, is_dir) != want {
+            fail VectorError { detail: "suffix mismatch at case $i" }
+        }
+        s_count += 1
+    }
+    (p_count, s_count)
+}
+
+/// Verify ViewSize valid and malformed vectors in docs/display-vectors.json.
+pub fn verify_display_vectors_file(path: str) -> u64 needs { std.sys.Fs } fails { VectorError } {
+    let raw = std.sys.Fs.read_text(path) catch { _ => fail VectorError { detail: "cannot read $path" } }
+    let root = std.json.Value.parse(raw) catch { _ => fail VectorError { detail: "invalid JSON in $path" } }
+    let checked: u64 = 0
+    if root.get_view("view_sizes") is .Some(vs) {
+        for i in 0..vs.len() {
+            let .Some(row) = vs.at_view(i) else { continue }
+            let wire = hex_vec_v(j_str(row, "hex") ?? "")?
+            let msg = glide.core.decode_client_msg(wire) catch { _ => fail VectorError { detail: "failed ViewSize decode $i" } }
+            if !(msg is .ViewSize { .. }) { fail VectorError { detail: "expected ViewSize" } }
+            checked += 1
+        }
+    }
+    if root.get_view("view_sizes_malformed") is .Some(bad) {
+        for i in 0..bad.len() {
+            let .Some(item) = bad.at_view(i) else { continue }
+            let wire = hex_vec_v(item.as_str() ?? "")?
+            let res = try glide.core.decode_client_msg(wire)
+            if res.is_ok() { fail VectorError { detail: "malformed ViewSize $i unexpectedly parsed" } }
+            checked += 1
+        }
+    }
+    checked
+}
+
+/// Verify Away link vectors in docs/away-vectors.json.
+pub fn verify_away_links_file(path: str) -> u64 needs { std.sys.Fs } fails { VectorError } {
+    let raw = std.sys.Fs.read_text(path) catch { _ => fail VectorError { detail: "cannot read $path" } }
+    let root = std.json.Value.parse(raw) catch { _ => fail VectorError { detail: "invalid JSON in $path" } }
+    let .Some(links) = root.get_view("links") else { fail VectorError { detail: "missing links" } }
+    let checked: u64 = 0
+    for i in 0..links.len() {
+        let .Some(row) = links.at_view(i) else { continue }
+        let text = j_str(row, "text") ?? ""
+        let .Some(want) = row.get_view("is") else { continue }
+        let parsed = try glide.core.parse_away_link(text)
+        if want.is_null() {
+            if parsed.is_ok() { fail VectorError { detail: "expected AwayLink refusal for case $i" } }
+        } else {
+            let .Ok(got) = parsed else { fail VectorError { detail: "expected AwayLink accept for case $i" } }
+            if got.origin != (j_str(want, "origin") ?? "") || got.key != (j_str(want, "key") ?? "") {
+                fail VectorError { detail: "AwayLink field mismatch at case $i" }
+            }
+        }
+        checked += 1
+    }
+    checked
+}
+
+/// Run the full vector verification suite against a Glide `docs/` folder.
+pub fn verify_all_vectors(docs_dir: str) -> VectorReport needs { std.sys.Fs, std.sys.Random } fails { VectorError } {
+    let n_noise = verify_noise_vectors_file(std.path.join(docs_dir, "noise-vectors.json"))?
+    let t1 = verify_transcript_file(std.path.join(docs_dir, "test-vectors.json"))?
+    let t2 = verify_transcript_file(std.path.join(docs_dir, "test-vectors-rust.json"))?
+    let (fp, fs) = verify_file_vectors_file(std.path.join(docs_dir, "file-transfer-vectors.json"))?
+    let dv = verify_display_vectors_file(std.path.join(docs_dir, "display-vectors.json"))?
+    let al = verify_away_links_file(std.path.join(docs_dir, "away-vectors.json"))?
+    VectorReport {
+        noise_vectors: n_noise,
+        transcript_sessions: t1 + t2,
+        file_paths_checked: fp,
+        file_suffixes_checked: fs,
+        display_viewsizes_checked: dv,
+        away_links_checked: al,
+    }
+}

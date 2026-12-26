@@ -1,0 +1,6 @@
+Package {
+    name: "glide.core"
+    version: "1.0.0"
+    caps: []
+    test_caps: [.Fs, .Clock, .Random, .Env]
+}

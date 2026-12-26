@@ -1,0 +1,296 @@
+namespace glide.udp
+
+pub const UDP_VERSION: u8 = 1
+pub const UDP_MARKER: u8 = 0xC1
+pub const UDP_HEADER_LEN: u64 = 13
+pub const UDP_TAG_LEN: u64 = 16
+pub const UDP_FRAG_HEADER_LEN: u64 = 20
+pub const UDP_DEFAULT_MAX_DATAGRAM: u16 = 1200
+pub const UDP_MIN_MAX_DATAGRAM: u16 = 576
+pub const UDP_MAX_MAX_DATAGRAM: u16 = 1452
+pub const UDP_REPLAY_WINDOW: u64 = 4096
+pub const UDP_MAX_NACK_RANGES: u64 = 64
+pub const UDP_WHOLE_MESSAGE: u16 = 65535
+pub const UDP_NO_RESYNC: u32 = 0xFFFF_FFFF
+
+pub const UDP_TYPE_FRAGMENT: u8 = 0x01
+pub const UDP_TYPE_PROBE: u8 = 0x02
+pub const UDP_TYPE_PROBE_ACK: u8 = 0x03
+pub const UDP_TYPE_FEEDBACK: u8 = 0x04
+
+pub const FRAG_FLAG_RESYNC: u8 = 1 << 1
+pub const FRAG_FLAG_RETX: u8 = 1 << 2
+pub const FRAG_FLAG_INDEPENDENT: u8 = 1 << 3
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    BadDatagram
+    CryptoFailed
+    Replay
+    BadPayload
+}
+
+/// Check whether a UdpOffer from the host is acceptable per PROTOCOL.md §9.1.
+pub fn is_offer_acceptable(
+    version: u8,
+    port: u16,
+    conn_id: u32,
+    max_datagram: u16,
+    key_h2c: [u8; 32],
+    key_c2h: [u8; 32],
+) -> bool {
+    version == UDP_VERSION
+        && port != 0
+        && conn_id != 0
+        && max_datagram >= UDP_MIN_MAX_DATAGRAM
+        && max_datagram <= UDP_MAX_MAX_DATAGRAM
+        && !glide.core.is_all_zero_32(key_h2c)
+        && !glide.core.is_all_zero_32(key_c2h)
+}
+
+/// Fragment payload capacity for a given max_datagram (1151 bytes at 1200).
+pub fn frag_payload_size(max_datagram: u16) -> u64 {
+    max_datagram.to_u64() - UDP_HEADER_LEN - UDP_TAG_LEN - UDP_FRAG_HEADER_LEN
+}
+
+/// 4096-packet sliding replay window (PROTOCOL.md §9.2).
+pub struct ReplayWindow {
+    pub initialized: bool
+    pub highest: u64
+    pub bits: [u64; 64]
+}
+
+pub fn ReplayWindow.new() -> ReplayWindow {
+    ReplayWindow { initialized: false, highest: 0, bits: [0; 64] }
+}
+
+/// Check whether seq is fresh without mutating state (call accept() only after AEAD verifies!).
+pub fn ReplayWindow.check(w: ReplayWindow, seq: u64) -> bool {
+    if !w.initialized {
+        return true
+    }
+    if seq > w.highest {
+        return true
+    }
+    let delta = w.highest - seq
+    if delta >= UDP_REPLAY_WINDOW {
+        return false
+    }
+    let word = (seq / 64) % 64
+    let bit = seq % 64
+    ((w.bits[word] >> bit) & 1) == 0
+}
+
+/// Record an authenticated seq in the replay window.
+pub fn ReplayWindow.accept(mut w: ReplayWindow, seq: u64) {
+    if !w.initialized {
+        w.initialized = true
+        w.highest = seq
+        let word = (seq / 64) % 64
+        w.bits[word] = 1u64 << (seq % 64)
+        return
+    }
+    if seq > w.highest {
+        let shift = seq - w.highest
+        if shift >= UDP_REPLAY_WINDOW {
+            for i in 0..64 { w.bits[i] = 0 }
+        } else {
+            let s = w.highest + 1
+            while s <= seq {
+                let word = (s / 64) % 64
+                let bit = s % 64
+                w.bits[word] = w.bits[word] & (std.u64.MAX ^ (1u64 << bit))
+                s += 1
+            }
+        }
+        w.highest = seq
+    }
+    let word = (seq / 64) % 64
+    w.bits[word] = w.bits[word] | (1u64 << (seq % 64))
+}
+
+@derive(Copy, Eq, Show)
+pub struct NackRange {
+    pub msg_seq: u32
+    pub first_frag: u16
+    pub count: u16
+}
+
+@derive(Eq, Show)
+pub enum UdpPayload {
+    Fragment {
+        flags: u8
+        epoch: u16
+        msg_seq: u32
+        msg_len: u32
+        frag_index: u16
+        frag_count: u16
+        sent_us: u32
+        data: Vec<u8>
+    }
+    Probe { probe_id: u64, sent_us: u64 }
+    ProbeAck { probe_id: u64, sent_us: u64 }
+    Feedback {
+        epoch: u16
+        next_seq: u32
+        highest_rx: u64
+        rx_packets: u32
+        rx_bytes: u32
+        queue_delay_us: u32
+        resync_after: u32
+        nacks: Vec<NackRange>
+    }
+}
+
+pub fn encode_udp_payload(p: UdpPayload) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    match p {
+        .Fragment { flags, epoch, msg_seq, msg_len, frag_index, frag_count, sent_us, data } => {
+            out.push_byte(UDP_TYPE_FRAGMENT)
+            out.push_byte(flags)
+            out.push_u16_le(epoch)
+            out.push_u32_le(msg_seq)
+            out.push_u32_le(msg_len)
+            out.push_u16_le(frag_index)
+            out.push_u16_le(frag_count)
+            out.push_u32_le(sent_us)
+            out.push_bytes(data)
+        }
+        .Probe { probe_id, sent_us } => {
+            out.push_byte(UDP_TYPE_PROBE)
+            out.push_u64_le(probe_id)
+            out.push_u64_le(sent_us)
+        }
+        .ProbeAck { probe_id, sent_us } => {
+            out.push_byte(UDP_TYPE_PROBE_ACK)
+            out.push_u64_le(probe_id)
+            out.push_u64_le(sent_us)
+        }
+        .Feedback { epoch, next_seq, highest_rx, rx_packets, rx_bytes, queue_delay_us, resync_after, nacks } => {
+            out.push_byte(UDP_TYPE_FEEDBACK)
+            out.push_u16_le(epoch)
+            out.push_u32_le(next_seq)
+            out.push_u64_le(highest_rx)
+            out.push_u32_le(rx_packets)
+            out.push_u32_le(rx_bytes)
+            out.push_u32_le(queue_delay_us)
+            out.push_u32_le(resync_after)
+            let n = std.num.min(nacks.len(), UDP_MAX_NACK_RANGES)
+            out.push_byte(n.to_u8())
+            for i in 0..n {
+                out.push_u32_le(nacks[i].msg_seq)
+                out.push_u16_le(nacks[i].first_frag)
+                out.push_u16_le(nacks[i].count)
+            }
+        }
+    }
+    out.into_vec()
+}
+
+pub fn decode_udp_payload(raw: [u8]) -> UdpPayload fails { Error } {
+    if raw.is_empty() {
+        fail .BadPayload
+    }
+    let r = std.bytes.Reader.new(raw)
+    let .Some(tag) = r.u8() else { fail .BadPayload }
+    match tag {
+        0x01 => {
+            if raw.len() < UDP_FRAG_HEADER_LEN { fail .BadPayload }
+            let .Some(flags) = r.u8() else { fail .BadPayload }
+            if (flags & 1) != 0 { fail .BadPayload }
+            let .Some(epoch) = r.u16_le() else { fail .BadPayload }
+            let .Some(msg_seq) = r.u32_le() else { fail .BadPayload }
+            let .Some(msg_len) = r.u32_le() else { fail .BadPayload }
+            let .Some(frag_index) = r.u16_le() else { fail .BadPayload }
+            let .Some(frag_count) = r.u16_le() else { fail .BadPayload }
+            let .Some(sent_us) = r.u32_le() else { fail .BadPayload }
+            if msg_len == 0 || msg_len > 33_554_432 || frag_count == 0 || frag_index >= frag_count {
+                fail .BadPayload
+            }
+            let rem = r.remaining()
+            let .Some(slice) = r.take(rem) else { fail .BadPayload }
+            let buf = std.bytes.Bytes.with_capacity(rem)
+            buf.push_bytes(slice)
+            .Fragment { flags, epoch, msg_seq, msg_len, frag_index, frag_count, sent_us, data: buf.into_vec() }
+        }
+        0x02 => {
+            if r.remaining() != 16 { fail .BadPayload }
+            let .Some(probe_id) = r.u64_le() else { fail .BadPayload }
+            let .Some(sent_us) = r.u64_le() else { fail .BadPayload }
+            .Probe { probe_id, sent_us }
+        }
+        0x03 => {
+            if r.remaining() != 16 { fail .BadPayload }
+            let .Some(probe_id) = r.u64_le() else { fail .BadPayload }
+            let .Some(sent_us) = r.u64_le() else { fail .BadPayload }
+            .ProbeAck { probe_id, sent_us }
+        }
+        0x04 => {
+            if r.remaining() < 31 { fail .BadPayload }
+            let .Some(epoch) = r.u16_le() else { fail .BadPayload }
+            let .Some(next_seq) = r.u32_le() else { fail .BadPayload }
+            let .Some(highest_rx) = r.u64_le() else { fail .BadPayload }
+            let .Some(rx_packets) = r.u32_le() else { fail .BadPayload }
+            let .Some(rx_bytes) = r.u32_le() else { fail .BadPayload }
+            let .Some(queue_delay_us) = r.u32_le() else { fail .BadPayload }
+            let .Some(resync_after) = r.u32_le() else { fail .BadPayload }
+            let .Some(n) = r.u8() else { fail .BadPayload }
+            if n.to_u64() > UDP_MAX_NACK_RANGES || r.remaining() != n.to_u64() * 8 {
+                fail .BadPayload
+            }
+            let nacks: Vec<NackRange> = []
+            for _i in 0..n.to_u64() {
+                let .Some(msg_seq) = r.u32_le() else { fail .BadPayload }
+                let .Some(first_frag) = r.u16_le() else { fail .BadPayload }
+                let .Some(count) = r.u16_le() else { fail .BadPayload }
+                if count == 0 { fail .BadPayload }
+                nacks.push(NackRange { msg_seq, first_frag, count })
+            }
+            .Feedback { epoch, next_seq, highest_rx, rx_packets, rx_bytes, queue_delay_us, resync_after, nacks }
+        }
+        _ => fail .BadPayload
+    }
+}
+
+/// Seal a §9.2 UDP datagram: 0xC1 || conn_id_le32 || seq_le64 || AEAD(key, nonce(seq), hdr13, payload).
+pub fn seal_datagram(key: [u8; 32], conn_id: u32, seq: u64, payload: [u8]) -> Vec<u8> fails { Error } {
+    let hdr = std.bytes.Bytes.with_capacity(UDP_HEADER_LEN)
+    hdr.push_byte(UDP_MARKER)
+    hdr.push_u32_le(conn_id)
+    hdr.push_u64_le(seq)
+    let nonce = glide.core.noise_nonce(seq)
+    let out = std.bytes.Bytes.with_capacity(UDP_HEADER_LEN + payload.len() + UDP_TAG_LEN)
+    out.push_bytes(hdr)
+    std.crypto.chacha20_poly1305_seal(key, nonce, hdr, payload, mut out) catch {
+        _ => fail .CryptoFailed
+    }
+    out.into_vec()
+}
+
+/// Open and verify a §9.2 UDP datagram against expected conn_id and replay window.
+pub fn open_datagram(
+    key: [u8; 32],
+    expected_conn_id: u32,
+    mut replay: ReplayWindow,
+    datagram: [u8],
+) -> (u64, Vec<u8>) fails { Error } {
+    if datagram.len() < UDP_HEADER_LEN + UDP_TAG_LEN + 1 || datagram[0] != UDP_MARKER {
+        fail .BadDatagram
+    }
+    let r = std.bytes.Reader.new(datagram[1..UDP_HEADER_LEN])
+    let .Some(conn_id) = r.u32_le() else { fail .BadDatagram }
+    let .Some(seq) = r.u64_le() else { fail .BadDatagram }
+    if conn_id != expected_conn_id {
+        fail .BadDatagram
+    }
+    if !replay.check(seq) {
+        fail .Replay
+    }
+    let nonce = glide.core.noise_nonce(seq)
+    let pt = std.bytes.Bytes.with_capacity(datagram.len() - UDP_HEADER_LEN - UDP_TAG_LEN)
+    std.crypto.chacha20_poly1305_open(key, nonce, datagram[0..UDP_HEADER_LEN], datagram[UDP_HEADER_LEN..datagram.len()], mut pt) catch {
+        _ => fail .CryptoFailed
+    }
+    replay.accept(seq)
+    (seq, pt.into_vec())
+}

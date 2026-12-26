@@ -1,0 +1,60 @@
+namespace glide.tools
+
+@derive(Copy, Eq, Show)
+pub struct BenchResult {
+    pub record_ops: u64
+    pub record_elapsed_us: u64
+    pub tilediff_frames: u64
+    pub tilediff_elapsed_us: u64
+    pub udp_frames: u64
+    pub udp_elapsed_us: u64
+}
+
+/// Pure Blood benchmark for record encryption, TileDiff, and UDP fragmentation/reassembly.
+pub fn run_benchmarks(iterations: u64) -> BenchResult needs { std.sys.Clock } {
+    let key: [u8; 32] = [0x5A; 32]
+    let c_send = glide.core.RecordChannel.new(glide.core.CipherState.with_key(key), glide.core.CipherState.with_key(key))
+    let c_recv = glide.core.RecordChannel.new(glide.core.CipherState.with_key(key), glide.core.CipherState.with_key(key))
+    c_send.set_authenticated()
+    c_recv.set_authenticated()
+    let payload = Vec.filled(4096, 0xABu8)
+
+    let t0 = std.sys.Clock.now() / 1000
+    for _i in 0..iterations {
+        if (try c_send.seal_record(payload)).ok() is .Some(rec) {
+            let _ = try c_recv.open_record(rec)
+        }
+    }
+    let t1 = std.sys.Clock.now() / 1000
+
+    let prev = Vec.filled(256 * 128, 0x10u8)
+    let curr = Vec.filled(256 * 128, 0x10u8)
+    curr[100] = 0xFF
+    let t2 = std.sys.Clock.now() / 1000
+    for _i in 0..iterations {
+        let _ = glide.core.tile_diff_luma(prev, curr, 256, 128)
+    }
+    let t3 = std.sys.Clock.now() / 1000
+
+    let sender = glide.udp.UdpVideoSender.new(1, key, key, 1200, 1)
+    let receiver = glide.udp.UdpVideoReceiver.new(1, key, key, 1200, 1)
+    let t4 = std.sys.Clock.now() / 1000
+    for i in 0..iterations {
+        if (try sender.enqueue_frame(i * 1000, i == 0, false, payload)).ok() is .Some(dgrams) {
+            for d in dgrams {
+                let _ = try receiver.on_datagram(i * 1000, d)
+            }
+            let _ = receiver.take_delivered()
+        }
+    }
+    let t5 = std.sys.Clock.now() / 1000
+
+    BenchResult {
+        record_ops: iterations,
+        record_elapsed_us: if t1 >= t0 { t1 - t0 } else { 0 },
+        tilediff_frames: iterations,
+        tilediff_elapsed_us: if t3 >= t2 { t3 - t2 } else { 0 },
+        udp_frames: iterations,
+        udp_elapsed_us: if t5 >= t4 { t5 - t4 } else { 0 },
+    }
+}

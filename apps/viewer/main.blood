@@ -1,0 +1,179 @@
+namespace glide.viewer
+
+priv fn print_viewer_usage() needs { std.sys.Stdio } {
+    let msg = """
+glide (Blood edition) — Unified cross-platform Glide viewer
+
+Usage:
+  glide list [--config config.json]
+  glide pair <host:port> [--config config.json]
+  glide connect <host:port> [--frames N] [--config config.json]
+  glide forget <name|target> [--config config.json]
+  glide demo
+"""
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(msg))
+}
+
+/// Run an in-process end-to-end demo session (host + viewer over live loopback TCP).
+pub fn run_loopback_demo() -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks, VideoDecoder, CanvasPresenter, glide.host.DisplayCapture, glide.host.VideoEncoder, glide.host.InputInjector } fails { ViewerError } {
+    let (host_priv, _host_pub) = glide.core.generate_keypair() catch { _ => fail .Noise }
+    let (viewer_priv, _viewer_pub) = glide.core.generate_keypair() catch { _ => fail .Noise }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        v6_only: .None,
+        backlog: 4,
+    }) catch { _ => fail .Io }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch { _ => fail .Io }
+    let addr = std.sys.SocketAddr.localhost(port)
+    let target = "127.0.0.1:$port"
+
+    let hud_out: str = ""
+    let host_cfg = glide.host.HostConfig.default()
+    host_cfg.host_name = "Blood-Demo-Host"
+
+    let client_res: Result<str, ViewerError> = .Err(.Io)
+    scope {
+        let server_task = fork {
+            let local_cfg = host_cfg.clone()
+            if (try std.sys.Net.accept(listener)).ok() is .Some(fd) {
+                defer std.sys.Net.close_quiet(move fd)
+                let pairing = glide.core.PairingController.new()
+                pairing.open_window(std.sys.Clock.now() / 1000)
+                let accepted = try glide.host.accept_glide_connection(fd, host_priv, mut local_cfg, mut pairing, true)
+                if accepted is .Ok((ch, sess, _sas)) {
+                    let _ = try glide.host.serve_host_session(fd, mut ch, mut sess, 4)
+                }
+            }
+        }
+
+        client_res = try {
+            let vfd = std.sys.Net.connect(addr, .None) catch { _ => fail .Io }
+            defer std.sys.Net.close_quiet(move vfd)
+            let vcfg = ViewerConfig.default()
+            let sess = connect_viewer_session(vfd, target, viewer_priv, mut vcfg, true)?
+            // Drain initial burst of host capability messages + keyframe
+            for _i in 0..20 {
+                let now_us = std.sys.Clock.now() / 1000
+                let hm = recv_host_record(vfd, mut sess.ch)?
+                let is_vf = hm is .VideoFrame { .. }
+                sess.handle_host_msg(now_us, hm)
+                if is_vf { break }
+            }
+            // Send Ping + MouseMove + RequestKeyframe
+            let t_ping = std.sys.Clock.now() / 1000
+            send_client_record(vfd, mut sess.ch, .Ping { client_time_us: t_ping })?
+            let pong = recv_host_record(vfd, mut sess.ch)?
+            sess.handle_host_msg(std.sys.Clock.now() / 1000, pong)
+            send_client_record(vfd, mut sess.ch, .MouseMove { x: 0.5, y: 0.5 })?
+            send_client_record(vfd, mut sess.ch, .RequestKeyframe)?
+            let kf2 = recv_host_record(vfd, mut sess.ch)?
+            sess.handle_host_msg(std.sys.Clock.now() / 1000, kf2)
+            render_session_hud(sess)
+        }
+        std.tasks.Task.join_ok(move server_task)
+    }
+    match move client_res {
+        .Ok(h) => hud_out = h
+        .Err(e) => fail e
+    }
+    hud_out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, VideoDecoder.Software, CanvasPresenter.Headless, glide.host.DisplayCapture.Synthetic, glide.host.VideoEncoder.Software, glide.host.InputInjector.Null } {
+        let args = std.os.args()
+        if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+            print_viewer_usage()
+            return 0
+        }
+        let cmd = args[0]
+        let cfg_path: str = "config.json"
+        for i in 1..args.len() {
+            if args[i] == "--config" && i + 1 < args.len() {
+                cfg_path = args[i + 1].clone()
+            }
+        }
+        if cmd == "demo" {
+            let hud = run_loopback_demo() catch {
+                e => {
+                    std.sys.Stdio.eprintln("demo failed: $e")
+                    return 1
+                }
+            }
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(hud))
+            return 0
+        }
+        let cfg = load_viewer_config(cfg_path) catch {
+            _ => {
+                std.sys.Stdio.eprintln("error: failed to load $cfg_path")
+                return 1
+            }
+        }
+        if cmd == "list" {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(render_computer_list(cfg)))
+            return 0
+        }
+        if cmd == "forget" {
+            if args.len() < 2 {
+                std.sys.Stdio.eprintln("error: forget requires a name or target")
+                return 2
+            }
+            let n = cfg.forget_target(args[1])
+            let _ = try save_viewer_config(cfg_path, cfg)
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("forgot $n saved computer(s)\n"))
+            return 0
+        }
+        if cmd == "pair" || cmd == "connect" {
+            if args.len() < 2 {
+                std.sys.Stdio.eprintln("error: $cmd requires <host:port>")
+                return 2
+            }
+            let target = args[1]
+            let addr = std.sys.SocketAddr.parse(target) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("error: expected ip:port like 127.0.0.1:7420")
+                    return 2
+                }
+            }
+            let (viewer_priv, _pub) = load_or_create_viewer_key("viewer-key") catch {
+                _ => {
+                    std.sys.Stdio.eprintln("error: failed to load viewer-key")
+                    return 1
+                }
+            }
+            let fd = std.sys.Net.connect(addr, .None) catch {
+                _ => {
+                    std.sys.Stdio.eprintln("error: could not connect to $target")
+                    return 1
+                }
+            }
+            defer std.sys.Net.close_quiet(move fd)
+            let sess = connect_viewer_session(fd, target, viewer_priv, mut cfg, cmd == "pair") catch {
+                e => {
+                    std.sys.Stdio.eprintln("session error: $e")
+                    return 1
+                }
+            }
+            let _ = try save_viewer_config(cfg_path, cfg)
+            for _i in 0..20 {
+                let hm = recv_host_record(fd, mut sess.ch) catch {
+                    ViewerError.Disconnected => break
+                    e => {
+                        std.sys.Stdio.eprintln("session stream ended: $e")
+                        break
+                    }
+                }
+                let is_vf = hm is .VideoFrame { .. }
+                sess.handle_host_msg(std.sys.Clock.now() / 1000, hm)
+                if is_vf { break }
+            }
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(render_session_hud(sess)))
+            return 0
+        }
+        std.sys.Stdio.eprintln("unknown command: $cmd")
+        print_viewer_usage()
+        2
+    }
+}

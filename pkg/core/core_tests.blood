@@ -1,0 +1,247 @@
+namespace glide.core
+
+test "HID scancodes, Ctrl-as-Cmd remap, ISO swap, hotkeys, and typed text" {
+    assert scancode_to_hid(0x1E) == .Some(0x04) // A
+    assert scancode_to_hid(0x1D) == .Some(HID_LCTRL)
+    assert scancode_to_hid(0xE05B) == .Some(HID_LGUI)
+    assert scancode_to_hid(0xE02A) == .None // fake shift dropped
+    assert translate_scancode(0x1D, true) == .Some(HID_LGUI)
+    assert translate_scancode(0xE05B, true) == .Some(HID_LCTRL)
+    assert apply_iso_swap(0x35, true) == 0x64
+    assert apply_iso_swap(0x64, true) == 0x35
+    assert apply_iso_swap(0x35, false) == 0x35
+
+    let mods = ModifierState.empty()
+    assert check_hotkey(mods, HID_F11, true) == .Some(.ToggleFullscreen)
+    mods.update(HID_LCTRL, true)
+    mods.update(HID_LALT, true)
+    mods.update(HID_LSHIFT, true)
+    assert check_hotkey(mods, 0x0B, true) == .Some(.ToggleHud)
+    assert check_hotkey(mods, 0x14, true) == .Some(.Disconnect)
+
+    assert validate_typed_text("hello world")
+    assert !validate_typed_text("")
+    assert !validate_typed_text("bad\nline")
+}
+
+test "Annex-B NAL splitter, packer, and H.264 Level 5.2 check" {
+    // HEVC keyframe: VPS (32 -> 0x40), SPS (33 -> 0x42), PPS (34 -> 0x44), IDR (19 -> 0x26)
+    let packed = pack_annexb([[0x40, 0x01], [0x42, 0x01], [0x44, 0x01], [0x26, 0x01, 0xAA]])
+    let nals = split_annexb(packed, CODEC_HEVC)
+    assert nals.len() == 4
+    assert nals[0].nal_type == 32 && nals[1].nal_type == 33 && nals[2].nal_type == 34 && nals[3].nal_type == 19
+    assert is_annexb_keyframe(packed, CODEC_HEVC)
+
+    let delta = pack_annexb([[0x02, 0x01, 0xBB]])
+    assert !is_annexb_keyframe(delta, CODEC_HEVC)
+
+    assert fits_h264_level52(3840, 2160)
+    assert fits_h264_level52(4096, 2304)
+    assert !fits_h264_level52(5120, 2880)
+}
+
+test "Display identity matching satisfies all docs/display-vectors.json cases" {
+    let list: Vec<DisplayEntry> = [
+        DisplayEntry { id: 1, flags: 15, x: 0, y: 0, width: 1512, height: 982, pixel_width: 3024, pixel_height: 1964, refresh: 12000, vendor: 1552, model: 41038, serial: 0, name: "Built-in Retina Display" },
+        DisplayEntry { id: 5, flags: 4, x: 1512, y: -300, width: 1920, height: 1080, pixel_width: 3840, pixel_height: 2160, refresh: 6000, vendor: 4268, model: 17000, serial: 825379914, name: "DELL U2723QE" },
+        DisplayEntry { id: 6, flags: 0, x: 3432, y: -300, width: 2560, height: 1440, pixel_width: 2560, pixel_height: 1440, refresh: 5994, vendor: 4268, model: 17000, serial: 825379915, name: "DELL U2723QE" },
+        DisplayEntry { id: 7, flags: 0, x: -1920, y: 0, width: 1920, height: 1080, pixel_width: 1920, pixel_height: 1080, refresh: 6000, vendor: 7789, model: 30544, serial: 0, name: "LG HDR 4K" },
+        DisplayEntry { id: 8, flags: 0, x: -3840, y: 0, width: 1920, height: 1080, pixel_width: 1920, pixel_height: 1080, refresh: 6000, vendor: 7789, model: 30544, serial: 0, name: "LG HDR 4K" },
+        DisplayEntry { id: 9, flags: 4, x: 0, y: 982, width: 1920, height: 1080, pixel_width: 3840, pixel_height: 2160, refresh: 6000, vendor: 0, model: 0, serial: 0, name: "Glide Virtual Display" },
+        DisplayEntry { id: 10, flags: 0, x: 0, y: 2062, width: 1366, height: 1024, pixel_width: 1366, pixel_height: 1024, refresh: 6000, vendor: 0, model: 0, serial: 0, name: "Sidecar Display" },
+    ]
+    assert match_display(DisplayIdentity { id: 6, vendor: 4268, model: 17000, serial: 825379915, name: "DELL U2723QE" }, list) == .Some(6)
+    assert match_display(DisplayIdentity { id: 99, vendor: 4268, model: 17000, serial: 825379914, name: "DELL U2723QE" }, list) == .Some(5)
+    assert match_display(DisplayIdentity { id: 1, vendor: 4268, model: 17000, serial: 825379914, name: "DELL U2723QE" }, list) == .Some(5)
+    assert match_display(DisplayIdentity { id: 5, vendor: 4268, model: 17000, serial: 825379916, name: "DELL U2723QE" }, list) == .None
+    assert match_display(DisplayIdentity { id: 42, vendor: 1552, model: 41038, serial: 0, name: "Built-in Retina Display" }, list) == .Some(1)
+    assert match_display(DisplayIdentity { id: 42, vendor: 1552, model: 41038, serial: 0, name: "Integriertes Retina-Display" }, list) == .Some(1)
+    assert match_display(DisplayIdentity { id: 8, vendor: 7789, model: 30544, serial: 0, name: "LG HDR 4K" }, list) == .Some(8)
+    assert match_display(DisplayIdentity { id: 77, vendor: 7789, model: 30544, serial: 0, name: "LG HDR 4K" }, list) == .Some(7)
+    assert match_display(DisplayIdentity { id: 31, vendor: 0, model: 0, serial: 0, name: "Glide Virtual Display" }, list) == .Some(9)
+    assert match_display(DisplayIdentity { id: 32, vendor: 0, model: 0, serial: 0, name: "Sidecar Display" }, list) == .Some(10)
+    assert match_display(DisplayIdentity { id: 31, vendor: 0, model: 0, serial: 0, name: "Other Virtual" }, list) == .None
+    assert match_display(DisplayIdentity { id: 12, vendor: 19501, model: 1, serial: 0, name: "DELL U2723QE" }, list) == .None
+    assert match_display(DisplayIdentity { id: 7, vendor: 4268, model: 4369, serial: 0, name: "DELL U2723QE" }, list) == .None
+
+    let rates = allocate_stream_bitrates(100_000, 3, 1)
+    assert rates.len() == 3 && rates[1] == 60_000 && rates[0] == 20_000 && rates[2] == 20_000
+}
+
+test "TileDiff and HybridScheduler sharpen after quiet delay" {
+    let w: u16 = 256
+    let h: u16 = 128
+    let prev = std.bytes.Bytes.zeroed(w.to_u64() * h.to_u64())
+    let curr = std.bytes.Bytes.zeroed(w.to_u64() * h.to_u64())
+    // Modify pixels in two adjacent tiles at (10, 10) and (70, 10)
+    let curr_buf = curr.slice_mut(0, curr.len())
+    curr_buf[10 * 256 + 10] = 200
+    curr_buf[10 * 256 + 70] = 200
+    let rects = tile_diff_luma(prev, curr, w, h)
+    assert rects.len() == 1
+    assert rects[0] == Rect { x: 0, y: 0, w: 128, h: 32 }
+
+    let sched = HybridScheduler.new(w, h)
+    let full = sched.on_base_change(1_000_000, rects)
+    assert !full
+    assert !sched.should_sharpen(1_100_000)
+    assert sched.should_sharpen(1_250_000)
+    sched.mark_sharpened(1_250_000)
+    assert !sched.should_sharpen(1_500_000)
+}
+
+test "Audio jitter estimator and PCM/Opus codec policy" {
+    let j = JitterEstimator.new(10_000)
+    assert j.observe(1, 100_000, 105_000) is .Hold { .. }
+    assert j.observe(3, 120_000, 125_000) is .Hold { .. }
+    assert j.lost_frames == 1
+    assert j.observe(4, 130_000, 400_000) == .DropLate
+    assert validate_pcm_frame(1920, 48_000, 2)
+    assert !validate_pcm_frame(1921, 48_000, 2)
+    assert validate_opus_frame(320, 48_000, 2)
+
+    let pol = SoundCodecPolicy.new(true, false)
+    assert pol.current_codec == AUDIO_CODEC_PCM
+    assert pol.update(1_000_000, 35_000, false) == .Some(AUDIO_CODEC_OPUS)
+    assert pol.update(10_000_000, 10_000, false) == .None
+    assert pol.update(65_000_000, 10_000, false) == .Some(AUDIO_CODEC_PCM)
+}
+
+test "File path sanitizer, collision suffix, and verified receive engine match §6" {
+    assert sanitize_path("a.txt") == .Some(["a.txt"])
+    assert sanitize_path("Photos/2024/IMG 1.jpg") == .Some(["Photos", "2024", "IMG 1.jpg"])
+    assert sanitize_path("../evil.txt") == .None
+    assert sanitize_path("/etc/passwd") == .None
+    assert sanitize_path("C:\\Windows\\x.dll") == .None
+    assert sanitize_path("a//b") == .None
+    assert sanitize_path("") == .None
+    assert sanitize_path("CON") == .Some(["_CON"])
+    assert sanitize_path("con.txt") == .Some(["_con.txt"])
+    assert sanitize_path("Con .txt") == .Some(["_Con .txt"])
+    assert sanitize_path("COM1") == .Some(["_COM1"])
+    assert sanitize_path("COM10") == .Some(["COM10"])
+    assert sanitize_path("CONIN$") == .Some(["_CONIN$"])
+    assert sanitize_path("trailing.") == .Some(["trailing"])
+    assert sanitize_path("...") == .Some(["_"])
+    assert sanitize_path("a\\b.txt") == .Some(["a_b.txt"])
+    assert sanitize_path("file.txt:Zone.Identifier") == .Some(["file.txt_Zone.Identifier"])
+    assert sanitize_path(".hidden") == .Some([".hidden"])
+
+    assert collision_suffix("a.txt", 2, false) == "a (2).txt"
+    assert collision_suffix("archive.tar.gz", 3, false) == "archive.tar (3).gz"
+    assert collision_suffix("README", 2, false) == "README (2)"
+    assert collision_suffix(".bashrc", 2, false) == ".bashrc (2)"
+    assert collision_suffix("My.Folder", 2, true) == "My.Folder (2)"
+    assert collision_suffix("a.txt", 1, false) == "a.txt"
+    assert neutralize_windows_filename("evil.lnk") == "evil.lnk.txt"
+    assert neutralize_windows_filename("notes.txt") == "notes.txt"
+
+    let payload = std.bytes.of_str("hello blood file transfer")
+    let sha = std.crypto.sha256(payload)
+    let rx = FileReceiveState.start(1, [FileEntry { path: "hi.txt", size: payload.len(), mtime_ms: 0 }])
+    assert rx.on_chunk(0, 0, payload) == .Ok(payload.len())
+    assert rx.on_end(0, sha) == .Ok(true)
+    assert rx.completed.len() == 1 && rx.completed[0].0 == "hi.txt"
+}
+
+test "Clipboard sync echo suppression and HTML/RTF cleaning" {
+    assert normalize_clipboard_text("a\r\nb\rc") == "a\nb\nc"
+    assert clean_clipboard_html("<p>hi</p><script>alert(1)</script><b>ok</b>") == "<p>hi</p><b>ok</b>"
+    assert validate_clipboard_rtf("{\\rtf1 Hello}")
+    assert !validate_clipboard_rtf("not rtf")
+
+    let cs = ClipboardSync.new(CLIP_CAP_TEXT | CLIP_CAP_PRIVACY, CLIP_DEFAULT_MAX_BYTES)
+    let sent = cs.on_local_text(1, "hello\r\n", false)
+    assert sent.is_some()
+    // Same OS marker or identical hash suppressed
+    assert cs.on_local_text(1, "hello\n", false).is_none()
+    assert cs.on_local_text(2, "hello\n", false).is_none()
+    // Remote update applies
+    let applied = cs.on_remote(2, [ClipboardItem { format: CLIP_FMT_TEXT, data: std.bytes.of_str("remote") }])
+    assert applied == .Some(("remote", false))
+}
+
+test "PinStore, PairingController contention, and AuthRateLimiter" {
+    let k1: [u8; 32] = [1; 32]
+    let k2: [u8; 32] = [2; 32]
+    let pins = PinStore.new()
+    pins.pin("mac.local:7420", k1, "Studio", "2026-12-26")
+    assert pins.check_host("mac.local:7420", k1, true) == .MatchedPinned
+    assert pins.check_host("10.0.0.5:7420", k1, true) == .MatchedKnownElsewhere { known_name: "Studio" }
+    assert pins.check_host("mac.local:7420", k2, true) is .KeyChanged { .. }
+    assert pins.forget_key(k1) == 1
+
+    let pc = PairingController.new()
+    pc.open_window(100)
+    assert pc.request_pair(200, k1) is .Accepted { slot_id: 1, replaced_stale: .None }
+    // Same viewer retrying replaces stale slot
+    assert pc.request_pair(300, k1) is .Accepted { slot_id: 2, replaced_stale: .Some(1) }
+    // Different viewer causes contention and closes window
+    assert pc.request_pair(400, k2) is .Contested { other_slot_id: 2 }
+    assert !pc.is_open(500)
+
+    let rl = AuthRateLimiter.new()
+    rl.record_failure("10.0.0.9", 1_000_000)
+    assert rl.is_blocked("10.0.0.9", 1_500_000)
+    assert !rl.is_blocked("10.0.0.9", 2_500_000)
+}
+
+test "Away links, key derivation, Ring/Answer, and 0xC5 tunnel packets" {
+    let l1 = parse_away_link("HTTPS://Meet.Example.ORG:443/#aebagbafaydqqcikbmga2dqpca")?
+    assert l1.tls && l1.origin == "meet.example.org:443" && l1.key == "AEBAGBAFAYDQQCIKBMGA2DQPCA"
+    assert l1.canonical_text == "https://meet.example.org/#AEBAGBAFAYDQQCIKBMGA2DQPCA"
+
+    let l2 = parse_away_link("http://127.0.0.1:8080/#aeba-gbaf aydq-qcik-bmga-2dqp-ca")?
+    assert !l2.tls && l2.origin == "127.0.0.1:8080"
+
+    let bad = try parse_away_link("http://meet.example.org/#AEBAGBAFAYDQQCIKBMGA2DQPCA")
+    assert bad.is_err()
+
+    let h_priv: [u8; 32] = [0x11; 32]
+    let v_priv: [u8; 32] = [0x22; 32]
+    let h_pub = std.crypto.x25519_public(h_priv)
+    let v_pub = std.crypto.x25519_public(v_priv)
+    let h_keys = derive_away_pair_keys(h_priv, v_pub, h_pub, v_pub, l1.origin)?
+    let v_keys = derive_away_pair_keys(v_priv, h_pub, h_pub, v_pub, l1.origin)?
+    assert h_keys == v_keys
+
+    let nonce: [u8; 12] = [7; 12]
+    let n_v: [u8; 16] = [0xAA; 16]
+    let n_h: [u8; 16] = [0xBB; 16]
+    let ring = seal_away_ring(v_keys.ring_key, v_keys.box_id, nonce, n_v)?
+    assert open_away_ring(h_keys.ring_key, h_keys.box_id, ring)? == n_v
+    let ans = seal_away_answer(h_keys.ans_key, h_keys.box_id, n_v, nonce, 0, n_h)?
+    let (st, got_nh) = open_away_answer(v_keys.ans_key, v_keys.box_id, n_v, ans)?
+    assert st == 0 && got_nh == n_h
+
+    let (k_v2h, _k_h2v) = derive_away_tunnel_keys(v_keys.pair, n_v, n_h)?
+    let pkt = seal_away_packet(k_v2h, 42, [AWAY_FRAME_PING, 1, 2, 3, 4, 5, 6, 7, 8])?
+    let (seq, frames) = open_away_packet(k_v2h, pkt)?
+    assert seq == 42 && frames.len() == 9 && frames[0] == AWAY_FRAME_PING
+    assert allowed_direct_v4([192, 168, 1, 10], 50000)
+    assert !allowed_direct_v4([127, 0, 0, 1], 50000)
+    assert !allowed_direct_v4([192, 168, 1, 10], 80)
+}
+
+test "Cloud permissions, grants, and SemVer / Ed25519 update verification" {
+    let vo = CloudPermissions.view_only()
+    let masked = apply_cloud_caps(CAP_HEVC_420 | CAP_INPUT_EXT | CAP_FILES | CAP_AUDIO_PCM, vo)
+    assert (masked & CAP_HEVC_420) != 0 && (masked & CAP_AUDIO_PCM) != 0
+    assert (masked & CAP_INPUT_EXT) == 0 && (masked & CAP_FILES) == 0
+
+    let gs = GrantStore.new()
+    let vk: [u8; 32] = [9; 32]
+    gs.add(SessionGrant { grant_id: "g1", viewer_key: vk, user_email: "a@b.c", expires_at_us: 1000, perms: vo, used: false })
+    assert gs.consume(vk, 500) == .Some(vo)
+    assert gs.consume(vk, 500) == .None // single-use
+
+    let v1 = parse_semver("1.0.0-rc.2") ?? SemVer { major: 0, minor: 0, patch: 0, is_prerelease: false }
+    let v2 = parse_semver("1.0.0") ?? SemVer { major: 0, minor: 0, patch: 0, is_prerelease: false }
+    assert compare_semver(v1, v2) == .Less
+
+    let seed: [u8; 32] = [0x42; 32]
+    let pub_k = std.crypto.ed25519_public(seed)
+    let msg = std.bytes.of_str("glide-release-1.0.0")
+    let sig = std.crypto.ed25519_sign_bytes(seed, msg)
+    assert verify_release_signature(pub_k, msg, sig)
+}

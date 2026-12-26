@@ -1,0 +1,76 @@
+namespace glide.core
+
+pub const UPDATE_HOW_ITSELF: u8 = 1
+pub const UPDATE_HOW_HOMEBREW: u8 = 2
+pub const UPDATE_HOW_STORE: u8 = 3
+pub const UPDATE_HOW_ORG: u8 = 4
+pub const UPDATE_HOW_PACKAGES: u8 = 5
+pub const UPDATE_HOW_BY_HAND: u8 = 6
+pub const UPDATE_HOW_NOT_FROM_VIEWERS: u8 = 7
+
+pub const UPDATE_STATE_LOOKING: u8 = 1
+pub const UPDATE_STATE_DOWNLOADING: u8 = 2
+pub const UPDATE_STATE_RESTARTING: u8 = 3
+pub const UPDATE_STATE_CURRENT: u8 = 4
+pub const UPDATE_STATE_UNCHECKED: u8 = 16
+pub const UPDATE_STATE_BAD_DOWNLOAD: u8 = 17
+pub const UPDATE_STATE_IN_USE: u8 = 18
+pub const UPDATE_STATE_REFUSED: u8 = 19
+pub const UPDATE_STATE_NO_ROOM: u8 = 20
+pub const UPDATE_STATE_WENT_BACK: u8 = 21
+
+@derive(Copy, Eq, Show)
+pub struct SemVer {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+    pub is_prerelease: bool
+}
+
+/// Parse "1.2.3" or "1.0.0-rc.2" (optional leading "v").
+pub fn parse_semver(raw: str) -> Option<SemVer> {
+    let s = if raw.starts_with("v") {
+        let v: view str = raw[1..raw.len()]
+        v.to_owned()
+    } else {
+        raw.clone()
+    }
+    let dash = (try s.find("-")).ok()
+    let core = match dash {
+        .Some(pos) => {
+            let v: view str = s[0..pos]
+            v.to_owned()
+        }
+        .None => s.clone()
+    }
+    let parts = core.split(".")
+    if parts.len() != 3 {
+        return .None
+    }
+    let major = (try std.num.parse_u64(parts[0])).ok()?
+    let minor = (try std.num.parse_u64(parts[1])).ok()?
+    let patch = (try std.num.parse_u64(parts[2])).ok()?
+    .Some(SemVer { major, minor, patch, is_prerelease: dash.is_some() })
+}
+
+/// Compare two SemVer values; stable releases sort above prereleases of the same triple.
+pub fn compare_semver(a: SemVer, b: SemVer) -> Ordering {
+    if a.major != b.major { return a.major.cmp(b.major) }
+    if a.minor != b.minor { return a.minor.cmp(b.minor) }
+    if a.patch != b.patch { return a.patch.cmp(b.patch) }
+    if a.is_prerelease == b.is_prerelease {
+        .Equal
+    } else if a.is_prerelease {
+        .Less
+    } else {
+        .Greater
+    }
+}
+
+/// Verify an Ed25519 signature over a signed release list (PROTOCOL.md §3.11).
+pub fn verify_release_signature(pub_key: [u8; 32], message: [u8], signature: [u8]) -> bool {
+    if signature.len() != 64 {
+        return false
+    }
+    std.crypto.ed25519_verify_bytes(pub_key, message, signature) is .Valid
+}

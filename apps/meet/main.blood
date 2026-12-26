@@ -1,0 +1,104 @@
+namespace glide.meet
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let msg = """
+glide-meet (Blood edition) — Glide meeting point and STUN server
+
+Usage:
+  glide-meet init <https://host> [--behind-proxy | --docker]
+  glide-meet link [--config config.toml]
+  glide-meet check [--config config.toml]
+  glide-meet run [--config config.toml]
+  glide-meet stun [--config config.toml]
+"""
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(msg))
+}
+
+priv fn find_config_arg(args: [str]) -> str {
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--config" && i + 1 < args.len() {
+            return args[i + 1].clone()
+        }
+        i += 1
+    }
+    "config.toml"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+            print_usage()
+            return 0
+        }
+        let cmd = args[0]
+        if cmd == "init" {
+            if args.len() < 2 {
+                std.sys.Stdio.eprintln("error: init requires a URL like https://meet.example.org")
+                return 2
+            }
+            let mode = HttpsMode.Own
+            for i in 2..args.len() {
+                if args[i] == "--behind-proxy" { mode = .BehindProxy }
+                else if args[i] == "--docker" { mode = .Docker }
+            }
+            let tpl = config_template(args[1], mode) catch {
+                ConfigError { message } => {
+                    std.sys.Stdio.eprintln("error: $message")
+                    return 1
+                }
+            }
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(tpl))
+            return 0
+        }
+        if cmd == "link" || cmd == "check" || cmd == "run" || cmd == "stun" {
+            let path = find_config_arg(args)
+            let text = std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("error: could not read $path")
+                    return 1
+                }
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("error: $path is not valid UTF-8")
+                    return 1
+                }
+            }
+            let cfg = parse_meet_config(text) catch {
+                ConfigError { message } => {
+                    std.sys.Stdio.eprintln("config error: $message")
+                    return 1
+                }
+            }
+            if cmd == "link" {
+                for l in cfg.links() {
+                    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$l\n"))
+                }
+                return 0
+            }
+            if cmd == "check" {
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str("ok: ${cfg.url} (${cfg.keys.len()} keys, relay=${cfg.relay})\n"))
+                return 0
+            }
+            if cmd == "stun" {
+                run_stun_server(cfg) catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("error: STUN server failed")
+                        return 1
+                    }
+                }
+                return 0
+            }
+            run_meet_server(cfg) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("error: server failed")
+                    return 1
+                }
+            }
+            return 0
+        }
+        std.sys.Stdio.eprintln("unknown command: $cmd")
+        print_usage()
+        2
+    }
+}

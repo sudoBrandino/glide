@@ -1,0 +1,41 @@
+namespace glide.site
+
+test "Dynamic routes, www redirect, and Safari HTTP byte-range serving" {
+    let www = redirect_www("/download/mac?ref=1")
+    assert www.status == 301 && www.extra_headers[0].1 == "https://getglide.dev/download/mac?ref=1"
+
+    let .Some(rel) = handle_dynamic_route("/release.json", .Some("1.0.0"), false) else { assert false; return }
+    assert rel.status == 200 && std.text.from_utf8_lossy(rel.body) == "{\"version\":\"1.0.0\",\"appleSilicon\":false}"
+
+    let .Some(dl_win) = handle_dynamic_route("/download/windows", .Some("1.0.0"), false) else { assert false; return }
+    assert dl_win.status == 302 && dl_win.extra_headers[0].1.ends_with("Glide-1.0.0-windows-x64.zip")
+
+    let .Some(dl_mac) = handle_dynamic_route("/download/mac", .Some("1.0.0"), true) else { assert false; return }
+    assert dl_mac.status == 302 && dl_mac.extra_headers[0].1.ends_with("Glide-1.0.0-macos-arm64.dmg")
+
+    let sample = std.bytes.of_str("0123456789")
+    let r206 = serve_ranged_bytes("video/mp4", sample, .Some("bytes=2-5"))
+    assert r206.status == 206 && std.text.from_utf8_lossy(r206.body) == "2345"
+
+    let r_suf = serve_ranged_bytes("video/mp4", sample, .Some("bytes=-3"))
+    assert r_suf.status == 206 && std.text.from_utf8_lossy(r_suf.body) == "789"
+
+    let r416 = serve_ranged_bytes("video/mp4", sample, .Some("bytes=50-60"))
+    assert r416.status == 416
+}
+
+test "build_site copies static public and brand assets under MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("site/public")?
+        std.sys.Fs.make_dir_all("brand/favicons")?
+        std.sys.write_text("site/public/index.html", "<html>Glide</html>")?
+        std.sys.write_text("brand/tokens.css", ":root{}")?
+        std.sys.write_text("brand/favicons/favicon.svg", "<svg/>")?
+
+        let n = build_site("site", "brand", "site/dist")?
+        assert n == 3
+        assert std.sys.Fs.read_text("site/dist/index.html")? == "<html>Glide</html>"
+        assert std.sys.Fs.read_text("site/dist/tokens.css")? == ":root{}"
+        assert std.sys.Fs.read_text("site/dist/favicon.svg")? == "<svg/>"
+    }
+}

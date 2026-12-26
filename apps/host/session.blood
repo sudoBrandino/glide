@@ -1,0 +1,401 @@
+namespace glide.host
+
+/// Active host session state (protocol-pure, works over any RecordChannel transport).
+pub struct HostSession {
+    pub config: HostConfig
+    pub viewer_name: str
+    pub viewer_key: [u8; 32]
+    pub viewer_caps: u32
+    pub mode: u8
+    pub max_fps: u8
+    pub codec: u8
+    pub selected_display: u32
+    pub streamed_display: u32
+    pub display_pref: u8
+    pub video_w: u16
+    pub video_h: u16
+    pub next_frame_id: u32
+    pub latency_enabled: bool
+    pub audio_enabled: bool
+    pub audio_codec: u8
+    pub prev_luma: Vec<u8>
+    pub hybrid: glide.core.HybridScheduler
+    pub clipboard: glide.core.ClipboardSync
+    pub file_rx: Option<glide.core.FileReceiveState>
+    pub received_files: Vec<(str, Vec<u8>)>
+    pub inputs_received: u64
+}
+
+pub fn HostSession.new(config: HostConfig, viewer_name: str, viewer_key: [u8; 32]) -> HostSession {
+    HostSession {
+        config: config.clone(),
+        viewer_name: viewer_name.clone(),
+        viewer_key,
+        viewer_caps: 0,
+        mode: glide.core.MODE_FAST,
+        max_fps: 60,
+        codec: glide.core.CODEC_HEVC,
+        selected_display: 0,
+        streamed_display: 1,
+        display_pref: glide.core.DISPLAY_PREF_AUTOMATIC,
+        video_w: 1920,
+        video_h: 1080,
+        next_frame_id: 1,
+        latency_enabled: false,
+        audio_enabled: false,
+        audio_codec: glide.core.AUDIO_CODEC_PCM,
+        prev_luma: [],
+        hybrid: glide.core.HybridScheduler.new(1920, 1080),
+        clipboard: glide.core.ClipboardSync.new(glide.core.CLIP_CAP_TEXT | glide.core.CLIP_CAP_PRIVACY, glide.core.CLIP_DEFAULT_MAX_BYTES),
+        file_rx: .None,
+        received_files: [],
+        inputs_received: 0,
+    }
+}
+
+/// Handle an incoming ClientMsg and return zero or more HostMsgs to send back.
+pub fn HostSession.on_client_msg(
+    mut s: HostSession,
+    now_us: u64,
+    msg: glide.core.ClientMsg,
+) -> Vec<glide.core.HostMsg> needs { DisplayCapture, VideoEncoder, InputInjector } {
+    let out: Vec<glide.core.HostMsg> = []
+    match msg {
+        .ClientHello { version: _, codec_caps, view_w, view_h, mode, max_fps, client_name } => {
+            s.viewer_name = client_name.clone()
+            s.viewer_caps = codec_caps
+            s.codec = if (codec_caps & glide.core.CAP_HEVC_420) != 0 {
+                glide.core.CODEC_HEVC
+            } else {
+                glide.core.CODEC_H264
+            }
+            let has_444 = (codec_caps & glide.core.CAP_HEVC_444) != 0
+            s.mode = if mode == glide.core.MODE_HYBRID && has_444 {
+                glide.core.MODE_HYBRID
+            } else if mode == glide.core.MODE_SHARP && has_444 {
+                glide.core.MODE_SHARP
+            } else {
+                glide.core.MODE_FAST
+            }
+            s.max_fps = if max_fps == 0 { s.config.max_fps } else { std.num.min(max_fps, s.config.max_fps) }
+            let cap_w = std.num.min(if view_w == 0 { 1920u16 } else { view_w }, s.config.max_width) & 0xFFFE
+            let cap_h = std.num.min(if view_h == 0 { 1080u16 } else { view_h }, 2160u16) & 0xFFFE
+            s.video_w = cap_w
+            s.video_h = cap_h
+            s.hybrid = glide.core.HybridScheduler.new(cap_w, cap_h)
+
+            let displays = DisplayCapture.list_displays()
+            if glide.core.resolve_default_display(displays) is .Some(did) {
+                s.streamed_display = did
+            }
+            let base_vc = glide.core.VideoConfig {
+                width: s.video_w,
+                height: s.video_h,
+                codec: s.codec,
+                chroma: if s.mode == glide.core.MODE_SHARP { glide.core.CHROMA_444 } else { glide.core.CHROMA_420 },
+                color: glide.core.COLOR_BT709_LIMITED,
+                scale: 2.0,
+            }
+            out.push(.ServerHello {
+                version: glide.core.PROTOCOL_VERSION,
+                host_name: s.config.host_name.clone(),
+                video: base_vc,
+            })
+            out.push(.HostType { kind: current_host_type() })
+            if s.config.away_link.is_empty() {
+                out.push(.AwayServer { state: 0, link: "" })
+            } else {
+                out.push(.AwayServer { state: 1, link: s.config.away_link.clone() })
+            }
+            out.push(.HostApp { how: glide.core.UPDATE_HOW_BY_HAND, version: "1.0.0-blood" })
+            if s.mode == glide.core.MODE_HYBRID {
+                out.push(.SharpLayerConfig {
+                    video: glide.core.VideoConfig {
+                        width: s.video_w,
+                        height: s.video_h,
+                        codec: glide.core.CODEC_HEVC,
+                        chroma: glide.core.CHROMA_444,
+                        color: glide.core.COLOR_BT709_LIMITED,
+                        scale: 2.0,
+                    },
+                })
+            }
+            if (codec_caps & glide.core.CAP_CLIPBOARD) != 0 && s.config.allow_clipboard {
+                let fmts = glide.core.CLIP_CAP_TEXT | glide.core.CLIP_CAP_PNG | glide.core.CLIP_CAP_SWITCH | glide.core.CLIP_CAP_HTML | glide.core.CLIP_CAP_RTF
+                    | (if (codec_caps & glide.core.CAP_CLIPBOARD_PRIVACY) != 0 { glide.core.CLIP_CAP_PRIVACY } else { 0u32 })
+                out.push(.ClipboardCaps { formats: fmts, max_bytes: glide.core.CLIP_DEFAULT_MAX_BYTES })
+            }
+            if (codec_caps & glide.core.CAP_FILES) != 0 && s.config.allow_files {
+                out.push(.FileCaps {
+                    flags: 0x1F,
+                    max_total_bytes: glide.core.FILE_DEFAULT_MAX_BYTES,
+                    max_files: glide.core.FILE_DEFAULT_MAX_COUNT,
+                })
+            }
+            if (codec_caps & glide.core.CAP_INPUT_EXT) != 0 && s.config.allow_control {
+                out.push(.InputCaps {
+                    flags: glide.core.INPUT_CAP_SCROLL | glide.core.INPUT_CAP_MOUSE_DELTA | glide.core.INPUT_CAP_LOCK_STATE | glide.core.INPUT_CAP_CONSUMER_KEY | glide.core.INPUT_CAP_TEXT,
+                })
+            }
+            if (codec_caps & glide.core.CAP_HOST_STATE) != 0 {
+                out.push(.HostState {
+                    screen: glide.core.HOST_SCREEN_DESKTOP,
+                    access: glide.core.HOST_ACCESS_SHOWN | glide.core.HOST_ACCESS_INPUT,
+                })
+            }
+            if (codec_caps & glide.core.CAP_DISPLAYS) != 0 {
+                out.push(.DisplayList {
+                    streamed_id: s.streamed_display,
+                    selected_id: s.selected_display,
+                    displays,
+                })
+            }
+            out.push(.DisplayInfo { preference: s.display_pref, mode_w: s.video_w, mode_h: s.video_h, hidpi: true })
+            if (codec_caps & glide.core.CAP_AUDIO_PCM) != 0 {
+                s.audio_enabled = true
+                if (codec_caps & glide.core.CAP_AUDIO_OPUS) != 0 {
+                    out.push(.SoundCaps { flags: glide.core.SOUND_CAP_OPUS })
+                }
+                out.push(.AudioConfig { codec: glide.core.AUDIO_CODEC_PCM, sample_rate: 48_000, channels: 2, frame_samples: 480 })
+            }
+            // Emit initial keyframe immediately
+            let kf = s.produce_video_frame(now_us, true)
+            for m in move kf { out.push(move m) }
+        }
+        .Ping { client_time_us } => {
+            out.push(.Pong { client_time_us, host_time_us: now_us })
+        }
+        .MouseMove { x, y } => {
+            if s.config.allow_control {
+                InputInjector.mouse_move(x, y)
+                s.inputs_received += 1
+            }
+        }
+        .MouseButton { button, down } => {
+            if s.config.allow_control {
+                InputInjector.mouse_button(button, down)
+                s.inputs_received += 1
+            }
+        }
+        .Key { hid_usage, down } => {
+            if s.config.allow_control {
+                InputInjector.key_event(hid_usage, down)
+                s.inputs_received += 1
+            }
+        }
+        .Scroll { flags, dx, dy } => {
+            if s.config.allow_control {
+                InputInjector.scroll_event(flags, dx, dy)
+                s.inputs_received += 1
+            }
+        }
+        .ReleaseAll => {
+            InputInjector.release_all()
+            s.inputs_received += 1
+        }
+        .RequestKeyframe => {
+            let kf = s.produce_video_frame(now_us, true)
+            for m in move kf { out.push(move m) }
+        }
+        .SetMode { mode, bitrate_kbps: _, max_fps } => {
+            s.mode = mode
+            if max_fps > 0 { s.max_fps = std.num.min(max_fps, s.config.max_fps) }
+        }
+        .ViewSize { view_w, view_h, screen: _ } => {
+            if view_w >= 320 && view_h >= 200 {
+                s.video_w = std.num.min(view_w, s.config.max_width) & 0xFFFE
+                s.video_h = std.num.min(view_h, 2160u16) & 0xFFFE
+                s.prev_luma.clear()
+                s.hybrid = glide.core.HybridScheduler.new(s.video_w, s.video_h)
+                out.push(.VideoConfigMsg {
+                    video: glide.core.VideoConfig {
+                        width: s.video_w,
+                        height: s.video_h,
+                        codec: s.codec,
+                        chroma: if s.mode == glide.core.MODE_SHARP { glide.core.CHROMA_444 } else { glide.core.CHROMA_420 },
+                        color: glide.core.COLOR_BT709_LIMITED,
+                        scale: 2.0,
+                    },
+                })
+                let kf = s.produce_video_frame(now_us, true)
+                for m in move kf { out.push(move m) }
+            }
+        }
+        .SelectDisplay { display_id } => {
+            let displays = DisplayCapture.list_displays()
+            if display_id == 0 {
+                s.selected_display = 0
+                if glide.core.resolve_default_display(displays) is .Some(did) { s.streamed_display = did }
+                out.push(.DisplayChanged { display_id: s.streamed_display, reason: glide.core.DISPLAY_REASON_SELECTED, requested_id: 0 })
+            } else {
+                let exists = false
+                for d in displays { if d.id == display_id { exists = true } }
+                if exists {
+                    s.selected_display = display_id
+                    s.streamed_display = display_id
+                    out.push(.DisplayChanged { display_id, reason: glide.core.DISPLAY_REASON_SELECTED, requested_id: display_id })
+                } else {
+                    out.push(.DisplayChanged { display_id: s.streamed_display, reason: glide.core.DISPLAY_REASON_UNAVAILABLE, requested_id: display_id })
+                }
+            }
+        }
+        .LatencyEnable { flags } => {
+            s.latency_enabled = (flags & 1) != 0
+        }
+        .AudioEnable { enabled } => {
+            s.audio_enabled = enabled
+        }
+        .AudioCodec { codec } => {
+            if codec == glide.core.AUDIO_CODEC_PCM || codec == glide.core.AUDIO_CODEC_OPUS {
+                s.audio_codec = codec
+                out.push(.AudioConfig {
+                    codec,
+                    sample_rate: 48_000,
+                    channels: 2,
+                    frame_samples: if codec == glide.core.AUDIO_CODEC_OPUS { 960 } else { 480 },
+                })
+            }
+        }
+        .Clipboard { seq: _, items } => {
+            if s.config.allow_clipboard {
+                let _ = s.clipboard.on_remote(0, items)
+            }
+        }
+        .ClipboardSwitch { on } => {
+            s.clipboard.enabled = on
+        }
+        .FileOffer { transfer_id, total_bytes, entries } => {
+            if !s.config.allow_files {
+                out.push(.FileAnswer { transfer_id, status: glide.core.FILE_STATUS_DECLINED, detail: "disabled" })
+            } else if !glide.core.valid_transfer_id(transfer_id, false) {
+                out.push(.FileAnswer { transfer_id, status: glide.core.FILE_STATUS_PROTOCOL_ERROR, detail: "bad id" })
+            } else if total_bytes > glide.core.FILE_DEFAULT_MAX_BYTES || entries.len() > glide.core.FILE_DEFAULT_MAX_COUNT.to_u64() {
+                out.push(.FileAnswer { transfer_id, status: glide.core.FILE_STATUS_TOO_LARGE, detail: "too large" })
+            } else if glide.core.validate_offer_paths(entries).is_none() {
+                out.push(.FileAnswer { transfer_id, status: glide.core.FILE_STATUS_UNSAFE_NAME, detail: "unsafe path" })
+            } else if s.file_rx.is_some() {
+                out.push(.FileAnswer { transfer_id, status: glide.core.FILE_STATUS_BUSY, detail: "busy" })
+            } else {
+                s.file_rx = .Some(glide.core.FileReceiveState.start(transfer_id, entries.clone()))
+                out.push(.FileAnswer { transfer_id, status: glide.core.FILE_STATUS_OK, detail: "" })
+            }
+        }
+        .FileChunk { transfer_id, file_index, offset, data } => {
+            if std.mem.replace(mut s.file_rx, .None) is .Some(rx) {
+                if rx.transfer_id == transfer_id {
+                    match rx.on_chunk(file_index, offset, data) {
+                        .Ok(acked) => {
+                            s.file_rx = .Some(move rx)
+                            out.push(.FileAck { transfer_id, bytes: acked })
+                        }
+                        .Err(code) => {
+                            out.push(.FileCancel { transfer_id, reason: code, detail: "chunk error" })
+                        }
+                    }
+                } else {
+                    s.file_rx = .Some(move rx)
+                }
+            }
+        }
+        .FileEnd { transfer_id, file_index, sha256 } => {
+            if std.mem.replace(mut s.file_rx, .None) is .Some(rx) {
+                if rx.transfer_id == transfer_id {
+                    match rx.on_end(file_index, sha256) {
+                        .Ok(done) => {
+                            let acked = rx.total_acked
+                            out.push(.FileAck { transfer_id, bytes: acked })
+                            if done {
+                                let count = rx.completed.len().to_u32()
+                                for item in move rx.completed {
+                                    s.received_files.push(move item)
+                                }
+                                out.push(.FileDone { transfer_id, files: count })
+                            } else {
+                                s.file_rx = .Some(move rx)
+                            }
+                        }
+                        .Err(code) => {
+                            out.push(.FileCancel { transfer_id, reason: code, detail: "hash mismatch" })
+                        }
+                    }
+                } else {
+                    s.file_rx = .Some(move rx)
+                }
+            }
+        }
+        .FileCancel { transfer_id, reason: _, detail: _ } => {
+            if s.file_rx is .Some(rx) && rx.transfer_id == transfer_id {
+                s.file_rx = .None
+            }
+        }
+        _ => ()
+    }
+    out
+}
+
+/// Capture, diff, and encode the next video frame (plus optional FrameTiming and sharp IDR).
+pub fn HostSession.produce_video_frame(
+    mut s: HostSession,
+    now_us: u64,
+    force_keyframe: bool,
+) -> Vec<glide.core.HostMsg> needs { DisplayCapture, VideoEncoder } {
+    let out: Vec<glide.core.HostMsg> = []
+    let fid = s.next_frame_id
+    s.next_frame_id += 1
+    let frame = DisplayCapture.capture_frame(s.streamed_display, s.video_w, s.video_h, fid, now_us)
+    s.hybrid.frame_w = frame.width
+    s.hybrid.frame_h = frame.height
+    let rects: Vec<glide.core.Rect> = if !force_keyframe && s.prev_luma.len() == frame.luma.len() {
+        glide.core.tile_diff_luma(s.prev_luma, frame.luma, frame.width, frame.height)
+    } else {
+        []
+    }
+    let full = if force_keyframe { true } else { s.hybrid.on_base_change(now_us, rects) }
+    s.prev_luma = frame.luma.clone()
+    let pkt = VideoEncoder.encode_base(frame, force_keyframe, s.codec)
+    let flags: u8 = (if pkt.is_keyframe { glide.core.FRAME_FLAG_KEYFRAME } else { 0u8 })
+        | (if !force_keyframe && !full && !rects.is_empty() { glide.core.FRAME_FLAG_HAS_RECTS } else { 0u8 })
+    let send_rects: Vec<glide.core.Rect> = if (flags & glide.core.FRAME_FLAG_HAS_RECTS) != 0 { rects } else { [] }
+    out.push(.VideoFrame {
+        frame_id: fid,
+        capture_time_us: now_us,
+        flags,
+        rects: send_rects,
+        data: pkt.annexb,
+    })
+    if s.latency_enabled {
+        out.push(.FrameTiming {
+            frame_id: fid,
+            capture_us: now_us,
+            flags,
+            callback: 500,
+            submit: 600,
+            encoded: 2500,
+            enqueued: 2600,
+            sent: 2700,
+        })
+    }
+    out
+}
+
+/// Emit a standalone 4:4:4 sharp refinement frame when the hybrid scheduler says the screen settled.
+pub fn HostSession.maybe_produce_sharp(
+    mut s: HostSession,
+    now_us: u64,
+) -> Option<glide.core.HostMsg> needs { DisplayCapture, VideoEncoder } {
+    if s.mode != glide.core.MODE_HYBRID || !s.hybrid.should_sharpen(now_us) {
+        return .None
+    }
+    let fid = s.next_frame_id
+    s.next_frame_id += 1
+    let frame = DisplayCapture.capture_frame(s.streamed_display, s.video_w, s.video_h, fid, now_us)
+    let pkt = VideoEncoder.encode_sharp(frame)
+    s.hybrid.mark_sharpened(now_us)
+    .Some(.VideoFrame {
+        frame_id: fid,
+        capture_time_us: now_us,
+        flags: glide.core.FRAME_FLAG_KEYFRAME | glide.core.FRAME_FLAG_SHARP,
+        rects: [],
+        data: pkt.annexb,
+    })
+}

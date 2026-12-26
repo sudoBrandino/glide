@@ -1,0 +1,51 @@
+namespace glide.site
+
+priv fn copy_file(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(src)?
+    std.sys.Fs.write(dst, data)?
+}
+
+/// Pure Blood replacement for site/build.mjs: builds `dist_dir` from `site_dir/public` and `brand_dir`.
+pub fn build_site(site_dir: str, brand_dir: str, dist_dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dist_dir)?
+    std.sys.Fs.make_dir_all(std.path.join(dist_dir, "fonts"))?
+    let copied: u64 = 0
+
+    let pub_dir = std.path.join(site_dir, "public")
+    for entry in std.sys.Fs.list(pub_dir)? {
+        if entry.kind is .File {
+            copy_file(std.path.join(pub_dir, entry.name), std.path.join(dist_dir, entry.name))?
+            copied += 1
+        }
+    }
+
+    // Core brand assets
+    let brand_pairs: Vec<(str, str)> = [
+        ("tokens.css", "tokens.css"),
+        ("social/og-card-1200x630.png", "og-card.png"),
+        ("readme/app-windows-light.webp", "app-windows-light.webp"),
+        ("readme/app-windows-dark.webp", "app-windows-dark.webp"),
+        ("favicons/favicon.ico", "favicon.ico"),
+        ("favicons/favicon.svg", "favicon.svg"),
+        ("favicons/apple-touch-icon.png", "apple-touch-icon.png"),
+        ("favicons/android-chrome-192x192.png", "android-chrome-192x192.png"),
+        ("favicons/android-chrome-512x512.png", "android-chrome-512x512.png"),
+        ("favicons/site.webmanifest", "site.webmanifest"),
+        ("fonts/web/PlusJakartaSans-600.woff2", "fonts/PlusJakartaSans-600.woff2"),
+        ("fonts/web/PlusJakartaSans-700.woff2", "fonts/PlusJakartaSans-700.woff2"),
+        ("fonts/web/Inter-400.woff2", "fonts/Inter-400.woff2"),
+        ("fonts/web/Inter-600.woff2", "fonts/Inter-600.woff2"),
+        ("fonts/web/JetBrainsMono-400.woff2", "fonts/JetBrainsMono-400.woff2"),
+        ("fonts/Inter-OFL.txt", "fonts/Inter-OFL.txt"),
+        ("fonts/JetBrainsMono-OFL.txt", "fonts/JetBrainsMono-OFL.txt"),
+        ("fonts/PlusJakartaSans-OFL.txt", "fonts/PlusJakartaSans-OFL.txt"),
+    ]
+    for (rel_src, rel_dst) in brand_pairs {
+        let full_src = std.path.join(brand_dir, rel_src)
+        if std.sys.Fs.exists(full_src)? {
+            copy_file(full_src, std.path.join(dist_dir, rel_dst))?
+            copied += 1
+        }
+    }
+    copied
+}

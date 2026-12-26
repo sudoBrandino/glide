@@ -1,0 +1,225 @@
+namespace glide.core
+
+pub const PAIRING_WINDOW_US: u64 = 120_000_000
+pub const PAIRING_PROMPT_TIMEOUT_US: u64 = 60_000_000
+pub const PAIRING_MAX_FAILURES: u32 = 3
+pub const PAIRING_MAX_SELF_REPLACEMENTS: u32 = 3
+
+@derive(Eq, Show)
+pub struct PinnedHost {
+    pub target: str
+    pub key: [u8; 32]
+    pub name: str
+    pub paired_at: str
+}
+
+/// Computer-not-address pin store (PROTOCOL.md §2.3 rule 5).
+pub struct PinStore {
+    pub pins: Vec<PinnedHost>
+}
+
+pub fn PinStore.new() -> PinStore {
+    PinStore { pins: [] }
+}
+
+@derive(Eq, Show)
+pub enum PinCheck {
+    MatchedPinned
+    MatchedKnownElsewhere { known_name: str }
+    KeyChanged { expected_fingerprint: str, actual_fingerprint: str }
+    Unpinned
+}
+
+pub fn PinStore.check_host(store: PinStore, target: str, offered_key: [u8; 32], dialed: bool) -> PinCheck {
+    // Rule 1: target that has a pin accepts ONLY that key.
+    for p in store.pins {
+        if p.target == target {
+            if std.crypto.ct_eq_fixed(p.key, offered_key) {
+                return .MatchedPinned
+            }
+            return .KeyChanged {
+                expected_fingerprint: key_fingerprint(p.key),
+                actual_fingerprint: key_fingerprint(offered_key),
+            }
+        }
+    }
+    // Rule 5: if dialed and unpinned for target, check if key belongs to a known saved computer.
+    if dialed {
+        for p in store.pins {
+            if std.crypto.ct_eq_fixed(p.key, offered_key) {
+                return .MatchedKnownElsewhere { known_name: p.name.clone() }
+            }
+        }
+    }
+    .Unpinned
+}
+
+pub fn PinStore.pin(mut store: PinStore, target: str, key: [u8; 32], name: str, paired_at: str) {
+    for i in 0..store.pins.len() {
+        if store.pins[i].target == target {
+            store.pins[i] = PinnedHost {
+                target: target.clone(),
+                key,
+                name: name.clone(),
+                paired_at: paired_at.clone(),
+            }
+            return
+        }
+    }
+    store.pins.push(PinnedHost {
+        target: target.clone(),
+        key,
+        name: name.clone(),
+        paired_at: paired_at.clone(),
+    })
+}
+
+/// Forget a computer's key at every target (PROTOCOL.md §2.3 rule 5).
+pub fn PinStore.forget_key(mut store: PinStore, key: [u8; 32]) -> u64 {
+    let removed: u64 = 0
+    let kept: Vec<PinnedHost> = []
+    for p in move std.mem.take(mut store.pins) {
+        if std.crypto.ct_eq_fixed(p.key, key) {
+            removed += 1
+        } else {
+            kept.push(move p)
+        }
+    }
+    store.pins = kept
+    removed
+}
+
+/// Host pairing window state machine (PROTOCOL.md §2.4).
+@derive(Copy, Eq, Show)
+pub enum PairSlotDecision {
+    Accepted { slot_id: u64, replaced_stale: Option<u64> }
+    WindowClosed
+    Contested { other_slot_id: u64 }
+}
+
+pub struct PairingController {
+    pub open_until_us: u64
+    pub active_slot: Option<u64>
+    pub active_viewer_key: Option<[u8; 32]>
+    pub active_started_us: u64
+    pub self_replacements: u32
+    pub failures: u32
+    pub next_slot: u64
+}
+
+pub fn PairingController.new() -> PairingController {
+    PairingController {
+        open_until_us: 0,
+        active_slot: .None,
+        active_viewer_key: .None,
+        active_started_us: 0,
+        self_replacements: 0,
+        failures: 0,
+        next_slot: 1,
+    }
+}
+
+pub fn PairingController.open_window(mut pc: PairingController, now_us: u64) {
+    pc.open_until_us = now_us + PAIRING_WINDOW_US
+    pc.failures = 0
+    pc.self_replacements = 0
+}
+
+pub fn PairingController.close_window(mut pc: PairingController) {
+    pc.open_until_us = 0
+    pc.active_slot = .None
+    pc.active_viewer_key = .None
+}
+
+pub fn PairingController.is_open(pc: PairingController, now_us: u64) -> bool {
+    pc.open_until_us > now_us
+}
+
+pub fn PairingController.request_pair(mut pc: PairingController, now_us: u64, viewer_key: [u8; 32]) -> PairSlotDecision {
+    if !pc.is_open(now_us) {
+        return .WindowClosed
+    }
+    if pc.active_slot is .Some(prev_slot) {
+        if pc.active_viewer_key is .Some(prev_key)
+            && std.crypto.ct_eq_fixed(prev_key, viewer_key)
+            && pc.self_replacements < PAIRING_MAX_SELF_REPLACEMENTS
+        {
+            pc.self_replacements += 1
+            let slot_id = pc.next_slot
+            pc.next_slot += 1
+            pc.active_slot = .Some(slot_id)
+            pc.active_started_us = now_us
+            return .Accepted { slot_id, replaced_stale: .Some(prev_slot) }
+        }
+        // Contention: stop both pairings and close window.
+        pc.close_window()
+        return .Contested { other_slot_id: prev_slot }
+    }
+    let slot_id = pc.next_slot
+    pc.next_slot += 1
+    pc.active_slot = .Some(slot_id)
+    pc.active_viewer_key = .Some(viewer_key)
+    pc.active_started_us = now_us
+    .Accepted { slot_id, replaced_stale: .None }
+}
+
+pub fn PairingController.complete_success(mut pc: PairingController, slot_id: u64) -> bool {
+    if pc.active_slot is .Some(cur) && cur == slot_id {
+        pc.close_window()
+        return true
+    }
+    false
+}
+
+pub fn PairingController.complete_failure(mut pc: PairingController, slot_id: u64) {
+    if pc.active_slot is .Some(cur) && cur == slot_id {
+        pc.active_slot = .None
+        pc.active_viewer_key = .None
+        pc.failures += 1
+        if pc.failures >= PAIRING_MAX_FAILURES {
+            pc.open_until_us = 0
+        }
+    }
+}
+
+/// Per-address exponential backoff rate limiter (PROTOCOL.md §2.5: 1 s -> 60 s).
+@derive(Copy, Eq, Show)
+pub struct BackoffEntry {
+    pub failures: u32
+    pub blocked_until_us: u64
+}
+
+pub struct AuthRateLimiter {
+    pub entries: Map<str, BackoffEntry>
+}
+
+pub fn AuthRateLimiter.new() -> AuthRateLimiter {
+    AuthRateLimiter { entries: Map.new() }
+}
+
+pub fn AuthRateLimiter.is_blocked(rl: AuthRateLimiter, addr: str, now_us: u64) -> bool {
+    if rl.entries.get_view(addr) is .Some(e) {
+        e.blocked_until_us > now_us
+    } else {
+        false
+    }
+}
+
+pub fn AuthRateLimiter.record_failure(mut rl: AuthRateLimiter, addr: str, now_us: u64) {
+    let prev = rl.entries.get_cloned(addr) ?? BackoffEntry { failures: 0, blocked_until_us: 0 }
+    let count = prev.failures + 1
+    let shift = std.num.min(count - 1, 6)
+    let wait_sec = std.num.min(1u64 << shift.to_u64(), 60)
+    rl.entries.insert(addr.clone(), BackoffEntry {
+        failures: count,
+        blocked_until_us: now_us + wait_sec * 1_000_000,
+    })
+}
+
+pub fn AuthRateLimiter.record_success(mut rl: AuthRateLimiter, addr: str) {
+    let _ = rl.entries.remove(addr)
+}
+
+pub fn AuthRateLimiter.clear_all(mut rl: AuthRateLimiter) {
+    rl.entries = Map.new()
+}

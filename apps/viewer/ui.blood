@@ -1,0 +1,41 @@
+namespace glide.viewer
+
+/// Render the viewer's saved computer list as a clean status table.
+pub fn render_computer_list(cfg: ViewerConfig) -> str {
+    let out: str = "Glide (Blood edition) — Saved Computers\n"
+    out.push("=======================================\n")
+    if cfg.computers.is_empty() {
+        out.push("  (none yet — run `glide pair <host:port>` to pair a computer)\n")
+        return out
+    }
+    for c in cfg.computers {
+        let fp = if (try std.enc.hex_decode_vec(c.key_hex)).ok() is .Some(raw) {
+            if (try glide.core.copy_32(raw)).ok() is .Some(k) {
+                glide.core.key_fingerprint(k)
+            } else {
+                "invalid-key"
+            }
+        } else {
+            "invalid-key"
+        }
+        out.push("  * ${c.name}  [${c.target}]  key=$fp\n")
+    }
+    out
+}
+
+/// Render a live session HUD summary line (resolution, base/sharp frames, RTT, displays).
+pub fn render_session_hud(sess: ViewerSession) -> str {
+    let res = match sess.canvas.base_config {
+        .Some(vc) => "${vc.width}x${vc.height} codec=${vc.codec}"
+        .None => "negotiating"
+    }
+    let host_kind = match sess.canvas.host_type {
+        1 => "Mac"
+        2 => "Windows"
+        3 => "Linux"
+        _ => "Computer"
+    }
+    let sharp = if sess.canvas.has_sharp_pixels { "4:4:4 sharp" } else { "4:2:0 base" }
+    let fp = glide.core.key_fingerprint(sess.host_key)
+    "Connected to '${sess.canvas.host_name}' ($host_kind, $fp)\n  Video: $res ($sharp)  frames=${sess.canvas.base_frames_decoded} base / ${sess.canvas.sharp_frames_decoded} sharp  rects=${sess.canvas.patch_rects_applied}\n  RTT p50: ${sess.canvas.p50_rtt_us()} us  displays: ${sess.canvas.displays.len()}\n"
+}

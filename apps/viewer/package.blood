@@ -1,0 +1,10 @@
+Package {
+    name: "glide.viewer"
+    version: "1.0.0"
+    entry: "glide.viewer.main"
+    deps: [
+        Dep { name: "glide.core", caps: [] }
+        Dep { name: "glide.udp", caps: [] }
+        Dep { name: "glide.host" }
+    ]
+}

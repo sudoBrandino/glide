@@ -1,0 +1,39 @@
+namespace glide.viewer
+
+@derive(Eq, Show)
+pub struct DecodedFrame {
+    pub width: u16
+    pub height: u16
+    pub is_sharp: bool
+    pub is_keyframe: bool
+    pub payload_hash: [u8; 32]
+}
+
+/// Video decoder service (replace `.Software` with Media Foundation / VideoToolbox / VAAPI).
+pub service VideoDecoder default VideoDecoder.Software {
+    fn reset(config: glide.core.VideoConfig);
+    fn decode(annexb: [u8], is_sharp: bool, width: u16, height: u16, codec: u8) -> DecodedFrame;
+}
+
+/// Presenter / UI surface service (replace `.Headless` with Direct3D 11/12 / Metal / pkg/ui).
+pub service CanvasPresenter default CanvasPresenter.Headless {
+    fn present(frame_id: u32, width: u16, height: u16, is_sharp: bool, dirty_rects: u64);
+}
+
+pub layer VideoDecoder.Software: VideoDecoder {
+    fn reset(_config: glide.core.VideoConfig) {}
+
+    fn decode(annexb: [u8], is_sharp: bool, width: u16, height: u16, codec: u8) -> DecodedFrame {
+        DecodedFrame {
+            width,
+            height,
+            is_sharp,
+            is_keyframe: glide.core.is_annexb_keyframe(annexb, codec),
+            payload_hash: std.crypto.sha256(annexb),
+        }
+    }
+}
+
+pub layer CanvasPresenter.Headless: CanvasPresenter {
+    fn present(_frame_id: u32, _width: u16, _height: u16, _is_sharp: bool, _dirty_rects: u64) {}
+}

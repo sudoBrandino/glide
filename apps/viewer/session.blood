@@ -1,0 +1,246 @@
+namespace glide.viewer
+
+@derive(Copy, Eq, Show)
+pub enum ViewerError {
+    Io
+    Noise
+    Protocol
+    HostKeyChanged
+    PairingWindowClosed
+    AuthRejected { code: u8 }
+    Disconnected
+}
+
+priv fn read_exact_v(fd: std.os.Fd, n: u64) -> Vec<u8> needs { std.sys.Net } fails { ViewerError } {
+    let buf = std.bytes.Bytes.with_capacity(n)
+    while buf.len() < n {
+        let need = n - buf.len()
+        let got = std.sys.Net.recv_upto(fd, mut buf, need) catch { _ => fail .Io }
+        if got == 0 {
+            fail .Disconnected
+        }
+    }
+    buf.into_vec()
+}
+
+pub fn send_client_record(fd: std.os.Fd, mut ch: glide.core.RecordChannel, msg: glide.core.ClientMsg) needs { std.sys.Net } fails { ViewerError } {
+    let pt = glide.core.encode_client_msg(msg)
+    let rec = ch.seal_record(pt) catch { _ => fail .Noise }
+    std.sys.Net.send(fd, rec) catch { _ => fail .Io }
+}
+
+pub fn recv_host_record(fd: std.os.Fd, mut ch: glide.core.RecordChannel) -> glide.core.HostMsg needs { std.sys.Net } fails { ViewerError } {
+    let hdr = read_exact_v(fd, 4)?
+    let r = std.bytes.Reader.new(hdr)
+    let .Some(ct_len_u32) = r.u32_le() else { fail .Protocol }
+    let ct_len = ct_len_u32.to_u64()
+    let cap = if ch.preauth_limit { glide.core.MAX_PREAUTH_RECORD_CIPHERTEXT } else { glide.core.MAX_RECORD_CIPHERTEXT }
+    if ct_len < glide.core.MIN_RECORD_CIPHERTEXT || ct_len > cap {
+        fail .Protocol
+    }
+    let body = read_exact_v(fd, ct_len)?
+    let framed = std.bytes.Bytes.with_capacity(4 + ct_len)
+    framed.push_bytes(hdr)
+    framed.push_bytes(body)
+    let pt = ch.open_record(framed) catch { _ => fail .Noise }
+    glide.core.decode_host_msg(pt) catch { _ => fail .Protocol }
+}
+
+/// Active viewer session.
+pub struct ViewerSession {
+    pub target: str
+    pub host_key: [u8; 32]
+    pub sas: Option<str>
+    pub ch: glide.core.RecordChannel
+    pub canvas: HybridCanvas
+    pub clipboard: glide.core.ClipboardSync
+    pub jitter: glide.core.JitterEstimator
+    pub audio_policy: glide.core.SoundCodecPolicy
+    pub input_caps: u32
+    pub file_caps: u32
+}
+
+/// Build the viewer's ClientHello capability mask.
+pub fn viewer_capability_mask(cfg: ViewerConfig) -> u32 {
+    let caps = glide.core.CAP_HEVC_420 | glide.core.CAP_HEVC_444 | glide.core.CAP_H264_420
+        | glide.core.CAP_INPUT_EXT | glide.core.CAP_DISPLAYS | glide.core.CAP_HOST_STATE
+        | glide.core.CAP_FILES | glide.core.CAP_KEYBOARD_ANSI | glide.core.CAP_POWER
+    if cfg.enable_clipboard {
+        caps = caps | glide.core.CAP_CLIPBOARD | glide.core.CAP_CLIPBOARD_PRIVACY | glide.core.CAP_CLIPBOARD_SWITCH
+    }
+    if cfg.enable_audio {
+        caps = caps | glide.core.CAP_AUDIO_PCM | glide.core.CAP_AUDIO_OPUS
+    }
+    if cfg.enable_udp_video {
+        caps = caps | glide.core.CAP_UDP_VIDEO
+    }
+    caps
+}
+
+/// Perform the Glide v2 viewer handshake, key-pin check, optional SAS pairing, and ClientHello.
+pub fn connect_viewer_session(
+    fd: std.os.Fd,
+    target: str,
+    viewer_priv: [u8; 32],
+    mut config: ViewerConfig,
+    auto_confirm_pair: bool,
+) -> ViewerSession needs { std.sys.Net, std.sys.Random, VideoDecoder, CanvasPresenter } fails { ViewerError } {
+    let cpre = glide.core.encode_client_preamble(glide.core.PROTOCOL_VERSION, glide.core.PROTOCOL_VERSION)
+    let hs = glide.core.HandshakeXX.new(true, viewer_priv, cpre, .None)
+    let empty: [u8; 0] = []
+    let msg1 = hs.write_message(empty) catch { _ => fail .Noise }
+    let msg1_f = glide.core.frame_handshake_msg(msg1) catch { _ => fail .Noise }
+    let flight1 = std.bytes.Bytes.with_capacity(24 + msg1_f.len())
+    flight1.push_bytes(cpre)
+    flight1.push_bytes(msg1_f)
+    std.sys.Net.send(fd, flight1) catch { _ => fail .Io }
+
+    let hpre_bytes = read_exact_v(fd, glide.core.HOST_PREAMBLE_LEN)?
+    let hpre = glide.core.decode_host_preamble(hpre_bytes) catch { _ => fail .Protocol }
+    if hpre.status != glide.core.ST_OK {
+        fail .AuthRejected { code: hpre.status.to_u8() }
+    }
+    let m2_len_b = read_exact_v(fd, 2)?
+    let r2 = std.bytes.Reader.new(m2_len_b)
+    let m2_len = (r2.u16_le() ?? 0u16).to_u64()
+    if m2_len == 0 || m2_len > glide.core.MAX_HANDSHAKE_MSG {
+        fail .Protocol
+    }
+    let msg2 = read_exact_v(fd, m2_len)?
+    let m2_raw = hs.read_message(msg2) catch { _ => fail .Noise }
+    let m2 = glide.core.decode_msg2_payload(m2_raw) catch { _ => fail .Protocol }
+    if m2.version != hpre.version {
+        fail .Protocol
+    }
+    let .Some(host_key) = hs.remote_static() else { fail .Noise }
+
+    // Check pin BEFORE sending msg3 (impostor never learns viewer static key!).
+    let pins = config.to_pin_store()
+    let pair_request = false
+    match pins.check_host(target, host_key, true) {
+        .MatchedPinned | .MatchedKnownElsewhere { .. } => pair_request = false
+        .KeyChanged { .. } => fail .HostKeyChanged
+        .Unpinned => {
+            if (m2.flags & glide.core.HOST_FLAG_PAIRING_OPEN) == 0 {
+                fail .PairingWindowClosed
+            }
+            pair_request = true
+        }
+    }
+
+    let n_v = glide.core.random_32() catch { _ => fail .Noise }
+    let m3_pl = glide.core.encode_msg3_payload(glide.core.Msg3Payload {
+        flags: if pair_request { glide.core.VIEWER_FLAG_PAIR_REQUEST } else { 0u8 },
+        viewer_nonce: n_v,
+        viewer_name: config.viewer_name.clone(),
+    })
+    let msg3 = hs.write_message(m3_pl) catch { _ => fail .Noise }
+    let msg3_f = glide.core.frame_handshake_msg(msg3) catch { _ => fail .Noise }
+    std.sys.Net.send(fd, msg3_f) catch { _ => fail .Io }
+
+    let (send_c, recv_c) = hs.split() catch { _ => fail .Noise }
+    let ch = glide.core.RecordChannel.new(move send_c, move recv_c)
+    let sas_opt: Option<str> = .None
+
+    if pair_request {
+        let rev = recv_host_record(fd, mut ch)?
+        let .PairReveal { host_nonce } = rev else { fail .Protocol }
+        if !glide.core.verify_commitment(m2.commitment, host_nonce) {
+            fail .Noise
+        }
+        let sas = glide.core.compute_sas(hs.handshake_hash(), n_v, host_nonce)
+        sas_opt = .Some(sas)
+        send_client_record(fd, mut ch, .PairConfirm { matched: auto_confirm_pair })?
+        let auth = recv_host_record(fd, mut ch)?
+        match auth {
+            .AuthResult { code: 0 } => ()
+            .AuthResult { code } => fail .AuthRejected { code }
+            _ => fail .Protocol
+        }
+        config.save_computer(target, target, host_key, "2026-12-26T00:00:00Z")
+    }
+
+    ch.set_authenticated()
+    send_client_record(fd, mut ch, .ClientHello {
+        version: glide.core.PROTOCOL_VERSION,
+        codec_caps: viewer_capability_mask(config),
+        view_w: 1920,
+        view_h: 1080,
+        mode: config.default_mode,
+        max_fps: config.max_fps,
+        client_name: config.viewer_name.clone(),
+    })?
+
+    let sess = ViewerSession {
+        target: target.clone(),
+        host_key,
+        sas: sas_opt,
+        ch,
+        canvas: HybridCanvas.new(),
+        clipboard: glide.core.ClipboardSync.new(glide.core.CLIP_CAP_TEXT, glide.core.CLIP_DEFAULT_MAX_BYTES),
+        jitter: glide.core.JitterEstimator.new(10_000),
+        audio_policy: glide.core.SoundCodecPolicy.new(false, false),
+        input_caps: 0,
+        file_caps: 0,
+    }
+    // Wait for ServerHello (reject AuthResult != 0 cleanly if host forgot us)
+    let first = recv_host_record(fd, mut sess.ch)?
+    match first {
+        .AuthResult { code } => fail .AuthRejected { code }
+        other => sess.handle_host_msg(0, other)
+    }
+    sess
+}
+
+/// Apply one decoded HostMsg to viewer session state.
+pub fn ViewerSession.handle_host_msg(
+    mut s: ViewerSession,
+    now_us: u64,
+    msg: glide.core.HostMsg,
+) needs { VideoDecoder, CanvasPresenter } {
+    match msg {
+        .ServerHello { version: _, host_name, video } => {
+            s.canvas.host_name = host_name.clone()
+            s.canvas.apply_video_config(video)
+        }
+        .VideoConfigMsg { video } => s.canvas.apply_video_config(video)
+        .SharpLayerConfig { video } => s.canvas.apply_sharp_config(video)
+        .VideoFrame { frame_id, capture_time_us: _, flags, rects, data } => {
+            s.canvas.apply_frame(frame_id, flags, rects, data)
+        }
+        .DisplayList { streamed_id, selected_id: _, displays } => {
+            s.canvas.streamed_display = streamed_id
+            s.canvas.displays = displays.clone()
+        }
+        .DisplayChanged { display_id, reason: _, requested_id: _ } => {
+            s.canvas.streamed_display = display_id
+        }
+        .CursorPos { x, y, visible } => {
+            s.canvas.cursor_x = x
+            s.canvas.cursor_y = y
+            s.canvas.cursor_visible = visible
+        }
+        .InputCaps { flags } => s.input_caps = flags
+        .FileCaps { flags, max_total_bytes: _, max_files: _ } => s.file_caps = flags
+        .HostState { screen, access } => {
+            s.canvas.host_state_screen = screen
+            s.canvas.host_state_access = access
+        }
+        .HostType { kind } => s.canvas.host_type = kind
+        .SoundCaps { flags } => {
+            s.audio_policy.host_supports_opus = (flags & glide.core.SOUND_CAP_OPUS) != 0
+        }
+        .AudioFrame { seq, capture_time_us, payload: _ } => {
+            let _ = s.jitter.observe(seq, capture_time_us, now_us)
+        }
+        .Pong { client_time_us, host_time_us: _ } => {
+            if now_us >= client_time_us {
+                s.canvas.record_rtt(now_us - client_time_us)
+            }
+        }
+        .Clipboard { seq: _, items } => {
+            let _ = s.clipboard.on_remote(0, items)
+        }
+        _ => ()
+    }
+}

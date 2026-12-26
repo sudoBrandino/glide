@@ -1,0 +1,35 @@
+namespace glide.ios
+
+// C ABI entry points for embedding `glide.ios` as an `ios-arm64` staticlib (`--emit staticlib --emit-header`).
+
+@export("glide_ios_protocol_version")
+pub fn glide_ios_protocol_version() -> u16 {
+    glide.core.PROTOCOL_VERSION
+}
+
+@export("glide_ios_check_away_link")
+pub fn glide_ios_check_away_link(raw: [u8]) -> i32 {
+    let text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => return -1 }
+    let parsed = try glide.core.parse_away_link(text)
+    if parsed.is_ok() { 1 } else { 0 }
+}
+
+@export("glide_ios_validate_typed_text")
+pub fn glide_ios_validate_typed_text(raw: [u8]) -> i32 {
+    let text = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => return 0 }
+    if glide.core.validate_typed_text(text) { 1 } else { 0 }
+}
+
+@export("glide_ios_check_udp_offer")
+pub fn glide_ios_check_udp_offer(version: u8, port: u16, conn_id: u32, max_datagram: u16) -> i32 {
+    if version == glide.udp.UDP_VERSION
+        && port != 0
+        && conn_id != 0
+        && max_datagram >= glide.udp.UDP_MIN_MAX_DATAGRAM
+        && max_datagram <= glide.udp.UDP_MAX_MAX_DATAGRAM
+    {
+        1
+    } else {
+        0
+    }
+}

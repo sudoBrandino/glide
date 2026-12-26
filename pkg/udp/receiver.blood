@@ -1,0 +1,270 @@
+namespace glide.udp
+
+/// Reassembly entry for one in-flight UDP video message (§9.3).
+pub struct RxMessage {
+    pub msg_seq: u32
+    pub flags: u8
+    pub msg_len: u32
+    pub frag_count: u16
+    pub received_count: u16
+    pub highest_frag_seen: u16
+    pub received_mask: Vec<bool>
+    pub data: Vec<u8>
+    pub deadline_start_us: Option<u64>
+}
+
+/// Viewer-side UDP video receiver state machine (§9.3–§9.4):
+/// Reassembly, ordered delivery, abandoning, resync tracking, and NACK Feedback generation.
+pub struct UdpVideoReceiver {
+    pub conn_id: u32
+    pub key_h2c: [u8; 32]
+    pub key_c2h: [u8; 32]
+    pub max_datagram: u16
+    pub epoch: u16
+    pub next_seq: u32
+    pub next_pkt_seq: u64
+    pub replay: ReplayWindow
+    pub highest_rx: u64
+    pub rx_packets: u32
+    pub rx_bytes: u32
+    pub srtt_us: u64
+    pub resync_after: u32
+    pub pending: Vec<RxMessage>
+    pub delivered: Vec<Vec<u8>>
+    pub last_frag_arrival_us: u64
+}
+
+pub fn UdpVideoReceiver.new(
+    conn_id: u32,
+    key_h2c: [u8; 32],
+    key_c2h: [u8; 32],
+    max_datagram: u16,
+    epoch: u16,
+) -> UdpVideoReceiver {
+    UdpVideoReceiver {
+        conn_id,
+        key_h2c,
+        key_c2h,
+        max_datagram,
+        epoch,
+        next_seq: 0,
+        next_pkt_seq: 0,
+        replay: ReplayWindow.new(),
+        highest_rx: 0,
+        rx_packets: 0,
+        rx_bytes: 0,
+        srtt_us: 40_000,
+        resync_after: UDP_NO_RESYNC,
+        pending: [],
+        delivered: [],
+        last_frag_arrival_us: 0,
+    }
+}
+
+pub fn UdpVideoReceiver.switch_epoch(mut rx: UdpVideoReceiver, new_epoch: u16) {
+    rx.epoch = new_epoch
+    rx.next_seq = 0
+    rx.resync_after = UDP_NO_RESYNC
+    rx.pending.clear()
+}
+
+/// Compute deadline duration in microseconds per PROTOCOL.md §9.3.
+pub fn abandon_deadline_us(srtt_us: u64) -> u64 {
+    let most = std.num.clamp((srtt_us * 3 / 2) + 40_000, 250_000, 800_000)
+    std.num.clamp(srtt_us * 4 + 20_000, 40_000, most)
+}
+
+/// Process an inbound encrypted UDP datagram from the host.
+/// Returns any immediate ProbeAck datagram to send back.
+pub fn UdpVideoReceiver.on_datagram(mut rx: UdpVideoReceiver, now_us: u64, datagram: [u8]) -> Option<Vec<u8>> fails { Error } {
+    let (seq, raw) = open_datagram(rx.key_h2c, rx.conn_id, mut rx.replay, datagram)?
+    if seq > rx.highest_rx {
+        rx.highest_rx = seq
+    }
+    rx.rx_packets = rx.rx_packets.wrapping_add(1)
+    rx.rx_bytes = rx.rx_bytes.wrapping_add(datagram.len().to_u32())
+    let pl = decode_udp_payload(raw)?
+    match pl {
+        .Probe { probe_id, sent_us } => {
+            let ack = encode_udp_payload(.ProbeAck { probe_id, sent_us })
+            let d = seal_datagram(rx.key_c2h, rx.conn_id, rx.next_pkt_seq, ack)?
+            rx.next_pkt_seq += 1
+            return .Some(d)
+        }
+        .ProbeAck { probe_id: _, sent_us } => {
+            if now_us >= sent_us {
+                let sample = now_us - sent_us
+                rx.srtt_us = (rx.srtt_us * 7 + sample) / 8
+            }
+            return .None
+        }
+        .Fragment { flags, epoch, msg_seq, msg_len, frag_index, frag_count, sent_us: _, data } => {
+            if epoch != rx.epoch || msg_seq < rx.next_seq {
+                return .None
+            }
+            let fsize = frag_payload_size(rx.max_datagram)
+            let expected_count = (msg_len.to_u64() + fsize - 1) / fsize
+            if expected_count != frag_count.to_u64() {
+                return .None
+            }
+            let start = frag_index.to_u64() * fsize
+            let expected_len = std.num.min(fsize, msg_len.to_u64() - start)
+            if data.len() != expected_len {
+                return .None
+            }
+            rx.last_frag_arrival_us = now_us
+            let sig_flags = flags & 0b0000_1010
+
+            // Find or create RxMessage
+            let found_idx: Option<u64> = .None
+            for i in 0..rx.pending.len() {
+                if rx.pending[i].msg_seq == msg_seq {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            let idx = match found_idx {
+                .Some(i) => i
+                .None => {
+                    let mask = Vec.filled(frag_count.to_u64(), false)
+                    let buf = Vec.filled(msg_len.to_u64(), 0u8)
+                    rx.pending.push(RxMessage {
+                        msg_seq,
+                        flags: sig_flags,
+                        msg_len,
+                        frag_count,
+                        received_count: 0,
+                        highest_frag_seen: 0,
+                        received_mask: mask,
+                        data: buf,
+                        deadline_start_us: .None,
+                    })
+                    rx.pending.len() - 1
+                }
+            }
+
+            // Validate field agreement against first fragment
+            if rx.pending[idx].msg_len != msg_len
+                || rx.pending[idx].frag_count != frag_count
+                || rx.pending[idx].flags != sig_flags
+            {
+                return .None
+            }
+            if !rx.pending[idx].received_mask[frag_index.to_u64()] {
+                rx.pending[idx].received_mask[frag_index.to_u64()] = true
+                rx.pending[idx].received_count += 1
+                if frag_index > rx.pending[idx].highest_frag_seen {
+                    rx.pending[idx].highest_frag_seen = frag_index
+                }
+                for b in 0..data.len() {
+                    rx.pending[idx].data[start + b] = data[b]
+                }
+            }
+            if frag_index + 1 == frag_count && rx.pending[idx].deadline_start_us.is_none() {
+                rx.pending[idx].deadline_start_us = .Some(now_us)
+            }
+            // Start deadline clock on earlier incomplete messages
+            for j in 0..rx.pending.len() {
+                if rx.pending[j].msg_seq < msg_seq && rx.pending[j].deadline_start_us.is_none() {
+                    rx.pending[j].deadline_start_us = .Some(now_us)
+                }
+            }
+            rx.flush_deliverable()
+            .None
+        }
+        .Feedback { .. } => fail .BadPayload
+    }
+}
+
+priv fn UdpVideoReceiver.flush_deliverable(mut rx: UdpVideoReceiver) {
+    loop {
+        let match_idx: Option<u64> = .None
+        for i in 0..rx.pending.len() {
+            if rx.pending[i].msg_seq == rx.next_seq && rx.pending[i].received_count == rx.pending[i].frag_count {
+                match_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = match_idx else { break }
+        let msg = rx.pending.remove(idx) catch { std.NotFound { .. } => break }
+        let is_resync = (msg.flags & FRAG_FLAG_RESYNC) != 0
+        if rx.resync_after != UDP_NO_RESYNC {
+            if is_resync && msg.msg_seq > rx.resync_after {
+                rx.resync_after = UDP_NO_RESYNC
+                rx.delivered.push(move msg.data)
+            }
+        } else {
+            rx.delivered.push(move msg.data)
+        }
+        rx.next_seq += 1
+    }
+}
+
+/// Abandon any expired incomplete head messages at now_us.
+pub fn UdpVideoReceiver.tick(mut rx: UdpVideoReceiver, now_us: u64) {
+    let limit = abandon_deadline_us(rx.srtt_us)
+    loop {
+        let head_idx: Option<u64> = .None
+        for i in 0..rx.pending.len() {
+            if rx.pending[i].msg_seq == rx.next_seq {
+                head_idx = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = head_idx else { break }
+        if rx.pending[idx].deadline_start_us is .Some(started) && now_us >= started + limit {
+            let msg = rx.pending.remove(idx) catch { std.NotFound { .. } => break }
+            let indep = (msg.flags & FRAG_FLAG_INDEPENDENT) != 0
+            if !indep {
+                rx.resync_after = msg.msg_seq
+            }
+            rx.next_seq += 1
+            rx.flush_deliverable()
+        } else {
+            break
+        }
+    }
+}
+
+/// Collect NACK ranges for missing fragments of incomplete messages and seal a Feedback datagram.
+pub fn UdpVideoReceiver.build_feedback(mut rx: UdpVideoReceiver) -> Vec<u8> fails { Error } {
+    let nacks: Vec<NackRange> = []
+    for m in rx.pending {
+        if m.received_count < m.frag_count {
+            let i: u64 = 0
+            while i < m.frag_count.to_u64() && nacks.len() < UDP_MAX_NACK_RANGES {
+                if !m.received_mask[i] {
+                    let start = i
+                    while i < m.frag_count.to_u64() && !m.received_mask[i] {
+                        i += 1
+                    }
+                    nacks.push(NackRange {
+                        msg_seq: m.msg_seq,
+                        first_frag: start.to_u16(),
+                        count: (i - start).to_u16(),
+                    })
+                } else {
+                    i += 1
+                }
+            }
+        }
+    }
+    let pl = encode_udp_payload(.Feedback {
+        epoch: rx.epoch,
+        next_seq: rx.next_seq,
+        highest_rx: rx.highest_rx,
+        rx_packets: rx.rx_packets,
+        rx_bytes: rx.rx_bytes,
+        queue_delay_us: 0,
+        resync_after: rx.resync_after,
+        nacks,
+    })
+    let d = seal_datagram(rx.key_c2h, rx.conn_id, rx.next_pkt_seq, pl)?
+    rx.next_pkt_seq += 1
+    d
+}
+
+/// Drain all completely reassembled frames in order.
+pub fn UdpVideoReceiver.take_delivered(mut rx: UdpVideoReceiver) -> Vec<Vec<u8>> {
+    std.mem.replace(mut rx.delivered, [])
+}

@@ -1,0 +1,177 @@
+namespace glide.host
+
+@derive(Copy, Eq, Show)
+pub enum TransportError {
+    Io
+    Noise
+    Protocol
+    AuthRejected { code: u8 }
+    Disconnected
+}
+
+/// Read exactly `n` bytes from a blocking TCP socket.
+pub fn read_exact(fd: std.os.Fd, n: u64) -> Vec<u8> needs { std.sys.Net } fails { TransportError } {
+    let buf = std.bytes.Bytes.with_capacity(n)
+    while buf.len() < n {
+        let need = n - buf.len()
+        let got = std.sys.Net.recv_upto(fd, mut buf, need) catch { _ => fail .Io }
+        if got == 0 {
+            fail .Disconnected
+        }
+    }
+    buf.into_vec()
+}
+
+/// Write a sealed Glide v2 record to TCP.
+pub fn send_host_record(fd: std.os.Fd, mut ch: glide.core.RecordChannel, msg: glide.core.HostMsg) needs { std.sys.Net } fails { TransportError } {
+    let pt = glide.core.encode_host_msg(msg)
+    let rec = ch.seal_record(pt) catch { _ => fail .Noise }
+    std.sys.Net.send(fd, rec) catch { _ => fail .Io }
+}
+
+/// Read and open one Glide v2 record from TCP and decode it as a ClientMsg.
+pub fn recv_client_record(fd: std.os.Fd, mut ch: glide.core.RecordChannel) -> glide.core.ClientMsg needs { std.sys.Net } fails { TransportError } {
+    let hdr = read_exact(fd, 4)?
+    let r = std.bytes.Reader.new(hdr)
+    let .Some(ct_len_u32) = r.u32_le() else { fail .Protocol }
+    let ct_len = ct_len_u32.to_u64()
+    let cap = if ch.preauth_limit { glide.core.MAX_PREAUTH_RECORD_CIPHERTEXT } else { glide.core.MAX_RECORD_CIPHERTEXT }
+    if ct_len < glide.core.MIN_RECORD_CIPHERTEXT || ct_len > cap {
+        fail .Protocol
+    }
+    let body = read_exact(fd, ct_len)?
+    let framed = std.bytes.Bytes.with_capacity(4 + ct_len)
+    framed.push_bytes(hdr)
+    framed.push_bytes(body)
+    let pt = ch.open_record(framed) catch { _ => fail .Noise }
+    glide.core.decode_client_msg(pt) catch { _ => fail .Protocol }
+}
+
+/// Run the host side of a Glide v2 Noise XX handshake + pairing/pin auth on an accepted TCP socket.
+/// If `auto_confirm_pair` is true and pairing is open, confirms the SAS automatically (for CLI/tests).
+pub fn accept_glide_connection(
+    fd: std.os.Fd,
+    host_priv: [u8; 32],
+    mut config: HostConfig,
+    mut pairing: glide.core.PairingController,
+    auto_confirm_pair: bool,
+) -> (glide.core.RecordChannel, HostSession, Option<str>) needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { TransportError } {
+    let pre_bytes = read_exact(fd, glide.core.CLIENT_PREAMBLE_LEN)?
+    let cpre = glide.core.decode_client_preamble(pre_bytes) catch { _ => fail .Protocol }
+    let msg1_len_b = read_exact(fd, 2)?
+    let r1 = std.bytes.Reader.new(msg1_len_b)
+    let msg1_len = (r1.u16_le() ?? 0u16).to_u64()
+    if msg1_len == 0 || msg1_len > glide.core.MAX_HANDSHAKE_MSG {
+        fail .Protocol
+    }
+    let msg1 = read_exact(fd, msg1_len)?
+
+    let .Some(neg_ver) = glide.core.negotiate_version(cpre) else {
+        let rej = glide.core.encode_host_preamble(glide.core.PROTOCOL_VERSION, glide.core.ST_UNSUPPORTED_VERSION)
+        let _ = try std.sys.Net.send(fd, rej)
+        fail .Protocol
+    }
+    let now_us = std.sys.Clock.now() / 1000
+    let pair_open = pairing.is_open(now_us)
+    let n_h = glide.core.random_32() catch { _ => fail .Noise }
+    let commit = glide.core.pair_commitment(n_h)
+
+    let hs = glide.core.HandshakeXX.new(false, host_priv, pre_bytes, .None)
+    let m1_pl = hs.read_message(msg1) catch { _ => fail .Noise }
+    if !m1_pl.is_empty() {
+        fail .Protocol
+    }
+    let m2_pl = glide.core.encode_msg2_payload(glide.core.Msg2Payload {
+        version: neg_ver,
+        flags: if pair_open { glide.core.HOST_FLAG_PAIRING_OPEN } else { 0u8 },
+        commitment: commit,
+    })
+    let msg2 = hs.write_message(m2_pl) catch { _ => fail .Noise }
+    let msg2_framed = glide.core.frame_handshake_msg(msg2) catch { _ => fail .Noise }
+    let flight2 = std.bytes.Bytes.with_capacity(8 + msg2_framed.len())
+    flight2.push_bytes(glide.core.encode_host_preamble(neg_ver, glide.core.ST_OK))
+    flight2.push_bytes(msg2_framed)
+    std.sys.Net.send(fd, flight2) catch { _ => fail .Io }
+
+    let msg3_len_b = read_exact(fd, 2)?
+    let r3 = std.bytes.Reader.new(msg3_len_b)
+    let msg3_len = (r3.u16_le() ?? 0u16).to_u64()
+    if msg3_len == 0 || msg3_len > glide.core.MAX_HANDSHAKE_MSG {
+        fail .Protocol
+    }
+    let msg3 = read_exact(fd, msg3_len)?
+    let m3_raw = hs.read_message(msg3) catch { _ => fail .Noise }
+    let m3 = glide.core.decode_msg3_payload(m3_raw) catch { _ => fail .Protocol }
+    let .Some(viewer_key) = hs.remote_static() else { fail .Noise }
+
+    let (send_c, recv_c) = hs.split() catch { _ => fail .Noise }
+    let ch = glide.core.RecordChannel.new(move send_c, move recv_c)
+    let want_pair = (m3.flags & glide.core.VIEWER_FLAG_PAIR_REQUEST) != 0
+    let sas_opt: Option<str> = .None
+
+    if want_pair {
+        match pairing.request_pair(now_us, viewer_key) {
+            .WindowClosed => {
+                send_host_record(fd, mut ch, .AuthResult { code: glide.core.AUTH_PAIRING_CLOSED })?
+                fail .AuthRejected { code: glide.core.AUTH_PAIRING_CLOSED }
+            }
+            .Contested { other_slot_id: _ } => {
+                send_host_record(fd, mut ch, .AuthResult { code: glide.core.AUTH_BUSY })?
+                fail .AuthRejected { code: glide.core.AUTH_BUSY }
+            }
+            .Accepted { slot_id, replaced_stale: _ } => {
+                send_host_record(fd, mut ch, .PairReveal { host_nonce: n_h })?
+                let sas = glide.core.compute_sas(hs.handshake_hash(), m3.viewer_nonce, n_h)
+                sas_opt = .Some(sas)
+                let confirm = recv_client_record(fd, mut ch)?
+                let viewer_ok = match confirm {
+                    .PairConfirm { matched } => matched
+                    _ => false
+                }
+                if viewer_ok && auto_confirm_pair && pairing.complete_success(slot_id) {
+                    config.add_paired_viewer(m3.viewer_name, viewer_key, "2026-12-26T00:00:00Z")
+                    send_host_record(fd, mut ch, .AuthResult { code: glide.core.AUTH_OK })?
+                } else {
+                    pairing.complete_failure(slot_id)
+                    send_host_record(fd, mut ch, .AuthResult { code: glide.core.AUTH_DECLINED })?
+                    fail .AuthRejected { code: glide.core.AUTH_DECLINED }
+                }
+            }
+        }
+    } else if !config.is_viewer_paired(viewer_key) {
+        send_host_record(fd, mut ch, .AuthResult { code: glide.core.AUTH_UNKNOWN_VIEWER })?
+        fail .AuthRejected { code: glide.core.AUTH_UNKNOWN_VIEWER }
+    }
+
+    ch.set_authenticated()
+    let session = HostSession.new(config, m3.viewer_name, viewer_key)
+    (ch, session, sas_opt)
+}
+
+/// Serve messages on an authenticated TCP session until disconnect or `max_messages` (0 = unlimited).
+pub fn serve_host_session(
+    fd: std.os.Fd,
+    mut ch: glide.core.RecordChannel,
+    mut session: HostSession,
+    max_messages: u64,
+) needs { std.sys.Net, std.sys.Clock, DisplayCapture, VideoEncoder, InputInjector } fails { TransportError } {
+    let handled: u64 = 0
+    loop {
+        if max_messages > 0 && handled >= max_messages {
+            break
+        }
+        let msg = recv_client_record(fd, mut ch) catch {
+            TransportError.Disconnected => break
+            e => fail e
+        }
+        let now_us = std.sys.Clock.now() / 1000
+        let replies = session.on_client_msg(now_us, msg)
+        for r in move replies {
+            send_host_record(fd, mut ch, r)?
+        }
+        if session.maybe_produce_sharp(now_us) is .Some(sharp_msg) {
+            send_host_record(fd, mut ch, sharp_msg)?
+        }
+        handled += 1
+    }
+}

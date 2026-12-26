@@ -1,0 +1,9 @@
+Package {
+    name: "glide.udp"
+    version: "1.0.0"
+    caps: []
+    test_caps: [.Fs, .Clock, .Random, .Env]
+    deps: [
+        Dep { name: "glide.core", caps: [] }
+    ]
+}

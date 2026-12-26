@@ -1,0 +1,11 @@
+Package {
+    name: "glide.ios"
+    version: "1.0.0"
+    caps: []
+    test_caps: [.Clock, .Random]
+    ffi: Ffi { symbols: ["glide_ios_*"] }
+    deps: [
+        Dep { name: "glide.core", caps: [] }
+        Dep { name: "glide.udp", caps: [] }
+    ]
+}

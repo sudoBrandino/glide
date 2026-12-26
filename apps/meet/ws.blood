@@ -1,0 +1,202 @@
+namespace glide.meet
+
+pub const WS_MAGIC_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+pub const WS_OP_TEXT: u8 = 0x01
+pub const WS_OP_BINARY: u8 = 0x02
+pub const WS_OP_CLOSE: u8 = 0x08
+pub const WS_OP_PING: u8 = 0x09
+pub const WS_OP_PONG: u8 = 0x0A
+
+@derive(Copy, Eq, Show)
+pub enum WsError {
+    BadRequest
+    Unauthorized
+    NotFound
+    MalformedFrame
+    PayloadTooLarge
+}
+
+@derive(Eq, Show)
+pub struct WsFrame {
+    pub fin: bool
+    pub opcode: u8
+    pub payload: Vec<u8>
+}
+
+/// RFC 6455 §4.2.2 Sec-WebSocket-Accept = Base64(SHA-1(key || GUID)).
+pub fn ws_accept_key(client_key: str) -> str {
+    let joined = std.bytes.Bytes.with_capacity(client_key.len() + WS_MAGIC_GUID.len())
+    joined.push_str(client_key.trim())
+    joined.push_str(WS_MAGIC_GUID)
+    let digest = std.crypto.sha1(joined)
+    std.enc.base64_str(digest, .Standard)
+}
+
+@derive(Eq, Show)
+pub enum HttpUpgradeDecision {
+    Greeting { response: str }
+    Upgrade { key_index: u64, response: str }
+    Reject { status: u16, response: str }
+}
+
+priv fn lower_header_name(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Evaluate an HTTP/1.1 upgrade request for `/v1/meet` or `/` (AWAY_PROTOCOL.md §3.1).
+pub fn handle_http_request(raw_head: str, valid_keys: [str]) -> HttpUpgradeDecision {
+    let lines = raw_head.lines()
+    if lines.is_empty() {
+        return .Reject { status: 400, response: "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" }
+    }
+    let req_parts = lines[0].trim().split(" ")
+    if req_parts.len() < 2 || req_parts[0] != "GET" {
+        return .Reject { status: 404, response: "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" }
+    }
+    let path = req_parts[1]
+    if path == "/" {
+        let body = "Glide meeting point (Blood edition).\n"
+        return .Greeting {
+            response: "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body",
+        }
+    }
+    if path != "/v1/meet" {
+        return .Reject { status: 404, response: "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" }
+    }
+
+    let auth_bearer: str = ""
+    let ws_key: str = ""
+    let has_upgrade = false
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { break }
+        if (try line.find(":")).ok() is .Some(col) {
+            let kv: view str = line[0..col]
+            let vv: view str = line[(col + 1)..line.len()]
+            let name = lower_header_name(kv.trim())
+            let val = vv.trim()
+            if name == "authorization" && val.starts_with("Bearer ") {
+                let tv: view str = val[7..val.len()]
+                auth_bearer = tv.trim()
+            } else if name == "sec-websocket-key" {
+                ws_key = val
+            } else if name == "upgrade" && lower_header_name(val) == "websocket" {
+                has_upgrade = true
+            }
+        }
+    }
+
+    // Constant-time check against every configured key (always checks all keys).
+    let matched_idx: Option<u64> = .None
+    let bearer_bytes = std.bytes.of_str(auth_bearer)
+    for idx in 0..valid_keys.len() {
+        let k_bytes = std.bytes.of_str(valid_keys[idx])
+        if std.crypto.ct_eq(bearer_bytes, k_bytes) {
+            matched_idx = .Some(idx)
+        }
+    }
+    let .Some(key_index) = matched_idx else {
+        return .Reject { status: 401, response: "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" }
+    }
+    if !has_upgrade || ws_key.is_empty() {
+        return .Reject { status: 400, response: "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" }
+    }
+    let accept = ws_accept_key(ws_key)
+    .Upgrade {
+        key_index,
+        response: "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n",
+    }
+}
+
+/// Encode a server -> client unmasked RFC 6455 WebSocket frame.
+pub fn encode_ws_server_frame(opcode: u8, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(10 + payload.len())
+    out.push_byte(0x80 | (opcode & 0x0F))
+    let len = payload.len()
+    if len <= 125 {
+        out.push_byte(len.to_u8())
+    } else if len <= 65535 {
+        out.push_byte(126)
+        out.push_u16_be(len.to_u16())
+    } else {
+        out.push_byte(127)
+        out.push_u64_be(len)
+    }
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+/// Encode a client -> server masked RFC 6455 WebSocket frame.
+priv fn encode_ws_client_frame(opcode: u8, mask: [u8; 4], payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(14 + payload.len())
+    out.push_byte(0x80 | (opcode & 0x0F))
+    let len = payload.len()
+    if len <= 125 {
+        out.push_byte(0x80 | len.to_u8())
+    } else if len <= 65535 {
+        out.push_byte(0x80 | 126)
+        out.push_u16_be(len.to_u16())
+    } else {
+        out.push_byte(0x80 | 127)
+        out.push_u64_be(len)
+    }
+    out.push_bytes(mask)
+    for i in 0..len {
+        out.push_byte(payload[i] ^ mask[i % 4])
+    }
+    out.into_vec()
+}
+
+/// Try to decode one complete WebSocket frame from `buf`, consuming its bytes on success.
+pub fn decode_ws_frame(mut buf: std.bytes.Bytes, max_payload: u64) -> Option<WsFrame> fails { WsError } {
+    if buf.len() < 2 {
+        return .None
+    }
+    let view = buf.view_of()
+    let b0 = view[0]
+    let b1 = view[1]
+    let fin = (b0 & 0x80) != 0
+    let opcode = b0 & 0x0F
+    let masked = (b1 & 0x80) != 0
+    let len7 = (b1 & 0x7F).to_u64()
+    let pos: u64 = 2
+    let payload_len: u64 = if len7 <= 125 {
+        len7
+    } else if len7 == 126 {
+        if buf.len() < 4 { return .None }
+        let r = std.bytes.Reader.new(view[2..4])
+        pos = 4
+        (r.u16_be() ?? 0u16).to_u64()
+    } else {
+        if buf.len() < 10 { return .None }
+        let r = std.bytes.Reader.new(view[2..10])
+        pos = 10
+        r.u64_be() ?? 0
+    }
+    if payload_len > max_payload {
+        fail .PayloadTooLarge
+    }
+    let mask_len: u64 = if masked { 4 } else { 0 }
+    let total = pos + mask_len + payload_len
+    if buf.len() < total {
+        return .None
+    }
+    let mask: [u8; 4] = if masked {
+        [view[pos], view[pos + 1], view[pos + 2], view[pos + 3]]
+    } else {
+        [0, 0, 0, 0]
+    }
+    let data_start = pos + mask_len
+    let payload = std.bytes.Bytes.with_capacity(payload_len)
+    for i in 0..payload_len {
+        let raw_b = view[data_start + i]
+        payload.push_byte(if masked { raw_b ^ mask[i % 4] } else { raw_b })
+    }
+    buf.consume(total)
+    .Some(WsFrame { fin, opcode, payload: payload.into_vec() })
+}

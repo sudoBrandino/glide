@@ -1,0 +1,150 @@
+namespace glide.core
+
+@derive(Eq, Show)
+pub struct DisplayIdentity {
+    pub id: u32
+    pub vendor: u32
+    pub model: u32
+    pub serial: u32
+    pub name: str
+}
+
+/// Extract stable identity from a DisplayEntry.
+pub fn DisplayEntry.identity(d: DisplayEntry) -> DisplayIdentity {
+    DisplayIdentity {
+        id: d.id,
+        vendor: d.vendor,
+        model: d.model,
+        serial: d.serial,
+        name: d.name.clone(),
+    }
+}
+
+/// Normative display identity matching (PROTOCOL.md §3.5):
+/// 1. Same id AND same (vendor, model, serial), if any;
+/// 2. If remembered serial != 0: first entry with same (vendor, model, serial), else None;
+/// 3. (remembered serial == 0): entries with same vendor, model and serial == 0
+///    (when vendor == 0 && model == 0, name must also equal), preferring first with equal name,
+///    else first; else None.
+pub fn match_display(want: DisplayIdentity, list: [DisplayEntry]) -> Option<u32> {
+    // Rule 1
+    for d in list {
+        if d.id == want.id && d.vendor == want.vendor && d.model == want.model && d.serial == want.serial {
+            if want.vendor != 0 || want.model != 0 || want.serial != 0 || d.name == want.name {
+                return .Some(d.id)
+            }
+        }
+    }
+    // Rule 2
+    if want.serial != 0 {
+        for d in list {
+            if d.vendor == want.vendor && d.model == want.model && d.serial == want.serial {
+                return .Some(d.id)
+            }
+        }
+        return .None
+    }
+    // Rule 3
+    let first_vm: Option<u32> = .None
+    for d in list {
+        if d.vendor == want.vendor && d.model == want.model && d.serial == 0 {
+            if d.name == want.name {
+                return .Some(d.id)
+            }
+            if want.vendor != 0 || want.model != 0 {
+                if first_vm.is_none() {
+                    first_vm = .Some(d.id)
+                }
+            }
+        }
+    }
+    first_vm
+}
+
+/// Sort displays left-to-right by x, then y, then id (PROTOCOL.md §3.5).
+pub fn sort_displays(mut list: Vec<DisplayEntry>) {
+    list.sort_by { a, b =>
+        if a.x != b.x {
+            a.x.cmp(b.x)
+        } else if a.y != b.y {
+            a.y.cmp(b.y)
+        } else {
+            a.id.cmp(b.id)
+        }
+    }
+}
+
+/// Resolve the default display id from a DisplayList (FLAG_DEFAULT -> FLAG_MAIN -> first).
+pub fn resolve_default_display(list: [DisplayEntry]) -> Option<u32> {
+    for d in list {
+        if (d.flags & DISPLAY_FLAG_DEFAULT) != 0 {
+            return .Some(d.id)
+        }
+    }
+    for d in list {
+        if (d.flags & DISPLAY_FLAG_MAIN) != 0 {
+            return .Some(d.id)
+        }
+    }
+    if list.is_empty() { .None } else { .Some(list[0].id) }
+}
+
+/// Cycle to the next display in sorted order.
+pub fn next_display_id(list: [DisplayEntry], current_id: u32) -> Option<u32> {
+    if list.is_empty() {
+        return .None
+    }
+    for i in 0..list.len() {
+        if list[i].id == current_id {
+            let next_i = (i + 1) % list.len()
+            return .Some(list[next_i].id)
+        }
+    }
+    .Some(list[0].id)
+}
+
+/// Virtual display mode plan (capped at 6K: 6016x3384, even dimensions, 60-240 Hz).
+@derive(Copy, Eq, Show)
+pub struct VirtualDisplayPlan {
+    pub width: u16
+    pub height: u16
+    pub hidpi: bool
+    pub refresh_hz: u16
+}
+
+pub fn plan_virtual_display(view_w: u16, view_h: u16, preference: u8, max_fps: u8) -> VirtualDisplayPlan {
+    let clamped_w = std.num.clamp(view_w, 640, 6016) & 0xFFFE
+    let clamped_h = std.num.clamp(view_h, 480, 3384) & 0xFFFE
+    let hidpi = preference == DISPLAY_PREF_RETINA || preference == DISPLAY_PREF_SMOOTH || (preference == DISPLAY_PREF_AUTOMATIC && clamped_w >= 2560)
+    let fps_u16 = if max_fps == 0 { 60u16 } else { std.num.clamp(max_fps.to_u16(), 30, 240) }
+    VirtualDisplayPlan {
+        width: clamped_w,
+        height: clamped_h,
+        hidpi,
+        refresh_hz: fps_u16,
+    }
+}
+
+/// Multi-display bitrate budget allocator (PROTOCOL.md §13):
+/// Gives the focused display 60% of the link budget and divides the remaining 40% equally.
+pub fn allocate_stream_bitrates(total_kbps: u32, stream_count: u64, focused_idx: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if stream_count == 0 {
+        return out
+    }
+    if stream_count == 1 {
+        out.push(total_kbps)
+        return out
+    }
+    let focus_kbps = (total_kbps.to_u64() * 60 / 100).to_u32()
+    let other_total = total_kbps - focus_kbps
+    let other_each = (other_total.to_u64() / (stream_count - 1)).to_u32()
+    for i in 0..stream_count {
+        if i == focused_idx {
+            out.push(focus_kbps)
+        } else {
+            out.push(other_each)
+        }
+    }
+    out
+}

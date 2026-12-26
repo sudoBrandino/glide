@@ -1,0 +1,114 @@
+namespace glide.viewer
+
+/// Hybrid base (4:2:0) + sharp (4:4:4) viewer canvas state & latency HUD tracker (PROTOCOL.md §3.1, §3.4).
+pub struct HybridCanvas {
+    pub base_config: Option<glide.core.VideoConfig>
+    pub sharp_config: Option<glide.core.VideoConfig>
+    pub has_sharp_pixels: bool
+    pub base_frames_decoded: u64
+    pub sharp_frames_decoded: u64
+    pub patch_rects_applied: u64
+    pub last_frame_id: u32
+    pub last_rtt_us: u64
+    pub rtt_samples: Vec<u64>
+    pub host_state_screen: u8
+    pub host_state_access: u8
+    pub host_type: u8
+    pub host_name: str
+    pub displays: Vec<glide.core.DisplayEntry>
+    pub streamed_display: u32
+    pub cursor_x: f32
+    pub cursor_y: f32
+    pub cursor_visible: bool
+}
+
+pub fn HybridCanvas.new() -> HybridCanvas {
+    HybridCanvas {
+        base_config: .None,
+        sharp_config: .None,
+        has_sharp_pixels: false,
+        base_frames_decoded: 0,
+        sharp_frames_decoded: 0,
+        patch_rects_applied: 0,
+        last_frame_id: 0,
+        last_rtt_us: 0,
+        rtt_samples: [],
+        host_state_screen: glide.core.HOST_SCREEN_DESKTOP,
+        host_state_access: glide.core.HOST_ACCESS_SHOWN | glide.core.HOST_ACCESS_INPUT,
+        host_type: glide.core.HOST_TYPE_UNKNOWN,
+        host_name: "",
+        displays: [],
+        streamed_display: 0,
+        cursor_x: 0.0,
+        cursor_y: 0.0,
+        cursor_visible: true,
+    }
+}
+
+pub fn HybridCanvas.apply_video_config(mut c: HybridCanvas, vc: glide.core.VideoConfig) needs { VideoDecoder } {
+    VideoDecoder.reset(vc)
+    c.base_config = .Some(vc)
+    c.sharp_config = .None
+    c.has_sharp_pixels = false
+}
+
+pub fn HybridCanvas.apply_sharp_config(mut c: HybridCanvas, vc: glide.core.VideoConfig) {
+    c.sharp_config = .Some(vc)
+}
+
+pub fn HybridCanvas.apply_frame(
+    mut c: HybridCanvas,
+    frame_id: u32,
+    flags: u8,
+    rects: [glide.core.Rect],
+    data: [u8],
+) needs { VideoDecoder, CanvasPresenter } {
+    let is_sharp = (flags & glide.core.FRAME_FLAG_SHARP) != 0
+    let has_rects = (flags & glide.core.FRAME_FLAG_HAS_RECTS) != 0
+    let is_kf = (flags & glide.core.FRAME_FLAG_KEYFRAME) != 0
+    let vc = c.base_config ?? glide.core.VideoConfig {
+        width: 1920,
+        height: 1080,
+        codec: glide.core.CODEC_HEVC,
+        chroma: glide.core.CHROMA_420,
+        color: glide.core.COLOR_BT709_LIMITED,
+        scale: 1.0,
+    }
+    let decoded = VideoDecoder.decode(data, is_sharp, vc.width, vc.height, vc.codec)
+    c.last_frame_id = frame_id
+    if is_sharp {
+        c.sharp_frames_decoded += 1
+        c.has_sharp_pixels = true
+        CanvasPresenter.present(frame_id, decoded.width, decoded.height, true, 0)
+    } else {
+        c.base_frames_decoded += 1
+        if has_rects && !is_kf {
+            // Decode-only (0 rects) advances decoder reference chain without touching canvas (§3.1)
+            if !rects.is_empty() {
+                c.patch_rects_applied += rects.len()
+                CanvasPresenter.present(frame_id, decoded.width, decoded.height, false, rects.len())
+            }
+        } else {
+            c.has_sharp_pixels = false
+            CanvasPresenter.present(frame_id, decoded.width, decoded.height, false, 0)
+        }
+    }
+}
+
+pub fn HybridCanvas.record_rtt(mut c: HybridCanvas, rtt_us: u64) {
+    c.last_rtt_us = rtt_us
+    if c.rtt_samples.len() >= 64 {
+        let _ = try c.rtt_samples.remove(0)
+    }
+    c.rtt_samples.push(rtt_us)
+}
+
+/// Compute p50 RTT in microseconds across recorded samples.
+pub fn HybridCanvas.p50_rtt_us(c: HybridCanvas) -> u64 {
+    if c.rtt_samples.is_empty() {
+        return 0
+    }
+    let sorted = c.rtt_samples.clone()
+    sorted.sort()
+    sorted[sorted.len() / 2]
+}

@@ -1,0 +1,107 @@
+namespace glide.host
+
+@derive(std.Json, Eq, Show)
+pub struct PairedViewer {
+    pub name: str
+    pub key_hex: str
+    pub paired_at: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HostConfig {
+    pub host_name: str
+    pub port: u16
+    pub max_width: u16
+    pub max_fps: u8
+    pub allow_control: bool
+    pub allow_clipboard: bool
+    pub allow_files: bool
+    pub allow_udp_video: bool
+    pub away_link: str
+    pub paired_viewers: Vec<PairedViewer>
+}
+
+pub fn HostConfig.default() -> HostConfig {
+    HostConfig {
+        host_name: "Glide-Host",
+        port: default_host_port(),
+        max_width: 3840,
+        max_fps: 60,
+        allow_control: true,
+        allow_clipboard: true,
+        allow_files: true,
+        allow_udp_video: true,
+        away_link: "",
+        paired_viewers: [],
+    }
+}
+
+pub fn HostConfig.is_viewer_paired(cfg: HostConfig, pub_key: [u8; 32]) -> bool {
+    let hex = std.enc.hex_32(pub_key)
+    for v in cfg.paired_viewers {
+        if v.key_hex == hex {
+            return true
+        }
+    }
+    false
+}
+
+pub fn HostConfig.add_paired_viewer(mut cfg: HostConfig, name: str, pub_key: [u8; 32], paired_at: str) {
+    let hex = std.enc.hex_32(pub_key)
+    for i in 0..cfg.paired_viewers.len() {
+        if cfg.paired_viewers[i].key_hex == hex {
+            cfg.paired_viewers[i].name = name.clone()
+            cfg.paired_viewers[i].paired_at = paired_at.clone()
+            return
+        }
+    }
+    cfg.paired_viewers.push(PairedViewer {
+        name: name.clone(),
+        key_hex: hex,
+        paired_at: paired_at.clone(),
+    })
+}
+
+pub fn HostConfig.unpair_viewer(mut cfg: HostConfig, name_or_hex: str) -> u64 {
+    let removed: u64 = 0
+    let kept: Vec<PairedViewer> = []
+    for v in move std.mem.take(mut cfg.paired_viewers) {
+        if v.name == name_or_hex || v.key_hex == name_or_hex {
+            removed += 1
+        } else {
+            kept.push(move v)
+        }
+    }
+    cfg.paired_viewers = kept
+    removed
+}
+
+/// Load or create a 64-hex-char host static X25519 private key file (PROTOCOL.md §2.3).
+pub fn load_or_create_host_key(path: str) -> ([u8; 32], [u8; 32]) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed, glide.core.NoiseError } {
+    if std.sys.Fs.exists(path)? {
+        let hex = std.sys.Fs.read_text(path)?
+        let raw = std.enc.hex_decode_vec(hex.trim())?
+        let priv_k = glide.core.copy_32(raw)?
+        let pub_k = std.crypto.x25519_public(priv_k)
+        return (priv_k, pub_k)
+    }
+    let (priv_k, pub_k) = glide.core.generate_keypair()?
+    let hex = std.enc.hex_32(priv_k)
+    std.sys.write_text(path, "$hex\n")?
+    (priv_k, pub_k)
+}
+
+/// Save HostConfig to JSON on disk.
+pub fn save_host_config(path: str, cfg: HostConfig) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode(cfg)
+    std.sys.write_text(path, "$text\n")?
+}
+
+/// Load HostConfig from JSON on disk, or return defaults if absent.
+pub fn load_host_config(path: str) -> HostConfig needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !std.sys.Fs.exists(path)? {
+        return HostConfig.default()
+    }
+    let text = std.sys.Fs.read_text(path)?
+    std.json.decode<HostConfig>(text)?
+}

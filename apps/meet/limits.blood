@@ -1,0 +1,158 @@
+namespace glide.meet
+
+pub const NETWORK_MULTIPLIER: u64 = 4
+pub const MAX_REMEMBERED_BUCKETS: u64 = 200_000
+pub const STUN_ALL_PER_SEC: u32 = 50_000
+pub const STUN_EACH_PER_SEC: u8 = 20
+
+/// Token bucket rate limiter with microsecond timestamps.
+@derive(Copy, Eq, Show)
+pub struct TokenBucket {
+    pub rate_per_sec: f64
+    pub capacity: f64
+    pub level: f64
+    pub at_us: u64
+}
+
+pub fn TokenBucket.new(now_us: u64, rate_per_sec: f64, capacity: f64) -> TokenBucket {
+    TokenBucket { rate_per_sec, capacity, level: capacity, at_us: now_us }
+}
+
+/// Mbit/s bandwidth bucket in bytes (100 ms burst, at least 64 KiB).
+pub fn TokenBucket.mbit(now_us: u64, mbit: u32) -> TokenBucket {
+    let rate = mbit.to_f64() * 125_000.0
+    let burst = if rate / 10.0 > 65_536.0 { rate / 10.0 } else { 65_536.0 }
+    TokenBucket.new(now_us, rate, burst)
+}
+
+priv fn TokenBucket.fill(mut b: TokenBucket, now_us: u64) {
+    if now_us > b.at_us {
+        let dt_secs = (now_us - b.at_us).to_f64() / 1_000_000.0
+        let added = b.level + b.rate_per_sec * dt_secs
+        b.level = if added < b.capacity { added } else { b.capacity }
+        b.at_us = now_us
+    }
+}
+
+pub fn TokenBucket.has(mut b: TokenBucket, now_us: u64, amount: f64) -> bool {
+    b.fill(now_us)
+    b.level >= amount
+}
+
+pub fn TokenBucket.take(mut b: TokenBucket, now_us: u64, amount: f64) -> bool {
+    if b.has(now_us, amount) {
+        b.level -= amount
+        true
+    } else {
+        false
+    }
+}
+
+pub fn TokenBucket.is_full(mut b: TokenBucket, now_us: u64) -> bool {
+    b.fill(now_us)
+    b.level >= b.capacity
+}
+
+/// Normalize an IP to its owner unit: IPv4 exact, IPv6 /64 (unwrap IPv4-mapped IPv6).
+pub fn ip_owner(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    match ip {
+        .V4(v4) => .V4(v4)
+        .V6(v6) => {
+            let o = v6.octets()
+            let is_v4_mapped = o[0] == 0 && o[1] == 0 && o[2] == 0 && o[3] == 0
+                && o[4] == 0 && o[5] == 0 && o[6] == 0 && o[7] == 0
+                && o[8] == 0 && o[9] == 0 && o[10] == 0xFF && o[11] == 0xFF
+            if is_v4_mapped {
+                .V4(std.sys.Ipv4Addr.from_octets([o[12], o[13], o[14], o[15]]))
+            } else {
+                .V6(std.sys.Ipv6Addr.from_octets([
+                    o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7],
+                    0, 0, 0, 0, 0, 0, 0, 0,
+                ]))
+            }
+        }
+    }
+}
+
+/// Normalize an IP to its network unit: IPv4 exact, IPv6 /48.
+pub fn ip_network(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    match ip_owner(ip) {
+        .V4(v4) => .V4(v4)
+        .V6(v6) => {
+            let o = v6.octets()
+            .V6(std.sys.Ipv6Addr.from_octets([
+                o[0], o[1], o[2], o[3], o[4], o[5],
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ]))
+        }
+    }
+}
+
+/// Per-address token bucket map with lazy sweeping.
+pub struct RateBuckets {
+    pub map: Map<std.sys.IpAddr, TokenBucket>
+    pub per_minute: u32
+    pub swept_us: u64
+}
+
+pub fn RateBuckets.new(now_us: u64, per_minute: u32) -> RateBuckets {
+    RateBuckets { map: Map.new(), per_minute, swept_us: now_us }
+}
+
+priv fn RateBuckets.sweep(mut rb: RateBuckets, now_us: u64) {
+    if now_us <= rb.swept_us + 60_000_000 {
+        return
+    }
+    rb.swept_us = now_us
+    let kept: Map<std.sys.IpAddr, TokenBucket> = Map.new()
+    for (k, v) in move std.mem.take(mut rb.map).into_entries() {
+        let b = v
+        if !b.is_full(now_us) {
+            kept.insert(k, b)
+        }
+    }
+    rb.map = kept
+}
+
+pub fn RateBuckets.take(mut rb: RateBuckets, now_us: u64, who: std.sys.IpAddr) -> bool {
+    rb.sweep(now_us)
+    if rb.per_minute == 0 {
+        return false
+    }
+    if rb.map.len() >= MAX_REMEMBERED_BUCKETS && !rb.map.contains(who) {
+        return false
+    }
+    let n = rb.per_minute.to_f64()
+    let b = rb.map.get_cloned(who) ?? TokenBucket.new(now_us, n / 60.0, n)
+    let ok = b.take(now_us, 1.0)
+    rb.map.insert(who, b)
+    ok
+}
+
+/// Fixed-memory STUN UDP answer rate limiter (50k/s global, 20/s per hash slot).
+pub struct StunLimiter {
+    pub second_us: u64
+    pub all: u32
+    pub slots: Vec<u8>
+}
+
+pub fn StunLimiter.new(now_us: u64) -> StunLimiter {
+    StunLimiter { second_us: now_us, all: 0, slots: Vec.filled(4096, 0u8) }
+}
+
+pub fn StunLimiter.take(mut sl: StunLimiter, now_us: u64, ip: std.sys.IpAddr) -> bool {
+    if now_us >= sl.second_us + 1_000_000 {
+        sl.second_us = now_us
+        sl.all = 0
+        for i in 0..sl.slots.len() { sl.slots[i] = 0 }
+    }
+    let owned = ip_owner(ip)
+    let digest = std.crypto.sha256(std.bytes.of_str(owned.text()))
+    let idx = ((digest[0].to_u64() << 8) | digest[1].to_u64()) % sl.slots.len()
+    if sl.all >= STUN_ALL_PER_SEC || sl.slots[idx] >= STUN_EACH_PER_SEC {
+        return false
+    }
+    sl.all += 1
+    sl.slots[idx] += 1
+    true
+}

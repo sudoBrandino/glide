@@ -1,0 +1,128 @@
+namespace glide.core
+
+/// Managed / Glide Cloud session permissions (ENTERPRISE.md §6.3).
+@derive(Copy, Eq, Show)
+pub struct CloudPermissions {
+    pub control: bool
+    pub clipboard_to_host: bool
+    pub clipboard_to_viewer: bool
+    pub files_to_host: bool
+    pub files_to_viewer: bool
+    pub audio: bool
+    pub security_keys: bool
+    pub power: bool
+}
+
+pub fn CloudPermissions.full() -> CloudPermissions {
+    CloudPermissions {
+        control: true,
+        clipboard_to_host: true,
+        clipboard_to_viewer: true,
+        files_to_host: true,
+        files_to_viewer: true,
+        audio: true,
+        security_keys: false,
+        power: true,
+    }
+}
+
+pub fn CloudPermissions.view_only() -> CloudPermissions {
+    CloudPermissions {
+        control: false,
+        clipboard_to_host: false,
+        clipboard_to_viewer: false,
+        files_to_host: false,
+        files_to_viewer: false,
+        audio: true,
+        security_keys: false,
+        power: false,
+    }
+}
+
+/// Mask viewer capability bits against managed session permissions.
+pub fn apply_cloud_caps(raw_caps: u32, perms: CloudPermissions) -> u32 {
+    let caps = raw_caps
+    if !perms.control {
+        caps = caps & (0xFFFF_FFFF ^ CAP_INPUT_EXT ^ CAP_POINTER_INPUT ^ CAP_GAMEPADS ^ CAP_POWER ^ CAP_SECURITY_KEYS ^ CAP_USB)
+    }
+    if !perms.clipboard_to_host && !perms.clipboard_to_viewer {
+        caps = caps & (0xFFFF_FFFF ^ CAP_CLIPBOARD ^ CAP_CLIPBOARD_PRIVACY ^ CAP_CLIPBOARD_SWITCH)
+    }
+    if !perms.files_to_host && !perms.files_to_viewer {
+        caps = caps & (0xFFFF_FFFF ^ CAP_FILES ^ CAP_FILE_CLIP ^ CAP_VIEWER_FILE_CLIP)
+    }
+    if !perms.audio {
+        caps = caps & (0xFFFF_FFFF ^ CAP_AUDIO_PCM ^ CAP_AUDIO_OPUS ^ CAP_MICROPHONE)
+    }
+    if !perms.security_keys {
+        caps = caps & (0xFFFF_FFFF ^ CAP_SECURITY_KEYS)
+    }
+    if !perms.power {
+        caps = caps & (0xFFFF_FFFF ^ CAP_POWER)
+    }
+    caps
+}
+
+/// Single-use in-memory managed session grant.
+@derive(Eq, Show)
+pub struct SessionGrant {
+    pub grant_id: str
+    pub viewer_key: [u8; 32]
+    pub user_email: str
+    pub expires_at_us: u64
+    pub perms: CloudPermissions
+    pub used: bool
+}
+
+/// Organization policy applied to managed hosts and viewers.
+@derive(Eq, Show)
+pub struct CloudPolicy {
+    pub managed: bool
+    pub cloud_url: str
+    pub allow_lan: bool
+    pub require_approval: bool
+    pub disable_usb: bool
+    pub disable_away: bool
+}
+
+pub fn CloudPolicy.unmanaged() -> CloudPolicy {
+    CloudPolicy {
+        managed: false,
+        cloud_url: "",
+        allow_lan: true,
+        require_approval: false,
+        disable_usb: false,
+        disable_away: false,
+    }
+}
+
+pub fn CloudPolicy.allows_away(p: CloudPolicy) -> bool {
+    !p.managed && p.allow_lan && !p.disable_away
+}
+
+/// Single-use grant table.
+pub struct GrantStore {
+    pub grants: Vec<SessionGrant>
+}
+
+pub fn GrantStore.new() -> GrantStore {
+    GrantStore { grants: [] }
+}
+
+pub fn GrantStore.add(mut gs: GrantStore, move g: SessionGrant) {
+    gs.grants.push(move g)
+}
+
+/// Consume a valid unused grant for viewer_key at now_us.
+pub fn GrantStore.consume(mut gs: GrantStore, viewer_key: [u8; 32], now_us: u64) -> Option<CloudPermissions> {
+    for i in 0..gs.grants.len() {
+        if !gs.grants[i].used
+            && gs.grants[i].expires_at_us > now_us
+            && std.crypto.ct_eq_fixed(gs.grants[i].viewer_key, viewer_key)
+        {
+            gs.grants[i].used = true
+            return .Some(gs.grants[i].perms)
+        }
+    }
+    .None
+}

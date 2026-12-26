@@ -1,0 +1,136 @@
+namespace glide.meet
+
+priv fn make_stun_question(extra: u64) -> Vec<u8> {
+    let q = std.bytes.Bytes.with_capacity(20 + extra)
+    q.push_u16_be(STUN_BINDING_REQUEST)
+    q.push_u16_be(extra.to_u16())
+    q.push_u32_be(STUN_COOKIE)
+    for b in 1u8..=12u8 {
+        q.push_byte(b)
+    }
+    for _i in 0..extra {
+        q.push_byte(0)
+    }
+    q.into_vec()
+}
+
+test "STUN responder matches RFC 5769 XOR-MAPPED-ADDRESS and anti-amplification" {
+    let v4 = std.sys.SocketAddr.parse("192.0.2.1:32853")?
+    let q28 = make_stun_question(28)
+    let .Some(ans) = stun_answer(q28, v4) else { assert false; return }
+    assert ans.len() == 32
+    assert std.enc.hex_str(ans[20..32]) == "002000080001a147e112a643"
+    assert ans[0] == 0x01 && ans[1] == 0x01 && ans[2] == 0 && ans[3] == 12
+    assert ans[4..20] == q28[4..20]
+
+    // IPv4-mapped IPv6 canonicalizes to identical IPv4 response
+    let v4m = std.sys.SocketAddr.parse("[::ffff:192.0.2.1]:32853")?
+    assert stun_answer(q28, v4m) == .Some(ans)
+
+    // IPv6 response is 44 bytes (<= 48 byte question)
+    let v6 = std.sys.SocketAddr.parse("[2001:db8::1]:9")?
+    let .Some(a6) = stun_answer(q28, v6) else { assert false; return }
+    assert a6.len() == 44
+
+    // Anti-amplification: 20-byte question must not yield a 32-byte answer
+    assert stun_answer(make_stun_question(0), v4).is_none()
+}
+
+test "MeetConfig template generation, parsing, links, and CIDR matching" {
+    provide { std.sys.Random.Fixed } {
+        let text = config_template("https://meet.example.org", .BehindProxy)?
+        let cfg = parse_meet_config(text)?
+        assert cfg.url == "https://meet.example.org"
+        assert cfg.keys.len() == 1
+        assert cfg.links().len() == 1
+        assert cfg.stun_servers() == ["meet.example.org:3478"]
+        assert cfg.is_proxy(std.sys.IpAddr.parse("127.0.0.1")?)
+        assert !cfg.is_proxy(std.sys.IpAddr.parse("8.8.8.8")?)
+    }
+}
+
+test "WebSocket RFC 6455 handshake, Bearer auth, and masked frame codec" {
+    assert ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+    let key = "AEBAGBAFAYDQQCIKBMGA2DQPCA"
+    let keys = [key.clone()]
+    let req = "GET /v1/meet HTTP/1.1\r\nHost: meet.example.org\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nAuthorization: Bearer $key\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    let dec = handle_http_request(req, keys)
+    assert dec is .Upgrade { key_index: 0, .. }
+
+    let bad = handle_http_request("GET /v1/meet HTTP/1.1\r\nAuthorization: Bearer WRONG\r\n\r\n", keys)
+    assert bad is .Reject { status: 401, .. }
+
+    let mask: [u8; 4] = [0x37, 0xFA, 0x21, 0x3D]
+    let wire = encode_ws_client_frame(WS_OP_BINARY, mask, [0x01, 0x00])
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(wire)
+    let .Some(frame) = decode_ws_frame(mut buf, 16_384)? else { assert false; return }
+    assert frame.fin && frame.opcode == WS_OP_BINARY && frame.payload == [0x01, 0x00]
+}
+
+test "Hub full call lifecycle: Welcome, Wait, Ring, Answer, Data, End, and timeout" {
+    let lim = MeetLimits.default()
+    let t0: u64 = 1_000_000
+    let hub = Hub.new(t0, lim, true, ["meet.example.org:3478"], 1)
+    let h_ip = std.sys.IpAddr.parse("192.0.2.1")?
+    let v_ip = std.sys.IpAddr.parse("198.51.100.2")?
+
+    let host_id = hub.join(t0, h_ip, 0)
+    let viewer_id = hub.join(t0, v_ip, 0)
+    let hw = hub.drain_outbox(host_id)
+    let vw = hub.drain_outbox(viewer_id)
+    assert hw.len() == 1 && hw[0][0] == 0x10
+    assert vw.len() == 1 && vw[0][0] == 0x10
+
+    // Host waits in box [7; 32]
+    let wait_msg = std.bytes.Bytes.new()
+    wait_msg.push_byte(0x01)
+    wait_msg.push_byte(1)
+    let box7: [u8; 32] = [7; 32]
+    wait_msg.push_bytes(box7)
+    hub.on_message(t0, host_id, wait_msg)?
+
+    // Viewer rings box7 with call 1
+    let ring_msg = std.bytes.Bytes.new()
+    ring_msg.push_byte(0x02)
+    ring_msg.push_u32_le(1)
+    ring_msg.push_bytes(box7)
+    ring_msg.push_str("sealed-ring")
+    hub.on_message(t0, viewer_id, ring_msg)?
+    let h_msgs = hub.drain_outbox(host_id)
+    assert h_msgs.len() == 1 && h_msgs[0][0] == 0x02
+    let r = std.bytes.Reader.new(h_msgs[0][1..5])
+    let host_call_num = r.u32_le() ?? 0
+    assert (host_call_num & 0x8000_0000) != 0
+
+    // Host answers
+    let ans_msg = std.bytes.Bytes.new()
+    ans_msg.push_byte(0x03)
+    ans_msg.push_u32_le(host_call_num)
+    ans_msg.push_str("sealed-ans")
+    hub.on_message(t0, host_id, ans_msg)?
+    let v_msgs = hub.drain_outbox(viewer_id)
+    assert v_msgs.len() == 1 && v_msgs[0][0] == 0x03
+
+    // Viewer sends Data packet through relay
+    let data_msg = std.bytes.Bytes.new()
+    data_msg.push_byte(0x04)
+    data_msg.push_u32_le(1)
+    data_msg.push_u16_le(3)
+    data_msg.push_bytes([0xC5, 0x01, 0x02])
+    hub.on_message(t0, viewer_id, data_msg)?
+    let h_data = hub.drain_outbox(host_id)
+    assert h_data.len() == 1 && h_data[0][0] == 0x04
+
+    // Viewer hangs up -> host receives End(Left)
+    let end_msg = std.bytes.Bytes.new()
+    end_msg.push_byte(0x05)
+    end_msg.push_u32_le(1)
+    end_msg.push_byte(END_LEFT)
+    hub.on_message(t0, viewer_id, end_msg)?
+    let h_end = hub.drain_outbox(host_id)
+    assert h_end.len() == 1 && h_end[0][0] == 0x05 && h_end[0][5] == END_LEFT
+    let counts = hub.counts()
+    assert counts.connections == 2 && counts.calls == 0 && counts.rings == 1 && counts.bytes == 5
+}

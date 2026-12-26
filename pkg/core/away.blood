@@ -1,0 +1,437 @@
+namespace glide.core
+
+pub const AWAY_PACKET_MARKER: u8 = 0xC5
+pub const AWAY_MAX_PACKET: u64 = 1200
+pub const AWAY_REPLAY_WINDOW: u64 = 4096
+
+pub const AWAY_FRAME_PAD: u8 = 0x00
+pub const AWAY_FRAME_PING: u8 = 0x01
+pub const AWAY_FRAME_PONG: u8 = 0x02
+pub const AWAY_FRAME_STREAM: u8 = 0x03
+pub const AWAY_FRAME_FINISH: u8 = 0x04
+pub const AWAY_FRAME_ACK: u8 = 0x05
+pub const AWAY_FRAME_ADDRESSES: u8 = 0x06
+pub const AWAY_FRAME_CLOSE: u8 = 0x07
+
+pub const AWAY_BASE32_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+
+@derive(Eq, Show)
+pub struct AwayLink {
+    pub tls: bool
+    pub host: str
+    pub port: u16
+    pub origin: str
+    pub key: str
+    pub canonical_text: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum AwayError {
+    BadLink
+    BadKey
+    CryptoFailed
+    BadPacket
+    Replay
+}
+
+priv fn base32_index(b: u8) -> Option<u8> {
+    if b >= 'A' && b <= 'Z' { return .Some(b - 'A') }
+    if b >= 'a' && b <= 'z' { return .Some(b - 'a') }
+    if b >= '2' && b <= '7' { return .Some(26 + (b - '2')) }
+    .None
+}
+
+/// Validate and canonicalize a 26-char RFC 4648 base32 access key (AWAY_PROTOCOL.md §1).
+pub fn parse_away_key(raw: str) -> str fails { AwayError } {
+    let out = std.bytes.Bytes.with_capacity(26)
+    let last_idx: u8 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == ' ' || b == '-' {
+            continue
+        }
+        let .Some(idx) = base32_index(b) else { fail .BadKey }
+        last_idx = idx
+        out.push_byte(AWAY_BASE32_ALPHABET.byte(idx.to_u64()))
+    }
+    if out.len() != 26 || (last_idx % 4) != 0 {
+        fail .BadKey
+    }
+    out.to_str() catch { _ => fail .BadKey }
+}
+
+priv fn lower_ascii_away(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn is_loopback_host(host: str) -> bool {
+    if host == "[::1]" {
+        return true
+    }
+    if (try std.sys.Ipv4Addr.parse(host)).ok() is .Some(v4) {
+        let oct = v4.octets()
+        return oct[0] == 127
+    }
+    false
+}
+
+priv fn parse_port_strict(s: str) -> u16 fails { AwayError } {
+    if s.is_empty() || s.len() > 5 {
+        fail .BadLink
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            fail .BadLink
+        }
+    }
+    if s.len() > 1 && s.byte(0) == '0' {
+        fail .BadLink
+    }
+    let p_u64 = std.num.parse_u64(s) catch { _ => fail .BadLink }
+    if p_u64 == 0 || p_u64 > 65535 {
+        fail .BadLink
+    }
+    p_u64.to_u16()
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn validate_host_non_bracket(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false
+    }
+    let labels = host.split(".")
+    if labels.is_empty() {
+        return false
+    }
+    let all_numeric = true
+    for lbl in labels {
+        if lbl.is_empty() || lbl.len() > 63 {
+            return false
+        }
+        if !is_all_digits(lbl) {
+            all_numeric = false
+        }
+    }
+    if all_numeric {
+        if labels.len() != 4 {
+            return false
+        }
+        for lbl in labels {
+            if lbl.len() > 3 || (lbl.len() > 1 && lbl.byte(0) == '0') {
+                return false
+            }
+            let n = (try std.num.parse_u64(lbl)).ok() ?? 256
+            if n > 255 {
+                return false
+            }
+        }
+        return true
+    }
+    // DNS name: last label cannot be all digits; each label [a-z0-9-], no leading/trailing '-'.
+    if is_all_digits(labels[labels.len() - 1]) {
+        return false
+    }
+    for lbl in labels {
+        if lbl.byte(0) == '-' || lbl.byte(lbl.len() - 1) == '-' {
+            return false
+        }
+        for i in 0..lbl.len() {
+            let b = lbl.byte(i)
+            let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+            if !ok {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Parse an Away meeting-point link (`https://HOST[:PORT]/#KEY`) per AWAY_PROTOCOL.md §1.
+pub fn parse_away_link(raw: str) -> AwayLink fails { AwayError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail .BadLink
+    }
+    let hash_pos = trimmed.find("#") catch { _ => fail .BadLink }
+    let left_v: view str = trimmed[0..hash_pos]
+    let right_v: view str = trimmed[(hash_pos + 1)..trimmed.len()]
+    let key = parse_away_key(right_v.to_owned())?
+
+    let tls = true
+    let rest: str = left_v.to_owned()
+    if rest.contains("?") || rest.contains("@") || rest.contains(" ") {
+        fail .BadLink
+    }
+    if (try rest.find("://")).ok() is .Some(sep) {
+        let scheme_v: view str = rest[0..sep]
+        let scheme = lower_ascii_away(scheme_v.to_owned())
+        let after_v: view str = rest[(sep + 3)..rest.len()]
+        if scheme == "https" {
+            tls = true
+            rest = after_v.to_owned()
+        } else if scheme == "http" {
+            tls = false
+            rest = after_v.to_owned()
+        } else {
+            fail .BadLink
+        }
+    }
+    // Strip at most one trailing '/'
+    if rest.ends_with("/") {
+        let v: view str = rest[0..(rest.len() - 1)]
+        rest = v.to_owned()
+    }
+    if rest.is_empty() || rest.contains("/") {
+        fail .BadLink
+    }
+
+    let default_port: u16 = if tls { 443 } else { 80 }
+    let host: str = ""
+    let port: u16 = default_port
+    if rest.starts_with("[") {
+        let rb = rest.find("]") catch { _ => fail .BadLink }
+        let hv: view str = rest[0..(rb + 1)]
+        host = lower_ascii_away(hv.to_owned())
+        let inner_v: view str = host[1..(host.len() - 1)]
+        let _ = std.sys.Ipv6Addr.parse(inner_v.to_owned()) catch { _ => fail .BadLink }
+        if rb + 1 < rest.len() {
+            if rest.byte(rb + 1) != ':' { fail .BadLink }
+            let pv: view str = rest[(rb + 2)..rest.len()]
+            port = parse_port_strict(pv.to_owned())?
+        }
+    } else if (try rest.find(":")).ok() is .Some(colon) {
+        let hv: view str = rest[0..colon]
+        let pv: view str = rest[(colon + 1)..rest.len()]
+        if pv.contains(":") { fail .BadLink }
+        host = lower_ascii_away(hv.to_owned())
+        if !validate_host_non_bracket(host) { fail .BadLink }
+        port = parse_port_strict(pv.to_owned())?
+    } else {
+        host = lower_ascii_away(rest)
+        if !validate_host_non_bracket(host) { fail .BadLink }
+    }
+
+    if host.is_empty() {
+        fail .BadLink
+    }
+    if !tls && !is_loopback_host(host) {
+        fail .BadLink
+    }
+
+    let origin = "$host:$port"
+    let scheme_out = if tls { "https" } else { "http" }
+    let authority = if port == default_port { host.clone() } else { "$host:$port" }
+    let canonical_text = "$scheme_out://$authority/#$key"
+    AwayLink { tls, host, port, origin, key, canonical_text }
+}
+
+/// HKDF-SHA256 helper with optional salt and 32-byte output (AWAY_PROTOCOL.md §2).
+priv fn away_hkdf32(ikm: [u8], info: [u8], salt: [u8]) -> [u8; 32] fails { AwayError } {
+    let prk = std.crypto.hkdf_sha256_extract(salt, ikm)
+    let out: [u8; 32] = [0; 32]
+    std.crypto.hkdf_sha256_expand_into(prk, info, mut out) catch {
+        _ => fail .CryptoFailed
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct AwayPairKeys {
+    pub pair: [u8; 32]
+    pub box_id: [u8; 32]
+    pub ring_key: [u8; 32]
+    pub ans_key: [u8; 32]
+}
+
+/// Derive Away v1 pair, box, ring, and answer keys (AWAY_PROTOCOL.md §2).
+pub fn derive_away_pair_keys(
+    own_priv: [u8; 32],
+    other_pub: [u8; 32],
+    host_pub: [u8; 32],
+    viewer_pub: [u8; 32],
+    origin: str,
+) -> AwayPairKeys fails { AwayError } {
+    let shared = std.crypto.x25519_shared(own_priv, other_pub) catch { _ => fail .CryptoFailed }
+    if is_all_zero_32(shared) {
+        fail .CryptoFailed
+    }
+    let empty: [u8; 0] = []
+    let pair_info = std.bytes.Bytes.with_capacity(82)
+    pair_info.push_str("glide away pair v1")
+    pair_info.push_bytes(host_pub)
+    pair_info.push_bytes(viewer_pub)
+    let pair = away_hkdf32(shared, pair_info, empty)?
+
+    let box_info = std.bytes.Bytes.with_capacity(3 + origin.len())
+    box_info.push_str("box")
+    box_info.push_str(origin)
+    let box_id = away_hkdf32(pair, box_info, empty)?
+
+    let ring_key = away_hkdf32(pair, std.bytes.of_str("ring"), empty)?
+    let ans_key = away_hkdf32(pair, std.bytes.of_str("answer"), empty)?
+    AwayPairKeys { pair, box_id, ring_key, ans_key }
+}
+
+/// Derive directional tunnel keys (key_v2h, key_h2v) from pair secret and nonces n_v || n_h.
+pub fn derive_away_tunnel_keys(pair: [u8; 32], n_v: [u8; 16], n_h: [u8; 16]) -> ([u8; 32], [u8; 32]) fails { AwayError } {
+    let salt: [u8; 32] = [0; 32]
+    for i in 0..16 {
+        salt[i] = n_v[i]
+        salt[16 + i] = n_h[i]
+    }
+    let k_v2h = away_hkdf32(pair, std.bytes.of_str("tunnel v2h"), salt)?
+    let k_h2v = away_hkdf32(pair, std.bytes.of_str("tunnel h2v"), salt)?
+    (k_v2h, k_h2v)
+}
+
+/// Seal a Ring message (viewer -> host): [12] nonce || ChaCha20-Poly1305(ring_key, nonce, "ring" || box, 1 || n_v).
+pub fn seal_away_ring(ring_key: [u8; 32], box_id: [u8; 32], nonce: [u8; 12], n_v: [u8; 16]) -> Vec<u8> fails { AwayError } {
+    let aad = std.bytes.Bytes.with_capacity(36)
+    aad.push_str("ring")
+    aad.push_bytes(box_id)
+    let pt: [u8; 17] = [0; 17]
+    pt[0] = 1
+    for i in 0..16 { pt[1 + i] = n_v[i] }
+    let ct = std.bytes.Bytes.with_capacity(33)
+    std.crypto.chacha20_poly1305_seal(ring_key, nonce, aad, pt, mut ct) catch { _ => fail .CryptoFailed }
+    let out = std.bytes.Bytes.with_capacity(12 + ct.len())
+    out.push_bytes(nonce)
+    out.push_bytes(ct)
+    out.into_vec()
+}
+
+/// Open a sealed Ring message; returns n_v.
+pub fn open_away_ring(ring_key: [u8; 32], box_id: [u8; 32], sealed: [u8]) -> [u8; 16] fails { AwayError } {
+    if sealed.len() < 12 + 17 + 16 {
+        fail .BadPacket
+    }
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0..12 { nonce[i] = sealed[i] }
+    let aad = std.bytes.Bytes.with_capacity(36)
+    aad.push_str("ring")
+    aad.push_bytes(box_id)
+    let pt = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_open(ring_key, nonce, aad, sealed[12..sealed.len()], mut pt) catch {
+        _ => fail .CryptoFailed
+    }
+    if pt.len() < 17 || pt.view_of()[0] != 1 {
+        fail .BadPacket
+    }
+    let n_v: [u8; 16] = [0; 16]
+    let v = pt.view_of()
+    for i in 0..16 { n_v[i] = v[1 + i] }
+    n_v
+}
+
+/// Seal an Answer message (host -> viewer): [12] nonce || AEAD(ans_key, nonce, "answer" || box || n_v, 1 || status || n_h).
+pub fn seal_away_answer(
+    ans_key: [u8; 32],
+    box_id: [u8; 32],
+    n_v: [u8; 16],
+    nonce: [u8; 12],
+    status: u8,
+    n_h: [u8; 16],
+) -> Vec<u8> fails { AwayError } {
+    let aad = std.bytes.Bytes.with_capacity(54)
+    aad.push_str("answer")
+    aad.push_bytes(box_id)
+    aad.push_bytes(n_v)
+    let pt: [u8; 18] = [0; 18]
+    pt[0] = 1
+    pt[1] = status
+    for i in 0..16 { pt[2 + i] = if status == 0 { n_h[i] } else { 0 } }
+    let ct = std.bytes.Bytes.with_capacity(34)
+    std.crypto.chacha20_poly1305_seal(ans_key, nonce, aad, pt, mut ct) catch { _ => fail .CryptoFailed }
+    let out = std.bytes.Bytes.with_capacity(12 + ct.len())
+    out.push_bytes(nonce)
+    out.push_bytes(ct)
+    out.into_vec()
+}
+
+/// Open a sealed Answer message; returns (status, n_h).
+pub fn open_away_answer(
+    ans_key: [u8; 32],
+    box_id: [u8; 32],
+    n_v: [u8; 16],
+    sealed: [u8],
+) -> (u8, [u8; 16]) fails { AwayError } {
+    if sealed.len() < 12 + 18 + 16 {
+        fail .BadPacket
+    }
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0..12 { nonce[i] = sealed[i] }
+    let aad = std.bytes.Bytes.with_capacity(54)
+    aad.push_str("answer")
+    aad.push_bytes(box_id)
+    aad.push_bytes(n_v)
+    let pt = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_open(ans_key, nonce, aad, sealed[12..sealed.len()], mut pt) catch {
+        _ => fail .CryptoFailed
+    }
+    if pt.len() < 18 || pt.view_of()[0] != 1 {
+        fail .BadPacket
+    }
+    let v = pt.view_of()
+    let status = v[1]
+    let n_h: [u8; 16] = [0; 16]
+    for i in 0..16 { n_h[i] = v[2 + i] }
+    (status, n_h)
+}
+
+/// Seal a 0xC5 tunnel packet (AWAY_PROTOCOL.md §4.1): 0xC5 || u64_le seq || AEAD(key, nonce(seq), hdr, frames).
+pub fn seal_away_packet(key: [u8; 32], seq: u64, frames: [u8]) -> Vec<u8> fails { AwayError } {
+    if 9 + frames.len() + 16 > AWAY_MAX_PACKET {
+        fail .BadPacket
+    }
+    let hdr = std.bytes.Bytes.with_capacity(9)
+    hdr.push_byte(AWAY_PACKET_MARKER)
+    hdr.push_u64_le(seq)
+    let nonce = noise_nonce(seq)
+    let out = std.bytes.Bytes.with_capacity(9 + frames.len() + 16)
+    out.push_bytes(hdr)
+    std.crypto.chacha20_poly1305_seal(key, nonce, hdr, frames, mut out) catch { _ => fail .CryptoFailed }
+    out.into_vec()
+}
+
+/// Open a 0xC5 tunnel packet; returns (seq, frames_plaintext).
+pub fn open_away_packet(key: [u8; 32], packet: [u8]) -> (u64, Vec<u8>) fails { AwayError } {
+    if packet.len() < 9 + 16 || packet.len() > AWAY_MAX_PACKET || packet[0] != AWAY_PACKET_MARKER {
+        fail .BadPacket
+    }
+    let r = std.bytes.Reader.new(packet[1..9])
+    let .Some(seq) = r.u64_le() else { fail .BadPacket }
+    let nonce = noise_nonce(seq)
+    let pt = std.bytes.Bytes.with_capacity(packet.len() - 25)
+    std.crypto.chacha20_poly1305_open(key, nonce, packet[0..9], packet[9..packet.len()], mut pt) catch {
+        _ => fail .CryptoFailed
+    }
+    (seq, pt.into_vec())
+}
+
+/// Check whether an IPv4 address + port is allowed as a direct peer target (AWAY_PROTOCOL.md §4.3).
+pub fn allowed_direct_v4(oct: [u8; 4], port: u16) -> bool {
+    if port < 1024 { return false }
+    let a = oct[0]
+    let b = oct[1]
+    let c = oct[2]
+    if a == 0 || a == 127 || a >= 224 { return false }
+    if a == 169 && b == 254 { return false }
+    if a == 192 && b == 0 && c == 2 { return false }
+    if a == 198 && b == 51 && c == 100 { return false }
+    if a == 203 && b == 0 && c == 113 { return false }
+    true
+}

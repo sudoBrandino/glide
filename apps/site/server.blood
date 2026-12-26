@@ -1,0 +1,246 @@
+namespace glide.site
+
+pub const LATEST_RELEASES_URL: str = "https://github.com/sudoBrandino/glide/releases/latest"
+
+@derive(Eq, Show)
+pub struct HttpReply {
+    pub status: u16
+    pub content_type: str
+    pub extra_headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+/// Build the download release asset URL.
+pub fn release_file_url(version: str, asset: str) -> str {
+    "https://github.com/sudoBrandino/glide/releases/download/v$version/Glide-$version-$asset"
+}
+
+/// Pure Blood replacement for site/src/www.js: 301 redirect www.getglide.dev -> getglide.dev with HSTS.
+pub fn redirect_www(path_and_query: str) -> HttpReply {
+    HttpReply {
+        status: 301,
+        content_type: "text/plain; charset=utf-8",
+        extra_headers: [
+            ("Location", "https://getglide.dev$path_and_query"),
+            ("Cache-Control", "public, max-age=3600"),
+            ("Strict-Transport-Security", "max-age=31536000"),
+        ],
+        body: [],
+    }
+}
+
+/// Pure Blood replacement for site/src/worker.js dynamic routes (`/release.json`, `/download/windows`, `/download/mac`).
+pub fn handle_dynamic_route(pathname: str, version: Option<str>, apple_silicon_only: bool) -> Option<HttpReply> {
+    let max_age = if version.is_some() { "300" } else { "30" }
+    let cache = "public, max-age=$max_age"
+    if pathname == "/release.json" {
+        let ver_json = match version {
+            .Some(v) => "\"$v\""
+            .None => "null"
+        }
+        let body = "{\"version\":$ver_json,\"appleSilicon\":$apple_silicon_only}"
+        return .Some(HttpReply {
+            status: 200,
+            content_type: "application/json; charset=utf-8",
+            extra_headers: [("Cache-Control", cache), ("X-Content-Type-Options", "nosniff")],
+            body: std.bytes.of_str(body),
+        })
+    }
+    if pathname == "/download/windows" {
+        let loc = match version {
+            .Some(v) => release_file_url(v, "windows-x64.zip")
+            .None => LATEST_RELEASES_URL
+        }
+        return .Some(HttpReply {
+            status: 302,
+            content_type: "text/plain",
+            extra_headers: [("Location", loc), ("Cache-Control", cache), ("X-Content-Type-Options", "nosniff")],
+            body: [],
+        })
+    }
+    if pathname == "/download/mac" {
+        let asset = if apple_silicon_only { "macos-arm64.dmg" } else { "macos-universal.dmg" }
+        let loc = match version {
+            .Some(v) => release_file_url(v, asset)
+            .None => LATEST_RELEASES_URL
+        }
+        return .Some(HttpReply {
+            status: 302,
+            content_type: "text/plain",
+            extra_headers: [("Location", loc), ("Cache-Control", cache), ("X-Content-Type-Options", "nosniff")],
+            body: [],
+        })
+    }
+    .None
+}
+
+/// Pure Blood HTTP `Range: bytes=start-end` responder for Safari `.mp4` playback (replaces `ranged()` in worker.js).
+pub fn serve_ranged_bytes(content_type: str, full: [u8], range_header: Option<str>) -> HttpReply {
+    let size = full.len()
+    let .Some(rh) = range_header else {
+        let copy = std.bytes.Bytes.with_capacity(size)
+        copy.push_bytes(full)
+        return HttpReply {
+            status: 200,
+            content_type: content_type.clone(),
+            extra_headers: [("Accept-Ranges", "bytes")],
+            body: copy.into_vec(),
+        }
+    }
+    let trimmed = rh.trim()
+    if !trimmed.starts_with("bytes=") {
+        let copy = std.bytes.Bytes.with_capacity(size)
+        copy.push_bytes(full)
+        return HttpReply {
+            status: 200,
+            content_type: content_type.clone(),
+            extra_headers: [("Accept-Ranges", "bytes")],
+            body: copy.into_vec(),
+        }
+    }
+    let spec_v: view str = trimmed[6..trimmed.len()]
+    let .Some(dash) = (try spec_v.find("-")).ok() else {
+        return HttpReply {
+            status: 416,
+            content_type: "text/plain",
+            extra_headers: [("Accept-Ranges", "bytes"), ("Content-Range", "bytes */$size")],
+            body: [],
+        }
+    }
+    let left_v: view str = spec_v[0..dash]
+    let right_v: view str = spec_v[(dash + 1)..spec_v.len()]
+    if size == 0 || (left_v.is_empty() && right_v.is_empty()) {
+        return HttpReply {
+            status: 416,
+            content_type: "text/plain",
+            extra_headers: [("Accept-Ranges", "bytes"), ("Content-Range", "bytes */$size")],
+            body: [],
+        }
+    }
+    let start: u64 = 0
+    let end: u64 = size - 1
+    if left_v.is_empty() {
+        let suffix = (try std.num.parse_u64(right_v.to_owned())).ok() ?? 0
+        start = if suffix >= size { 0 } else { size - suffix }
+    } else {
+        start = (try std.num.parse_u64(left_v.to_owned())).ok() ?? size
+        if !right_v.is_empty() {
+            let parsed_end = (try std.num.parse_u64(right_v.to_owned())).ok() ?? (size - 1)
+            end = std.num.min(parsed_end, size - 1)
+        }
+    }
+    if start > end || start >= size {
+        return HttpReply {
+            status: 416,
+            content_type: "text/plain",
+            extra_headers: [("Accept-Ranges", "bytes"), ("Content-Range", "bytes */$size")],
+            body: [],
+        }
+    }
+    let slice_len = end - start + 1
+    let body = std.bytes.Bytes.with_capacity(slice_len)
+    body.push_bytes(full[start..(end + 1)])
+    HttpReply {
+        status: 206,
+        content_type: content_type.clone(),
+        extra_headers: [("Accept-Ranges", "bytes"), ("Content-Range", "bytes $start-$end/$size")],
+        body: body.into_vec(),
+    }
+}
+
+pub fn mime_for_path(path: str) -> str {
+    if path.ends_with(".html") { "text/html; charset=utf-8" }
+    else if path.ends_with(".css") { "text/css; charset=utf-8" }
+    else if path.ends_with(".svg") { "image/svg+xml" }
+    else if path.ends_with(".png") { "image/png" }
+    else if path.ends_with(".webp") { "image/webp" }
+    else if path.ends_with(".mp4") { "video/mp4" }
+    else if path.ends_with(".woff2") { "font/woff2" }
+    else if path.ends_with(".ico") { "image/x-icon" }
+    else if path.ends_with(".json") || path.ends_with(".webmanifest") { "application/json; charset=utf-8" }
+    else { "text/plain; charset=utf-8" }
+}
+
+/// Serialize an HttpReply to raw HTTP/1.1 wire bytes.
+pub fn encode_http_reply(r: HttpReply) -> Vec<u8> {
+    let reason = match r.status {
+        200 => "OK"
+        206 => "Partial Content"
+        301 => "Moved Permanently"
+        302 => "Found"
+        404 => "Not Found"
+        416 => "Range Not Satisfiable"
+        _ => "Status"
+    }
+    let out = std.bytes.Bytes.with_capacity(256 + r.body.len())
+    out.push_str("HTTP/1.1 ${r.status} $reason\r\n")
+    out.push_str("Content-Type: ${r.content_type}\r\n")
+    out.push_str("Content-Length: ${r.body.len()}\r\n")
+    for (k, v) in r.extra_headers {
+        out.push_str("$k: $v\r\n")
+    }
+    out.push_str("Connection: close\r\n\r\n")
+    out.push_bytes(r.body)
+    out.into_vec()
+}
+
+/// Serve `dist_dir` over HTTP on 127.0.0.1:`port`.
+pub fn serve_site(dist_dir: str, port: u16, version: Option<str>) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        v6_only: .None,
+        backlog: 32,
+    })?
+    defer std.sys.Net.close_quiet(move listener)
+    let bound = std.sys.Net.local_port(listener)?
+    std.sys.Stdio.write_out(std.bytes.of_str("glide-site serving $dist_dir on http://127.0.0.1:$bound\n"))?
+    loop {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let rx = std.bytes.Bytes.with_capacity(2048)
+        let got = std.sys.Net.recv_upto(fd, mut rx, 4096) catch { std.sys.IoError { .. } => 0 }
+        if got == 0 { continue }
+        let req_txt = std.text.from_utf8_lossy(rx)
+        let lines = req_txt.lines()
+        if lines.is_empty() { continue }
+        let parts = lines[0].trim().split(" ")
+        if parts.len() < 2 { continue }
+        let path = parts[1]
+        let range_hdr: Option<str> = .None
+        let host_hdr: Option<str> = .None
+        for i in 1..lines.len() {
+            let l = lines[i].trim()
+            if l.starts_with("Range:") || l.starts_with("range:") {
+                let rv: view str = l[6..l.len()]
+                range_hdr = .Some(rv.trim())
+            } else if l.starts_with("Host:") || l.starts_with("host:") {
+                let hv: view str = l[5..l.len()]
+                host_hdr = .Some(hv.trim())
+            }
+        }
+        let reply: HttpReply = if host_hdr is .Some(hh) && hh.starts_with("www.") {
+            redirect_www(path)
+        } else if handle_dynamic_route(path, version, false) is .Some(dyn_r) {
+            dyn_r
+        } else {
+            let rel = if path == "/" { "index.html" } else if path.starts_with("/") {
+                let v: view str = path[1..path.len()]
+                v.to_owned()
+            } else {
+                path.clone()
+            }
+            if rel.contains("..") {
+                HttpReply { status: 404, content_type: "text/plain", extra_headers: [], body: std.bytes.of_str("Not Found") }
+            } else {
+                let full_path = std.path.join(dist_dir, rel)
+                if (try std.sys.Fs.read(full_path)).ok() is .Some(bytes) {
+                    serve_ranged_bytes(mime_for_path(rel), bytes, range_hdr)
+                } else {
+                    HttpReply { status: 404, content_type: "text/plain", extra_headers: [], body: std.bytes.of_str("Not Found") }
+                }
+            }
+        }
+        let _ = try std.sys.Net.send(fd, encode_http_reply(reply))
+    }
+}

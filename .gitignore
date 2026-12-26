@@ -1,18 +1,15 @@
 # Build output
-.build/
-.swiftpm/
-*.xcodeproj
-!ios/Glide.xcodeproj
-xcuserdata/
-DerivedData/
-windows/target/
-meet/target/
-node_modules/
+target/
 dist/
-*.app
-*.dSYM/
-__pycache__/
-*.pyc
+site/dist/
+.blood/
+*.exe
+*.pdb
+*.dll
+*.so
+*.dylib
+*.a
+*.wasm
 
 # Private per-developer files: local config, credentials, signing material
 .dev/
@@ -22,9 +19,6 @@ __pycache__/
 *.key
 *.p12
 *.cer
-*.mobileprovision
-*.provisionprofile
-*.dpapi
 host-key
 host.json
 
@@ -37,10 +31,3 @@ Thumbs.db
 .remember/
 .claude/
 *.log
-
-# Cloudflare local development (wrangler, miniflare), in any folder
-.wrangler/
-.wrangler-*/
-.mf/
-.miniflare/
-.dev.vars*

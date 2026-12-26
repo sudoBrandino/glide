@@ -1,0 +1,9 @@
+Package {
+    name: "glide.host"
+    version: "1.0.0"
+    entry: "glide.host.main"
+    deps: [
+        Dep { name: "glide.core", caps: [] }
+        Dep { name: "glide.udp", caps: [] }
+    ]
+}

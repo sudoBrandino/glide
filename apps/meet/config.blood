@@ -1,0 +1,387 @@
+namespace glide.meet
+
+@derive(Copy, Eq, Show)
+pub struct MeetLimits {
+    pub connections: u64
+    pub connections_per_address: u64
+    pub strangers: u64
+    pub connects_per_address: u32
+    pub rings_per_connection: u32
+    pub rings_per_address: u32
+    pub calls_per_connection: u64
+    pub call_mbit: u32
+    pub total_mbit: u32
+    pub gigabytes_per_key_and_day: u64
+    pub call_hours: u64
+}
+
+pub fn MeetLimits.default() -> MeetLimits {
+    MeetLimits {
+        connections: 2000,
+        connections_per_address: 32,
+        strangers: 256,
+        connects_per_address: 60,
+        rings_per_connection: 12,
+        rings_per_address: 30,
+        calls_per_connection: 4,
+        call_mbit: 20,
+        total_mbit: 200,
+        gigabytes_per_key_and_day: 100,
+        call_hours: 24,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct CidrNet {
+    pub ip: std.sys.IpAddr
+    pub prefix_bits: u8
+}
+
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub message: str
+}
+
+/// Parse an IP address or CIDR range like "10.0.0.0/8" or "::1/128".
+pub fn parse_cidr(s: str) -> CidrNet fails { ConfigError } {
+    let trimmed = s.trim()
+    if (try trimmed.find("/")).ok() is .Some(slash) {
+        let ip_v: view str = trimmed[0..slash]
+        let bits_v: view str = trimmed[(slash + 1)..trimmed.len()]
+        let ip = std.sys.IpAddr.parse(ip_v.to_owned()) catch {
+            _ => fail ConfigError { message: "not an address or a range like 10.0.0.0/8" }
+        }
+        let max_bits: u64 = if ip.family() is .V4 { 32 } else { 128 }
+        let bits = std.num.parse_u64(bits_v.to_owned()) catch {
+            _ => fail ConfigError { message: "not an address or a range like 10.0.0.0/8" }
+        }
+        if bits > max_bits {
+            fail ConfigError { message: "not an address or a range like 10.0.0.0/8" }
+        }
+        CidrNet { ip, prefix_bits: bits.to_u8() }
+    } else {
+        let ip = std.sys.IpAddr.parse(trimmed) catch {
+            _ => fail ConfigError { message: "not an address or a range like 10.0.0.0/8" }
+        }
+        let bits: u8 = if ip.family() is .V4 { 32 } else { 128 }
+        CidrNet { ip, prefix_bits: bits }
+    }
+}
+
+pub fn CidrNet.contains(net: CidrNet, ip: std.sys.IpAddr) -> bool {
+    match (net.ip, ip) {
+        (.V4(a), .V4(b)) => {
+            if net.prefix_bits == 0 { return true }
+            let shift = 32 - net.prefix_bits.to_u32()
+            (a.bits() >> shift) == (b.bits() >> shift)
+        }
+        (.V6(a), .V6(b)) => {
+            let ao = a.octets()
+            let bo = b.octets()
+            let full = (net.prefix_bits / 8).to_u64()
+            let rem = net.prefix_bits % 8
+            for i in 0..full {
+                if ao[i] != bo[i] { return false }
+            }
+            if rem > 0 && full < 16 {
+                let mask: u8 = (0xFFu16 << (8 - rem.to_u16())).to_u8()
+                if (ao[full] & mask) != (bo[full] & mask) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+@derive(Eq, Show)
+pub struct MeetConfig {
+    pub url: str
+    pub listen: Vec<std.sys.SocketAddr>
+    pub keys: Vec<str>
+    pub certificate: Option<str>
+    pub private_key: Option<str>
+    pub trusted_proxies: Vec<CidrNet>
+    pub stun_listen: Vec<std.sys.SocketAddr>
+    pub stun: Option<Vec<str>>
+    pub relay: bool
+    pub limits: MeetLimits
+}
+
+/// Generate a fresh 128-bit random access key formatted as 26 RFC 4648 base32 characters.
+pub fn generate_access_key() -> str needs { std.sys.Random } fails { ConfigError } {
+    let raw = std.sys.Random.bytes(16) catch {
+        _ => fail ConfigError { message: "failed to read system randomness" }
+    }
+    let padded: [u8; 17] = [0; 17]
+    for i in 0..16 { padded[i] = raw[i] }
+    let out = std.bytes.Bytes.with_capacity(26)
+    for i in 0..26 {
+        let at = i * 5 / 8
+        let shift = 11 - (i * 5 % 8)
+        let two: u16 = (padded[at].to_u16() << 8) | padded[at + 1].to_u16()
+        let idx = ((two >> shift.to_u16()) & 31).to_u64()
+        out.push_byte(glide.core.AWAY_BASE32_ALPHABET.byte(idx))
+    }
+    out.to_str() catch { _ => fail ConfigError { message: "key encoding error" } }
+}
+
+/// Validate a canonical 26-char access key.
+pub fn is_valid_access_key(k: str) -> bool {
+    if k.len() != 26 {
+        return false
+    }
+    let parsed = (try glide.core.parse_away_key(k)).ok()
+    match parsed {
+        .Some(canon) => canon == k
+        .None => false
+    }
+}
+
+priv fn strip_toml_comment(line: str) -> str {
+    let in_quotes = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == '"' {
+            in_quotes = !in_quotes
+        } else if b == '#' && !in_quotes {
+            let v: view str = line[0..i]
+            return v.trim()
+        }
+    }
+    line.trim()
+}
+
+priv fn unquote_toml_str(v: str) -> str fails { ConfigError } {
+    let t = v.trim()
+    if t.len() < 2 || !t.starts_with("\"") || !t.ends_with("\"") {
+        fail ConfigError { message: "expected quoted string" }
+    }
+    let inner: view str = t[1..(t.len() - 1)]
+    inner.to_owned()
+}
+
+priv fn parse_toml_str_array(v: str) -> Vec<str> fails { ConfigError } {
+    let t = v.trim()
+    if t.len() < 2 || !t.starts_with("[") || !t.ends_with("]") {
+        fail ConfigError { message: "expected array" }
+    }
+    let inner_v: view str = t[1..(t.len() - 1)]
+    let inner = inner_v.trim()
+    let out: Vec<str> = []
+    if inner.is_empty() {
+        return out
+    }
+    for item in inner.split(",") {
+        let piece = item.trim()
+        if !piece.is_empty() {
+            out.push(unquote_toml_str(piece)?)
+        }
+    }
+    out
+}
+
+/// Parse a glide-meet TOML config file (never quoting secret values in errors).
+pub fn parse_meet_config(text: str) -> MeetConfig fails { ConfigError } {
+    let url: str = ""
+    let listen: Vec<std.sys.SocketAddr> = []
+    let keys: Vec<str> = []
+    let certificate: Option<str> = .None
+    let private_key: Option<str> = .None
+    let trusted_proxies: Vec<CidrNet> = []
+    let stun_listen: Vec<std.sys.SocketAddr> = []
+    let stun: Option<Vec<str>> = .None
+    let relay = true
+    let limits = MeetLimits.default()
+    let section: str = ""
+
+    let line_no: u64 = 0
+    for raw_line in text.lines() {
+        line_no += 1
+        let line = strip_toml_comment(raw_line)
+        if line.is_empty() { continue }
+        if line.starts_with("[") && line.ends_with("]") {
+            let sec_v: view str = line[1..(line.len() - 1)]
+            section = sec_v.trim()
+            if section != "limits" {
+                fail ConfigError { message: "line $line_no: unknown section" }
+            }
+            continue
+        }
+        let eq = line.find("=") catch {
+            _ => fail ConfigError { message: "line $line_no: expected key = value" }
+        }
+        let k_v: view str = line[0..eq]
+        let val_v: view str = line[(eq + 1)..line.len()]
+        let key = k_v.trim()
+        let val = val_v.trim()
+
+        if section == "" {
+            match key {
+                "url" => url = unquote_toml_str(val)?
+                "listen" => {
+                    for s in parse_toml_str_array(val)? {
+                        let addr = std.sys.SocketAddr.parse(s) catch {
+                            _ => fail ConfigError { message: "line $line_no: invalid socket address" }
+                        }
+                        listen.push(addr)
+                    }
+                }
+                "keys" => {
+                    for s in parse_toml_str_array(val)? {
+                        keys.push(s.clone())
+                    }
+                }
+                "certificate" => certificate = .Some(unquote_toml_str(val)?)
+                "private_key" => private_key = .Some(unquote_toml_str(val)?)
+                "trusted_proxies" => {
+                    for s in parse_toml_str_array(val)? {
+                        trusted_proxies.push(parse_cidr(s)?)
+                    }
+                }
+                "stun_listen" => {
+                    for s in parse_toml_str_array(val)? {
+                        let addr = std.sys.SocketAddr.parse(s) catch {
+                            _ => fail ConfigError { message: "line $line_no: invalid stun_listen address" }
+                        }
+                        stun_listen.push(addr)
+                    }
+                }
+                "stun" => stun = .Some(parse_toml_str_array(val)?)
+                "relay" => {
+                    if val == "true" { relay = true }
+                    else if val == "false" { relay = false }
+                    else { fail ConfigError { message: "line $line_no: expected true or false" } }
+                }
+                _ => fail ConfigError { message: "line $line_no: unknown key" }
+            }
+        } else if section == "limits" {
+            let n = std.num.parse_u64(val) catch {
+                _ => fail ConfigError { message: "line $line_no: expected unsigned integer" }
+            }
+            match key {
+                "connections" => limits.connections = n
+                "connections_per_address" => limits.connections_per_address = n
+                "strangers" => limits.strangers = n
+                "connects_per_address" => limits.connects_per_address = n.to_u32()
+                "rings_per_connection" => limits.rings_per_connection = n.to_u32()
+                "rings_per_address" => limits.rings_per_address = n.to_u32()
+                "calls_per_connection" => limits.calls_per_connection = n
+                "call_mbit" => limits.call_mbit = n.to_u32()
+                "total_mbit" => limits.total_mbit = n.to_u32()
+                "gigabytes_per_key_and_day" => limits.gigabytes_per_key_and_day = n
+                "call_hours" => limits.call_hours = n
+                _ => fail ConfigError { message: "line $line_no: unknown limit" }
+            }
+        }
+    }
+
+    // Validate config fields
+    while url.ends_with("/") {
+        let v: view str = url[0..(url.len() - 1)]
+        url = v.to_owned()
+    }
+    let valid_url = (url.starts_with("https://") && url.len() > 8)
+        || url.starts_with("http://127.0.0.1")
+        || url.starts_with("http://[::1]")
+    if !valid_url || url.contains("#") || url.contains("?") || url.contains("@") || url.contains(" ") {
+        fail ConfigError { message: "url must look like https://meet.example.org" }
+    }
+    if listen.is_empty() {
+        fail ConfigError { message: "listen is empty" }
+    }
+    if keys.is_empty() {
+        fail ConfigError { message: "there are no keys; glide-meet init makes one" }
+    }
+    for k in keys {
+        if !is_valid_access_key(k) {
+            fail ConfigError { message: "a key must be 26 canonical RFC 4648 base32 characters" }
+        }
+    }
+    if certificate.is_some() != private_key.is_some() {
+        fail ConfigError { message: "certificate and private_key go together" }
+    }
+    if stun is .Some(st) {
+        if st.len() > 4 {
+            fail ConfigError { message: "stun takes at most 4 servers" }
+        }
+        for s in st {
+            if s.len() > 255 || !s.contains(":") {
+                fail ConfigError { message: "each stun entry must be host:port" }
+            }
+        }
+    }
+    if limits.connections == 0 || limits.connections_per_address == 0 || limits.strangers == 0
+        || limits.call_mbit == 0 || limits.total_mbit == 0
+        || limits.call_mbit > 10_000 || limits.total_mbit > 100_000
+    {
+        fail ConfigError { message: "a limit is 0 or out of range" }
+    }
+
+    MeetConfig { url, listen, keys, certificate, private_key, trusted_proxies, stun_listen, stun, relay, limits }
+}
+
+pub fn MeetConfig.stun_servers(c: MeetConfig) -> Vec<str> {
+    if c.stun is .Some(st) {
+        return st.clone()
+    }
+    if c.stun_listen.is_empty() {
+        return []
+    }
+    let port = c.stun_listen[0].port()
+    let host_part = if (try c.url.find("://")).ok() is .Some(sep) {
+        let v: view str = c.url[(sep + 3)..c.url.len()]
+        v.to_owned()
+    } else {
+        c.url.clone()
+    }
+    let bare = if !host_part.starts_with("[") {
+        if (try host_part.find(":")).ok() is .Some(col) {
+            let v: view str = host_part[0..col]
+            v.to_owned()
+        } else {
+            host_part
+        }
+    } else {
+        if (try host_part.find("]")).ok() is .Some(rb) {
+            let v: view str = host_part[0..(rb + 1)]
+            v.to_owned()
+        } else {
+            host_part
+        }
+    }
+    ["$bare:$port"]
+}
+
+pub fn MeetConfig.links(c: MeetConfig) -> Vec<str> {
+    [ "${c.url}/#${k}" for k in c.keys ]
+}
+
+pub fn MeetConfig.is_proxy(c: MeetConfig, ip: std.sys.IpAddr) -> bool {
+    for net in c.trusted_proxies {
+        if net.contains(ip) { return true }
+    }
+    false
+}
+
+@derive(Copy, Eq, Show)
+pub enum HttpsMode {
+    Own
+    BehindProxy
+    Docker
+}
+
+/// Generate a ready-to-use config.toml for `glide-meet init`.
+pub fn config_template(url: str, mode: HttpsMode) -> str needs { std.sys.Random } fails { ConfigError } {
+    let key = generate_access_key()?
+    let clean_url = url.clone()
+    while clean_url.ends_with("/") {
+        let v: view str = clean_url[0..(clean_url.len() - 1)]
+        clean_url = v.to_owned()
+    }
+    let net_block = match mode {
+        .Own => "listen = [\"[::]:443\"]\ncertificate = \"/etc/glide-meet/fullchain.pem\"\nprivate_key = \"/etc/glide-meet/privkey.pem\"\n"
+        .BehindProxy => "listen = [\"127.0.0.1:7429\"]\ntrusted_proxies = [\"127.0.0.1\", \"::1\"]\n"
+        .Docker => "listen = [\"[::]:8080\"]\ntrusted_proxies = [\"172.16.0.0/12\", \"fd47::/16\"]\n"
+    }
+    "# glide-meet configuration (generated by glide-meet Blood edition)\nurl = \"$clean_url\"\n${net_block}stun_listen = [\"[::]:3478\"]\nrelay = true\nkeys = [\"$key\"]\n"
+}

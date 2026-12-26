@@ -1,0 +1,191 @@
+namespace glide.core
+
+priv fn hex_32(s: str) -> [u8; 32] fails { std.Malformed, NoiseError } {
+    let v = std.enc.hex_decode_vec(s)?
+    copy_32(v)?
+}
+
+test "Noise XX official cacophony vector matches byte-for-byte" {
+    provide { std.sys.Random.Fixed } {
+        let prologue = std.enc.hex_decode_vec("4a6f686e2047616c74")?
+        let init_s = hex_32("e61ef9919cde45dd5f82166404bd08e38bceb5dfdfded0a34c8df7ed542214d1")?
+        let init_e = hex_32("893e28b9dc6ca8d611ab664754b8ceb7bac5117349a4439a6b0569da977c464a")?
+        let resp_s = hex_32("4a3acbfdb163dec651dfa3194dece676d437029c62a408b4c5ea9114246e4893")?
+        let resp_e = hex_32("bbdb4cdbd309f1a1f2e1456967fe288cadd6f712d65dc7b7793d5e63da6b375b")?
+
+        let init = HandshakeXX.new(true, init_s, prologue, .Some(init_e))
+        let resp = HandshakeXX.new(false, resp_s, prologue, .Some(resp_e))
+
+        let p0 = std.enc.hex_decode_vec("4c756477696720766f6e204d69736573")?
+        let c0 = init.write_message(p0)?
+        assert std.enc.hex_str(c0) == "ca35def5ae56cec33dc2036731ab14896bc4c75dbb07a61f879f8e3afa4c79444c756477696720766f6e204d69736573"
+        assert resp.read_message(c0)? == p0
+
+        let p1 = std.enc.hex_decode_vec("4d757272617920526f746862617264")?
+        let c1 = resp.write_message(p1)?
+        assert std.enc.hex_str(c1) == "95ebc60d2b1fa672c1f46a8aa265ef51bfe38e7ccb39ec5be34069f14480884381cbad1f276e038c48378ffce2b65285e08d6b68aaa3629a5a8639392490e5b9bd5269c2f1e4f488ed8831161f19b7815528f8982ffe09be9b5c412f8a0db50f8814c7194e83f23dbd8d162c9326ad"
+        assert init.read_message(c1)? == p1
+
+        let p2 = std.enc.hex_decode_vec("462e20412e20486179656b")?
+        let c2 = init.write_message(p2)?
+        assert std.enc.hex_str(c2) == "c7195ffacac1307ff99046f219750fc47693e23c3cb08b89c2af808b444850a80ae475b9df0f169ae80a89be0865b57f58c9fea0d4ec82a286427402f113e4b6ae769a1d95941d49b25030"
+        assert resp.read_message(c2)? == p2
+
+        assert std.enc.hex_32(init.handshake_hash()) == "c8e5f64e846193be2a834104c2a009868d6c9f3bd3c186299888b488b2f1f58e"
+        assert init.handshake_hash() == resp.handshake_hash()
+
+        let (i_send, i_recv) = init.split()?
+        let (r_send, r_recv) = resp.split()?
+        let empty: [u8; 0] = []
+
+        let p3 = std.enc.hex_decode_vec("4361726c204d656e676572")?
+        let c3 = r_send.encrypt_with_ad(empty, p3)?
+        assert std.enc.hex_str(c3) == "96763ed773f8e47bb3712f0e29b3060ffc956ffc146cee53d5e1df"
+        assert i_recv.decrypt_with_ad(empty, c3)? == p3
+
+        let p4 = std.enc.hex_decode_vec("4a65616e2d426170746973746520536179")?
+        let c4 = i_send.encrypt_with_ad(empty, p4)?
+        assert std.enc.hex_str(c4) == "3e40f15f6f3a46ae446b253bf8b1d9ffb6ed9b174d272328ff91a7e2e5c79c07f5"
+        assert r_recv.decrypt_with_ad(empty, c4)? == p4
+
+        let p5 = std.enc.hex_decode_vec("457567656e2042f6686d20766f6e2042617765726b")?
+        let c5 = r_send.encrypt_with_ad(empty, p5)?
+        assert std.enc.hex_str(c5) == "eb3f3515110702e047a6c9da4478b6ead94873c11c0f2d710ddb3f09fce024b3a58502ae3f"
+        assert i_recv.decrypt_with_ad(empty, c5)? == p5
+    }
+}
+
+test "Glide v2 pairing transcript matches docs/test-vectors.json byte-for-byte" {
+    provide { std.sys.Random.Fixed } {
+        let viewer_s = hex_32("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")?
+        let host_s = hex_32("65666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f8081828384")?
+        let viewer_e = hex_32("2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40")?
+        let host_e = hex_32("4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60")?
+        let n_v = hex_32("a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf")?
+        let n_h = hex_32("c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf")?
+
+        let viewer_pub = std.crypto.x25519_public(viewer_s)
+        let host_pub = std.crypto.x25519_public(host_s)
+        assert std.enc.hex_32(viewer_pub) == "07a37cbc142093c8b755dc1b10e86cb426374ad16aa853ed0bdfc0b2b86d1c7c"
+        assert std.enc.hex_32(host_pub) == "5714769d116bf76436ae74bc793d2c30ad1903c59ac5273805c7e2698b410c36"
+        assert key_fingerprint(viewer_pub) == "aaa8 fff7 03b5 0b22"
+        assert key_fingerprint(host_pub) == "eed3 85a2 4ef7 976a"
+
+        let c_pre = encode_client_preamble(2, 2)
+        assert std.enc.hex_str(c_pre) == "474c44320200020000000000000000000000000000000000"
+        let h_pre = encode_host_preamble(2, ST_OK)
+        assert std.enc.hex_str(h_pre) == "474c443202000000"
+
+        let v_hs = HandshakeXX.new(true, viewer_s, c_pre, .Some(viewer_e))
+        let h_hs = HandshakeXX.new(false, host_s, c_pre, .Some(host_e))
+
+        let empty: [u8; 0] = []
+        let msg1 = v_hs.write_message(empty)?
+        assert std.enc.hex_str(msg1) == "5869aff450549732cbaaed5e5df9b30a6da31cb0e5742bad5ad4a1a768f1a67b"
+        assert h_hs.read_message(msg1)?.is_empty()
+
+        let commit = pair_commitment(n_h)
+        assert std.enc.hex_32(commit) == "f240c1bd3cf8caf7d073d8a4df533866d08a7d335880320526b50557e35c02ad"
+        let msg2_pl = encode_msg2_payload(Msg2Payload { version: 2, flags: HOST_FLAG_PAIRING_OPEN, commitment: commit })
+        assert std.enc.hex_str(msg2_pl) == "020001f240c1bd3cf8caf7d073d8a4df533866d08a7d335880320526b50557e35c02ad"
+        let msg2 = h_hs.write_message(msg2_pl)?
+        assert std.enc.hex_str(msg2) == "64b101b1d0be5a8704bd078f9895001fc03e8e9f9522f188dd128d9846d484668d6aeed4d320bde1da022e6e52c4807e6ccc4951b4984a01b539fb1c2780774dda66ed3c05c621300b4d07dc7ad353bcecd20a8605eeb0a1bf2443db7fc351631182fe65a6321e467c988cfd4307b7784d7271fae9d9916b64995ba693c969b27d04a3"
+        let got_msg2 = decode_msg2_payload(v_hs.read_message(msg2)?)?
+        assert got_msg2.version == 2 && got_msg2.flags == 1 && got_msg2.commitment == commit
+
+        let msg3_pl = encode_msg3_payload(Msg3Payload {
+            flags: VIEWER_FLAG_PAIR_REQUEST,
+            viewer_nonce: n_v,
+            viewer_name: "test-viewer",
+        })
+        assert std.enc.hex_str(msg3_pl) == "01a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf0b00746573742d766965776572"
+        let msg3 = v_hs.write_message(msg3_pl)?
+        assert std.enc.hex_str(msg3) == "9bc508e351cabf3c390c8b9d050def3820d45d01db82099347a79ff0b343fc16e79e19ec3a539443a3ae3b78daa47cf11f8a6e21bb6bf15fb1dee30e9bafb986dfc7c86a2ef25499bd74594278c80bd17f72637c8dcaeba165017f37b86e140162f655c5e8ea4a67f1df79f29cb9"
+        let got_msg3 = decode_msg3_payload(h_hs.read_message(msg3)?)?
+        assert got_msg3.viewer_name == "test-viewer" && got_msg3.viewer_nonce == n_v
+
+        assert std.enc.hex_32(v_hs.handshake_hash()) == "5952dc3291bca940f68a4c4ca814ae0e52571cfa7ffa89861d8ed1b1697bbdb0"
+        assert compute_sas(v_hs.handshake_hash(), n_v, n_h) == "973 429"
+        assert sas_matches("973 429", "973-429")
+        assert verify_commitment(commit, n_h)
+
+        let (v_send, v_recv) = v_hs.split()?
+        let (h_send, h_recv) = h_hs.split()?
+        let v_ch = RecordChannel.new(move v_send, move v_recv)
+        let h_ch = RecordChannel.new(move h_send, move h_recv)
+
+        // Record 1: s2c PairReveal
+        let r0_pt = encode_host_msg(.PairReveal { host_nonce: n_h })
+        let r0 = h_ch.seal_record(r0_pt)?
+        assert std.enc.hex_str(r0) == "31000000eb43e6b63a3772a131a7ff86f5ae3519ce0c852442372960d4b2f326b2cf44eb7dc013ebc03834b9444c844a8583e86446"
+        assert v_ch.open_record(r0)? == r0_pt
+
+        // Record 2: c2s PairConfirm(1)
+        let r1_pt = encode_client_msg(.PairConfirm { matched: true })
+        let r1 = v_ch.seal_record(r1_pt)?
+        assert std.enc.hex_str(r1) == "120000000dfa7c62b1dbfbda465e7a5a8f8838ce3acd"
+        assert h_ch.open_record(r1)? == r1_pt
+
+        // Record 3: s2c AuthResult(0)
+        let r2_pt = encode_host_msg(.AuthResult { code: AUTH_OK })
+        let r2 = h_ch.seal_record(r2_pt)?
+        assert std.enc.hex_str(r2) == "12000000100f0762cfbf8f354a4c533454033977b960"
+        assert v_ch.open_record(r2)? == r2_pt
+
+        // Record 4: c2s ClientHello
+        let r3_pt = encode_client_msg(.ClientHello {
+            version: 2,
+            codec_caps: 7,
+            view_w: 3840,
+            view_h: 2160,
+            mode: 0,
+            max_fps: 60,
+            client_name: "test-viewer",
+        })
+        assert std.enc.hex_str(r3_pt) == "01020007000000000f7008003c0b00746573742d766965776572"
+        let r3 = v_ch.seal_record(r3_pt)?
+        assert std.enc.hex_str(r3) == "2a000000f91743ec2b3b18d23857696947e9e1e5623685f74f98afc8b22abddc16bba7617cbfbd73f7b58d4aae98"
+        assert h_ch.open_record(r3)? == r3_pt
+
+        // Record 5: s2c ServerHello
+        let r4_pt = encode_host_msg(.ServerHello {
+            version: 2,
+            host_name: "test-host",
+            video: VideoConfig {
+                width: 2560,
+                height: 1440,
+                codec: CODEC_HEVC,
+                chroma: CHROMA_420,
+                color: COLOR_BT709_LIMITED,
+                scale: 2.0,
+            },
+        })
+        assert std.enc.hex_str(r4_pt) == "0202000900746573742d686f7374000aa00501000000000040"
+        let r4 = h_ch.seal_record(r4_pt)?
+        assert std.enc.hex_str(r4) == "290000001e0afd62fe0a2fd1267eedcde7b6a41d5e16368c92355560b3af9c69a9d7dff0a64493a68722252359"
+        assert v_ch.open_record(r4)? == r4_pt
+    }
+}
+
+test "Wire message reference encodings match PROTOCOL.md" {
+    assert std.enc.hex_str(encode_host_msg(.InputCaps { flags: 0x1F })) == "441f000000"
+    assert std.enc.hex_str(encode_client_msg(.Scroll { flags: SCROLL_FLAG_PRECISE, dx: 0.0, dy: 0.25 })) == "1701000000000000803e"
+    assert std.enc.hex_str(encode_client_msg(.Scroll { flags: 0, dx: -1.0, dy: 0.0 })) == "1700000080bf00000000"
+    assert std.enc.hex_str(encode_client_msg(.MouseDelta { dx: 5, dy: -3 })) == "180500fdff"
+    assert std.enc.hex_str(encode_client_msg(.LockState { locks: 1 })) == "190001"
+    assert std.enc.hex_str(encode_client_msg(.ConsumerKey { usage: 0xCD, down: true })) == "1901cd0001"
+    assert std.enc.hex_str(encode_host_msg(.TextMissing)) == "45"
+    assert std.enc.hex_str(encode_client_msg(.SelectDisplay { display_id: 2 })) == "1a02000000"
+    assert std.enc.hex_str(encode_host_msg(.DisplayChanged { display_id: 2, reason: 2, requested_id: 5 })) == "07020000000205000000"
+    assert std.enc.hex_str(encode_host_msg(.HostState { screen: 1, access: 0 })) == "460100"
+    assert std.enc.hex_str(encode_host_msg(.HostType { kind: HOST_TYPE_MAC })) == "4701"
+    assert std.enc.hex_str(encode_host_msg(.AudioConfig { codec: 1, sample_rate: 48000, channels: 2, frame_samples: 480 })) == "600180bb000002e001"
+    assert std.enc.hex_str(encode_host_msg(.SoundCaps { flags: 3 })) == "e003000000"
+    assert std.enc.hex_str(encode_client_msg(.AudioCodec { codec: 2 })) == "e102"
+    assert std.enc.hex_str(encode_client_msg(.ViewSize { view_w: 1600, view_h: 900, screen: .None })) == "1540068403"
+    assert std.enc.hex_str(encode_client_msg(.ViewSize {
+        view_w: 1600,
+        view_h: 900,
+        screen: .Some(ScreenSpec { width: 3024, height: 1964, scale: 200 }),
+    })) == "1540068403d00bac07c800"
+}

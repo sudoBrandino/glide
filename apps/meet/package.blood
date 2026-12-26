@@ -1,0 +1,8 @@
+Package {
+    name: "glide.meet"
+    version: "1.0.0"
+    entry: "glide.meet.main"
+    deps: [
+        Dep { name: "glide.core", caps: [] }
+    ]
+}

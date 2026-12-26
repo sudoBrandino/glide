@@ -1,0 +1,61 @@
+namespace glide.udp
+
+test "UdpOffer validation matches docs/udp-vectors.json rules" {
+    let k1: [u8; 32] = [1; 32]
+    let k2: [u8; 32] = [2; 32]
+    let zeros: [u8; 32] = [0; 32]
+    assert is_offer_acceptable(1, 7420, 0x11223344, 1200, k1, k2)
+    assert !is_offer_acceptable(2, 7420, 0x11223344, 1200, k1, k2)
+    assert !is_offer_acceptable(1, 7420, 0x11223344, 500, k1, k2)
+    assert !is_offer_acceptable(1, 7420, 0, 1200, k1, k2)
+    assert !is_offer_acceptable(1, 7420, 0x11223344, 1200, zeros, k2)
+    assert frag_payload_size(1200) == 1151
+}
+
+test "ReplayWindow rejects duplicates and out-of-window packets" {
+    let w = ReplayWindow.new()
+    assert w.check(0)
+    w.accept(0)
+    assert !w.check(0)
+    assert w.check(10)
+    w.accept(10)
+    assert w.check(5)
+    w.accept(5)
+    assert !w.check(5)
+    w.accept(5000)
+    assert !w.check(100)
+    assert w.check(4999)
+}
+
+test "UDP fragmentation, packet loss, NACK retransmission, and reassembly" {
+    let kh2c: [u8; 32] = [0x10; 32]
+    let kc2h: [u8; 32] = [0x20; 32]
+    let sender = UdpVideoSender.new(0x11223344, kh2c, kc2h, 1200, 1)
+    let receiver = UdpVideoReceiver.new(0x11223344, kh2c, kc2h, 1200, 1)
+
+    // Probe RTT exchange
+    let probe = sender.make_probe(1, 100_000)?
+    let .Some(probe_ack) = receiver.on_datagram(110_000, probe)? else { assert false; return }
+    let _ = sender.on_datagram(120_000, probe_ack)?
+    assert sender.has_rtt && sender.srtt_us == 20_000
+
+    // Send a 3000-byte keyframe (3 fragments at 1151 bytes each)
+    let frame = Vec.filled(3000, 0u8)
+    for i in 0..3000 { frame[i] = (i % 251).to_u8() }
+    let dgrams = sender.enqueue_frame(200_000, true, false, frame)?
+    assert dgrams.len() == 3
+
+    // Deliver fragment 0 and 2, drop fragment 1
+    let _ = receiver.on_datagram(205_000, dgrams[0])?
+    let _ = receiver.on_datagram(206_000, dgrams[2])?
+    assert receiver.take_delivered().is_empty()
+
+    // Receiver sends Feedback with NACK for fragment 1; sender retransmits fragment 1
+    let fb = receiver.build_feedback()?
+    let retx = sender.on_datagram(215_000, fb)?
+    assert retx.len() == 1
+    let _ = receiver.on_datagram(220_000, retx[0])?
+
+    let out = receiver.take_delivered()
+    assert out.len() == 1 && out[0] == frame
+}

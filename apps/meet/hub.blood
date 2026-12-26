@@ -1,0 +1,449 @@
+namespace glide.meet
+
+pub const HUB_MAX_MESSAGE: u64 = 16_384
+pub const HUB_MAX_SEALED: u64 = 512
+pub const HUB_MAX_PACKET: u64 = 1200
+pub const HUB_MAX_BOXES: u64 = 64
+pub const HUB_QUEUE_MAX: u64 = 524_288
+pub const HUB_INTRO_BYTES: u64 = 65_536
+pub const HUB_ANSWER_TIMEOUT_US: u64 = 15_000_000
+
+pub const END_NOBODY: u8 = 1
+pub const END_TOO_MANY: u8 = 2
+pub const END_LEFT: u8 = 3
+pub const END_LIMIT: u8 = 4
+
+@derive(Copy, Eq, Show)
+pub enum HubCloseReason {
+    Malformed
+    TooMany
+}
+
+@derive(Copy, Eq, Show)
+pub struct HubCounts {
+    pub connections: u64
+    pub calls: u64
+    pub rings: u64
+    pub bytes: u64
+}
+
+pub struct HubConn {
+    pub id: u64
+    pub ip: std.sys.IpAddr
+    pub key_index: u64
+    pub outbox: Vec<Vec<u8>>
+    pub outbox_bytes: u64
+    pub boxes: Vec<[u8; 32]>
+    pub calls: Map<u32, u64>
+    pub rings: TokenBucket
+    pub refused: TokenBucket
+    pub next_call: u32
+}
+
+pub struct HubCall {
+    pub call_id: u64
+    pub viewer_conn: u64
+    pub viewer_num: u32
+    pub host_conn: u64
+    pub host_num: u32
+    pub box_id: [u8; 32]
+    pub answered: bool
+    pub since_us: u64
+    pub speed_v2h: TokenBucket
+    pub speed_h2v: TokenBucket
+    pub carried_v2h: u64
+    pub carried_h2v: u64
+    pub key_index: u64
+}
+
+/// Pure in-memory meeting-point hub state machine (AWAY_PROTOCOL.md §3.2).
+pub struct Hub {
+    pub limits: MeetLimits
+    pub relay: bool
+    pub stun: Vec<str>
+    pub conns: Vec<HubConn>
+    pub box_owners: Map<str, u64>
+    pub calls: Vec<HubCall>
+    pub next_id: u64
+    pub rings_by_ip: RateBuckets
+    pub total_speed: TokenBucket
+    pub day_quotas: Vec<TokenBucket>
+    pub rings_seen: u64
+    pub bytes_seen: u64
+}
+
+pub fn Hub.new(now_us: u64, limits: MeetLimits, relay: bool, stun: Vec<str>, key_count: u64) -> Hub {
+    let day_bytes = limits.gigabytes_per_key_and_day.to_f64() * 1_000_000_000.0
+    let quotas: Vec<TokenBucket> = []
+    for _i in 0..key_count {
+        quotas.push(TokenBucket.new(now_us, day_bytes / 86_400.0, day_bytes))
+    }
+    Hub {
+        limits,
+        relay,
+        stun: stun.clone(),
+        conns: [],
+        box_owners: Map.new(),
+        calls: [],
+        next_id: 0,
+        rings_by_ip: RateBuckets.new(now_us, limits.rings_per_address),
+        total_speed: TokenBucket.mbit(now_us, limits.total_mbit),
+        day_quotas: quotas,
+        rings_seen: 0,
+        bytes_seen: 0,
+    }
+}
+
+priv fn encode_end(call_num: u32, reason: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(6)
+    out.push_byte(0x05)
+    out.push_u32_le(call_num)
+    out.push_byte(reason)
+    out.into_vec()
+}
+
+priv fn Hub.find_conn(h: Hub, id: u64) -> Option<u64> {
+    for i in 0..h.conns.len() {
+        if h.conns[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Hub.find_call(h: Hub, call_id: u64) -> Option<u64> {
+    for i in 0..h.calls.len() {
+        if h.calls[i].call_id == call_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn HubConn.enqueue(mut c: HubConn, move msg: Vec<u8>, cap: u64) -> bool {
+    let sz = msg.len() + 64
+    if c.outbox_bytes + sz > cap {
+        return false
+    }
+    c.outbox_bytes += sz
+    c.outbox.push(move msg)
+    true
+}
+
+/// Register a newly authenticated connection and queue its `Welcome` (`0x10`) message.
+pub fn Hub.join(mut h: Hub, now_us: u64, ip: std.sys.IpAddr, key_index: u64) -> u64 {
+    h.next_id += 1
+    let id = h.next_id
+    let kbps = h.limits.call_mbit * 1000
+    let welcome = std.bytes.Bytes.new()
+    welcome.push_byte(0x10)
+    welcome.push_byte(1)
+    welcome.push_byte(if h.relay { 1 } else { 0 })
+    welcome.push_u32_le(kbps)
+    welcome.push_byte(h.stun.len().to_u8())
+    for s in h.stun {
+        glide.core.push_wire_str(mut welcome, s)
+    }
+    let r_per_conn = h.limits.rings_per_connection.to_f64()
+    let conn = HubConn {
+        id,
+        ip: ip_owner(ip),
+        key_index,
+        outbox: [],
+        outbox_bytes: 0,
+        boxes: [],
+        calls: Map.new(),
+        rings: TokenBucket.new(now_us, r_per_conn / 60.0, r_per_conn),
+        refused: TokenBucket.new(now_us, 30.0 / 60.0, 30.0),
+        next_call: 0,
+    }
+    let _ = conn.enqueue(move welcome.into_vec(), HUB_QUEUE_MAX * 2)
+    h.conns.push(move conn)
+    id
+}
+
+/// Drain all queued outbound messages for connection `id`.
+pub fn Hub.drain_outbox(mut h: Hub, id: u64) -> Vec<Vec<u8>> {
+    let .Some(idx) = h.find_conn(id) else { return [] }
+    h.conns[idx].outbox_bytes = 0
+    std.mem.replace(mut h.conns[idx].outbox, [])
+}
+
+priv fn Hub.hang_up(mut h: Hub, call_id: u64, reason: u8, skip_conn: Option<u64>) {
+    let .Some(cidx) = h.find_call(call_id) else { return }
+    let call = h.calls.remove(cidx) catch { std.NotFound { .. } => return }
+    let skip = skip_conn ?? 0
+    if call.viewer_conn != skip {
+        if h.find_conn(call.viewer_conn) is .Some(vi) {
+            let _ = h.conns[vi].calls.remove(call.viewer_num)
+            let _ = h.conns[vi].enqueue(encode_end(call.viewer_num, reason), HUB_QUEUE_MAX * 2)
+        }
+    }
+    if call.host_conn != skip {
+        if h.find_conn(call.host_conn) is .Some(hi) {
+            let _ = h.conns[hi].calls.remove(call.host_num)
+            let _ = h.conns[hi].enqueue(encode_end(call.host_num, reason), HUB_QUEUE_MAX * 2)
+        }
+    }
+}
+
+/// Remove a disconnected connection, releasing its boxes and ending its calls.
+pub fn Hub.leave(mut h: Hub, id: u64) {
+    let .Some(idx) = h.find_conn(id) else { return }
+    let conn = h.conns.remove(idx) catch { std.NotFound { .. } => return }
+    for b in conn.boxes {
+        let bk = std.enc.hex_32(b)
+        if h.box_owners.get_cloned(bk) == .Some(id) {
+            let _ = h.box_owners.remove(bk)
+        }
+    }
+    for (_, call_id) in move conn.calls.into_entries() {
+        h.hang_up(call_id, END_LEFT, .Some(id))
+    }
+}
+
+priv fn whole_tunnel_packets(rest: [u8]) -> bool {
+    if rest.is_empty() { return false }
+    let r = std.bytes.Reader.new(rest)
+    while r.remaining() > 0 {
+        let .Some(len) = r.u16_le() else { return false }
+        if len == 0 || len.to_u64() > HUB_MAX_PACKET { return false }
+        if r.skip(len.to_u64()).is_none() { return false }
+    }
+    true
+}
+
+/// Process an inbound binary meeting message from connection `id`.
+pub fn Hub.on_message(mut h: Hub, now_us: u64, id: u64, msg: [u8]) fails { HubCloseReason } {
+    if msg.is_empty() || msg.len() > HUB_MAX_MESSAGE {
+        fail .Malformed
+    }
+    let kind = msg[0]
+    let rest = msg[1..msg.len()]
+    if kind == 0x01 {
+        h.handle_wait(id, rest)?
+        return
+    }
+    if rest.len() < 4 {
+        fail .Malformed
+    }
+    let hdr = std.bytes.Reader.new(rest[0..4])
+    let .Some(call_num) = hdr.u32_le() else { fail .Malformed }
+    let body = rest[4..rest.len()]
+    match kind {
+        0x02 => {
+            if body.len() < 33 || body.len() - 32 > HUB_MAX_SEALED {
+                fail .Malformed
+            }
+            let box_id = glide.core.copy_32(body[0..32]) catch { _ => fail .Malformed }
+            let sealed = body[32..body.len()]
+            let .Some(vi) = h.find_conn(id) else { fail .Malformed }
+            if h.conns[vi].calls.contains(call_num) {
+                fail .Malformed
+            }
+            match h.handle_ring(now_us, id, call_num, box_id, sealed) {
+                .Ok(()) => ()
+                .Err(why) => {
+                    let .Some(vi2) = h.find_conn(id) else { fail .Malformed }
+                    if why == END_TOO_MANY && !h.conns[vi2].refused.take(now_us, 1.0) {
+                        fail .TooMany
+                    }
+                    let _ = h.conns[vi2].enqueue(encode_end(call_num, why), HUB_QUEUE_MAX * 2)
+                }
+            }
+        }
+        0x03 => {
+            if body.is_empty() || body.len() > HUB_MAX_SEALED { fail .Malformed }
+            h.handle_pass(now_us, id, call_num, 0x03, body)
+        }
+        0x04 => {
+            if !whole_tunnel_packets(body) { fail .Malformed }
+            h.handle_pass(now_us, id, call_num, 0x04, body)
+        }
+        0x05 => {
+            if body.len() != 1 { fail .Malformed }
+            if h.find_conn(id) is .Some(ci) {
+                if h.conns[ci].calls.remove(call_num) is .Some(call_id) {
+                    h.hang_up(call_id, END_LEFT, .Some(id))
+                }
+            }
+        }
+        _ => fail .Malformed
+    }
+}
+
+priv fn Hub.handle_wait(mut h: Hub, id: u64, rest: [u8]) fails { HubCloseReason } {
+    if rest.is_empty() { fail .Malformed }
+    let n = rest[0].to_u64()
+    if n > HUB_MAX_BOXES || rest.len() != 1 + n * 32 {
+        fail .Malformed
+    }
+    let new_boxes: Vec<[u8; 32]> = []
+    for i in 0..n {
+        let start = 1 + i * 32
+        let b = glide.core.copy_32(rest[start..(start + 32)]) catch { _ => fail .Malformed }
+        new_boxes.push(b)
+    }
+    let .Some(ci) = h.find_conn(id) else { fail .Malformed }
+    let old_boxes = std.mem.replace(mut h.conns[ci].boxes, new_boxes.clone())
+    for ob in old_boxes {
+        let obk = std.enc.hex_32(ob)
+        if h.box_owners.get_cloned(obk) == .Some(id) && !new_boxes.contains(ob) {
+            let _ = h.box_owners.remove(obk)
+        }
+    }
+    for nb in new_boxes {
+        h.box_owners.insert(std.enc.hex_32(nb), id)
+    }
+    // End calls on boxes this host stopped waiting in
+    let to_end: Vec<u64> = []
+    for call in h.calls {
+        if call.host_conn == id && !new_boxes.contains(call.box_id) {
+            to_end.push(call.call_id)
+        }
+    }
+    for cid in to_end {
+        h.hang_up(cid, END_LEFT, .None)
+    }
+}
+
+priv fn Hub.handle_ring(
+    mut h: Hub,
+    now_us: u64,
+    viewer_id: u64,
+    viewer_num: u32,
+    box_id: [u8; 32],
+    sealed: [u8],
+) -> Result<(), u8> {
+    h.rings_seen += 1
+    let .Some(vi) = h.find_conn(viewer_id) else { return .Err(END_LEFT) }
+    let viewer_ip = h.conns[vi].ip
+    let key_index = h.conns[vi].key_index
+    if !h.conns[vi].rings.take(now_us, 1.0)
+        || !h.rings_by_ip.take(now_us, viewer_ip)
+        || h.conns[vi].calls.len() >= h.limits.calls_per_connection
+    {
+        return .Err(END_TOO_MANY)
+    }
+    let .Some(host_id) = h.box_owners.get_cloned(std.enc.hex_32(box_id)) else { return .Err(END_NOBODY) }
+    if host_id == viewer_id {
+        return .Err(END_NOBODY)
+    }
+    let .Some(hi) = h.find_conn(host_id) else { return .Err(END_NOBODY) }
+    if h.conns[hi].calls.len() >= h.limits.calls_per_connection {
+        return .Err(END_TOO_MANY)
+    }
+    // Pick unused host call number with bit 31 set
+    let host_num: u32 = loop {
+        h.conns[hi].next_call = h.conns[hi].next_call.wrapping_add(1)
+        let cand = h.conns[hi].next_call | 0x8000_0000
+        if !h.conns[hi].calls.contains(cand) {
+            break cand
+        }
+    }
+    h.next_id += 1
+    let call_id = h.next_id
+    h.conns[hi].calls.insert(host_num, call_id)
+    let fwd = std.bytes.Bytes.with_capacity(1 + 4 + 32 + sealed.len())
+    fwd.push_byte(0x02)
+    fwd.push_u32_le(host_num)
+    fwd.push_bytes(box_id)
+    fwd.push_bytes(sealed)
+    let _ = h.conns[hi].enqueue(move fwd.into_vec(), HUB_QUEUE_MAX * 2)
+
+    let .Some(vi2) = h.find_conn(viewer_id) else { return .Err(END_LEFT) }
+    h.conns[vi2].calls.insert(viewer_num, call_id)
+    let sp = TokenBucket.mbit(now_us, h.limits.call_mbit)
+    h.calls.push(HubCall {
+        call_id,
+        viewer_conn: viewer_id,
+        viewer_num,
+        host_conn: host_id,
+        host_num,
+        box_id,
+        answered: false,
+        since_us: now_us,
+        speed_v2h: sp,
+        speed_h2v: sp,
+        carried_v2h: 0,
+        carried_h2v: 0,
+        key_index,
+    })
+    .Ok(())
+}
+
+priv fn Hub.handle_pass(mut h: Hub, now_us: u64, sender_id: u64, sender_num: u32, kind: u8, body: [u8]) {
+    let .Some(si) = h.find_conn(sender_id) else { return }
+    let .Some(call_id) = h.conns[si].calls.get_cloned(sender_num) else { return }
+    let .Some(cidx) = h.find_call(call_id) else { return }
+    let from_viewer = h.calls[cidx].viewer_conn == sender_id && h.calls[cidx].viewer_num == sender_num
+    let dst_conn = if from_viewer { h.calls[cidx].host_conn } else { h.calls[cidx].viewer_conn }
+    let dst_num = if from_viewer { h.calls[cidx].host_num } else { h.calls[cidx].viewer_num }
+
+    if kind == 0x03 {
+        // Only host answers once
+        if from_viewer || h.calls[cidx].answered { return }
+        h.calls[cidx].answered = true
+    } else {
+        // Data only after Answer
+        if !h.calls[cidx].answered { return }
+        let n = body.len().to_f64()
+        let carried = if from_viewer { h.calls[cidx].carried_v2h } else { h.calls[cidx].carried_h2v }
+        if !h.relay && carried + body.len() > HUB_INTRO_BYTES {
+            h.hang_up(call_id, END_LIMIT, .None)
+            return
+        }
+        let kidx = h.calls[cidx].key_index
+        if kidx < h.day_quotas.len() && !h.day_quotas[kidx].take(now_us, n) {
+            h.hang_up(call_id, END_LIMIT, .None)
+            return
+        }
+        let ok_speed = if from_viewer {
+            h.calls[cidx].speed_v2h.take(now_us, n)
+        } else {
+            h.calls[cidx].speed_h2v.take(now_us, n)
+        }
+        if !ok_speed || !h.total_speed.take(now_us, n) {
+            return
+        }
+        if from_viewer {
+            h.calls[cidx].carried_v2h += body.len()
+        } else {
+            h.calls[cidx].carried_h2v += body.len()
+        }
+        h.bytes_seen += body.len()
+    }
+
+    if h.find_conn(dst_conn) is .Some(di) {
+        let out = std.bytes.Bytes.with_capacity(5 + body.len())
+        out.push_byte(kind)
+        out.push_u32_le(dst_num)
+        out.push_bytes(body)
+        let cap = if kind == 0x04 { HUB_QUEUE_MAX } else { HUB_QUEUE_MAX * 2 }
+        let _ = h.conns[di].enqueue(move out.into_vec(), cap)
+    }
+}
+
+/// Expire unanswered calls (> 15 s) and over-duration calls (> call_hours).
+pub fn Hub.tick(mut h: Hub, now_us: u64) {
+    let max_age_us = h.limits.call_hours * 3_600_000_000
+    let expired: Vec<(u64, u8)> = []
+    for c in h.calls {
+        if !c.answered && now_us >= c.since_us + HUB_ANSWER_TIMEOUT_US {
+            expired.push((c.call_id, END_LEFT))
+        } else if now_us >= c.since_us + max_age_us {
+            expired.push((c.call_id, END_LIMIT))
+        }
+    }
+    for (cid, why) in expired {
+        h.hang_up(cid, why, .None)
+    }
+}
+
+pub fn Hub.counts(mut h: Hub) -> HubCounts {
+    let c = HubCounts {
+        connections: h.conns.len(),
+        calls: h.calls.len(),
+        rings: h.rings_seen,
+        bytes: h.bytes_seen,
+    }
+    h.rings_seen = 0
+    h.bytes_seen = 0
+    c
+}

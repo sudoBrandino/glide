@@ -1,0 +1,136 @@
+namespace glide.host
+
+/// Captured display frame from a DisplayCapture service layer.
+@derive(Eq, Show)
+pub struct CapturedFrame {
+    pub display_id: u32
+    pub width: u16
+    pub height: u16
+    pub capture_time_us: u64
+    pub luma: Vec<u8>
+}
+
+/// Encoded video packet emitted by a VideoEncoder service layer.
+@derive(Eq, Show)
+pub struct EncodedPacket {
+    pub is_keyframe: bool
+    pub is_sharp: bool
+    pub annexb: Vec<u8>
+}
+
+/// Display capture service (replace `.Synthetic` with OS capture layer such as DXGI / ScreenCaptureKit / PipeWire).
+pub service DisplayCapture default DisplayCapture.Synthetic {
+    fn list_displays() -> Vec<glide.core.DisplayEntry>;
+    fn capture_frame(display_id: u32, width: u16, height: u16, seq: u32, now_us: u64) -> CapturedFrame;
+}
+
+/// Video encoder service (replace `.Software` with VideoToolbox / Media Foundation / NVENC / VAAPI).
+pub service VideoEncoder default VideoEncoder.Software {
+    fn encode_base(frame: CapturedFrame, force_keyframe: bool, codec: u8) -> EncodedPacket;
+    fn encode_sharp(frame: CapturedFrame) -> EncodedPacket;
+}
+
+/// Host OS input injection service (replace `.LogOnly` with SendInput / CGEvent / uinput).
+pub service InputInjector default InputInjector.Null {
+    fn mouse_move(x: f32, y: f32);
+    fn mouse_button(button: u8, down: bool);
+    fn key_event(hid_usage: u16, down: bool);
+    fn scroll_event(flags: u8, dx: f32, dy: f32);
+    fn release_all();
+}
+
+/// Pure Blood synthetic display capture layer for headless/cross-platform execution and testing.
+pub layer DisplayCapture.Synthetic: DisplayCapture {
+    fn list_displays() -> Vec<glide.core.DisplayEntry> {
+        [
+            glide.core.DisplayEntry {
+                id: 1,
+                flags: glide.core.DISPLAY_FLAG_MAIN | glide.core.DISPLAY_FLAG_HIDPI | glide.core.DISPLAY_FLAG_DEFAULT,
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                pixel_width: 3840,
+                pixel_height: 2160,
+                refresh: 6000,
+                vendor: 0x474C,
+                model: 0x0001,
+                serial: 1,
+                name: "Glide Blood Virtual Display",
+            },
+        ]
+    }
+
+    fn capture_frame(display_id: u32, width: u16, height: u16, seq: u32, now_us: u64) -> CapturedFrame {
+        // Generate deterministic 64x32-tile friendly test pattern that moves slightly each frame
+        let w = std.num.min(width, 256)
+        let h = std.num.min(height, 128)
+        let pixels = Vec.filled(w.to_u64() * h.to_u64(), 0x20u8)
+        let bx = (seq.to_u64() * 16) % w.to_u64()
+        let by = (seq.to_u64() * 8) % h.to_u64()
+        for y in by..std.num.min(by + 16, h.to_u64()) {
+            for x in bx..std.num.min(bx + 32, w.to_u64()) {
+                pixels[y * w.to_u64() + x] = ((seq * 17 + x.to_u32()) & 0xFF).to_u8()
+            }
+        }
+        CapturedFrame { display_id, width: w, height: h, capture_time_us: now_us, luma: pixels }
+    }
+}
+
+/// Pure Blood software Annex-B packetizer layer (emits valid HEVC/H.264 NAL headers + luma hash).
+pub layer VideoEncoder.Software: VideoEncoder {
+    fn encode_base(frame: CapturedFrame, force_keyframe: bool, codec: u8) -> EncodedPacket {
+        let digest = std.crypto.sha256(frame.luma)
+        if force_keyframe {
+            let nals: Vec<Vec<u8>> = if codec == glide.core.CODEC_HEVC {
+                [[0x40, 0x01], [0x42, 0x01], [0x44, 0x01], [0x26, 0x01, digest[0], digest[1], digest[2], digest[3]]]
+            } else {
+                [[0x67, 0x64], [0x68, 0xEE], [0x65, 0x88, digest[0], digest[1], digest[2], digest[3]]]
+            }
+            EncodedPacket { is_keyframe: true, is_sharp: false, annexb: glide.core.pack_annexb(nals) }
+        } else {
+            let slice_hdr: u8 = if codec == glide.core.CODEC_HEVC { 0x02 } else { 0x41 }
+            let nals: Vec<Vec<u8>> = [[slice_hdr, 0x01, digest[0], digest[1], digest[2], digest[3]]]
+            EncodedPacket { is_keyframe: false, is_sharp: false, annexb: glide.core.pack_annexb(nals) }
+        }
+    }
+
+    fn encode_sharp(frame: CapturedFrame) -> EncodedPacket {
+        let digest = std.crypto.sha256(frame.luma)
+        let nals: Vec<Vec<u8>> = [
+            [0x40, 0x01],
+            [0x42, 0x01],
+            [0x44, 0x01],
+            [0x26, 0x04, 0x44, digest[0], digest[1], digest[2], digest[3]],
+        ]
+        EncodedPacket { is_keyframe: true, is_sharp: true, annexb: glide.core.pack_annexb(nals) }
+    }
+}
+
+/// No-op input injector layer for pure Blood headless / test sessions.
+pub layer InputInjector.Null: InputInjector {
+    fn mouse_move(_x: f32, _y: f32) {}
+    fn mouse_button(_button: u8, _down: bool) {}
+    fn key_event(_hid_usage: u16, _down: bool) {}
+    fn scroll_event(_flags: u8, _dx: f32, _dy: f32) {}
+    fn release_all() {}
+}
+
+/// Detect the current OS host type tag for HostType (0x47).
+pub fn current_host_type() -> u8 {
+    match std.os.target() {
+        .MacOs => glide.core.HOST_TYPE_MAC
+        .Windows => glide.core.HOST_TYPE_WINDOWS
+        .Linux => glide.core.HOST_TYPE_LINUX
+        _ => glide.core.HOST_TYPE_UNKNOWN
+    }
+}
+
+/// Default TCP listening port per platform (PROTOCOL.md Conventions: Mac 7420, Windows 7421, Linux 7422).
+pub fn default_host_port() -> u16 {
+    match std.os.target() {
+        .Windows => glide.core.WINDOWS_HOST_PORT
+        .Linux => glide.core.LINUX_HOST_PORT
+        _ => glide.core.DEFAULT_PORT
+    }
+}

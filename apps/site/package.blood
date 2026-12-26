@@ -1,0 +1,8 @@
+Package {
+    name: "glide.site"
+    version: "1.0.0"
+    entry: "glide.site.main"
+    deps: [
+        Dep { name: "glide.core", caps: [] }
+    ]
+}

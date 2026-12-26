@@ -1,0 +1,270 @@
+namespace glide.core
+
+pub const SC_EXT: u16 = 0xE000
+
+pub const HID_LCTRL: u16 = 0xE0
+pub const HID_LSHIFT: u16 = 0xE1
+pub const HID_LALT: u16 = 0xE2
+pub const HID_LGUI: u16 = 0xE3
+pub const HID_RCTRL: u16 = 0xE4
+pub const HID_RSHIFT: u16 = 0xE5
+pub const HID_RALT: u16 = 0xE6
+pub const HID_RGUI: u16 = 0xE7
+
+pub const HID_CAPSLOCK: u16 = 0x39
+pub const HID_PRINTSCREEN: u16 = 0x46
+pub const HID_PAUSE: u16 = 0x48
+pub const HID_NUMLOCK: u16 = 0x53
+pub const HID_F11: u16 = 0x44
+
+/// Map a PC set-1 scancode (with SC_EXT for E0 keys) to a USB HID Keyboard page (0x07) usage.
+pub fn scancode_to_hid(sc: u16) -> Option<u16> {
+    let u: u16 = match sc {
+        0x01 => 0x29
+        0x02 => 0x1E
+        0x03 => 0x1F
+        0x04 => 0x20
+        0x05 => 0x21
+        0x06 => 0x22
+        0x07 => 0x23
+        0x08 => 0x24
+        0x09 => 0x25
+        0x0A => 0x26
+        0x0B => 0x27
+        0x0C => 0x2D
+        0x0D => 0x2E
+        0x0E => 0x2A
+        0x0F => 0x2B
+        0x10 => 0x14
+        0x11 => 0x1A
+        0x12 => 0x08
+        0x13 => 0x15
+        0x14 => 0x17
+        0x15 => 0x1C
+        0x16 => 0x18
+        0x17 => 0x0C
+        0x18 => 0x12
+        0x19 => 0x13
+        0x1A => 0x2F
+        0x1B => 0x30
+        0x1C => 0x28
+        0x1D => HID_LCTRL
+        0x1E => 0x04
+        0x1F => 0x16
+        0x20 => 0x07
+        0x21 => 0x09
+        0x22 => 0x0A
+        0x23 => 0x0B
+        0x24 => 0x0D
+        0x25 => 0x0E
+        0x26 => 0x0F
+        0x27 => 0x33
+        0x28 => 0x34
+        0x29 => 0x35
+        0x2A => HID_LSHIFT
+        0x2B => 0x31
+        0x2C => 0x1D
+        0x2D => 0x1B
+        0x2E => 0x06
+        0x2F => 0x19
+        0x30 => 0x05
+        0x31 => 0x11
+        0x32 => 0x10
+        0x33 => 0x36
+        0x34 => 0x37
+        0x35 => 0x38
+        0x36 => HID_RSHIFT
+        0x37 => 0x55
+        0x38 => HID_LALT
+        0x39 => 0x2C
+        0x3A => HID_CAPSLOCK
+        0x3B => 0x3A
+        0x3C => 0x3B
+        0x3D => 0x3C
+        0x3E => 0x3D
+        0x3F => 0x3E
+        0x40 => 0x3F
+        0x41 => 0x40
+        0x42 => 0x41
+        0x43 => 0x42
+        0x44 => 0x43
+        0x45 => HID_NUMLOCK
+        0x46 => 0x47
+        0x47 => 0x5F
+        0x48 => 0x60
+        0x49 => 0x61
+        0x4A => 0x56
+        0x4B => 0x5C
+        0x4C => 0x5D
+        0x4D => 0x5E
+        0x4E => 0x57
+        0x4F => 0x59
+        0x50 => 0x5A
+        0x51 => 0x5B
+        0x52 => 0x62
+        0x53 => 0x63
+        0x54 => HID_PRINTSCREEN
+        0x56 => 0x64
+        0x57 => 0x44
+        0x58 => 0x45
+        0x59 => 0x67
+        0x5C => 0x8C
+        0x64 => 0x68
+        0x65 => 0x69
+        0x66 => 0x6A
+        0x67 => 0x6B
+        0x68 => 0x6C
+        0x69 => 0x6D
+        0x6A => 0x6E
+        0x6B => 0x6F
+        0x6C => 0x70
+        0x6D => 0x71
+        0x6E => 0x72
+        0x76 => 0x73
+        0x70 => 0x88
+        0x73 => 0x87
+        0x79 => 0x8A
+        0x7B => 0x8B
+        0x7D => 0x89
+        0x7E => 0x85
+        0x71 | 0xF1 => 0x91
+        0x72 | 0xF2 => 0x90
+        0xE01C => 0x58
+        0xE01D => HID_RCTRL
+        0xE020 => 0x7F
+        0xE02E => 0x81
+        0xE030 => 0x80
+        0xE035 => 0x54
+        0xE037 => HID_PRINTSCREEN
+        0xE038 => HID_RALT
+        0xE045 => HID_NUMLOCK
+        0xE046 => HID_PAUSE
+        0xE047 => 0x4A
+        0xE048 => 0x52
+        0xE049 => 0x4B
+        0xE04B => 0x50
+        0xE04D => 0x4F
+        0xE04F => 0x4D
+        0xE050 => 0x51
+        0xE051 => 0x4E
+        0xE052 => 0x49
+        0xE053 => 0x4C
+        0xE05B => HID_LGUI
+        0xE05C => HID_RGUI
+        0xE05D => 0x65
+        0xE05E => 0x66
+        0xE036 => HID_RSHIFT
+        _ => return .None
+    }
+    .Some(u)
+}
+
+/// Windows Ctrl <-> Mac Command, Windows Win <-> Mac Control.
+pub fn remap_ctrl_as_cmd(usage: u16) -> u16 {
+    match usage {
+        0xE0 => HID_LGUI
+        0xE4 => HID_RGUI
+        0xE3 => HID_LCTRL
+        0xE7 => HID_RCTRL
+        u => u
+    }
+}
+
+/// Swap HID 0x35 and 0x64 on ISO keyboards (macOS host driver rule, PROTOCOL.md §3.6).
+pub fn apply_iso_swap(usage: u16, is_iso: bool) -> u16 {
+    if !is_iso {
+        return usage
+    }
+    match usage {
+        0x35 => 0x64
+        0x64 => 0x35
+        u => u
+    }
+}
+
+/// Translate set-1 scancode -> HID usage with optional Ctrl-as-Cmd remap.
+pub fn translate_scancode(sc: u16, ctrl_as_cmd: bool) -> Option<u16> {
+    let .Some(u) = scancode_to_hid(sc) else { return .None }
+    .Some(if ctrl_as_cmd { remap_ctrl_as_cmd(u) } else { u })
+}
+
+/// Extract set-1 scancode with SC_EXT from Win32 WM_KEYDOWN lParam.
+pub fn scancode_from_lparam(lparam: i64) -> u16 {
+    let sc = ((lparam >> 16) & 0xFF).to_u16()
+    let ext = ((lparam >> 24) & 1) != 0
+    if ext { sc | SC_EXT } else { sc }
+}
+
+/// Validate KeyExtra TypedText payload per PROTOCOL.md §3.6:
+/// 1..=256 bytes UTF-8, no control chars (U+0000-001F, U+007F-009F), no U+2028/2029, no U+F700-F8FF.
+pub fn validate_typed_text(text: str) -> bool {
+    if text.is_empty() || text.len() > 256 {
+        return false
+    }
+    for cp in text.chars() {
+        if cp <= 0x1F { return false }
+        if cp >= 0x7F && cp <= 0x9F { return false }
+        if cp == 0x2028 || cp == 0x2029 { return false }
+        if cp >= 0xF700 && cp <= 0xF8FF { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq, Show)
+pub enum HotkeyAction {
+    ToggleFullscreen
+    ToggleHud
+    ToggleMute
+    NextDisplay
+    PullFiles
+    TogglePointerLock
+    Disconnect
+}
+
+/// Viewer hotkey matcher (Ctrl+Alt+Shift+<key> and F11).
+@derive(Copy, Eq, Show)
+pub struct ModifierState {
+    pub ctrl: bool
+    pub alt: bool
+    pub shift: bool
+    pub gui: bool
+}
+
+pub fn ModifierState.empty() -> ModifierState {
+    ModifierState { ctrl: false, alt: false, shift: false, gui: false }
+}
+
+pub fn ModifierState.update(mut m: ModifierState, hid: u16, down: bool) {
+    match hid {
+        0xE0 | 0xE4 => m.ctrl = down
+        0xE1 | 0xE5 => m.shift = down
+        0xE2 | 0xE6 => m.alt = down
+        0xE3 | 0xE7 => m.gui = down
+        _ => ()
+    }
+}
+
+pub fn ModifierState.any_shortcut_mod(m: ModifierState) -> bool {
+    m.ctrl || m.alt || m.gui
+}
+
+pub fn check_hotkey(mods: ModifierState, hid: u16, down: bool) -> Option<HotkeyAction> {
+    if !down {
+        return .None
+    }
+    if hid == HID_F11 && !mods.ctrl && !mods.alt && !mods.shift && !mods.gui {
+        return .Some(.ToggleFullscreen)
+    }
+    if mods.ctrl && mods.alt && mods.shift && !mods.gui {
+        match hid {
+            0x0B => return .Some(.ToggleHud)         // H
+            0x10 => return .Some(.ToggleMute)        // M
+            0x07 => return .Some(.NextDisplay)       // D
+            0x19 => return .Some(.PullFiles)         // V
+            0x0F => return .Some(.TogglePointerLock) // L
+            0x14 => return .Some(.Disconnect)        // Q
+            _ => ()
+        }
+    }
+    .None
+}

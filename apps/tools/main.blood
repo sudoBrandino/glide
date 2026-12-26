@@ -1,0 +1,71 @@
+namespace glide.tools
+
+priv fn print_tools_usage() needs { std.sys.Stdio } {
+    let msg = """
+glide-tools (Blood edition) — Protocol vector verifier, benchmarks, and self-tests
+
+Usage:
+  glide-tools vectors [docs_dir]   Verify Glide normative JSON vectors against glide.core
+  glide-tools bench [N]            Benchmark encrypted records, TileDiff, and UDP video
+  glide-tools selftest             Run vector verification + loopback host/viewer demo
+  glide-tools version              Print Glide VERSION file
+"""
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(msg))
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        glide.viewer.VideoDecoder.Software,
+        glide.viewer.CanvasPresenter.Headless,
+        glide.host.DisplayCapture.Synthetic,
+        glide.host.VideoEncoder.Software,
+        glide.host.InputInjector.Null,
+    } {
+        let args = std.os.args()
+        if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+            print_tools_usage()
+            return 0
+        }
+        let cmd = args[0]
+        if cmd == "version" {
+            let v = (try std.sys.Fs.read_text("VERSION")).ok() ?? "1.0.0-blood"
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("glide ${v.trim()} (Blood edition)\n"))
+            return 0
+        }
+        if cmd == "vectors" || cmd == "selftest" {
+            let docs_dir = if args.len() > 1 { args[1] } else { "docs" }
+            let rep = verify_all_vectors(docs_dir) catch {
+                VectorError { detail } => {
+                    std.sys.Stdio.eprintln("vector verification failed: $detail")
+                    return 1
+                }
+            }
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(
+                "vectors ok: noise=${rep.noise_vectors} transcripts=${rep.transcript_sessions} file_paths=${rep.file_paths_checked} suffixes=${rep.file_suffixes_checked} view_sizes=${rep.display_viewsizes_checked} away_links=${rep.away_links_checked}\n"
+            ))
+            if cmd == "selftest" {
+                let hud = glide.viewer.run_loopback_demo() catch {
+                    e => {
+                        std.sys.Stdio.eprintln("loopback demo failed: $e")
+                        return 1
+                    }
+                }
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str(hud))
+            }
+            return 0
+        }
+        if cmd == "bench" {
+            let n: u64 = if args.len() > 1 { (try std.num.parse_u64(args[1])).ok() ?? 200 } else { 200 }
+            let r = run_benchmarks(n)
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(
+                "bench ($n iters): records=${r.record_elapsed_us} us, tilediff=${r.tilediff_elapsed_us} us, udp=${r.udp_elapsed_us} us\n"
+            ))
+            return 0
+        }
+        std.sys.Stdio.eprintln("unknown command: $cmd")
+        print_tools_usage()
+        2
+    }
+}
