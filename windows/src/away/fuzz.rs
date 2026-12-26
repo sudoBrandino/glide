@@ -105,7 +105,7 @@ pub(crate) fn outside(data: &[u8]) {
     if stun::is_message(data) {
         let _ = stun::address(data, data[8..20].try_into().unwrap());
     }
-    let _ = PacketKey::new(&[1; 32]).open(&mut data.to_vec());
+    let _ = PacketKey::new(&crate::fuzz_feed::keys()[0]).open(&mut data.to_vec());
     let pair = Pair::host(&Identity::from_bytes([1; 32]), &Identity::from_bytes([2; 32]).public()).unwrap();
     assert!(pair.open_ring(&[1; 32], data).is_none() && pair.open_answer(&[1; 32], &[1; 16], data).is_none());
     if let Some(l) = std::str::from_utf8(data).ok().and_then(Link::parse) {

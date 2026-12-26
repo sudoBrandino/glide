@@ -5,11 +5,12 @@ use super::receiver::{Event, Receiver};
 use super::sender::Sender;
 use super::wire::*;
 use super::crypto::Key;
-use crate::fuzz_feed::Feed;
+use crate::fuzz_feed::{keys, Feed};
 use crate::protocol::MSG_VIDEO_FRAME;
 
 fn offer() -> Offer {
-    Offer { version: 1, port: 7421, conn_id: 7, max_datagram: 576, h2c: [1; 32], c2h: [2; 32] }
+    let [h2c, c2h] = *keys();
+    Offer { version: 1, port: 7421, conn_id: 7, max_datagram: 576, h2c, c2h }
 }
 const SIZE: usize = 576 - super::crypto::OVERHEAD - FRAGMENT_HEADER;
 
@@ -34,7 +35,7 @@ fn fragment(f: &mut Feed, epoch: u16) -> Vec<u8> {
 }
 
 pub(crate) fn receiver(data: &[u8]) {
-    let (mut f, host) = (Feed(data), Key::new(&[1; 32], 7));
+    let (mut f, host) = (Feed(data), Key::new(&keys()[0], 7));
     let (mut now, mut seq) = (u64::from(f.u32()), 0u64);
     let mut r = Receiver::new(&offer(), None, 0, now);
     let mut epoch = 1;
@@ -74,11 +75,11 @@ pub(crate) fn receiver(data: &[u8]) {
 
 pub(crate) fn sender(data: &[u8]) {
     let home = "192.168.1.2:5000".parse().unwrap();
-    let (mut f, viewer) = (Feed(data), Key::new(&[2; 32], 7));
+    let (mut f, viewer) = (Feed(data), Key::new(&keys()[1], 7));
     let (mut now, mut seq, mut epoch) = (u64::from(f.u32()), 0u64, 0);
     let mut s = Sender::new(&offer(), home, 20_000_000, now);
     // The probes it sent, to answer them.
-    let (host, mut replay) = (Key::new(&[1; 32], 7), super::crypto::Replay::default());
+    let (host, mut replay) = (Key::new(&keys()[0], 7), super::crypto::Replay::default());
     let (mut probes, mut sent) = (Vec::new(), 0u64);
     while f.more() {
         let mut hear = |s: &mut Sender, plain: &[u8], from, now| {

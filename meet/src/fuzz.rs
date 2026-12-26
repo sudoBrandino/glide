@@ -20,8 +20,8 @@ pub fn rounds() -> usize {
 }
 
 impl Rng {
-    pub fn new(salt: u64) -> Rng {
-        Rng(seed() ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+    pub fn new(target: u64) -> Rng {
+        Rng(seed() ^ target.wrapping_mul(0x9E37_79B9_7F4A_7C15))
     }
     pub fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);

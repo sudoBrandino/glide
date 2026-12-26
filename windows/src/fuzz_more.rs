@@ -256,16 +256,16 @@ mod seeded {
     }
 
     /// `f` on `rounds` changed samples.
-    fn each(name: &str, salt: u64, samples: &[Vec<u8>], rounds: usize, f: fn(&[u8])) {
-        let (mut rng, _seed) = fuzz_rng(salt);
+    fn each(name: &str, target: u64, samples: &[Vec<u8>], rounds: usize, f: fn(&[u8])) {
+        let (mut rng, _seed) = fuzz_rng(target);
         for _ in 0..rounds {
             let m = mutate(&samples[rng.below(samples.len())], &mut rng, samples);
             guard(name, &m, || f(&m));
         }
     }
     /// `f` on `rounds` rows of steps: noise, and what came before with a few changes.
-    fn steps(name: &str, salt: u64, rounds: usize, f: fn(&[u8])) {
-        let (mut rng, _seed) = fuzz_rng(salt);
+    fn steps(name: &str, target: u64, rounds: usize, f: fn(&[u8])) {
+        let (mut rng, _seed) = fuzz_rng(target);
         let mut last: Vec<Vec<u8>> = Vec::new();
         for i in 0..rounds {
             let m = if i % 3 == 0 || last.is_empty() {

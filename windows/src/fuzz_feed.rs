@@ -2,6 +2,12 @@
 //! `away::fuzz`). The bytes decide everything, so an input that fails reproduces by itself, and a
 //! coverage-guided fuzzer can drive the same targets.
 
+/// Two keys for this run. No step depends on which they are, so an input still reproduces without them.
+pub(crate) fn keys() -> &'static [[u8; 32]; 2] {
+    static KEYS: std::sync::OnceLock<[[u8; 32]; 2]> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| [crate::handshake::random32(), crate::handshake::random32()])
+}
+
 /// Gives zeros once the input is used up; `more` says when.
 pub(crate) struct Feed<'a>(pub &'a [u8]);
 

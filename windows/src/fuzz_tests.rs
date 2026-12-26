@@ -174,10 +174,10 @@ impl Drop for SeedOnPanic {
     }
 }
 
-/// The RNG for one fuzz target (`salt` keeps targets independent), and the guard that reports
+/// The RNG for one fuzz target (`target` keeps them independent), and the guard that reports
 /// the seed if the test fails. Keep the guard alive for the whole test: `let (rng, _seed) = …`.
-pub(crate) fn fuzz_rng(salt: u64) -> (Rng, SeedOnPanic) {
-    (Rng::new(seed() ^ salt), SeedOnPanic)
+pub(crate) fn fuzz_rng(target: u64) -> (Rng, SeedOnPanic) {
+    (Rng::new(seed() ^ target), SeedOnPanic)
 }
 
 pub(crate) fn iters() -> usize {
