@@ -1504,6 +1504,8 @@ main() {
   fi
   start_host
   if [[ $INTERACTIVE == 1 && $HOST_STARTED == 1 ]]; then pairing; fi
+  # Nobody was asked: the closing words shouldn't promise more than there is.
+  if [[ $INTERACTIVE != 1 && "$(perm_status)" == *"=missing"* ]]; then PERMISSIONS_MISSING=1; fi
   summary
   entry_note
 }
