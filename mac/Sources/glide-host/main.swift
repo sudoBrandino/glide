@@ -533,6 +533,8 @@ case let .installer(version, path):
 }
 HostLog.shared.manageStandardLog()
 
+if !viewerOnly, viewerOptions.target == nil, MoveToApplications.isNeeded { MoveToApplications.offer() }
+
 // "Allow this computer to be controlled" (Hosting.swift): decided once, from host.json, or on an
 // upgrade from what was there before.
 hosting.viewerOnly = viewerOnly
