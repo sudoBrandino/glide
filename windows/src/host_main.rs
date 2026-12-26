@@ -764,7 +764,7 @@ fn start_link(late: Arc<std::sync::OnceLock<Late>>, updates: Arc<HostUpdates>, p
         open_pairing: Box::new(move || {
             if let Some(l) = l1.get() {
                 if l.ctx.local_pairing_allowed() && l.ctx.open_pairing(PAIRING_WINDOW) {
-                    log("pairing window open for 2 minutes (Pair a new device…): connect from the other computer now");
+                    log("pairing window open for 2 minutes (Pair a computer…): connect from the other computer now");
                 }
             }
         }),
@@ -1325,7 +1325,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             log(&if cfg!(target_os = "linux") {
                 "no paired computer yet: run `glide host pair` in a terminal, then connect from the other computer".into()
             } else {
-                format!("no paired computer yet: choose Pair a new device… in the tray menu{typed} (or start with --pair), then connect from the other computer")
+                format!("no paired computer yet: choose Pair a computer… in the tray menu{typed} (or start with --pair), then connect from the other computer")
             });
         }
     } else {

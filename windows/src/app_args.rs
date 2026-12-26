@@ -114,7 +114,7 @@ pub const USAGE: &str = "usage: Glide.exe [--background] [--this-computer] [--pa
                    \"Allow this computer to be controlled\" is on) without opening a window,
                    unless \"Open Glide when I sign in\" is on
   --this-computer  open Settings → This computer
-  --pair           open Settings → This computer and the pairing window (Pair a new device…)
+  --pair           open Settings → This computer and the pairing window (Pair a computer…)
   --session ID     connect to the saved computer ID in a window of its own (the app does this
                    when you double-click a computer)
   --version        print the version

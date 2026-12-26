@@ -23,8 +23,8 @@ Mac host, and the Mac viewer is a Noise **initiator** like the Windows viewer.
    the result. Glide and its host agent keep running as your usual user.
 3. On the Mac, open Glide. Select the PC in its computer list, either saved or discovered on Tailscale. **Test Connection** tries
    its TCP port without starting a session. A reply only establishes TCP reachability.
-4. For a new pairing, click **Pair a computer** on the PC (This computer, or **Pair a new
-   device…** in the tray menu), then **Connect** on the Mac within the countdown. The Mac
+4. For a new pairing, click **Pair a computer** on the PC (This computer, or **Pair a
+   computer…** in the tray menu), then **Connect** on the Mac within the countdown. The Mac
    shows six digits. Type them on the PC, and confirm on the Mac. If the PC refuses them, cancel.
    Paired computers are listed on the same page, with **Unpair**.
 

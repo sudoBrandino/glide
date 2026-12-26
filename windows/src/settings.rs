@@ -83,7 +83,7 @@ pub const ADDON_HELP: &str = "With Microsoft’s HEVC Video Extensions from the 
 /// One line about a Stream resolution choice, for under the list.
 pub fn stream_resolution_help(r: StreamResolution) -> &'static str {
     match r {
-        StreamResolution::Window => "The picture is sent at the size of this window: full detail, and a larger window costs more to encode.",
+        StreamResolution::Window => "The picture is sent at the size of the window that shows the other computer: full detail, and a larger window costs more to encode.",
         StreamResolution::Max2560 => "At most 2560 pixels wide, scaled up to fill a bigger window. Lower latency on 4K monitors.",
         StreamResolution::Max1920 => "At most 1920 pixels wide, scaled up to fill a bigger window. The lowest latency and bandwidth.",
     }

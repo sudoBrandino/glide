@@ -10,7 +10,7 @@ use super::System;
 use crate::connections::{Draft, Field, Row, MAX_NAME};
 use crate::nearby::Found;
 use crate::update::shown::{Do, Shown};
-use egui::accesskit::Role;
+use egui::accesskit::{Live, Role};
 use egui::{pos2, vec2, Align2, Color32, Context, Event, EventFilter, Id, Key, Modifiers, Pos2, Rect, Response, ScrollArea, Sense, Stroke, StrokeKind, Ui, WidgetInfo};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -460,35 +460,34 @@ impl Computers {
         let y = area.top() + 60.0;
         let title = w::heading(ui, id("title"), pos2(left, y), Align2::LEFT_CENTER, "Computers", Type::Title);
         let mut x = right;
-        if !nothing {
-            let add = Button::new("Add computer", Kind::Primary).icon(icons::PLUS);
-            let bw = add.width(ui.painter());
-            if add.show(ui, id("add"), Rect::from_min_size(pos2(x - bw, y - H_CONTROL / 2.0), vec2(bw, H_CONTROL))).clicked() {
-                self.edit(None, Draft::new_default());
+        // Placed from the right, and shown from the left, which is how Tab goes through them.
+        let mut place = |width: f32, gap: f32| {
+            let at = Rect::from_min_size(pos2(x - width, y - H_CONTROL / 2.0), vec2(width, H_CONTROL));
+            x -= width + gap;
+            at
+        };
+        let add = Button::new("Add computer", Kind::Primary).icon(icons::PLUS);
+        let add_at = (!nothing).then(|| place(add.width(ui.painter()), 8.0));
+        let refresh_at = place(H_CONTROL, 4.0);
+        // Without the sidebar, its places are here.
+        let mut small = Vec::new();
+        if narrow && self.facts.app {
+            small.push((place(H_CONTROL, 4.0), "small-this", icons::THIS_COMPUTER, "This computer", Action::ThisComputer));
+        }
+        if let Some(name) = self.facts.organization.as_ref().filter(|_| narrow) {
+            small.push((place(H_CONTROL, 4.0), "small-org", icons::ORGANIZATION, name, Action::Organization));
+        }
+        for (at, key, icon, name, action) in small.into_iter().rev().filter(|s| s.0.left() > title.right()) {
+            if w::icon_button(ui, id(key), at, Some(icon), name, true, false).clicked() {
+                out.push(action);
             }
-            x -= bw + 8.0;
         }
         let busy = self.facts.refreshing;
-        let at = Rect::from_min_size(pos2(x - H_CONTROL, y - H_CONTROL / 2.0), vec2(H_CONTROL, H_CONTROL));
-        if w::icon_button(ui, id("refresh"), at, Some(icons::REFRESH), if busy { "Looking for computers…" } else { "Look for computers again (F5)" }, !busy, false).clicked() {
+        if w::icon_button(ui, id("refresh"), refresh_at, Some(icons::REFRESH), if busy { "Looking for computers…" } else { "Look for computers again (F5)" }, !busy, false).clicked() {
             out.push(Action::Refresh);
         }
-        x -= H_CONTROL + 4.0;
-        // Without the sidebar, its places are here.
-        if narrow {
-            let mut small = |ui: &Ui, key: &'static str, icon: Icon, name: &str| {
-                let at = Rect::from_min_size(pos2(x - H_CONTROL, y - H_CONTROL / 2.0), vec2(H_CONTROL, H_CONTROL));
-                x -= H_CONTROL + 4.0;
-                at.left() > title.right() && w::icon_button(ui, id(key), at, Some(icon), name, true, false).clicked()
-            };
-            if self.facts.app && small(ui, "small-this", icons::THIS_COMPUTER, "This computer") {
-                out.push(Action::ThisComputer);
-            }
-            if let Some(name) = self.facts.organization.clone() {
-                if small(ui, "small-org", icons::ORGANIZATION, &name) {
-                    out.push(Action::Organization);
-                }
-            }
+        if add_at.is_some_and(|at| add.show(ui, id("add"), at).clicked()) {
+            self.edit(None, Draft::new_default());
         }
         // Something about updates, above everything else.
         let mut below = area.top() + 88.0;
@@ -508,7 +507,7 @@ impl Computers {
         let chip_w = 40.0 + w::line(ui.painter(), chip, Type::Label, c.text, 200.0).size().x + 14.0;
         let field = Rect::from_min_max(pos2(left, y), pos2(right - chip_w - 8.0, y + H_CONTROL));
         let clear = !self.search.is_empty();
-        let e = TextField { value: &mut self.search, hint: "Search by name, address, group or tag", name: "Search computers", limit: 511, icon: Some(icons::SEARCH), error: false, trailing: if clear { 22.0 } else { 0.0 } }.show(ui, id("search"), field);
+        let e = TextField { value: &mut self.search, hint: "Search by name, address or group", name: "Search computers", limit: 511, icon: Some(icons::SEARCH), error: false, trailing: if clear { 22.0 } else { 0.0 } }.show(ui, id("search"), field);
         if e.changed() {
             out.push(Action::Filter);
         }
@@ -547,7 +546,9 @@ impl Computers {
             let mid = pos2(list.center().x, list.top() + (list.height() * 0.36).min(180.0));
             icons::SEARCH.draw(ui.painter(), mid - vec2(0.0, 40.0), 30.0, c.faint);
             w::heading(ui, id("none"), mid, Align2::CENTER_CENTER, title, Type::Heading);
-            w::text_in(ui.painter(), mid + vec2(0.0, 27.0), Align2::CENTER_CENTER, text, Type::Body, c.muted, list.width());
+            w::words(ui, id("none-text"), mid + vec2(0.0, 27.0), Align2::CENTER_CENTER, text, Type::Body, c.muted, list.width());
+            // Said while somebody types in the search.
+            ui.ctx().accesskit_node_builder(id("none"), |n| n.set_live(Live::Polite));
             let b = Button::new("Show all computers", Kind::Secondary);
             let bw = b.width(ui.painter());
             if b.show(ui, id("show-all"), Rect::from_center_size(mid + vec2(0.0, 70.0), vec2(bw, H_CONTROL))).clicked() {
@@ -690,18 +691,6 @@ impl Computers {
         let button_right = edge - 36.0;
         let bw = button.width(p).max(92.0);
         let button_at = Rect::from_min_size(pos2(button_right - bw, center - 16.0), vec2(bw, 32.0));
-        if items {
-            if selected {
-                ui.data_mut(|d| d.insert_temp(id("more"), more_at));
-            }
-            let mut quiet = ui.new_child(egui::UiBuilder::new().id_salt(me.with("fade")).max_rect(at));
-            quiet.multiply_opacity(0.55 + 0.45 * shown);
-            if w::icon_button(&quiet, me.with("more"), more_at, None, "More", true, selected && self.menu == Some(more_at)).clicked() {
-                self.selected = Some(r.id.clone());
-                self.menu = Some(more_at);
-            }
-            ui.ctx().accesskit_node_builder(me.with("more"), |n| n.set_label(format!("More for {}", r.name)));
-        }
         if act {
             let mut buttons = ui.new_child(egui::UiBuilder::new().id_salt(me.with("act")).max_rect(at));
             if r.online == Some(false) && !opening && !open {
@@ -722,7 +711,19 @@ impl Computers {
                 "Pair" => format!("Pair with {}", r.name),
                 _ => format!("Connect to {}", r.name),
             };
-            ui.ctx().accesskit_node_builder(me.with("connect"), |n| n.set_label(of));
+            w::spoken(ui, me.with("connect"), of);
+        }
+        if items {
+            if selected {
+                ui.data_mut(|d| d.insert_temp(id("more"), more_at));
+            }
+            let mut quiet = ui.new_child(egui::UiBuilder::new().id_salt(me.with("fade")).max_rect(at));
+            quiet.multiply_opacity(0.55 + 0.45 * shown);
+            if w::icon_button(&quiet, me.with("more"), more_at, None, "More", true, selected && self.menu == Some(more_at)).clicked() {
+                self.selected = Some(r.id.clone());
+                self.menu = Some(more_at);
+            }
+            w::spoken(ui, me.with("more"), format!("More for {}", r.name));
         }
         if resp.secondary_clicked() && items {
             let at = resp.interact_pointer_pos().unwrap_or(at.center());
@@ -796,10 +797,13 @@ impl Computers {
         w::heading(ui, id("first"), mid + vec2(0.0, 12.0), Align2::CENTER_CENTER, title, Type::Title);
         let tw = area.width().min(400.0);
         let mut y = mid.y + 38.0;
+        let top = y;
         for l in wrap(ui, text, tw) {
             w::text(ui.painter(), pos2(mid.x, y + 9.0), Align2::CENTER_CENTER, &l, Type::Body, c.muted);
             y += 20.0;
         }
+        let at = Rect::from_x_y_ranges(mid.x - tw / 2.0..=mid.x + tw / 2.0, top..=y);
+        ui.interact(at, id("first-text"), Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::Label, true, text));
         y += 22.0;
         let (label, icon) = if cloud && self.facts.signed_in { ("Look again", icons::REFRESH) } else if cloud && !self.facts.app { ("Sign in", icons::ORGANIZATION) } else { ("Add computer", icons::PLUS) };
         let b = Button::new(label, Kind::Primary).icon(icon);
@@ -853,11 +857,11 @@ impl Computers {
     fn menus(&mut self, ctx: &Context, out: &mut Vec<Action>) {
         let Some(at) = self.menu else { return };
         // The list can change under an open menu; it always means the computer it shows.
-        let Some(items) = self.current().map(|r| self.menu_items(r)).filter(|v| !v.is_empty()) else {
+        let Some((items, name)) = self.current().map(|r| (self.menu_items(r), format!("More for {}", r.name))).filter(|v| !v.0.is_empty()) else {
             self.menu = None;
             return;
         };
-        let result = w::menu(ctx, id("row-menu"), at, &items);
+        let result = w::menu(ctx, id("row-menu"), &name, at, &items);
         if !matches!(result, MenuResult::Open) {
             self.menu = None;
             self.focus_list = true;
@@ -894,12 +898,12 @@ impl Computers {
     /// Returns whether to close it.
     fn form(&mut self, ctx: &Context, f: &mut Form, out: &mut Vec<Action>) -> bool {
         let me = id("form");
-        let (mut close, mut save) = (false, false);
-        let fresh = std::mem::take(&mut f.fresh);
+        let (fresh, editing) = (std::mem::take(&mut f.fresh), f.editing.is_some());
+        let taken = std::mem::take(&mut f.taken);
         let title = if f.editing.is_some() { "Edit computer" } else { "Add a computer" };
         let (groups, system) = (self.facts.groups.clone(), self.facts.system);
         let nearby = self.facts.nearby.clone().filter(|_| f.editing.is_none());
-        w::sheet(ctx, me, 460.0, title, |ui, r| {
+        let fields = |ui: &mut Ui, r: Rect| {
             let c = Palette::of(ctx);
             w::heading(ui, me.with("title"), pos2(r.left(), r.top() + 11.0), Align2::LEFT_CENTER, title, Type::Heading);
             let mut y = r.top() + 42.0;
@@ -911,7 +915,6 @@ impl Computers {
             };
             let note = |ui: &Ui, key: &'static str, y: f32, s: &str, ink: Color32| w::paragraph(ui, me.with(key), pos2(r.left(), y), s, Type::Caption, ink, r.width());
 
-            let taken = std::mem::take(&mut f.taken);
             if let Some(nearby) = nearby {
                 label(ui, y, "Computers nearby");
                 y += 24.0;
@@ -964,6 +967,7 @@ impl Computers {
                     f.test = Some(Test::Running);
                     out.push(Action::Test { address: f.draft.address.clone(), turn: self.turn });
                 }
+                w::spoken(ui, me.with("test"), if trying { "Testing the address" } else { "Test the address" });
                 y += H_CONTROL + 6.0;
                 y += match (&bad, &f.test) {
                     (Some(e), _) => note(ui, "address-error", y, e, c.danger),
@@ -1044,11 +1048,7 @@ impl Computers {
                     y += h;
                 }
             }
-            y += 24.0;
             let ready = f.waits || !f.draft.address.trim().is_empty();
-            let b = w::sheet_buttons(ui, pos2(r.right(), y), vec![(me.with("cancel"), Button::new("Cancel", Kind::Secondary)), (me.with("save"), Button::new(if f.editing.is_some() { "Save" } else { "Add computer" }, Kind::Primary).enabled(ready))]);
-            close = b[0].clicked();
-            save = b[1].clicked();
 
             // The first field, or the one that is wrong.
             let to: &Response = match (&f.error, &group) {
@@ -1060,14 +1060,18 @@ impl Computers {
                 to.request_focus();
                 select_all(ctx, to.id, if to.id == name.id { &f.draft.name } else { &f.draft.address });
             }
-            if taken {
-                b[1].request_focus();
-            }
-            // Enter saves from any field.
             let in_field = [address.as_ref(), Some(&name), group.as_ref()].into_iter().flatten().any(|e| e.has_focus() || e.lost_focus());
-            save |= in_field && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
-            y + H_CONTROL - r.top()
+            (y - r.top(), (ready, in_field))
+        };
+        let ((_, in_field), b) = w::sheet(ctx, me, 460.0, title, fields, |(ready, _)| {
+            vec![(me.with("cancel"), Button::new("Cancel", Kind::Secondary)), (me.with("save"), Button::new(if editing { "Save" } else { "Add computer" }, Kind::Primary).enabled(*ready))]
         });
+        if taken {
+            b[1].request_focus();
+        }
+        let mut close = b[0].clicked();
+        // Enter saves from any field.
+        let save = b[1].clicked() || in_field && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         close |= ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         if save && !close {
             let mut draft = f.draft.clone();
@@ -1645,6 +1649,76 @@ mod tests {
         assert!(names.contains(&"Connect to MacBook Pro") && names.contains(&"Pair with Front desk"), "{names:?}");
     }
 
+    /// The smaller lines are said too: as what describes a control, or on their own. A menu says whose it is.
+    #[test]
+    fn the_smaller_lines_are_said_too() {
+        let (mut w, mut v) = (Window::new(DARK, (980.0, 900.0), 1.0), view());
+        w.settle(|ui| _ = v.ui(ui));
+        let mut rows = v.rows.clone();
+        rows[1].twin = Some("Studio Mac".into());
+        v.set_rows(rows, Some("b".into()));
+        press(&mut w, &mut v, vec![key(Key::M, Modifiers::ALT)]);
+        let all = w.described(|ui| _ = v.ui(ui));
+        assert!(all.iter().any(|n| n.role() == Role::Menu && n.label() == Some("More for MacBook Pro")));
+        let about = |label: &str| all.iter().find(|n| n.role() == Role::MenuItem && n.label() == Some(label)).expect(label).description();
+        assert_eq!(about("Combine…"), Some("In the list twice: keeps one entry"));
+        assert_eq!(about("Unpair…"), Some("Stays in the list, without its pairing"));
+        assert_eq!(about("Remove…"), Some("Takes it out of the list"));
+        assert_eq!(about("Duplicate"), None);
+
+        let (mut w, mut v) = (Window::new(DARK, (980.0, 900.0), 1.0), view());
+        v.edit(None, Draft { address: "studio.local".into(), ..Draft::new_default() });
+        let Some(Sheet::Form(f)) = &mut v.sheet else { panic!() };
+        f.more = true;
+        let all = w.described(|ui| _ = v.ui(ui));
+        let switches: Vec<_> = all.iter().filter(|n| n.role() == Role::Switch && n.label() != Some("Show favorites only")).collect();
+        assert!(switches.len() == 3 && switches.iter().all(|n| n.description().is_some_and(|d| d.ends_with('.') && !n.label().unwrap().contains(d))));
+
+        // An empty list says what to do.
+        for (search, text) in [("nothing like it", "Try another name, address or group."), ("", "Choose the star on a computer to keep it here and at the top of the list.")] {
+            let (mut w, mut v) = (Window::new(DARK, (980.0, 680.0), 1.0), view());
+            (v.search, v.favorites) = (search.into(), search.is_empty());
+            v.set_rows(vec![], None);
+            let all = w.described(|ui| _ = v.ui(ui));
+            assert!(all.iter().any(|n| n.role() == Role::Label && n.value() == Some(text)), "{text}");
+        }
+        let (mut w, mut v) = (Window::new(DARK, (980.0, 680.0), 1.0), Computers::new(facts()));
+        assert!(w.described(|ui| _ = v.ui(ui)).iter().any(|n| n.value().is_some_and(|t| t.starts_with("Enter a computer’s address"))));
+    }
+
+    /// Tab goes from left to right and then down, as the window is read.
+    #[test]
+    fn tab_goes_the_way_one_reads() {
+        for width in [980.0, 600.0] {
+            let (mut w, mut v) = (Window::new(DARK, (width, 900.0), 1.0), view());
+            v.facts.organization = Some("Example Studios".into());
+            v.search = "a".into();
+            w.settle(|ui| _ = v.ui(ui));
+            w.surface.ctx.memory_mut(|m| m.request_focus(id("title")));
+            let mut stops = Vec::new();
+            loop {
+                press(&mut w, &mut v, vec![key(Key::Tab, Modifiers::NONE)]);
+                let now = w.surface.ctx.memory(|m| m.focused()).expect("something has the focus");
+                if stops.contains(&now) {
+                    break;
+                }
+                stops.push(now);
+            }
+            let left = if width > 700.0 { SIDE } else { 0.0 };
+            // From the first one of the page on: the round starts wherever the focus was.
+            let first = stops.iter().position(|s| *s == id(if left > 0.0 { "refresh" } else { "small-org" })).unwrap();
+            stops.rotate_left(first);
+            stops.retain(|s| w.place(*s).left() >= left);
+            let at = |i: Id| stops.iter().position(|s| *s == i).expect("a stop");
+            assert_eq!(at(row_id("b").with("more")), at(row_id("b").with("connect")) + 1);
+            for s in stops.windows(2) {
+                let (a, b) = (w.place(s[0]), w.place(s[1]));
+                let same_line = (a.center().y - b.center().y).abs() < 4.0;
+                assert!(if same_line { b.left() > a.left() } else { b.top() > a.top() }, "{width}: {a:?} then {b:?}");
+            }
+        }
+    }
+
     /// Tab goes round the form's own fields and buttons, and nothing one can't see.
     #[test]
     fn tab_stays_on_what_a_sheet_shows() {
@@ -1774,13 +1848,68 @@ mod tests {
                 let before = top(&w);
                 // Below the title, in a box as high as what is in it.
                 let sheet = before - 90.0;
-                let high = w.place(id("form").with("save")).bottom() + 24.0 - sheet;
+                let high = w.surface.ctx.data(|d| d.get_temp::<f32>(id("form"))).unwrap();
                 assert_eq!(high <= height - 16.0, fits, "{scale} {height}: {high}");
-                assert!((sheet - ((height - high) * 0.42).max(8.0).round()).abs() < 2.0, "{scale} {height}: {sheet}");
+                if fits {
+                    assert!((sheet - ((height - high) * 0.42).max(8.0).round()).abs() < 2.0, "{scale} {height}: {sheet}");
+                    assert!((w.place(id("form").with("save")).bottom() + 24.0 - sheet - high).abs() < 2.0, "{scale} {height}: {high}");
+                }
                 let wheel = Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -300.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: Modifiers::NONE };
                 press(&mut w, &mut v, vec![Event::PointerMoved(pos2(490.0, height / 2.0))]);
                 press(&mut w, &mut v, vec![wheel]);
                 assert_eq!(top(&w) == before, fits, "{scale} {height}: {before} {}", top(&w));
+            }
+        }
+    }
+
+    /// Whatever a form or a question holds, and however small the window is, its buttons are inside its box, all of
+    /// them. What the keyboard moves to is in sight too.
+    #[test]
+    fn the_buttons_of_a_sheet_are_always_in_sight() {
+        let failed = || Some(Test::Done(Err("Nothing answers at studio.local:7420. Check that Glide is open on the other computer and may be controlled, and that both are on the same network or on Tailscale.".into())));
+        // The window that was reported, its smallest size, and a low screen with large text.
+        for size in [(1474.0 / 1.5, 1022.0 / 1.5), (980.0, 680.0), (560.0, 440.0), (640.0, 480.0), (1600.0, 900.0), (520.0, 300.0)] {
+            for scale in [1.0, 1.5, 2.0] {
+                for what in ["add", "edit", "wrong", "ask"] {
+                    let (mut w, mut v) = (Window::new(DARK, size, scale), view());
+                    let sheet = id(if what == "ask" { "ask" } else { "form" });
+                    if what == "ask" {
+                        v.ask("Remove Studio Mac?".into(), "This removes the saved computer from this PC. The other computer is not changed.\n\n".repeat(6), "Remove", Action::Remove("a".into()));
+                    } else {
+                        let draft = Draft { address: "studio.local".into(), group: "Reception".into(), ..Draft::new_default() };
+                        v.edit((what != "add").then(|| "d".into()), draft);
+                        v.facts.nearby = Some(nearby());
+                        let Some(Sheet::Form(f)) = &mut v.sheet else { panic!() };
+                        (f.more, f.test) = (true, failed());
+                        if what == "wrong" {
+                            v.refused(Field::Group, "Use a shorter group name.".into());
+                        }
+                    }
+                    w.settle(|ui| _ = v.ui(ui));
+                    let high = w.surface.ctx.data(|d| d.get_temp::<f32>(sheet)).unwrap().min(size.1 - 16.0);
+                    let top = ((size.1 - high) * 0.42).max(8.0).round();
+                    let seen = |w: &Window, key: &str| {
+                        let r = w.surface.ctx.read_response(sheet.with(key)).expect(key);
+                        let (at, box_) = (r.rect, Rect::from_x_y_ranges(16.0..=size.0 - 16.0, top..=top + high));
+                        assert!(box_.shrink(8.0).contains_rect(at) && r.interact_rect == at, "{key} of {what} in {size:?} at {scale}: {at:?}, {:?} of it in sight in {box_:?}", r.interact_rect);
+                    };
+                    let buttons = if what == "ask" { ["no", "yes"] } else { ["cancel", "save"] };
+                    buttons.iter().for_each(|b| seen(&w, b));
+                    // The places are the same at every scale.
+                    if what == "ask" || scale > 1.0 || size.1 > 700.0 {
+                        continue;
+                    }
+                    for _ in 0..16 {
+                        press(&mut w, &mut v, vec![key(Key::Tab, Modifiers::NONE)]);
+                        let now = w.surface.ctx.memory(|m| m.focused());
+                        for key in ["address", "name", "group", "favorite", "accept", "cancel", "save"] {
+                            if now == Some(sheet.with(key)) {
+                                seen(&w, key);
+                            }
+                        }
+                        buttons.iter().for_each(|b| seen(&w, b));
+                    }
+                }
             }
         }
     }

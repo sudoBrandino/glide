@@ -209,7 +209,8 @@ def keys(folder):
         # It says its first line once it is there. The first start on a new machine takes 1 to 2 s.
         ready = until(lambda: any(l.startswith("now ") for l in window.lines))
         print(f"the window that takes the keys was there after {time.monotonic() - began:.1f} s more")
-        ours = user.FindWindowW(None, TITLE)
+        # Its first line comes just before the window itself.
+        ours = until(lambda: user.FindWindowW(None, TITLE))
         if not all([check(viewer, "the viewer has a window"), check(ours and ready, "the window that takes the keys is there"),
                     check(ours and until(in_front), "it is in front")]):
             say_windows(user)

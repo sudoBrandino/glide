@@ -397,6 +397,13 @@ pub(crate) mod shot {
             }
         }
 
+        /// What a screen reader is told: every control, in no order.
+        pub fn described(&mut self, mut ui: impl FnMut(&mut Ui)) -> Vec<accesskit::Node> {
+            self.surface.enable_accessibility();
+            self.settle(&mut ui);
+            self.frame(0.1, Vec::new(), &mut ui).tree.expect("it is described").nodes.into_iter().map(|(_, n)| n).collect()
+        }
+
         pub fn save(&self, name: &str) {
             let Some(dir) = std::env::var_os("GLIDE_UI_SHOTS") else { return };
             let Some((w, h, ..)) = self.surface.shown else { return };
