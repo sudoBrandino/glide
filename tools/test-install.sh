@@ -27,6 +27,8 @@ T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 export HOME="$T/home" GLIDE_HOST_CONFIG_DIR="$T/cfg" GLIDE_APPLICATIONS_DIR="$T/sysapps" NO_COLOR=1
 export GLIDE_SYSTEM_AGENTS_DIR="$T/sysagents" GLIDE_DEFAULT_LABEL="$LABEL" GLIDE_LEGACY_LABELS="$LEGACY"
+export GLIDE_ENTRY_WAIT=1   # instead of the 80 seconds macOS needs to forget a login entry
+unset SSH_CONNECTION SSH_TTY
 mkdir -p "$HOME" "$GLIDE_APPLICATIONS_DIR" "$GLIDE_SYSTEM_AGENTS_DIR"
 
 # Shims first on PATH: tccutil and launchctl calls are logged, and any that names a real Glide id
@@ -234,6 +236,7 @@ make_app "$STUBSRC" Glide "$LABEL" 9.9.9
 cat > "$STUBSRC/Contents/MacOS/Glide" <<STUB
 #!/bin/bash
 echo "\$*" >> "$T/calls.log"
+echo "\$0 \$*" >> "$T/paths.log"
 case "\$*" in
   "--login-item status") echo "login-item=onViaScript"; echo "app-login-item=\$(cat "$STATE")" ;;
   "--login-item unregister"|"--login-item off") echo notRegistered > "$STATE" ;;
@@ -298,6 +301,54 @@ check "a first install that macOS sees late" start_run
 check "  waits for it, and says so" grep -q "Waiting for macOS to register Glide" "$T/out"
 check "  no warning about the next login" bash -c '! grep -q "next login" "$0"' "$T/out"
 kill "$LATE_PID" 2>/dev/null || true; wait "$LATE_PID" 2>/dev/null || true
+
+# The entry is the app's own (launchd runs it as that, also next to a LaunchAgent): macOS has to forget
+# it, for which the app and the LaunchAgent are away for a while (forget_entry).
+other_build() { echo "# $1" >> "$STUBSRC/Contents/MacOS/Glide"; codesign --force --sign - --identifier "$LABEL" "$STUBSRC" 2>/dev/null; }
+gone() { for _ in $(seq 1 100); do [[ ! -e "$APP" ]] && return 0; sleep 0.1; done; return 1; }
+other_build own-1; touch "$T/own-item"; echo enabled > "$STATE"; : > "$T/paths.log"
+( gone && echo notFound > "$STATE" ) & GONE_PID=$!
+check "an update while the app's own login item is in charge" start_run
+wait "$GONE_PID" 2>/dev/null || true
+check "  the new build is in" cmp -s "$APP/Contents/MacOS/Glide" "$STUBSRC/Contents/MacOS/Glide"
+check "  and the LaunchAgent" test -f "$PLIST"
+check "  no staging folder left" no_stage "$HOME/Applications"
+check "  the copy was never asked: macOS would keep the entry" bash -c '! grep -q "\.glide-install" "$0"' "$T/paths.log"
+check "  nothing about an entry that was kept" bash -c '! grep -q "macOS kept its login entry" "$0"' "$T/out"
+other_build own-2; touch "$T/own-item"; echo enabled > "$STATE"
+check "the same when macOS doesn't forget it" start_run
+check "  says so" grep -q "macOS kept its login entry" "$T/out"
+check "  and doesn't promise the next login" bash -c '! grep -q "macOS starts it when you log in" "$0"' "$T/out"
+other_build own-3; touch "$T/own-item"; echo requiresApproval > "$STATE"
+check "the same when the user turned it off in System Settings" start_run
+check "  macOS keeps that" bash -c '! grep -q "has to forget" "$0"' "$T/out"
+for signal in TERM HUP KILL; do
+  other_build "own-$signal"; touch "$T/own-item"; echo enabled > "$STATE"
+  cp "$APP/Contents/MacOS/Glide" "$T/before"
+  GLIDE_ENTRY_WAIT=20 GLIDE_TEST_BOOTSTRAP=1 "$ROOT/install.sh" --yes --app "$STUBSRC" --dir "$HOME/Applications" >"$T/out" 2>&1 &
+  RUN_PID=$!
+  check "an update ended by $signal while the app is away" gone
+  kill "-$signal" "$RUN_PID"; wait "$RUN_PID" 2>/dev/null || true
+  if [[ $signal == KILL ]]; then   # like a power cut: the next run brings it back
+    check "  the next run brings the app back first" bash -c '"$0" --yes --no-start --app "$1" --dir "$2" >"$3" 2>&1; grep -q "is back" "$3"' "$ROOT/install.sh" "$STUBSRC" "$HOME/Applications" "$T/out"
+  else
+    check "  the old app is back" cmp -s "$APP/Contents/MacOS/Glide" "$T/before"
+  fi
+  check "  and the LaunchAgent" test -f "$PLIST"
+  check "  no staging folder left" no_stage "$HOME/Applications"
+done
+rm -f "$T/own-item"
+
+# Another signature loses the permissions: not from afar without somebody saying so.
+other_build ssh; echo enabled > "$STATE"
+cp "$APP/Contents/MacOS/Glide" "$T/before"
+export SSH_CONNECTION="192.0.2.1 1 192.0.2.2 22"
+check "an update over SSH that loses the permissions is refused" bash -c '! "$0" --yes --no-start --app "$1" --dir "$2" >"$3" 2>&1' "$ROOT/install.sh" "$STUBSRC" "$HOME/Applications" "$T/out"
+check "  says why" grep -q "nobody could control this Mac afterwards" "$T/out"
+check "  nothing changed" cmp -s "$APP/Contents/MacOS/Glide" "$T/before"
+check "  --force goes on" run --yes --force --no-start --app "$STUBSRC" --dir "$HOME/Applications"
+check "  the same build again needs no question" run --yes --no-start --app "$STUBSRC" --dir "$HOME/Applications"
+unset SSH_CONNECTION
 kill "$CTL_PID" 2>/dev/null || true; wait "$CTL_PID" 2>/dev/null || true
 rm -rf "$APP" "$GLIDE_HOST_CONFIG_DIR/control.sock"
 
