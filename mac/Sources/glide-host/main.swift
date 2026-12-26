@@ -268,10 +268,7 @@ if args.contains("--request-permissions") {
     if !screen0 { CGRequestScreenCaptureAccess() }
     Thread.detachNewThread {
         var screen = screen0, asked = ax0
-        // Right after the first grant, macOS's question whether to quit Glide lies over System Settings, and the
-        // page behind it doesn't change. So it is opened again a few times, but not for so long that it could
-        // come in the way of the password at the end of the steps.
-        var again: [Double] = screen0 ? [] : [4, 8, 12, 16, 20]
+        var again = PageAgain(question: !screen0)
         var askedAt = Date()
         let deadline = Date().addingTimeInterval(600)
         while Date() < deadline {
@@ -280,10 +277,13 @@ if args.contains("--request-permissions") {
             if screen, ControlAccess.all { break }
             if screen, !asked {
                 asked = true; askedAt = Date()
-                DispatchQueue.main.async { ControlAccess.request() }
-            } else if asked, let next = again.first, Date().timeIntervalSince(askedAt) >= next {
-                again.removeFirst()
-                if ControlAccess.now == .missing { DispatchQueue.main.async { SetupModel.openPrivacy("Privacy_Accessibility") } }
+                DispatchQueue.main.async {
+                    app.setActivationPolicy(.regular)  // for ⌘Tab and VoiceOver: the steps have a button
+                    ControlAccess.request()
+                }
+            } else if asked, again.due(at: Date().timeIntervalSince(askedAt), windows: DispatchQueue.main.sync { PermissionDragHelper.settingsWindows().count }),
+                      ControlAccess.now == .missing {
+                DispatchQueue.main.async { SetupModel.openPrivacy(MacPermission.control.pane) }
             }
             Thread.sleep(forTimeInterval: 1)
         }

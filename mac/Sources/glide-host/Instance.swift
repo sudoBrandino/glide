@@ -394,6 +394,16 @@ enum Instance {
         }
     }
 
+    /// install.sh runs in a terminal and has questions there. It leaves its process number beside host.json until it ends;
+    /// after an hour that no longer counts (it was killed, and another program has the number).
+    static func scriptIsAsking(_ dir: URL = HostConfig.dir, now: Date = Date()) -> Bool {
+        let file = dir.appendingPathComponent("installer-asks")
+        guard let text = try? String(contentsOf: file, encoding: .utf8), let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 1,
+              let since = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date,
+              now.timeIntervalSince(since) < 3600 else { return false }
+        return kill(pid, 0) == 0
+    }
+
     /// The LaunchAgent's file was last written before this app's program was put in its place.
     static var scriptAgentIsOlder: Bool {
         func changed(_ path: String) -> Double? {

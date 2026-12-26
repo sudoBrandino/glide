@@ -13,6 +13,8 @@ public struct MacPermission: Equatable, Sendable {
 
     /// The page in System Settings → Privacy & Security.
     public let name: String
+    /// The same page in a link (`x-apple.systempreferences:`).
+    public var pane = "Privacy_Accessibility"
     /// What to do on that page. Empty: Glide's icon can be dragged into the list.
     public let steps: [Step]
     public let title: String
@@ -94,13 +96,37 @@ public struct MacPermission: Equatable, Sendable {
 
     public static func screen(on v: OperatingSystemVersion) -> MacPermission {
         let name = "Screen Recording", why = "Needed to show this Mac's screen on the other computer. Switch on Glide in the list that opens"
-        if v.majorVersion < 27 { return .init(name: name, steps: [], title: "Glide not in the list?", why: why + ", or drag it in if it isn't listed.") }
-        return .init(name: name, steps: [switchOn, Step("Click", "Quit & Reopen")], title: allow, why: why + ".",
+        let pane = "Privacy_ScreenCapture"
+        if v.majorVersion < 27 { return .init(name: name, pane: pane, steps: [], title: "Glide not in the list?", why: why + ", or drag it in if it isn't listed.") }
+        return .init(name: name, pane: pane, steps: [switchOn, Step("Click", "Quit & Reopen")], title: allow, why: why + ".",
                      note: "Not in the first list? Click + below it and choose Glide in Applications.")
     }
 
     public static let control = control(on: ProcessInfo.processInfo.operatingSystemVersion)
     public static let screen = screen(on: ProcessInfo.processInfo.operatingSystemVersion)
+}
+
+/// When to open the page for the mouse and keyboard again. Right after Screen Recording was allowed, macOS's question
+/// whether to quit Glide lies over System Settings, and the page behind it doesn't change until somebody has answered.
+public struct PageAgain: Sendable {
+    /// Also without seeing the question.
+    private var times: [Double]
+    private var covered = false, answered: Bool
+
+    /// `question`: Screen Recording was allowed just now.
+    public init(question: Bool) { (times, answered) = (question ? [4, 8, 12, 16, 20] : [], !question) }
+
+    /// Whether to open it now. `seconds`: since it was opened first. `windows`: how many windows and sheets System Settings
+    /// shows; the first sheet that goes is the question, however long somebody took to read it.
+    public mutating func due(at seconds: Double, windows: Int) -> Bool {
+        if windows > 1 { covered = true } else if windows == 1, covered, !answered {
+            answered = true
+            return true
+        }
+        guard let next = times.first, seconds >= next else { return false }
+        times.removeFirst()
+        return true
+    }
 }
 
 /// Where a small panel goes that helps with another app's window: beside it, and never over the sheet in front, whose
