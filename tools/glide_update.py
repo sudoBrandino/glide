@@ -2,7 +2,8 @@
 """The signed list of a release's downloads (docs/design/UPDATES.md, "The signed list"): makes it, puts
 the signature in, checks it, and is the reference for what the apps decide about one.
 
-  glide_update.py release vX.Y.Z --key current.pem     all of it, on the maintainer's own computer
+  glide_update.py release vX.Y.Z --1password           all of it, on the maintainer's own computer, with the keys in 1Password
+  glide_update.py release vX.Y.Z --key current.pem     the same, with the key in a file
   glide_update.py fetch vX.Y.Z --dir OUT [--keys public.txt]    only the checks, the downloads and OUT/list.json
   glide_update.py make --dir DIST --changelog CHANGELOG.md [--number N] [--date D] VERSION > list.json
   glide_update.py to-sign list.json > message          what the key signs
@@ -369,6 +370,7 @@ def same_keys(found, own, where):
 
 
 SPKI = bytes.fromhex("302a300506032b6570032100")  # SubjectPublicKeyInfo of an Ed25519 key, up to the key
+PKCS8 = bytes.fromhex("302e020100300506032b657004220420")  # PrivateKeyInfo of one, up to the key
 
 
 def openssl():
@@ -383,12 +385,14 @@ def openssl():
 
 
 def openssl_sign(key, msg):
-    """`key`: the file of the private key. openssl asks for its password itself."""
+    """`key`: the file of the private key, whose password openssl asks for itself, or the 32 bytes of the
+    key, which openssl gets through a pipe: then nothing writes them to a disk."""
+    way = {"args": ["-inkey", key]} if isinstance(key, str) else {"args": ["-keyform", "DER", "-inkey", "/dev/stdin"], "input": PKCS8 + key}
     with tempfile.TemporaryDirectory() as d:
         m, out = os.path.join(d, "m"), os.path.join(d, "s")
         with open(m, "wb") as f:
             f.write(msg)
-        if subprocess.run([openssl(), "pkeyutl", "-sign", "-rawin", "-inkey", key, "-in", m, "-out", out]).returncode:
+        if subprocess.run([openssl(), "pkeyutl", "-sign", "-rawin", *way["args"], "-in", m, "-out", out], input=way.get("input")).returncode:
             raise SystemExit("error: not signed")
         with open(out, "rb") as f:
             return f.read()
@@ -427,6 +431,77 @@ def check(directory, keys, version, path):
         if os.path.getsize(p) != f["size"] or sha256_file(p) != f["sha256"]:
             raise SystemExit(f"error: {f['name']} is not the file in the list")
     return found
+
+
+# --- the keys in 1Password -------------------------------------------------------------------------
+
+# The two items, of the kind "SSH key": 1Password makes that kind itself, so the private half is never in a file.
+ITEMS = (("current", "Glide update key"), ("spare", "Glide spare key"))
+
+
+def op(*args):
+    try:
+        r = subprocess.run(["op", *args], stdout=subprocess.PIPE)
+    except OSError:
+        raise SystemExit("error: needs 1Password's command-line tool (on a Mac: brew install 1password-cli)")
+    if r.returncode:
+        raise SystemExit("error: 1Password didn't answer. In its app: Settings → Developer → Integrate with 1Password CLI")
+    return r.stdout
+
+
+def ssh_strings(b):
+    """The parts of an OpenSSH blob, each with its length before it."""
+    while b:
+        n = int.from_bytes(b[:4], "big")
+        if len(b) < 4 + n:
+            raise ValueError("cut off")
+        yield b[4:4 + n]
+        b = b[4 + n:]
+
+
+def ssh_public(text):
+    """The 32 bytes in "ssh-ed25519 AAAA… name"."""
+    try:
+        kind, blob = text.split()[:2]
+        name, raw = ssh_strings(base64.b64decode(blob, validate=True))
+        if kind != "ssh-ed25519" or name != b"ssh-ed25519" or not is_key(raw):
+            raise ValueError("another kind")
+        return raw
+    except ValueError:
+        raise SystemExit("error: that is not the public half of an Ed25519 key")
+
+
+def ssh_private(text, public):
+    """The 32 bytes of the private key in OpenSSH's format without a password. `public`: its other half."""
+    try:
+        lines = text.split()
+        blob = base64.b64decode("".join(lines[4:-4]), validate=True)
+        magic = b"openssh-key-v1\0"
+        head = magic + b"".join(len(x).to_bytes(4, "big") + x for x in (b"none", b"none", b"")) + (1).to_bytes(4, "big")
+        if lines[:4] != "-----BEGIN OPENSSH PRIVATE KEY-----".split() or not blob.startswith(head):
+            raise ValueError("another format")
+        _, inner = ssh_strings(blob[len(head):])
+        parts = ssh_strings(inner[8:])  # after two check numbers
+        kind, pub, both = next(parts), next(parts), next(parts)
+        if inner[:4] != inner[4:8] or kind != b"ssh-ed25519" or len(both) != 64 or pub != public or both[32:] != public:
+            raise ValueError("another key")
+        return both[:32]
+    except (ValueError, StopIteration):
+        # Without the reason: it could show a part of the key.
+        raise SystemExit("error: 1Password gave no Ed25519 key that belongs to its public half") from None
+
+
+def onepassword_keys(ask=op):
+    """The public halves in the order of the app's file, and the way to the first one's private half."""
+    items = json.loads(ask("item", "list", "--categories", "SSH Key", "--format", "json") or b"[]")
+    keys, where = [], []
+    for name, title in ITEMS:
+        found = [i for i in items if i["title"] == title]
+        if len(found) != 1:
+            raise SystemExit(f"error: 1Password has {len(found)} SSH keys with the name “{title}”, not one")
+        where.append(f"op://{found[0]['vault']['id']}/{found[0]['id']}")
+        keys.append((name, ssh_public(ask("read", where[-1] + "/public key").decode())))
+    return keys, lambda: ssh_private(ask("read", where[0] + "/private key?ssh-format=openssh").decode(), keys[0][1])
 
 
 # --- a release on GitHub ---------------------------------------------------------------------------
@@ -483,15 +558,20 @@ def today():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
 
 
-def release(tag, key, upload=True, ask=gh, confirm=input):
+def release(tag, key, upload=True, ask=gh, confirm=input, vault=op):
     """`fetch`, the signature and the upload, on a computer that has the key. Next to the key is
-    public.txt, with the public halves as they were made: the release must have exactly these."""
-    public = os.path.join(os.path.dirname(os.path.abspath(key)), "public.txt")
-    try:
-        with open(public, "rb") as f:
-            own = read_keys(f.read())
-    except OSError as e:
-        raise SystemExit(f"error: can't read your own list of keys: {e}")
+    public.txt, with the public halves as they were made: the release must have exactly these.
+    `key` None: both are in 1Password, which gives the private half only after everything is checked and confirmed."""
+    if key is None:
+        own, private = onepassword_keys(vault)
+    else:
+        private = lambda: key
+        public = os.path.join(os.path.dirname(os.path.abspath(key)), "public.txt")
+        try:
+            with open(public, "rb") as f:
+                own = read_keys(f.read())
+        except OSError as e:
+            raise SystemExit(f"error: can't read your own list of keys: {e}")
     with tempfile.TemporaryDirectory() as d:
         payload, keys, sha = fetch(tag, d, ask=ask, own=own)
         print(f"The keys in {tag} are yours.")
@@ -501,7 +581,7 @@ def release(tag, key, upload=True, ask=gh, confirm=input):
             raise SystemExit("not signed")
         path = os.path.join(d, FILE_NAME)
         with open(path, "wb") as f:
-            f.write(wrap(payload, openssl_sign(key, message(payload))))
+            f.write(wrap(payload, openssl_sign(private(), message(payload))))
         try:
             found = check(d, keys, tag[1:], path)
         except Refused as e:
@@ -946,8 +1026,8 @@ def selftest_release(d, raws, log):
     public = os.path.join(d, "public.txt")
     uploaded = []
 
-    def go(key="a", typed="1.2.0", tag="v1.2.0", commit=None, own=good[KEYS], **other):
-        """`own`: public.txt next to the key. None: there is none."""
+    def go(key="a", typed="1.2.0", tag="v1.2.0", commit=None, own=good[KEYS], vault=None, **other):
+        """`own`: public.txt next to the key. None: there is none. `vault`: 1Password instead of both."""
         said = {**good, **other}
         said[KEYS] = said[KEYS] if isinstance(said[KEYS], bytes) else said[KEYS].encode()
         uploaded.clear()
@@ -986,7 +1066,7 @@ def selftest_release(d, raws, log):
             if commit:
                 fetch(tag, d, commit, ask=ask)
             else:
-                release(tag, os.path.join(d, key), ask=ask, confirm=lambda _: typed)
+                release(tag, None if vault else os.path.join(d, key), ask=ask, confirm=lambda _: typed, vault=vault)
         return list(uploaded)
     assert open_list(go()[0], openssl_verify(raws))["key"] == "a"
     assert len(go(draft=False, newest="v1.2.0")) == 1, "a new date for the newest release"
@@ -1018,6 +1098,51 @@ def selftest_release(d, raws, log):
         except SystemExit:
             assert not uploaded, why
 
+    # The same with the keys in 1Password. `seeds`: the private halves as openssl wrote them.
+    seeds = []
+    for n, _ in raws:
+        der = subprocess.run([openssl(), "pkey", "-in", os.path.join(d, n), "-outform", "DER"], check=True, capture_output=True).stdout
+        assert der.startswith(PKCS8) and len(der) == len(PKCS8) + 32
+        seeds.append(der[len(PKCS8):])
+    named = [("current", raws[0][1]), ("spare", raws[1][1])]
+    apps = {KEYS: key_lines(named).replace("  ", "")}
+    asked = []
+
+    def onepassword(titles=("Glide update key", "Glide spare key"), order=(0, 1), private=None, kind="ssh-ed25519"):
+        s = lambda *parts: b"".join(len(x).to_bytes(4, "big") + x for x in parts)
+
+        def answer(*a):
+            asked.append(a[-1])
+            if a[:2] == ("item", "list"):
+                return json.dumps([{"id": f"i{n}", "title": t, "vault": {"id": "v"}} for n, t in enumerate(titles)]).encode()
+            assert a[0] == "read" and len(a) == 2, a
+            n = int(a[1].removeprefix("op://v/i")[0])
+            pub = raws[order[n]][1]
+            if a[1].endswith("/public key"):
+                return f"{kind} {base64.b64encode(s(b'ssh-ed25519', pub)).decode()}\n".encode()
+            assert a[1] == f"op://v/i{n}/private key?ssh-format=openssh", a
+            seed = seeds[order[n] if private is None else private]
+            inner = b"1234" * 2 + s(b"ssh-ed25519", pub, seed + pub, b"") + bytes(range(1, 6))
+            blob = base64.b64encode(b"openssh-key-v1\0" + s(b"none", b"none", b"") + b"\0\0\0\1" + s(s(b"ssh-ed25519", pub), inner)).decode()
+            return "\n".join(["-----BEGIN OPENSSH PRIVATE KEY-----", *re.findall(".{1,70}", blob), "-----END OPENSSH PRIVATE KEY-----", ""]).encode()
+        return answer
+    assert open_list(go(vault=onepassword(), **apps)[0], openssl_verify(named))["key"] == "current"
+    assert asked[-1] == "op://v/i0/private key?ssh-format=openssh" and not any("i1/private" in x for x in asked), asked
+    for why, (other, vault) in {"no spare": ({}, {"titles": ("Glide update key",)}), "two of one name": ({}, {"titles": ("Glide update key", "Glide spare key", "Glide update key")}),
+                                "the other way round": ({}, {"order": (1, 0)}), "another kind": ({}, {"kind": "ssh-rsa"}), "not confirmed": ({"typed": "yes"}, {}),
+                                "other keys in the release": ({KEYS: good[KEYS]}, {}), "not attested": ({"attested": False}, {})}.items():
+        asked.clear()
+        try:
+            go(vault=onepassword(**vault), **{**apps, **other})
+            raise AssertionError(f"{why}: signed")
+        except SystemExit:
+            assert not uploaded and not any("/private key" in x for x in asked), why
+    try:
+        go(vault=onepassword(private=1), **apps)
+        raise AssertionError("a private half of another key: signed")
+    except SystemExit:
+        assert not uploaded
+
 
 def main():
     if sys.argv[1:2] == ["--vectors"]:
@@ -1036,7 +1161,9 @@ def main():
     a.add_argument("--date", default=today())
     a.add_argument("version")
     a = sub.add_parser("release")
-    a.add_argument("--key", required=True, help="the file with the private key; it can have a password")
+    k = a.add_mutually_exclusive_group(required=True)
+    k.add_argument("--key", help="the file with the private key; it can have a password")
+    k.add_argument("--1password", dest="vault", action="store_true", help="the keys are the SSH keys “%s” and “%s” in 1Password" % (ITEMS[0][1], ITEMS[1][1]))
     a.add_argument("--no-upload", action="store_true", help="leave glide-update.txt in this folder")
     a.add_argument("tag")
     a = sub.add_parser("fetch")
@@ -1066,7 +1193,7 @@ def main():
     if o.cmd == "make":
         out.write(make(o.dir, read(o.changelog).decode(), o.version, o.number, o.date))
     elif o.cmd == "release":
-        release(o.tag, o.key, not o.no_upload)
+        release(o.tag, None if o.vault else o.key, not o.no_upload)
     elif o.cmd == "fetch":
         payload, _, _ = fetch(o.tag, o.dir, o.commit, own=read_keys(read(o.keys)) if o.keys else None)
         with open(os.path.join(o.dir, "list.json"), "wb") as f:
