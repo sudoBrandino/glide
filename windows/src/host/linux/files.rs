@@ -2,7 +2,7 @@
 //! where received ones go.
 
 use super::clipboard::{self, Placer};
-use super::gnome_clipboard;
+use super::{gnome, gnome_clipboard};
 use crate::host::files::{FileDesk, OnClipboard, Promise};
 use crate::host::folders::Places;
 use crate::lock::Lock;
@@ -60,6 +60,38 @@ impl FileDesk for Desk {
 
     fn locked(&self) -> bool {
         super::lock().is_locked("files")
+    }
+}
+
+/// On GNOME: promises files through Mutter's clipboard session while screen sharing is allowed.
+pub struct Gnome(pub Arc<gnome::Link>);
+
+impl FileDesk for Gnome {
+    fn download_dir(&self, configured: Option<&str>) -> PathBuf {
+        Desk.download_dir(configured)
+    }
+
+    fn places(&self) -> Option<Places> {
+        Desk.places()
+    }
+
+    fn copied(&self) -> Result<OnClipboard, String> {
+        Desk.copied()
+    }
+
+    fn promise(&self, paste: Paste) -> Option<Result<Box<dyn Promise>, String>> {
+        let link = self.0.clone();
+        let open = move || {
+            clipboard::open().or_else(|_| {
+                link.guarded()?;
+                Ok(Box::new(gnome_clipboard::Shell::new()?) as _)
+            })
+        };
+        Some(Placer::start_on(paste, Box::new(open), true).map(|p| Box::new(p) as Box<dyn Promise>))
+    }
+
+    fn locked(&self) -> bool {
+        Desk.locked()
     }
 }
 

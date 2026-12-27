@@ -5,7 +5,7 @@
 //! That goes for secrets too, so those are replaced before the session ends.
 
 use super::bus::{options, Bus};
-use super::clipboard::{is_secret, paste, read, Board, Copied, PNG, READ_LIMIT, SECRET, TEXT};
+use super::clipboard::{is_secret, paste, read, Board, Copied, PNG, PROMISED, READ_LIMIT, SECRET, TEXT};
 use super::gnome::{REMOTE, REMOTE_PATH, REMOTE_SESSION};
 use super::wl::{wait_fd, Wake};
 use dbus::arg::{PropMap, RefArg};
@@ -165,6 +165,17 @@ impl Board for Shell {
     fn set(&mut self, types: Vec<String>, content: Copied, secret: bool) -> Result<(), String> {
         (self.content, self.secret) = (Some(content), secret);
         self.select(types)
+    }
+
+    fn clear_promise(&mut self) -> Result<(), String> {
+        // Round-trip so any `SelectionOwnerChanged` from our own `SetSelection` or a user copy
+        // since then has arrived before we check whether our promise is still on the clipboard.
+        let _: String = self.bus.get(REMOTE, &self.path, REMOTE_SESSION, "SessionId")?;
+        self.bus.read()?;
+        if self.types().is_some_and(|t| t.iter().any(|m| m == PROMISED)) {
+            self.clear()?;
+        }
+        Ok(())
     }
 
     fn stays(&self) -> bool {
