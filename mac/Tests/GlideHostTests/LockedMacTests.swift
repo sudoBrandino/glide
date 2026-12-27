@@ -16,6 +16,33 @@ import Testing
         #expect((ScreenLock.answer ?? true) == ScreenLock.isLocked, "without an answer it counts as locked")
     }
 
+    /// A screen saver counts as locked at once, but the password is due only after the delay from the settings.
+    @Test func aScreenSaverIsNoLockYet() {
+        let atScreen = kCGSessionOnConsoleKey as String, locked: [String: Any] = [atScreen: true, "CGSSessionScreenIsLocked": true]
+        let saver = locked.merging(["CGSSessionScreenLockedTime": 1300]) { $1 }
+        #expect(ScreenLock.isLocked(saver) && !ScreenLock.needsPassword(saver, now: 1000) && !ScreenLock.needsPassword(saver, now: 1298))
+        #expect(ScreenLock.needsPassword(saver, now: 1299) && ScreenLock.needsPassword(saver, now: 1300) && ScreenLock.needsPassword(saver, now: 9000))
+        #expect(ScreenLock.needsPassword(locked, now: 1000), "macOS doesn't say when")
+        #expect(ScreenLock.needsPassword(locked.merging(["CGSSessionScreenLockedTime": "later"]) { $1 }, now: 1000), "nor so that we understand it")
+        #expect(!ScreenLock.needsPassword([atScreen: true], now: 1000))
+        #expect(ScreenLock.needsPassword(saver.merging([atScreen: false]) { $1 }, now: 1000), "another user is at the screen")
+        #expect(ScreenLock.needsPassword(nil, now: 1000))
+    }
+
+    /// Locked by Glide while a screen saver runs: macOS doesn't correct the time.
+    @Test func aLockBeneathAScreenSaverCounts() {
+        func saver(_ due: Int) -> [String: Any] {
+            [kCGSessionOnConsoleKey as String: true, "CGSSessionScreenIsLocked": true, "CGSSessionScreenLockedTime": due]
+        }
+        let open: [String: Any] = [kCGSessionOnConsoleKey as String: true]
+        LockNow.tookLock(open)
+        #expect(!LockNow.isLocked(open, now: 1000) && !LockNow.isLocked(saver(1300), now: 1000) && LockNow.isLocked(saver(1000), now: 1000))
+        LockNow.tookLock(saver(1300))
+        #expect(LockNow.isLocked(saver(1300), now: 1000) && LockNow.isLocked(saver(1300), now: 1001))
+        #expect(!LockNow.isLocked(saver(1360), now: 1060), "somebody signed in, and the next screen saver is only one again")
+        #expect(!LockNow.isLocked(open, now: 1000))
+    }
+
     @Test func whatTheViewerHears() {
         let atScreen = kCGSessionOnConsoleKey as String
         #expect(ScreenLock.shows([atScreen: true]) == .desktop)

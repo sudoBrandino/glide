@@ -30,6 +30,7 @@ public protocol PrivacyCurtain: AnyObject {
     /// Starts locking the computer, and doesn't wait for it. `again`: how often that was tried already
     /// without success; then in another way.
     func lock(again: Int)
+    /// Nobody gets to the desktop without signing in. A screen saver that a click ends isn't that.
     var isLocked: Bool { get }
     /// The lock screen covers every display, or fades in there. Asked only while the computer is locked.
     var lockShows: Bool { get }
@@ -279,7 +280,8 @@ public struct PrivacyMachine {
             let event = event(now)
             // Locked by the viewer, a timeout or a policy: the lock protects the desktop now, and whoever
             // signs in at the computer must not end up in front of a black screen.
-            if curtain.isLocked { return locking(event == .takenBack ? PrivacyReason.endedLocally : PrivacyReason.locked, now) }
+            // Locked once more by Glide: a macOS that doesn't say so may only show a screen saver.
+            if curtain.isLocked { return lock(event == .takenBack ? PrivacyReason.endedLocally : PrivacyReason.locked, now) }
             switch event {
             case .takenBack:
                 log("privacy screen: somebody at this Mac takes it back; locking")
@@ -334,10 +336,6 @@ public struct PrivacyMachine {
     private mutating func lock(_ reason: UInt8, _ now: TimeInterval) {
         guard case .on = state else { return }
         curtain.lock(again: 0)
-        locking(reason, now)
-    }
-
-    private mutating func locking(_ reason: UInt8, _ now: TimeInterval) {
         lockScreen = LockScreenWait()
         state = .locking(since: now, tries: 1, reason: reason)
     }
