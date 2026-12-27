@@ -17,7 +17,7 @@ Write for testers and users: say what changed for them, not how.
 
 ## [Unreleased]
 
-## [1.0.0] - YYYY-MM-DD
+## [1.0.0] - 2026-12-27
 
 Sit at one computer, use any other. Glide 1.0 connects Macs, Windows PCs and Linux PCs in every direction. Computers in
 the same network find each other when you pair them, a PC no longer needs a graphics card, and files, formatted text,
@@ -311,6 +311,7 @@ there.
   old version.
 - If PipeWire stopped during a session and didn't come back, nobody could connect any more after that session ended, until
   Glide was started again.
+- While a busy computer doesn't answer whether it is locked, Glide goes on with what it knew before.
 
 ### Security
 

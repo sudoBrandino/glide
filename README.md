@@ -146,8 +146,6 @@ Glide is young, also at 1.0. Its author uses it every day on an Apple silicon Ma
 card. It works well there and has had little testing elsewhere. Much in 1.0 is new, and what hasn't been tried on real
 computers yet says so here. Left: where you sit. Top: what you use.
 
-<!-- BEFORE THE TAG: the results of the tests on real computers -->
-
 | | A Mac | A Windows PC | A Linux PC |
 |---|---|---|---|
 | **At a Mac** | New: not yet tried with two real Macs | Works. Newer than the other way round, tried with one Mac and one PC | Preview, tried with Linux in a virtual machine |
