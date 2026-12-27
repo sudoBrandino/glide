@@ -5,7 +5,7 @@
 use super::cast::{Cast, CursorFeed};
 use super::gnome::streamed;
 use super::bus::Bus;
-use super::inject::{Devices, Fingers, OnDisplay, NOTCH};
+use super::inject::{Devices, Fingers, KeycodeTyper, OnDisplay, NOTCH};
 use crate::pointer::Phase;
 use super::wl::{wait, wait_until, Desktop, Output, Setup};
 use super::Source;
@@ -159,6 +159,8 @@ pub struct Input {
     desktop: (EventQueue<Desktop>, Desktop),
     display: String,
     fingers: Fingers,
+    typer: Option<KeycodeTyper>,
+    bus: Option<Bus>,
 }
 
 impl Input {
@@ -167,9 +169,19 @@ impl Input {
         let q = conn.new_event_queue::<State>();
         let fake: OrgKdeKwinFakeInput = globals.bind(&q.handle(), INPUT_VERSION..=5, ()).map_err(|e| format!("KDE doesn't take input from Glide ({e})"))?;
         fake.authenticate("Glide".into(), "a paired computer controls this one".into());
-        let mut i = Input { conn, fake, q, state: State::default(), desktop: (dq, d), display: display.into(), fingers: Fingers::default() };
+        let typer = KeycodeTyper::from_desktop().ok();
+        let bus = Bus::session().ok();
+        let mut i = Input { conn, fake, q, state: State::default(), desktop: (dq, d), display: display.into(), fingers: Fingers::default(), typer, bus };
         i.flush()?;
         Ok(i)
+    }
+
+    /// Active keyboard layout index from KWin's `org.kde.keyboard` D-Bus service (0 if unavailable).
+    fn active_layout(&self) -> u32 {
+        self.bus
+            .as_ref()
+            .and_then(|b| b.call::<(u32,)>("org.kde.keyboard", "/Layouts", "org.kde.KeyboardLayouts", "getLayout", ()).ok())
+            .map_or(0, |(n,)| n)
     }
 
     /// The display of that name. The main one goes on on another if it is gone.
@@ -215,8 +227,22 @@ fn place(o: &Output, x: f32, y: f32) -> (f64, f64) {
 impl Devices for Input {
     fn key(&mut self, usage: u16, down: bool) {
         if let Some(code) = hid_to_evdev(usage) {
+            if let Some(t) = &mut self.typer {
+                t.note_key(code, down);
+            }
             self.fake.keyboard_key(code, down as u32);
         }
+    }
+
+    fn types_text(&self) -> bool {
+        self.typer.is_some()
+    }
+
+    fn text(&mut self, text: &str) {
+        let Some(mut typer) = self.typer.take() else { return };
+        let layout = self.active_layout();
+        typer.type_text(text, Some(layout), |code, down| self.fake.keyboard_key(code, down as u32));
+        self.typer = Some(typer);
     }
 
     fn motion(&mut self, x: f32, y: f32) {

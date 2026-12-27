@@ -6,7 +6,7 @@
 
 use super::Activity;
 use super::{hyprland, kde, seat};
-use super::wl::{monotonic_us, wait, wait_until, Desktop, Setup};
+use super::wl::{monotonic_us, take_arrived, wait, wait_until, Desktop, Setup};
 use crate::host::evdev::{button_to_evdev, hid_to_evdev};
 use crate::host::input::{describe, Held, Release};
 use crate::host::log;
@@ -493,6 +493,8 @@ impl Drop for Injector {
 struct State {
     /// The desktop's keymap: xkb text in a file, and its length.
     keymap: Option<(OwnedFd, u32)>,
+    /// Active XKB layout group if the compositor reports it.
+    group: xkb::LayoutIndex,
     /// The desktop has done everything asked of it before the devices went.
     closed: bool,
 }
@@ -502,8 +504,12 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
 }
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     fn event(s: &mut Self, _: &wl_keyboard::WlKeyboard, ev: wl_keyboard::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let wl_keyboard::Event::Keymap { format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1), fd, size } = ev {
-            s.keymap = Some((fd, size));
+        match ev {
+            wl_keyboard::Event::Keymap { format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1), fd, size } => {
+                s.keymap = Some((fd, size));
+            }
+            wl_keyboard::Event::Modifiers { group, .. } => s.group = group,
+            _ => {}
         }
     }
 }
@@ -734,6 +740,210 @@ fn moved(pointer: &ZwlrVirtualPointerV1, x: f32, y: f32) {
 /// What each layout of a keymap can type with one key: the xkb keycode, and the modifiers it needs.
 type Chars = HashMap<(xkb::LayoutIndex, char), (u32, xkb::ModMask)>;
 
+fn compile_keymap(fd: OwnedFd, size: u32) -> Result<xkb::Keymap, String> {
+    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    // SAFETY: the keymap file from the desktop or `usual_keymap`, of the size it gave; mapped privately.
+    unsafe { xkb::Keymap::new_from_fd(&ctx, fd, size as usize, xkb::KEYMAP_FORMAT_TEXT_V1, xkb::KEYMAP_COMPILE_NO_FLAGS) }
+        .ok()
+        .flatten()
+        .ok_or_else(|| "the desktop's keyboard layout can't be read".into())
+}
+
+/// Live Wayland keyboard listener so `KeycodeTyper` follows layout switches (e.g. Mutter emitting a
+/// fresh `wl_keyboard.keymap` when the active input source changes).
+struct KeymapWatch {
+    _conn: Connection,
+    q: EventQueue<State>,
+    state: State,
+    seat: wl_seat::WlSeat,
+    keyboard: wl_keyboard::WlKeyboard,
+}
+
+impl Drop for KeymapWatch {
+    fn drop(&mut self) {
+        if seat_version(&self.seat) >= 3 {
+            self.keyboard.release();
+        }
+    }
+}
+
+/// Types text through desktops that only take evdev keycodes (GNOME, KDE, portal): reads the
+/// desktop's XKB keymap, maps each typeable character to its evdev keycode plus the non-locking
+/// evdev modifier keycodes (Shift, AltGr / Level3, etc.) needed to produce it, and temporarily
+/// releases any viewer-held modifier keys around the typed text so held Shift never flips case.
+pub struct KeycodeTyper {
+    /// `(layout, char) -> (evdev_code, modifier_evdev_codes)`
+    table: HashMap<(xkb::LayoutIndex, char), (u32, Vec<u32>)>,
+    /// Non-locking character-modifier evdev keycodes in this keymap (e.g. Shift_L, Shift_R, AltGr).
+    mod_keys: HashMap<u32, xkb::ModMask>,
+    /// Subset of `mod_keys` currently held down by the viewer (in press order).
+    held_mods: Vec<u32>,
+    /// Live listener for desktop keymap changes when opened via `from_desktop`.
+    watch: Option<KeymapWatch>,
+}
+
+impl KeycodeTyper {
+    pub fn from_desktop() -> Result<KeycodeTyper, String> {
+        let s = Setup::new(None)?;
+        let mut q: EventQueue<State> = s.conn.new_event_queue();
+        let qh = q.handle();
+        let mut state = State::default();
+        if s.seat_has()?.contains(wl_seat::Capability::Keyboard) {
+            let seat: wl_seat::WlSeat = s.globals.bind(&qh, 1..=7, ()).map_err(|e| format!("seat: {e}"))?;
+            let keyboard = seat.get_keyboard(&qh, ());
+            wait_until(&mut q, &mut state, Duration::from_secs(2), "keyboard layout", |s| s.keymap.is_some())?;
+            let (fd, size) = state.keymap.take().ok_or("no keyboard layout")?;
+            let map = compile_keymap(fd, size)?;
+            let mut typer = KeycodeTyper::from_keymap(&map);
+            typer.watch = Some(KeymapWatch { _conn: s.conn, q, state, seat, keyboard });
+            Ok(typer)
+        } else {
+            let (fd, size) = usual_keymap()?;
+            let map = compile_keymap(fd, size)?;
+            Ok(KeycodeTyper::from_keymap(&map))
+        }
+    }
+
+    pub fn from_keymap(keymap: &xkb::Keymap) -> KeycodeTyper {
+        let mut typer = KeycodeTyper { table: HashMap::new(), mod_keys: HashMap::new(), held_mods: Vec::new(), watch: None };
+        typer.set_keymap(keymap);
+        typer
+    }
+
+    /// Rebuilds the character and modifier tables from `keymap`, preserving currently held modifiers
+    /// that still exist in the new layout.
+    pub fn set_keymap(&mut self, keymap: &xkb::Keymap) {
+        // Never use shortcut or lock modifiers when synthesizing typed text.
+        let never: xkb::ModMask = [xkb::MOD_NAME_CTRL, xkb::MOD_NAME_ALT, xkb::MOD_NAME_LOGO, xkb::MOD_NAME_CAPS, "Mod2"]
+            .iter()
+            .map(|m| keymap.mod_get_index(m))
+            .filter(|&i| i != xkb::MOD_INVALID)
+            .fold(0, |all, i| all | 1 << i);
+
+        let mut mod_keys: HashMap<u32, xkb::ModMask> = HashMap::new();
+        let mut bit_to_evdev: BTreeMap<xkb::ModMask, u32> = BTreeMap::new();
+
+        for code in keymap.min_keycode().raw()..=keymap.max_keycode().raw() {
+            if code < 8 || is_keypad(code - 8) {
+                continue;
+            }
+            let key = xkb::Keycode::new(code);
+            let mut st = xkb::State::new(keymap);
+            st.update_key(key, xkb::KeyDirection::Down);
+            let depressed = st.serialize_mods(xkb::STATE_MODS_DEPRESSED);
+            let locked = st.serialize_mods(xkb::STATE_MODS_LOCKED);
+            let latched = st.serialize_mods(xkb::STATE_MODS_LATCHED);
+            if depressed.count_ones() != 1 || locked != 0 || latched != 0 || (depressed & never) != 0 {
+                continue;
+            }
+            let evdev = code - 8;
+            mod_keys.insert(evdev, depressed);
+            // Prefer the lower evdev keycode (e.g. Left Shift 42 over Right Shift 54).
+            bit_to_evdev.entry(depressed).and_modify(|cur| *cur = (*cur).min(evdev)).or_insert(evdev);
+        }
+
+        let supported: xkb::ModMask = bit_to_evdev.keys().copied().fold(0, |a, b| a | b);
+        let mut table: HashMap<(xkb::LayoutIndex, char), (u32, Vec<u32>)> = HashMap::new();
+
+        for code in keymap.min_keycode().raw()..=keymap.max_keycode().raw() {
+            let key = xkb::Keycode::new(code);
+            if code < 8 || is_keypad(code - 8) {
+                continue;
+            }
+            for layout in 0..keymap.num_layouts_for_key(key) {
+                for level in 0..keymap.num_levels_for_key(key, layout) {
+                    let [sym] = keymap.key_get_syms_by_level(key, layout, level) else { continue };
+                    let Some(c) = char::from_u32(xkb::keysym_to_utf32(*sym)).filter(|c| !c.is_control()) else { continue };
+                    let mut masks = [0; 16];
+                    let n = keymap.key_get_mods_for_level(key, layout, level, &mut masks);
+                    let Some(&mods) = masks[..n].iter().filter(|&&m| (m & !supported) == 0).min_by_key(|m| m.count_ones()) else {
+                        continue;
+                    };
+                    let mut needed: Vec<u32> = bit_to_evdev.iter().filter(|&(&bit, _)| (mods & bit) != 0).map(|(_, &k)| k).collect();
+                    needed.sort_unstable();
+                    let evdev = code - 8;
+                    let replace = match table.get(&(layout, c)) {
+                        None => true,
+                        Some((_, cur)) => needed.len() < cur.len(),
+                    };
+                    if replace {
+                        table.insert((layout, c), (evdev, needed));
+                    }
+                }
+            }
+        }
+
+        self.table = table;
+        self.mod_keys = mod_keys;
+        self.held_mods.retain(|k| self.mod_keys.contains_key(k));
+    }
+
+    /// Picks up any fresh keymap sent by the desktop since the last call without blocking.
+    fn refresh(&mut self) {
+        let latest = if let Some(w) = &mut self.watch {
+            if take_arrived(&mut w.q, &mut w.state).is_ok() {
+                w.state.keymap.take()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((fd, size)) = latest {
+            if let Ok(map) = compile_keymap(fd, size) {
+                self.set_keymap(&map);
+            }
+        }
+    }
+
+    /// Tracks viewer-held modifier keys so `type_text` can temporarily lift them.
+    pub fn note_key(&mut self, evdev: u32, down: bool) {
+        if !self.mod_keys.contains_key(&evdev) {
+            return;
+        }
+        if down {
+            if !self.held_mods.contains(&evdev) {
+                self.held_mods.push(evdev);
+            }
+        } else {
+            self.held_mods.retain(|&k| k != evdev);
+        }
+    }
+
+    /// Types the characters of `text` that `layout` (or the desktop's reported active group) can
+    /// produce via `send(evdev, down)`. Temporarily releases any viewer-held modifier keys (such as
+    /// Shift) while typing and restores them afterwards, never leaving a synthesized modifier pressed.
+    pub fn type_text(&mut self, text: &str, layout: Option<xkb::LayoutIndex>, mut send: impl FnMut(u32, bool)) {
+        self.refresh();
+        let layout = layout.unwrap_or_else(|| self.watch.as_ref().map_or(0, |w| w.state.group));
+        let mut seq: Vec<&(u32, Vec<u32>)> = Vec::new();
+        for c in text.chars() {
+            if let Some(entry) = self.table.get(&(layout, c)) {
+                seq.push(entry);
+            }
+        }
+        if seq.is_empty() {
+            return;
+        }
+        for &held in &self.held_mods {
+            send(held, false);
+        }
+        for &(code, ref mods) in seq {
+            for &m in mods {
+                send(m, true);
+            }
+            send(code, true);
+            send(code, false);
+            for &m in mods.iter().rev() {
+                send(m, false);
+            }
+        }
+        for &held in &self.held_mods {
+            send(held, true);
+        }
+    }
+}
+
 fn chars(keymap: &xkb::Keymap) -> Chars {
     // With these a program would see a shortcut, whatever the layout says.
     let never: xkb::ModMask = [xkb::MOD_NAME_CTRL, xkb::MOD_NAME_ALT, xkb::MOD_NAME_LOGO]
@@ -837,6 +1047,81 @@ mod tests {
         }
         let two = chars(&map("us,gr"));
         assert!(two.contains_key(&(1, 'α')) && !two.contains_key(&(1, 'a')));
+    }
+
+    /// `KeycodeTyper` types every layout character via evdev keycodes (for GNOME, KDE, portal),
+    /// handles viewer-held Shift without flipping case, supports multi-layout switching, skips
+    /// unmapped characters, and never leaves a modifier stuck.
+    #[test]
+    fn keycode_typer_matches_xkb_across_layouts_and_held_shift() {
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let map = |layout| xkb::Keymap::new_from_names(&ctx, "evdev", "pc105", layout, "", None, xkb::KEYMAP_COMPILE_NO_FLAGS).unwrap();
+        let feed = |m: &xkb::Keymap, layout: u32, typer: &mut KeycodeTyper, init_held: &[u32], text: &str| -> (String, (u32, u32, u32)) {
+            let mut st = xkb::State::new(m);
+            st.update_mask(0, 0, 0, 0, 0, layout);
+            for &k in init_held {
+                st.update_key(xkb::Keycode::new(k + 8), xkb::KeyDirection::Down);
+            }
+            let before = (
+                st.serialize_mods(xkb::STATE_MODS_DEPRESSED),
+                st.serialize_mods(xkb::STATE_MODS_LATCHED),
+                st.serialize_mods(xkb::STATE_MODS_LOCKED),
+            );
+            let mut out = String::new();
+            typer.type_text(text, Some(layout), |evdev, down| {
+                let kc = xkb::Keycode::new(evdev + 8);
+                if down {
+                    let s = st.key_get_utf8(kc);
+                    if !s.is_empty() && !s.chars().all(char::is_control) {
+                        out.push_str(&s);
+                    }
+                }
+                st.update_key(kc, if down { xkb::KeyDirection::Down } else { xkb::KeyDirection::Up });
+            });
+            let after = (
+                st.serialize_mods(xkb::STATE_MODS_DEPRESSED),
+                st.serialize_mods(xkb::STATE_MODS_LATCHED),
+                st.serialize_mods(xkb::STATE_MODS_LOCKED),
+            );
+            assert_eq!(after, before, "modifier state drifted after typing");
+            (out, after)
+        };
+
+        for (layout, sample, expected) in [
+            ("us", "aA1!\"~ zZ@字👩", "aA1!\"~ zZ@"),
+            ("de", "aAßzZ@€{äÄ 字👩", "aAßzZ@€{äÄ "),
+            ("fr", "aéèç@1字👩", "aéèç@1"),
+        ] {
+            let m = map(layout);
+            let mut typer = KeycodeTyper::from_keymap(&m);
+            let (got, _) = feed(&m, 0, &mut typer, &[], sample);
+            assert_eq!(got, expected, "{layout} without held Shift");
+            // Viewer holds Left Shift (evdev 42): typed text must still arrive with exact case.
+            typer.note_key(42, true);
+            let (got, _) = feed(&m, 0, &mut typer, &[42], sample);
+            assert_eq!(got, expected, "{layout} with Left Shift held");
+            // Unmapped-only text emits no key events at all (doesn't touch held Shift).
+            let mut events = 0usize;
+            typer.type_text("字👩", Some(0), |_, _| events += 1);
+            assert_eq!(events, 0, "{layout}: unmapped text must emit nothing");
+            typer.note_key(42, false);
+        }
+
+        // Second layout (Greek in `us,gr`).
+        let m = map("us,gr");
+        let mut typer = KeycodeTyper::from_keymap(&m);
+        let (got, _) = feed(&m, 1, &mut typer, &[], "αβΑΒa");
+        assert_eq!(got, "αβΑΒ", "Greek layout 1");
+
+        // Live keymap replacement (as Mutter sends when switching input source from `us` to `de`)
+        // preserves held Shift and switches to the new layout's keys.
+        let us = map("us");
+        let de = map("de");
+        let mut live = KeycodeTyper::from_keymap(&us);
+        live.note_key(42, true);
+        live.set_keymap(&de);
+        let (got, _) = feed(&de, 0, &mut live, &[42], "ßäÄ@");
+        assert_eq!(got, "ßäÄ@", "switched keymap keeps held Shift clean");
     }
 
     /// Types into the program that has the keyboard on the desktop `WAYLAND_DISPLAY`: what the layout has arrives
