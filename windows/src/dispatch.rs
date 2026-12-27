@@ -49,7 +49,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         Ok(Role::Session(a) | Role::Viewer(a)) => crate::viewer_main::main(a),
         Ok(Role::HostAgent(a)) => crate::host_main::main(a),
         Ok(Role::PrivacyGuard) => {
-            crate::host::privacy::guard_main(crate::host::lock_now, crate::host::locked_now);
+            crate::host::privacy::guard_main(crate::host::lock_now, crate::host::locked_now, crate::host::lock_screen_now, crate::host::uncover_now);
             ExitCode::SUCCESS
         }
         #[cfg(target_os = "linux")]

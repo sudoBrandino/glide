@@ -7,7 +7,7 @@ mod capture;
 mod cast;
 pub(crate) mod clipboard;
 mod cursor;
-mod curtain;
+pub(crate) mod curtain;
 pub(crate) mod desktop;
 mod displays;
 pub(crate) mod encode;

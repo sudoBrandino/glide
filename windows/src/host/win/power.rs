@@ -5,7 +5,7 @@ use super::curtain::{self, Shade};
 use super::{desktop, hr};
 use crate::host::log;
 use crate::host::power::PowerDesk;
-use crate::host::privacy::Curtain;
+use crate::host::privacy::{Curtain, LockScreen};
 use crate::power::*;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
@@ -102,9 +102,15 @@ pub fn try_lock(again: u32) -> Result<(), Error> {
     }
 }
 
-/// Nobody gets to this user's desktop at the screen without signing in.
-pub fn locked() -> bool {
-    desktop::locked() || desktop::disconnected() && !signs_in_by_itself()
+/// Nobody gets to this user's desktop at the screen without signing in. None: Windows doesn't say.
+pub fn locked() -> Option<bool> {
+    if desktop::disconnected() && !signs_in_by_itself() { Some(true) } else { desktop::lock_state() }
+}
+
+/// For the privacy screen: Windows first puts its own desktop on the screen, black, and only then says that
+/// it is locked. It goes back to the user's desktop once the lock screen covers that.
+pub fn lock_screen() -> LockScreen {
+    LockScreen::Up
 }
 
 /// Windows is set to sign a user in without asking (netplwiz, Autologon). It does so whenever nobody's

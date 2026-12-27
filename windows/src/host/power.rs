@@ -316,7 +316,7 @@ impl Worker {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::host::privacy::Event;
+    use crate::host::privacy::{Event, LockScreen};
 
     /// Remembers what it was asked for, and does nothing.
     #[derive(Default)]
@@ -346,8 +346,11 @@ pub mod tests {
             None
         }
         fn lock(&mut self, _: u32) {}
-        fn locked(&mut self) -> bool {
-            false
+        fn locked(&mut self) -> Option<bool> {
+            Some(false)
+        }
+        fn lock_screen(&mut self) -> LockScreen {
+            LockScreen::Unknown
         }
     }
 

@@ -94,14 +94,30 @@ pub fn lock_now(again: u32) {
     }
 }
 
-/// The same process asks whether that worked.
-pub fn locked_now() -> bool {
+/// The same process asks whether that worked ([`privacy::Curtain::locked`]).
+pub fn locked_now() -> Option<bool> {
     #[cfg(windows)]
     return win::power::locked();
     #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
-    return linux::power::locked_here();
+    return linux::power::says_locked();
     #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-desktop"))))]
-    false
+    None
+}
+
+/// And whether the lock screen is up ([`privacy::Curtain::lock_screen`]).
+pub fn lock_screen_now() -> privacy::LockScreen {
+    #[cfg(windows)]
+    return win::power::lock_screen();
+    #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+    return linux::power::lock_screen();
+    #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-desktop"))))]
+    privacy::LockScreen::Unknown
+}
+
+/// And ends the black of a host that it had to end, where the system doesn't do that in time.
+pub fn uncover_now() {
+    #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+    linux::curtain::plain_again();
 }
 
 /// One log line on stderr with a wall-clock time stamp (UTC, `HH:MM:SS.mmm`).

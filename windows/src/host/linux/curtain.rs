@@ -7,8 +7,8 @@
 //! (`ext_idle_notifier_v1`), and what the viewer does is known here.
 
 use super::power;
-use super::wl::{take_arrived, wait, Desktop, Output};
-use crate::host::privacy::{in_background, Curtain, Event};
+use super::wl::{take_arrived, wait, wait_until, Desktop, Output};
+use crate::host::privacy::{in_background, Curtain, Event, LockScreen};
 use crate::host::session::Hold;
 use crate::util::now_us;
 use std::io::{Seek, Write};
@@ -124,8 +124,22 @@ pub fn possible() -> bool {
     COVERS.load(Ordering::SeqCst) || Cover::open().is_ok()
 }
 
+/// For the second process, once the host that made the displays black is dead: see [`Cover::plain`]. It asks once, and
+/// not earlier: when Hyprland refuses a display's table because another program has it, it never gives it to anybody
+/// again. `Cover::open` talks to the desktop before it asks, so that has noticed by then that the host is gone.
+pub fn plain_again() {
+    if let Ok(mut c) = Cover::open() {
+        c.plain();
+        c.is_plain(Duration::from_secs(10));
+    }
+}
+
 #[derive(Default)]
-pub struct Gamma(Option<Cover>);
+pub struct Gamma {
+    cover: Option<Cover>,
+    /// Since when the colours should be back.
+    plain: Option<Instant>,
+}
 
 impl Curtain for Gamma {
     fn cover(&mut self) -> Result<(), String> {
@@ -133,22 +147,31 @@ impl Curtain for Gamma {
         let mut c = Cover::open()?;
         c.black()?;
         COVERS.store(true, Ordering::SeqCst);
-        self.0 = Some(c);
+        *self = Gamma { cover: Some(c), plain: None };
         Ok(())
     }
 
     fn uncover(&mut self) {
-        self.0 = None;
-        COVERS.store(false, Ordering::SeqCst);
+        if let Some(c) = &mut self.cover {
+            c.plain();
+            self.plain = Some(Instant::now());
+        }
     }
 
-    /// The desktop puts the colours back when the connection closes, and that is done.
     fn gone(&mut self) -> bool {
-        self.0.is_none()
+        if let (Some(c), Some(t)) = (&mut self.cover, self.plain) {
+            // A desktop that hangs isn't waited for: closing the connection is all that is left then.
+            if !c.is_plain(Duration::from_millis(20)) && t.elapsed() < ANSWER {
+                return false;
+            }
+            self.cover = None;
+            COVERS.store(false, Ordering::SeqCst);
+        }
+        self.cover.is_none()
     }
 
     fn event(&mut self) -> Option<Event> {
-        let c = self.0.as_mut()?;
+        let c = self.cover.as_mut()?;
         match c.look() {
             Err(e) => Some(Event::Broken(e)),
             Ok(true) => Some(Event::TakenBack),
@@ -160,8 +183,12 @@ impl Curtain for Gamma {
         in_background(move || power::try_lock(again));
     }
 
-    fn locked(&mut self) -> bool {
-        power::locked_here()
+    fn locked(&mut self) -> Option<bool> {
+        power::says_locked()
+    }
+
+    fn lock_screen(&mut self) -> LockScreen {
+        power::lock_screen()
     }
 }
 
@@ -332,7 +359,7 @@ impl Cover {
 
     fn black(&mut self) -> Result<(), String> {
         for t in &self.state.tables {
-            t.control.set_gamma(zeros(t.size.unwrap_or(0))?.as_fd());
+            t.control.set_gamma(ramps(t.size.unwrap_or(0), 0)?.as_fd());
         }
         // Only a second answer shows that the first request worked.
         for _ in 0..2 {
@@ -345,6 +372,24 @@ impl Cover {
         self.since = Instant::now();
         self.watch.pause = self.since;
         self.state.whole()
+    }
+
+    /// Before the connection closes. Hyprland puts its own colours back then, but shows them only with the next
+    /// picture it draws, and on a lock screen where nothing moves there is none. It draws one for a new table.
+    fn plain(&mut self) {
+        for t in &self.state.tables {
+            if let Some(Ok(f)) = t.size.filter(|_| !t.failed).map(|n| ramps(n, u16::MAX)) {
+                t.control.set_gamma(f.as_fd());
+            }
+        }
+        self.conn.display().sync(&self.q.handle(), ());
+        let _ = self.conn.flush();
+    }
+
+    /// The desktop has done that. It may forget what it hasn't read yet when the connection closes.
+    fn is_plain(&mut self, within: Duration) -> bool {
+        let sent = self.heard.sent;
+        wait_until(&mut self.q, &mut self.state, within, "plain colours", |s| s.answers > sent).is_ok()
     }
 
     /// Asks the desktop what it is done with. Waits only for a moment: an answer that takes longer is read next time.
@@ -422,8 +467,8 @@ impl State {
     }
 }
 
-/// A file in memory with one table for each of red, green and blue, all zero.
-fn zeros(entries: u32) -> Result<std::fs::File, String> {
+/// A file in memory with one table for each of red, green and blue, from zero to `top`.
+fn ramps(entries: u32, top: u16) -> Result<std::fs::File, String> {
     // SAFETY: a C string; the descriptor is new and owned by the file from here on.
     let mut f = unsafe {
         let fd = libc::memfd_create(c"glide-black".as_ptr(), libc::MFD_CLOEXEC);
@@ -432,7 +477,8 @@ fn zeros(entries: u32) -> Result<std::fs::File, String> {
         }
         std::fs::File::from_raw_fd(fd)
     };
-    f.write_all(&vec![0; entries as usize * 3 * 2]).and_then(|()| f.rewind()).map_err(|e| e.to_string())?;
+    let one = (0..entries).flat_map(|i| ((u64::from(i) * u64::from(top) / u64::from(entries - 1).max(1)) as u16).to_ne_bytes());
+    f.write_all(&one.collect::<Vec<u8>>().repeat(3)).and_then(|()| f.rewind()).map_err(|e| e.to_string())?;
     Ok(f)
 }
 
@@ -652,8 +698,16 @@ mod tests {
     }
 
     #[test]
-    fn a_black_table_is_as_long_as_the_desktop_wants() {
-        assert_eq!(zeros(256).unwrap().metadata().unwrap().len(), 1536);
+    fn tables_are_as_long_as_the_desktop_wants() {
+        let table = |entries, top| {
+            let mut all = Vec::new();
+            std::io::Read::read_to_end(&mut ramps(entries, top).unwrap(), &mut all).unwrap();
+            all.as_chunks().0.iter().map(|n| u16::from_ne_bytes(*n)).collect::<Vec<_>>()
+        };
+        assert_eq!(table(256, 0), [0; 768], "black");
+        let plain = table(256, u16::MAX);
+        assert_eq!((plain.len(), &plain[..3], &plain[254..258], plain[767]), (768, &[0, 257, 514][..], &[65278, 65535, 0, 257][..], 65535));
+        assert_eq!((table(4096, u16::MAX)[4095], table(1, u16::MAX), table(0, 0)), (65535, vec![0; 3], vec![]));
     }
 
     /// In a desktop session, for `SECS` seconds: moves the pointer as a viewer does, every `MIN` to `MAX` ms, and says

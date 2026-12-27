@@ -6,7 +6,7 @@ use super::desktop::Way;
 use super::{hyprland, lock as saver};
 use crate::host::log;
 use crate::host::power::PowerDesk;
-use crate::host::privacy::Curtain;
+use crate::host::privacy::{Curtain, LockScreen};
 use crate::power::*;
 use std::ffi::{OsStr, OsString};
 use std::net::Ipv4Addr;
@@ -176,7 +176,7 @@ fn locker_runs(name: &str) -> bool {
 }
 
 /// The socket of a program's desktop, from its environment.
-fn display(get: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+pub(super) fn display(get: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     // An absolute name stands for itself.
     Some(PathBuf::from(get("XDG_RUNTIME_DIR")?).join(get("WAYLAND_DISPLAY").unwrap_or_else(|| "wayland-0".into())))
 }
@@ -213,14 +213,33 @@ fn locked() -> bool {
 
 /// For the privacy screen and its second process, which ask all the time and must not wait: without the session bus,
 /// so not for GNOME and KDE, which have no privacy screen.
-pub fn locked_here() -> bool {
+pub fn says_locked() -> Option<bool> {
     if hyprland::is_here() {
-        hyprland::locked() == Some(true)
+        hyprland::locked()
     } else {
         // Sway doesn't say. swaylock leaves the process that started it once the screen is locked.
-        locker_runs("swaylock") && !starting()
+        Some(locker_runs("swaylock") && !starting())
     }
 }
+
+fn locked_here() -> bool {
+    says_locked() == Some(true)
+}
+
+/// For the privacy screen. On Sway, a swaylock that somebody else started may not have drawn anything yet.
+pub fn lock_screen() -> LockScreen {
+    if !hyprland::is_here() {
+        return LockScreen::Unknown;
+    }
+    match hyprland::lock_drawn() {
+        Some(true) => LockScreen::FadingUntil(Instant::now() + FADE),
+        Some(false) => LockScreen::NotYet,
+        None => LockScreen::Unknown,
+    }
+}
+
+/// hyprlock can start with a picture of the desktop. Its default fade took up to 1.3 s on a busy desktop.
+const FADE: Duration = Duration::from_millis(1500);
 
 /// `swaylock -f` runs until the screen is locked; what stays after that is its child.
 fn starting() -> bool {
