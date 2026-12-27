@@ -120,6 +120,8 @@ final class HostStatus: @unchecked Sendable {
     private var notifyScheduled = false
     /// Called on the main queue (coalesced) after any change.
     var onChange: (() -> Void)?
+    /// Posted with `onChange`: for what else shows the status (the computer list's bottom line).
+    static let changed = Notification.Name("GlideHostStatusChanged")
     /// Live file-transfer progress of each session: the active one, and those that are only for files (set by
     /// Session; under `lock`: written on session queues, read on the main queue).
     private var fileProgressSources: [Int: () -> [FileTransferEngine.Progress]] = [:]
@@ -151,6 +153,7 @@ final class HostStatus: @unchecked Sendable {
             DispatchQueue.main.async {
                 self.lock.lock(); self.notifyScheduled = false; self.lock.unlock()
                 self.onChange?()
+                NotificationCenter.default.post(name: Self.changed, object: nil)
             }
         }
     }

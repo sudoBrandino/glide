@@ -825,6 +825,12 @@ final class Server: @unchecked Sendable {
         }
     }
 
+    /// What to show for a listener that failed. Nothing for the first 3 s of "address in use": that is
+    /// an older Glide still quitting (an update, the login item taking over), and the next try works.
+    static func listenProblem(_ e: NWError, on place: String, failures: Int) -> String? {
+        e == .posix(.EADDRINUSE) && failures < 3 ? nil : "Can't listen on \(place): \(e)"
+    }
+
     private func startListening() {
         let params = SecureChannel.tcpParameters()
         let bindOnly = settings.tailscaleBindOnly
@@ -887,7 +893,8 @@ final class Server: @unchecked Sendable {
             case .failed(let e):
                 guard forget() else { log("server: an old listener (\(bindDesc)) failed after it was replaced: \(e)"); return }
                 log("server: listener failed: \(e)")
-                HostStatus.shared.update { $0.serverError = "Can't listen on \(bindDesc): \(e)"; $0.listenPort = nil }
+                let problem = Self.listenProblem(e, on: bindDesc, failures: bindOnly ? .max : self.listenFailures)
+                HostStatus.shared.update { $0.serverError = problem; $0.listenPort = nil }
                 // Port in use: another host (or app) has it, often an older Glide still quitting
                 // during an update. Glide.app also runs the computer list and viewer sessions, so
                 // it doesn't exit: it keeps trying while hosting is on. A tailscale-only
