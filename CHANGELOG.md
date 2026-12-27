@@ -274,6 +274,8 @@ there.
 - **Allow…** for Screen Recording could take Glide off the list that it opened, so there was nothing to switch on. Glide
   stays in it now.
 - Right after an update, a Mac can be reached again within a second or two. It took about ten.
+- Right after an update, the window with your computers could say "Can't listen on port 7420" for up to half a minute, although
+  Glide was ready again after a second. Glide now says so only if the port stays taken, and the line goes as soon as it is free.
 - A folder that arrived only in part is called "(incomplete)" also when Glide is quit, restarted, updated or stopped at logout
   in the middle of a transfer.
 - Uninstalling with `--purge` said that it removed the two permissions, but macOS kept them. They are removed now, or the
