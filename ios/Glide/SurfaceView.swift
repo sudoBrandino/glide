@@ -191,7 +191,7 @@ final class SurfaceView: UIView {
     override var canBecomeFirstResponder: Bool { true }
 
     func takeKeys() {
-        guard !typing.isFirstResponder, !isFirstResponder, !model.showsHelp else { return }
+        guard !typing.isFirstResponder, !isFirstResponder, !model.showsHelp, model.state.asks == nil else { return }
         becomeFirstResponder()
     }
 

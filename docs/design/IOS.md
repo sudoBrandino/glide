@@ -11,7 +11,7 @@ only: an iPhone or iPad can't be controlled.
 - Most of the code is tested on Linux. A simulator run checks the rest.
 
 Not in the first version: files, pictures on the clipboard, several displays at once, a meeting point, Glide
-Cloud, game controllers, power commands and the privacy screen, touch and the pen as such on the other
+Cloud, game controllers, waking a computer, touch and the pen as such on the other
 computer (both arrive as a mouse), and the microphone. The app doesn't announce any of it, so a host sends nothing about it.
 
 ## Parts
@@ -170,6 +170,18 @@ wrong, and "ß" or "字" can't be typed. Then the app says so and offers Paste; 
 - A Mac or Linux computer that is locked can be unlocked from here (§3.7). A line at the top says so, with a button
   for the keyboard. A Windows lock screen takes no input from away, so nothing invites a password there.
 - Several displays are a list in the bar, in the order in which they stand on the desk.
+
+## Power and the privacy screen
+
+*More* has what the other computer offers (§12): *Hide the screen*, and *Power* with lock, sleep, sign out, restart and
+shut down. The words and rules are the Mac app's (`HostPower`). `SessionLink` keeps the question that is to be asked, and the
+session shows it as an alert as soon as no sheet or menu is open.
+
+- An iPhone or iPad can't wake a computer: Apple has to allow an app to send to a whole network. So sleep always asks first.
+- After sleep, sign out and shut down nothing is tried again by itself. A page says why, with *Try again*. After a restart
+  the app waits for up to 10 minutes.
+- "NOT locked" comes from the other computer, not from a tap here. *Lock It Now* can be chosen after a second, and the
+  question goes away when that computer shows its lock screen.
 
 ## Keyboard shortcuts on the iPad
 

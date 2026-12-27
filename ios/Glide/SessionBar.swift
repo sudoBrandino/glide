@@ -240,11 +240,42 @@ private struct MoreMenu: View {
         if UIDevice.current.userInterfaceIdiom == .pad, state.caps.contains(.relative) {
             picture.append(entry("Capture the pointer", "cursorarrow.motionlines") { model.isCaptured = true })
         }
+        // Not only where input reaches: a computer that is locked can be restarted, too.
+        var power: [UIMenuElement] = []
+        if let hidden = state.power?.hidden {
+            power.append(entry((hidden ? "Show the screen" : "Hide the screen") + (state.asksToHide ? "…" : ""), hidden ? "eye" : "eye.slash") { model.link.chooseHiding() })
+        }
+        if let all = state.power?.actions, !all.isEmpty {
+            power.append(UIMenu(title: "Power", image: UIImage(systemName: "power"), children: all.map { a in
+                let e = entry(a.action.title + (a.asks ? "…" : ""), a.action.symbol) { model.link.choosePower(a.action) }
+                if a.action.canLoseWork { e.attributes = .destructive }
+                return e
+            }))
+        }
         let connection = UIMenu(title: "Connection", image: UIImage(systemName: "gauge.with.dots.needle.33percent"), children: [
             entry("Show the numbers", isOn: model.showsStats) { model.showsStats.toggle() },
             entry("Refresh the picture") { model.link.refreshPicture() },
         ])
-        return [section(text), section(picture), section([entry("Gestures", "hand.tap") { model.showsHelp = true }, connection])].filter { !$0.children.isEmpty }
+        return [section(text), section(picture), section(power), section([entry("Gestures", "hand.tap") { model.showsHelp = true }, connection])].filter { !$0.children.isEmpty }
+    }
+}
+
+private extension PowerAction {
+    var symbol: String {
+        switch self {
+        case .lock: return "lock"
+        case .sleep: return "moon"
+        case .signOut: return "rectangle.portrait.and.arrow.right"
+        case .restart: return "arrow.clockwise"
+        case .shutDown: return "power"
+        }
+    }
+
+    var canLoseWork: Bool {
+        switch self {
+        case .lock, .sleep: return false
+        case .signOut, .restart, .shutDown: return true
+        }
     }
 }
 

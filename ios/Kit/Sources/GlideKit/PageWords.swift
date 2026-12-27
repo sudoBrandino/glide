@@ -28,6 +28,9 @@ extension DeviceWords {
         case .mute: return PageWords(title: "\(s.name) doesn’t answer", detail: "It is on, but Glide there says nothing. It may need a restart." + goesOn, action: again, hasHelp: true)
         case .closed: return PageWords(title: "The connection to \(s.name) broke", detail: goesOn.trimmingCharacters(in: .whitespaces), action: again, hasHelp: true)
         case .offline: return PageWords(title: "This \(device) is offline", detail: "Glide goes on as soon as it has a network.", action: again)
+        case let .ended(e):
+            guard s.phase != .stopped else { return PageWords(title: SessionCardText.stopped(s.name, wasStreaming: true), detail: e.line(s.name, wakes: false), action: again) }
+            return PageWords(title: "\(s.name) is restarting", detail: "Waiting for it to come back. This can take a few minutes.", action: again)
         case .keptOut: return PageWords(title: "iOS keeps Glide out of your network", detail: "Allow it under Local Network in Glide’s settings.", action: .allowInSettings)
         case .otherKey:
             return PageWords(title: "\(s.name) has another key", detail: "This may be a different computer. If you installed Glide there again, pair it again.", action: .pairAgain, hasHelp: true)
