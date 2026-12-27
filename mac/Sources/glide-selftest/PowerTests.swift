@@ -309,7 +309,7 @@ private func privacyMachineTests() {
     check(!r.c.black && r.told == ["02"] && r.c.asked == 1, "privacy screen: broken: locked")
 
     r = Rig(); r.on(); r.c.isLocked = true; r.ticks(1, 1.7)
-    check(!r.c.black && r.told == ["05"] && r.c.asked == 0, "privacy screen: a locked Mac needs none")
+    check(!r.c.black && r.told == ["05"] && r.c.asked == 1, "privacy screen: a locked Mac needs none, and is locked by Glide as well")
     r.told = []; r.m.turnOn(viewer: a, now: 1)
     check(!r.c.black && r.told == ["05"], "privacy screen: nor does it start on one")
 
@@ -367,6 +367,32 @@ private func privacyMachineTests() {
     check(r.c.black, "privacy screen: a late lock: waits for its screen")
     r.m.tick(now: 6)
     check(!r.c.black && r.told == ["05"], "privacy screen: the way out takes no longer because of that, and it says that the Mac is locked")
+
+    // A screen saver that a click ends covers the displays, but it isn't a lock.
+    for (what, reason, end) in ends where what != "locked by the viewer" {
+        r = Rig(); r.on(); r.ticks(1, 1.9)
+        check(r.c.black && r.told.isEmpty && r.c.asked == 0, "privacy screen: a screen saver changes nothing")
+        end(r); r.ticks(2, 2.4)
+        check(r.c.black && r.c.isLocked && r.c.tries == [0], "privacy screen: beneath a screen saver it locks first: \(what)")
+        r.ticks(2.5, 2.6)
+        check(!r.c.black && r.told == ["0\(reason)"] && r.over, "privacy screen: and then goes: \(what)")
+
+        r = Rig(); r.on(); r.c.locks = false; end(r); r.ticks(1, 5.9)
+        check(r.c.black && r.c.tries == [0, 1, 2, 3], "privacy screen: a screen saver that stays one is no lock: \(what)")
+        r.ticks(6, 7)
+        check(!r.c.black && r.told == ["04"], "privacy screen: but the way out takes no longer: \(what)")
+    }
+    r = Rig(); r.on(); r.m.ended(session: 1, now: 1); r.ticks(1, 10.9)
+    check(r.c.black && r.c.asked == 0, "privacy screen: the viewer is gone while a screen saver runs")
+    r.ticks(11, 11.7)
+    check(!r.c.black && r.c.isLocked && r.c.asked == 1, "privacy screen: that locks, too")
+    r = Rig(); r.on(); r.ticks(1, 5); r.c.isLocked = true; r.ticks(5.1, 5.5)
+    check(r.c.black && r.c.asked == 1, "privacy screen: the password is due while a screen saver runs")
+    r.ticks(5.6, 5.7)
+    check(!r.c.black && r.told == ["05"], "privacy screen: then the lock takes over")
+    // The clock is set back while it locks: the lock doesn't look like one any more.
+    r = Rig(); r.on(); r.c.lockShows = false; r.m.finish(now: 1); r.ticks(1, 1.3); r.c.locks = false; r.c.isLocked = false; r.ticks(1.4, 6)
+    check(!r.c.black && r.m.isOff, "privacy screen: a clock that is set back doesn't hold the black up")
     privacyGuardTests()
     mainWorkTests()
 

@@ -10,19 +10,33 @@ enum ScreenLock {
     /// For the viewer (PROTOCOL.md §3.7). nil: it can't be told.
     static var shows: HostScreenState? { shows(session) }
 
-    private static var session: [String: Any]? { CGSessionCopyCurrentDictionary() as? [String: Any] }
+    static var session: [String: Any]? { CGSessionCopyCurrentDictionary() as? [String: Any] }
 
     /// `session`: what macOS says about this user's session. Without an answer it counts as locked, as
     /// for files on the other hosts: only they ask. The lock key isn't documented; macOS leaves it out
     /// while unlocked.
     ///
-    /// Two public reports (openai/codex issue 58545, hejingzhouai/geminidock pull request 19; macOS 27)
-    /// say that macOS sets it as soon as a screen saver starts, not only after the delay from the
-    /// settings, and even if no password is asked for. Then a Mac counts as locked too early rather
-    /// than too late. Not documented, and not tried by us.
+    /// macOS sets it as soon as a screen saver starts, not only after the delay from the settings (seen on
+    /// macOS 27.3). So a Mac counts as locked too early rather than too late. `needsPassword` is exact.
     static func isLocked(_ session: [String: Any]?) -> Bool {
         guard let session else { return true }
         return session["CGSSessionScreenIsLocked"] as? Bool == true || session[kCGSessionOnConsoleKey as String] as? Bool == false
+    }
+
+    /// Locked, and nobody gets in without signing in. A screen saver alone isn't that until the delay from the
+    /// settings is over: a click opens the desktop.
+    ///
+    /// The time isn't documented either. On macOS 27.3 it is when the password is due: with a delay of 5 minutes, 300
+    /// seconds after a screen saver started, and at once after Lock Screen. Without it, locked is all that is known.
+    /// A clock that is set back meanwhile makes a lock look like a screen saver: `PrivacyMachine.lockLimit` still holds.
+    static func needsPassword(_ session: [String: Any]?, now: TimeInterval) -> Bool {
+        guard isLocked(session) else { return false }
+        guard session?[kCGSessionOnConsoleKey as String] as? Bool != false, let due = passwordDue(session) else { return true }
+        return due <= now + 1  // whole seconds
+    }
+
+    static func passwordDue(_ session: [String: Any]?) -> TimeInterval? {
+        (session?["CGSSessionScreenLockedTime"] as? NSNumber)?.doubleValue
     }
 
     /// The lock screen is there, on every display. It may still fade in.

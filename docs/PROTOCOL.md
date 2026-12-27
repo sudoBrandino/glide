@@ -3768,10 +3768,10 @@ unlocked.
 - **Nothing in the session holds the way out up.** The host doesn't wait for the network there: a viewer that stops
   reading changes nothing.
 - **Taking it back locks the computer first.** The host locks, waits until it is locked, and only then takes the
-  black away. A Mac is locked up to a second before its lock screen is there: whatever ended it, the black stays until
-  the lock screen covers the displays, or for 2 seconds if the host can't tell.
-  It tries again after 1.5 and after 3 seconds, in another way if there is one. If the computer isn't
+  black away. It tries again after 1.5 and after 3 seconds, in another way if there is one. If the computer isn't
   locked after 5 seconds, the host takes the black away all the same, because the way out always works (`reason` 4).
+  A Mac is locked up to a second before its lock screen is there: whatever ended it, the black stays until the lock
+  screen covers the displays, or for 2 seconds if the host can't tell.
 - **It is over when the black is really gone.** Only then does the host send `PrivacyState {0, …}`.
 - **The end of the session does the same,** whatever ended it. The host first keeps the screen black for 10 seconds.
   If the same viewer is back by then, the new session has the privacy screen, and `PrivacyState {1, 0}` follows the
@@ -3780,6 +3780,7 @@ unlocked.
 - **`PrivacySwitch {0}` shows the desktop** without locking.
 - **A locked computer has no privacy screen:** the lock protects the desktop, and whoever signs in at the computer
   must not find a black screen. The host ends it when the computer gets locked, and doesn't start it while it is.
+  A screen saver that still ends without a password is no lock: the privacy screen goes on beneath it.
 - **Glide quitting on the host** locks it, then shows the screen. A Mac that goes to sleep does the same first.
   **If Glide crashes,** the system takes the black away at once, because it belongs to the process. A second process
   that only waits for this then locks the computer. The desktop can be seen for a moment.

@@ -234,12 +234,32 @@ enum LockNow {
         return shortcut() || system() ? nil : "macOS didn't lock the screen"
     }
 
+    private static let mark = NSLock()
+    nonisolated(unsafe) private static var taken: TimeInterval?
+
+    /// Nobody gets in without signing in. Also when Glide locked it while a screen saver ran: then macOS asks for the
+    /// password, but goes on to say that it is due later (`ScreenLock.needsPassword`; seen on macOS 27.3).
+    static var isLocked: Bool { isLocked(ScreenLock.session, now: Date().timeIntervalSince1970) }
+
+    static func isLocked(_ session: [String: Any]?, now: TimeInterval) -> Bool {
+        if ScreenLock.needsPassword(session, now: now) { return true }
+        guard ScreenLock.isLocked(session), let due = ScreenLock.passwordDue(session) else { return false }
+        return mark.withLock { taken == due }
+    }
+
+    /// macOS took the lock. That time tells this lock from the next screen saver, which has another one.
+    static func tookLock(_ session: [String: Any]?) {
+        mark.withLock { taken = ScreenLock.passwordDue(session) }
+    }
+
     /// What the Apple menu's Lock Screen does; there is no public call for it.
     private static func system() -> Bool {
         typealias Lock = @convention(c) () -> Int32
         guard let login = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY),
               let f = dlsym(login, "SACLockScreenImmediate") else { return false }
-        return unsafeBitCast(f, to: Lock.self)() == 0
+        guard unsafeBitCast(f, to: Lock.self)() == 0 else { return false }
+        tookLock(ScreenLock.session)
+        return true
     }
 
     /// Its shortcut, Control-Command-Q.

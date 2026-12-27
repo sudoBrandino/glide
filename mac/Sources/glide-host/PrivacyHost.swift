@@ -105,7 +105,7 @@ final class PrivacyHost {
         let end = PrivacyGuard.listen { (try? FileHandle.standardInput.read(upToCount: 1))?.first }
         if end != .over {
             // Locked first, then the black goes: also when it is this process that takes it away.
-            PrivacyGuard.lock(isLocked: { ScreenLock.isLocked }, shows: end == .hangs ? { ScreenLock.isDrawn } : nil) { _ = LockNow.lock(again: $0) }
+            PrivacyGuard.lock(isLocked: { LockNow.isLocked }, shows: end == .hangs ? { ScreenLock.isDrawn } : nil) { _ = LockNow.lock(again: $0) }
             // An orphan has another parent, so this is still the host.
             if end == .hangs, getppid() == host { kill(host, SIGKILL) }
         }
@@ -218,7 +218,7 @@ private final class MacCurtain: PrivacyCurtain {
             if let why = LockNow.lock(again: again) { log("privacy screen: this Mac couldn't be locked: \(why)") }
         }
     }
-    var isLocked: Bool { ScreenLock.isLocked }
+    var isLocked: Bool { LockNow.isLocked }
     var lockShows: Bool { ScreenLock.isDrawn }
 
     /// False also if the main thread is busy for too long; what it does then later is undone by `uncover`.
