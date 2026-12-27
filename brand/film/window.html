@@ -1,0 +1,8 @@
+<!doctype html><style>html,body{margin:0;background:transparent;overflow:hidden}img{position:absolute;display:block}div{position:absolute;overflow:hidden}</style><body><script>
+// Frames one of Glide's real pictures: ?src&w&pad&r a window, ?phone the phone's screen, ?code the box with the six digits.
+const q=new URLSearchParams(location.search),w=+q.get('w'),h=+q.get('h'),pad=+q.get('pad'),r=+q.get('r'),src=q.get('src');
+document.body.innerHTML=q.get('phone')?`<div style="inset:0;background:#000;border-radius:${w*.131}px"><div style="inset:${w*.019}px;border-radius:${w*.115}px"><img src="${src}" style="width:100%;height:100%;object-fit:cover"></div></div>`
+// The box is cut out of the window as it is: 1210 x 252 of its pixels from (85, 444), here 800 wide.
+:q.get('code')?`<div style="left:60px;top:60px;width:800px;height:167px;border-radius:26px;box-shadow:0 14px 44px #0a142a52"></div><div style="left:60px;top:60px;width:800px;height:167px;border-radius:26px"><img src="${src}" style="width:${1380*800/1210}px;left:${-85*800/1210}px;top:${-444*800/1210}px"></div>`
+:`<img src="${src}" style="left:${pad}px;top:${pad}px;width:${w}px;border-radius:${r}px;box-shadow:0 ${r*2}px ${r*5}px #0a142a4d,0 0 0 1px #0a142a26">`;
+</script>

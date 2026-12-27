@@ -1,0 +1,61 @@
+<!doctype html><meta charset=utf-8><style>
+@font-face{font-family:Inter;font-weight:400;src:url(FONTS/Inter-400.ttf)}@font-face{font-family:Inter;font-weight:500;src:url(FONTS/Inter-500.ttf)}@font-face{font-family:Inter;font-weight:600;src:url(FONTS/Inter-600.ttf)}
+@font-face{font-family:JB;src:url(FONTS/JetBrainsMono-400.ttf)}@font-face{font-family:PJ;font-weight:600;src:url(FONTS/PlusJakartaSans-600.ttf)}
+*{box-sizing:border-box;margin:0}html,body{background:transparent;width:1280px;height:720px;overflow:hidden}body{font:14px/1.4 Inter;position:relative;-webkit-font-smoothing:antialiased}
+.w{position:absolute;overflow:hidden;border-radius:10px;box-shadow:0 14px 40px #0a142a40,0 0 0 1px #0a142a1f}
+.t{height:34px;display:flex;align-items:center;font-size:12.5px;font-weight:500;color:#6b7280}
+.dots{display:flex;gap:7px;padding:0 14px}.dots i{width:10px;height:10px;border-radius:5px;background:#cfd2d8}
+h2{font:600 22px PJ;letter-spacing:-.02em}
+</style><body><script>
+const part=new URLSearchParams(location.search).get('p');const out=h=>document.body.innerHTML=h;
+let seed=7;const R=()=>(seed=(seed*16807)%2147483647)/2147483647;
+function ridge(w,y,amp,step,rough){let p=[],n=[];for(let o=0;o<6;o++)n.push([R()*9,amp/Math.pow(rough,o),Math.pow(2,o)*1.3]);
+ for(let x=0;x<=w;x+=step){let h=y;for(const[a,b,c]of n)h+=Math.sin(a+x/w*c*6.28)*b*.6+Math.abs(Math.sin(a*2+x/w*c*4))*-b*.5;p.push(x+','+h.toFixed(1))}return p.join(' ')}
+const poly=(y,a,c,r=1.9)=>`<polygon points="0,720 ${ridge(1282,y,a,4,r)} 1282,720" fill="${c}"/>`;
+const svg=(s,w=1280,h=720,st='position:absolute;left:0;top:0')=>`<svg width=${w} height=${h} style="${st}">${s}</svg>`;
+const P={
+// ---------- Studio: a garden ----------
+'studio-bg':()=>svg(`<defs><linearGradient id=s x1=0 y1=0 x2=0 y2=1><stop offset=0 stop-color="#e9c9a6"/><stop offset=.6 stop-color="#f3dcc0"/></linearGradient></defs><rect width=1280 height=720 fill="url(#s)"/>${poly(400,60,'#dba888')}${poly(470,60,'#c4826c')}${poly(550,55,'#97595a')}${poly(630,45,'#5c3b48')}`)+
+ `<div style="position:absolute;inset:0 0 auto;height:26px;display:flex;gap:20px;align-items:center;padding:0 16px;font-size:12.5px;font-weight:500;color:#3b2a2a;background:#fff5"><b style="font-weight:600">Garden</b><span>Bed</span><span>Season</span><span>View</span><span style="margin-left:auto">9:41</span></div>`,
+'studio-plan':()=>`<div class=w style="left:40px;top:40px;width:790px;height:590px;background:#fbfaf6;color:#26302a;display:flex"><div style="width:172px;background:#f0eee6"><div class=t><div class=dots><i></i><i></i><i></i></div></div><div style="padding:14px 12px;font-size:14px">${['Plan','Beds','Seeds','Harvest','Weather'].map((t,i)=>`<div style="padding:7px 11px;border-radius:7px;${i?'':'background:#4c7a53;color:#fff;font-weight:600'}">${t}</div>`).join('')}</div></div>
+ <div style="padding:22px 24px"><h2>Spring</h2><div style="color:#7b8278;margin-bottom:14px">6 beds, 21 plants</div>${svg(`<rect width=570 height=474 rx=8 fill="#e3e9d5"/><path d="M0 246 C140 226 250 296 570 258 V296 C260 334 150 264 0 286Z" fill="#d3c09f"/>${[[22,22,238,84,'#7fa05b','Beans'],[22,124,238,84,'#a8b84f','Lettuce'],[298,22,110,186,'#c8553d','Tomatoes'],[434,22,114,186,'#e2a33b','Squash'],[22,314,170,138,'#5d8a6b','Kale'],[218,340,330,112,'#8a6ea8','Lavender']].map(([x,y,w,h,c,n])=>{let s=`<rect x=${x} y=${y} width=${w} height=${h} rx=6 fill="#6b4f3a"/>`;const co=Math.max(1,Math.round(w/38)),ro=Math.max(1,Math.round(h/40));for(let i=0;i<co;i++)for(let j=0;j<ro;j++){const cx=x+(i+.5)*w/co,cy=y+(j+.5)*h/ro,r=11+R()*4;s+=`<circle cx=${cx} cy=${cy} r=${r} fill="${c}"/><circle cx=${cx-3} cy=${cy-3} r=${r*.45} fill="#fff" opacity=.22 />`}return s+`<rect x=${x+6} y=${y+h-26} width=${n.length*7.8+15} height=20 rx=4 fill="#fbfaf6"/><text x=${x+13} y=${y+h-12} font-size=13 font-weight=600 fill="#26302a">${n}</text>`}).join('')}<circle cx=514 cy=282 r=32 fill="#4e6b45"/><circle cx=503 cy=273 r=19 fill="#5f8053"/>`,570,474,'')}</div></div>`,
+'studio-note':()=>`<div class=w style="left:0;top:0;margin:40px;width:370px;height:400px;background:#fff;color:#1d2430"><div class=t><div class=dots><i></i><i></i><i></i></div></div><div style="padding:12px 26px"><h2 style="margin-bottom:12px">Before the frost ends</h2><div style="font-size:16px;line-height:1.55;color:#3a4252">Start the tomatoes inside in the first week of March. The south window has room for two trays.<br><br>Order seeds: beans, kale, two kinds of squash.<br><br>Lavender stays where it is.</div></div></div>`,
+// ---------- Workshop: a boat ----------
+'workshop-bg':()=>svg(`<rect width=1280 height=720 fill="#c9d6f2"/><path d="M0 300 C300 180 620 420 1280 210 V720 H0Z" fill="#a9bdea"/><path d="M0 470 C380 330 700 600 1280 380 V720 H0Z" fill="#7f9ce0"/><path d="M0 640 C420 520 800 720 1280 560 V720 H0Z" fill="#5a7bd0"/>`)+
+ `<div style="position:absolute;inset:auto 0 0;height:40px;background:#f4f6fbe6;display:flex;gap:16px;justify-content:center;align-items:center">${['#2450e0','#e2a33b','#c8553d','#5d8a6b','#59677e'].map(c=>`<b style="width:22px;height:22px;border-radius:6px;background:${c}"></b>`).join('')}<span style="position:absolute;right:18px;font-size:12.5px;font-weight:500;color:#2a3550">9:41</span></div>`,
+'workshop-plan':()=>{const st=[...Array(11)].map((_,i)=>120+i*62);const top=x=>{const u=(x-120)/620;return 196+34*4*(u-.55)*(u-.55)*1.1};const keel=x=>{const u=(x-120)/620;return top(x)+4+128*Math.pow(1-Math.exp(-u*7),.8)*(1-.30*Math.pow(Math.max(0,u-.45)/.55,1.8))};const half=x=>{const u=(x-120)/620;return 78*Math.pow(Math.sin(Math.min(1,u*.80+.012)*Math.PI*.78),.72)};
+ const path=(f,s=1)=>'M'+[...Array(125)].map((_,i)=>{const x=120+i*5;return x+' '+f(x).toFixed(2)}).join(' L');const cy=462;
+ const lines=[.25,.5,.75].map(k=>`<path d="${path(x=>top(x)+(keel(x)-top(x))*k)}" fill=none stroke="#2450e0" stroke-width=1 opacity=.55 />`).join('')+[.33,.66].map(k=>`<path d="${path(x=>cy-half(x)*k)}" fill=none stroke="#2450e0" stroke-width=1 opacity=.55 /><path d="${path(x=>cy+half(x)*k)}" fill=none stroke="#2450e0" stroke-width=1 opacity=.55 />`).join('');
+ return `<div class=w style="left:60px;top:44px;width:900px;height:600px;background:#fff;color:#0b101b"><div class=t style="padding:0 16px;border-bottom:1px solid #e7ebf3">Dinghy, 3.6 m<span style="margin-left:auto;letter-spacing:16px;color:#8a94a8;margin-right:-10px">–□×</span></div>${svg(`<g stroke="#e9edf6">${[...Array(23)].map((_,i)=>`<path d="M${i*40+20} 0V566M0 ${i*40+14}H900"/>`).join('')}</g><path d="${path(top)} L740 ${keel(740)} ${path(keel).slice(1).split(' L').reverse().map(p=>'L'+p).join(' ')}Z" fill="#eef2fd"/><path d="${path(x=>cy-half(x))} ${path(x=>cy+half(x)).slice(1).split(' L').reverse().map(p=>'L'+p).join(' ')}Z" fill="#eef2fd"/>${lines}${st.map((x,i)=>`<path d="M${x} ${top(x)-10}V${keel(x)+10}M${x} ${cy-half(x)-10}V${cy+half(x)+10}" stroke="#9aa5b8" stroke-width=1 stroke-dasharray="4 4"/><text x=${x} y=${368} font-size=12 text-anchor=middle fill="#59677e">${i}</text>`).join('')}<path d="${path(top)} L740 ${keel(740)}" fill=none stroke="#0b101b" stroke-width=2.4 /><path d="${path(keel)}" fill=none stroke="#0b101b" stroke-width=2.4 /><path d="${path(x=>cy-half(x))} L740 ${cy+half(740)} " fill=none stroke="#0b101b" stroke-width=2.4 /><path d="${path(x=>cy+half(x))}" fill=none stroke="#0b101b" stroke-width=2.4 /><path d="M120 ${cy-half(120)}V${cy+half(120)}" stroke="#0b101b" stroke-width=2.4 /><path d="M120 92H740M120 84v16M740 84v16" stroke="#2450e0" stroke-width=1.4 /><rect x=392 y=80 width=76 height=24 fill="#fff"/><text x=430 y=97 font-size=15 font-weight=600 text-anchor=middle fill="#2450e0">3600</text><path d="M800 ${cy-78}V${cy+78}M792 ${cy-78}h16M792 ${cy+78}h16" stroke="#2450e0" stroke-width=1.4 /><text x=816 y=${cy+5} font-size=15 font-weight=600 fill="#2450e0">1480</text><text x=40 y=44 font-family=PJ font-weight=600 font-size=20 fill="#0b101b">Lines</text>`,900,566,'')}</div>`},
+'workshop-parts':()=>`<div class=w style="left:0;top:0;margin:40px;width:330px;height:372px;background:#fff;color:#0b101b"><div class=t style="padding:0 16px;border-bottom:1px solid #e7ebf3">Parts<span style="margin-left:auto;letter-spacing:16px;color:#8a94a8;margin-right:-10px">–□×</span></div><div style="padding:8px 18px;font-size:15px">${[['Keel, larch','1'],['Ribs, oak','11'],['Planks, 9 mm','14'],['Thwarts','3'],['Copper nails','620'],['Oars','2'],['Rudder','1']].map(r=>`<div style="display:flex;justify-content:space-between;padding:10px 2px;border-bottom:1px solid #eef1f7"><span>${r[0]}</span><b style="font-weight:600">${r[1]}</b></div>`).join('')}</div></div>`,
+// ---------- Attic: tiles ----------
+'attic':()=>{const K=(c,t)=>`<span style="color:${c}">${t}</span>`,g='#a9c79a',o='#e0ac74',b='#93bccf',d='#75806f',p='#df968a';return svg(`<rect width=1280 height=720 fill="#33463e"/>${poly(300,120,'#3d5347')}${poly(470,120,'#2c3d35')}`)+`<style>.k{position:absolute;background:#1a1f1cf5;border:2px solid #3b4640;border-radius:6px;padding:16px 20px;white-space:pre;font:15.5px/1.62 JB;color:#d3cfc2;overflow:hidden}</style><div style="position:absolute;inset:0 0 auto;height:28px;background:#151917;color:#d3cfc2;display:flex;align-items:center;padding:0 16px;gap:16px;font:13px JB"><b style="color:${g}">1</b><span>2</span><span>3</span><span style="margin-left:auto">9:41</span></div>
+<div class=k style="left:12px;top:40px;width:760px;height:668px;border-color:${g}">${K(d,'/// Opens the valve when the soil is dry')}
+${K(d,'/// and no rain is due.')}
+${K(p,'pub async fn')} ${K(b,'water')}(bed: &amp;Bed, sky: &amp;Forecast) -> Liters {
+    ${K(p,'let')} dry = bed.${K(b,'moisture')}() &lt; bed.plant.thirst;
+    ${K(p,'if')} !dry || sky.${K(b,'rain_within')}(${K(o,'6')}.${K(b,'hours')}()) {
+        ${K(p,'return')} Liters::ZERO;
+    }
+    ${K(p,'let')} need = bed.area * bed.plant.${K(b,'per_day')}();
+    bed.valve.${K(b,'open_for')}(need.${K(b,'seconds')}()).${K(p,'await')};
+    log::info!(${K(g,'"{}: {need} given"')}, bed.name);
+    need
+}
+
+#[test]
+${K(p,'fn')} ${K(b,'rain_saves_water')}() {
+    ${K(p,'let')} bed = Bed::${K(b,'dry')}(${K(g,'"By the fence"')});
+    ${K(p,'let')} sky = Forecast::${K(b,'rain_in')}(${K(o,'2')}.${K(b,'hours')}());
+    assert_eq!(${K(b,'run')}(${K(b,'water')}(&amp;bed, &amp;sky)), Liters::ZERO);
+}</div><div class=k style="left:784px;top:40px;width:484px;height:328px">${K(g,'~/garden')} ${K(b,'main')}
+$ cargo test
+
+running 5 tests
+test rain_saves_water ... ${K(g,'ok')}
+test dry_bed_gets_water ... ${K(g,'ok')}
+test valve_closes ... ${K(g,'ok')}
+test no_sensor ... ${K(g,'ok')}
+test winter ... ${K(g,'ok')}</div><div class=k style="left:784px;top:380px;width:484px;height:328px">${[62,31,18,44,9,27,71,12].map((v,i)=>`${K(b,'cpu'+i)} ${K(v>60?p:v>40?o:g,'━'.repeat(Math.round(v/3.4)))}${K('#3b4640','━'.repeat(30-Math.round(v/3.4)))} ${String(v).padStart(3)}%`).join('\n')}</div>`},
+'pointer':()=>svg(`<path d="M12 8 L12 33.5 L18 27.8 L21.7 36.4 L26 34.6 L22.4 26.2 L30.4 25.6Z" fill="#0b101b" stroke="#fff" stroke-width=2.2 stroke-linejoin=round />`),
+};out(P[part]())</script>
