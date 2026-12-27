@@ -181,7 +181,10 @@ jobs:
       contents: read
     name: Mac (Glide.app, DMG, pkg)
     needs: [check, windows-build]
-    runs-on: macos-latest
+    # First attempt uses Apple silicon (macos-latest); if GitHub cancels it waiting for a runner,
+    # a retry builds the same universal binary (arm64 + x86_64 via lipo) on Intel, where runners
+    # are much easier to acquire (same pattern as ci.yml).
+    runs-on: ${{ github.run_attempt > 1 && 'macos-26-intel' || 'macos-latest' }}
     # Three submissions to Apple, one after another, on top of the build.
     timeout-minutes: 150
     outputs: &mac-outputs
@@ -409,7 +412,9 @@ jobs:
     permissions: *mac-permissions
     name: Mac dry run (unsigned)
     needs: check
-    runs-on: macos-latest
+    # Pull request and manual dry runs use Intel so they don't compete for scarce arm64 runners
+    # (builds the same universal arm64 + x86_64 app).
+    runs-on: macos-26-intel
     timeout-minutes: 90
     outputs: *mac-outputs
     env: *signing-env
