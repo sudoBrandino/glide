@@ -5,8 +5,8 @@ import GlideCore
 /// Restart, Cmd-Q / logout / shutdown (`applicationShouldTerminate`), SIGTERM / SIGINT / SIGHUP /
 /// SIGQUIT (launchd, install.sh, the pkg and Homebrew stop the host with SIGTERM), the instance
 /// `quit` / `handoff` commands, relaunching, and finishing an install that moved this host:
-/// 0. if a viewer made the screens black (PrivacyHost.swift), lock this Mac, then show them (at most 6 s),
-///    and let go of every key and mouse button sessions hold (at most `inputReleaseTimeout`; from the
+/// 0. if a viewer made the screens black (PrivacyHost.swift), lock this Mac, then show them (at most 6 s), and
+///    leave that viewer 0.4 s to hear it. Let go of every key and mouse button sessions hold (at most `inputReleaseTimeout`; from the
 ///    calling thread, before the hop to the main thread, so a caller on an input queue can't wait
 ///    on itself), so nothing stays pressed on this Mac after the host is gone,
 /// 1. remove the control socket (a new copy can start right away), and take passwords that sessions
@@ -52,7 +52,7 @@ enum HostShutdown {
                 log("exit: releasing held input timed out after \(inputReleaseTimeout) s")
             }
         },
-        showScreens: { PrivacyHost.shared.finish() },
+        showScreens: { PrivacyHost.shared.quit() },
         endFiles: { endAllFiles() })
 
     /// Only for a process that controls other computers and never this one (main.swift).

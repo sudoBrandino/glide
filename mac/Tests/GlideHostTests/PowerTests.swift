@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import GlideCore
+import os
 import Testing
 @testable import glide_host
 
@@ -242,15 +243,30 @@ private func settled(_ isSo: () -> Bool) async {
         var notes: [SessionPower.Note] = []
         curtain.onMain = true
         let host = PrivacyHost(curtain: curtain, startGuard: { watcher })
-        host.finish()
-        #expect(!curtain.isLocked, "nothing was hidden")
+        #expect(!host.finish() && !curtain.isLocked, "nothing was hidden")
         let s = session(host, audit: { n in lock.withLock { notes.append(n) } })
         s.hide(true)
         #expect(await sent.has(.privacyState(on: true, reason: PrivacyReason.asked)))
-        host.finish()
+        #expect(host.finish())
         #expect(curtain.isLocked && curtain.lockedFirst && !curtain.isBlack)
         #expect(watcher.said == "g.")
         #expect(lock.withLock { notes } == [.hidden, .shown(reason: PrivacyReason.locked)])
+        #expect(!host.finish(), "it is over already")
+    }
+
+    /// The process ends right after this, and with it what macOS hasn't sent yet.
+    @Test @MainActor func theViewerHearsItBeforeGlideIsGone() async {
+        let host = privacyHost(), clock = ContinuousClock(), flush = Duration.seconds(SessionPower.flush)
+        // The quickest of some: a busy Mac may take its time.
+        #expect((0..<20).map { _ in clock.measure { host.quit() } }.min()! < flush / 2, "nothing was hidden: no wait")
+        let told = OSAllocatedUnfairLock<ContinuousClock.Instant?>(initialState: nil)
+        let s = session(host, audit: { n in if case .shown = n { told.withLock { $0 = clock.now } } })
+        s.hide(true)
+        #expect(await sent.has(.privacyState(on: true, reason: PrivacyReason.asked)))
+        host.quit()
+        let over = clock.now
+        #expect(sent.all.contains(HostMessage.privacyState(on: false, reason: PrivacyReason.locked).encoded))
+        #expect(told.withLock { $0 }.map { over - $0 >= flush } == true)
     }
 
     @Test func turnedOffInTheSettings() async {

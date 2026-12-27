@@ -10,9 +10,9 @@ import ScreenCaptureKit
 final class PrivacyHost {
     static let shared: PrivacyHost = {
         let host = PrivacyHost(curtain: MacCurtain(), startGuard: startGuard)
-        // macOS waits up to 30 seconds for this before it sleeps. `finish` takes far less, and nothing while no
+        // macOS waits up to 30 seconds for this before it sleeps. `quit` takes far less, and nothing while no
         // screen is black.
-        _ = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: nil) { _ in host.finish() }
+        _ = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: nil) { _ in host.quit() }
         return host
     }()
 
@@ -43,14 +43,22 @@ final class PrivacyHost {
         wait(for: \.isOver) { m, now in m.claim(viewer: viewer, able: able, now: now) }
     }
 
-    /// Glide quits, or the Mac goes to sleep: nobody finds an unlocked desktop. Bounded, like `claim`. Also waits
-    /// until the black is gone and everybody was told, since nothing may come after this. The main thread closes the
-    /// windows meanwhile, also if it is the one that waits here.
-    func finish() {
+    /// Glide quits, or the Mac goes to sleep: nobody finds an unlocked desktop. The viewer hears why its screen isn't
+    /// hidden any more: `send` only hands that to macOS, and the network goes with this process.
+    func quit() {
+        if finish() { _ = MainWork.shared.wait(for: DispatchSemaphore(value: 0), limit: SessionPower.flush) }
+    }
+
+    /// Bounded, like `claim`. Also waits until the black is gone and everybody was told. The main thread closes the
+    /// windows meanwhile, also if it is the one that waits here. False: no screen was hidden.
+    @discardableResult func finish() -> Bool {
+        let hidden = Locked(false)
         wait(for: \.isOff) { m, now in
+            hidden.value = !m.isOff
             m.finish(now: now)
             return m.isOff
         }
+        return hidden.value
     }
 
     private func wait(for state: KeyPath<PrivacyMachine, Bool>, _ done: @escaping (inout PrivacyMachine, TimeInterval) -> Bool) {
