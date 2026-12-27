@@ -467,6 +467,8 @@ it says so instead of showing an empty one. While they are off it says only that
   allowed: a set-up that is interrupted, for example by a power cut, leaves nothing on after the next start. If nobody was
   allowed or only one of them started, it turns them off again as soon as set-up is over, before anything that a program can
   make last. Services that are on but have stopped are started too, and *Cancel* changes nothing about them.
+  The broker can come too early for the service and then tries again after a second. So the service waits up to five seconds
+  for it before it turns the window away.
   Set-up ends when both have stopped: the broker needs the service, so Windows doesn't stop the
   service before the broker has gone. After ten seconds it gives up and tries no more, so that it can't stop the services of
   the next set-up. Glide's settings then name the service that still runs and say to restart the PC. Neither of them starts with Windows then. If a policy forbids the feature, they stay off.

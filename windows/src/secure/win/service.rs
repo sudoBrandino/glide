@@ -16,6 +16,7 @@ use crate::secure::wire::Input;
 use crate::secure::store::{decode_key, encode_key, List, KEY_FILE_LEN, MAX_LIST};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -47,6 +48,9 @@ const LOCK_AGAIN: Duration = Duration::from_secs(1);
 const STUCK: Duration = Duration::from_secs(10);
 /// So many different reasons why the helper stopped go to the event log, each of them once.
 const REASONS: usize = 16;
+/// So often it looks for the broker before it turns a set-up window away, and how long it waits before each look. The window has
+/// often just started both, and a broker that came too early tries again after a second.
+const BROKER_TRIES: (u32, Duration) = (100, Duration::from_millis(50));
 /// The set-up window has this long to read the last message.
 const GRACE: Duration = Duration::from_secs(1);
 
@@ -110,6 +114,8 @@ enum Event {
 struct Inbox {
     events: Mutex<VecDeque<Event>>,
     taken: Condvar,
+    /// The broker is connected, and `Connected` is on its way or was taken.
+    broker: AtomicBool,
 }
 
 impl Inbox {
@@ -566,6 +572,8 @@ fn serve_windows(_name: &Name, access: &Access, inbox: &Inbox) {
             (Ok((by, session)), Some(FromWindow::Hello { version: pipe_c::VERSION })) => {
                 let hello = ToWindow::Hello { version: pipe_c::VERSION };
                 if conn.write(&hello.encode(), PATIENCE).is_ok() {
+                    // Without one it hears that all the same.
+                    let _ = patiently(BROKER_TRIES.0, || std::thread::sleep(BROKER_TRIES.1), || inbox.broker.load(Ordering::SeqCst).then_some(()).ok_or(()));
                     inbox.push(Event::WindowOpened(conn.clone(), session, by));
                     while let Some(m) = read(None) {
                         inbox.push(Event::Window(m));
@@ -600,6 +608,7 @@ fn serve(pipe: &Conn, inbox: &Inbox) {
                 if let Err(e) = messages(pipe, inbox) {
                     log(SERVICE, &format!("The connection to the broker ended: {e}"));
                 }
+                inbox.broker.store(false, Ordering::SeqCst);
                 inbox.push(Event::Gone);
                 // What was meant for this broker must not reach the next one.
                 while !inbox.is_empty() {
@@ -633,6 +642,7 @@ fn messages(pipe: &Conn, inbox: &Inbox) -> Result<()> {
         Err(e) => return Err(e.to_string()),
     }
     inbox.push(Event::Connected);
+    inbox.broker.store(true, Ordering::SeqCst);
     loop {
         match read(None) {
             Ok(Ok(ToService::Hello { .. })) => return Err("a second hello".into()),

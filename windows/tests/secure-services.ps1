@@ -22,7 +22,7 @@ $pipeC = '\\.\pipe\GlideSecureSetup'
 $begin = Get-Date
 $problems = [Collections.Generic.List[string]]::new()
 # So many checks run at least, also those that say SKIP. Whoever adds one counts it here. The first one is in both parts.
-$least = @{ 0 = 348; 1 = 267; 2 = 82 }[$Part]
+$least = @{ 0 = 350; 1 = 269; 2 = 82 }[$Part]
 $checks = [Collections.Generic.List[string]]::new()
 # The programs that the test has started.
 $probes = [Collections.Generic.List[object]]::new()
@@ -624,6 +624,21 @@ try {
     $r = Probe admin 'token', (Get-ServicePid GlideSecureBroker)
     Check 'and the broker has no others' ($r[1] -eq 'privileges SeChangeNotifyPrivilege' -and $r[2] -match '^restricting SIDs [1-9]') $r
     Check 'and the log says why they started again' ((Get-Log) -match 'GlideSecure: Stopped: Windows had lost what limits its rights') (Get-Log)
+
+    # ---- set-up opens before the broker has found the service ----
+
+    foreach ($comes in $true, $false) {
+        Stop-Both
+        Start-Service GlideSecure
+        Wait-Until { [IO.Directory]::GetFiles('\\.\pipe\') -contains $pipeC }
+        $s = Start-Probe admin 'window', '20', $work
+        Start-Sleep 2
+        if ($comes) {
+            Start-Service GlideSecureBroker
+            Check 'the broker comes after the set-up window: that waits, and is open then' (Wait-For { (Peek-Probe $s) -match '^ready for' } 10) (Peek-Probe $s)
+            $s.Process.Kill()
+        } else { Check 'no broker comes: it says so' (Wait-For { (Peek-Probe $s) -match '^Closed\(NoBroker\)' } 10) (Peek-Probe $s) }
+    }
     Start-Both
     Stop-Both
     $s = Start-Probe user 'serve', $pipeC, '200'
