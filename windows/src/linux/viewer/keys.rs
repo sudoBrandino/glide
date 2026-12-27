@@ -46,6 +46,24 @@ fn keypad_nav(sym: u32) -> Option<u16> {
     sym.checked_sub(0xFF95).and_then(|i| NAV.get(i as usize)).copied()
 }
 
+/// Modifier key remapped in XKB (for example `altwin:swap_alt_win`, `ctrl:swap_lalt_lctl`,
+/// `ctrl:swapcaps`). Keeps left/right distinction and maps `Meta_L`/`Meta_R` (Shift+Alt on US XKB)
+/// back to Alt; other symbols such as `ISO_Level3_Shift` (AltGr) fall back to the physical key.
+fn modifier_sym(sym: u32) -> Option<u16> {
+    Some(match sym {
+        0xFFE1 => 0xE1,          // Shift_L
+        0xFFE2 => 0xE5,          // Shift_R
+        0xFFE3 => HID_LCTRL,     // Control_L
+        0xFFE4 => 0xE4,          // Control_R
+        0xFFE9 | 0xFFE7 => 0xE2, // Alt_L, Meta_L
+        0xFFEA | 0xFFE8 => 0xE6, // Alt_R, Meta_R
+        0xFFEB => HID_LGUI,      // Super_L
+        0xFFEC => 0xE7,          // Super_R
+        SYM_CAPS_LOCK => HID_CAPSLOCK,
+        _ => return None,
+    })
+}
+
 /// Caps Lock with another job here: the usage of that job. `Some(0)` = nothing. Sent as itself it
 /// would switch capitals on a Mac or PC. Another Linux computer may have given it the same job
 /// (Omarchy: Compose with Shift), so it gets the key.
@@ -159,11 +177,18 @@ impl Keyboard {
         if !down && !self.router.holds(key.code as u16) {
             return Outcome::Nothing;
         }
+        let means = if usage == HID_CAPSLOCK {
+            other_caps(key.sym, self.host)
+        } else if (HID_LCTRL..=0xE7).contains(&usage) {
+            modifier_sym(key.sym)
+        } else {
+            keypad_nav(key.sym)
+        };
+        let resolved = means.unwrap_or(usage);
         // A lock key that locks here is told as a state. One with another job is a key like any other.
-        let is_lock = (usage == HID_CAPSLOCK && key.sym == SYM_CAPS_LOCK) || (usage == HID_NUMLOCK && key.sym == SYM_NUM_LOCK);
+        let is_lock = (resolved == HID_CAPSLOCK && key.sym == SYM_CAPS_LOCK) || (usage == HID_NUMLOCK && key.sym == SYM_NUM_LOCK);
         let ctx = KeyCtx { forwarding: self.captured, ctrl_as_cmd: self.ctrl_as_cmd && HostType::is_mac(self.host), locks_local: is_lock && self.host_caps & INPUT_CAPS_LOCKS != 0 };
-        let means = if usage == HID_CAPSLOCK { other_caps(key.sym, self.host) } else { keypad_nav(key.sym) };
-        match self.router.on_key(key.code as u16, means.unwrap_or(usage), down, ctx) {
+        match self.router.on_key(key.code as u16, resolved, down, ctx) {
             KeyOutcome::Hotkey(a) => Outcome::Do(a),
             KeyOutcome::Send(hid_usage) => Outcome::Send(ClientMsg::Key { hid_usage, down }),
             KeyOutcome::Swallow | KeyOutcome::Local => Outcome::Nothing,
@@ -266,7 +291,18 @@ mod tests {
         Key { code, sym: 0x61, repeats: true }
     }
     fn modifier(code: u32) -> Key {
-        Key { code, sym: 0xFFE3, repeats: false }
+        let sym = match code {
+            29 => 0xFFE3,  // Control_L
+            97 => 0xFFE4,  // Control_R
+            42 => 0xFFE1,  // Shift_L
+            54 => 0xFFE2,  // Shift_R
+            56 => 0xFFE9,  // Alt_L
+            100 => 0xFFEA, // Alt_R
+            125 => 0xFFEB, // Super_L
+            126 => 0xFFEC, // Super_R
+            _ => 0,
+        };
+        Key { code, sym, repeats: false }
     }
     fn sent(usage: u16, down: bool) -> Outcome {
         Outcome::Send(ClientMsg::Key { hid_usage: usage, down })
@@ -456,5 +492,39 @@ mod tests {
         assert_eq!(k.on_key(play, true, t), Outcome::Send(ClientMsg::ConsumerKey { usage: 0xCD, down: true }));
         k.captured = false;
         assert_eq!(k.on_key(play, true, t), Outcome::Nothing);
+    }
+
+    #[test]
+    fn xkb_remapped_modifiers_follow_their_symbol() {
+        let (mut k, t) = (Keyboard::new(false), Instant::now());
+        k.host = Some(HostType::Mac);
+        // altwin:swap_alt_win: physical Left Alt (56) emits Super_L, physical Left Super (125) emits Alt_L.
+        let alt_as_super = Key { code: 56, sym: 0xFFEB, repeats: false };
+        let super_as_alt = Key { code: 125, sym: 0xFFE9, repeats: false };
+        assert_eq!(k.on_key(alt_as_super, true, t), sent(HID_LGUI, true));
+        assert_eq!(k.on_key(alt_as_super, false, t), sent(HID_LGUI, false));
+        assert_eq!(k.on_key(super_as_alt, true, t), sent(0xE2, true));
+        assert_eq!(k.on_key(super_as_alt, false, t), sent(0xE2, false));
+
+        // Shift+Alt on US XKB produces Meta_L (0xFFE7) / Meta_R (0xFFE8) -> still Alt.
+        let meta_l = Key { code: 56, sym: 0xFFE7, repeats: false };
+        assert_eq!(k.on_key(meta_l, true, t), sent(0xE2, true));
+        assert_eq!(k.on_key(meta_l, false, t), sent(0xE2, false));
+
+        // Right Alt as AltGr (ISO_Level3_Shift, 0xFE03) or missing xkb (0) keeps physical Right Alt.
+        for sym in [0xFE03, 0] {
+            let ralt = Key { code: 100, sym, repeats: false };
+            assert_eq!(k.on_key(ralt, true, t), sent(0xE6, true), "{sym:x}");
+            assert_eq!(k.on_key(ralt, false, t), sent(0xE6, false), "{sym:x}");
+        }
+
+        // ctrl:swapcaps: physical Left Ctrl (29) mapped to Caps_Lock acts as a lock key.
+        k.host_caps = INPUT_CAPS_LOCKS;
+        let ctrl_as_caps = Key { code: 29, sym: SYM_CAPS_LOCK, repeats: false };
+        assert_eq!(k.on_key(ctrl_as_caps, true, t), Outcome::Nothing, "synced via LockState");
+        assert_eq!(k.on_key(ctrl_as_caps, false, t), Outcome::Nothing);
+        k.host_caps = 0;
+        assert_eq!(k.on_key(ctrl_as_caps, true, t), sent(HID_CAPSLOCK, true));
+        assert_eq!(k.on_key(ctrl_as_caps, false, t), sent(HID_CAPSLOCK, false));
     }
 }
