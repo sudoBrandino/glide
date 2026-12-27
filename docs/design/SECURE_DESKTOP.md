@@ -590,8 +590,8 @@ empty room. No setting. The privileged side does this, not the ordinary Glide:
   disconnected, or Glide was closed, ended or crashed. Only an answer to a recent challenge counts, so a
   program on the PC can neither fake signs of life nor save them up.
 - **When the service stops**, it locks at once what a Mac had unlocked, also if that Mac is still connected: after a
-  removal nobody would do it any more. It tries for up to 4 seconds, from the second try on also with disconnecting the
-  session. The event log says that it locked or disconnected it. If the Mac had sent something off that Windows hasn't answered yet, it waits that long too. A stop doesn't
+  removal nobody would do it any more. If Windows doesn't say whether a session is locked, it counts as open. It tries for up to
+  4 seconds, from the second try on also with disconnecting the session, each session for itself. The event log says that it locked or disconnected it. If the Mac had sent something off that Windows hasn't answered yet, it waits that long too. A stop doesn't
   wait longer: a server that takes minutes to check a password can still unlock the PC after a removal.
 - The service starts `LockWorkStation` in that session with the user's own rights, so nothing of ours
   runs as SYSTEM on the normal desktop. Then it asks Windows whether the session is locked. A program
@@ -1154,7 +1154,9 @@ Left for the later parts by the security review of 2.3:
   password after the saver, the Mac gets the lock screen's clock (`reason` 5), and `ShowSignIn` ends the saver: the same
   small program presses the same key, on the saver's desktop. If the clock comes after it, a second key press brings up
   the field, as at the PC. A saver that asks for no password changes nothing. Whether it asks is read from the user's
-  settings and the policy; if that can't be read, it counts as asking. What is pressed while the saver has the input
+  settings and the policy; if that can't be read, it counts as asking. If the Mac may not use the lock screen, or a policy
+  turns locking off, it gets the closed lock screen with that reason (1 or 2). Windows calls the session open for up to a
+  second after the saver has ended, so the key counts as input at the lock screen only once it is locked. What is pressed while the saver has the input
   can't be in the password field, so it makes no viewer wait. *(VM with Windows Server 2025.)*
 - **Stage 3, on a real PC:** how fast Windows 11 draws the empty field, and how late its time for Glide's keys can be.
   Whether it counts Ctrl+Alt+Del from a service as input: the two servers don't, and if it does, the next viewer waits a

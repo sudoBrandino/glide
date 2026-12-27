@@ -24,6 +24,10 @@ const SLOWER: [Tick; 2] = [5000, 60_000];
 /// automatic sign-in. In ms.
 const SWAPPED: Tick = 10_000;
 
+/// So long after a key has ended a screen saver, Windows can still lock the session for it. It usually takes less than a second.
+/// In ms.
+const SAVER: Tick = 10_000;
+
 /// Two such locks, the second one within this time: the viewer has to stay away for a while. In ms.
 const IN_A_ROW: Tick = 900_000;
 
@@ -53,6 +57,9 @@ struct Entry {
     /// When a viewer last did something there that can unlock by itself: Enter, Space, a digit, a click or the key at the
     /// clock.
     sent: Option<Tick>,
+    /// When a viewer's key ended a screen saver while Windows still called the session open. The lock screen that comes then has
+    /// that key already.
+    saver: Option<Tick>,
     /// Unlocked after that: it has to be locked when the viewer goes.
     note: bool,
     /// The service stops, and locks it for that reason alone: its viewer can still be there.
@@ -86,7 +93,7 @@ impl Entry {
         self.due.get_or_insert(Due { since: now, next: now, tries: 0 });
     }
     fn matters(&self) -> bool {
-        self.touched || self.note || self.due.is_some()
+        self.touched || self.note || self.due.is_some() || self.saver.is_some()
     }
 }
 
@@ -126,7 +133,7 @@ impl Again {
 
     /// To be kept until the PC restarts.
     pub fn saved(&self) -> BTreeMap<Session, u32> {
-        let bits = |e: &Entry| if e.touched { TOUCHED } else { 0 } | if e.note || e.due.is_some() { NOTE } else { 0 };
+        let bits = |e: &Entry| if e.touched || e.saver.is_some() { TOUCHED } else { 0 } | if e.note || e.due.is_some() { NOTE } else { 0 };
         self.sessions.iter().map(|(s, e)| (*s, bits(e))).filter(|(_, b)| *b != 0).collect()
     }
 
@@ -160,6 +167,12 @@ impl Again {
         (e.touched, e.sent, e.locked) = (true, Some(now), Some(true));
     }
 
+    /// The service is about to press a key that ends a screen saver, for a viewer, and Windows still calls the session open. It
+    /// isn't locked yet, so what the next looks find is no unlock.
+    pub fn saver_ended(&mut self, session: Session, now: Tick) {
+        self.sessions.entry(session).or_default().saver = Some(now);
+    }
+
     /// The service has to go on looking, also without a viewer. Asked before each wait.
     pub fn waiting(&self) -> bool {
         self.swapped.is_some() || self.sessions.values().any(Entry::matters)
@@ -179,6 +192,8 @@ impl Again {
     pub fn look(&mut self, session: Session, seen: Seen, now: Tick) {
         self.end_swap(now);
         let mut here = std::mem::take(self.sessions.entry(session).or_default());
+        // It needed no password.
+        here.saver = here.saver.filter(|t| now.saturating_sub(*t) <= SAVER);
         match seen.locked {
             Some(true) => {
                 let stops = std::mem::take(&mut here.stops);
@@ -197,6 +212,9 @@ impl Again {
                 // Another lock screen, or nobody was connected for so long that nothing typed there counts any more.
                 if here.locked == Some(false) || !here.counts(now) {
                     here.forget();
+                }
+                if let Some(t) = here.saver.take() {
+                    (here.touched, here.sent) = (true, Some(t));
                 }
             }
             Some(false) => {
@@ -268,9 +286,9 @@ impl Again {
     }
 
     /// The service stops, and nobody may come after it: what a viewer has unlocked is locked now, also while that viewer
-    /// is still there. The look that finds it locked says so in the event log.
+    /// is still there, and also if Windows doesn't say whether it is locked. The look that finds it locked says so in the event log.
     pub fn stopping(&mut self) -> Vec<Session> {
-        let open = self.sessions.iter_mut().filter(|(_, e)| e.locked == Some(false) && (e.note || e.due.is_some()));
+        let open = self.sessions.iter_mut().filter(|(_, e)| e.locked != Some(true) && (e.note || e.due.is_some()));
         open.map(|(s, e)| {
             e.stops = true;
             *s
@@ -280,7 +298,7 @@ impl Again {
 
     /// Whether a viewer sent something off that Windows can still unlock a session on.
     pub fn on_its_way(&self, now: Tick) -> bool {
-        self.sessions.values().any(|e| e.locked != Some(false) && e.touched && e.sent.is_some_and(|t| now.saturating_sub(t) <= SLOW))
+        self.sessions.values().any(|e| e.saver.is_some() || e.locked != Some(false) && e.touched && e.sent.is_some_and(|t| now.saturating_sub(t) <= SLOW))
     }
 
     /// The session was disconnected instead of locked.
@@ -727,6 +745,59 @@ mod tests {
         pc.locked.insert(1, Some(true));
         pc.pass(1000);
         assert_eq!((pc.a.stopping(), pc.a.saved(), pc.a.take_news()), (vec![], BTreeMap::new(), vec![(1, News::LockedAtTheEnd)]));
+    }
+
+    #[test]
+    fn a_service_that_stops_locks_also_what_windows_says_nothing_about() {
+        // It has just started, and nobody has looked yet.
+        assert!(Again::new(&[(1, TOUCHED)].into(), T).stopping().is_empty(), "nothing was unlocked");
+        let mut a = Again::new(&[(1, NOTE)].into(), T);
+        assert_eq!(a.stopping(), vec![1]);
+        for (locked, stops) in [(None, vec![1]), (Some(false), vec![1]), (Some(true), vec![])] {
+            a.look(1, Seen { at_the_screen: true, locked }, T + 100);
+            assert_eq!(a.stopping(), stops, "{locked:?}");
+        }
+        assert_eq!(a.take_news(), [(1, News::LockedAtTheEnd)]);
+        // One that was open, and then Windows gives no answer.
+        let mut pc = Pc::unlocked_from_afar();
+        pc.locked.insert(1, None);
+        pc.pass(500);
+        assert_eq!(pc.a.stopping(), vec![1]);
+    }
+
+    #[test]
+    fn a_key_that_ends_a_screen_saver_counts_from_the_lock_on() {
+        let open = || {
+            let mut pc = Pc::new();
+            pc.set(1, false);
+            pc.a.saver_ended(1, pc.now);
+            pc
+        };
+        for viewer in [true, false] {
+            // Windows locks it a second later, and somebody signs in.
+            let mut pc = open();
+            pc.viewer = viewer;
+            pc.pass(1000);
+            assert_eq!((pc.a.take_news(), pc.a.stopping(), pc.a.on_its_way(pc.now), pc.a.waiting()), (vec![], vec![], true, true), "it was never locked");
+            assert_eq!(pc.a.saved(), [(1, TOUCHED)].into());
+            pc.set(1, true);
+            assert_eq!((pc.a.take_news(), pc.a.on_its_way(pc.now)), (vec![], true));
+            pc.set(1, false);
+            assert_eq!(pc.a.take_news()[0], (1, News::Unlocked));
+            pc.viewer = false;
+            pc.pass(GONE + 1000);
+            assert_eq!(pc.locked[&1], Some(true));
+            // Windows wants no password: nothing was unlocked, and nobody is locked out, now or later.
+            let mut pc = open();
+            pc.viewer = viewer;
+            pc.pass(SAVER + 1000);
+            assert!(!pc.a.waiting() && pc.a.saved().is_empty() && !pc.a.on_its_way(pc.now));
+            pc.set(1, true);
+            pc.set(1, false);
+            pc.viewer = false;
+            pc.pass(100_000);
+            assert_eq!((pc.done, pc.a.take_news(), pc.a.take_refused()), (vec![], vec![], vec![]));
+        }
     }
 
     #[test]

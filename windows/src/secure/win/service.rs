@@ -99,8 +99,8 @@ enum Event {
     Gone,
     /// The list was written, or couldn't be.
     Written(bool),
-    /// A session that couldn't be locked was disconnected.
-    Disconnected,
+    /// This session couldn't be locked, and was disconnected.
+    Disconnected(u32),
     /// From the helper with this number. None: it is gone.
     Helper(u32, Option<FromHelper>),
     /// An administrator's set-up window connected: its session, and whose it is.
@@ -261,16 +261,17 @@ pub fn run() -> Result<()> {
             // What a computer has unlocked doesn't stay open: after a removal nobody would lock it any more. A password that was
             // sent off just now can still unlock it.
             let began = Instant::now();
-            let (mut tries, mut disconnected) = (BTreeMap::<u32, (u32, Instant)>::new(), false);
+            let (mut tries, mut disconnected) = (BTreeMap::<u32, (u32, Instant)>::new(), BTreeSet::new());
             let open = loop {
                 for e in inbox.take() {
                     match e {
                         Event::Helper(_, Some(FromHelper::Left(why))) => still_there(why),
                         Event::Helper(m, Some(FromHelper::Clean { n, clean, seen })) if ending.as_ref().is_some_and(|e| e.n == m) => service.last_word(n, clean, seen),
                         Event::Helper(n, None) if ending.as_ref().is_some_and(|e| e.n == n) => ending = None,
-                        Event::Disconnected => {
-                            log(SERVICE, "A session that a computer had unlocked through Glide couldn't be locked, so it was disconnected before this service stopped. Whoever wants it back has to sign in.");
-                            disconnected = true;
+                        Event::Disconnected(session) => {
+                            if disconnected.insert(session) {
+                                log(SERVICE, "A session that a computer had unlocked through Glide couldn't be locked, so it was disconnected before this service stopped. Whoever wants it back has to sign in.");
+                            }
                         }
                         _ => {}
                     }
@@ -281,8 +282,7 @@ pub fn run() -> Result<()> {
                         service.lock_state(session, seen, tick());
                     }
                 }
-                // Whoever wants a session back that was taken off the screen has to sign in.
-                let open: Vec<u32> = service.stopping().into_iter().filter(|s| !disconnected || screen == Some(*s)).collect();
+                let open = service.stopping(&disconnected, screen);
                 for session in &open {
                     let (n, last) = tries.entry(*session).or_insert((0, Instant::now()));
                     if *n == 0 || last.elapsed() >= LOCK_AGAIN {
@@ -360,7 +360,7 @@ pub fn run() -> Result<()> {
                     let same = before == now || matches!((before, now), (Some(View::Elsewhere { .. }), Some(View::Elsewhere { .. })));
                     soon |= !same;
                 }
-                Event::Disconnected => service.disconnected(tick()),
+                Event::Disconnected(_) => service.disconnected(tick()),
                 Event::WindowOpened(conn, session, by) => {
                     let name = wts::name(session).unwrap_or_default();
                     say.extend(service.window_opens(session, &by, &name, &wts::facts(session, None), wts::policy(), broker, tick()));
@@ -521,7 +521,7 @@ fn let_go(helper: Option<Helper>, last: Option<ToHelper>) {
 fn lock_again(session: u32, what: Do, inbox: &Inbox) {
     if what == Do::LockOrDisconnect && !wts::automatic_sign_in() {
         match wts::disconnect(session) {
-            Ok(()) => return inbox.push(Event::Disconnected),
+            Ok(()) => return inbox.push(Event::Disconnected(session)),
             Err(e) => log(SERVICE, &format!("Session {session} couldn't be disconnected: {e}")),
         }
     }

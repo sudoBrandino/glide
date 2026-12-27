@@ -708,9 +708,10 @@ impl Service {
         self.again.todo(now)
     }
 
-    /// The service stops: what has to be locked before that.
-    pub fn stopping(&mut self) -> Vec<Session> {
-        self.again.stopping()
+    /// The service stops: what has to be locked before that. Whoever wants a session back that was disconnected (`gone`) has to
+    /// sign in, unless it is at the screen again.
+    pub fn stopping(&mut self, gone: &BTreeSet<Session>, at_the_screen: Option<Session>) -> Vec<Session> {
+        self.again.stopping().into_iter().filter(|s| !gone.contains(s) || at_the_screen == Some(*s)).collect()
     }
 
     /// Whether a viewer sent something off that can still unlock the PC.
@@ -929,7 +930,8 @@ impl Service {
         if how.is_some() {
             self.pressed.insert(session, now);
             w.attention = (wish != Wish::SignIn).then_some(now);
-            self.again.pressed(session, now);
+            // Windows calls the session open for up to a second after a screen saver has ended. An unlock comes only after that.
+            if f.locked == Some(true) { self.again.pressed(session, now) } else { self.again.saver_ended(session, now) }
         } else if wish != Wish::SignIn {
             w.dropping = true;
             says.push(FromService::Dropped { session, watch: w.watch, wait: 0 });
@@ -1784,6 +1786,43 @@ pub(crate) mod tests {
         assert_eq!(run(6), (Err(5), 5, 4), "it gives up, and says why the last one failed");
     }
 
+    /// Fast user switching: two sessions that computers have unlocked, and only one of them could be disconnected.
+    #[test]
+    fn a_stopping_service_forgets_no_session_for_another_one() {
+        // From before a restart, so nobody knows yet whether they are locked.
+        let mut s = Service::new(list(), &[(1, 2), (2, 2), (3, 0)].into(), 100_000);
+        let mut stopping = |gone: &[Session], screen| s.stopping(&gone.iter().copied().collect(), screen);
+        assert_eq!(stopping(&[], Some(1)), [1, 2]);
+        assert_eq!(stopping(&[2], Some(1)), [1]);
+        assert_eq!(stopping(&[1], None), [2], "also if the other one isn't at the screen");
+        assert_eq!(stopping(&[1], Some(1)), [1, 2], "Windows has brought it back");
+        assert!(stopping(&[1, 2], Some(3)).is_empty());
+    }
+
+    /// The key that ends a screen saver isn't one at the lock screen yet: for a moment Windows still calls the session open.
+    #[test]
+    fn ending_a_screen_saver_is_no_unlock() {
+        let (mut s, t) = at_the_desktop(1);
+        let f = Facts { programs: Some(Programs { saver: true, ..Programs::default() }), ..desktop(1, KIM) };
+        let seen = |locked| Seen { at_the_screen: true, locked: Some(locked) };
+        look(&mut s, &f, t);
+        s.lock_state(1, seen(false), t);
+        saw(&mut s, View::Saver, t);
+        s.from_broker(ToService::ShowSignIn { session: 1, watch: 6 }, t);
+        let mut says = look(&mut s, &f, t);
+        assert_eq!(s.past_the_clock(1, &f, &mut says, t), Some(PastClock::Saver));
+        for ms in [250, 500, 750] {
+            s.lock_state(1, seen(false), t + ms);
+        }
+        let unlocked = |s: &mut Service| s.take_log().iter().any(|l| l.contains("was unlocked"));
+        assert!(!unlocked(&mut s) && s.lock_now(t + 750).is_empty());
+        // Then it is locked, and Windows Hello can sign in on that key.
+        s.lock_state(1, seen(true), t + 1000);
+        assert!(!unlocked(&mut s));
+        s.lock_state(1, seen(false), t + 1250);
+        assert!(unlocked(&mut s));
+    }
+
     #[test]
     fn the_event_log_says_what_a_stopping_service_locked() {
         let (mut s, t) = with(1);
@@ -1796,9 +1835,9 @@ pub(crate) mod tests {
         s.from_broker(ToService::Input { session: 1, watch: 6, prompt: 9, at: t, input: Input::KeyPress { usage: 0x28, modifiers: 0 } }, t);
         s.lock_state(1, seen(false), t + 500);
         // The viewer is still there, so nothing is due, but the service is told to stop.
-        assert_eq!((s.lock_now(t + 500), s.stopping()), (vec![], vec![1]));
+        assert_eq!((s.lock_now(t + 500), s.stopping(&BTreeSet::new(), Some(1))), (vec![], vec![1]));
         s.lock_state(1, seen(true), t + 700);
-        assert!(s.stopping().is_empty());
+        assert!(s.stopping(&BTreeSet::new(), Some(1)).is_empty());
         let log = s.last_log();
         let lines = |what: &str| log.iter().filter(|l| l.contains(what)).count();
         assert_eq!((lines("Session 1 was unlocked"), lines("Session 1 was locked because this service is stopping"), lines("is locked again")), (1, 1, 0), "{log:?}");
