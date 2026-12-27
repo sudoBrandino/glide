@@ -309,7 +309,7 @@ of macOS:
 
 - to move the mouse and pen, click and type on this Mac for the other computer; **Lock** can press this Mac's own
   shortcut for it
-- to hold back this Mac's own mouse and keyboard while its screen is hidden in a session
+- to hold back most input from this Mac's own mouse and keyboard while [its screen is hidden](USER_GUIDE.md#hide-the-screen)
 - to send shortcuts like ⌘Tab to the other computer while you control it in Glide's window
 
 It doesn't read what is in other apps' windows with it. From 27.3 on Glide asks the Dock what kind of element it is, and

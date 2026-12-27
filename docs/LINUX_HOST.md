@@ -219,9 +219,8 @@ unlocks the disk: somebody still has to sign in.
 
 ### Power and hiding the screen
 
-The computer that controls this PC can lock it, put it to sleep, log out, restart and shut it down, and make its
-monitors black while it works here. [How that works](USER_GUIDE.md#wake-lock-restart-and-hide-the-screen) is the same
-for every computer. On Linux:
+The computer that controls this PC can lock it, put it to sleep, log out, restart and shut it down.
+The [user guide](USER_GUIDE.md#wake-lock-restart-and-hide-the-screen) explains how.
 
 - Only what the system allows without a password is offered. GNOME and KDE lock themselves. On other desktops, locking
   needs hyprlock, swaylock or Omarchy's own lock screen. If you gave hyprlock a grace period, moving the mouse during
@@ -229,11 +228,12 @@ for every computer. On Linux:
 - **Logging out, restarting and shutting down close your programs without asking.** Unsaved work can be lost. The
   other computer says so first.
 - Where this PC asks you to allow each connection, nothing of this is offered before you do.
-- Hiding the screen needs Hyprland, Sway or another desktop with `wlr-gamma-control` and `ext-idle-notify`. GNOME and
-  KDE don't have it, so it isn't offered there. Any key or mouse movement at this PC takes it back and locks it. A
-  black monitor can't show a text that says so. While a color filter such as hyprsunset runs, it can't start: only
-  one program can use the monitors' color tables.
-  [More limits](USER_GUIDE.md#hide-the-screen).
+- Glide supports **hiding the screen** only on Hyprland and Sway. It needs `wlr-gamma-control` and `ext-idle-notify`.
+  A color filter such as hyprsunset can prevent it from starting because only one program can use the monitors'
+  color tables at a time.
+- The black screen can't show instructions. Press any key or move the mouse at this PC to take it back. Glide tries
+  to lock the PC and keeps the screen black while it waits for the lock screen, up to 5 seconds.
+  [What can still show](USER_GUIDE.md#hide-the-screen).
 - To turn it off, use the two switches under **This computer** in Glide's window, or set `"power": {"enabled": false}` or
   `"privacyScreen": {"enabled": false}` in `~/.config/glide/host.json`. Both apply at once.
 
@@ -517,7 +517,8 @@ When this PC is controlled:
 - **Works:** picture, keyboard, mouse and cursor, clipboard, files, the PC's sound,
   [game controllers, touch and pen](#game-controllers-touch-and-pen) once you allow them, choosing which monitor the
   other computer sees or [showing all of them](USER_GUIDE.md#every-display-at-once), a screen that fits it, showing
-  it that the PC is locked, and [power commands and hiding the screen](#power-and-hiding-the-screen).
+  it that the PC is locked, and [power commands](#power-and-hiding-the-screen). On Hyprland and Sway you can also
+  hide the PC's screen.
 - **Not yet:** the graphics card's video encoder (the processor encodes the picture, as H.264), sharp
   text mode, and X11.
 - **The mouse pointer** moves without the picture's delay, except over apps that draw a pointer of their

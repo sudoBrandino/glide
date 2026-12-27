@@ -292,7 +292,7 @@ Everything you can adjust during a session is in one **Controls** menu. Open it:
 | Send to PC | Start menu, Task View, Switch Windows, Task Manager, Screenshot, File Explorer. Sent as Windows shortcuts whatever the modifier mapping |
 | Files | Send files, get the ones copied on the PC, cancel, and show what you received. See [File transfer](#file-transfer). Not with a computer that has none, or if your organization doesn't allow it |
 | Power | Lock, sleep, sign out, restart, shut down. See [the user guide](USER_GUIDE.md#wake-lock-restart-and-hide-the-screen) |
-| Hide the PC's Screen | The PC's own screens go black while you use it. Same page |
+| Hide the PC's Screen | The PC's own screens go black while you use it. Requires Windows 10 version 2004 or later. [What can still show](USER_GUIDE.md#hide-the-screen) |
 | Mute Sound | See [Sound](#sound). Only with a computer that sends sound |
 | Use Your Microphone on … | See [Microphone](#microphone). Only with a computer that can take one: Linux, for now |
 | Clipboard Sync | See [Clipboard](#clipboard). Not with a computer that has none, or if your organization doesn't allow it |
