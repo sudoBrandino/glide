@@ -182,7 +182,7 @@ private func hostPowerTests() {
 }
 
 private final class FakeCurtain: PrivacyCurtain {
-    var black = false, isLocked = false, locks = true, problem: String?, next: PrivacyEvent?, refusal: UInt8?
+    var black = false, isLocked = false, lockShows = true, locks = true, problem: String?, next: PrivacyEvent?, refusal: UInt8?
     /// The windows hang.
     var sticks = false
     /// How each try to lock was asked for.
@@ -236,6 +236,8 @@ private func privacyMachineTests() {
             m.began(viewer: Data([1]), session: 1, now: 0) { [unowned self] on, r in told.append("\(on ? 1 : 0)\(r)") }
         }
         func on() { m.turnOn(viewer: Data([1]), now: 0); told = [] }
+        /// Ten times a second, `to` included.
+        func ticks(_ from: Double, _ to: Double) { for i in 0...Int(((to - from) * 10).rounded()) { m.tick(now: from + Double(i) / 10) } }
         var over: Bool { guards.allSatisfy { $0.said.hasSuffix("g.") } }
     }
     var r = Rig()
@@ -260,6 +262,10 @@ private func privacyMachineTests() {
         check(r.c.black && other == ["08", "10"], "privacy screen: for ten minutes")
     }
 
+    let ends: [(String, UInt8, (Rig) -> Void)] = [
+        ("taken back", PrivacyReason.endedLocally, { $0.c.next = .takenBack }), ("quitting", PrivacyReason.locked, { $0.m.finish(now: 1) }),
+        ("the settings", PrivacyReason.notAllowed, { $0.m.forbid(now: 1) }), ("locked by the viewer", PrivacyReason.locked, { $0.c.isLocked = true }),
+    ]
     let ways: [(String, UInt8, (Rig) -> Void)] = [
         ("locked in the same moment", PrivacyReason.endedLocally, { $0.c.isLocked = true }),
         ("the viewer asks for the desktop", PrivacyReason.endedLocally, { $0.m.turnOff(now: 1) }),
@@ -269,7 +275,7 @@ private func privacyMachineTests() {
     for (what, reason, end) in ways {
         r = Rig(); r.on(); r.c.next = .takenBack
         end(r)
-        r.m.tick(now: 1); r.m.tick(now: 1.1)
+        r.ticks(1, 1.7)
         check(r.m.isOff && r.c.isLocked, "privacy screen: taken back, and at the same time: \(what)")
         r.c.isLocked = false; r.m.turnOn(viewer: a, now: 2)
         check(r.told == ["0\(reason)", "08"], "privacy screen: left alone all the same: \(what)")
@@ -283,13 +289,13 @@ private func privacyMachineTests() {
     r.m.began(viewer: a, session: 1, now: 0, note: { on, x in notes.append("\(on ? 1 : 0)\(x)") }) { _, _ in }
     r.m.turnOn(viewer: a, now: 0); r.m.turnOn(viewer: a, now: 0); r.m.ended(session: 1, now: 1)
     r.m.began(viewer: a, session: 2, now: 2, note: { on, x in second.append("\(on ? 1 : 0)\(x)") }) { _, _ in }
-    r.m.ended(session: 2, now: 3); r.m.tick(now: 13); r.m.tick(now: 13.1)
+    r.m.ended(session: 2, now: 3); r.ticks(13, 13.7)
     check(r.m.isOff && notes == ["10", "05"] && second == notes, "privacy screen: an organization hears why it ended, also without the viewer")
 
     r = Rig(); r.on(); r.c.next = .takenBack; r.c.locks = false
     r.m.tick(now: 1)
     check(r.c.black && r.c.asked == 1 && r.told.isEmpty, "privacy screen: taking it back locks first")
-    r.c.isLocked = true; r.m.tick(now: 1.5)
+    r.c.isLocked = true; r.ticks(1.5, 2.1)
     check(!r.c.black && r.told == ["01"] && r.over, "privacy screen: and shows the screen when it is locked")
 
     r = Rig(); r.on(); r.c.next = .takenBack; r.c.locks = false
@@ -299,10 +305,10 @@ private func privacyMachineTests() {
     check(!r.c.black && r.told == ["04"], "privacy screen: the way out works without a lock")
 
     r = Rig(); r.on(); r.c.next = .broken("a display is new")
-    r.m.tick(now: 1); r.m.tick(now: 1.1)
+    r.ticks(1, 1.7)
     check(!r.c.black && r.told == ["02"] && r.c.asked == 1, "privacy screen: broken: locked")
 
-    r = Rig(); r.on(); r.c.isLocked = true; r.m.tick(now: 1)
+    r = Rig(); r.on(); r.c.isLocked = true; r.ticks(1, 1.7)
     check(!r.c.black && r.told == ["05"] && r.c.asked == 0, "privacy screen: a locked Mac needs none")
     r.told = []; r.m.turnOn(viewer: a, now: 1)
     check(!r.c.black && r.told == ["05"], "privacy screen: nor does it start on one")
@@ -318,23 +324,49 @@ private func privacyMachineTests() {
     r.m.ended(session: 1, now: 11); r.m.tick(now: 60)
     check(r.c.black && again == ["10"] && r.c.asked == 0, "privacy screen: and the late end of the old session changes nothing")
 
-    r = Rig(); r.on(); r.m.ended(session: 1, now: 1); r.m.tick(now: 11); r.m.tick(now: 11.1)
+    r = Rig(); r.on(); r.m.ended(session: 1, now: 1); r.ticks(11, 11.7)
     check(!r.c.black && r.c.asked == 1 && r.m.isOff, "privacy screen: locked when the viewer is gone")
 
     for (viewer, able, what) in [(b, true, "another viewer"), (a, false, "the same viewer without the feature")] {
         r = Rig(); r.on()
         check(!r.m.claim(viewer: viewer, able: able, now: 1) && r.c.asked == 1 && r.c.black, "privacy screen: \(what) waits")
-        r.m.tick(now: 1.1)
-        check(r.m.claim(viewer: viewer, able: able, now: 1.2) && !r.c.black && r.c.isLocked, "privacy screen: \(what) finds a locked Mac")
+        r.ticks(1.1, 1.7)
+        check(r.m.claim(viewer: viewer, able: able, now: 1.8) && !r.c.black && r.c.isLocked, "privacy screen: \(what) finds a locked Mac")
     }
     r = Rig(); r.on(); r.m.began(viewer: b, session: 2, now: 1) { _, _ in }
     check(r.c.asked == 1, "privacy screen: a session of another viewer locks it")
-    r = Rig(); r.on(); r.m.forbid(now: 1); r.m.tick(now: 1.1)
+    r = Rig(); r.on(); r.m.forbid(now: 1); r.ticks(1.1, 1.7)
     check(r.told == ["03"] && r.c.isLocked && !r.c.black, "privacy screen: turned off in Settings")
     r = Rig(); r.m.forbid(now: 1); r.m.finish(now: 1)
     check(r.c.asked == 0 && r.told.isEmpty && r.m.isOff, "privacy screen: nothing to end while it is off")
-    r = Rig(); r.on(); r.m.finish(now: 1); r.m.tick(now: 1.1)
+    r = Rig(); r.on(); r.m.finish(now: 1); r.ticks(1.1, 1.7)
     check(r.c.isLocked && !r.c.black && r.over, "privacy screen: quitting locks")
+
+    // Locked, but the lock screen isn't there yet: the desktop would be in plain sight.
+    for (what, reason, end) in ends {
+        r = Rig(); r.on(); r.c.lockShows = false; end(r)
+        r.ticks(1, 1.9)
+        check(r.c.isLocked && r.c.black && r.told.isEmpty && !r.m.isOver, "privacy screen: black until the lock screen shows: \(what)")
+        r.c.lockShows = true; r.ticks(2, 2.4)
+        check(r.c.black, "privacy screen: and until it is drawn: \(what)")
+        r.ticks(2.5, 2.6)
+        check(!r.c.black && r.told == ["0\(reason)"] && r.over && r.m.isOff, "privacy screen: then it goes: \(what)")
+
+        r = Rig(); r.on(); r.c.lockShows = false; end(r)
+        r.ticks(1, 2.9)
+        check(r.c.black, "privacy screen: waits for a lock screen that never shows: \(what)")
+        r.ticks(3, 3.2)
+        check(!r.c.black && r.told == ["0\(reason)"], "privacy screen: but not for long: \(what)")
+
+        r = Rig(); r.on(); r.c.lockShows = false; end(r)
+        r.ticks(1, 1.3); r.c.isLocked = false; r.m.tick(now: 1.4)
+        check(!r.c.black && r.told == ["0\(reason)"] && r.c.asked <= 1, "privacy screen: whoever signs in meanwhile finds no black: \(what)")
+    }
+    r = Rig(); r.on(); r.c.lockShows = false; r.c.locks = false; r.m.finish(now: 1)
+    r.ticks(1, 4.9); r.c.isLocked = true; r.ticks(5, 5.9)
+    check(r.c.black, "privacy screen: a late lock: waits for its screen")
+    r.m.tick(now: 6)
+    check(!r.c.black && r.told == ["05"], "privacy screen: the way out takes no longer because of that, and it says that the Mac is locked")
     privacyGuardTests()
     mainWorkTests()
 
@@ -350,7 +382,7 @@ private func privacyMachineTests() {
     check(r.guards.count == 2 && r.c.black && r.told.isEmpty, "privacy screen: a second process that ends is started again")
     r.guards[1].isAlive = false; r.m.tick(now: 12)
     check(r.guards.count == 2 && r.c.black && r.c.asked == 1, "privacy screen: if it ends again at once, the Mac is locked")
-    r.m.tick(now: 12.1)
+    r.ticks(12.1, 12.7)
     check(!r.c.black && r.told == ["06"], "privacy screen: and the viewer hears why")
     r = Rig(); r.on(); r.guards[0].isAlive = false; r.guarding = false; r.m.tick(now: 60)
     check(r.c.asked == 1, "privacy screen: so it is if it can't be started again")
@@ -360,13 +392,13 @@ private func privacyMachineTests() {
     check(r.c.tries == [0, 1, 2, 3] && r.c.black, "privacy screen: a lock that doesn't come is tried again")
 
     r = Rig(); r.on(); r.c.sticks = true; r.c.next = .takenBack
-    r.m.tick(now: 1); r.m.tick(now: 1.1)
+    r.ticks(1, 1.7)
     check(r.m.isOver && !r.m.isOff && r.told.isEmpty && r.guards[0].said == "bg", "privacy screen: not over before the black is really gone")
-    r.m.tick(now: 13)
+    r.m.tick(now: 13.4)
     check(r.dead == 0, "privacy screen: the second process has its time first")
-    r.m.tick(now: 13.1)
+    r.m.tick(now: 13.7)
     check(r.dead == 1, "privacy screen: black that doesn't go away ends Glide")
-    r.c.black = false; r.m.tick(now: 13.2)
+    r.c.black = false; r.m.tick(now: 13.8)
     check(r.m.isOff && r.told == ["01"] && r.over, "privacy screen: over when it is gone")
 }
 
@@ -383,6 +415,18 @@ private func privacyGuardTests() {
     check(end("") == .died && end("bg") == .died && end("x", open: true) == .died, "privacy guard: notices the end of the host")
     check(end("", open: true) == .hangs, "privacy guard: notices a host that hangs before the screens are black")
     check(end("bb", open: true) == .hangs && end("bg", open: true) == .hangs, "privacy guard: notices a host that hangs")
+
+    // It locks before it ends a host that hangs, and that takes the black away.
+    func locks(after: TimeInterval, shows: TimeInterval?, black: Bool = true) -> TimeInterval {
+        let t = ProcessInfo.processInfo.systemUptime
+        let since = { ProcessInfo.processInfo.systemUptime - t }
+        PrivacyGuard.lock(isLocked: { since() >= after }, shows: black ? { shows.map { since() >= $0 } ?? false } : nil) { _ in }
+        return since()
+    }
+    let drawn = locks(after: 0.1, shows: 0.3), never = locks(after: 0.1, shows: nil), gone = locks(after: 0.1, shows: nil, black: false)
+    check(drawn >= 0.8 && drawn < 1.8, "privacy guard: waits until the lock screen is drawn (\(drawn))")
+    check(never >= 2.1 && never < 4, "privacy guard: but not for long if it never shows (\(never))")
+    check(gone < 0.6, "privacy guard: waits for nothing if the black is gone (\(gone))")
 
     let words: [(String, PasswordAfterLock?)] = [
         ("2026-12-24 12:00:00.000 sysadminctl[1:2] screenLock delay is immediate\n", .atOnce), ("screenLock is off", .never),

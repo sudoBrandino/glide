@@ -31,6 +31,8 @@ public protocol PrivacyCurtain: AnyObject {
     /// without success; then in another way.
     func lock(again: Int)
     var isLocked: Bool { get }
+    /// The lock screen covers every display, or fades in there. Asked only while the computer is locked.
+    var lockShows: Bool { get }
     /// A reason not to start at all (`PrivacyReason`).
     var refusal: UInt8? { get }
 }
@@ -77,6 +79,32 @@ public final class MainWork: @unchecked Sendable {
     private func doAll() { while let f = next() { f() } }
 }
 
+/// How long the black stays after the Mac is locked. macOS says "locked" before the lock screen is there: in a
+/// virtual Mac the desktop was in plain sight for up to a second in between.
+public struct LockScreenWait {
+    /// From when `lockShows` is true until nothing of the desktop shows through: the lock screen fades in.
+    static let fades: TimeInterval = 0.5
+    /// If the lock screen can't be found: so long after the Mac was locked. The black isn't left on it.
+    static let longest: TimeInterval = 2
+
+    public enum Step: Equatable, Sendable {
+        case notLocked, drawing
+        /// The black may go: the lock screen is there, or somebody signed in meanwhile.
+        case over
+    }
+    private var locked: TimeInterval?, shown: TimeInterval?
+
+    public init() {}
+
+    public mutating func look(isLocked: Bool, shows: () -> Bool, now: TimeInterval) -> Step {
+        guard isLocked else { return locked == nil ? .notLocked : .over }
+        let since = locked ?? now
+        locked = since
+        shown = shows() ? shown ?? now : nil
+        return now - since >= Self.longest || shown.map { now - $0 >= Self.fades } ?? false ? .over : .drawing
+    }
+}
+
 public struct PrivacyMachine {
     /// How long the screens stay black without a session, waiting for the same viewer.
     public static let grace: TimeInterval = 10
@@ -105,7 +133,7 @@ public struct PrivacyMachine {
         case off
         /// `alone`: since when no session has been there.
         case on(viewer: Data, alone: TimeInterval?)
-        /// Black until the computer is locked. `reason` is for the viewer.
+        /// Black until the computer is locked and shows its lock screen. `reason` is for the viewer.
         case locking(since: TimeInterval, tries: Int, reason: UInt8)
         /// Locked, or allowed to be seen. Off once the black is really gone.
         case going(since: TimeInterval, reason: UInt8)
@@ -117,6 +145,8 @@ public struct PrivacyMachine {
     /// Ends this process, and the black with it.
     private let die: () -> Void
     private var state = State.off
+    /// Of `locking`.
+    private var lockScreen = LockScreenWait()
     /// The session that runs now, if its viewer knows the privacy screen.
     private var session: (id: Int, tell: Tell, note: Note)?
     /// Of the sessions that had the screens black: the one that asked for it, and those in which its viewer
@@ -249,7 +279,7 @@ public struct PrivacyMachine {
             let event = event(now)
             // Locked by the viewer, a timeout or a policy: the lock protects the desktop now, and whoever
             // signs in at the computer must not end up in front of a black screen.
-            if curtain.isLocked { return show(event == .takenBack ? PrivacyReason.endedLocally : PrivacyReason.locked, now) }
+            if curtain.isLocked { return locking(event == .takenBack ? PrivacyReason.endedLocally : PrivacyReason.locked, now) }
             switch event {
             case .takenBack:
                 log("privacy screen: somebody at this Mac takes it back; locking")
@@ -269,8 +299,11 @@ public struct PrivacyMachine {
         case let .locking(since, tries, reason):
             _ = guarded(now)
             _ = event(now)
-            if curtain.isLocked {
+            let step = lockScreen.look(isLocked: curtain.isLocked, shows: { curtain.lockShows }, now: now)
+            if step == .over || step == .drawing && now - since >= Self.lockLimit {
                 show(reason, now)
+            } else if step == .drawing {
+                break
             } else if now - since >= Self.lockLimit {
                 log("privacy screen: this Mac is NOT locked; showing the desktop anyway")
                 show(PrivacyReason.notLocked, now)
@@ -301,6 +334,11 @@ public struct PrivacyMachine {
     private mutating func lock(_ reason: UInt8, _ now: TimeInterval) {
         guard case .on = state else { return }
         curtain.lock(again: 0)
+        locking(reason, now)
+    }
+
+    private mutating func locking(_ reason: UInt8, _ now: TimeInterval) {
+        lockScreen = LockScreenWait()
         state = .locking(since: now, tries: 1, reason: reason)
     }
 
@@ -449,14 +487,16 @@ public enum PrivacyGuard {
         }
     }
 
-    /// Locks the Mac, in every way there is. Not waited for longer than the way out allows.
-    public static func lock(isLocked: () -> Bool, _ lock: @escaping @Sendable (Int) -> Void) {
+    /// Locks the Mac, in every way there is. Not waited for longer than the way out allows. `shows`: also waits for
+    /// the lock screen (`PrivacyCurtain.lockShows`). nil: the black is gone already.
+    public static func lock(isLocked: () -> Bool, shows: (() -> Bool)?, _ lock: @escaping @Sendable (Int) -> Void) {
         let since = DispatchTime.now().uptimeNanoseconds
-        var tries = 0
-        while !isLocked() {
+        var tries = 0, screen = LockScreenWait()
+        while true {
             let t = Double(DispatchTime.now().uptimeNanoseconds - since) / 1e9
-            if t >= PrivacyMachine.lockLimit { return }
-            if t >= PrivacyMachine.lockAgain * Double(tries) {
+            let step = screen.look(isLocked: isLocked(), shows: shows ?? { false }, now: t)
+            if step == .over || step == .drawing && shows == nil || t >= PrivacyMachine.lockLimit { return }
+            if step == .notLocked, t >= PrivacyMachine.lockAgain * Double(tries) {
                 let n = tries
                 Thread.detachNewThread { lock(n) }
                 tries += 1

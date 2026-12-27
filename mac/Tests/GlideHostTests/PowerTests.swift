@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import GlideCore
 import Testing
@@ -23,10 +24,12 @@ private final class FakeDesk: PowerDesk {
 
 private final class FakeCurtain: PrivacyCurtain {
     private let mutex = NSLock()
-    private var black = false, locked = false, taken = false
+    private var black = false, locked = false, shows = true, taken = false
     /// Its windows close on the main thread, as the real ones do. Whether it was locked by then.
     var onMain = false
     private(set) var lockedFirst = false
+    /// The lock screen doesn't come before this is false.
+    var lockScreenIsLate: Bool { get { mutex.withLock { !shows } } set { mutex.withLock { shows = !newValue } } }
     var isBlack: Bool { mutex.withLock { black } }
     func takeBack() { mutex.withLock { taken = true } }
     func cover() -> String? { mutex.withLock { black = true }; return nil }
@@ -39,6 +42,7 @@ private final class FakeCurtain: PrivacyCurtain {
     func event() -> PrivacyEvent? { mutex.withLock { taken ? .takenBack : nil } }
     func lock(again: Int) { mutex.withLock { locked = true } }
     var isLocked: Bool { mutex.withLock { locked } }
+    var lockShows: Bool { mutex.withLock { shows } }
 }
 
 private final class FakeWatcher: PrivacyWatcher {
@@ -182,6 +186,36 @@ private func settled(_ isSo: () -> Bool) async {
         curtain.takeBack()
         #expect(await sent.has(.privacyState(on: false, reason: PrivacyReason.endedLocally)))
         #expect(curtain.isLocked && !curtain.isBlack)
+    }
+
+    /// macOS says "locked" before the lock screen is there. The desktop would be in plain sight in between.
+    @Test func staysBlackUntilTheLockScreenShows() async {
+        let s = session(privacyHost())
+        s.hide(true)
+        #expect(await sent.has(.privacyState(on: true, reason: PrivacyReason.asked)))
+        curtain.lockScreenIsLate = true
+        curtain.lock(again: 0)
+        try? await Task.sleep(nanoseconds: 700_000_000)
+        #expect(curtain.isBlack)
+        curtain.lockScreenIsLate = false
+        #expect(await sent.has(.privacyState(on: false, reason: PrivacyReason.locked)))
+        #expect(!curtain.isBlack)
+    }
+
+    /// The window list as macOS 27.3 gives it, on one and two displays.
+    @Test func knowsWhenTheLockScreenIsThere() {
+        func window(_ owner: String, _ f: CGRect, alpha: Double = 1) -> [String: Any] {
+            [kCGWindowOwnerName as String: owner, kCGWindowAlpha as String: alpha, kCGWindowBounds as String: f.dictionaryRepresentation]
+        }
+        let one = CGRect(x: 0, y: 0, width: 1280, height: 800), two = CGRect(x: 1280, y: -200, width: 1920, height: 1080)
+        let all = CGRect(x: -15000, y: -15000, width: 30000, height: 30000), ours = window("Glide", one), desktop = window("Finder", one)
+        #expect(!ScreenLock.isDrawn([one], windows: [ours, desktop]))
+        #expect(!ScreenLock.isDrawn([one], windows: [ours, window("loginwindow", all, alpha: 0), desktop]))
+        #expect(!ScreenLock.isDrawn([one], windows: [ours, window("loginwindow", one), window("loginwindow", all, alpha: 0)]))
+        #expect(ScreenLock.isDrawn([one], windows: [ours, window("loginwindow", one), window("loginwindow", all)]))
+        #expect(!ScreenLock.isDrawn([one, two], windows: [window("loginwindow", one)]))
+        #expect(ScreenLock.isDrawn([one, two], windows: [window("loginwindow", one), window("loginwindow", two)]))
+        #expect(!ScreenLock.isDrawn([], windows: [window("loginwindow", all)]))
     }
 
     @Test func hidesNothingWithoutTheSecondProcess() async {
