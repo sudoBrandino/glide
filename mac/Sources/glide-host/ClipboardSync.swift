@@ -137,6 +137,7 @@ final class ClipboardSync: @unchecked Sendable {
             t.tolerance = 0.05
             RunLoop.main.add(t, forMode: .common)
             timer = t
+            Self.watching.add(self)
             log((Self.isOn(follows) ? "sync on" : "sync off in the viewer, which can turn it on") + (syncConcealed ? " (syncing concealed items too)" : "") + accessNote())
         }
     }
@@ -168,6 +169,7 @@ final class ClipboardSync: @unchecked Sendable {
         stopped = true
         timer?.invalidate()
         timer = nil
+        Self.watching.remove(self)
         removeSecret()
         takeBack()
     }
@@ -249,6 +251,11 @@ final class ClipboardSync: @unchecked Sendable {
 
     /// Look at the pasteboard now rather than at the next poll. Main thread.
     func look() { if timer != nil { poll() } }
+
+    /// The same in every session, as viewer and as host. Main thread.
+    static func lookAll() { for s in watching.allObjects { s.look() } }
+    /// Those that have started.
+    private static let watching = NSHashTable<ClipboardSync>.weakObjects()
 
     private func step(_ s: CopiedFilesGate.Step) {
         switch s {

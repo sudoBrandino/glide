@@ -514,7 +514,66 @@ private func secureShownTests() {
     let other = { (m: ClientMessage) in ClientMessage.stream(.data(stream: 1, inner: m.encoded)) }
     check(other(.mouseMove(x: 0, y: 0)).isInput && !other(.requestKeyframe).isInput && !ClientMessage.stream(.focus(stream: 1)).isInput, "secure shown: input for another display is input")
     keyboardTurnTests()
+    protectedClipboardTests()
     secureUnseenTests()
+}
+
+/// What is copied while a protected screen is up in one session goes to no computer, however short it was up.
+private func protectedClipboardTests() {
+    let screens = ProtectedScreens()
+    var any = false, copies = 0
+    /// Another session's sync, which looks by itself only now and then.
+    var gate = ClipboardLockGate(), seen = 0, sent: [Int] = []
+    func look() {
+        let changed = copies != seen
+        seen = copies
+        if gate.poll(locked: screens.isAny, changed: changed) == .look, changed { sent.append(copies) }
+    }
+    func follow(_ now: Bool) { any = now; screens.follow({ any }, look: look) }
+    look()
+    copies = 1
+    look()
+    check(sent == [1], "protected clipboard: a copy goes out while no protected screen is up")
+
+    // Up and gone between two looks.
+    follow(true)
+    check(screens.isAny, "protected clipboard: up")
+    copies = 2
+    follow(false)
+    check(!screens.isAny, "protected clipboard: gone")
+    look(); look()
+    check(sent == [1], "protected clipboard: copied in between, it stays here")
+    copies = 3
+    look()
+    check(sent == [1, 3], "protected clipboard: what is copied after that goes")
+
+    // Copied right before it came, and not looked at yet: it could be the password for it.
+    copies = 4
+    follow(true)
+    follow(false)
+    look()
+    check(sent == [1, 3], "protected clipboard: copied just before, it stays here too")
+
+    // Nothing to look at while nothing changes.
+    var looks = 0
+    for now in [false, false, true, true, false, false] {
+        any = now
+        screens.follow({ any }) { looks += 1 }
+    }
+    check(looks == 2, "protected clipboard: once when it comes, once when it goes")
+
+    // To look can end the session that shows it, or bring the next one.
+    any = true
+    screens.follow({ any }) { any = false; screens.follow({ any }) { looks += 100 } }
+    check(!screens.isAny && looks == 2, "protected clipboard: it was over while they looked")
+    any = true
+    screens.follow({ any }) {}
+    any = false
+    screens.follow({ any }) { any = true }
+    check(screens.isAny, "protected clipboard: the next one came while they looked")
+    any = false
+    screens.follow({ any }) {}
+    check(!screens.isAny, "protected clipboard: at rest")
 }
 
 /// Nothing that another computer causes takes the keyboard from somebody who types on a protected screen.

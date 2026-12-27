@@ -1,14 +1,13 @@
 import AppKit
 import GlideCore
-import os
 
 /// `KeyboardTurns` for all sessions, with the clock and the clicks that it needs. It isn't part of a session: the wait goes
 /// on when a connection ends. Main thread only.
 final class SessionTurns {
     static let shared = SessionTurns()
-    private static let shown = OSAllocatedUnfairLock(initialState: false)
+    private static let screens = ProtectedScreens()
     /// A protected screen is up in one of the sessions. Any thread.
-    static var isAnyProtected: Bool { shown.withLock { $0 } }
+    static var isAnyProtected: Bool { screens.isAny }
 
     private let turns = KeyboardTurns<ObjectIdentifier>()
     private var timer: Timer?
@@ -31,8 +30,7 @@ final class SessionTurns {
 
     /// Only while somebody may still be typing.
     private func watch() {
-        let any = turns.isAnyProtected
-        Self.shown.withLock { $0 = any }
+        Self.screens.follow({ turns.isAnyProtected }, look: ClipboardSync.lookAll)
         guard turns.isPausing != (timer != nil) else { return }
         guard turns.isPausing else {
             timer?.invalidate()
