@@ -232,7 +232,8 @@ other one. It also locks when you restart, shut down, sign out or put the comput
 Glide quits there.
 
 The lock protects your desktop only if you need a password to get back in. Glide can't tell whether your Windows
-account has one. On Linux you need a screen locker (hyprlock, swaylock or Omarchy's own). A Mac set never to ask
+account has one. On Linux you need a screen locker (hyprlock, swaylock or Omarchy's own). If you gave hyprlock a grace
+period, moving the mouse during it opens the desktop without a password. A Mac set never to ask
 for a password after locking (System Settings → **Lock Screen**) doesn't hide its screen.
 
 Good to know, on every computer:
@@ -241,8 +242,9 @@ Good to know, on every computer:
 - **Tools that change or press keys** (key remappers, macro tools): keys pressed there through one can reach the hidden
   desktop. Its Esc takes the computer back as well, on a Mac and on Windows. If one presses Esc by itself, that ends it, too.
 - **Glide waits up to 5 seconds** for the lock screen, so nobody is shut out of their own computer. If it can't tell
-  when the lock screen appears, it waits briefly after the computer reports that it's locked. If locking fails,
-  the desktop shows again. If you're still connected, Glide warns you and offers to try again where it can.
+  when the lock screen appears, it waits briefly after the computer reports that it's locked. If locking fails, or
+  somebody there signs in before the black is gone, the desktop shows. If you're still connected, Glide warns you that the
+  computer isn't locked and offers to lock it where it can.
 - **If Glide hangs,** a helper locks the computer and closes Glide. **If Glide crashes,** the desktop can show
   for a moment before the helper locks it.
 

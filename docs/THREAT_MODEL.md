@@ -451,16 +451,18 @@ somebody who prepares the computer, opens it up or runs programs on it.
   quits. It also locks 10 seconds after the session ends unless the same viewer reconnects. Glide recognizes that
   viewer by its static key. Another viewer gets no picture and no input while Glide waits for the lock.
 - **The system can report a lock before it draws the lock screen.** Glide keeps the screens black until the lock
-  screen covers the desktop. If it can't tell when that happens, it waits another 1.5 seconds after the lock on Linux
-  or 2 seconds on a Mac, within the 5 seconds below. On a Mac, a screen saver that still lets you back in without
+  screen covers the desktop. On Hyprland it waits another 1.5 seconds after that, because hyprlock can fade in from a
+  picture of the desktop. If it can't tell when the lock screen is there, as on Sway, it waits 1.5 seconds after the lock
+  on Linux or 2 seconds on a Mac. All of this is within the 5 seconds below. On a Mac, a screen saver that still lets you back in without
   a password leaves the desktop hidden underneath.
 - **The way out can't be taken away.** Input from the viewer never counts as the way out, and nothing the viewer
   sends, or doesn't read, can switch it off or hold it up. After somebody took the screen back, no viewer can hide it
   again for 10 minutes, and a viewer never does so by itself. A restart of Glide or of the computer, which a viewer may
   ask for, ends these 10 minutes. Glide waits at most 5 seconds for the lock screen so nobody is shut out of the
-  computer. If locking failed, Glide warns a connected viewer. It warns before the start if the host can't lock or
+  computer. If locking failed, or somebody signed in before the black was gone, Glide tells a connected viewer that the
+  computer isn't locked. It warns before the start if the host can't lock or
   if Glide can't tell whether the account has a password. A Mac set never to ask for a password after locking
-  doesn't hide its screen at all.
+  doesn't hide its screen at all. A grace period in hyprlock lets anyone in without a password while it lasts.
 - **If Glide crashes** or is killed, the system takes the black away at once, because the windows (or the color tables) belong
   to the process. A small second process waits for exactly that and locks the computer. The desktop can be seen
   for a moment. On test machines with Windows, the lock came less than 0.1 seconds later. Without this second process

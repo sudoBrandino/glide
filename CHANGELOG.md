@@ -174,6 +174,9 @@ there.
 
 - The Mac app is signed with an Apple Developer ID and notarized by Apple, so macOS no longer blocks it the first time and
   the way through **Open Anyway** is gone.
+- Mac: the `.dmg` opens as a small window that says what to do, with Glide on the left and Applications on the right.
+  Opened straight from there, Glide first offers to move itself to Applications: it can only be controlled from there, so
+  macOS asks for the permissions once and for the right copy.
 - Mac: Glide leads you through the new way macOS 27 allows the mouse and keyboard. The permission that was called
   Accessibility is **System & App Protection Override** from 27.3 on and takes several clicks, which Glide shows beside System
   Settings. If System Settings stays on another page, **Open the Right Page** in these steps gets you there. If only some apps
@@ -263,7 +266,7 @@ there.
 - The connection bar in full screen shows longer names in full.
 - **Remove…** also forgets which of the computer's displays you last chose.
 - Opening a new Glide from the `.dmg` after quitting the old one ran it from there and installed nothing, so the old one was
-  back after a restart. Glide now offers to move itself to Applications.
+  back after a restart.
 - When one Glide took over from another, at login or after an update, it could run without answering the installer, updates
   and other copies of Glide until it was restarted.
 - **Allow…** for Screen Recording could take Glide off the list that it opened, so there was nothing to switch on. Glide
