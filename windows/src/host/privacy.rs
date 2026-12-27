@@ -19,6 +19,8 @@ pub const GRACE: Duration = Duration::from_secs(10);
 const LOCK_LIMIT: Duration = Duration::from_secs(5);
 /// If it isn't locked after so long, it is tried again, in another way if there is one.
 const LOCK_AGAIN: Duration = Duration::from_millis(1500);
+/// From "locked" to a lock screen that hides the desktop, where the system doesn't tell ([`LockScreen::Unknown`]).
+const LOCK_SHOWS: Duration = Duration::from_millis(1500);
 const TICK: Duration = Duration::from_millis(100);
 /// How often the second process hears that this one still works.
 const BEAT: Duration = Duration::from_secs(1);
@@ -57,7 +59,62 @@ pub trait Curtain: Send {
     /// Starts locking the computer. `again`: how often that was tried already without success; the
     /// second time on, in another way if there is one. Doesn't wait ([`in_background`]).
     fn lock(&mut self, again: u32);
-    fn locked(&mut self) -> bool;
+    /// None: the system doesn't say, or not in time.
+    fn locked(&mut self) -> Option<bool>;
+    /// Asked once it is locked: a system can say that before it has drawn its lock screen.
+    fn lock_screen(&mut self) -> LockScreen;
+}
+
+/// What of the lock screen is on the computer's screens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockScreen {
+    /// Nothing: the desktop still shows.
+    NotYet,
+    /// It is there and covers the desktop.
+    Up,
+    /// It fades in from a picture of the desktop. Count from the answer, not the start of a slow query.
+    FadingUntil(Instant),
+    /// The system doesn't tell.
+    Unknown,
+}
+
+/// From the order to lock until the black may go.
+#[derive(Clone, Copy, Default)]
+struct Wait {
+    /// Since when it is locked.
+    locked: Option<Instant>,
+    /// From then on, nothing of the desktop shows without the black.
+    hides: Option<Instant>,
+    /// The system tells what its lock screen does, so it also knows when somebody signed in.
+    tells: bool,
+}
+
+impl Wait {
+    /// True = the black may go. Also when it is unlocked again: somebody signed in, and must not end up in front of a
+    /// black screen.
+    fn over(&mut self, locked: Option<bool>, screen: impl FnOnce() -> LockScreen, now: Instant) -> bool {
+        match locked {
+            Some(true) => {
+                let since = *self.locked.get_or_insert(now);
+                if self.hides.is_none() {
+                    let screen = screen();
+                    self.tells = screen != LockScreen::Unknown;
+                    self.hides = match screen {
+                        LockScreen::NotYet => None,
+                        LockScreen::Up => Some(now),
+                        LockScreen::FadingUntil(end) => Some(end),
+                        LockScreen::Unknown => Some(since + LOCK_SHOWS),
+                    };
+                }
+            }
+            Some(false) if self.tells => return true,
+            // Maybe only a locker that ended before it had locked anything.
+            Some(false) => *self = Wait::default(),
+            // A busy desktop that doesn't answer isn't unlocked.
+            None => {}
+        }
+        self.hides.is_some_and(|t| now >= t)
+    }
 }
 
 /// Tells the viewer (`PrivacyState`). It must not wait for the network: Esc would have to wait as well.
@@ -89,8 +146,8 @@ enum State {
     Off,
     /// `alone`: since when no session has been there.
     On { viewer: ViewerKey, alone: Option<Instant> },
-    /// Black until the computer is locked. `reason` is for the viewer.
-    Locking { since: Instant, tries: u32, reason: u8 },
+    /// Black until the lock screen is up. `reason` is for the viewer.
+    Locking { since: Instant, tries: u32, reason: u8, wait: Wait },
     /// Locked, or allowed to be seen. Off once the black is really gone.
     Going { since: Instant, reason: u8 },
 }
@@ -151,7 +208,7 @@ impl Machine {
             log("privacy screen: refused: somebody at this computer took it back a short while ago");
             return self.tell(false, PRIVACY_TAKEN_BACK);
         }
-        if self.curtain.locked() {
+        if self.curtain.locked() == Some(true) {
             return self.tell(false, PRIVACY_LOCKED);
         }
         // Before the desktop is hidden: from then on, dying must lock it.
@@ -251,7 +308,26 @@ impl Machine {
     fn lock(&mut self, reason: u8, now: Instant) {
         if let State::On { .. } = self.state {
             self.curtain.lock(0);
-            self.state = State::Locking { since: now, tries: 1, reason };
+            self.state = State::Locking { since: now, tries: 1, reason, wait: Wait::default() };
+        }
+    }
+
+    fn see_it_locked(&mut self, now: Instant) {
+        let State::Locking { since, tries, reason, mut wait } = self.state else { return };
+        let locked = self.curtain.locked();
+        let waited = now.saturating_duration_since(since);
+        if wait.over(locked, || self.curtain.lock_screen(), now) || waited >= LOCK_LIMIT && wait.locked.is_some() {
+            // Somebody signed in meanwhile: nobody may think that it is still locked.
+            return self.show(if locked == Some(false) { PRIVACY_NOT_LOCKED } else { reason }, now);
+        }
+        self.state = State::Locking { since, tries, reason, wait };
+        if waited >= LOCK_LIMIT {
+            log("privacy screen: this computer is NOT locked; showing the desktop anyway");
+            self.show(PRIVACY_NOT_LOCKED, now);
+        } else if wait.locked.is_none() && waited >= LOCK_AGAIN * tries {
+            log("privacy screen: not locked yet; trying again");
+            self.curtain.lock(tries);
+            self.state = State::Locking { since, tries: tries + 1, reason, wait };
         }
     }
 
@@ -287,8 +363,10 @@ impl Machine {
                 let event = self.event(now);
                 // Locked by the viewer, a timeout or a policy: the lock protects the desktop now, and
                 // whoever signs in at the computer must not end up in front of a black screen.
-                if self.curtain.locked() {
-                    return self.show(if event == Some(Event::TakenBack) { PRIVACY_ENDED_LOCALLY } else { PRIVACY_LOCKED }, now);
+                if self.curtain.locked() == Some(true) {
+                    let reason = if event == Some(Event::TakenBack) { PRIVACY_ENDED_LOCALLY } else { PRIVACY_LOCKED };
+                    self.state = State::Locking { since: now, tries: 1, reason, wait: Wait::default() };
+                    return self.see_it_locked(now);
                 }
                 match event {
                     Some(Event::TakenBack) => {
@@ -310,20 +388,10 @@ impl Machine {
                     None => {}
                 }
             }
-            State::Locking { since, tries, reason } => {
+            State::Locking { .. } => {
                 let _ = self.guarded(now);
                 let _ = self.event(now);
-                let waited = now.saturating_duration_since(since);
-                if self.curtain.locked() {
-                    self.show(reason, now);
-                } else if waited >= LOCK_LIMIT {
-                    log("privacy screen: this computer is NOT locked; showing the desktop anyway");
-                    self.show(PRIVACY_NOT_LOCKED, now);
-                } else if waited >= LOCK_AGAIN * tries {
-                    log("privacy screen: not locked yet; trying again");
-                    self.curtain.lock(tries);
-                    self.state = State::Locking { since, tries: tries + 1, reason };
-                }
+                self.see_it_locked(now);
             }
             State::Going { .. } => self.see_it_gone(now),
         }
@@ -410,10 +478,10 @@ pub fn host(curtain: impl FnOnce() -> Box<dyn Curtain>) -> &'static Privacy {
     HOST.get_or_init(|| Privacy::start(curtain(), Box::new(watch)))
 }
 
-/// The host quits: nobody finds an unlocked desktop. Bounded.
+/// The host quits: nobody finds an unlocked desktop. Bounded. The viewer has heard it before its connection ends.
 pub fn quit() {
-    if let Some(p) = HOST.get() {
-        p.finish();
+    if HOST.get().is_some_and(Privacy::finish) {
+        std::thread::sleep(super::power::FLUSH);
     }
 }
 
@@ -433,6 +501,7 @@ impl Privacy {
         let run = move || {
             let mut m = Machine { curtain, state: State::Off, session: None, notes: Vec::new(), taken_back: None, start_guard, guard: None, beaten: None, die: || std::process::abort() };
             let mut waiting: Vec<mpsc::Sender<()>> = Vec::new();
+            let mut quitting: Vec<mpsc::Sender<()>> = Vec::new();
             loop {
                 let cmd = if m.off() { rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected) } else { rx.recv_timeout(TICK) };
                 let now = Instant::now();
@@ -449,7 +518,9 @@ impl Privacy {
                     }
                     Ok(Cmd::Finish(done)) => {
                         m.lock(PRIVACY_LOCKED, now);
-                        waiting.push(done);
+                        if !m.off() {
+                            quitting.push(done);
+                        }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -458,6 +529,12 @@ impl Privacy {
                 *KEEPS.lock().unwrap_or_else(PoisonError::into_inner) = m.keeps();
                 if m.over() {
                     waiting.clear(); // dropping them answers
+                }
+                // A viewer only needs the lock. Exiting also closes the connection that restores the colours.
+                if m.off() {
+                    for q in quitting.drain(..) {
+                        let _ = q.send(());
+                    }
                 }
             }
         };
@@ -484,22 +561,24 @@ impl Privacy {
     }
 
     fn claim(&self, viewer: ViewerKey, able: bool) {
-        self.wait(|done| Cmd::Claim(viewer, able, done));
+        self.wait(|done| Cmd::Claim(viewer, able, done), LOCK_LIMIT + Duration::from_secs(1));
     }
 
     pub fn ended(&self, session: u64) {
         self.send(Cmd::Ended(session));
     }
 
-    /// Locks the computer if the screens are black, and returns when that is over.
-    pub fn finish(&self) {
-        self.wait(Cmd::Finish);
+    /// Locks the computer if the screens are black, and returns when that is over. True: they were, and the viewer is
+    /// being told.
+    pub fn finish(&self) -> bool {
+        self.wait(Cmd::Finish, LOCK_LIMIT + GONE)
     }
 
-    fn wait(&self, c: impl FnOnce(mpsc::Sender<()>) -> Cmd) {
+    /// Dropping the sender answers as well: false.
+    fn wait(&self, c: impl FnOnce(mpsc::Sender<()>) -> Cmd, limit: Duration) -> bool {
         let (tx, rx) = mpsc::channel();
         self.send(c(tx));
-        let _ = rx.recv_timeout(LOCK_LIMIT + Duration::from_secs(1));
+        rx.recv_timeout(limit).is_ok()
     }
 }
 
@@ -619,8 +698,9 @@ fn listen(heard: &mpsc::Receiver<u8>, first: Duration, hung: Duration, gone: Dur
     }
 }
 
-/// The second process's `main`. `lock`: see [`Curtain::lock`], but it may wait.
-pub fn guard_main(lock: fn(u32), locked: fn() -> bool) {
+/// The second process's `main`. The first three: see [`Curtain`], but `lock` may wait. `ended`: the host that hung is
+/// dead, and its black has to go.
+pub fn guard_main(lock: fn(u32), locked: fn() -> Option<bool>, lock_screen: fn() -> LockScreen, ended: fn()) {
     // Stopping the host's service ends all its processes; this one is needed for a moment longer.
     #[cfg(unix)]
     // SAFETY: ignoring a signal needs no handler.
@@ -647,20 +727,34 @@ pub fn guard_main(lock: fn(u32), locked: fn() -> bool) {
     if end == End::Over {
         return;
     }
-    // Locked first, then the black goes: also when it is this process that takes it away. The lock
-    // itself may hang, so it isn't waited for.
-    let since = Instant::now();
-    let mut tries = 0;
-    while !locked() && since.elapsed() < LOCK_LIMIT {
-        if since.elapsed() >= LOCK_AGAIN * tries {
+    // Locked first, then the black goes: also when it is this process that takes it away.
+    lock_first(end == End::Died, lock, locked, lock_screen);
+    if end == End::Hangs && host.end() {
+        ended();
+    }
+}
+
+/// `died`: the black is gone already. The lock itself may hang, so it isn't waited for.
+fn lock_first(died: bool, lock: fn(u32), locked: fn() -> Option<bool>, lock_screen: fn() -> LockScreen) {
+    let mut since = Instant::now();
+    let (mut tries, mut wait) = (0, Wait::default());
+    while !wait.over(locked(), lock_screen, Instant::now()) {
+        if wait.locked.is_some() {
+            if died {
+                break;
+            }
+        } else if since.elapsed() >= LOCK_AGAIN * tries {
             let n = tries;
+            if n == 0 {
+                since = Instant::now(); // A desktop that hangs can take long to say that it isn't locked.
+            }
             let _ = std::thread::Builder::new().name("glide-lock".into()).spawn(move || lock(n));
             tries += 1;
         }
+        if since.elapsed() >= LOCK_LIMIT {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(20));
-    }
-    if end == End::Hangs {
-        host.end();
     }
 }
 
@@ -675,13 +769,19 @@ impl Host {
         Some(Host(unsafe { libc::getppid() })).filter(|h| h.0 > 1)
     }
 
-    fn end(&self) {
+    /// True = it is dead, and its connections are closed.
+    fn end(&self) -> bool {
         // SAFETY: numbers only. An orphan has another parent, so this is still the host.
-        unsafe {
-            if libc::getppid() == self.0 {
-                libc::kill(self.0, libc::SIGKILL);
-            }
+        let there = || unsafe { libc::getppid() } == self.0;
+        if there() {
+            // SAFETY: as above.
+            unsafe { libc::kill(self.0, libc::SIGKILL) };
         }
+        let since = Instant::now();
+        while there() && since.elapsed() < GONE {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        !there()
     }
 }
 
@@ -698,9 +798,9 @@ impl Host {
         unsafe { OpenProcess(PROCESS_TERMINATE, false, id) }.ok().map(Host)
     }
 
-    fn end(&self) {
+    fn end(&self) -> bool {
         // SAFETY: the handle of `parent`.
-        let _ = unsafe { windows::Win32::System::Threading::TerminateProcess(self.0, 1) };
+        unsafe { windows::Win32::System::Threading::TerminateProcess(self.0, 1) }.is_ok()
     }
 }
 
@@ -714,6 +814,10 @@ mod tests {
         locked: bool,
         /// Locking works.
         locks: bool,
+        /// Once it is locked. None: it is up.
+        screen: Option<LockScreen>,
+        /// It doesn't say whether it is locked.
+        busy: bool,
         fails: bool,
         /// The black window hangs.
         sticks: bool,
@@ -753,8 +857,14 @@ mod tests {
             d.log.push(["lock", "again", "another way"][again.min(2) as usize]);
             d.locked = d.locks;
         }
-        fn locked(&mut self) -> bool {
-            self.0.lock().unwrap().locked
+        fn locked(&mut self) -> Option<bool> {
+            let d = self.0.lock().unwrap();
+            (!d.busy).then_some(d.locked)
+        }
+        fn lock_screen(&mut self) -> LockScreen {
+            let d = self.0.lock().unwrap();
+            assert!(d.locked, "asked only then");
+            d.screen.unwrap_or(LockScreen::Up)
         }
     }
 
@@ -835,6 +945,113 @@ mod tests {
         m.tick(now);
         assert_eq!(desk.lock().unwrap().log, ["black", "lock", "shown"]);
         assert_eq!(t.lock().unwrap()[1..], [(false, PRIVACY_ENDED_LOCALLY)]);
+    }
+
+    #[test]
+    fn black_until_the_lock_screen_is_up() {
+        type Ends = fn(&mut Machine, &Arc<Mutex<Desk>>, Instant);
+        let ways: [(&str, Ends, u8); 4] = [
+            ("taken back", |_, d, _| d.lock().unwrap().event = Some(Event::TakenBack), PRIVACY_ENDED_LOCALLY),
+            ("the viewer is gone", |m, _, now| m.ended(1, now - GRACE), PRIVACY_LOCKED),
+            ("quitting", |m, _, now| m.lock(PRIVACY_LOCKED, now), PRIVACY_LOCKED),
+            ("locked from elsewhere", |_, d, _| d.lock().unwrap().locked = true, PRIVACY_LOCKED),
+        ];
+        for (what, end, reason) in ways {
+            let (mut m, desk, t, now) = machine(true);
+            let (later, tell) = told();
+            desk.lock().unwrap().screen = Some(LockScreen::NotYet);
+            end(&mut m, &desk, now);
+            m.tick(now);
+            m.tick(now + TICK);
+            m.began([1; 32], session(2, tell), now + TICK);
+            m.tick(now + LOCK_LIMIT - SEC);
+            assert!(desk.lock().unwrap().black && desk.lock().unwrap().locked && !m.over(), "{what}");
+            assert!(!m.claim([1; 32], true, now + LOCK_LIMIT - SEC), "{what}: a new session waits");
+            assert_eq!((t.lock().unwrap().len(), later.lock().unwrap().len()), (1, 0), "{what}: nobody hears that it is over");
+            desk.lock().unwrap().screen = None;
+            m.tick(now + LOCK_LIMIT - SEC);
+            assert!(m.off() && !desk.lock().unwrap().black, "{what}");
+            assert_eq!(*later.lock().unwrap(), [(false, reason)], "{what}");
+            assert!(desk.lock().unwrap().log.iter().filter(|l| **l != "black" && **l != "shown").count() <= 1, "{what}: locked once is enough");
+        }
+    }
+
+    #[test]
+    fn a_lock_screen_that_never_comes_ends_it_too() {
+        let (mut m, desk, t, now) = machine(true);
+        desk.lock().unwrap().screen = Some(LockScreen::NotYet);
+        desk.lock().unwrap().event = Some(Event::TakenBack);
+        m.tick(now);
+        m.tick(now + LOCK_LIMIT - TICK);
+        assert!(desk.lock().unwrap().black);
+        // The limit counts from the start, not from the lock. Then the system is too busy to answer.
+        desk.lock().unwrap().busy = true;
+        m.tick(now + LOCK_LIMIT);
+        assert!(m.off() && !desk.lock().unwrap().black);
+        assert_eq!(t.lock().unwrap()[1..], [(false, PRIVACY_ENDED_LOCALLY)]);
+    }
+
+    #[test]
+    fn a_system_that_does_not_tell_gets_a_moment() {
+        let (mut m, desk, _, now) = machine(false);
+        desk.lock().unwrap().screen = Some(LockScreen::Unknown);
+        m.lock(PRIVACY_LOCKED, now);
+        m.tick(now + SEC);
+        desk.lock().unwrap().locked = true;
+        m.tick(now + SEC);
+        m.tick(now + SEC + LOCK_SHOWS - TICK);
+        assert!(desk.lock().unwrap().black);
+        m.tick(now + SEC + LOCK_SHOWS);
+        assert!(!desk.lock().unwrap().black);
+    }
+
+    #[test]
+    fn a_locker_that_dies_is_nobody_who_signs_in() {
+        let (mut m, desk, t, now) = machine(true);
+        desk.lock().unwrap().screen = Some(LockScreen::Unknown);
+        desk.lock().unwrap().locked = true;
+        m.tick(now);
+        (desk.lock().unwrap().locked, desk.lock().unwrap().locks) = (false, false);
+        m.tick(now + SEC);
+        assert!(desk.lock().unwrap().black && !m.over());
+        m.tick(now + LOCK_AGAIN);
+        assert_eq!(desk.lock().unwrap().log, ["black", "again"]);
+        m.tick(now + LOCK_LIMIT);
+        assert_eq!(t.lock().unwrap()[1..], [(false, PRIVACY_NOT_LOCKED)]);
+    }
+
+    #[test]
+    fn a_lock_screen_that_fades_in_hides_the_desktop_first() {
+        let (mut m, desk, _, now) = machine(true);
+        desk.lock().unwrap().screen = Some(LockScreen::NotYet);
+        m.lock(PRIVACY_LOCKED, now);
+        m.tick(now + SEC);
+        // The answer comes half a second after the question. None of that time counts towards the fade.
+        let end = now + SEC * 3 + SEC / 2;
+        desk.lock().unwrap().screen = Some(LockScreen::FadingUntil(end));
+        m.tick(now + SEC * 2);
+        m.tick(end - TICK);
+        assert!(desk.lock().unwrap().black);
+        // The system may be busy with that.
+        desk.lock().unwrap().busy = true;
+        m.tick(end);
+        assert!(!desk.lock().unwrap().black);
+    }
+
+    #[test]
+    fn whoever_signs_in_meanwhile_sees_the_desktop() {
+        let (mut m, desk, t, now) = machine(true);
+        desk.lock().unwrap().screen = Some(LockScreen::NotYet);
+        m.lock(PRIVACY_LOCKED, now);
+        m.tick(now);
+        desk.lock().unwrap().busy = true;
+        m.tick(now + TICK);
+        assert!(desk.lock().unwrap().black, "no answer isn't an open desktop");
+        *desk.lock().unwrap() = Desk { black: true, ..Default::default() };
+        m.tick(now + TICK * 2);
+        assert!(m.off() && !desk.lock().unwrap().black);
+        assert_eq!(t.lock().unwrap()[1..], [(false, PRIVACY_NOT_LOCKED)], "it is open now");
+        assert_eq!(desk.lock().unwrap().log, ["shown"], "not locked again");
     }
 
     #[test]
@@ -951,10 +1168,26 @@ mod tests {
     fn quitting_waits_for_the_lock() {
         let desk = Arc::new(Mutex::new(Desk { locks: true, ..Default::default() }));
         let p = Privacy::start(Box::new(Fake(desk.clone())), guards(&desk));
-        p.finish(); // nothing to do: at once
+        assert!(!p.finish(), "nothing to do: at once");
         p.switch([1; 32], true);
-        p.finish();
+        assert!(p.finish(), "the viewer is told");
         assert_eq!(desk.lock().unwrap().log, ["black", "lock", "shown"]);
+    }
+
+    #[test]
+    fn quitting_waits_for_the_colours_to_come_back() {
+        let desk = Arc::new(Mutex::new(Desk { locks: true, sticks: true, ..Default::default() }));
+        let p = Privacy::start(Box::new(Fake(desk.clone())), guards(&desk));
+        p.switch([1; 32], true);
+        let (done, quit) = mpsc::channel();
+        p.send(Cmd::Finish(done));
+        // This comes after Finish. A viewer can go on once locked, but the host must keep its connection open.
+        p.claim([2; 32], true);
+        assert_eq!(desk.lock().unwrap().guards.last(), Some(&"going"));
+        assert_eq!(quit.try_recv(), Err(mpsc::TryRecvError::Empty));
+        desk.lock().unwrap().black = false;
+        assert_eq!(quit.recv_timeout(GONE), Ok(()));
+        assert_eq!(desk.lock().unwrap().guards.last(), Some(&"over"));
     }
 
     #[test]
@@ -1140,6 +1373,23 @@ mod tests {
         assert_eq!(after(&[BEATS, GOING], true), End::Hangs, "the black is still there");
     }
 
+    #[test]
+    fn the_second_process_locks_however_long_the_desktop_hung() {
+        static ASKED: OnceLock<()> = OnceLock::new();
+        static LOCKED: OnceLock<Instant> = OnceLock::new();
+        let locked = || {
+            if ASKED.set(()).is_ok() {
+                std::thread::sleep(LOCK_LIMIT + TICK);
+            }
+            Some(LOCKED.get().is_some_and(|t| t.elapsed() >= SEC / 2))
+        };
+        let lock = |_| {
+            let _ = LOCKED.set(Instant::now());
+        };
+        lock_first(false, lock, locked, || LockScreen::Up);
+        assert_eq!(locked(), Some(true), "tried, and waited for");
+    }
+
     /// This test plays all three: itself, a host that says that the black should go and then hangs, and
     /// that one's second process. The host's program is gone by then, as after an update.
     #[cfg(target_os = "linux")]
@@ -1147,12 +1397,17 @@ mod tests {
     fn the_second_process_ends_a_host_that_hangs() {
         use std::os::unix::process::ExitStatusExt;
         const ROLE: &str = "GLIDE_TEST_GUARD";
+        const ENDED: &str = "GLIDE_TEST_ENDED";
         let role = |mut c: Command, role: &str| {
             c.args(["--exact", "host::privacy::tests::the_second_process_ends_a_host_that_hangs", "--nocapture"]).env(ROLE, role);
             c
         };
         match std::env::var(ROLE).as_deref() {
-            Ok("second") => return guard_main(|_| (), || true),
+            Ok("second") => {
+                static SINCE: OnceLock<Instant> = OnceLock::new();
+                let screen = || if SINCE.get_or_init(Instant::now).elapsed() >= SEC { LockScreen::Up } else { LockScreen::NotYet };
+                return guard_main(|_| (), || Some(true), screen, || std::fs::write(std::env::var(ENDED).unwrap(), std::os::unix::process::parent_id().to_string()).unwrap());
+            }
             Ok(_) => {
                 std::fs::remove_file(std::env::current_exe().unwrap()).unwrap();
                 // What the test program prints first isn't the answer.
@@ -1172,7 +1427,8 @@ mod tests {
         let copy = std::env::temp_dir().join(format!("glide-guard-test-{}", std::process::id()));
         std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
         let since = Instant::now();
-        let mut host = role(Command::new(&copy), "host").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let note = copy.with_extension("ended");
+        let mut host = role(Command::new(&copy), "host").env(ENDED, &note).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         let end = loop {
             if let Some(s) = host.try_wait().unwrap() {
                 break s;
@@ -1182,7 +1438,16 @@ mod tests {
         };
         assert!(!copy.exists());
         assert_eq!(end.signal(), Some(libc::SIGKILL));
-        assert!(since.elapsed() >= GONE);
+        assert!(since.elapsed() >= GONE + SEC, "not before the lock screen is up");
+        let parent = loop {
+            match std::fs::read_to_string(&note) {
+                Ok(p) if !p.is_empty() => break p,
+                _ => assert!(since.elapsed() < Duration::from_secs(40), "the black stays"),
+            }
+            std::thread::sleep(TICK);
+        };
+        std::fs::remove_file(&note).unwrap();
+        assert_ne!(parent, host.id().to_string(), "only once the host is dead");
     }
 
     #[cfg(unix)]

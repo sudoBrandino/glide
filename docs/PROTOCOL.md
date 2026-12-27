@@ -3736,7 +3736,7 @@ unlocked.
 | 1 | somebody at the computer took it back, and it is locked now |
 | 2 | it didn't work, or stopped working. If it was hidden before, the computer is locked now |
 | 3 | not allowed: turned off on the host, or by the session's permissions |
-| 4 | it ended, whatever the cause, and the computer could not be locked: its screens show the desktop. The viewer says so in a message that stays, and offers to lock it again |
+| 4 | it ended, whatever the cause, and the computer isn't locked: it couldn't be, or somebody signed in before the black went. Its screens show the desktop. The viewer says so in a message that stays, and offers to lock it |
 | 5 | the computer was locked: by the viewer, by itself, or because another viewer connected |
 | 6 | nothing would lock the computer if Glide crashed there (see below). If it was hidden before, the computer is locked now |
 | 7 | the host is set not to ask for a password after locking |
@@ -3767,11 +3767,12 @@ unlocked.
   asks for the privacy screen by itself, also not after an interruption.
 - **Nothing in the session holds the way out up.** The host doesn't wait for the network there: a viewer that stops
   reading changes nothing.
-- **Taking it back locks the computer first.** The host locks, waits until it is locked, and only then takes the
-  black away. It tries again after 1.5 and after 3 seconds, in another way if there is one. If the computer isn't
-  locked after 5 seconds, the host takes the black away all the same, because the way out always works (`reason` 4).
-  A Mac is locked up to a second before its lock screen is there: whatever ended it, the black stays until the lock
-  screen covers the displays, or for 2 seconds if the host can't tell.
+- **Taking it back locks the computer first.** The host locks, waits until the lock screen hides the desktop, and
+  only then takes the black away: a system can say that it is locked before it has drawn that (a Mac up to a second
+  before). Where the host can't tell, it waits 1.5 seconds more, a Mac 2. If somebody signs in meanwhile, the black
+  goes at once (`reason` 4). It tries to lock again after 1.5 and after 3 seconds, in another way if there is one.
+  After 5 seconds the host takes the black away all the same, because the way out always works (`reason` 4 if the
+  computer isn't locked then).
 - **It is over when the black is really gone.** Only then does the host send `PrivacyState {0, …}`.
 - **The end of the session does the same,** whatever ended it. The host first keeps the screen black for 10 seconds.
   If the same viewer is back by then, the new session has the privacy screen, and `PrivacyState {1, 0}` follows the

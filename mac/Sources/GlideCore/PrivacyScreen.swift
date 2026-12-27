@@ -301,9 +301,11 @@ public struct PrivacyMachine {
         case let .locking(since, tries, reason):
             _ = guarded(now)
             _ = event(now)
-            let step = lockScreen.look(isLocked: curtain.isLocked, shows: { curtain.lockShows }, now: now)
+            let isLocked = curtain.isLocked
+            let step = lockScreen.look(isLocked: isLocked, shows: { curtain.lockShows }, now: now)
             if step == .over || step == .drawing && now - since >= Self.lockLimit {
-                show(reason, now)
+                // Somebody signed in meanwhile: nobody may think that it is still locked.
+                show(isLocked ? reason : PrivacyReason.notLocked, now)
             } else if step == .drawing {
                 break
             } else if now - since >= Self.lockLimit {

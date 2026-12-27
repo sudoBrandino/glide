@@ -172,7 +172,7 @@ pub fn says_locked() -> bool {
 }
 
 /// None: Windows doesn't say whether this session is locked.
-fn lock_state() -> Option<bool> {
+pub(super) fn lock_state() -> Option<bool> {
     match session()?.SessionFlags as u32 {
         WTS_SESSIONSTATE_LOCK => Some(true),
         WTS_SESSIONSTATE_UNLOCK => Some(false),

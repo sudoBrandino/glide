@@ -146,7 +146,7 @@ impl HostPower {
             return None; // it was said before the screens went black
         }
         let title = format!("“{host}” is NOT locked");
-        let text = "Its screens show your desktop again, and locking it didn’t work. Anyone there can use it until it is locked.".into();
+        let text = "Its screens show your desktop again. Anyone there can use it until it is locked.".into();
         Some((Question { title, text, yes: "Lock it now", danger: false }, Chosen { what: What::Do(Action::Lock), connection: self.connection }))
     }
 
@@ -209,7 +209,7 @@ impl HostPower {
             PRIVACY_ASKED if was => format!("The screens of {the} show the desktop again"),
             PRIVACY_ASKED => return None,
             PRIVACY_ENDED_LOCALLY => format!("Somebody at {the} took it back. It is locked now"),
-            PRIVACY_NOT_LOCKED => format!("{} is NOT locked: its screens show the desktop, and locking it didn’t work", capital(the)),
+            PRIVACY_NOT_LOCKED => format!("{} is NOT locked: its screens show the desktop", capital(the)),
             PRIVACY_NO_GUARD if was => format!("The part of Glide that locks {the} after a crash stopped working, so it is locked now and its screens aren’t black any more"),
             PRIVACY_NO_GUARD => format!("Glide doesn’t hide the screen of {the}: the part that would lock it after a crash didn’t start there"),
             PRIVACY_NO_PASSWORD => format!("Glide doesn’t hide the screen of {the}: it is set not to ask for a password after locking"),

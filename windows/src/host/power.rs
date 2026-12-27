@@ -79,7 +79,7 @@ const PAUSE: Duration = Duration::from_secs(2);
 /// How often a session looks whether the computer's owner changed the switches.
 const LOOK: Duration = Duration::from_secs(1);
 /// For the answer to reach the viewer before the system stops the network.
-const FLUSH: Duration = Duration::from_millis(400);
+pub(super) const FLUSH: Duration = Duration::from_millis(400);
 
 /// So many wait at most. Nobody asks faster, and each one takes a moment.
 const WAITING: usize = 16;
@@ -316,7 +316,7 @@ impl Worker {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::host::privacy::Event;
+    use crate::host::privacy::{Event, LockScreen};
 
     /// Remembers what it was asked for, and does nothing.
     #[derive(Default)]
@@ -346,8 +346,11 @@ pub mod tests {
             None
         }
         fn lock(&mut self, _: u32) {}
-        fn locked(&mut self) -> bool {
-            false
+        fn locked(&mut self) -> Option<bool> {
+            Some(false)
+        }
+        fn lock_screen(&mut self) -> LockScreen {
+            LockScreen::Unknown
         }
     }
 

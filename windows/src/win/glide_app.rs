@@ -1527,7 +1527,9 @@ fn quit_now() {
     while Instant::now() < end && left() {
         std::thread::sleep(Duration::from_millis(50));
     }
-    stop_agent(Duration::from_secs(3));
+    // It ends sooner, unless it hangs. With hidden screens it may have to lock for up to 8 seconds, then it says
+    // goodbye to a managed session and takes secrets off the clipboard: 2 seconds each.
+    stop_agent(Duration::from_secs(13));
     super::packaged::wait_startup_task(Duration::from_secs(3));
     unsafe {
         PostQuitMessage(0);

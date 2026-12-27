@@ -7,7 +7,7 @@
 
 use super::inject::FROM_VIEWER;
 use super::{desktop, hr, power};
-use crate::host::privacy::{in_background, Curtain, Event};
+use crate::host::privacy::{in_background, Curtain, Event, LockScreen};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, OnceLock};
@@ -148,8 +148,12 @@ impl Curtain for Shade {
         in_background(move || power::try_lock(again).map_err(|e| hr(&e)));
     }
 
-    fn locked(&mut self) -> bool {
+    fn locked(&mut self) -> Option<bool> {
         power::locked()
+    }
+
+    fn lock_screen(&mut self) -> LockScreen {
+        power::lock_screen()
     }
 }
 
