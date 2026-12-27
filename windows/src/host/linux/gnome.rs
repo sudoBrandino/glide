@@ -6,7 +6,7 @@
 
 use super::bus::{missing, options, Bus};
 use super::cast::{Cast, CursorFeed};
-use super::inject::{Devices, Fingers, OnDisplay, Scroll, NOTCH};
+use super::inject::{Devices, Fingers, KeycodeTyper, OnDisplay, Scroll, NOTCH};
 use super::lock::Saw;
 use crate::pointer::Phase;
 use super::wl::{Output, Setup};
@@ -353,7 +353,8 @@ impl Link {
         if !has.contains(wl_seat::Capability::Pointer) {
             s.tell("NotifyPointerMotionRelative", (0.0f64, 0.0f64))?;
         }
-        Ok(Box::new(Input { session: s, link: self.clone(), display: display.into(), failed: None, scroll: Scroll::default(), at_top: true, at: (String::new(), 0.5), fingers: Fingers::default(), touched: false }))
+        let typer = KeycodeTyper::from_desktop().ok();
+        Ok(Box::new(Input { session: s, link: self.clone(), display: display.into(), failed: None, scroll: Scroll::default(), at_top: true, at: (String::new(), 0.5), fingers: Fingers::default(), touched: false, typer }))
     }
 }
 
@@ -488,6 +489,7 @@ struct Input {
     at: (String, f32),
     fingers: Fingers,
     touched: bool,
+    typer: Option<KeycodeTyper>,
 }
 
 impl Input {
@@ -535,8 +537,21 @@ impl Input {
 impl Devices for Input {
     fn key(&mut self, usage: u16, down: bool) {
         if let Some(code) = hid_to_evdev(usage) {
+            if let Some(t) = &mut self.typer {
+                t.note_key(code, down);
+            }
             self.tell("NotifyKeyboardKeycode", (code, down));
         }
+    }
+
+    fn types_text(&self) -> bool {
+        self.typer.is_some()
+    }
+
+    fn text(&mut self, text: &str) {
+        let Some(mut typer) = self.typer.take() else { return };
+        typer.type_text(text, None, |code, down| self.tell("NotifyKeyboardKeycode", (code, down)));
+        self.typer = Some(typer);
     }
 
     fn motion(&mut self, x: f32, y: f32) {

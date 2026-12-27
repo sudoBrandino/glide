@@ -4,7 +4,7 @@
 
 use super::bus::{options, Bus};
 use super::cast::{Cast, CursorFeed};
-use super::inject::{Devices, Scroll, NOTCH};
+use super::inject::{Devices, KeycodeTyper, Scroll, NOTCH};
 use super::wl::{Desktop, Output};
 use super::{gnome, lock, stop, Source};
 use crate::host::evdev::{button_to_evdev, hid_to_evdev};
@@ -68,9 +68,9 @@ fn displays() -> Option<Vec<OutputInfo>> {
 }
 
 impl Session {
-    fn ask() -> Result<Session, String> {
+    fn ask(cancel: Arc<Cancel>) -> Result<Session, String> {
         let bus = Bus::session()?;
-        let mut a = Asking { answer: Arc::default(), count: 0, bus };
+        let mut a = Asking { answer: Arc::default(), count: 0, bus, cancel };
         a.listen()?;
         let path = a.request(REMOTE, "CreateSession", STEP, |o| (with(o, [("session_handle_token", Box::new(token("s")))]),))?;
         let path = path.get("session_handle").and_then(|v| v.0.as_str()).ok_or("the portal gave no session")?.to_string();
@@ -165,11 +165,47 @@ fn pair(v: &dyn RefArg) -> Option<(i32, i32)> {
 
 type Answer = Arc<Mutex<Vec<(String, u32, PropMap)>>>;
 
+/// Cancels an in-flight portal prompt (`org.freedesktop.portal.Request.Close`) if the viewer leaves
+/// while the desktop is still asking.
+#[derive(Default)]
+struct Cancel {
+    ended: AtomicBool,
+    request: Mutex<Option<Path<'static>>>,
+}
+
+impl Cancel {
+    fn set_request(&self, req: Path<'static>) -> bool {
+        let mut slot = self.request.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.ended.load(Ordering::SeqCst) {
+            return false;
+        }
+        *slot = Some(req);
+        true
+    }
+
+    fn clear_request(&self) {
+        *self.request.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Marks the prompt cancelled and returns any active portal request path to close.
+    fn end(&self) -> Option<Path<'static>> {
+        self.ended.store(true, Ordering::SeqCst);
+        self.request.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
+fn close_request(path: &Path<'static>) {
+    if let Ok(bus) = Bus::session() {
+        let _ = bus.call::<()>(NAME, path, "org.freedesktop.portal.Request", "Close", ());
+    }
+}
+
 /// The portal answers a request with a signal of its own.
 struct Asking {
     bus: Bus,
     answer: Answer,
     count: u32,
+    cancel: Arc<Cancel>,
 }
 
 fn token(kind: &str) -> String {
@@ -191,16 +227,25 @@ impl Asking {
     }
 
     fn request<A: AppendAll>(&mut self, interface: &str, method: &str, limit: Duration, args: impl FnOnce(PropMap) -> A) -> Result<PropMap, String> {
+        if self.cancel.ended.load(Ordering::SeqCst) {
+            return Err("the session is over".into());
+        }
         self.count += 1;
         let o = options([("handle_token", Box::new(token(&format!("r{}", self.count))))]);
         let (request,): (Path,) = self.bus.call(NAME, PATH, interface, method, args(o))?;
+        if !self.cancel.set_request(request.clone()) {
+            let _ = self.bus.call::<()>(NAME, &request, "org.freedesktop.portal.Request", "Close", ());
+            return Err("the session is over".into());
+        }
         let answer = self.answer.clone();
         let mine = || {
             let mut a = answer.lock().unwrap_or_else(PoisonError::into_inner);
             let i = a.iter().position(|(p, ..)| **p == *request)?;
             Some(a.swap_remove(i))
         };
-        match self.bus.wait_for(limit, method, mine)? {
+        let res = self.bus.wait_for(limit, method, mine);
+        self.cancel.clear_request();
+        match res? {
             (_, 0, results) => Ok(results),
             (_, 1, _) => Err("somebody at this computer declined it".into()),
             _ => Err(format!("the desktop refused it ({method})")),
@@ -239,7 +284,7 @@ fn remember(token: &str) {
 enum State {
     #[default]
     New,
-    Asking,
+    Asking(Arc<Cancel>),
     Allowed(Arc<Session>),
     /// Not asked again before the next connection.
     Refused(String),
@@ -262,19 +307,21 @@ impl Link {
         };
         if let Some(s) = over {
             *st = State::New;
-            // Not while others wait for `allows`.
+            // Not while others wait for `allows` (including `Session::drop`'s D-Bus Close).
             drop(st);
             if s.was_stopped() {
                 stop::stop();
             }
+            drop(s);
             st = self.state();
         }
         stop::check()?;
         if let State::New = *st {
-            *st = State::Asking;
+            let cancel = Arc::new(Cancel::default());
+            *st = State::Asking(cancel.clone());
             let me = Arc::downgrade(self);
             let ask = move || {
-                let r = Session::ask();
+                let r = Session::ask(cancel);
                 if let Some(l) = me.upgrade() {
                     l.answered(r);
                 }
@@ -295,7 +342,7 @@ impl Link {
     /// An answer that comes after `end` counts for nothing: its session ends here.
     fn answered(&self, r: Result<Session, String>) {
         let mut st = self.state();
-        if let State::Asking = *st {
+        if matches!(*st, State::Asking(_)) {
             *st = r.map_or_else(State::Refused, |s| State::Allowed(Arc::new(s)));
             self.1.notify_all();
         }
@@ -306,6 +353,12 @@ impl Link {
     pub fn end(&self) {
         let was = std::mem::replace(&mut *self.state(), State::Refused("the session is over".into()));
         self.1.notify_all();
+        // Close any lingering portal permission dialog once the viewer has left.
+        if let State::Asking(cancel) = &was {
+            if let Some(req) = cancel.end() {
+                close_request(&req);
+            }
+        }
         // Tells the portal: not while others wait for `allows`.
         drop(was);
     }
@@ -328,7 +381,7 @@ impl Link {
     /// For the `Injector`. An empty error = not yet.
     pub fn devices(&self) -> Result<Box<dyn Devices>, String> {
         match &*self.state() {
-            State::Allowed(s) => Ok(Box::new(Input { session: s.clone(), failed: None, scroll: Scroll::default() })),
+            State::Allowed(s) => Ok(Box::new(Input { session: s.clone(), failed: None, scroll: Scroll::default(), typer: KeycodeTyper::from_desktop().ok() })),
             _ => Err(String::new()),
         }
     }
@@ -382,6 +435,7 @@ struct Input {
     session: Arc<Session>,
     failed: Option<String>,
     scroll: Scroll,
+    typer: Option<KeycodeTyper>,
 }
 
 impl Input {
@@ -399,8 +453,22 @@ impl Input {
 impl Devices for Input {
     fn key(&mut self, usage: u16, down: bool) {
         if let Some(code) = hid_to_evdev(usage) {
+            if let Some(t) = &mut self.typer {
+                t.note_key(code, down);
+            }
             self.tell("NotifyKeyboardKeycode", (self.path(), PropMap::new(), code as i32, down as u32));
         }
+    }
+
+    fn types_text(&self) -> bool {
+        self.typer.is_some()
+    }
+
+    fn text(&mut self, text: &str) {
+        let Some(mut typer) = self.typer.take() else { return };
+        let path = self.path();
+        typer.type_text(text, None, |code, down| self.tell("NotifyKeyboardKeycode", (path.clone(), PropMap::new(), code as i32, down as u32)));
+        self.typer = Some(typer);
     }
 
     fn motion(&mut self, x: f32, y: f32) {
@@ -452,9 +520,13 @@ mod tests {
     #[test]
     fn an_answer_after_the_end_counts_for_nothing() {
         let l = Link::default();
-        *l.state() = State::Asking;
+        let cancel = Arc::new(Cancel::default());
+        assert!(cancel.set_request(Path::new("/org/freedesktop/portal/desktop/request/1/r1").unwrap()));
+        *l.state() = State::Asking(cancel.clone());
         l.end();
         l.answered(Err("declined".into()));
+        assert!(cancel.ended.load(Ordering::SeqCst));
+        assert!(!cancel.set_request(Path::new("/org/freedesktop/portal/desktop/request/1/r2").unwrap()));
         assert!(matches!(&*l.state(), State::Refused(e) if e == "the session is over"));
         assert_eq!(l.allows(), Allows::Nothing);
     }
