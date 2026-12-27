@@ -26,9 +26,10 @@ import Testing
             }, mount: { [mounted] dir in mounted.with { $0.append(dir) }; return works }, read: { [look, reads] file in
                 reads.with { $0.append(file) }
                 while true { if let l = look.now { return l }; Thread.sleep(forTimeInterval: 0.01) }
-            }, isMounted: { [lost] dir in !lost.now.contains(dir) }, parent: parent)
+            }, isMounted: { [lost] dir in !lost.now.contains(dir) }, parent: parent, whenSlow: {
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.1, execute: $0)
+            })
             mount = PasteMount(from.paste, mark: Data("a mark".utf8), system: system)
-            mount.asksAfter = 0.1
         }
         deinit { look.with { $0 = $0 ?? .mayNot }; mount.end(); try? FileManager.default.removeItem(at: parent) }
 

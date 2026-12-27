@@ -23,6 +23,10 @@ public final class PasteMount: @unchecked Sendable {
         var isMounted: @Sendable (_ dir: String) -> Bool
         /// Where the folder goes: only this user can look in there.
         var parent: URL
+        /// Call back later, outside the lock. A slow read suggests macOS is asking the person.
+        var whenSlow: @Sendable (@escaping @Sendable () -> Void) -> Void = {
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 2, execute: $0)
+        }
     }
 
     enum Look: Equatable {
@@ -69,10 +73,10 @@ public final class PasteMount: @unchecked Sendable {
     private var waiting: [Waiter] = []
     /// A read has begun that says whether Glide may. `asks`: it takes so long that macOS must be asking the person.
     private var looking = false, asks = false
+    /// The timer of a finished read may go off during the next one, in the very same folder.
+    private var readNumber = 0
     /// The last read worked.
     private var allowed = false
-    /// Reading something of Glide's own takes no time, unless macOS asks.
-    var asksAfter: TimeInterval = 2
     /// Mounts and unmounts, one after the other.
     private let queue = DispatchQueue(label: "glide.files.mount", qos: .userInitiated)
 
@@ -124,16 +128,17 @@ public final class PasteMount: @unchecked Sendable {
     private func look(_ m: Mounted) {
         guard !looking else { return }
         (looking, asks) = (true, false)
+        readNumber &+= 1
         let file = m.root.appendingPathComponent(PasteFolder.probe).path
         Thread.detachNewThread { [weak self, read = system.read] in
             // One at a time, so that macOS asks one question, however many sessions there are.
             let l = Self.reads.withLock { read(file) }
             self?.looked(l, m.root)
         }
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + asksAfter) { [weak self] in
+        system.whenSlow { [weak self, number = readNumber] in
             guard let self else { return }
             let tell: [Waiter] = locked {
-                guard self.looking, !self.asks, !self.ended else { return [] }
+                guard self.looking, self.readNumber == number, !self.asks, !self.ended else { return [] }
                 self.asks = true
                 return self.waiting
             }
