@@ -105,7 +105,7 @@ final class PrivacyHost {
         let end = PrivacyGuard.listen { (try? FileHandle.standardInput.read(upToCount: 1))?.first }
         if end != .over {
             // Locked first, then the black goes: also when it is this process that takes it away.
-            PrivacyGuard.lock(isLocked: { ScreenLock.isLocked }) { _ = LockNow.lock(again: $0) }
+            PrivacyGuard.lock(isLocked: { ScreenLock.isLocked }, shows: end == .hangs ? { ScreenLock.isDrawn } : nil) { _ = LockNow.lock(again: $0) }
             // An orphan has another parent, so this is still the host.
             if end == .hangs, getppid() == host { kill(host, SIGKILL) }
         }
@@ -219,6 +219,7 @@ private final class MacCurtain: PrivacyCurtain {
         }
     }
     var isLocked: Bool { ScreenLock.isLocked }
+    var lockShows: Bool { ScreenLock.isDrawn }
 
     /// False also if the main thread is busy for too long; what it does then later is undone by `uncover`.
     private func onMain(_ f: @escaping () -> Bool) -> Bool {
@@ -242,9 +243,17 @@ private final class Locked<T>: @unchecked Sendable {
     }
 }
 
-/// One black window per display, above everything. Main thread, except `isBroken`.
+/// Black windows above everything, two per display: one with the text, and behind it one that reaches past the edges.
+/// macOS makes all windows a tenth smaller while the lock screen comes, and the desktop would show around the first.
+/// Main thread, except `isBroken`.
 private final class BlackScreens: NSObject {
-    private var windows: [NSWindow] = []
+    private struct Cover {
+        let display: NSRect
+        let front, behind: NSWindow
+        var all: [NSWindow] { [front, behind] }
+        var isThere: Bool { front.isVisible && front.frame == display && behind.isVisible && behind.frame == BlackScreens.past(display) }
+    }
+    private var covers: [Cover] = []
     private var text = ""
     private var visible = false
     private var timer: Timer?
@@ -261,9 +270,9 @@ private final class BlackScreens: NSObject {
     }
 
     func show() -> Bool {
-        guard !windows.isEmpty else { return false }
+        guard !covers.isEmpty else { return false }
         visible = true
-        for w in windows { w.alphaValue = 1 }
+        for w in covers.flatMap(\.all) { w.alphaValue = 1 }
         let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             guard let self, !self.place() else { return }
             self.broken.value = true
@@ -279,33 +288,48 @@ private final class BlackScreens: NSObject {
         if let o = observer { NotificationCenter.default.removeObserver(o) }
         observer = nil
         visible = false
-        for w in windows { drop(w) }
-        windows = []
+        covers.forEach(drop)
+        covers = []
     }
 
-    private func drop(_ w: NSWindow) {
-        let id = CGWindowID(max(0, w.windowNumber))
-        w.orderOut(nil)
-        CaptureCover.forget(id)
-        w.close()
+    private func drop(_ c: Cover) {
+        for w in c.all {
+            let id = CGWindowID(max(0, w.windowNumber))
+            w.orderOut(nil)
+            CaptureCover.forget(id)
+            w.close()
+        }
     }
 
-    /// A window for every display there is now. False if one of them isn't covered.
+    /// The black for every display there is now. False if one of them isn't covered.
     private func place() -> Bool {
         let frames = NSScreen.screens.map(\.frame)
         // New ones first: a display that changed is never without.
-        for f in frames where !windows.contains(where: { $0.frame == f && $0.isVisible }) { windows.append(window(f)) }
-        for w in windows where !frames.contains(w.frame) || !w.isVisible { drop(w) }
-        windows.removeAll { !$0.isVisible }
-        return !frames.isEmpty && frames.allSatisfy { f in windows.contains { $0.frame == f } }
+        for f in frames where !covers.contains(where: { $0.display == f && $0.isThere }) {
+            covers.append(Cover(display: f, front: window(f, behind: false), behind: window(Self.past(f), behind: true)))
+        }
+        let old = covers.filter { !frames.contains($0.display) || !$0.isThere }
+        covers.removeAll { !frames.contains($0.display) || !$0.isThere }
+        old.forEach(drop)
+        return !frames.isEmpty && frames.allSatisfy { f in covers.contains { $0.display == f } }
     }
 
-    private func window(_ frame: NSRect) -> NSWindow {
-        let w = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+    private static func past(_ display: NSRect) -> NSRect {
+        display.insetBy(dx: -(display.width * 0.15).rounded(), dy: -(display.height * 0.15).rounded())
+    }
+
+    /// macOS may not move it back onto the display.
+    private final class Black: NSWindow {
+        override func constrainFrameRect(_ frame: NSRect, to screen: NSScreen?) -> NSRect { frame }
+    }
+
+    private func window(_ frame: NSRect, behind: Bool) -> NSWindow {
+        let w = Black(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
         // Before anything can see it.
         CaptureCover.leaveOut(CGWindowID(max(0, w.windowNumber)))
         w.isReleasedWhenClosed = false
-        w.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
+        // The one behind also reaches over the next display. It must not hide the text there.
+        w.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()) - (behind ? 1 : 0))
         w.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         w.backgroundColor = .black
         w.isOpaque = true
@@ -317,6 +341,10 @@ private final class BlackScreens: NSObject {
         w.ignoresMouseEvents = true
         w.sharingType = .none
         w.alphaValue = visible ? 1 : 0
+        if behind {
+            w.orderFrontRegardless()
+            return w
+        }
         let title = NSTextField(labelWithString: "In use from another computer")
         title.font = .systemFont(ofSize: 24, weight: .medium)
         title.textColor = NSColor(white: 0.75, alpha: 1)
