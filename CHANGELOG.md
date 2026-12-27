@@ -16,6 +16,71 @@ Write for testers and users: say what changed for them, not how.
 
 ## [Unreleased]
 
+## [1.0.0-rc.3] - 2026-12-27
+
+The third test version of 1.0.0, not for everyday use. It has everything listed under 1.0.0-rc.1 and rc.2, and this.
+
+### Changed
+
+- Windows and Linux: a calmer window. Gray surfaces instead of blue ones, one blue button at a time in a blue that white words are easy to read on, a dot instead of a picture for each computer, and "Connect" as a plain word until the pointer or the selection is on it. What is chosen in Settings is raised instead of outlined, "Advanced" has sliders as its icon, and "This computer" and whether it can be controlled are one entry.
+- Mac: the `.dmg` opens as a small window that says what to do, with Glide on the left and Applications on the right.
+- Mac: Glide opened straight from the `.dmg` first offers to move itself to Applications, before its first window. It can
+  only be controlled from there, so macOS asks for the permissions once and for the right copy.
+- Mac: the steps that Glide shows beside System Settings have a button, **Open the Right Page**. If you took longer over
+  macOS's question whether to quit Glide, System Settings could stay on the page for the screen. Glide now also opens the
+  page for the mouse and keyboard by itself as soon as you have answered.
+
+### Fixed
+
+- Linux with Hyprland: when a hidden screen ended and the computer was locked, its desktop could be seen for a moment before the lock screen was there. Now the screens stay black until it is.
+- Windows and Linux: computers that you add, rename, star or delete while a window to another computer is open stay that way. That window could write its older list back, and a new computer was gone.
+- Windows and Linux: a computer that you unpair while a window to it is open stays unpaired. The window could pair it again when it noted something about it.
+- Windows and Linux: with two windows open, "last used" is right for both computers.
+- Windows and Linux: touch and pen on a second display follow the same rules as on the first. While the other computer shows a screen that takes no input, they are held back, and a finger or pen that is still down afterwards starts anew.
+- Windows: a full-screen window that comes to a monitor with another scale fills that monitor. It became too small or too large.
+- Linux: a picture that is larger than any display no longer ends the session.
+- Windows and Linux hosts: a pen is always lifted at the end, also when the system refuses to lift a finger.
+- Windows and Linux hosts: a window for files stays connected on a very slow line while something still arrives.
+- Windows and Linux hosts: links in the file window that lead to what it doesn't show all look the same.
+- `install.ps1` understands an IPv6 address without a port and checks whether the Mac answers there.
+- Windows and Linux: after a lost connection, a file transfer with a very long list no longer holds up the window or other transfers while it goes on. The list is hashed once instead of for every question about it.
+- Windows and Linux: what waits to be handled of file transfers, pastes and game controllers has a limit, so a slow disk or a slow line doesn't make Glide use more and more memory. Large transfers of many small files work as before.
+- Windows and Linux: if a list of copied files is replaced by another one with the same number, pasting starts anew. A program that still pastes from the old list never gets files of the new one under the old names.
+- Mac: files that are being copied without a session count as "Glide is in use". That goes for a window with another
+  computer's files as well as for a computer that copies files from or to this Mac. Installing or removing Glide asks
+  first instead of cutting them off (unattended it stops, or leaves the running Glide alone), the switch **Allow this
+  computer to be controlled** asks before it turns off, and the Glide that starts at login waits until they are copied.
+  A window that is only open is never in the way.
+- Linux: after Glide locked a desktop with hyprlock or swaylock, because the other computer asked for it or because a hidden screen ended, the right password was refused at that computer. Now it unlocks.
+- Linux: if PipeWire stopped during a session and didn't come back, nobody could connect any more after that session ended, until Glide was started again.
+- Linux: on desktops that ask before another computer may see the screen, the answer is heard also if the desktop's portal only started, or started again, after Glide began to listen.
+- Omarchy: Glide notices that Omarchy's own lock is already starting, and doesn't start it again.
+- Mac: "Allow…" for Screen Recording took Glide off the list that it opened, so there was nothing to switch on. Glide stays
+  in it now. If it is switched on there from an earlier version and doesn't count, the steps say how to add it again.
+- Mac: when a hidden screen ends, the black stays until the lock screen is really there.
+- Mac: a screen saver that ends without a password no longer ends a hidden screen.
+- Mac: replacing 0.9 with the new app no longer brings up "Glide quit unexpectedly". macOS ties a login item to the
+  program it was made for, so Glide now registers its own under a new name instead of taking over the old one.
+- Mac: right after an update, this Mac can be reached again within a second or two instead of about ten.
+- Mac: sending or receiving thousands of files at once takes less work, above all when a transfer goes on after a lost connection. File transfers also use less memory while the disk is slow.
+- Mac: if a list of copied files is replaced by another one while a program still pastes from it, that paste stops with a message. It never gets files of the new list under the old names.
+- Mac: after you allow Glide to read files on network volumes, a late answer about an earlier copy no longer repeats the warning or takes the newly copied files off the clipboard.
+- Mac: quitting Glide, in whatever way, ends file transfers properly. A folder that arrived only in part is now called
+  "(incomplete)" also when Glide is quit, restarted, updated or stopped at logout in the middle of a transfer, on the Mac
+  that is controlled as well as on the one that controls. Sessions through Glide Cloud end with it on all these ways, too.
+- Mac: quitting Glide or putting the Mac to sleep ends a hidden screen properly.
+- Windows, Linux and Mac: where a Mac has to be told to pair, Glide now says where that is: in Settings → This Computer, not
+  in the menu "Glide".
+- Text typed into Notepad on a Windows 11 PC, with "Type the clipboard" or a phone's keyboard, arrives complete. Notepad's autocorrection could swallow a character here and there while it corrected the word before.
+- If a program on the PC doesn't take all of a typed text, Glide now says that some of it may be missing, so that you can compare it with the original.
+- Windows: the buttons that copy this PC's address and key in Settings → This computer copy them. They ended Glide.
+- Windows: while another computer looks through this PC's folders, an empty card reader or disc drive no longer brings up "There is no disk in the drive" here.
+- Linux: Glide finds Tailscale where the distributions' packages install it (`/usr/bin`), so it lists the computers of your tailnet and reaches them through Tailscale.
+- Windows and Linux: the buttons of "Add a computer" and of every other dialog of its kind stay in sight in a small window; only the fields above them scroll.
+- Windows: screen readers can read the explanations of more buttons, choices and fields, and what an empty search suggests. Buttons such as "Forget", "Reset…" and "Open…" and the "…" menu of a computer say what they belong to.
+- Windows and Linux: in the list of computers Tab goes from left to right, first "Connect", then "…".
+- Windows and Linux: the search says what it really looks for (name, address or group), "Picture size" says which window it means, the menu of the notification area says "Pair a computer…" like the settings, and while pairing the time left is shown once.
+
 ## [1.0.0-rc.2] - 2026-12-26
 
 The second test version of 1.0.0, not for everyday use. It has everything listed under 1.0.0-rc.1, and this.
