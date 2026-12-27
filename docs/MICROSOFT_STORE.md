@@ -180,10 +180,11 @@ in each other's way, and their settings drift apart because the Store build writ
 to its own `LocalCache`. Uninstall one before installing the other
 ([INSTALL.md](INSTALL.md#6-uninstall)).
 
-*Follow-up, not built:* nothing stops or warns about a side-by-side install yet. Each build could
-detect the other (the MSI's `UpgradeCode`, the package family name) and say so at start, and the
-host could tell which build holds TCP 7421 when it can't bind. Until then the paragraph above,
-and the install docs, are the only guard.
+Each build checks for the other at start (the Store package family name for unpackaged builds;
+the MSI install folder, `%LOCALAPPDATA%\Glide\Glide.exe` and the Run entry for the Store build)
+and warns when both are present or when you launch one while the other is already running. If
+the host agent can't bind TCP 7421, it identifies which build or program holds the port in
+`host.log` and in **Settings → This computer**.
 
 ## Submitting in Partner Center
 

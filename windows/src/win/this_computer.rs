@@ -67,7 +67,7 @@ fn status(v: &app::View) -> ((String, Tone), String) {
             lines.push("Your organization has turned off direct connections.".into());
             if s.cloud_session.is_some() || s.cloud_status.is_some() { ("Ready through your organization", Tone::Good) } else { ("This PC can’t be reached", Tone::Attention) }
         } else if s.listening.is_empty() {
-            lines.push("Check this PC’s network or Tailscale connection.".into());
+            lines.push(s.listen_error.clone().unwrap_or_else(|| "Check this PC’s network or Tailscale connection.".into()));
             ("This PC can’t be reached yet", Tone::Attention)
         } else {
             lines.push(if s.tailscale.is_some() { "On this network and through Tailscale." } else { "On this network." }.into());
@@ -420,5 +420,20 @@ mod tests {
         assert_eq!((name.as_str(), day.as_str()), ("Ada's Mac", "2026-12-14"));
         assert_eq!(key, p.fingerprint());
         assert_eq!(key.len(), "0000 0000 0000 0000".len());
+    }
+
+    #[test]
+    fn listen_error_is_shown_only_while_not_listening() {
+        let mut s = listening();
+        s.listening.clear();
+        s.listen_error = Some("TCP port 7421 is already used by Glide from the Microsoft Store.".into());
+        let ((head, tone), detail) = status(&view(s.clone()));
+        assert_eq!((head.as_str(), tone), ("This PC can’t be reached yet", Tone::Attention));
+        assert!(detail.contains("Microsoft Store"), "{detail}");
+
+        s.listening = vec!["0.0.0.0:7421".into()];
+        let ((head, tone), detail) = status(&view(s));
+        assert_eq!((head.as_str(), tone), ("Ready to be controlled", Tone::Good));
+        assert!(!detail.contains("already used"), "{detail}");
     }
 }

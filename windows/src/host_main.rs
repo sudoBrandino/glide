@@ -252,6 +252,9 @@ struct Lan {
     explicit_bind: bool,
     /// The last reason listening could not start (logged once, not every retry).
     last_err: Mutex<Option<String>>,
+    /// User-facing reason the host couldn't bind its port (e.g., TCP 7421 held by another Glide
+    /// copy), surfaced in `AgentStatus::listen_error` while not listening.
+    user_err: Mutex<Option<String>>,
     /// The running listeners (empty = not listening).
     bound: Mutex<Vec<Listening>>,
     ctx: Arc<HostCtx>,
@@ -313,6 +316,20 @@ fn tailscale_check(bound: &[std::net::SocketAddr], want: Result<Vec<String>, Str
     }
 }
 
+/// User-facing explanation when `listen` gets `AddrInUse`, identifying the Store vs non-Store
+/// Glide build or other program holding `port` on Windows.
+fn port_in_use_note(port: u16) -> String {
+    #[cfg(windows)]
+    {
+        let holder = crate::win::packaged::tcp_listener_holder(port);
+        crate::packaged::port_in_use_message(port, crate::win::packaged::is_packaged(), holder.as_ref())
+    }
+    #[cfg(not(windows))]
+    {
+        crate::packaged::port_in_use_message(port, false, None)
+    }
+}
+
 /// `TcpListener::bind`, but `[::]` is IPv6 only everywhere, as Windows has it: elsewhere it would
 /// claim IPv4 too, which `0.0.0.0` has already.
 fn listen(addr: &str) -> std::io::Result<TcpListener> {
@@ -363,12 +380,22 @@ impl Lan {
                 }
                 // [::] may share 0.0.0.0's port (dual-stack) or IPv6 may be off: not fatal.
                 Err(e) if !self.explicit_bind && a.starts_with('[') => log(&format!("not listening on {a}: {e}")),
-                Err(e) => return Err(format!("cannot listen on {a}: {e}")),
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    let port = a.parse::<std::net::SocketAddr>().map(|s| s.port()).unwrap_or(self.port);
+                    let note = port_in_use_note(port);
+                    *self.user_err.lock().unwrap() = Some(note.clone());
+                    return Err(format!("cannot listen on {a}: {note}"));
+                }
+                Err(e) => {
+                    *self.user_err.lock().unwrap() = None;
+                    return Err(format!("cannot listen on {a}: {e}"));
+                }
             }
         }
         if listeners.is_empty() {
             return Err(format!("not listening: could not bind {}", addrs.join(", ")));
         }
+        *self.user_err.lock().unwrap() = None;
         for l in listeners {
             let stop = Arc::new(AtomicBool::new(false));
             if let Ok(addr) = l.local_addr() {
@@ -468,6 +495,12 @@ impl Lan {
         }
     }
 
+    /// User-facing port-bind error while not listening, if any.
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
+    fn user_error(&self) -> Option<String> {
+        self.user_err.lock().unwrap().clone()
+    }
+
     /// Listen exactly while LAN mode is allowed.
     fn sync(&self) {
         if self.ctx.lan_allowed() {
@@ -477,6 +510,7 @@ impl Lan {
             match self.start() {
                 Ok(n) if !n.is_empty() => {
                     *self.last_err.lock().unwrap() = None;
+                    *self.user_err.lock().unwrap() = None;
                     log(&format!("LAN connections are on: listening on {}", n.join(", ")));
                     // Just turned on: the tray's Tailscale address (tailscale-only probed it in `start`).
                     if self.tailscale_only.is_none() {
@@ -490,6 +524,7 @@ impl Lan {
             let was = !self.bound.lock().unwrap().is_empty();
             self.stop();
             *self.ts_addr.lock().unwrap() = None;
+            *self.user_err.lock().unwrap() = None;
             if was {
                 log("LAN connections are off: stopped listening");
             }
@@ -689,11 +724,13 @@ impl Late {
     /// For Settings → This computer and the tray menu.
     fn status(&self, port: u16, host_name: &str) -> crate::ipc::AgentStatus {
         let lan = self.ctx.lan_allowed();
+        let listening: Vec<String> = self.lan.listening().iter().take(crate::ipc::MAX_LIST).map(ToString::to_string).collect();
+        let listen_error = if lan && listening.is_empty() { self.lan.user_error() } else { None };
         crate::ipc::AgentStatus {
             port,
             lan_allowed: lan,
             pairing_allowed: lan && self.ctx.local_pairing_allowed(),
-            listening: self.lan.listening().iter().take(crate::ipc::MAX_LIST).map(ToString::to_string).collect(),
+            listening,
             local_address: self.local_address.clone(),
             tailscale: if self.explicit_bind { None } else { self.lan.tailscale_address() },
             pairing_left: self.ctx.window.remaining(std::time::Instant::now()).map(|d| d.as_secs()),
@@ -715,6 +752,7 @@ impl Late {
             outdated: crate::linux::replaced::outdated(),
             #[cfg(not(target_os = "linux"))]
             outdated: false,
+            listen_error,
             name: host_name.to_string(),
             key: self.fingerprint.clone(),
         }
@@ -1191,6 +1229,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         tailscale_only: tailscale_only.then_some(port),
         explicit_bind,
         last_err: Mutex::new(None),
+        user_err: Mutex::new(None),
         bound: Mutex::new(Vec::new()),
         ctx: ctx.clone(),
         on_authed: on_authed.clone(),

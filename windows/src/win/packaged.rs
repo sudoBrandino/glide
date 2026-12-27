@@ -6,15 +6,18 @@
 //! (multithreaded apartment), and the caller waits a bounded time or not at all. An async
 //! operation is never joined on the UI thread (an STA), where it could deadlock.
 
-use crate::packaged::{StartupState, STARTUP_TASK_ID};
+use crate::packaged::{OtherInstall, PortHolder, StartupState, STARTUP_TASK_ID, STORE_PACKAGE_FAMILY_NAME};
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use windows::core::HSTRING;
+use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::ApplicationModel::Activation::ActivationKind;
 use windows::ApplicationModel::{AppInstance, StartupTask, StartupTaskState};
-use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS};
-use windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
+use windows::Win32::Foundation::{CloseHandle, APPMODEL_ERROR_NO_PACKAGE, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE};
+use windows::Win32::Storage::Packaging::Appx::{GetCurrentPackageFullName, GetPackageFullName, GetPackagesByPackageFamily};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 
 /// How long a caller waits for the startup task's state (or this launch's activation).
 const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -212,3 +215,142 @@ const _: () = {
     assert!(StartupTaskState::DisabledByPolicy.0 == 3);
     assert!(StartupTaskState::EnabledByPolicy.0 == 4);
 };
+
+// ---------------------------------------------------------------------------------------------
+// Side-by-side install detection and TCP port holder lookup
+
+struct ProcessHandle(HANDLE);
+impl Drop for ProcessHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+fn packaged_of_handle(h: HANDLE) -> Option<bool> {
+    let mut len = 0u32;
+    // SAFETY: queries required buffer length only.
+    match unsafe { GetPackageFullName(h, &mut len, None) } {
+        ERROR_INSUFFICIENT_BUFFER | ERROR_SUCCESS => Some(true),
+        APPMODEL_ERROR_NO_PACKAGE => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether `pid` runs inside a Microsoft Store package (`None` if Windows refused access or the
+/// process already exited).
+pub fn process_is_packaged(pid: u32) -> Option<bool> {
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok().map(ProcessHandle)?;
+    packaged_of_handle(h.0)
+}
+
+/// Best-effort filename and packaged state for `pid`.
+pub fn process_info(pid: u32) -> PortHolder {
+    let Ok(h) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.map(ProcessHandle) else {
+        return PortHolder { pid, exe_name: None, packaged: None };
+    };
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let exe_name = unsafe { QueryFullProcessImageNameW(h.0, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }.ok().and_then(|_| {
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        Path::new(&full).file_name().map(|n| n.to_string_lossy().into_owned())
+    });
+    let packaged = packaged_of_handle(h.0);
+    PortHolder { pid, exe_name, packaged }
+}
+
+/// True when Glide's Microsoft Store MSIX package is currently installed for this user.
+pub fn store_package_installed() -> bool {
+    let family: Vec<u16> = STORE_PACKAGE_FAMILY_NAME.encode_utf16().chain([0]).collect();
+    let (mut n, mut len) = (0u32, 0u32);
+    // SAFETY: size query only (`GetPackagesByPackageFamily` writes counts into `n` and `len`).
+    let r = unsafe { GetPackagesByPackageFamily(PCWSTR(family.as_ptr()), &mut n, None, &mut len, None) };
+    (r == ERROR_INSUFFICIENT_BUFFER || r == ERROR_SUCCESS) && n > 0
+}
+
+/// Detects whether the OTHER Windows build (Store vs MSI/zip) is installed side by side with `exe`.
+pub fn detect_other_install(exe: &Path) -> Option<OtherInstall> {
+    if !is_packaged() {
+        return store_package_installed().then_some(OtherInstall::Store);
+    }
+    // Packaged (Store) build: check for an MSI install first, then %LOCALAPPDATA%\Glide\Glide.exe
+    // and any Run registry entry pointing to an existing unpackaged Glide.exe.
+    if let Some(dir) = super::setup::registry_string(HKEY_LOCAL_MACHINE, w!(r"SOFTWARE\Glide\Installer"), w!("InstallDir")) {
+        let msi_exe = PathBuf::from(dir).join("Glide.exe");
+        if crate::packaged::is_other_unpackaged_exe(exe, &msi_exe) && msi_exe.is_file() {
+            return Some(OtherInstall::Msi(msi_exe));
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
+        let zip_exe = PathBuf::from(local).join("Glide").join("Glide.exe");
+        if crate::packaged::is_other_unpackaged_exe(exe, &zip_exe) && zip_exe.is_file() {
+            return Some(OtherInstall::Unpackaged(zip_exe));
+        }
+    }
+    let run_name: Vec<u16> = crate::app_migrate::RUN_VALUE.encode_utf16().chain([0]).collect();
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        if let Some(val) = super::setup::registry_string(root, super::setup::RUN_KEY, PCWSTR(run_name.as_ptr())) {
+            let target = crate::signin::split_run_value(&val).map_or_else(|| PathBuf::from(&val), |(e, _)| PathBuf::from(e));
+            if crate::packaged::is_other_unpackaged_exe(exe, &target) && target.is_file() {
+                return Some(OtherInstall::Unpackaged(target));
+            }
+        }
+    }
+    None
+}
+
+/// Finds another process listening on TCP `port` (IPv4 or IPv6), for explaining `AddrInUse`.
+pub fn tcp_listener_holder(port: u16) -> Option<PortHolder> {
+    use windows::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER};
+    const AF_INET: u32 = 2;
+    const AF_INET6: u32 = 23;
+    let table = |af: u32, row_bytes: usize| -> Vec<u8> {
+        for _ in 0..4 {
+            let mut size = 0u32;
+            // SAFETY: size query, then buffer of that size.
+            unsafe { GetExtendedTcpTable(None, &mut size, false, af, TCP_TABLE_OWNER_PID_LISTENER, 0) };
+            if size == 0 {
+                return Vec::new();
+            }
+            let mut buf = vec![0u32; (size as usize).div_ceil(4) + row_bytes];
+            let mut len = (buf.len() * 4) as u32;
+            let r = unsafe { GetExtendedTcpTable(Some(buf.as_mut_ptr().cast()), &mut len, false, af, TCP_TABLE_OWNER_PID_LISTENER, 0) };
+            if r == ERROR_SUCCESS.0 {
+                let bytes: Vec<u8> = buf.iter().flat_map(|w| w.to_ne_bytes()).collect();
+                return bytes[..(len as usize).min(bytes.len())].to_vec();
+            }
+            if r != ERROR_INSUFFICIENT_BUFFER.0 {
+                break;
+            }
+        }
+        Vec::new()
+    };
+    let word = |b: &[u8], at: usize| u32::from_ne_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+    let host_port = |w: u32| u16::from_be((w & 0xFFFF) as u16);
+    let self_pid = std::process::id();
+
+    let t4 = table(AF_INET, 24);
+    if t4.len() >= 4 {
+        let n = word(&t4, 0) as usize;
+        for r in t4[4..].chunks_exact(24).take(n) {
+            // MIB_TCPROW_OWNER_PID: state(0), localAddr(4), localPort(8), remoteAddr(12), remotePort(16), pid(20).
+            let pid = word(r, 20);
+            if host_port(word(r, 8)) == port && pid != 0 && pid != self_pid {
+                return Some(process_info(pid));
+            }
+        }
+    }
+    let t6 = table(AF_INET6, 56);
+    if t6.len() >= 4 {
+        let n = word(&t6, 0) as usize;
+        for r in t6[4..].chunks_exact(56).take(n) {
+            // MIB_TCP6ROW_OWNER_PID: localAddr(0..16), scope(16), localPort(20), remoteAddr(24..40), scope(40), remotePort(44), state(48), pid(52).
+            let pid = word(r, 52);
+            if host_port(word(r, 20)) == port && pid != 0 && pid != self_pid {
+                return Some(process_info(pid));
+            }
+        }
+    }
+    None
+}

@@ -13,6 +13,7 @@
 //!   another install left in HKLM or the Startup folder.
 
 use crate::app_migrate::Found;
+use std::path::{Path, PathBuf};
 
 /// The startup task's `TaskId` (`AppxManifest.xml.in`, `desktop:StartupTask`).
 pub const STARTUP_TASK_ID: &str = "GlideSignIn";
@@ -23,6 +24,110 @@ pub const MANIFEST_HOST_PORT: u16 = 7421;
 /// Store install has saved its own initial choices, absent on a fresh install (even if an earlier
 /// unpackaged install left `host.json` or `config.json` in `%APPDATA%\Glide`).
 pub const STORE_INIT_MARKER: &str = "store-initialized";
+/// Package family name of Glide Remote Desktop in the Microsoft Store
+/// (`sudoBrandino.GlideRemoteDesktop` + publisher ID of `CN=8D47E906-D697-4375-8E54-EE502F74B19D`).
+/// Used by unpackaged builds (MSI, zip) to notice a side-by-side Store install.
+pub const STORE_PACKAGE_FAMILY_NAME: &str = "sudoBrandino.GlideRemoteDesktop_m9tt46gmtke5t";
+
+/// Another Glide install found on this PC next to the running build (docs/MICROSOFT_STORE.md).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OtherInstall {
+    /// Glide from the Microsoft Store is installed next to an unpackaged (MSI / zip) copy.
+    Store,
+    /// The per-machine MSI install (`HKLM\SOFTWARE\Glide\Installer\InstallDir`) exists next to the
+    /// Store package.
+    Msi(PathBuf),
+    /// An unpackaged `Glide.exe` (zip / `install.ps1`) exists next to the Store package.
+    Unpackaged(PathBuf),
+}
+
+/// True when `path` is inside Windows' `WindowsApps` package store (case-insensitive, matching both
+/// `/` and `\` so the rule is testable on Unix).
+pub fn is_windows_apps_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.split(['\\', '/']).any(|part| part.eq_ignore_ascii_case("WindowsApps"))
+}
+
+/// True when `candidate` looks like another unpackaged `Glide.exe` next to `exe` (not `exe` itself,
+/// not inside `WindowsApps`, and named `Glide.exe`).
+pub fn is_other_unpackaged_exe(exe: &Path, candidate: &Path) -> bool {
+    let name = candidate.to_string_lossy();
+    let file = name.rsplit(['\\', '/']).next().unwrap_or("");
+    file.eq_ignore_ascii_case("Glide.exe") && !is_windows_apps_path(candidate) && !crate::setup::same_path(exe, candidate)
+}
+
+/// Warning shown when both the Microsoft Store build and an MSI / zip copy are installed on this
+/// PC. Returns `(title, text)`.
+pub fn other_install_warning(self_packaged: bool, other: &OtherInstall) -> (&'static str, String) {
+    let text = match (self_packaged, other) {
+        (true, OtherInstall::Msi(p)) => format!(
+            "Glide from the Microsoft Store is running, and another copy is installed at {}. Both use the same port and keep separate settings, so they get in each other’s way. Uninstall one in Settings → Apps → Installed apps.",
+            p.display()
+        ),
+        (true, OtherInstall::Unpackaged(p)) => format!(
+            "Glide from the Microsoft Store is running, and another copy is at {}. Both use the same port and keep separate settings, so they get in each other’s way. Remove one of them.",
+            p.display()
+        ),
+        (false, OtherInstall::Store) => {
+            "This copy of Glide is running, and Glide from the Microsoft Store is also installed. Both use the same port and keep separate settings, so they get in each other’s way. Uninstall one in Settings → Apps → Installed apps."
+                .into()
+        }
+        (true, OtherInstall::Store) | (false, OtherInstall::Msi(_) | OtherInstall::Unpackaged(_)) => {
+            "Another copy of Glide is installed on this PC. Both use the same port and keep separate settings, so uninstall one of them.".into()
+        }
+    };
+    ("Two copies of Glide are installed", text)
+}
+
+/// Warning shown when the user opens one build (Store vs MSI/zip) while the other build already
+/// owns the per-user mutex and pipe. Returns `(heading, text)`.
+pub fn wrong_build_running_warning(self_packaged: bool) -> (&'static str, &'static str) {
+    if self_packaged {
+        (
+            "Another copy of Glide is already running",
+            "You opened Glide from the Microsoft Store, while a non-Store copy of Glide is already running. Both use the same port and keep separate settings. Quit the running copy or uninstall one in Settings → Apps → Installed apps.",
+        )
+    } else {
+        (
+            "Glide from the Microsoft Store is already running",
+            "You opened a non-Store copy of Glide, while Glide from the Microsoft Store is already running. Both use the same port and keep separate settings. Quit the running copy or uninstall one in Settings → Apps → Installed apps.",
+        )
+    }
+}
+
+/// What Windows reports about the process listening on a TCP port that Glide couldn't bind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortHolder {
+    pub pid: u32,
+    /// Executable filename (e.g. `Glide.exe`), when Windows allowed reading it.
+    pub exe_name: Option<String>,
+    /// Whether that process runs from a Microsoft Store package (None when Windows didn't say).
+    pub packaged: Option<bool>,
+}
+
+/// Explains why the host couldn't bind `port` (`AddrInUse`), naming the Store vs non-Store Glide
+/// build when the other copy holds the port. Always single-line and safe for `AgentStatus`.
+pub fn port_in_use_message(port: u16, self_packaged: bool, holder: Option<&PortHolder>) -> String {
+    let Some(h) = holder else {
+        return format!("TCP port {port} is already used by another program.");
+    };
+    let is_glide = h.exe_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("glide.exe") || n.eq_ignore_ascii_case("glide-host.exe"));
+    if is_glide {
+        match (self_packaged, h.packaged) {
+            (false, Some(true)) => format!(
+                "TCP port {port} is already used by Glide from the Microsoft Store. Uninstall one of the two copies in Settings → Apps → Installed apps."
+            ),
+            (true, Some(false)) => format!(
+                "TCP port {port} is already used by a non-Store copy of Glide. Uninstall one of the two copies in Settings → Apps → Installed apps."
+            ),
+            _ => format!("TCP port {port} is already used by another Glide process (PID {}).", h.pid),
+        }
+    } else if let Some(name) = h.exe_name.as_deref().map(|n| crate::seckey::confirm::display_safe(n, 64)).filter(|n| !n.is_empty()) {
+        format!("TCP port {port} is already used by {name} (PID {}).", h.pid)
+    } else {
+        format!("TCP port {port} is already used by another program (PID {}).", h.pid)
+    }
+}
 
 /// `Windows.ApplicationModel.StartupTaskState`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -318,5 +423,65 @@ mod tests {
         assert!(!p.allow_control && p.forced);
         let f = sanitize_found(Found { policy: Some(true), ..other_installs() }, true);
         assert!(app_migrate::plan(&f).allow_control);
+    }
+
+    #[test]
+    fn windows_apps_and_unpackaged_exe_classification() {
+        assert!(is_windows_apps_path(Path::new(r"C:\Program Files\WindowsApps\sudoBrandino.GlideRemoteDesktop_2.0.99.0_x64__m9tt46gmtke5t\Glide.exe")));
+        assert!(is_windows_apps_path(Path::new("/c/program files/windowsapps/foo/Glide.exe")));
+        assert!(!is_windows_apps_path(Path::new(r"C:\Users\you\AppData\Local\Glide\Glide.exe")));
+
+        let store_exe = Path::new(r"C:\Program Files\WindowsApps\sudoBrandino.GlideRemoteDesktop_2.0.99.0_x64__m9tt46gmtke5t\Glide.exe");
+        assert!(is_other_unpackaged_exe(store_exe, Path::new(r"C:\Program Files\Glide\Glide.exe")));
+        assert!(is_other_unpackaged_exe(store_exe, Path::new(r"C:\Users\you\AppData\Local\Glide\glide.exe")));
+        assert!(!is_other_unpackaged_exe(store_exe, store_exe));
+        assert!(!is_other_unpackaged_exe(store_exe, Path::new(r"C:\Program Files\WindowsApps\Other\Glide.exe")));
+        assert!(!is_other_unpackaged_exe(store_exe, Path::new(r"C:\Program Files\Glide\other.exe")));
+        assert!(!is_other_unpackaged_exe(Path::new(r"C:\Program Files\Glide\Glide.exe"), Path::new(r"C:\Program Files\Glide\Glide.exe")));
+    }
+
+    #[test]
+    fn side_by_side_warnings_are_clear() {
+        let (title, text) = other_install_warning(true, &OtherInstall::Msi(PathBuf::from(r"C:\Program Files\Glide\Glide.exe")));
+        assert_eq!(title, "Two copies of Glide are installed");
+        assert!(text.contains("Microsoft Store") && text.contains(r"C:\Program Files\Glide\Glide.exe") && text.contains("Installed apps"), "{text}");
+
+        let (_, text) = other_install_warning(true, &OtherInstall::Unpackaged(PathBuf::from(r"C:\Users\you\AppData\Local\Glide\Glide.exe")));
+        assert!(text.contains("Microsoft Store") && text.contains("Local\\Glide\\Glide.exe"), "{text}");
+
+        let (_, text) = other_install_warning(false, &OtherInstall::Store);
+        assert!(text.contains("Microsoft Store") && text.contains("Installed apps"), "{text}");
+
+        let (h1, t1) = wrong_build_running_warning(true);
+        assert!(h1.contains("already running") && t1.contains("non-Store copy"), "{h1} / {t1}");
+        let (h2, t2) = wrong_build_running_warning(false);
+        assert!(h2.contains("Microsoft Store") && t2.contains("non-Store copy"), "{h2} / {t2}");
+    }
+
+    #[test]
+    fn port_in_use_identifies_store_vs_non_store_and_other_programs() {
+        let store_glide = PortHolder { pid: 1234, exe_name: Some("Glide.exe".into()), packaged: Some(true) };
+        let msi_glide = PortHolder { pid: 5678, exe_name: Some("Glide.exe".into()), packaged: Some(false) };
+        let same_unknown = PortHolder { pid: 99, exe_name: Some("glide-host.exe".into()), packaged: None };
+        let other = PortHolder { pid: 42, exe_name: Some("nginx.exe".into()), packaged: Some(false) };
+        let hidden = PortHolder { pid: 7, exe_name: None, packaged: None };
+        let dirty_name = PortHolder { pid: 8, exe_name: Some("bad\n\x1bname.exe".into()), packaged: Some(false) };
+
+        let msg = port_in_use_message(7421, false, Some(&store_glide));
+        assert!(msg.contains("7421") && msg.contains("Microsoft Store"), "{msg}");
+        let msg = port_in_use_message(7421, true, Some(&msi_glide));
+        assert!(msg.contains("7421") && msg.contains("non-Store copy"), "{msg}");
+        let msg = port_in_use_message(7421, false, Some(&msi_glide));
+        assert!(msg.contains("another Glide process (PID 5678)"), "{msg}");
+        let msg = port_in_use_message(7421, true, Some(&same_unknown));
+        assert!(msg.contains("another Glide process (PID 99)"), "{msg}");
+        let msg = port_in_use_message(7421, false, Some(&other));
+        assert_eq!(msg, "TCP port 7421 is already used by nginx.exe (PID 42).");
+        let msg = port_in_use_message(7421, false, Some(&hidden));
+        assert_eq!(msg, "TCP port 7421 is already used by another program (PID 7).");
+        let msg = port_in_use_message(7421, false, None);
+        assert_eq!(msg, "TCP port 7421 is already used by another program.");
+        let msg = port_in_use_message(7421, false, Some(&dirty_name));
+        assert!(!msg.contains('\n') && !msg.contains('\x1b'), "must stay single-line and safe: {msg:?}");
     }
 }
