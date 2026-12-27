@@ -357,6 +357,9 @@ def main():
             v.send(bytes([0x16, int(arg)]))
         elif k == "open":
             can_open.wait(5)
+            deadline = time.monotonic() + 5
+            while not displays and time.monotonic() < deadline and not stop.wait(0.05):
+                pass
             v.send(gs.open_(int(arg), displays[int(arg) - 1] if int(arg) else 0, 1280, 720))
         elif k == "close":
             v.send(gs.close(int(arg)))

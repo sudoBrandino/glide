@@ -601,7 +601,8 @@ mod tests {
         // The button, or without the package the command.
         let (with, without) = (t.firewall(&s, true).unwrap(), t.firewall(&s, false).unwrap());
         assert!(with.can_repair && with.command.is_none());
-        assert!(!without.can_repair && without.command.unwrap().contains("sudo ufw allow") && without.text.contains("terminal"));
+        let cmd = without.command.unwrap();
+        assert!(!without.can_repair && (cmd.contains("sudo ufw allow") || cmd.contains(service::ALLOW_SCRIPT)) && without.text.contains("terminal"), "{cmd}");
         // While it asks for the password, dismissed, and done.
         t.allowing = Some(7422);
         assert!(t.firewall(&s, true).unwrap().busy);

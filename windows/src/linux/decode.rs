@@ -12,7 +12,53 @@ use std::ffi::{c_int, c_void};
 use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+/// Process-wide reference to the verified hardware device context from [`choose_here`], so opening
+/// a stream doesn't pay Vulkan/CUDA/VA-API device initialization (~300–500 ms) a second time.
+struct SharedDevice(*mut ff::AVBufferRef);
+
+// SAFETY: FFmpeg's AVBufferRef refcount is atomic and AVHWDeviceContext handles internal locking.
+unsafe impl Send for SharedDevice {}
+
+impl Drop for SharedDevice {
+    fn drop(&mut self) {
+        // SAFETY: owned reference freed once.
+        unsafe { ff::av_buffer_unref(&mut self.0) }
+    }
+}
+
+static CACHED_DEVICE: Mutex<Option<(Kind, SharedDevice)>> = Mutex::new(None);
+
+fn cached_device(kind: Kind) -> Option<*mut ff::AVBufferRef> {
+    let guard = CACHED_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    let (k, dev) = guard.as_ref()?;
+    if *k != kind || dev.0.is_null() {
+        return None;
+    }
+    // SAFETY: `dev.0` is a valid AVBufferRef held under the mutex.
+    let copy = unsafe { ff::av_buffer_ref(dev.0) };
+    (!copy.is_null()).then_some(copy)
+}
+
+fn cache_device(kind: Kind, device: *mut ff::AVBufferRef) {
+    if device.is_null() {
+        return;
+    }
+    // SAFETY: `device` is a valid AVBufferRef; `av_buffer_ref` returns a new owned reference.
+    let copy = unsafe { ff::av_buffer_ref(device) };
+    if !copy.is_null() {
+        *CACHED_DEVICE.lock().unwrap_or_else(|e| e.into_inner()) = Some((kind, SharedDevice(copy)));
+    }
+}
+
+fn drop_cached_device(kind: Kind) {
+    let mut guard = CACHED_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_some_and(|(k, _)| *k == kind) {
+        *guard = None;
+    }
+}
 
 /// A way to decode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,7 +130,11 @@ pub fn choose_here(kinds: &[Kind]) -> Choice {
     let choice = choose(kinds, |kind| {
         let refused = |what: &str, e: String| crate::viewer_log!("decoder: {} {what}: {e}", kind.name());
         let mut card = Decoder::new(kind).map_err(|e| refused("not used", e)).ok()?;
-        [Codec::Hevc, Codec::H264].into_iter().find(|&codec| test(&mut card, codec).map_err(|e| refused(codec.name(), e)).is_ok())
+        let found = [Codec::Hevc, Codec::H264].into_iter().find(|&codec| test(&mut card, codec).map_err(|e| refused(codec.name(), e)).is_ok());
+        if found.is_some() {
+            cache_device(kind, card.device);
+        }
+        found
     });
     // SAFETY: as above.
     unsafe { ff::av_log_set_level(ff::AV_LOG_ERROR) };
@@ -141,6 +191,7 @@ impl Fallback {
         let next = kind.is_card() && (again || !opened);
         if next {
             self.failed = None;
+            drop_cached_device(kind);
         }
         next
     }
@@ -215,10 +266,14 @@ impl Decoder {
             return Err("out of memory".into());
         }
         if let Some((device, _)) = kind.card().filter(|_| !pretending(kind)) {
-            // SAFETY: a new reference in a field of ours; null = the default card, no options.
-            let r = unsafe { ff::av_hwdevice_ctx_create(&mut d.device, device, std::ptr::null(), null_mut(), 0) };
-            if r < 0 {
-                return Err(format!("not available (error {r})"));
+            if let Some(shared) = cached_device(kind) {
+                d.device = shared;
+            } else {
+                // SAFETY: a new reference in a field of ours; null = the default card, no options.
+                let r = unsafe { ff::av_hwdevice_ctx_create(&mut d.device, device, std::ptr::null(), null_mut(), 0) };
+                if r < 0 {
+                    return Err(format!("not available (error {r})"));
+                }
             }
         }
         Ok(d)

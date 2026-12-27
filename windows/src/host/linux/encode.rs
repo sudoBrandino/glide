@@ -84,23 +84,36 @@ impl Scaler {
         let src = pixel_format(format).ok_or_else(|| format!("no converter for {format:?}"))?;
         // Area averaging keeps text readable when the picture is made smaller.
         let how = if (iw, ih) == (ow, oh) { SWS_POINT } else { SWS_AREA };
-        // SAFETY: plain values; the context is checked and freed on drop. The coefficient tables
-        // are FFmpeg's own constants.
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 8);
+        // SAFETY: plain values passed by name to FFmpeg; the context is checked and freed on drop.
+        // The coefficient tables are FFmpeg's own constants.
         unsafe {
-            let ctx = ff::sws_getContext(
-                iw as c_int,
-                ih as c_int,
-                src,
-                ow as c_int,
-                oh as c_int,
-                layout,
-                how,
-                null_mut(),
-                null_mut(),
-                null(),
-            );
+            let mut ctx = ff::sws_alloc_context();
             if ctx.is_null() {
-                return Err(format!("no converter from {format:?} {iw}x{ih} to {ow}x{oh}"));
+                return Err("out of memory".into());
+            }
+            let opts = [
+                (c"srcw", iw as c_int),
+                (c"srch", ih as c_int),
+                (c"dstw", ow as c_int),
+                (c"dsth", oh as c_int),
+                (c"src_format", src as c_int),
+                (c"dst_format", layout as c_int),
+                (c"sws_flags", how),
+                (c"threads", threads as c_int),
+            ];
+            let mut r = 0;
+            for (name, v) in opts {
+                r = r.min(ff::av_opt_set_int(ctx.cast(), name.as_ptr(), v.into(), 0));
+            }
+            if r >= 0 {
+                r = ff::sws_init_context(ctx, null_mut(), null_mut());
+            }
+            if r < 0 {
+                ff::sws_freeContext(ctx);
+                ctx = null_mut();
+                let _ = ctx;
+                return Err(format!("no converter from {format:?} {iw}x{ih} to {ow}x{oh} ({r})"));
             }
             let bt709 = ff::sws_getCoefficients(ff::SWS_CS_ITU709 as c_int);
             // Source: full range; result: limited.
