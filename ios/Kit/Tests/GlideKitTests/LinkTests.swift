@@ -179,9 +179,10 @@ final class SessionTests: XCTestCase {
         XCTAssertFalse(log.contains("WARNING"))
 
         let got = expectation(description: "copied")
-        c.link.copy { text, isPrivate in
-            XCTAssertEqual(text, "from there")
-            XCTAssertFalse(isPrivate)
+        c.link.copy { r in
+            XCTAssertEqual(r.text, "from there")
+            XCTAssertNil(r.png)
+            XCTAssertFalse(r.isPrivate)
             got.fulfill()
         }
         wait(for: [got], timeout: 5)
@@ -209,7 +210,7 @@ final class SessionTests: XCTestCase {
     func testCopyGivesUp() throws {
         let (_, c) = try session()
         let got = expectation(description: "gave up")
-        c.link.copy { text, _ in XCTAssertNil(text); got.fulfill() }
+        c.link.copy { XCTAssertTrue($0.isEmpty); got.fulfill() }
         wait(for: [got], timeout: 5)
     }
 

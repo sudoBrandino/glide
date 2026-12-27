@@ -119,8 +119,12 @@ struct SessionBar: View {
 
     /// The system's own button: iOS then doesn't ask whether Glide may read the clipboard.
     private var paste: some View {
-        PasteButton(payloadType: String.self) { texts in
-            DispatchQueue.main.async { if let t = texts.first { model.paste(t) } }
+        Group {
+            if model.state.clipboardImages {
+                PasteButton(payloadType: Pasted.self) { all in DispatchQueue.main.async { if let p = all.first { model.paste(p) } } }
+            } else {
+                PasteButton(payloadType: String.self) { texts in DispatchQueue.main.async { if let t = texts.first { model.paste(t) } } }
+            }
         }
         .labelStyle(.iconOnly)
         .buttonBorderShape(.capsule)
@@ -240,6 +244,18 @@ private struct MoreMenu: View {
         if UIDevice.current.userInterfaceIdiom == .pad, state.caps.contains(.relative) {
             picture.append(entry("Capture the pointer", "cursorarrow.motionlines") { model.isCaptured = true })
         }
+        var files: [UIMenuElement] = []
+        if let f = state.files {
+            if f.sends {
+                files.append(entry("Send files…", "doc.badge.arrow.up") { model.filesPick = .files })
+                files.append(entry("Send photos…", "photo") { model.filesPick = .photos })
+            }
+            if f.shows { files.append(entry("Browse \(state.name)…", "folder") { model.filesPage = .folders }) }
+        }
+        if state.files != nil || !AppModel.shared.received.isEmpty {
+            files.append(entry("Received files", "tray.and.arrow.down") { model.filesPage = .received })
+        }
+        let transfers = files.isEmpty ? [] : [UIMenu(title: "Files", image: UIImage(systemName: "folder"), children: files)]
         // Not only where input reaches: a computer that is locked can be restarted, too.
         var power: [UIMenuElement] = []
         if let hidden = state.power?.hidden {
@@ -256,7 +272,7 @@ private struct MoreMenu: View {
             entry("Show the numbers", isOn: model.showsStats) { model.showsStats.toggle() },
             entry("Refresh the picture") { model.link.refreshPicture() },
         ])
-        return [section(text), section(picture), section(power), section([entry("Gestures", "hand.tap") { model.showsHelp = true }, connection])].filter { !$0.children.isEmpty }
+        return [section(text), section(transfers), section(picture), section(power), section([entry("Gestures", "hand.tap") { model.showsHelp = true }, connection])].filter { !$0.children.isEmpty }
     }
 }
 

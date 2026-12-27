@@ -32,13 +32,17 @@ Use your Mac, Windows PC or Linux computer from your iPhone or iPad. Needs Glide
 > YOUR COMPUTERS AT A GLANCE
 > • The list shows each computer's screen as you left it. The picture stays on your device, is never one of a lock screen, and can be turned off.
 >
+> FILES AND PICTURES
+> • Send files and photos, look through the other computer's folders and download from them.
+> • Copy and paste text and pictures between the two.
+>
 > YOURS ALONE
 > • No account, no ads, no tracking.
 > • Every connection is encrypted from end to end. You pair a computer once, with six digits.
 > • The app looks at your clipboard only when you tap Paste or Type the clipboard.
 >
 > NOT IN THIS VERSION
-> • Sending files, and seeing several displays at once. You can switch between displays.
+> • Seeing several displays at once. You can switch between them.
 >
 > Glide is open source.
 

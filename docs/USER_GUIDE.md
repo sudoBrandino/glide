@@ -294,6 +294,11 @@ Files and folders go both ways over the session's encrypted connection ([PROTOCO
   Double-click folders to open them; drag files out to get them and in to put them there, or use the buttons.
   Nothing is overwritten. It needs this version on both computers. More:
   [The files of this computer in a window](#files-window).
+- **An iPhone or iPad:** in a session, *More ▸ Files* sends files or photos, and *Browse* with the computer's name shows its folders:
+  download from them, send into them, or make a new one. What arrives is under *Received files*, there and in the app's settings; from there open it, save it to
+  Files or Photos, or delete it. It stays on the device until you delete it. The cross beside the progress cancels. Leave Glide
+  for more than 20 seconds and a transfer waits until you are back.
+  Pictures go over the clipboard, too: **Paste** in the session's bar, and *More ▸ Copy from* with the computer's name.
 - Progress shows as a line at the bottom of the viewer; **Ctrl+Alt+Shift+X** (or the tray menu, or
   the Mac menu's *Cancel File Transfer*) cancels.
 - **If the connection is lost,** a transfer waits up to 30 minutes and goes on where it was once Glide is

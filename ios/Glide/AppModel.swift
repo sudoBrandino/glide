@@ -25,6 +25,8 @@ final class AppModel: ObservableObject {
 
     let store: ComputerStore
     let words = DeviceWords(device: UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone")
+    /// What came from other computers.
+    let received: ReceivedFiles
     private let kept: KeptPictures
     private var streaming: Set<UUID> = []
     private var config = ViewerConfig()
@@ -35,6 +37,11 @@ final class AppModel: ObservableObject {
         let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Glide", isDirectory: true)
         store = ComputerStore(directory: folder)
         kept = KeptPictures(directory: folder)
+        received = ReceivedFiles(directory: folder)
+        do { try received.prepare() } catch { viewerLog("the folder for received files: \(ConfigFile.describe(error))") }
+        // What an app that ended in the middle of a transfer left.
+        Unfinished.shared.start(own: folder)
+        DispatchQueue.global(qos: .utility).async { DropFolder.clean() }
         reload()
         network.pathUpdateHandler = { [weak self] p in
             let online = p.status == .satisfied, ways = p.availableInterfaces.map(\.name)
@@ -117,8 +124,9 @@ final class AppModel: ObservableObject {
         guard let target = c.target else { problem = "“\(c.address)” isn't an address."; return nil }
         do {
             let me = try Identity.load()
-            let setup = SessionLink.Setup(target: target, connectionID: c.id, label: c.name, identity: me, deviceName: Preferences.deviceName, words: words,
+            var setup = SessionLink.Setup(target: target, connectionID: c.id, label: c.name, identity: me, deviceName: Preferences.deviceName, words: words,
                                           host: c.system ?? .unknown, maxFps: UIScreen.main.maximumFramesPerSecond, muted: Preferences.muted)
+            setup.downloads = received.folder
             return SessionModel(setup, store: store, kept: picture(c))
         } catch {
             problem = error.localizedDescription

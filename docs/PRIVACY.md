@@ -62,7 +62,7 @@ The app only controls other computers. It follows the same rules as the other vi
 computers you add, and to nobody else. Its key is in the iPhone's or iPad's Keychain and never leaves the
 device. The saved computers (name, address, key fingerprint) stay in the app; like any app's data they are
 part of the device's own backup. What you copied on the device reaches the other computer only when you tap
-**Paste**, and the app takes what is copied there only when you choose **Copy from** with that computer's name. iOS asks once whether Glide may
+**Paste**, and the app takes what is copied there only when you choose **Copy from** with that computer's name. That is text or a picture. iOS asks once whether Glide may
 find devices in the local network. It needs that to reach a computer there. While you add a computer,
 and on the first page as long as there is none, the app also asks that network (Bonjour) for computers that are waiting to be paired. It connects to none of
 them until you choose one.
@@ -72,6 +72,10 @@ at most 1200 pixels wide. It stays on the device, can't be read while the device
 covered in the app switcher. There is never one of a lock or sign-in screen, and none of a computer that doesn't say whether it shows
 one. Other windows can be in it, also one that asks for a password, and whoever holds your unlocked device can see it. **Keep the last
 picture** in the app's settings turns this off and deletes all of them at once. A picture also goes when you unpair or remove its computer.
+
+Files and photos go to the other computer only when you pick them; the app sees nothing else in Files or Photos. It copies them into a
+folder of its own while they are sent and deletes the copy afterwards. Files that you download, or that a paired computer sends during a session, are kept
+in the app on your device, not in a backup, until you delete them under **Received files**. Other apps get them only if you share or save them.
 
 The app writes no log file and sends no reports. If you got it through Apple's TestFlight, Apple collects crash
 reports, how often you use the app, your device's model and system version, and the feedback you send, and shows them to

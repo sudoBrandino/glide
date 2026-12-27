@@ -19,7 +19,9 @@
   clipboard straight back once, to check that the viewer does not echo it again (no ping-pong).
   Clipboard privacy (§5 step 4): with client caps bit 16 the ClipboardCaps carry format bit 2, received
   concealed items and clears are logged (malformed privacy metadata is rejected), --clip-concealed
-  marks pushed content concealed and --clip-clear pushes a clear; the selftest checks
+  marks pushed content concealed and --clip-clear pushes a clear. --clip-on-copy TEXT and
+  --clip-png-on-copy FILE answer the C key; --clip-formats 1 is a host without pictures, --clip-max-bytes N
+  takes less. The selftest checks
   docs/clipboard-privacy-vectors.json.
 - --selftest checks the clipboard codec against the PROTOCOL.md §5 reference bytes and the file-transfer
   codec/name sanitizer against docs/file-transfer-vectors.json (§6), and exits.
@@ -27,6 +29,10 @@
   (SHA-256 verified, never overwriting); --file-send PATH... offers files ~2 s after connect, --file-pull
   PATH... answers FilePull (Ctrl+Alt+Shift+V), --file-evil sends adversarial offers, --file-decline
   declines everything, --log-pings logs Ping queueing (input priority during uploads).
+  --file-delay-ms MS slows both directions down, --file-drop-after BYTES closes the connection once in
+  the middle of a transfer, and with --file-resume a transfer goes on after that (§6.9).
+- The host's folders (§15): --folders DIR shows that folder and what is in it, sends what the viewer
+  picks there, takes files into it and makes folders. Links and special files are left out.
 - Pasting copied files (§6.7, client caps bits 8, 11 and 20): --file-copy PATH... announces a Finder copy
   --file-copy-after SECS (2) after connect; the viewer lists and fetches when something pastes.
   --file-copy-delay-ms MS slows it down, --file-copy-drop-after BYTES closes the connection midway,
@@ -79,6 +85,8 @@ Usage:
       [--hevc streams/hevc420_1440p.h265] [--hevc444 streams/hevc444_1440p.h265]
       [--h264 streams/h264_1440p.h264] [--switch-every SECONDS] [--quiet-input]
       [--clip-text TEXT | --clip-png FILE | --clip-clear] [--clip-concealed] [--clip-every SECONDS] [--clip-bounce] [--clip-save DIR]
+      [--clip-on-copy TEXT | --clip-png-on-copy FILE] [--clip-formats N] [--clip-max-bytes N]
+      [--folders DIR] [--file-recv DIR] [--file-send PATH...] [--file-resume] [--file-drop-after BYTES] [--file-delay-ms MS]
       [--no-audio] [--audio-freq HZ] [--audio-right-freq HZ] [--audio-db DBFS] [--audio-burst FRAMES]
       [--audio-drift-ppm PPM] [--audio-jitter-ms MS] [--audio-pattern ON_MS:OFF_MS] [--opus [only]]
       [--latency-pattern [--pattern-size 1280x720] [--pattern-cell 8]]
@@ -480,6 +488,7 @@ def selftest():
     check(all(_raises(lambda b=b: clip_decode_full(b)) for b in bad), "malformed privacy metadata rejected")
     check(clip_decode(bytes.fromhex(pv["concealed"])) == (1, "hi", None), "without negotiation format 3 is skipped")
     file_selftest(check)
+    folder_selftest(check)
     display_selftest(check)
     input_selftest(check)
     gpads.selftest(check)
@@ -630,6 +639,8 @@ def input_selftest(check):
 CAP_FILES = 1 << 11
 CAP_FILE_CLIP = 1 << 20  # pasting copied files (§6.7)
 FILE_CAPS_CLIP = 4  # FileCaps bit 2
+FILE_CAPS_RESUME = 1 << 4  # §6.9
+FILE_CAPS_FOLDERS = 1 << 5  # §15
 FILE_FETCH_ID_BITS = 0xC0000000
 FILE_FETCH_MAX = 4
 FILE_CLIPS_KEPT = 4
@@ -817,6 +828,36 @@ def folder_new(request, folder, name):
 
 def files_hello(version, flags, name):
     return bytes([0xF6]) + struct.pack("<HI", version, flags) + _fstr(name)
+
+
+def folder_decode(m):
+    """What a viewer asks about folders (type byte included) -> (name, dict). Raises on bad input."""
+    t, b = m[0], m[1:]
+    if t == 0xF0:
+        req, folder, flags = struct.unpack("<IIB", b)
+        return "open", dict(request=req, folder=folder, flags=flags)
+    if t == 0xF2:
+        req, n = struct.unpack_from("<IH", b)
+        return "get", dict(request=req, ids=list(struct.unpack(f"<{n}I", b[6:])))
+    if t == 0xF4:
+        req, folder, tid = struct.unpack("<III", b)
+        return "put", dict(request=req, folder=folder, id=tid)
+    if t == 0xF5:
+        req, folder, n = struct.unpack_from("<IIH", b)
+        if len(b) != 10 + n:
+            raise ValueError("bad name")
+        return "new", dict(request=req, folder=folder, name=b[10:].decode("utf-8", "replace"))
+    raise ValueError(f"not a question about folders: {t:#x}")
+
+
+def folder_selftest(check):
+    want = {"FolderOpenStart": ("open", dict(request=1, folder=0, flags=0)), "FolderOpenHidden": ("open", dict(request=2, folder=17, flags=1)),
+            "FilesGet": ("get", dict(request=4, ids=[18, 19])), "FilesPut": ("put", dict(request=5, folder=18, id=3)),
+            "FolderNew": ("new", dict(request=6, folder=18, name="New folder"))}
+    got = {n: folder_decode(m) for n, m in folder_vectors() if n in want}
+    check(got == want, "questions about folders decode (§15)")
+    check(all(_raises(lambda m=m, n=n: folder_decode(m[:n])) for k, m in folder_vectors() if k in want for n in range(1, len(m))),
+          "cut-off questions about folders rejected")
 
 
 def folder_vectors():
@@ -3670,6 +3711,11 @@ def udp_selftest(check):
         blocked.close()
 
 
+# Transfers that a lost connection cut short (§6.9): "out", "in", "finished", and "next", the next id. The mock has one
+# viewer at a time. "dropped": --file-drop-after was used.
+KEPT = {}
+
+
 class Session:
     def __init__(self, sock, addr, args, streams, trust, listener=None):
         self.listener = listener
@@ -3696,7 +3742,9 @@ class Session:
         self.fcond = threading.Condition()
         self.fout = None  # outgoing transfer state (dict)
         self.finc = None  # incoming transfer state (dict)
-        self.next_tid = HOST_ID_BIT | 1
+        self.next_tid = KEPT.get("next", HOST_ID_BIT | 1)
+        self.things = {}  # §15: id -> path
+        self.puts = {}  # transfer id -> folder
         self.file_clip_ok = False  # §6.7 negotiated
         self.clip_id = 0
         self.file_clips = collections.OrderedDict()  # clip id -> dict(paths, items: None until listed)
@@ -3873,14 +3921,15 @@ class Session:
                 self.clipboard = True
                 self.clip_on = bool(caps & CAP_CLIPBOARD)
                 self.clip_privacy = bool(caps & CAP_CLIPBOARD_PRIVACY)
-                self.send_msg(clip_caps((7 if self.clip_privacy else 3) | (8 if caps & CAP_CLIPBOARD_SWITCH else 0)))
+                self.send_msg(clip_caps(self.args.clip_formats | (4 if self.clip_privacy else 0) | (8 if caps & CAP_CLIPBOARD_SWITCH else 0), self.args.clip_max_bytes))
                 log(f"{self.addr}: clipboard sync negotiated (sent ClipboardCaps{', privacy' if self.clip_privacy else ''})")
                 if self.args.clip_text is not None or self.args.clip_png or self.args.clip_clear:
                     threading.Thread(target=self.clip_push_loop, daemon=True).start()
             if caps & CAP_FILES and not self.args.no_files:
                 self.files = True
                 self.file_clip_ok = bool(caps & CAP_FILE_CLIP and caps & CAP_CLIPBOARD) and not self.args.no_file_clip
-                self.send_msg(file_caps(3 | (FILE_CAPS_CLIP if self.file_clip_ok else 0),
+                self.send_msg(file_caps(3 | (FILE_CAPS_CLIP if self.file_clip_ok else 0) | (FILE_CAPS_RESUME if self.args.file_resume else 0)
+                                        | (FILE_CAPS_FOLDERS if self.args.folders else 0),
                                         self.args.file_max_total, self.args.file_max_files))
                 log(f"{self.addr}: file transfer negotiated (sent FileCaps); receiving into {self.args.file_recv}")
                 if self.args.file_copy and self.file_clip_ok:
@@ -4232,6 +4281,8 @@ class Session:
                 self.file_clip_on_list(f)
             else:
                 self.file_clip_on_fetch(f)
+        elif kind == "resume":
+            self.file_on_resume(f)
         elif f.get("id", 0) >= FILE_FETCH_ID_BITS:
             with self.fcond:
                 fetch = self.fetches.get(f["id"])
@@ -4279,9 +4330,11 @@ class Session:
                 rel.append(sanitize_path(p))
             except PathError as e:
                 return decline(ST_BAD_NAME, f"file {i + 1}: {e}")
-        root = self.args.file_recv
+        root = self.puts.pop(tid, None) or self.args.file_recv
         os.makedirs(root, exist_ok=True)
         self.finc = dict(id=tid, files=files, rel=rel, root=root, next=0, cur=None, got=0, tops={}, saved=[])
+        KEPT.pop("finished", None)
+        KEPT["in"] = self.finc
         log(f"{self.addr}: files: -> accept {tid:#x}")
         self.send_msg(file_answer(tid, ST_OK))
 
@@ -4293,6 +4346,7 @@ class Session:
 
     def file_abort_incoming(self):
         inc, self.finc = self.finc, None
+        KEPT.pop("in", None)
         if inc and inc["cur"]:
             inc["cur"]["fh"].close()
             try:
@@ -4342,6 +4396,8 @@ class Session:
         cur["h"].update(f["data"])
         cur["n"] += len(f["data"])
         inc["got"] += len(f["data"])
+        if self.file_slows(inc["got"]):
+            return
         self.send_msg(file_ack(inc["id"], inc["got"]))
 
     def file_on_end(self, f):
@@ -4379,6 +4435,96 @@ class Session:
             log(f"{self.addr}: files: incoming {inc['id']:#x} complete: {len(inc['files'])} files -> FileDone")
             self.send_msg(file_done(inc["id"], len(inc["files"])))
             self.finc = None
+            KEPT.pop("in", None)
+            KEPT["finished"] = inc
+
+    def file_slows(self, moved):
+        """--file-delay-ms and --file-drop-after, after `moved` bytes of a transfer. True: the connection is closed."""
+        if self.args.file_delay_ms:
+            time.sleep(self.args.file_delay_ms / 1000)
+        if not self.args.file_drop_after or moved < self.args.file_drop_after or KEPT.get("dropped"):
+            return False
+        KEPT["dropped"] = True
+        log(f"{self.addr}: files: --file-drop-after: closing the connection")
+        self.sock.shutdown(socket.SHUT_RDWR)
+        return True
+
+    # Going on after a lost connection (§6.9)
+
+    def file_on_resume(self, f):
+        tid, out = f["id"], bool(f["id"] & HOST_ID_BIT)
+
+        def same(k):
+            files = k and ([(r, s, m) for r, s, m, _ in k["entries"]] if out else k["files"])
+            return bool(k) and k["id"] == tid and hashlib.sha256(file_offer(tid, files)).digest() == f["offer"]
+
+        if self.args.file_resume and out and same(KEPT.get("out")):
+            log(f"{self.addr}: files: {tid:#x} goes on at file {f['index']}, byte {f['offset']}")
+            self.send_msg(file_resume_at(tid, ST_OK, "", f["index"], f["offset"]))
+            threading.Thread(target=self.file_transfer, args=(KEPT["out"]["entries"],), kwargs=dict(resume=(tid, f["index"], f["offset"])), daemon=True).start()
+        elif self.args.file_resume and not out and same(KEPT.get("in")):
+            self.finc = inc = KEPT["in"]
+            at = inc["cur"]["n"] if inc["cur"] else 0
+            log(f"{self.addr}: files: {tid:#x} goes on at file {inc['next']}, byte {at}")
+            self.send_msg(file_resume_at(tid, ST_OK, "", inc["next"], at))
+        elif self.args.file_resume and not out and same(KEPT.get("finished")):
+            n = len(KEPT["finished"]["files"])
+            self.send_msg(file_resume_at(tid, ST_OK, "", n, 0))
+            self.send_msg(file_done(tid, n))
+        else:
+            log(f"{self.addr}: files: nothing kept for {tid:#x}")
+            self.send_msg(file_resume_at(tid, ST_NOTHING))
+
+    # The host's folders (§15)
+
+    def on_folder(self, m):
+        if not self.args.folders:
+            log(f"{self.addr}: WARNING client asked about folders without FileCaps bit 5")
+            return
+        try:
+            kind, f = folder_decode(m)
+        except (ValueError, struct.error) as e:
+            log(f"{self.addr}: folders: bad message {m[:1].hex()}: {e}")
+            return
+        log(f"{self.addr}: folders: <- {kind} {f}")
+        req = f["request"]
+
+        def number(path):
+            ident = len(self.things) + 17
+            self.things[ident] = path
+            return ident
+
+        if kind == "open" and f["folder"] == 0:
+            top = os.path.realpath(self.args.folders)
+            return self.send_msg(folder_listing(req, ST_OK, "", 0, [(number(top), 5, 0, 0, os.path.basename(top))]))
+        if kind == "get":
+            paths = [self.things.get(i) for i in f["ids"]]
+            if not paths or not all(p and os.path.exists(p) for p in paths):
+                return self.send_msg(files_result(req, ST_NOTHING))
+            threading.Thread(target=self.file_send, args=(paths,), kwargs=dict(request=req), daemon=True).start()
+            return
+        folder = self.things.get(f["folder"])
+        if not folder or not os.path.isdir(folder):
+            self.send_msg(folder_listing(req, ST_NOTHING, "", 0, []) if kind == "open" else files_result(req, ST_NOTHING))
+        elif kind == "open":
+            entries = []
+            for e in sorted(os.scandir(folder), key=lambda e: e.name):
+                if e.is_symlink() or not (e.is_dir() or e.is_file()) or (e.name.startswith(".") and not f["flags"] & 1):
+                    continue
+                st = e.stat()
+                entries.append((number(e.path), 0 if e.is_dir() else 1, 0 if e.is_dir() else st.st_size, int(st.st_mtime * 1000), e.name))
+            parts = [entries[i:i + 500] for i in range(0, len(entries), 500)] or [[]]
+            for i, part in enumerate(parts):
+                self.send_msg(folder_listing(req, ST_OK, "", int(i + 1 < len(parts)), part))
+        elif kind == "put":
+            self.puts[f["id"]] = folder
+        else:
+            try:
+                path = os.path.join(folder, sanitize_component(f["name"]))
+                os.mkdir(path)
+                self.send_msg(files_result(req, ST_OK, "", number(path)))
+            except OSError as e:
+                self.send_msg(files_result(req, ST_IO, e.strerror))
 
     # Pasting copied files (§6.7)
 
@@ -4488,23 +4634,34 @@ class Session:
         time.sleep(2)
         self.file_send(paths)
 
-    def file_send(self, paths):
+    def file_send(self, paths, request=None):
+        """request: the FilesGet (§15.4) that this answers."""
         items = collect_files(paths)
         if not items:
             log(f"{self.addr}: files: nothing to send in {paths}")
+            if request is not None:
+                self.send_msg(files_result(request, ST_NOTHING))
             return
         entries = [(rel, size, mtime, (lambda a=a: open(a, "rb"))) for a, rel, size, mtime in items]
-        self.file_transfer(entries)
+        self.file_transfer(entries, request=request)
 
-    def file_transfer(self, entries, corrupt=False, chunk=FILE_CHUNK_MAX, expect=None):
-        """entries: [(rel, size, mtime_ms, opener)]. Returns the final event kind ('done', 'answer', 'cancel', ...)."""
+    def file_transfer(self, entries, corrupt=False, chunk=FILE_CHUNK_MAX, expect=None, resume=None, request=None):
+        """entries: [(rel, size, mtime_ms, opener)]. Returns the final event kind ('done', 'answer', 'cancel', ...).
+        resume: (id, file index, offset) where a kept transfer goes on (§6.9)."""
+        first, start = resume[1:] if resume else (0, 0)
+        before = sum(e[1] for e in entries[:first]) + start
         with self.fcond:
-            tid = self.next_tid
-            self.next_tid += 1
-            self.fout = dict(id=tid, acked=0, events=[])
+            tid = resume[0] if resume else self.next_tid
+            if not resume:
+                self.next_tid = KEPT["next"] = tid + 1
+            self.fout = dict(id=tid, acked=before, events=[])
+            KEPT["out"] = dict(id=tid, entries=entries)
         total = sum(e[1] for e in entries)
-        log(f"{self.addr}: files: -> FileOffer {tid:#x}: {len(entries)} files, {total} bytes")
-        self.send_msg(file_offer(tid, [(r, s, m) for r, s, m, _ in entries]))
+        if request is not None:
+            self.send_msg(files_result(request, ST_OK, "", tid))
+        if not resume:
+            log(f"{self.addr}: files: -> FileOffer {tid:#x}: {len(entries)} files, {total} bytes")
+            self.send_msg(file_offer(tid, [(r, s, m) for r, s, m, _ in entries]))
 
         def wait_event(kinds, timeout=30):
             end = time.monotonic() + timeout
@@ -4521,15 +4678,21 @@ class Session:
                     self.fcond.wait(left)
             return "closed", {}
 
-        k, f = wait_event(("answer",))
+        k, f = ("answer", dict(status=ST_OK)) if resume else wait_event(("answer",))
         if k != "answer" or f["status"] != ST_OK:
             log(f"{self.addr}: files: offer {tid:#x} not accepted: {k} {f}")
             self.fout = None
+            KEPT.pop("out", None)
             return k if k != "answer" else f"declined:{f['status']}"
-        t0, sent = time.monotonic(), 0
+        t0, sent = time.monotonic(), before
         for idx, (rel, size, mtime, opener) in enumerate(entries):
+            if idx < first:
+                continue
             h, off = hashlib.sha256(), 0
             with opener() as fh:
+                if idx == first and start:
+                    h.update(fh.read(start))  # FileEnd has the hash of the whole file
+                    off = start
                 while off < size:
                     data = fh.read(min(chunk, size - off))
                     if not data:
@@ -4545,7 +4708,10 @@ class Session:
                             k, f = wait_event(())
                             log(f"{self.addr}: files: receiver cancelled {tid:#x}: {f}")
                             self.fout = None
+                            KEPT.pop("out", None)
                             return "cancel"
+                    if not self.alive or self.file_slows(sent):
+                        return "closed"
                     self.send_msg(file_chunk(tid, idx, off, data))
                     h.update(data)
                     off += len(data)
@@ -4559,6 +4725,8 @@ class Session:
         log(f"{self.addr}: files: outgoing {tid:#x} finished: {k} {f} ({sent / 1e6:.1f} MB in {dt:.2f} s, "
             f"{sent * 8 / 1e6 / max(dt, 1e-6):.0f} Mbit/s)")
         self.fout = None
+        if k != "closed":
+            KEPT.pop("out", None)
         return k
 
     def file_evil(self):
@@ -4827,8 +4995,9 @@ class Session:
             elif t == 0x13:
                 (u,) = struct.unpack("<H", m[1:3])
                 log(f"{self.addr}: Key usage=0x{u:02X} {'down' if m[3] else 'up'}")
-                if u == 0x06 and m[3] and self.args.clip_on_copy:  # C, as in Cmd+C or Ctrl+C
-                    self.send_clip(text=self.args.clip_on_copy)
+                if u == 0x06 and m[3] and (self.args.clip_on_copy or self.args.clip_png_on_copy):  # C, as in Cmd+C or Ctrl+C
+                    png = open(self.args.clip_png_on_copy, "rb").read() if self.args.clip_png_on_copy else None
+                    self.send_clip(text=self.args.clip_on_copy, png=png, privacy=PRIVACY_CONCEALED if self.args.clip_concealed else None)
                 if self.args.lock_on_key and m[3] and u in (0x14, 0x28):  # Q locks, Enter unlocks
                     self.send_msg(host_state(SCREEN_LOCK if u == 0x14 else SCREEN_DESKTOP, ACCESS_SHOWN | ACCESS_INPUT))
                 if self.args.privacy and m[3] and 0x1E <= u <= 0x25:  # 1 to 8: the privacy screen ends for that reason
@@ -4900,6 +5069,8 @@ class Session:
                 log(f"{self.addr}: ClipboardSwitch {'on' if self.clip_on else 'off'}")
             elif 0x70 <= t <= 0x7F:
                 self.on_file(m)
+            elif 0xF0 <= t <= 0xF5:
+                self.on_folder(m)
             elif t == 0x80:
                 self.timing = bool(m[1] & 1)
                 log(f"{self.addr}: LatencyEnable {m[1]:#x} -> FrameTiming {'on' if self.timing else 'off'}")
@@ -5112,6 +5283,9 @@ def main():
     ap.add_argument("--clip-clear", action="store_true", help="push a clipboard clear instead of content (needs client caps bit 16)")
     ap.add_argument("--clip-on-copy", metavar="TEXT", help="send this text when the C key is pressed while clipboard sync is on")
     ap.add_argument("--lock-on-key", action="store_true", help="say what the screen shows (§3.7): the desktop at the start, a usable lock screen after the Q key, the desktop again after Enter")
+    ap.add_argument("--clip-png-on-copy", metavar="FILE", help="send this PNG then (with --clip-on-copy: next to the text)")
+    ap.add_argument("--clip-formats", type=int, default=3, metavar="N", help="ClipboardCaps formats: 1 text, 2 PNG, 3 both (default)")
+    ap.add_argument("--clip-max-bytes", type=int, default=CLIPBOARD_MAX, metavar="N", help="ClipboardCaps max_bytes")
     ap.add_argument("--clip-save", metavar="DIR", help="save received clipboard PNGs here")
     ap.add_argument("--selftest", action="store_true",
                     help="check codecs and vectors, run the impaired UDP loopback and exit")
@@ -5138,6 +5312,10 @@ def main():
     ap.add_argument("--file-copy-corrupt", action="store_true", help="--file-copy: send wrong SHA-256 values")
     ap.add_argument("--no-file-clip", action="store_true", help="behave like a host without §6.7 (no FileCaps bit 2)")
     ap.add_argument("--file-decline", action="store_true", help="decline every offer from the viewer")
+    ap.add_argument("--file-delay-ms", type=int, default=0, metavar="MS", help="slow transfers down by this much per 256 KiB")
+    ap.add_argument("--file-drop-after", type=int, default=0, metavar="BYTES", help="close the connection once, after this much of a transfer")
+    ap.add_argument("--file-resume", action="store_true", help="transfers go on after a lost connection (§6.9, FileCaps bit 4)")
+    ap.add_argument("--folders", metavar="DIR", help="show this folder to the viewer (§15, FileCaps bit 5)")
     ap.add_argument("--file-evil", action="store_true", help="send adversarial offers (traversal, reserved names, bad SHA-256)")
     ap.add_argument("--file-max-total", type=int, default=8 << 30)
     ap.add_argument("--log-pings", action="store_true", help="log each Ping's queueing delay (input-priority check during transfers)")
