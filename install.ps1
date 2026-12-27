@@ -206,13 +206,12 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         } catch { return $null }
     }
 
-    function Start-Exe([string]$Exe, [string]$Arguments = '', [switch]$Hidden) {
+    function Start-Exe([string]$Exe, [string]$Arguments = '') {
         $psi = New-Object Diagnostics.ProcessStartInfo
         $psi.FileName = $Exe
         $psi.Arguments = $Arguments
         $psi.WorkingDirectory = [IO.Path]::GetDirectoryName($Exe)
         $psi.UseShellExecute = $true
-        if ($Hidden) { $psi.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden }
         # Glide's exes attach to the console of the terminal that starts them (for CLI output).
         # Not to this installer's window: it closes when the installer ends. The variable is
         # inherited through ShellExecute (UseShellExecute can't take an environment of its own).
@@ -723,7 +722,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             return $false
         }
         try {
-            Start-Exe $Exe '--background' -Hidden
+            Start-Exe $Exe '--background'
             return $true
         } catch {
             Warn "Glide could not be started: $($_.Exception.Message)"
