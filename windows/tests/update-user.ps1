@@ -37,6 +37,10 @@ function Wait-For([scriptblock]$What, [int]$Seconds = 30) {
     $true
 }
 
+# A file or folder that is just being deleted is still there: Windows says "Access is denied" about it until the
+# last program has let go of it.
+function Test-Gone([string]$File) { try { -not (Test-Path $File) } catch { $false } }
+
 # ---- what is there ----
 
 function Read-Shared([string]$File) {
@@ -76,7 +80,7 @@ function Check-Standing([string]$When, [string]$Version) {
     Check "${When}: all files are of $Version" ([IO.File]::ReadAllText("$dir\glide-client.exe") -eq "forwarder $Version")
     Check "${When}: Glide runs" (Wait-For { @(Get-Glide).Count -gt 0 })
     Check "${When}: the computer can be reached" (Wait-For { Test-Listens })
-    Check "${When}: the working folder is gone" (Wait-For { -not (Test-Path "$dir\.update") } 45) (Get-ChildItem "$dir\.update" -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object FullName)
+    Check "${When}: the working folder is gone" (Wait-For { Test-Gone "$dir\.update" } 45) (Get-ChildItem "$dir\.update" -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object FullName)
     Check "${When}: nothing is left for the next sign-in" ($null -eq (Get-Value $once 'GlideUpdate'))
     $now = Get-Standing
     foreach ($k in $standing.Keys) { Check "${When}: $k as before" ($now[$k] -eq $standing[$k]) "$($standing[$k]) -> $($now[$k])" }
@@ -95,7 +99,7 @@ function Install([string]$Release) {
     Publish $Release
     $script:logged = (Read-Log).Length
     [IO.File]::WriteAllText($click, '')
-    if (-not (Wait-For { -not (Test-Path $click) } 30)) { throw 'nobody took the click: Glide does not run' }
+    if (-not (Wait-For { Test-Gone $click } 30)) { throw 'nobody took the click: Glide does not run' }
 }
 function Test-Logged([string]$Text, [int]$Seconds = 60) { Wait-For { $l = Read-Log; $l.Substring([Math]::Min($script:logged, $l.Length)).Contains($Text) } $Seconds }
 function Get-News { $m = Read-Json "$config\updates.json"; if ($m) { $m.news } }
@@ -301,7 +305,7 @@ try {
     Stop-All
     "     phase: $(Get-Phase)"
     Restart-Computer-Pretended
-    Check 'it is over' (Wait-For { -not (Test-Path "$dir\.update") } 150) (Get-Phase)
+    Check 'it is over' (Wait-For { Test-Gone "$dir\.update" } 150) (Get-Phase)
     $now = Get-Version
     Check 'the old or the new one is there' ($now -in '90.5.0', '90.9.2') $now
     Check-Standing 'helper cut off' $now
@@ -357,7 +361,7 @@ try {
     Start-Glide
     Check 'it can be reached' (Wait-For { Test-Listens } 60)
     [IO.File]::WriteAllText($click, '')
-    [void](Wait-For { -not (Test-Path $click) })
+    [void](Wait-For { Test-Gone $click })
     Start-Sleep 8
     Check 'it asked nobody' ((Read-Shared $Asked).Length -eq $questions) (Read-Shared $Asked).Substring($questions)
     Check 'it started no helper' (-not (Get-Helper))

@@ -8,7 +8,7 @@ name: Update list
 #   a new number, and apps take it as fresh again.
 #       gh workflow run update-list.yml --ref vX.Y.Z
 #
-# This is the second of two ways. The recommended one signs on a computer of the maintainer's own, with
+# This is the way that isn't used. The recommended one signs on a computer of the maintainer's own, with
 # the same tool (`glide_update.py release`), and leaves this switched off: then no token and no server
 # is enough to sign. Here the key is in the environment `update-signing` and nowhere else. This job runs
 # only GitHub's own checkout, gh, openssl and tools/glide_update.py of the tag: nothing from others sees
