@@ -43,7 +43,10 @@ pub struct Kept {
 impl Kept {
     /// What is there now comes in `types`: marks GNOME's copy of a secret again.
     pub fn look(&mut self, types: &mut Vec<String>) {
-        if is_secret(types) {
+        if types.iter().any(|t| t == PROMISED) {
+            // Marked only to keep it out of clipboard histories. GNOME makes no copy of files, but may still
+            // have one of what was there before.
+        } else if is_secret(types) {
             self.secret = true;
         } else if self.secret && types.len() == 1 && types[0] != NOTHING {
             types.push(SECRET.into());
@@ -257,6 +260,11 @@ mod tests {
         assert!(!look(&[TEXT[0], TEXT[2]]), "something else was copied");
         assert!(!look(&[TEXT[0]]));
         assert!(look(&[PNG, SECRET]) && !look(&[NOTHING]) && !look(&[TEXT[0]]));
+        look(&[PROMISED, SECRET, "text/uri-list"]);
+        assert!(!look(&[PNG]), "a screenshot after files of the other computer");
+        assert!(look(&[TEXT[0], SECRET]));
+        look(&[PROMISED, SECRET, "text/uri-list"]);
+        assert!(look(&[TEXT[0]]), "GNOME's copy of the secret before them");
     }
 
     #[test]

@@ -804,6 +804,36 @@ impl Placer {
     }
 }
 
+/// When GNOME locks, it empties the clipboard by putting an empty text there, this long before it ends the
+/// session at most. (When the screen only goes blank, it ends the session and leaves the clipboard alone.)
+const EMPTIED: Duration = Duration::from_secs(1);
+
+/// Whether something else was copied here since a promise was put on the clipboard.
+#[derive(Default)]
+struct Replaced {
+    /// The promise has been there.
+    there: bool,
+    since: Option<Instant>,
+    /// In several forms: GNOME's empty text has only one.
+    surely: bool,
+}
+
+impl Replaced {
+    fn look(&mut self, types: &[String]) {
+        if types.iter().any(|t| t == PROMISED) {
+            *self = Replaced { there: true, ..Replaced::default() };
+        } else if self.there && !types.is_empty() {
+            self.since.get_or_insert_with(Instant::now);
+            self.surely |= types.iter().filter(|t| *t != SECRET).count() > 1;
+        }
+    }
+
+    /// Asked when the desktop ended the connection.
+    fn by_somebody(&self) -> bool {
+        self.surely || self.since.is_some_and(|t| t.elapsed() > EMPTIED)
+    }
+}
+
 /// Promises files of the other computer on `board`, or takes that promise back.
 fn promise(board: &mut dyn Board, content: Option<Copied>) -> Result<(), String> {
     let Some(copied) = content else {
@@ -824,10 +854,13 @@ fn keep_promise(
     quit: &AtomicBool,
 ) {
     let mut placed = None;
+    let mut replaced = Replaced::default();
+    // A promise that was replaced isn't made again when the session comes back: the newer content stays.
+    let mut over = None;
     let mut last_error = String::new();
     loop {
         let quitting = quit.load(Ordering::SeqCst);
-        let want = if quitting { None } else { paste.current() };
+        let want = if quitting { None } else { paste.current().filter(|w| over != Some(*w)) };
         if quitting {
             if let Some(b) = &mut board {
                 if placed.is_some() {
@@ -864,6 +897,7 @@ fn keep_promise(
             went = promise(b.as_mut(), want.map(|(gen, clip)| make(gen, clip)));
             if went.is_ok() {
                 placed = want;
+                replaced = Replaced::default();
             }
         }
         if went.is_ok() {
@@ -872,8 +906,12 @@ fn keep_promise(
                 continue;
             }
             went = b.wait(wake);
+            replaced.look(&b.types().unwrap_or_default());
         }
         if let Err(e) = went {
+            if replaced.by_somebody() {
+                over = placed;
+            }
             if e != last_error {
                 paste.end().log(format_args!("clipboard: {e}; retrying"));
                 last_error = e;
@@ -1262,14 +1300,44 @@ mod tests {
         assert_eq!(log.lock().unwrap().opened, 2, "re-opened after lock disconnect");
         assert_eq!(log.lock().unwrap().sets.len(), 2, "re-offered after lock disconnect");
 
+        // GNOME locks, and empties the clipboard with an empty text just before.
+        std::thread::sleep(Duration::from_millis(120));
+        {
+            let mut l = log.lock().unwrap();
+            (l.current_types, l.fail_wait_once) = (Some(vec![TEXT[0].into()]), true);
+        }
+        let until = Instant::now() + Duration::from_secs(4);
+        while log.lock().unwrap().sets.len() < 3 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(log.lock().unwrap().sets.len(), 3, "GNOME's empty text doesn't count as newer");
+
+        // Something else is copied here, then the screen goes blank: that stays, until the viewer copies files again.
+        let when = |what: &str, done: &dyn Fn(&Log) -> bool| {
+            let until = Instant::now() + Duration::from_secs(4);
+            while !done(&log.lock().unwrap()) {
+                assert!(Instant::now() < until, "{what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        std::thread::sleep(Duration::from_millis(120));
+        log.lock().unwrap().current_types = Some(TEXT.map(String::from).to_vec());
+        std::thread::sleep(Duration::from_millis(120));
+        log.lock().unwrap().fail_wait_once = true;
+        when("the session ends", &|l| l.dropped == 3);
+        std::thread::sleep(RETRY + Duration::from_millis(200));
+        when("the newer text stays", &|l| (l.opened, l.sets.len()) == (3, 3));
+        paste.on_message(FileMsg::Clip { clip: 2, items: 1 });
+        when("newly copied files are offered", &|l| l.sets.len() == 4);
+
         // Promise ends (clipboard sync turned off): clears promise and drops the temporary board.
         paste.switch(false);
         let until = Instant::now() + Duration::from_secs(2);
-        while log.lock().unwrap().dropped < 2 && Instant::now() < until {
+        while log.lock().unwrap().dropped < 4 && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(log.lock().unwrap().clears, 1, "cleared promise on switch off");
-        assert_eq!(log.lock().unwrap().dropped, 2, "dropped temporary board when idle");
+        assert_eq!(log.lock().unwrap().dropped, 4, "dropped temporary board when idle");
 
         quit.store(true, Ordering::SeqCst);
         wake.wake();
