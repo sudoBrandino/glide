@@ -3,3 +3,5 @@
 #
 # There must be two: "current" signs the releases, "spare" signs nothing and is there for the day the
 # first one is lost or has to be replaced. With fewer than two, Glide doesn't install updates itself.
+current nDAEkTM1UV9eQbK1iJVSehRDOfGPRrZ7yPDRrOqQico=
+spare TrSZH61hsPiDs9yN2pEcWR/ar36+caeO0Jm5kDwYSqo=

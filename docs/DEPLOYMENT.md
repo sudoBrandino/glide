@@ -60,12 +60,12 @@ Glide Cloud. Controlling others and being controlled enroll separately, so a com
   4. **An enrollment token** (Enrollment tokens → New), ideally with an expiry or a maximum
      number of uses and default tags. It goes into the MDM configuration; treat it as a secret.
 - **The Cloud URL** of your tenant, e.g. `https://glide.example.com`.
-- **Macs:** macOS 14 or later, Apple silicon or (from 0.9.9) Intel; enrolled in an MDM (user-approved or Automated
+- **Macs:** macOS 14 or later, Apple silicon or (from 1.0) Intel; enrolled in an MDM (user-approved or Automated
   Device Enrollment, which PPPC profiles require).
 - **PCs:** Windows 10 or 11, x64. For the sharpest picture, viewers need a GPU with HEVC hardware
   decoding and the "HEVC Video Extensions" from the Microsoft Store (deploy them through the
   Microsoft Store app in Intune, or your usual Store channel). Without them they use H.264; up to
-  version 0.9.8 they are required.
+  version 1.0 they are required.
 - **Network:** outbound HTTPS to the Cloud URL's host name ([§5](#5-network)).
 
 ## 3. Macs
@@ -103,8 +103,9 @@ then the Mac can enroll and be listed, but sessions show no picture. Accessibili
 System Settings of macOS 27.3 and later calls it **System & App Protection Override**) is granted by the profile.
 
 If a logged-in user has a Glide they installed themselves, with its own login item, the pkg's preinstall makes macOS
-forget that item. That takes about a minute and a half, once, and their Glide is put aside meanwhile: if the
-installation was cut off then (a power cut, say), run it again. Its postinstall starts the host for whoever is logged in and removes per-user LaunchAgents left
+forget that item. That takes about a minute and a half, once, and the installer isn't stuck: most of it is a wait on
+purpose, until macOS has dropped the item. Without such an item, as on a first installation, it doesn't wait. Their Glide
+is put aside meanwhile: if the installation was cut off then (a power cut, say), run it again. Its postinstall starts the host for whoever is logged in and removes per-user LaunchAgents left
 by earlier personal installs (including the label `io.github.sudobrandino.glide.host` of releases up to 0.4.x), so
 exactly one host runs. It also removes `Glide Host.app`
 and `Glide Viewer.app` of releases up to 0.7 (checked by bundle id). Settings and pairings in
@@ -264,6 +265,7 @@ Common problems:
 | Session starts but stays black (Mac) | Screen Recording not yet allowed by the user |
 | No remote input (Mac) | PPPC profile installed and its code requirement matches the deployed app (`codesign -dr - /Applications/Glide.app`) |
 | SmartScreen warning on Windows | The `.msi` and the programs in it aren't code-signed. Compare the hash with `SHA256SUMS`, or run `gh attestation verify <file> --repo sudoBrandino/glide` |
+| Windows blocks the `.msi` or `Glide.exe`, with no **Run anyway** | Smart App Control (Windows 11) can do that, because they aren't code-signed. There is no exception for a single app. On PCs managed by an organization it can be off already; **Windows Security → App & browser control → Smart App Control settings** shows it |
 
 ## 7. Update
 

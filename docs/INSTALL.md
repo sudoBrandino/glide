@@ -8,7 +8,7 @@ Install Glide on every computer you want to use or to sit at. The same app does 
 
 | Computer | Needs | Release file |
 |---|---|---|
-| **Mac** (`Glide.app`) | macOS 14 or later, Apple silicon or Intel (up to 0.9.8: Apple silicon only) | `Glide-<version>-macos-universal.dmg` (or `.zip`) |
+| **Mac** (`Glide.app`) | macOS 14 or later, Apple silicon or Intel (before 1.0: Apple silicon only) | `Glide-<version>-macos-universal.dmg` (or `.zip`) |
 | **Windows PC** (`Glide.exe`) | Windows 10/11 x64 | the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW), `Glide-<version>-windows-x64.zip` or the `.msi` |
 | **Linux PC** (preview) | Omarchy or Hyprland on Arch; GNOME or KDE Plasma on Ubuntu, Debian or Fedora | the `.pkg.tar.zst`, `.deb` or `.rpm`: [LINUX_HOST.md](LINUX_HOST.md#install) |
 
@@ -57,7 +57,7 @@ Any download can be [checked](#1-verify-the-download) against `SHA256SUMS`, and 
   computer list, and falls back to LAN when Tailscale isn't running. See
   [`TAILSCALE.md`](TAILSCALE.md).
 - Any PC with Windows 10 or 11 (x64) gets a picture. Glide tries what the PC can decode and picks the
-  best. (Up to version 0.9.8, a PC needs HEVC: the first two rows.)
+  best. (Before version 1.0, a PC needs HEVC: the first two rows.)
 
   | The PC has | What you get |
   |---|---|
@@ -69,7 +69,7 @@ Any download can be [checked](#1-verify-the-download) against `SHA256SUMS`, and 
   If the extensions would make your picture sharper, **Settings → Picture and sound** says so and has a button that
   opens them in the Microsoft Store. Windows N editions also need Microsoft's Media Feature Pack
   (Windows Settings → Optional features); without it they have no video decoder at all.
-- From version 0.9.9, Glide also runs on Intel Macs with macOS 14 or later: most Macs from 2018 on. No real
+- From version 1.0, Glide also runs on Intel Macs with macOS 14 or later: most Macs from 2018 on. No real
   Intel Mac with a graphics encoder has been tried yet, only GitHub's virtual ones. Controlling a PC or a Mac from an Intel Mac works as from any Mac.
   When an Intel Mac is the one being controlled, two things are different:
   - `fast` mode only, so colored text is a little softer: Intel Macs have no encoder for full color (HEVC 4:4:4).
@@ -87,8 +87,8 @@ window lists your computers.
 1. Download `Glide-<version>-macos-universal.dmg`, open it and drag **Glide** to
    **Applications**. Or double-click Glide there and choose **Move to Applications**: Glide installs itself, opens
    again, and you can skip to step 3.
-2. Open Glide from Applications. A notarized release (see *Signed builds* above) just opens.
-   Otherwise, the first time macOS says it can't check it: open **System Settings → Privacy &
+2. Open Glide from Applications. macOS asks once whether to open an app from the internet. Only before 1.0,
+   which wasn't notarized, it says it can't check it: open **System Settings → Privacy &
    Security**, scroll down and click **Open Anyway**.
 3. Glide opens to your list of computers. To control this Mac from the PC, open **Glide →
    Settings… → This Computer** and turn on **Allow this computer to be controlled**. Glide then
@@ -309,7 +309,7 @@ of macOS:
 
 - to move the mouse and pen, click and type on this Mac for the other computer; **Lock** can press this Mac's own
   shortcut for it
-- to hold back this Mac's own mouse and keyboard while its screen is hidden in a session
+- to hold back most input from this Mac's own mouse and keyboard while [its screen is hidden](USER_GUIDE.md#hide-the-screen)
 - to send shortcuts like ⌘Tab to the other computer while you control it in Glide's window
 
 It doesn't read what is in other apps' windows with it. From 27.3 on Glide asks the Dock what kind of element it is, and
@@ -355,6 +355,11 @@ right-click the exe → **Properties** → tick **Unblock** → OK, or in PowerS
 ```powershell
 Get-ChildItem "$env:LOCALAPPDATA\Glide\*.exe" | Unblock-File
 ```
+
+**Smart App Control.** Where it is on (Windows 11), it can block Glide from the `.zip` because it isn't signed, and
+there is no **Run anyway** for a single app. If it does, use the app from the
+[Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW): that one is signed by Microsoft. To see whether it is on:
+**Windows Security → App & browser control → Smart App Control settings**.
 
 **Firewall.** Controlling another computer needs no inbound rule: Glide dials it. Glide listens on
 TCP 7420 only for a computer with reverse connect on (**Let the other computer connect to this PC**
@@ -413,7 +418,7 @@ There are no passwords. Two computers are paired once, with a 6-digit code:
    - **Mac:** **Settings → This Computer → Pair New Viewer…**, or the same in Glide's menu-bar icon. (Without a
      menu bar, for example over SSH: `~/Applications/Glide.app/Contents/MacOS/glide-host --pair`.)
    - **Windows:** **This computer → Pair a computer**.
-   - **Linux:** `glide host pair` in a terminal.
+   - **Linux:** **This computer → Pair a computer**, or `glide host pair` in a terminal.
 2. On the computer you sit at, click **Pair** next to the other one (on a Mac, **Connect**), or let it reconnect (see
    [4.2](#42-choose-who-connects)). It shows six digits.
 3. **A Mac you want to control shows six digits too:** compare them, and confirm on both sides if they are the same.
@@ -530,8 +535,13 @@ has to be installed the old way once.
 
 **From 0.9 to 1.0 on a Mac: do it when you're at that Mac.** 1.0 is signed with another certificate, so macOS asks for
 both permissions once more, and until somebody allows them there, nobody can see or control it. `install.sh` says so,
-and asks first when you run it over SSH or from another computer. **Replacing the app by hand? Open Glide once before
+and asks first when you run it over SSH or from another computer. If Glide is already switched on in one of the two lists,
+that was for 0.9: select it, click **−**, then **+**, and choose Glide in Applications ([more](#23-grant-screen-recording-and-accessibility)). **Replacing the app by hand? Open Glide once before
 you restart:** macOS doesn't start the new app at login until it has run once.
+
+**With the `.dmg` on a Mac.** Open it and double-click Glide there: if Glide is running, the new one offers to take its
+place, with **Install** and its version. If you would rather drag it to Applications, quit Glide first (menu bar → **Quit
+Glide**). Otherwise macOS refuses, because the item "Glide" is in use.
 
 **With the installer.** Run the installer again (`install.sh` or `install.ps1`, see [Quick install](#quick-install)), or
 `brew upgrade glide-host && glide-setup`. An update restarts Glide, which ends any session it
@@ -638,7 +648,7 @@ host rotates it at 10 MiB and keeps the previous one as `glide-host.log.1`); on 
 | The viewer waits forever ("Waiting for host on port 7420…") | It has no Mac address, so it only listens. Edit the computer in Glide and enter the Mac's address, or give the Mac the PC's address (its setup window, or `--set-connect`) and check This computer's firewall check |
 | Can't connect to the Mac | Check the address and that port 7420 is reachable (`Test-NetConnection MAC-ADDRESS -Port 7420` in PowerShell), and the macOS firewall ([2.4](#24-mac-firewall)) |
 | No hybrid or sharp mode | See **Settings → Picture and sound**: if the HEVC Video Extensions are missing, there is a button to get them. Otherwise the GPU can't decode full color. `Glide.exe --viewer --probe` prints what the PC can decode |
-| No picture at all | Update Glide on the PC: up to version 0.9.8 it needs the HEVC Video Extensions. On a Windows N edition, install the Media Feature Pack |
+| No picture at all | Update Glide on the PC: before version 1.0 it needs the HEVC Video Extensions. On a Windows N edition, install the Media Feature Pack |
 | Blurry picture | See *Blurry picture* in the user guide's [Troubleshooting](USER_GUIDE.md#troubleshooting) section |
 
 When you report a bug, include `glide-host --version`, `Glide.exe --version`, the Mac and

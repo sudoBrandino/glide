@@ -115,13 +115,13 @@ in **Settings > Privacy & security > Microphone**, on a Mac in **System Settings
 Some fields take no paste. Click into the field, then choose **Type the clipboard** in the session's menu: Glide types the
 text you copied on your own computer, up to 5000 characters. Any key or click stops it. It asks first if the text has line
 breaks or tabs, since Return can send a message or run a command. On iPhone and iPad it is in
-**More**. The other computer needs a version after 0.9.8; GNOME and KDE on Linux don't take typed text yet.
+**More**. The other computer needs Glide 1.0 or later; GNOME and KDE on Linux don't take typed text yet.
 
 ## Every display at once
 
 If the other computer has several displays, you can see them all. Open Glide's menu in the session window,
 then *Display*, then *Show all displays*. It works in every direction between Mac, Windows and Linux, and needs
-Glide 0.9.9 or later on both computers. With only one display there, or an older Glide, the menu doesn't have it. Nor does it for a Linux desktop where
+Glide 1.0 or later on both computers. With only one display there, or an older Glide, the menu doesn't have it. Nor does it for a Linux desktop where
 somebody has to choose at the computer what is shown, since that is one display.
 
 - **Each display gets its own window.** You can move and resize them as you like. The pointer goes from one
@@ -143,7 +143,7 @@ no room for another picture then. In a session through Glide Cloud, the choice i
 
 ## Game controllers, touch and pen
 
-After 0.9.8, on both computers. What you connect to the computer in front of you works on the one you control:
+From Glide 1.0 on, on both computers. What you connect to the computer in front of you works on the one you control:
 
 | You control | Game controller | Touchscreen | Pen |
 |---|---|---|---|
@@ -174,8 +174,8 @@ If you may only watch a computer, none of this is sent.
 
 ## Wake, lock, restart and hide the screen
 
-This works the same way from a Mac, a Windows PC and a Linux computer, and for all three as the computer being
-controlled. Both need the same recent version of Glide. A view-only session has none of it.
+You can do this from a Mac, a Windows PC or a Linux computer. What you can do depends on the computer you control.
+Both need the same recent version of Glide. A view-only session has none of it.
 
 ### Wake a sleeping computer
 
@@ -211,31 +211,42 @@ the menu.
 
 ### Hide the screen
 
-**Hide the screen of …** in the session's menu makes that computer's own screens black. You still see and use
-everything. **Choose it again** to show the desktop there.
+**Hide the screen of …** in the session's menu makes that computer's own screens black. You still see the desktop
+in Glide. **Choose it again** to show the desktop there without locking the computer. On Linux, Glide supports
+this only on Hyprland and Sway.
 
 Somebody at the computer can always take it back:
 
 | Computer | How to take it back there | What it can't hide or stop |
 |---|---|---|
-| Mac | Esc or a double-click | The mouse pointer can stay visible. While the cursor is in a password field, keys pressed there reach it, and only the double-click takes the Mac back. A display you plug in shows the desktop for a moment |
+| Mac | Esc or a double-click. If Esc ends a screen saver, press it again | The mouse pointer can stay visible. While the cursor is in a password field, keys pressed there reach it, and only the double-click takes the Mac back. A display you plug in can show the desktop for a moment |
 | Windows (10 version 2004 or later) | Esc, a double-click or Ctrl+Alt+Del, or touching the screen | The Start menu, notifications, administrator prompts and the on-screen keyboard show above the black. While a program that runs as administrator is in front, the keyboard and mouse there work, too |
-| Linux with Hyprland or Sway | Any key, or moving the mouse | The black can't show a text. While you type or move the mouse yourself, it can take up to half a minute until Glide notices somebody at the computer. If you don't pause at all, it holds your input back for 2 to 3 seconds now and then to find out; the picture goes on, and what you did arrives after that. A display you plug in shows the desktop until the computer is locked. The text consoles (Ctrl+Alt+F2) aren't hidden. Not on GNOME or KDE |
+| Linux with Hyprland or Sway | Any key, or moving the mouse | The black screen can't show instructions. While you type or move the mouse yourself, it can take up to half a minute until Glide notices somebody at the computer. If you don't pause at all, it holds your input back for 2 to 3 seconds now and then to find out. The picture goes on, and what you did arrives after that. A display you plug in shows the desktop until the computer is locked. The text consoles (Ctrl+Alt+F2) aren't hidden |
 
-Taking it back locks the computer first, so whoever does it has to sign in. The same happens when your connection
-ends, unless you are back within 10 seconds, when you restart it, shut it down, sign out or put it to sleep, and when
-Glide quits, crashes or hangs there. For 10 minutes after somebody took it back, nobody can hide that screen again. A computer without a
-password, or a Linux computer without a screen locker (hyprlock, swaylock or Omarchy's own), can't be protected that way: Glide tells
-you before it starts. A Mac that is set never to ask for a password after locking (System Settings → **Lock Screen**)
-doesn't hide its screen.
+When somebody takes the screen back, Glide locks the computer and keeps the screen black until the lock screen
+covers the desktop. On a Mac, a screen saver that you can dismiss without a password leaves the desktop hidden
+underneath. For 10 minutes after somebody takes the screen back, nobody can hide it again.
+
+If the connection ends, Glide gives you 10 seconds to reconnect from the same computer before it tries to lock the
+other one. It also locks when you restart, shut down, sign out or put the computer to sleep from Glide, and when
+Glide quits there.
+
+The lock protects your desktop only if you need a password to get back in. Glide can't tell whether your Windows
+account has one. On Linux you need a screen locker (hyprlock, swaylock or Omarchy's own). If you gave hyprlock a grace
+period, moving the mouse during it opens the desktop without a password. A Mac set never to ask
+for a password after locking (System Settings → **Lock Screen**) doesn't hide its screen.
 
 Good to know, on every computer:
 
 - **Sound still plays there.** Mute that computer if nobody should hear it.
 - **Tools that change or press keys** (key remappers, macro tools): keys pressed there through one can reach the hidden
   desktop. Its Esc takes the computer back as well, on a Mac and on Windows. If one presses Esc by itself, that ends it, too.
-- **If locking doesn't work,** the desktop shows again after 5 seconds, so that nobody is shut out of their own
-  computer. Glide tells you that it is **not** locked, and offers to try again.
+- **Glide waits up to 5 seconds** for the lock screen, so nobody is shut out of their own computer. If it can't tell
+  when the lock screen appears, it waits briefly after the computer reports that it's locked. If locking fails, or
+  somebody there signs in before the black is gone, the desktop shows. If you're still connected, Glide warns you that the
+  computer isn't locked and offers to lock it where it can.
+- **If Glide hangs,** a helper locks the computer and closes Glide. **If Glide crashes,** the desktop can show
+  for a moment before the helper locks it.
 
 ### Turn it off
 

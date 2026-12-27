@@ -11,11 +11,7 @@ and not on a real graphics card.
 
 ## Install
 
-**The finished package comes with Glide 1.0.** As long as the
-[latest release](https://github.com/sudoBrandino/glide/releases/latest) is older than that,
-[build Glide yourself](#build-it-yourself). That takes a few commands and some minutes.
-
-From 1.0 on, there is a package for x86_64 PCs. Run this in a terminal, as yourself and not with `sudo`:
+There is a package for x86_64 PCs. Run this in a terminal, as yourself and not with `sudo`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sudoBrandino/glide/main/install.sh | bash
@@ -63,7 +59,7 @@ The FFmpeg of [RPM Fusion](https://rpmfusion.org) works too, and encodes with le
 
 Letting others in is off after installing: nothing listens.
 
-Open **Glide** from the launcher (from Glide 1.0 on) and choose **This computer**:
+Open **Glide** from the launcher and choose **This computer**:
 
 1. Turn on **Allow this computer to be controlled**. This also starts it each time you log in.
 2. If the page says that other computers may not get through yet, choose **Allow Glide…**. Glide shows what it
@@ -119,7 +115,7 @@ The same without the window. Run these on the PC, as yourself and not with `sudo
 | `glide host anywhere LINK` | Lets paired computers reach this one from anywhere, through [your own small server](USER_GUIDE.md#from-anywhere-with-your-own-server) |
 | `glide host anywhere`, `glide host anywhere off` | Shows which server that is, or turns it off |
 
-From Glide 0.9.8 on, the picture travels over UDP, from this PC's port 7422, so a lost packet doesn't hold up
+The picture travels over UDP, from this PC's port 7422, so a lost packet doesn't hold up
 the ones after it. That needs no firewall rule of its own: this PC sends first, and the firewall lets the answers in.
 Where UDP doesn't get through, the picture uses the TCP connection. To keep everything on TCP, set
 `"udp": {"enabled": false}` in `~/.config/glide/host.json` and restart the host with
@@ -146,7 +142,7 @@ computer without any monitor.
 
 ### Files
 
-This needs Glide 0.9.8 or later on this PC. Files and folders go both ways, over the same encrypted
+This needs Glide 1.0 or later on this PC. Files and folders go both ways, over the same encrypted
 connection as the picture:
 
 - **To this PC:** send them from the Mac or PC you sit at, as described for
@@ -154,7 +150,7 @@ connection as the picture:
   Nothing is overwritten, every file is checked after it arrives, and Glide never opens one or makes it
   executable. Linux has no mark for downloaded files, so nothing warns you when you open one.
 - **Into any folder of this PC:** copy files or folders on the Mac or PC you sit at, then paste them in the file
-  manager here. Only a paste gets the contents. Needs clipboard sync, Glide 0.9.9 or later on both computers, and
+  manager here. Only a paste gets the contents. Needs clipboard sync, Glide 1.0 or later on both computers, and
   the package `fuse3`, which comes with Glide. Not on GNOME, which doesn't let Glide do that: send the files there
   instead.
 - **From this PC:** copy them in the file manager here, then paste them on a Mac (macOS 15 or later) or a Windows PC
@@ -172,7 +168,7 @@ connection as the picture:
 
 ### Game controllers, touch and pen
 
-This needs a version after 0.9.8. Controllers, fingers and pens of the computer you sit at can work here as
+This needs Glide 1.0 or later. Controllers, fingers and pens of the computer you sit at can work here as
 what they are. On GNOME and KDE fingers do that by themselves. For the rest, Linux asks for root at first: until you
 allow it, controllers do nothing here, and pens (and fingers on Hyprland) work as a mouse. To allow it, run this
 once:
@@ -223,9 +219,8 @@ unlocks the disk: somebody still has to sign in.
 
 ### Power and hiding the screen
 
-The computer that controls this PC can lock it, put it to sleep, log out, restart and shut it down, and make its
-monitors black while it works here. [How that works](USER_GUIDE.md#wake-lock-restart-and-hide-the-screen) is the same
-for every computer. On Linux:
+The computer that controls this PC can lock it, put it to sleep, log out, restart and shut it down.
+The [user guide](USER_GUIDE.md#wake-lock-restart-and-hide-the-screen) explains how.
 
 - Only what the system allows without a password is offered. GNOME and KDE lock themselves. On other desktops, locking
   needs hyprlock, swaylock or Omarchy's own lock screen. If you gave hyprlock a grace period, moving the mouse during
@@ -233,11 +228,12 @@ for every computer. On Linux:
 - **Logging out, restarting and shutting down close your programs without asking.** Unsaved work can be lost. The
   other computer says so first.
 - Where this PC asks you to allow each connection, nothing of this is offered before you do.
-- Hiding the screen needs Hyprland, Sway or another desktop with `wlr-gamma-control` and `ext-idle-notify`. GNOME and
-  KDE don't have it, so it isn't offered there. Any key or mouse movement at this PC takes it back and locks it. A
-  black monitor can't show a text that says so. While a color filter such as hyprsunset runs, it can't start: only
-  one program can use the monitors' color tables.
-  [More limits](USER_GUIDE.md#hide-the-screen).
+- Glide supports **hiding the screen** only on Hyprland and Sway. It needs `wlr-gamma-control` and `ext-idle-notify`.
+  A color filter such as hyprsunset can prevent it from starting because only one program can use the monitors'
+  color tables at a time.
+- The black screen can't show instructions. Press any key or move the mouse at this PC to take it back. Glide tries
+  to lock the PC and keeps the screen black while it waits for the lock screen, up to 5 seconds.
+  [What can still show](USER_GUIDE.md#hide-the-screen).
 - To turn it off, use the two switches under **This computer** in Glide's window, or set `"power": {"enabled": false}` or
   `"privacyScreen": {"enabled": false}` in `~/.config/glide/host.json`. Both apply at once.
 
@@ -283,12 +279,12 @@ the mouse to the middle of the window's upper edge for the bar with the menu, fu
 | Ctrl+Alt+Shift+X | Cancel a file transfer |
 
 On a Mac, Ctrl acts as Command, so Ctrl+C copies as usual. The menu turns that off. What you copy on one
-computer can be pasted on the other, text with its fonts, colors, tables and links if both have a version after 0.9.8. **Clipboard
+computer can be pasted on the other, text with its fonts, colors, tables and links if both have Glide 1.0 or later. **Clipboard
 sync** in the menu turns that off, and `--no-clipboard` for one connection. What a program copies on a computer while it is locked stays there.
 
 **Where pasting doesn't work,** click into the field on the other computer and choose **Type the clipboard** in the menu. Glide
 types the text you copied here, up to 5000 characters. Any key or click stops it. If the text has line breaks or tabs, Glide asks
-first: Return can send a message or run a command. The other computer needs a version after 0.9.8, and GNOME and KDE don't take
+first: Return can send a message or run a command. The other computer needs Glide 1.0 or later, and GNOME and KDE don't take
 typed text yet.
 
 **Your microphone:** while you control another Linux computer, **Use your microphone on the other computer** in the menu lets
@@ -422,9 +418,8 @@ It works as [above](#control-another-computer), with four differences on GNOME:
 
 Glide never looks for updates itself. The [releases page](https://github.com/sudoBrandino/glide/releases)
 has them, and with a GitHub account, **Watch → Custom → Releases** there sends you a message for each one. To
-update, run the same command as for [installing](#install) (from 1.0 on; before that, [build the newer
-release](#build-it-yourself)). If you have the latest release, it says so and changes nothing. `glide update` says
-which version you have. A computer that controls this one can't update it.
+update, run the same command as for [installing](#install). If you have the latest
+release, it says so and changes nothing. `glide update` says which version you have. A computer that controls this one can't update it.
 
 A host that is running goes on with the old version while somebody is connected, pairs, copies files or has hidden the
 screen. Once that is over and the package manager is done, it starts again with the new version by itself, within
@@ -522,7 +517,8 @@ When this PC is controlled:
 - **Works:** picture, keyboard, mouse and cursor, clipboard, files, the PC's sound,
   [game controllers, touch and pen](#game-controllers-touch-and-pen) once you allow them, choosing which monitor the
   other computer sees or [showing all of them](USER_GUIDE.md#every-display-at-once), a screen that fits it, showing
-  it that the PC is locked, and [power commands and hiding the screen](#power-and-hiding-the-screen).
+  it that the PC is locked, and [power commands](#power-and-hiding-the-screen). On Hyprland and Sway you can also
+  hide the PC's screen.
 - **Not yet:** the graphics card's video encoder (the processor encodes the picture, as H.264), sharp
   text mode, and X11.
 - **The mouse pointer** moves without the picture's delay, except over apps that draw a pointer of their

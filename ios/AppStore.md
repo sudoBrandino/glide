@@ -10,37 +10,39 @@ repository, and nothing personal belongs in this file.
 **Age rating:** no objectionable content; no web browsing by the app itself
 
 **Promotional text (170):**
-Use your Mac, Windows PC or Linux computer from your iPhone or iPad. Encrypted, free and open
-source. No account.
+Use your Mac, Windows PC or Linux computer from your iPhone or iPad. Needs Glide on the computer, and the same network or a VPN. Encrypted, open source, no account.
 
 **Description:**
 
-> Glide shows the screen of your computer on your iPhone or iPad and lets you use it, with sound.
+> Glide shows the screen of your Mac, Windows PC or Linux computer on your iPhone or iPad, with sound, and lets you use it.
 >
-> TOUCH THAT FEELS RIGHT
-> • Tap directly on the picture. On an iPhone one finger also moves the pointer; the whole screen can be a trackpad, too
-> • Scroll with two fingers, pinch to zoom, hold for a right-click
-> • Esc, Tab, Ctrl, Alt, Cmd or Windows, arrows and F keys above the keyboard
+> WHAT YOU NEED
+> • Glide on the computer you want to use. It is free at getglide.dev, for macOS 14 or later, 64-bit Windows 10 and 11, and as a preview for Linux.
+> • Your iPhone or iPad in the same network as that computer, or connected to it with a VPN.
 >
-> MADE FOR THE IPAD
-> • Keyboard, trackpad, mouse and Apple Pencil
-> • Split View, several windows and external displays
+> MADE FOR FINGERS
+> • Tap to click, hold for a right-click, scroll, drag and pinch to zoom.
+> • On an iPhone one finger moves the pointer. The whole screen can be a trackpad, too.
+> • Esc, Tab, Ctrl, Alt, Cmd or Windows, arrows and F keys sit above the keyboard.
+>
+> AT HOME ON THE IPAD
+> • Use a keyboard, trackpad or mouse. Apple Pencil works as a pointer.
+> • Split View and several windows, each with a computer of its own.
 >
 > YOUR COMPUTERS AT A GLANCE
-> • The list shows each computer's own screen as you left it, only on your device. You can turn that off
+> • The list shows each computer's screen as you left it. The picture stays on your device, is never one of a lock screen, and can be turned off.
 >
 > YOURS ALONE
-> • Your computer, your device. No account, and nobody in between can look in
-> • Every connection is encrypted from end to end. You pair once with six digits
-> • No tracking, no ads, no data collected
-> • The clipboard is only used when you tap Paste or Copy
+> • No account, no ads, no tracking.
+> • Every connection is encrypted from end to end. You pair a computer once, with six digits.
+> • The app looks at your clipboard only when you tap Paste or Type the clipboard.
 >
-> You need Glide on the computer you want to control. It is free: getglide.dev. Both devices must be in the
-> same network, or connected with a VPN.
+> NOT IN THIS VERSION
+> • Sending files, and seeing several displays at once. You can switch between displays.
 >
 > Glide is open source.
 
-**Keywords (100):** remote,desktop,screen,mac,windows,linux,pc,control,trackpad,mouse,keyboard,open source,screen sharing
+**Keywords (100):** computer,mac,windows,linux,control,screen,access,trackpad,mouse,keyboard,touch,viewer,open source
 
 **Support URL:** https://getglide.dev
 **Privacy policy URL:** https://github.com/sudoBrandino/glide/blob/main/docs/PRIVACY.md

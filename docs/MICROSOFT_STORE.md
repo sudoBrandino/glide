@@ -197,16 +197,16 @@ Glide is a remote desktop for your own computers on the same network. No account
 
 What you can test on one PC: Glide opens to its list of computers, which is empty on a fresh install. "Add computer" saves one. Settings > This computer has the "Allow this computer to be controlled" switch, which is OFF by default: until it is turned on, Glide doesn't accept remote control. "Open Glide when I sign in" (Settings > General) is also off by default. "Organization..." is only for companies that manage their PCs; it isn't needed for testing.
 
-A full session needs a second device on the same network: a Mac (Apple silicon, macOS 14 or later) with the free Glide app from https://getglide.dev/download/mac. If you don't have a Mac, there is a recording of a real session at https://getglide.dev.
+A full session needs a second device on the same network: a Mac (macOS 14 or later) with the free Glide app from https://getglide.dev/download/mac, or a second Windows PC with this app. If you have neither, there is a recording of a real session at https://getglide.dev.
 
 To control the Mac from this PC:
 1. On the Mac, open Glide's Settings > This Computer and turn on "Allow this computer to be controlled". Then choose Pair New Viewer.
-2. On the PC, choose Add computer, enter the Mac's address, and choose Connect.
+2. On the PC, choose Add computer. The Mac is listed as waiting to be paired; click it (or enter its address), then add it and choose Connect.
 3. Both screens show the same 6-digit code. Confirm it on both.
 
 To control this PC from the Mac:
 1. On the PC, open Settings > This computer, turn on "Allow this computer to be controlled", then choose "Pair a computer".
-2. On the Mac, add the PC's address (shown in This computer), and connect. The Mac shows a 6-digit code: type it on the PC, and confirm on the Mac.
+2. On the Mac, choose Add Computer, click the PC in the list (or enter its address, shown in This computer), and connect. The Mac shows a 6-digit code: type it on the PC, and confirm on the Mac.
 
 Dependencies: none. With Microsoft's "HEVC Video Extensions" from the Store and a graphics card that decodes HEVC, the picture is sharper; without them Glide uses H.264, which is part of Windows. The package adds an inbound Windows Firewall rule for TCP 7421 on Private and Domain networks only.
 
@@ -226,7 +226,7 @@ Glide is a native Win32 remote desktop application (Rust) packaged as MSIX. It n
 - Input: SendInput injects the remote user's keyboard and mouse input when this PC is being controlled; raw input captures the local keyboard and mouse while controlling another computer.
 - Networking: direct connections between the user's own computers on the local network or a Tailscale tailnet, end-to-end encrypted.
 - If Tailscale is installed, Glide runs its local "tailscale status --json" command to list the user's own devices.
-- Microphone: only after the user chooses "Use your microphone" in a session, so that a call on the computer they control can hear them. A sign in the window shows while it is on.
+- Microphone: only after the user chooses "Use your microphone on the other computer" in a session, so that a call on the computer they control can hear them. A sign in the window shows while it is on.
 
 The Store version never asks for administrator rights and installs no drivers or services. Remote control is off by default and needs a one-time pairing confirmed with a code on both screens.
 ```
@@ -257,26 +257,37 @@ Store-specific ones.
 **Short description:**
 
 ```text
-Fast, sharp remote desktop between your own Mac and Windows PC, end-to-end encrypted.
+Sit at one computer and use any other. Glide is a remote desktop for all your own computers, with text that stays sharp. No account, and encrypted from one computer to the other.
 ```
 
 **Description** (what Glide depends on comes first, as store policy 10.2.4 asks, and the field may
 not contain links):
 
 ```text
-You need a second computer to use Glide: a Mac with Apple silicon (macOS 14 or later) running the free Glide app for Mac, on the same network or Tailscale tailnet. A graphics card that decodes HEVC video, with Microsoft's HEVC Video Extensions, makes the picture sharper.
+Glide is one remote desktop for all your computers. Sit at any of them and use any other: screen, sound, keyboard, mouse, clipboard and files.
 
-Glide is a remote desktop for your own computers. Sit at your Windows PC and use your Mac: its screen, sound, keyboard, mouse, clipboard and files.
+It runs on both computers: this app on your Windows PCs, and the free Glide app on your Macs. Linux is there as a preview. Microsoft's HEVC Video Extensions and a graphics card that decodes HEVC make the picture better; Glide works without them.
 
-- Sharp text, smooth motion. Video is fast while things move. Then the picture settles into full, exact color (on graphics cards that decode HEVC 4:4:4).
-- Feels like your PC. Ctrl works as Cmd, and the Mac's pointer is drawn as your Windows pointer.
-- Copy and paste both ways, and copy files on the Mac to paste them straight into a folder on the PC.
-- Private. Everything is encrypted from one computer to the other. No account, no ads, no tracking.
-- Easy to pair. Compare a 6-digit code on both screens once.
+- Text you can read all day. While the other screen moves, you get fast video. When it settles, the picture is sent again in full color, so code, tables and web pages are crisp.
+- Your hands know it already. Ctrl+C on the PC copies on a Mac, and Command+C on a Mac copies on the PC.
+- Things move between them. Copy text, pictures or files on one computer and paste them on the other. Drag files onto the window.
+- Every monitor. See one of the other computer's screens, or all of them, each in its own window.
+- As if you were there. Wake the other computer in your network, lock it or restart it. Touch and pen work too.
+- Hide the other computer's screen while you work. You can do this on a Mac, on Windows 10 version 2004 or later, and on Linux only with Hyprland or Sway. It hasn't been tried on real computers yet.
+- Quick to set up. Start pairing on one computer, and it shows up on the other in the same network.
+- Yours alone. The two computers talk to each other directly and encrypted. No account, no ads, no tracking.
+- Paired once, with six digits. From then on they know each other.
 
-You can also control this PC from your Mac. That part is a preview, and it's off until you turn it on.
+Nobody can control this PC until you allow it: that switch is off when you install Glide.
+
+Glide is young. A Mac and a PC are tried most, in both directions. Two PCs, and Linux, are new. Administrator prompts and the sign-in screen of a Windows PC can't be used from another computer yet: Glide says when the PC shows one.
 
 Glide is free and open source.
+
+What you need
+- This PC: Windows 10 or 11, 64-bit. Full color needs a graphics card that decodes HEVC 4:4:4, such as many recent ones from NVIDIA and Intel, with Microsoft's HEVC Video Extensions.
+- The other computer: a Windows PC like this one, or a Mac with macOS 14 or later. A Mac with Apple silicon or a PC with an NVIDIA graphics card can send full color.
+- Both in the same network. From elsewhere, Glide works through Tailscale, or a small server that you run yourself.
 ```
 
 **Website:** https://getglide.dev (Partner Center → Properties → Website).
@@ -288,16 +299,16 @@ Glide is free and open source.
 - Windows 10 version 1809 (build 17763) or later, x64.
 - Recommended: a GPU with hardware HEVC decoding and the **HEVC Video Extensions** from the
   Microsoft Store. Sharp and hybrid mode need HEVC 4:4:4 decoding (recent NVIDIA and Intel GPUs).
-- A Mac running Glide (macOS 14 or later, Apple silicon) on the same network or tailnet.
+- A second computer running Glide (Windows, or macOS 14 or later) on the same network or tailnet.
 
 **Search terms** (at most seven, no other product's name): remote desktop, remote access, remote
-control, screen sharing, control mac, low latency, open source.
+control, screen sharing, mac and windows, low latency, open source.
 
 **Screenshots** (PNG, at least 1366×768, real UI, no personal names or addresses in them; one is
 enough, four or more are better):
 
-- [ ] The computer list with a saved Mac.
-- [ ] An active remote session showing the Mac's desktop.
+- [ ] The computer list with several systems.
+- [ ] An active remote session.
 - [ ] This computer, or the pairing dialog with its 6-digit code.
 - [ ] Settings (Glide — Settings).
 

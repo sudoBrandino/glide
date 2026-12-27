@@ -446,18 +446,23 @@ A viewer can make the host's own screens black (PROTOCOL.md §12.4). What it is 
 host, don't see what the viewer does, and don't find an unlocked desktop afterwards. It is no protection from
 somebody who prepares the computer, opens it up or runs programs on it.
 
-- **The desktop behind it is unlocked.** So everything that ends it, except the viewer who asked for it, locks the
-  computer first and only then takes the black away: the way out at the host, the end of the session (after 10 seconds in
-  which the same viewer may come back), another viewer who connects, the switch in the host's settings, and Glide
-  quitting. Another viewer gets no picture and no input until the computer is locked. "The same viewer" is the same
-  static key, not the same name or address.
+- **The desktop behind it is unlocked.** The viewer can show it again without locking. The host locks first when
+  somebody takes the screen back, another viewer connects, the switch in the host's settings is turned off or Glide
+  quits. It also locks 10 seconds after the session ends unless the same viewer reconnects. Glide recognizes that
+  viewer by its static key. Another viewer gets no picture and no input while Glide waits for the lock.
+- **The system can report a lock before it draws the lock screen.** Glide keeps the screens black until the lock
+  screen covers the desktop. On Hyprland it waits another 1.5 seconds after that, because hyprlock can fade in from a
+  picture of the desktop. If it can't tell when the lock screen is there, as on Sway, it waits 1.5 seconds after the lock
+  on Linux or 2 seconds on a Mac. All of this is within the 5 seconds below. On a Mac, a screen saver that still lets you back in without
+  a password leaves the desktop hidden underneath.
 - **The way out can't be taken away.** Input from the viewer never counts as the way out, and nothing the viewer
   sends, or doesn't read, can switch it off or hold it up. After somebody took the screen back, no viewer can hide it
   again for 10 minutes, and a viewer never does so by itself. A restart of Glide or of the computer, which a viewer may
-  ask for, ends these 10 minutes. If the computer can't be locked within 5 seconds, although Glide tried in every way it
-  has, the black goes away all the same: a person at the computer isn't shut out of it. The viewer is told clearly
-  that the computer is not locked. That is why it is told before the start if the computer has no password or no
-  screen locker. A Mac that is set never to ask for a password after locking doesn't hide its screen at all.
+  ask for, ends these 10 minutes. Glide waits at most 5 seconds for the lock screen so nobody is shut out of the
+  computer. If locking failed, or somebody signed in before the black was gone, Glide tells a connected viewer that the
+  computer isn't locked. It warns before the start if the host can't lock or
+  if Glide can't tell whether the account has a password. A Mac set never to ask for a password after locking
+  doesn't hide its screen at all. A grace period in hyprlock lets anyone in without a password while it lasts.
 - **If Glide crashes** or is killed, the system takes the black away at once, because the windows (or the color tables) belong
   to the process. A small second process waits for exactly that and locks the computer. The desktop can be seen
   for a moment. On test machines with Windows, the lock came less than 0.1 seconds later. Without this second process
@@ -483,7 +488,8 @@ somebody who prepares the computer, opens it up or runs programs on it.
   viewer says so before it starts. The viewer's microphone (below) doesn't come out of them, unless a program there plays it.
 - **Never a trap for the viewer:** if the black would get into the captured picture, the host ends it.
 - **An abusive viewer** could hide the screen to work unseen. It needs control, which already lets it do anything the user
-  can. The black screen says that the computer is in use from another one, and Esc ends it. The host can turn the feature off.
+  can. On a Mac or Windows PC the black screen says how to take it back. On Linux (Hyprland and Sway only) the
+  screen can't show text. Any key or mouse movement there takes it back. The host can turn the feature off.
   An organization sees in its audit log when a power command was accepted, when the screens went black, and why that
   ended ([ENTERPRISE.md §9](ENTERPRISE.md)).
 

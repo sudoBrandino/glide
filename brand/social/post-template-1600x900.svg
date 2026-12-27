@@ -42,7 +42,7 @@
     <rect x="72" y="138" width="1456" height="656" rx="22" fill="#0B101A" fill-opacity="0.72" stroke="#222E44" stroke-width="1.5"/>
     <!-- Footer bar (32px on 1600w = 24px at 1200w) -->
     <text x="72" y="852" fill="#9AA5B8" font-family="Inter" font-weight="400" font-size="28">
-      Control your Mac from Windows · Direct, encrypted, open source
+      Sit at one computer. Use any other. Text stays sharp.
     </text>
     <text x="1528" y="852" text-anchor="end" fill="#7B879C" font-family="JetBrains Mono" font-weight="500" font-size="26">
       github.com/sudoBrandino/glide

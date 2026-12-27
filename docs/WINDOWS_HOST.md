@@ -50,7 +50,7 @@ has its own pairing.
 
 ## Status
 
-Preview. Built and tested in CI. With 0.9.7, picture, sound, switching monitors, full screen, clipboard and
+Newer than using a Mac from a PC. Built and tested in CI. With 0.9.7, picture, sound, switching monitors, full screen, clipboard and
 files were also checked in live sessions between one Mac and one PC, but not administrator prompts or the
 lock screen.
 
@@ -63,12 +63,12 @@ lock screen.
 | Cursor shape and position | yes | yes |
 | Ping / Pong | yes | yes |
 | `SetMode` frame-rate limit, `RequestKeyframe` (refresh the picture) | yes | yes |
-| Video over UDP on direct connections (§9), TCP as the fallback; from 0.9.8 on | yes | yes |
+| Video over UDP on direct connections (§9), TCP as the fallback; from 1.0 on | yes | yes |
 | Choosing the display to stream (§3.5) | yes | yes |
-| A screen that fits the viewer (§3.3), after 0.9.8 | yes | yes |
+| A screen that fits the viewer (§3.3), from 1.0 on | yes | yes |
 | Input extensions (§3.6): relative mouse, lock keys, media keys, scroll source | yes | yes |
-| Touch and pen (§3.10), after 0.9.8 | yes (Windows 10 1809 and later) | pen only: a Mac has no touchscreen |
-| Game controllers (§11), after 0.9.8 | yes, if ViGEmBus is installed | yes |
+| Touch and pen (§3.10), from 1.0 on | yes (Windows 10 1809 and later) | pen only: a Mac has no touchscreen |
+| Game controllers (§11), from 1.0 on | yes, if ViGEmBus is installed | yes |
 | Sound (§3.2): PCM, or Opus on slow or distant connections | yes (WASAPI) | yes |
 | Microphone of the viewer (§14) | no: needs a [driver](design/MICROPHONE.md) | yes, with a Linux computer |
 | Clipboard (§5): text and images, both ways | yes | yes |
@@ -116,7 +116,7 @@ Glide brings no display driver of its own; [why, and what there is](design/FITTE
 - **Secure desktop:** administrator (UAC) prompts and the lock and sign-in screens can't be seen or
   controlled: that needs a service running as SYSTEM. While the PC shows one, the computer
   that controls it says so instead of leaving a stopped picture, and sends no input
-  ([PROTOCOL.md](PROTOCOL.md) §3.7; the PC and a Mac from 0.9.5, the Windows and Linux viewers from 0.9.8). The picture and input come back by themselves when the desktop does. Before
+  ([PROTOCOL.md](PROTOCOL.md) §3.7; the PC and a Mac from 0.9.5, the Windows and Linux viewers from 1.0). The picture and input come back by themselves when the desktop does. Before
   Glide on the PC opens such a prompt itself (**Repair**, USB sharing) while the PC is being
   controlled, it says that someone has to be at the PC.
 - **The clock of the lock screen:** Windows draws it on the normal desktop, so the stream shows it. The
@@ -139,8 +139,8 @@ Glide brings no display driver of its own; [why, and what there is](design/FITTE
   on-screen keyboard show above the black, because Windows draws them above every normal program. A touch screen or
   a pen can't be ignored, so using one takes the PC back, like Esc.
   [More limits](USER_GUIDE.md#hide-the-screen).
-- **One display at a time:** the main one, or the one picked on the Mac
-  ([Session controls](#session-controls)). Mirrored monitors count as one.
+- **Several displays:** Glide shows the main one, the one you pick, or with version 1.0 on both computers
+  [each in a window of its own](USER_GUIDE.md#every-display-at-once). Mirrored monitors count as one.
 - **Game controllers** need the ViGEmBus driver, which Glide uses if it is there but doesn't install
   ([why](design/CONTROLLERS.md#windows-vigembus-but-only-if-its-there)). Up to four, all as Xbox controllers.
 - **Touch and pen,** like the mouse, don't reach the windows of programs that run as administrator.
@@ -213,7 +213,7 @@ connects** is on for it. A viewer finds the port by itself when an address has n
 rules are **Glide** (`Glide.exe`, TCP 7421) and, only while reverse connect is used, **Glide
 (reverse connect)** (`Glide.exe`, TCP 7420).
 
-With Glide 0.9.8 or later on both computers, the picture travels over UDP, from the PC's port 7421 to a
+With Glide 1.0 or later on both computers, the picture travels over UDP, from the PC's port 7421 to a
 port the Mac picks for the session; older versions use TCP. A lost
 packet then costs at most one frame instead of holding up everything behind it. No firewall rule is
 needed for that on the PC: it sends first, and Windows Firewall lets the answers in. Where UDP doesn't
@@ -285,14 +285,14 @@ Everything you can adjust during a session is in one **Controls** menu. Open it:
 
 | Item | What it does |
 |---|---|
-| Display | Which of the PC's displays you see: **Automatic (Main Display)**, one of them, or all at once. Only with a PC that has several, and Glide 0.9.7 or later on it (0.9.9 for all at once) |
+| Display | Which of the PC's displays you see: **Automatic (Main Display)**, one of them, or all at once. Only with a PC that has several, and Glide 0.9.7 or later on it (1.0 for all at once) |
 | Display Mode | How the other computer sets its own display for this session: see [A screen that fits yours](#a-screen-that-fits-yours). Only with one that can change it |
 | Stream Resolution | **Match This Mac's Display** (default), or at most 2560 or 1920 pixels wide. The window keeps its size |
 | Frame Rate | **Match This Mac's Display** (default), or at most 60 or 30 fps |
 | Send to PC | Start menu, Task View, Switch Windows, Task Manager, Screenshot, File Explorer. Sent as Windows shortcuts whatever the modifier mapping |
 | Files | Send files, get the ones copied on the PC, cancel, and show what you received. See [File transfer](#file-transfer). Not with a computer that has none, or if your organization doesn't allow it |
 | Power | Lock, sleep, sign out, restart, shut down. See [the user guide](USER_GUIDE.md#wake-lock-restart-and-hide-the-screen) |
-| Hide the PC's Screen | The PC's own screens go black while you use it. Same page |
+| Hide the PC's Screen | The PC's own screens go black while you use it. Requires Windows 10 version 2004 or later. [What can still show](USER_GUIDE.md#hide-the-screen) |
 | Mute Sound | See [Sound](#sound). Only with a computer that sends sound |
 | Use Your Microphone on … | See [Microphone](#microphone). Only with a computer that can take one: Linux, for now |
 | Clipboard Sync | See [Clipboard](#clipboard). Not with a computer that has none, or if your organization doesn't allow it |
@@ -398,8 +398,7 @@ item isn't there.
 Copy on one computer, paste on the other: text and images, both ways. What was on the clipboard before
 you connected stays where it is, and nothing over 16 MiB is sent.
 
-Text keeps its look: fonts, colors, tables and links, for example from a website, Word or Excel. That needs a version
-after 0.9.8 on both computers; otherwise plain text arrives. Pictures inside a text aren't sent, only copied by themselves.
+Text keeps its look: fonts, colors, tables and links, for example from a website, Word or Excel. That needs Glide 1.0 or later on both computers; otherwise plain text arrives. Pictures inside a text aren't sent, only copied by themselves.
 
 - **Clipboard Sync** in the Controls menu turns it off, or on again, for every session. The same setting
   is in Settings → General: **Sync the clipboard with the other computer**. It works at once, on both
@@ -431,7 +430,7 @@ Glide's menu). Glide types the text of this computer's clipboard on the other on
 - Any key or click stops it. So does switching to another window, and a lock screen or an administrator prompt there.
 - If the text has line breaks or tabs, Glide asks first: Return can send a message or run a command.
 - Up to 5000 characters, without fonts and colors. It works with clipboard sync off too, and with a password from a password manager.
-- The other computer needs a version after 0.9.8. On a Linux computer it works with Hyprland and similar desktops, not
+- The other computer needs Glide 1.0 or later. On a Linux computer it works with Hyprland and similar desktops, not
   yet with GNOME and KDE, and only for characters that its keyboard layout has.
 
 ### File transfer
@@ -488,10 +487,10 @@ a Mac.
 - The PC's limits (`maxTotalBytes`, `maxFiles`) and the Mac's own hold for one copy. A pasted file is marked as
   downloaded from the internet, and one that changed on the Mac since you copied it isn't pasted.
 
-This needs Glide 0.9.7 or later on both computers. Pasting Mac files on the PC needs 0.9.8 or later.
+This needs Glide 0.9.7 or later on both computers. Pasting Mac files on the PC needs 1.0 or later.
 
 A Windows PC or a Linux computer that controls this PC can paste its files here in the same way, by the same
-rules, with Glide 0.9.9 or later on it. There, Ctrl+Alt+Shift+X cancels.
+rules, with Glide 1.0 or later on it. There, Ctrl+Alt+Shift+X cancels.
 
 <a id="pasting-pc-files-on-the-mac"></a>
 #### Pasting the PC's files on the Mac

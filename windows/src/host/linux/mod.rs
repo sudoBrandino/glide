@@ -95,6 +95,8 @@ pub struct Linux {
     cursor: Arc<CursorMode>,
     active: Arc<Activity>,
     displays: RefCell<displays::Displays>,
+    /// What the desktop said last about the lock. Until its first answer: locked.
+    was_locked: Cell<bool>,
     /// No sound goes out: see `screen`.
     quiet: Arc<AtomicBool>,
     /// What `screen` said last is certain.
@@ -118,6 +120,7 @@ impl Linux {
             cursor: Arc::new(CursorMode { viewer_can: AtomicBool::new(false), in_video: AtomicBool::new(true) }),
             active: Arc::new(Activity { last: AtomicU64::new(now_us()) }),
             displays: RefCell::default(),
+            was_locked: Cell::new(true),
             quiet: Arc::default(),
             certain: Cell::default(),
         }
@@ -191,7 +194,8 @@ impl Platform for Linux {
 
     fn screen(&self) -> Screen {
         let mut told = None;
-        let shows = screen_of(seat::shows_someone_else(), || {
+        let can_tell = self.lock.can_tell() || hyprland::is_here();
+        let shows = screen_of(seat::shows_someone_else(), can_tell, &self.was_locked, || {
             told = self.lock.locked().or_else(hyprland::locked);
             told
         });
@@ -399,11 +403,15 @@ fn lock_of(someone_else: bool, answer: impl FnOnce() -> Option<Result<bool, &'st
     }
 }
 
-/// Without an answer about the lock (another desktop), it counts as not locked.
-fn screen_of(someone_else: bool, locked: impl FnOnce() -> Option<bool>) -> Screen {
+/// What this computer shows now. While a desktop that `can_tell` about its lock is silent (a busy computer),
+/// nothing has changed. Others count as not locked until they say so.
+fn screen_of(someone_else: bool, can_tell: bool, was_locked: &Cell<bool>, locked: impl FnOnce() -> Option<bool>) -> Screen {
     if someone_else {
-        Screen::OtherSession
-    } else if locked() == Some(true) {
+        was_locked.set(true); // until it says something else afterwards
+        return Screen::OtherSession;
+    }
+    was_locked.set(locked().unwrap_or(can_tell && was_locked.get()));
+    if was_locked.get() {
         Screen::Lock
     } else {
         Screen::Desktop
@@ -488,9 +496,27 @@ mod tests {
     }
 
     #[test]
-    fn locked_when_the_desktop_says_so_or_shows_someone_else() {
-        for (someone_else, answer, locked) in [(false, Some(true), true), (false, Some(false), false), (false, None, false), (true, Some(false), true), (true, None, true)] {
-            assert_eq!(screen_of(someone_else, || answer).locked(), locked, "{someone_else} {answer:?}");
+    fn while_the_desktop_is_silent_the_lock_stays_as_it_was() {
+        const SILENT: Option<bool> = None;
+        // One session after the other: (someone else is at the screen, the desktop's answer, what it shows)
+        for session in [
+            vec![(false, SILENT, Screen::Lock), (false, SILENT, Screen::Lock), (false, Some(false), Screen::Desktop)],
+            vec![(false, Some(true), Screen::Lock), (false, SILENT, Screen::Lock), (false, Some(false), Screen::Desktop)],
+            vec![(false, Some(false), Screen::Desktop), (false, SILENT, Screen::Desktop), (false, Some(true), Screen::Lock)],
+            vec![(false, Some(false), Screen::Desktop), (true, SILENT, Screen::OtherSession), (false, SILENT, Screen::Lock)],
+        ] {
+            let was_locked = Cell::new(true);
+            for (i, (someone_else, answer, want)) in session.iter().enumerate() {
+                assert_eq!(screen_of(*someone_else, true, &was_locked, || *answer), *want, "{i} of {session:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_desktop_that_cant_tell_counts_as_open() {
+        let was_locked = Cell::new(true);
+        for (someone_else, answer, want) in [(false, None, Screen::Desktop), (true, None, Screen::OtherSession), (false, None, Screen::Desktop), (false, Some(true), Screen::Lock), (false, None, Screen::Desktop)] {
+            assert_eq!(screen_of(someone_else, false, &was_locked, || answer), want);
         }
     }
 

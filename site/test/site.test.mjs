@@ -82,7 +82,7 @@ test('every local file and page anchor exists', () => {
 });
 
 test('links into the repository point at files that exist', () => {
-  for (const [, path] of html.matchAll(/glide\/(?:blob\/)?main\/([^"<\s]+)/g)) assert.ok(existsSync(join(repo, path)), path);
+  for (const [, path] of html.matchAll(/glide\/(?:blob\/)?main\/([^"<\s#]+)/g)) assert.ok(existsSync(join(repo, path)), path);
 });
 
 test('the fonts contain every character on the page', () => {

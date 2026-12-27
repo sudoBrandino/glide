@@ -401,18 +401,21 @@ cmd_viewer_zip() {
   sed 's/$/\r/' > "$stage/README.txt" <<EOF
 Glide $VERSION (Windows 10/11 x64), protocol v2, commit $GLIDE_BUILD_COMMIT
 
-Easiest: install with PowerShell (it keeps Glide in one folder, adds the Start menu entry and the
-firewall rules): https://github.com/sudoBrandino/glide/blob/v$VERSION/docs/INSTALL.md
+Glide from the Microsoft Store keeps itself up to date: https://apps.microsoft.com/detail/9P877TKWC1LW
+A PowerShell script installs this download in one folder, with the Start menu entry and the firewall
+rules: https://github.com/sudoBrandino/glide/blob/v$VERSION/docs/INSTALL.md
 
-Or run Glide.exe from a folder you keep. Its window lists your computers: Add your Mac's address
-(or pick it from Tailscale) and click Connect. The Mac connects on TCP port 7420. The first
-connection pairs this PC with the Mac: both screens show the same 6-digit code; confirm on both
-only if they match. Settings: %APPDATA%\\Glide\\config.json.
-Requires a GPU with HEVC hardware decode and the "HEVC Video Extensions" from the Microsoft Store.
+Or run Glide.exe from a folder you keep. Its window lists your computers: add one by its
+name or address (or pick it from Tailscale) and click Pair. That pairs the two, once:
+this PC shows a 6-digit code. A Mac shows it, too: compare. Windows and Linux ask for it: type it
+there. Then confirm on both. Settings: %APPDATA%\\Glide\\config.json.
+A GPU that decodes HEVC and the "HEVC Video Extensions" from the Microsoft Store make the picture
+better; Glide works without them.
 
-To control this PC from a Mac (preview): in Glide, This computer -> "Allow this computer to be
-controlled", then Pair New Mac, and open Glide on the Mac (Glide.app; glide-viewer from a
-terminal). The PC listens on TCP port 7421.
+To use this PC from another computer: in Glide, This computer -> "Allow this computer to be
+controlled". If Windows asks about the firewall, allow Glide on private networks; if the page offers
+Repair, click it. Then Pair a computer, and add this PC in Glide on the other one. The PC listens on
+TCP port 7421.
 Guide: https://github.com/sudoBrandino/glide/blob/v$VERSION/docs/WINDOWS_HOST.md
 
 glide-client.exe and glide-host.exe only start Glide.exe (for shortcuts and scripts from 0.7).
@@ -459,7 +462,7 @@ cmd_notes() {
   esac
   local blob="https://github.com/sudoBrandino/glide/blob/v$VERSION"
   # Relative links (docs/INSTALL.md) don't resolve on the release page: point them at the tag.
-  body="$(changelog_section "$VERSION" | sed -E "s#\]\((docs/|[A-Z]+\.md)#]($blob/\1#g")"
+  body="$(changelog_section "$VERSION" | sed -E "s#\]\((docs/|meet/|ios/|[A-Z]+\.md)#]($blob/\1#g")"
   [[ -n "${body//[[:space:]]/}" ]] || die "CHANGELOG.md has no '## [$VERSION]' section"
   {
     # A tag release gets here only under the GLIDE_ALLOW_UNSIGNED override (docs/RELEASING.md).
@@ -476,16 +479,17 @@ cmd_notes() {
       fi
       if [[ $signed != 1 ]]; then
         echo "> The Windows exes and the MSI are not code-signed: SmartScreen warns before they run and"
-        echo "> the publisher shows as unknown."
+        echo "> the publisher shows as unknown. Smart App Control in Windows 11 can block them without a way around it:"
+        echo "> then use the app from the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW), which is signed by Microsoft."
       fi
       echo "> Check every download against \`SHA256SUMS\` and its build provenance:"
       echo "> \`gh attestation verify <file> --repo sudoBrandino/glide\`."
       echo
     fi
     # What Glide is, for anyone who lands on the release page first.
-    echo "Glide is an open source remote desktop for controlling a Mac from a Windows PC (and, in"
-    echo "preview, a Windows PC from a Mac). It connects your own computers directly, over the LAN or"
-    echo "Tailscale, end-to-end encrypted: see the [README](https://github.com/sudoBrandino/glide#readme)."
+    echo "Glide is an open source remote desktop between your own computers: Mac, Windows PC and, as a preview, Linux."
+    echo "Each can control the others. It connects them directly, over your network or Tailscale, end-to-end encrypted:"
+    echo "see the [README](https://github.com/sudoBrandino/glide#readme)."
     echo
     echo "$body"
     echo
@@ -503,7 +507,7 @@ cmd_notes() {
         *.pkg) echo "| \`$(basename "$z")\` | Mac installer for all users, for MDM (Jamf, Intune, Kandji): [deployment guide]($blob/docs/DEPLOYMENT.md). $desc$([[ $pkgs_notarized == 1 ]] || echo ". Unsigned, not notarized") |" ;;
       esac
     done
-    echo "| \`$VIEWER_ZIP\` | Windows app \`Glide.exe\`: connect to your Mac, and let a Mac control this PC (preview). Windows 10/11 x64 |"
+    echo "| \`$VIEWER_ZIP\` | Windows app \`Glide.exe\`: use your other computers from this PC and, if you turn it on, this PC from them. Windows 10/11 x64 |"
     for z in "$OUT"/Glide-*-windows-x64.msi; do
       [[ -e "$z" ]] || continue
       echo "| \`$(basename "$z")\` | Windows installer for all users (Glide.exe, Program Files), for Intune, SCCM or Group Policy: [deployment guide]($blob/docs/DEPLOYMENT.md) |"
@@ -533,19 +537,22 @@ cmd_notes() {
     fi
     echo
     echo "**Upgrading from Glide Host:** Glide.app replaces Glide Host.app (and Glide Viewer.app) and keeps"
-    echo "its settings, paired devices and permissions; a Mac that was being controlled stays that way."
+    echo "its settings and paired devices. Coming from 0.9, macOS asks for both permissions once more. If Glide is already switched on"
+    echo "in one of the two lists, that was for 0.9: select it, click **−**, then **+**, and choose Glide in Applications. After that,"
+    echo "a Mac that was being controlled can be controlled again."
     echo
     if [[ $signed == 1 ]]; then
-      echo "**Windows:** run the PowerShell line below, or download the zip and run \`Glide.exe\` (code-signed). Add your Mac and click Connect."
+      echo "**Windows:** get Glide from the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW), run the PowerShell line below, or download the zip, extract it to a folder you'll keep and run \`Glide.exe\` (code-signed). Add a computer and click **Pair**."
     else
-      echo "**Windows:** run the PowerShell line below, or download the zip and run \`Glide.exe\`. Add your Mac and click Connect."
+      echo "**Windows:** get Glide from the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW), run the PowerShell line below, or download the zip, extract it to a folder you'll keep and run \`Glide.exe\`. Add a computer and click **Pair**."
     fi
     echo
     echo "**Organizations:** the \`.pkg\` and \`.msi\` installers, configuration profiles and Group Policy"
     echo "templates are described in the [deployment guide]($blob/docs/DEPLOYMENT.md)."
     echo
-    echo "**Controlling a PC from a Mac (preview):** in Glide on the PC, This computer → **Allow this computer to be"
-    echo "controlled**, then **Pair New Mac**; then open Glide on the Mac and add the PC. From a terminal, \`glide-viewer\`"
+    echo "**To use a PC from another computer:** in Glide on the PC, This computer → **Allow this computer to be"
+    echo "controlled**. If Windows asks about the firewall, allow Glide on private networks; if the page offers **Repair**, click it."
+    echo "Then **Pair a computer**, and add the PC in Glide on the other one. From a Mac's terminal, \`glide-viewer\`"
     echo "(Homebrew puts it on PATH; otherwise \`/Applications/Glide.app/Contents/MacOS/glide-viewer\`). See [WINDOWS_HOST.md](https://github.com/sudoBrandino/glide/blob/v$VERSION/docs/WINDOWS_HOST.md)."
     echo
     echo "From a terminal instead (same result): \`curl -fsSL https://raw.githubusercontent.com/sudoBrandino/glide/v$VERSION/install.sh | bash\`,"

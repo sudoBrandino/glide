@@ -351,7 +351,7 @@ try {
     '---- no keys'
     Stop-All
     $keys = $env:GLIDE_TEST_UPDATE_KEYS
-    Remove-Item Env:GLIDE_TEST_UPDATE_KEYS
+    $env:GLIDE_TEST_UPDATE_KEYS = '# no keys'
     Copy-Item $planted "$dir\.update" -Recurse
     Copy-Item $sleeper $helper -Force
     $list = { (Get-ChildItem "$dir\.update" -Recurse -Force -File | ForEach-Object { "$($_.FullName) $((Get-FileHash $_.FullName).Hash)" }) -join "`n" }

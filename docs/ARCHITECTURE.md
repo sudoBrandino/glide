@@ -11,6 +11,9 @@ capture ─► diff ─► encode ─► record layer ─► TCP ─► record l
 
 ## Overview
 
+The drawing shows one of the pairs, a Mac used from a Windows PC. Every system has both halves, and any of them can
+be at either end.
+
 ```
  Mac host (glide-host, Swift)                                Windows viewer (Glide.exe, Rust)
  ───────────────────────────────                              ──────────────────────────────────────

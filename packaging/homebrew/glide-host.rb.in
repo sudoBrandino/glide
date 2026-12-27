@@ -100,7 +100,10 @@ cask "glide-host" do
     every upgrade:
       glide-setup
     It turns on "Allow this computer to be controlled", starts Glide at login
-    and walks you through Screen Recording and Accessibility, the connection
-    and pairing.
+    and walks you through its two permissions, the connection and pairing.
+
+    Updating from 0.9 or earlier: do it when you're at this Mac. macOS asks
+    for both permissions once more, and until they are allowed nobody can use
+    this Mac from elsewhere.
   EOS
 end

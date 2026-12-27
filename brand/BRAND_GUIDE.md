@@ -144,11 +144,11 @@ Every social asset was checked against current platform dimensions and UI safe a
 
 `npm run build:readme` draws the README's hero, sharpness comparison, "what travels" diagram and download buttons from the same tokens and mark, each in light and dark and in a narrow version for phones. The sharpness comparison is computed, not painted: real text pixels with BT.709 4:2:0 color reduction applied (`scripts/chroma.mjs`). Keep its caption, which says it is an illustration.
 
-The two ribbons carry meaning in every layout: the white (or ink) one is the Mac and its screen, the blue one is the PC and the sharp layer closing the picture.
+The two ribbons carry meaning in every layout: the white (or ink) one is the computer you use and its screen, the blue one is the computer you sit at and the sharp layer closing the picture.
 
 ### Windows app
 
-`app-windows-light.webp` and `app-windows-dark.webp` are real screenshots of the computer list at 150%, with sample computers; only the round corners and the thin border are added. The website uses the same two files.
+`app-windows-light.webp` and `app-windows-dark.webp` show the computer list at 150%, drawn by the app's own code with sample computers (`GLIDE_UI_SHOTS=<folder> cargo test --lib` writes `computers-list-<look>-1.5.png`); only the round corners and the thin border are added. The website uses the same two files.
 
 ### Clips
 
@@ -166,6 +166,6 @@ Still to record. Don't stand in a mockup for one. Use real hardware, at the moni
 
 ## 10. Voice & Tone
 
-- **Direct and concrete.** Lead with what someone gets, in plain words ("Control your Mac from Windows. Text stays sharp."). Protocol and codec names (Noise, HEVC, 4:4:4) belong in the docs and further down the README.
+- **Direct and concrete.** Lead with what someone gets, in plain words ("Sit at one computer. Use any other. Text stays sharp."). Protocol and codec names (Noise, HEVC, 4:4:4) belong in the docs and further down the README.
 - **Honest about status and limits.** Clearly label what is supported (macOS 14+ Apple silicon host → Windows 10/11 x64 viewer), what is preview (Windows 10/11 x64 host → macOS 14+ viewer), and when releases are self-signed or unsigned (Gatekeeper and SmartScreen warnings).
 - **Zero invented claims.** Every performance number, protocol guarantee, and platform requirement must trace back to the repository docs, CHANGELOG, or measured runs.
