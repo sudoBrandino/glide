@@ -289,6 +289,12 @@ impl Conn {
         }
     }
 
+    /// Whether the client has gone, and left nothing to read. Only while nobody reads.
+    pub fn is_gone(&self) -> bool {
+        // SAFETY: a valid handle, and nothing is asked for but the answer itself.
+        unsafe { PeekNamedPipe(self.h.0, None, 0, None, None, None) }.is_err()
+    }
+
     /// Ends the connection to this client; `accept` waits for the next one.
     pub fn next_client(&self) {
         // SAFETY: a valid handle.

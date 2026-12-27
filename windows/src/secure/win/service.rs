@@ -572,8 +572,9 @@ fn serve_windows(_name: &Name, access: &Access, inbox: &Inbox) {
             (Ok((by, session)), Some(FromWindow::Hello { version: pipe_c::VERSION })) => {
                 let hello = ToWindow::Hello { version: pipe_c::VERSION };
                 if conn.write(&hello.encode(), PATIENCE).is_ok() {
-                    // Without one it hears that all the same.
-                    let _ = patiently(BROKER_TRIES.0, || std::thread::sleep(BROKER_TRIES.1), || inbox.broker.load(Ordering::SeqCst).then_some(()).ok_or(()));
+                    // Without one it hears that all the same. Not for a window that has gone: the next one waits for this thread.
+                    let over = || inbox.broker.load(Ordering::SeqCst) || conn.is_gone();
+                    let _ = patiently(BROKER_TRIES.0, || std::thread::sleep(BROKER_TRIES.1), || over().then_some(()).ok_or(()));
                     inbox.push(Event::WindowOpened(conn.clone(), session, by));
                     while let Some(m) = read(None) {
                         inbox.push(Event::Window(m));

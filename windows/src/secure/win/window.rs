@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::DWMWA_TRANSITIONS_FORCEDISABLED;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Security::Authorization::SE_WINDOW_OBJECT;
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
@@ -86,6 +87,10 @@ library!(Gdi32, "gdi32.dll", {
     CreatePen: fn(PEN_STYLE, i32, COLORREF) -> HPEN,
     RoundRect: fn(HDC, i32, i32, i32, i32, i32, i32) -> BOOL,
     Polyline: fn(HDC, *const POINT, i32) -> BOOL,
+});
+
+library!(Dwmapi, "dwmapi.dll", {
+    DwmSetWindowAttribute: fn(HWND, u32, *const c_void, u32) -> i32,
 });
 
 impl User32 {
@@ -567,6 +572,12 @@ impl Ui {
             if window.is_invalid() {
                 return Err(failed("the window"));
             }
+            // It goes to the taskbar and back for `keep_keys`. An animation could hold up the thread that looks at the screen.
+            let off = BOOL::from(true);
+            let done = Dwmapi::load().map(|d| (d.DwmSetWindowAttribute)(window, DWMWA_TRANSITIONS_FORCEDISABLED.0 as u32, (&raw const off).cast(), size_of::<BOOL>() as u32));
+            if done != Ok(0) {
+                log(BROKER, &format!("Set-up: the window keeps its animations: {done:x?}"));
+            }
             Ok(Ui { user, gdi, window, module, letters: Letters::load()?, fonts: vec![], controls: vec![], keys: None, held: Held::new(Instant::now()), front: Front::default(), drawn: None, width: (user.GetSystemMetrics)(SM_CXSCREEN), dpi: (user.GetDpiForSystem)() })
         }
     }
@@ -628,7 +639,7 @@ impl Ui {
             c.field = RECT { left: x + field.left, top: y + field.top, right: x + field.right, bottom: y + field.bottom };
             c.dpi = dpi;
             CANVAS.set(Some(c));
-            (user.SetWindowPos)(self.window, HWND_TOP, left, top, metric(SM_CXVIRTUALSCREEN), metric(SM_CYVIRTUALSCREEN), SWP_SHOWWINDOW).ok().map_err(|e| format!("the window: {e}"))?;
+            self.fill().ok().map_err(|e| format!("the window: {e}"))?;
             for i in items {
                 let r = i.at;
                 let h = (user.CreateWindowExW)(WINDOW_EX_STYLE(0), i.class, PCWSTR(i.text.as_ptr()), WS_CHILD | WS_VISIBLE | WINDOW_STYLE(i.style), x + r.left, y + r.top, r.right - r.left, r.bottom - r.top, self.window, HMENU(i.id as usize as *mut c_void), self.module, std::ptr::null());
@@ -652,6 +663,15 @@ impl Ui {
         Ok(())
     }
 
+    /// Over all displays, and in front.
+    fn fill(&self) -> BOOL {
+        // SAFETY: no pointers, and this thread made the window.
+        unsafe {
+            let metric = |m| (self.user.GetSystemMetrics)(m);
+            (self.user.SetWindowPos)(self.window, HWND_TOP, metric(SM_XVIRTUALSCREEN), metric(SM_YVIRTUALSCREEN), metric(SM_CXVIRTUALSCREEN), metric(SM_CYVIRTUALSCREEN), SWP_SHOWWINDOW)
+        }
+    }
+
     /// When this window comes back to the screen, Windows can give the keys to no window at all, or to the window itself instead
     /// of the control that had them. Enter would do nothing then, and what is typed wouldn't arrive.
     fn keep_keys(&mut self, take_front: bool) {
@@ -666,6 +686,8 @@ impl Ui {
                     // The helper and the ordinary Glide would take it for somebody at the PC, and let a viewer wait for a minute.
                     let _ = (self.user.ShowWindow)(self.window, SW_MINIMIZE);
                     let _ = (self.user.ShowWindow)(self.window, SW_RESTORE);
+                    // Windows can put it on the first display alone.
+                    let _ = self.fill();
                     let _ = (self.user.SetForegroundWindow)(self.window);
                 }
                 // Only then: otherwise no key would ever count.
@@ -789,14 +811,17 @@ pub fn show() -> Result<bool> {
     // Only an administrator's program gets this one, so no other can keep it waiting. If Windows refuses, it takes the next lower
     // one without a word, and `Watch` still notices what somebody does with that.
     // SAFETY: this process.
-    unsafe {
+    let first = unsafe {
         let _ = SetPriorityClass(GetCurrentProcess(), REALTIME_PRIORITY_CLASS);
-        if GetPriorityClass(GetCurrentProcess()) != REALTIME_PRIORITY_CLASS.0 {
-            log(BROKER, "Set-up: Windows gave the window no real-time priority.");
-        }
+        GetPriorityClass(GetCurrentProcess()) == REALTIME_PRIORITY_CLASS.0
+    };
+    if first {
+        // The window itself has no hurry.
+        priority(THREAD_PRIORITY_IDLE);
+    } else {
+        // Then it has: any busy program would come before it, also while it keeps the thread that looks at the screen waiting.
+        log(BROKER, "Set-up: Windows gave the window no real-time priority.");
     }
-    // The window itself has no hurry.
-    priority(THREAD_PRIORITY_IDLE);
     let mut ui = Ui::new()?;
     let user = ui.user;
     // SAFETY: no pointers. The thread keeps this desktop.
