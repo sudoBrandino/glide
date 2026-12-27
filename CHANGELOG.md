@@ -53,7 +53,7 @@ there.
 - Copy files on one computer and paste them in any folder on the other.
 - Copied text keeps its fonts, colors and links.
 - Slow and far connections stay connected, and typing stays quick there.
-- Wake, lock or restart the other computer, or hide its screen while you work.
+- Wake, lock or restart the other computer, or hide its screen while you work (on Linux, only with Hyprland or Sway).
 - Game controllers, touchscreens and pens go along.
 - Reach your computers from anywhere with a small server of your own, or with Tailscale as before.
 - Glide can update itself on a Mac and on Windows, if you say yes when it asks.
@@ -125,9 +125,11 @@ there.
   settings allow it, and Glide says why when it can't. [How to set it up](docs/USER_GUIDE.md#wake-a-sleeping-computer).
 - **Power** in the session's menu: lock, sleep, sign out, restart and shut down the computer you control. After a restart
   Glide connects again by itself.
-- **Hide the screen** in the session's menu: the other computer's own screens go black while you work on it. Pressing Esc
-  there (on Linux, any key) takes it back and locks it, and it locks when your connection ends. Not on GNOME and KDE.
-  [What it can't hide](docs/USER_GUIDE.md#hide-the-screen).
+- Choose **Hide the screen** to make the other computer's screens black while you work. You can do this on a Mac,
+  on Windows 10 version 2004 or later, and on Linux only with Hyprland or Sway. When somebody takes the screen back,
+  Glide keeps it black until the lock screen covers the desktop, up to 5 seconds. On a Mac, dismissing a screen saver
+  without a password leaves the desktop hidden. If you disconnect, Glide waits 10 seconds for you to reconnect before
+  it tries to lock the computer. [What can still show](docs/USER_GUIDE.md#hide-the-screen).
 - Game controllers work in games on the computer you control, with rumble: on a Linux computer
   [once you allow it](docs/LINUX_HOST.md#game-controllers-touch-and-pen), and on a PC that already has the ViGEmBus
   driver. Not on a Mac yet. [How it works](docs/USER_GUIDE.md#game-controllers-touch-and-pen).
@@ -243,8 +245,8 @@ there.
 
 - When the other computer's network goes away, a PC or a Linux computer that is controlled lets go of held keys after
   2 seconds and ends the session after 15. Before, a key could stay pressed and the session open for minutes.
-- Controlling a PC: a screen saver ends when you move the mouse, click or press a key. Before, it ran on until somebody ended
-  it at the PC. If it asks for a password, the PC is locked then, as always.
+- When you control a Windows PC and move the mouse, click or press a key, Glide now asks Windows to end the screen
+  saver. Before, it ran on until somebody ended it at the PC. If it asks for a password, Windows locks the PC.
 - From one Mac to another, ⌘ and ⌃ no longer arrive swapped: ⌘C copies there, too.
 - Linux computer being controlled: scrolling with a touchpad follows that computer's touchpad settings.
 

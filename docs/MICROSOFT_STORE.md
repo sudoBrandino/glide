@@ -272,7 +272,8 @@ It runs on both computers: this app on your Windows PCs, and the free Glide app 
 - Your hands know it already. Ctrl+C on the PC copies on a Mac, and Command+C on a Mac copies on the PC.
 - Things move between them. Copy text, pictures or files on one computer and paste them on the other. Drag files onto the window.
 - Every monitor. See one of the other computer's screens, or all of them, each in its own window.
-- As if you were there. Wake the other computer in your network, lock it, restart it, or hide its screen while you work. Touch and pen work too.
+- As if you were there. Wake the other computer in your network, lock it or restart it. Touch and pen work too.
+- Hide the other computer's screen while you work. You can do this on a Mac, on Windows 10 version 2004 or later, and on Linux only with Hyprland or Sway. It hasn't been tried on real computers yet.
 - Quick to set up. Start pairing on one computer, and it shows up on the other in the same network.
 - Yours alone. The two computers talk to each other directly and encrypted. No account, no ads, no tracking.
 - Paired once, with six digits. From then on they know each other.

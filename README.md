@@ -69,7 +69,7 @@ picture again with the full color of every pixel, if [both computers can](#what-
 - **Every display.** Switch between the other computer's monitors, or see them all at once, each in its
   own window. A PC's monitor takes the size that suits yours while you are connected. A Mac without a monitor, or a
   laptop with its lid closed, gets a virtual one that matches yours.
-- **As if you were there.** Wake it in your own network, lock it, restart it, and hide its screen while you work.
+- **As if you were there.** Wake it in your own network, lock it, restart it, or [hide its screen](docs/USER_GUIDE.md#hide-the-screen) while you work.
   Touchscreens, pens and game controllers go along, [as far as the other system takes them](#what-works-today).
 - **Private by design.** You pair two computers once with a six-digit code. After that
   each only accepts the other's key. Glide has [no telemetry](docs/PRIVACY.md) and no account, and it
@@ -163,7 +163,7 @@ computers yet says so here. Left: where you sit. Top: what you use.
 | **Away from home** | With [Tailscale](docs/TAILSCALE.md), or new: [a small server of your own](meet/README.md). It only introduces your computers, and carries encrypted data where they can't connect directly. **Glide doesn't offer a public one.** Not on iPhone and iPad yet, and not yet tried between real home networks |
 | **Microphone** | New, not yet tried on real computers. Programs on a Linux computer can use yours. Macs and Windows PCs can't take one yet |
 | **Game controllers, touch and pen** | New, not yet tried with real devices. A Mac takes pens, and touch as a mouse, but no controllers. A Windows PC takes controllers only if the ViGEmBus driver is already there. [All the details](docs/USER_GUIDE.md#game-controllers-touch-and-pen) |
-| **Waking, locking, restarting, and hiding the screen** | New, not yet tried on real computers. Hiding doesn't work on GNOME or KDE Plasma. [What it can't hide](docs/USER_GUIDE.md#hide-the-screen) |
+| **Waking, locking, restarting, and hiding the screen** | New, not yet tried on real computers. You can hide the screen on a Mac, on Windows 10 version 2004 or later, and on Linux only with Hyprland or Sway. [What can still show](docs/USER_GUIDE.md#hide-the-screen) |
 | **Administrator prompts and sign-in screens on Windows** | Not yet. Glide says when the PC shows one, and somebody there has to answer it |
 | **iPhone and iPad** | An app is in testing. It can't be downloaded yet |
 
