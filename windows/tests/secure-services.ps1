@@ -22,7 +22,7 @@ $pipeC = '\\.\pipe\GlideSecureSetup'
 $begin = Get-Date
 $problems = [Collections.Generic.List[string]]::new()
 # So many checks run at least, also those that say SKIP. Whoever adds one counts it here. The first one is in both parts.
-$least = @{ 0 = 338; 1 = 257; 2 = 82 }[$Part]
+$least = @{ 0 = 339; 1 = 258; 2 = 82 }[$Part]
 $checks = [Collections.Generic.List[string]]::new()
 # The programs that the test has started.
 $probes = [Collections.Generic.List[object]]::new()
@@ -1033,6 +1033,8 @@ try {
     # Then Windows sometimes leaves no window in front, and typed keys would go nowhere.
     $r = Probe admin 'set-up-behind'
     Check 'with no window in front, the window takes the front again' ($r -contains 'the keys: Close' -and $r -contains 'in front: true') $r
+    # Otherwise it would look like somebody at the PC, and a viewer would wait for a minute.
+    Check 'without any input, and it is where it was' ($r -contains 'input meanwhile: false, the same place: true') $r
     $n = Close-Window $w
     Check 'then it goes' ($n -is [int] -and $w.ExitCode -eq 5) "$($w.ExitCode), Enter pressed: $n"
 

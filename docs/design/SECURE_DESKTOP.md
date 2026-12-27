@@ -438,6 +438,10 @@ it says so instead of showing an empty one. While they are off it says only that
     *(measured on Server 2022 and 2025)*. More than 60 ms count like something else on the screen, and so do several times
     of more than 35 ms if they come to more than 200 ms within ten seconds. While the codes are
     compared, the attempt goes on then, but no other one may follow it.
+  - After something else was on the screen, Windows can leave no window in front, and refuse the front to this one *(Server
+    2022)*. Then it goes to the taskbar and comes back, at most once a second. It never makes input to get there, not even a
+    pointer that moves by nothing: Windows doesn't say who the last input came from, so for a minute the PC would count as
+    used by somebody there, for the helper and for the ordinary Glide.
   - **While the codes are compared,** the helper has to see `Winlogon` before the window is back. If it saw anything else
     before that, or for more than a second after it, or nobody could tell for ten seconds, set-up is over. If the window can
     open the other desktop itself, it is over at once. Once the window was off the screen, an attempt that

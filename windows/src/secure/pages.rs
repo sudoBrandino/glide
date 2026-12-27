@@ -470,6 +470,24 @@ impl Held {
     }
 }
 
+/// How often the window goes to the taskbar and back when Windows refuses it the front. For a moment it isn't on the screen then,
+/// so this mustn't flicker while something else on its desktop keeps the front.
+#[derive(Default)]
+pub struct Front(Option<Instant>);
+
+const FRONT_AGAIN: Duration = Duration::from_secs(1);
+
+impl Front {
+    /// Whether to do it now.
+    pub fn may(&mut self, now: Instant) -> bool {
+        let may = self.0.is_none_or(|t| now.duration_since(t) >= FRONT_AGAIN);
+        if may {
+            self.0 = Some(now);
+        }
+        may
+    }
+}
+
 fn failure(why: Failure) -> &'static str {
     match why {
         Failure::WrongCode => "That wasn't the right code. Start again on the other computer.",
@@ -889,5 +907,25 @@ mod tests {
         held.away(start + ms(20_000));
         assert!(held.ignores(0, true, start + ms(23_000), slow));
         assert!(!held.ignores(0, true, start + ms(26_201), slow));
+    }
+
+    #[test]
+    fn the_window_doesnt_flicker_for_the_front() {
+        let (start, ms) = (Instant::now(), Duration::from_millis);
+        let mut front = Front::default();
+        // The timer comes every 100 ms.
+        let done: Vec<u64> = (0..=25).map(|n| n * 100).filter(|t| front.may(start + ms(*t))).collect();
+        assert_eq!(done, [0, 1000, 2000]);
+    }
+
+    /// Windows doesn't say who the last input came from. So what the window made would look like somebody at the PC, to the helper
+    /// (`hands::AtThePc`) and to the ordinary Glide (`host::fit::keeper::used_here`), which can't know of it: it is another process.
+    #[test]
+    fn the_window_makes_no_input() {
+        let code = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/secure/win/window.rs")).unwrap();
+        assert!(code.contains("fn keep_keys"), "it has moved");
+        for call in ["SendInput", "mouse_event", "keybd_event", "SetCursorPos"] {
+            assert!(!code.contains(call), "{call}");
+        }
     }
 }

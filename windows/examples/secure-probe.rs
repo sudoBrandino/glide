@@ -1075,8 +1075,15 @@ mod probe {
     /// Leaves no window in front, as it can be when another desktop was on the screen, and says when this one is there again.
     fn behind(window: windows::Win32::Foundation::HWND) {
         use windows::core::w;
-        use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetLastInputInfo, LASTINPUTINFO};
         use windows::Win32::UI::WindowsAndMessaging::*;
+        let state = || unsafe {
+            let (mut last, mut place) = (LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 }, windows::Win32::Foundation::RECT::default());
+            GetLastInputInfo(&mut last).unwrap();
+            GetWindowRect(window, &mut place).unwrap();
+            (last.dwTime, place)
+        };
+        let before = state();
         unsafe {
             let own = CreateWindowExW(WS_EX_TOOLWINDOW, w!("Static"), None, WS_POPUP | WS_VISIBLE, 0, 0, 1, 1, None, None, None, None).unwrap();
             let took = SetForegroundWindow(own).as_bool();
@@ -1098,6 +1105,8 @@ mod probe {
             }
             say(format!("after {} ms", start.elapsed().as_millis()));
             keys(window);
+            let now = state();
+            say(format!("input meanwhile: {}, the same place: {}", now.0 != before.0, now.1 == before.1));
         }
     }
 
