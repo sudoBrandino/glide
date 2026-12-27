@@ -1,7 +1,7 @@
 //! What the service asks Windows about sessions, and the machine policy. Everything that fails counts as
 //! unknown, and `watch` never takes that for the desktop.
 
-use super::io::{who, Handle};
+use super::io::{who, Access, Handle};
 use super::{is, ok, wide};
 use super::program::identify;
 use crate::secure::again::Seen;
@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use windows::core::{s, w, Error, BOOL, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_TOKEN, HANDLE};
+use windows::Win32::Foundation::{E_FAIL, ERROR_FILE_NOT_FOUND, ERROR_NO_TOKEN, HANDLE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegGetValueW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_BINARY, REG_DWORD, REG_OPTION_VOLATILE,
@@ -208,11 +208,13 @@ fn is_on(root: HKEY, key: &str, name: &str) -> bool {
 }
 
 /// Where the service keeps what it still has to lock, until the PC restarts. Not under its own entry: an update of Glide
-/// removes that and makes it anew. Only administrators and SYSTEM may write there, and in what is above it.
+/// removes that and makes it anew. Only administrators and SYSTEM may write there and in what is above it, and read it.
 fn note_key() -> Result<HKEY, Error> {
     let (name, mut key) = (wide(r"SOFTWARE\Glide Secure\Again"), HKEY::default());
-    // SAFETY: the name ends with 0; a valid out pointer. The caller closes the key.
-    ok(unsafe { RegCreateKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(name.as_ptr()), None, PCWSTR::null(), REG_OPTION_VOLATILE, KEY_QUERY_VALUE | KEY_SET_VALUE, None, &mut key, None) }).map(|_| key)
+    let access = Access::new("D:P(A;;GA;;;SY)(A;;GA;;;BA)").map_err(|e| Error::new(E_FAIL, e))?;
+    let access = (&access, access.attributes());
+    // SAFETY: the name ends with 0, and name and access list outlive the call; a valid out pointer. The caller closes the key.
+    ok(unsafe { RegCreateKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(name.as_ptr()), None, PCWSTR::null(), REG_OPTION_VOLATILE, KEY_QUERY_VALUE | KEY_SET_VALUE, Some(&access.1), &mut key, None) }).map(|_| key)
 }
 
 pub fn keep_notes(notes: &BTreeMap<u32, u32>) -> Result<(), Error> {

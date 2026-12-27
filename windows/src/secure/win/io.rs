@@ -149,6 +149,38 @@ pub fn security(h: HANDLE, kind: SE_OBJECT_TYPE) -> Result<(String, Vec<String>)
     }
 }
 
+/// What this process has, for `rights`.
+pub fn own_token() -> Result<crate::secure::rights::Token> {
+    use windows::Win32::Security::{TokenGroups, TokenPrivileges, TokenRestrictedSids, SID_AND_ATTRIBUTES, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_PRIVILEGES};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let why = |e: Error| format!("own token: {e}");
+    let mut token = HANDLE::default();
+    // SAFETY: this process and a valid out pointer; `Handle` closes the token.
+    let token = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.map(|()| Handle(token)).map_err(why)?;
+    let ask = |what: TOKEN_INFORMATION_CLASS| {
+        // Far more than a service's token has. If it isn't enough, that is an error. u64 for the alignment.
+        let (mut buf, mut len) = (vec![0u64; 8192], 0);
+        // SAFETY: the buffer has the size that is passed.
+        unsafe { GetTokenInformation(token.0, what, Some(buf.as_mut_ptr().cast()), 65536, &mut len) }.map(|()| buf).map_err(why)
+    };
+    let sids = |buf: &[u64]| -> Result<Vec<String>> {
+        let list = buf.as_ptr().cast::<TOKEN_GROUPS>();
+        // SAFETY: the buffer begins with the structure, which says how many entries it has. Their SIDs are in the same buffer.
+        unsafe {
+            let first = (&raw const (*list).Groups).cast::<SID_AND_ATTRIBUTES>();
+            (0..(*list).GroupCount as usize).map(|i| sid_text((*first.add(i)).Sid)).collect()
+        }
+    };
+    let privileges = ask(TokenPrivileges)?;
+    let list = privileges.as_ptr().cast::<TOKEN_PRIVILEGES>();
+    // SAFETY: the same.
+    let privileges = unsafe {
+        let first = (&raw const (*list).Privileges).cast::<windows::Win32::Security::LUID_AND_ATTRIBUTES>();
+        (0..(*list).PrivilegeCount as usize).map(|i| (*first.add(i)).Luid).map(|l| (l.HighPart as u32 as u64) << 32 | u64::from(l.LowPart)).collect()
+    };
+    Ok(crate::secure::rights::Token { groups: sids(&ask(TokenGroups)?)?, restricting: sids(&ask(TokenRestrictedSids)?)?.len(), privileges })
+}
+
 /// The account and the Windows session of a token.
 pub fn who(token: &Handle) -> Result<(String, u32)> {
     // Room for the longest SID; u64 for the alignment.

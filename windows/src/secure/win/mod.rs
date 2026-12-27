@@ -23,6 +23,7 @@ pub mod start;
 mod window;
 mod wts;
 
+use crate::secure::service::UntilItWorks;
 use windows::core::{Error, PCWSTR};
 use windows::Win32::Foundation::{ERROR_SUCCESS, WIN32_ERROR};
 
@@ -89,14 +90,20 @@ const LOG_ACCESS: &str = "O:BAG:SYD:P(A;;0xf0007;;;SY)(A;;0x5;;;BA)";
 /// In bytes. With Windows' own 512 KB or 1 MB, somebody could push old lines out by connecting again and again.
 const LOG_SIZE: u64 = 16 << 20;
 
-/// Whether the service's own log is closed to everybody else. Asked once, and set that time: the installer writes the
-/// same into the registry, but Windows doesn't look at it any more once it has noticed the log.
+/// Whether the service's own log is closed to everybody else. Set once: the installer writes the same into the registry, but
+/// Windows doesn't look at it any more once it has noticed the log. If it doesn't work, because Windows' own service for it isn't
+/// ready, for example, the lines after that try again.
 fn log_is_closed() -> bool {
-    static DONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *DONE.get_or_init(|| {
+    use std::sync::{Mutex, PoisonError};
+    // And whether the common log says that it didn't work.
+    static STATE: Mutex<(UntilItWorks, bool)> = Mutex::new((UntilItWorks::new(), false));
+    let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    let (closed, said) = &mut *state;
+    closed.done(std::time::Instant::now(), || {
         let done = close_log();
-        if let Err(e) = &done {
-            log(BROKER, &format!("The event log of {SERVICE} couldn't be closed to other users, so nothing is written there: {e}"));
+        if let (Err(e), false) = (&done, *said) {
+            let text = format!("The event log of {SERVICE} couldn't be closed to other users, so nothing is written there until it can be: {e}");
+            *said = write_log(BROKER, &text, windows::Win32::System::EventLog::EVENTLOG_WARNING_TYPE);
         }
         done.is_ok()
     })
@@ -118,18 +125,19 @@ fn close_log() -> windows::core::Result<()> {
     }
 }
 
-fn write_log(service: &str, text: &str, kind: windows::Win32::System::EventLog::REPORT_EVENT_TYPE) {
+/// Whether it is there now.
+fn write_log(service: &str, text: &str, kind: windows::Win32::System::EventLog::REPORT_EVENT_TYPE) -> bool {
     if service == SERVICE && !log_is_closed() {
-        return;
+        return false;
     }
     use windows::Win32::System::EventLog::{DeregisterEventSource, RegisterEventSourceW, ReportEventW};
     let (name, text) = (wide(service), wide(text));
     // SAFETY: both strings end with 0 and outlive the calls; the handle is closed after its use.
     unsafe {
-        if let Ok(h) = RegisterEventSourceW(PCWSTR::null(), PCWSTR(name.as_ptr())) {
-            let _ = ReportEventW(h, kind, 0, 1, None, 0, Some(&[PCWSTR(text.as_ptr())]), None);
-            let _ = DeregisterEventSource(h);
-        }
+        let Ok(h) = RegisterEventSourceW(PCWSTR::null(), PCWSTR(name.as_ptr())) else { return false };
+        let done = ReportEventW(h, kind, 0, 1, None, 0, Some(&[PCWSTR(text.as_ptr())]), None);
+        let _ = DeregisterEventSource(h);
+        done.is_ok()
     }
 }
 

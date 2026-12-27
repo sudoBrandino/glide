@@ -8,6 +8,7 @@ use crate::secure::broker::Session;
 use crate::secure::front::{Act, Front, Pipe};
 use crate::secure::pipe_a::{PER_SESSION, PLACES};
 use crate::secure::pipe_b::{FromService, Tick, ToService, SIZE, VERSION};
+use crate::secure::rights;
 use crate::secure::store::{decode_key, List, KEY_FILE_LEN, MAX_LIST};
 use std::collections::HashMap;
 use std::path::Path;
@@ -184,30 +185,24 @@ impl Door {
     }
 }
 
-/// So long the service has to limit this one's rights again, before Windows starts it again.
-const LIMITED: Duration = Duration::from_secs(2);
-
-/// Whether this process can write only where the broker may. The installer sets that, and the service again if it was lost.
-fn is_restricted() -> Result<bool> {
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Security::{GetTokenInformation, TokenRestrictedSids, TOKEN_GROUPS, TOKEN_QUERY};
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    let (mut token, mut len) = (HANDLE::default(), 0);
-    // u64 for the alignment.
-    let mut buf = vec![0u64; 1024];
-    // SAFETY: this process, valid out pointers, and the buffer has the size that is passed. Afterwards it begins with the structure.
-    unsafe {
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).map_err(|e| format!("own token: {e}"))?;
-        let token = super::io::Handle(token);
-        GetTokenInformation(token.0, TokenRestrictedSids, Some(buf.as_mut_ptr().cast()), 8192, &mut len).map_err(|e| format!("own token: {e}"))?;
-        Ok((*buf.as_ptr().cast::<TOKEN_GROUPS>()).GroupCount > 0)
-    }
-}
+/// So long the service has to limit this one's rights again, and to have Windows start it again. It can take a while when the PC
+/// starts.
+const LIMITED: Duration = Duration::from_secs(30);
+/// How often this one looks whether that is done.
+const LOOK: Duration = Duration::from_millis(250);
 
 pub fn run() -> Result<()> {
-    if !is_restricted()? {
-        // Nothing is open yet, and nothing is while it waits.
-        return if scm::wait(Some(Instant::now() + LIMITED), || false).stop { Ok(()) } else { Err("it has more rights than it should. It starts again without them".into()) };
+    // Whether this process can write only where the broker may, and has no privilege that it shouldn't. The installer sets that,
+    // and the service again if it was lost.
+    if let Err(e) = super::io::own_token().and_then(|t| rights::broker().limits(BROKER_SID, &t)) {
+        // Nothing is open yet, and nothing is while it waits. If it ended any earlier, Windows might not start it again.
+        let until = Instant::now() + LIMITED;
+        while Instant::now() < until && !scm::broker_is_set().unwrap_or(false) {
+            if scm::wait(Some(Instant::now() + LOOK), || false).stop {
+                return Ok(());
+            }
+        }
+        return Err(format!("{e}. It starts again without that"));
     }
     let folder = files::folder()?;
     // First of all, before other programs can take the names. Nobody gets in yet.

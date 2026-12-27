@@ -1,6 +1,6 @@
 //! What Windows must know about each of the two services so that they have no more rights than they need. The installer
 //! sets it, and the service checks it at each start: when an update fails, Windows Installer brings the old services back, but
-//! without this. Without Windows calls.
+//! without this. What counts is what the running process has: Windows gives it that once, when it starts. Without Windows calls.
 
 /// Windows' numbers for how a service carries its own name (`SERVICE_SID_TYPE_...`). `RESTRICTED`: the process can also write
 /// only where that name may.
@@ -27,7 +27,33 @@ fn rights(sid: u32, privileges: &[&str]) -> Rights {
     Rights { sid, privileges: privileges.iter().map(|p| p.to_string()).collect() }
 }
 
+/// Windows' fixed numbers for these names (`SE_..._PRIVILEGE`). To ask Windows for a name takes a call to another process, which
+/// can fail while the PC starts.
+const NUMBERS: [(&str, u64); 4] = [("SeAssignPrimaryTokenPrivilege", 3), ("SeIncreaseQuotaPrivilege", 5), ("SeTcbPrivilege", 7), ("SeChangeNotifyPrivilege", 23)];
+
+/// What a running process has, by its own token.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Token {
+    /// The SIDs of its groups.
+    pub groups: Vec<String>,
+    /// So many SIDs restrict what it may write.
+    pub restricting: usize,
+    /// Windows' numbers of its privileges, turned on or not: a program can turn on what it has.
+    pub privileges: Vec<u64>,
+}
+
 impl Rights {
+    /// Whether a process with this token is limited like that. `own`: the service's own SID. What is wrong, if not.
+    pub fn limits(&self, own: &str, t: &Token) -> Result<(), String> {
+        let named = if self.sid == RESTRICTED { t.restricting > 0 } else { t.groups.iter().any(|g| g == own) };
+        if !named {
+            return Err(if self.sid == RESTRICTED { "it can write wherever its account may" } else { "it doesn't have its own name" }.into());
+        }
+        let may = |n: &u64| NUMBERS.iter().any(|(name, number)| number == n && self.privileges.iter().any(|p| p == name));
+        let more: Vec<_> = t.privileges.iter().filter(|n| !may(n)).map(u64::to_string).collect();
+        if more.is_empty() { Ok(()) } else { Err(format!("it has more privileges than it should (numbers {})", more.join(", "))) }
+    }
+
     /// Windows may give the list in another order.
     pub fn same(&self, other: &Rights) -> bool {
         let sorted = |r: &Rights| {
@@ -82,6 +108,43 @@ mod tests {
         other.privileges.push("SeDebugPrivilege".into());
         assert!(!other.same(&service()));
         assert!(!Rights { sid: UNRESTRICTED, ..broker() }.same(&broker()));
+    }
+
+    const OWN: &str = "S-1-5-80-1";
+
+    fn numbers(r: &Rights) -> Vec<u64> {
+        r.privileges.iter().map(|p| NUMBERS.iter().find(|(n, _)| n == p).expect("every name has its number").1).collect()
+    }
+
+    #[test]
+    fn a_running_service_needs_its_name_and_no_other_privilege() {
+        let good = Token { groups: vec!["S-1-5-32-544".into(), OWN.into()], restricting: 0, privileges: numbers(&service()) };
+        assert_eq!(service().limits(OWN, &good), Ok(()));
+        assert_eq!(service().limits(OWN, &Token { privileges: vec![7, 23], ..good.clone() }), Ok(()), "fewer are no danger");
+        for groups in [vec![], vec!["S-1-5-32-544".to_string()], vec![format!("{OWN}0")]] {
+            assert!(service().limits(OWN, &Token { groups, ..good.clone() }).is_err());
+        }
+        // SeDebug, SeLoadDriver, SeTakeOwnership, SeImpersonate, and one that has the number of a good one in it.
+        for more in [20, 10, 9, 29, 23 | 1 << 32] {
+            let mut t = good.clone();
+            t.privileges.push(more);
+            let why = service().limits(OWN, &t).unwrap_err();
+            assert!(why.ends_with(&format!("(numbers {more})")), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_running_broker_needs_its_limits_and_no_other_privilege() {
+        let good = Token { groups: vec![], restricting: 4, privileges: vec![23] };
+        assert_eq!(numbers(&broker()), [23]);
+        assert_eq!(broker().limits(OWN, &good), Ok(()));
+        assert_eq!(broker().limits(OWN, &Token { privileges: vec![], ..good.clone() }), Ok(()));
+        // Its name alone limits nothing.
+        assert!(broker().limits(OWN, &Token { groups: vec![OWN.into()], restricting: 0, ..good.clone() }).is_err());
+        // SeImpersonate and SeCreateGlobal, which every service gets without a list, and what only the other service may have.
+        for more in [29, 30, 7, 3, 5] {
+            assert!(broker().limits(OWN, &Token { privileges: vec![23, more], ..good.clone() }).is_err(), "{more}");
+        }
     }
 
     #[test]

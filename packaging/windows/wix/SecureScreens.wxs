@@ -64,7 +64,10 @@
 
         <ServiceInstall Id="Secure$(var.How)" Name="GlideSecure" DisplayName="Glide: lock screen and administrator prompts"
                         Description="Shows the lock screen of this PC to computers that were allowed in Glide, and passes on what is typed there."
-                        Type="ownProcess" Start="$(var.Start)" ErrorControl="normal" Arguments="--service" />
+                        Type="ownProcess" Start="$(var.Start)" ErrorControl="normal" Arguments="--service">
+          <!-- Without it, the first lines after the PC has started would be lost. -->
+          <ServiceDependency Id="EventLog" />
+        </ServiceInstall>
         <ServiceInstall Id="SecureBroker$(var.How)" Name="GlideSecureBroker" DisplayName="Glide: connections to the lock screen"
                         Description="Checks which computers may see the lock screen of this PC through Glide."
                         Type="ownProcess" Start="$(var.Start)" ErrorControl="normal" Arguments="--broker"

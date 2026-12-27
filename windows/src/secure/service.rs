@@ -17,7 +17,7 @@ use super::store::List;
 use super::watch::{self, Facts, Helper, Notice, PastClock, Policy};
 use super::wire::{Access, Input, Kind, Screen, Why};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How often it looks while an allowed viewer is connected. Windows' notices come on top.
 pub const LOOK_EVERY: Duration = Duration::from_millis(250);
@@ -89,6 +89,31 @@ pub fn patiently<T, E>(tries: u32, mut wait: impl FnMut(), mut once: impl FnMut(
         last = once();
     }
     last
+}
+
+/// So long after a try of `UntilItWorks` comes the next one.
+const TRY_AGAIN: Duration = Duration::from_secs(5);
+
+/// Something that is done once, by whoever needs it. If it fails, whoever needs it later tries again.
+#[derive(Default)]
+pub struct UntilItWorks {
+    done: bool,
+    next: Option<Instant>,
+}
+
+impl UntilItWorks {
+    pub const fn new() -> UntilItWorks {
+        UntilItWorks { done: false, next: None }
+    }
+
+    /// Whether it has worked. `once` does it, unless it has worked or was tried just now.
+    pub fn done(&mut self, now: Instant, once: impl FnOnce() -> bool) -> bool {
+        if !self.done && self.next.is_none_or(|t| now >= t) {
+            self.done = once();
+            self.next = Some(now + TRY_AGAIN);
+        }
+        self.done
+    }
 }
 
 /// Removals that wait for the disk. A broker that sends more is broken.
@@ -1784,6 +1809,26 @@ pub(crate) mod tests {
         assert_eq!(run(3), (Ok(3), 3, 2));
         assert_eq!(run(5), (Ok(5), 5, 4));
         assert_eq!(run(6), (Err(5), 5, 4), "it gives up, and says why the last one failed");
+    }
+
+    #[test]
+    fn what_didnt_work_is_done_later_and_only_once() {
+        let (start, tried) = (Instant::now(), std::cell::Cell::new(0));
+        let mut u = UntilItWorks::new();
+        let mut at = |s, works| {
+            u.done(start + Duration::from_secs(s), || {
+                tried.set(tried.get() + 1);
+                works
+            })
+        };
+        assert!(!at(0, false));
+        assert!(!at(4, true), "not with every line");
+        assert_eq!(tried.get(), 1);
+        assert!(!at(5, false) && !at(9, true));
+        assert_eq!(tried.get(), 2);
+        assert!(at(10, true), "never too late");
+        assert!(at(10, false) && at(1000, false));
+        assert_eq!(tried.get(), 3, "what has worked stays so");
     }
 
     /// Fast user switching: two sessions that computers have unlocked, and only one of them could be disconnected.

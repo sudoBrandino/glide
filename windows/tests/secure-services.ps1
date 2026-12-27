@@ -22,7 +22,7 @@ $pipeC = '\\.\pipe\GlideSecureSetup'
 $begin = Get-Date
 $problems = [Collections.Generic.List[string]]::new()
 # So many checks run at least, also those that say SKIP. Whoever adds one counts it here. The first one is in both parts.
-$least = @{ 0 = 350; 1 = 269; 2 = 82 }[$Part]
+$least = @{ 0 = 351; 1 = 270; 2 = 82 }[$Part]
 $checks = [Collections.Generic.List[string]]::new()
 # The programs that the test has started.
 $probes = [Collections.Generic.List[object]]::new()
@@ -86,7 +86,7 @@ New-Item "$log\GlideSecure" -Force | Out-Null
 # On purpose too late: Windows has noticed the log by now, and never uses this rule. The service has to set it itself.
 Start-Sleep 2
 Set-ItemProperty $log CustomSD 'O:BAG:SYD:P(A;;0xf0007;;;SY)(A;;0x5;;;BA)'
-sc.exe create GlideSecure binPath= "`"$program\glide-secure.exe`" --service" start= demand | Out-Null
+sc.exe create GlideSecure binPath= "`"$program\glide-secure.exe`" --service" start= demand depend= EventLog | Out-Null
 sc.exe sidtype GlideSecure unrestricted | Out-Null
 # The last two are for the programs that it starts in the user's session.
 sc.exe privs GlideSecure SeTcbPrivilege/SeChangeNotifyPrivilege/SeAssignPrimaryTokenPrivilege/SeIncreaseQuotaPrivilege | Out-Null
@@ -297,6 +297,8 @@ try {
     Check 'rights of the broker' ($r[0] -eq "account $brokerSid" -and $r[1] -eq 'privileges SeChangeNotifyPrivilege' -and $r[2] -match '^restricting SIDs [1-9]') $r
     $r = Probe admin 'token', (Get-ServicePid GlideSecure)
     Check 'rights of the service' ($r[0] -eq 'account S-1-5-18' -and (($r[1] -split ' ' | Select-Object -Skip 1 | Sort-Object) -join ' ') -eq 'SeAssignPrimaryTokenPrivilege SeChangeNotifyPrivilege SeIncreaseQuotaPrivilege SeTcbPrivilege') $r
+    $have = (Get-Acl 'HKLM:\SOFTWARE\Glide Secure\Again').Sddl
+    Check 'only SYSTEM and administrators read what the service has to lock again' ($have -match 'D:P(AI)?\(A;;KA;;;SY\)\(A;;KA;;;BA\)$') $have
     foreach ($s in 'GlideSecure', 'GlideSecureBroker') {
         $r = Probe user 'process', (Get-ServicePid $s)
         Check "a user and the process of $s" ($r.Count -eq 6 -and -not ($r -match 'allowed')) $r
@@ -604,17 +606,18 @@ try {
     # ---- what limits the services' rights is gone, as after an update that failed and was undone ----
 
     $pair = 'GlideSecure', 'GlideSecureBroker'
-    $limits = { ($pair | ForEach-Object { "$_ $((sc.exe qsidtype $_) -match 'SERVICE_SID_TYPE:' -replace '.*:\s*') $(((sc.exe qprivs $_) -match 'Se\w+Privilege' -replace '.*:\s*' | ForEach-Object Trim) -join '+') $((sc.exe qfailureflag $_) -match 'FAILURE_ACTIONS_ON' -replace '.*:\s*')" }) -join '; ' }
+    $limits = { ($pair | ForEach-Object { "$_ $((sc.exe qsidtype $_) -match 'SERVICE_SID_TYPE:' -replace '.*:\s*') $(((sc.exe qprivs $_) -match 'Se\w+Privilege' -replace '.*:\s*' | ForEach-Object Trim) -join '+') $((sc.exe qfailureflag $_) -match 'FAILURE_ACTIONS_ON' -replace '.*:\s*') $(@((sc.exe qfailure $_) -match 'RESTART -- ').Count)" }) -join '; ' }
     $want = & $limits
     Stop-Both
     foreach ($s in $pair) {
         sc.exe sidtype $s none | Out-Null
         sc.exe failureflag $s 0 | Out-Null
+        sc.exe failure $s reset= 0 actions= '' | Out-Null
         # Not in the registry: Windows wouldn't start it any more.
         sc.exe privs $s '' | Out-Null
     }
     $lost = & $limits
-    Check 'the limits of the rights are gone' ($lost -match 'GlideSecure NONE  FALSE; GlideSecureBroker NONE  FALSE') $lost
+    Check 'the limits of the rights are gone' ($lost -match 'GlideSecure NONE  FALSE 0; GlideSecureBroker NONE  FALSE 0') $lost
     # The first process of each ends again, so this can fail.
     Start-Service GlideSecureBroker -ErrorAction SilentlyContinue
     Check 'the service sets them again, and both work' (Wait-For { (& $limits) -eq $want -and (Test-Up) }) (& $limits)

@@ -3,12 +3,13 @@
 
 use super::io::{Access, Conn, Name, Stop, INSTANCES};
 use super::start::{lock, past_the_clock, Helper};
-use super::{files, log, record, scm, tick, wts, Result, BROKER_SID, PIPE_B, PIPE_C, SERVICE};
+use super::{files, log, record, scm, tick, wts, Result, BROKER_SID, PIPE_B, PIPE_C, SERVICE, SERVICE_SID};
 use crate::secure::again::Do;
 use crate::secure::helper::View;
 use crate::secure::pipe_b::{FromService, ToService, SIZE, VERSION};
 use crate::secure::hands::Left;
 use crate::secure::redraw::Slow;
+use crate::secure::rights;
 use crate::secure::pipe_c::{self, FromWindow, ToWindow};
 use crate::secure::pipe_h::{FromHelper, ToHelper};
 use crate::secure::service::{patiently, Kept, Restart, Service, LOOK_EVERY};
@@ -167,16 +168,16 @@ fn prepare(folder: &Path) -> Result<List> {
 }
 
 pub fn run() -> Result<()> {
+    // Before anything that can take its time: a broker without its limits waits for this.
+    let again = scm::start_again();
+    // Nothing is open yet, and nothing is while this one, or the next broker, has more rights than it should.
+    scm::limit().map_err(|e| format!("Whether the rights of Glide's services are limited couldn't be checked: {e}"))?;
+    // For the next process that is set now. This one has what Windows gave it when it started.
+    super::io::own_token().and_then(|t| rights::service().limits(SERVICE_SID, &t)).map_err(|e| format!("Windows had lost what limits its rights, for example after an update that failed: {e}. It starts again with them"))?;
     // Also if there is nothing to say yet: older lines are in it.
     super::log_is_closed();
-    if let Err(e) = scm::start_again() {
+    if let Err(e) = again {
         log(SERVICE, &format!("Windows won't start Glide's services again if they crash: {e}"));
-    }
-    match scm::limit() {
-        Ok(false) => {}
-        // Not again and again: next time Windows has them.
-        Ok(true) => return Err("Windows had lost what limits its rights, for example after an update that failed. It starts again with them".into()),
-        Err(e) => log(SERVICE, &format!("Whether the rights of Glide's services are limited couldn't be checked: {e}")),
     }
     let folder = files::folder()?;
     let list = prepare(&folder)?;

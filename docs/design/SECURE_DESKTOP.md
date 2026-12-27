@@ -583,7 +583,7 @@ empty room. No setting. The privileged side does this, not the ordinary Glide:
   click or wish for the sign-in field is some minutes old, none of its letters are in the field, and the helper has
   seen several separate key presses at the PC since.
 - The note is a value in `HKLM\SOFTWARE\Glide Secure\Again`, a key that Windows forgets when the PC restarts.
-  Only administrators and SYSTEM can write there. It isn't under the service's own registry entry, because an update
+  Only administrators and SYSTEM can write or read there. It isn't under the service's own registry entry, because an update
   removes that and makes it anew. Beside it the service keeps where letters that a Mac typed can
   still be in a field ([Special cases](#special-cases)), before the helper gets the first one. If saving fails, it
   tries again every second.
@@ -622,8 +622,13 @@ SYSTEM service it is too much. Someone who downloads the MSI themselves can chec
   removed inside the new one's transaction (`afterInstallInitialize`). Removed any earlier, it would stay gone. Windows Installer
   doesn't bring back everything: the services' own names in their processes, the short list of privileges and the restart
   after an error are lost. The service would then have every privilege of SYSTEM, and the broker could write wherever its
-  account may. So the service checks these limits at each start, sets them again and starts again itself. The broker doesn't
-  open anything before it is limited (`secure::rights`).
+  account may. So the service checks these limits at each start and sets them again. What counts is what the running process
+  has, by its own token: Windows gives it that once. If the service has more than it should, or can't find out, it ends before
+  anything is open, and Windows starts it again. The broker does the same, but only once the service has set its limits and the
+  restart, or after 30 seconds: any earlier, Windows might not start it again (`secure::rights`).
+- The service sets how Windows starts both again only if that differs. Whether setting it makes Windows count the failures
+  from the start isn't known.
+- `GlideSecure` starts after Windows' event log (`EventLog`): the first lines after a start of the PC would be lost otherwise.
 - **Updates** come only with a new MSI. The services never download or replace anything. The MSI
   already refuses to go back to an older version.
 - **Two versions.** Glide in the user's own folder can update itself, the services only come with the MSI. So one can be
@@ -1146,8 +1151,8 @@ Left for the later parts by the security review of 2.3:
 - **2.6 (done):** who may read the event log must not depend on the order in which the installer writes the registry. If Windows
   notices a new log before the rule (`CustomSD`) is there, it never uses the rule, and every user can read who was there
   and when (measured on Server 2022: 0.3 s too late was enough every time). So the service sets the rule of the log
-  directly each time it starts, as `wevtutil sl` does (this worked 80 times out of 80), and writes nothing there if that
-  fails. The common log says so then. It doesn't rely on what Windows says the rule is: that may be the one in the registry, not the one in use. The
+  directly each time it starts, as `wevtutil sl` does (this worked 80 times out of 80), and writes nothing there until that
+  has worked. If it fails, the common log says so, and the lines after that try again, at most every five seconds. It doesn't rely on what Windows says the rule is: that may be the one in the registry, not the one in use. The
   test reads the log as a user who isn't an administrator.
 - **2.7:** the helper remembers letters in one program only. Half a password at a prompt is forgotten when the PC is
   locked in between, and the clock of that lock screen must not count as "the field has gone" for it.
