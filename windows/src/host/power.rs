@@ -79,7 +79,7 @@ const PAUSE: Duration = Duration::from_secs(2);
 /// How often a session looks whether the computer's owner changed the switches.
 const LOOK: Duration = Duration::from_secs(1);
 /// For the answer to reach the viewer before the system stops the network.
-const FLUSH: Duration = Duration::from_millis(400);
+pub(super) const FLUSH: Duration = Duration::from_millis(400);
 
 /// So many wait at most. Nobody asks faster, and each one takes a moment.
 const WAITING: usize = 16;

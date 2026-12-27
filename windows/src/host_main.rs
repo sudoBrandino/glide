@@ -722,6 +722,9 @@ impl Late {
 
     fn quit(&self) -> ! {
         log("quitting");
+        if let Some(c) = &self.cloud {
+            c.send_audit_now(); // locking can take longer than whoever waits for this
+        }
         // Before any session goes: until then the viewer hears why, and the organization, too.
         crate::host::privacy::quit();
         if let Some(c) = &self.cloud {
@@ -1433,7 +1436,11 @@ pub fn main(argv: Vec<String>) -> ExitCode {
                 Err(e) => eprintln!("{e}"),
             },
             "quit" | "exit" => {
-                crate::host::privacy::quit(); // first, as in `Late::quit`
+                // As in `Late::quit`.
+                if let Some(c) = &cloud {
+                    c.send_audit_now();
+                }
+                crate::host::privacy::quit();
                 if let Some(c) = &cloud {
                     c.shutdown(Duration::from_secs(2));
                 }

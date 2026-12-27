@@ -478,10 +478,10 @@ pub fn host(curtain: impl FnOnce() -> Box<dyn Curtain>) -> &'static Privacy {
     HOST.get_or_init(|| Privacy::start(curtain(), Box::new(watch)))
 }
 
-/// The host quits: nobody finds an unlocked desktop. Bounded.
+/// The host quits: nobody finds an unlocked desktop. Bounded. The viewer has heard it before its connection ends.
 pub fn quit() {
-    if let Some(p) = HOST.get() {
-        p.finish();
+    if HOST.get().is_some_and(Privacy::finish) {
+        std::thread::sleep(super::power::FLUSH);
     }
 }
 
@@ -518,7 +518,9 @@ impl Privacy {
                     }
                     Ok(Cmd::Finish(done)) => {
                         m.lock(PRIVACY_LOCKED, now);
-                        quitting.push(done);
+                        if !m.off() {
+                            quitting.push(done);
+                        }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -530,7 +532,9 @@ impl Privacy {
                 }
                 // A viewer only needs the lock. Exiting also closes the connection that restores the colours.
                 if m.off() {
-                    quitting.clear();
+                    for q in quitting.drain(..) {
+                        let _ = q.send(());
+                    }
                 }
             }
         };
@@ -564,15 +568,17 @@ impl Privacy {
         self.send(Cmd::Ended(session));
     }
 
-    /// Locks the computer if the screens are black, and returns when that is over.
-    pub fn finish(&self) {
-        self.wait(Cmd::Finish, LOCK_LIMIT + GONE);
+    /// Locks the computer if the screens are black, and returns when that is over. True: they were, and the viewer is
+    /// being told.
+    pub fn finish(&self) -> bool {
+        self.wait(Cmd::Finish, LOCK_LIMIT + GONE)
     }
 
-    fn wait(&self, c: impl FnOnce(mpsc::Sender<()>) -> Cmd, limit: Duration) {
+    /// Dropping the sender answers as well: false.
+    fn wait(&self, c: impl FnOnce(mpsc::Sender<()>) -> Cmd, limit: Duration) -> bool {
         let (tx, rx) = mpsc::channel();
         self.send(c(tx));
-        let _ = rx.recv_timeout(limit);
+        rx.recv_timeout(limit).is_ok()
     }
 }
 
@@ -1162,9 +1168,9 @@ mod tests {
     fn quitting_waits_for_the_lock() {
         let desk = Arc::new(Mutex::new(Desk { locks: true, ..Default::default() }));
         let p = Privacy::start(Box::new(Fake(desk.clone())), guards(&desk));
-        p.finish(); // nothing to do: at once
+        assert!(!p.finish(), "nothing to do: at once");
         p.switch([1; 32], true);
-        p.finish();
+        assert!(p.finish(), "the viewer is told");
         assert_eq!(desk.lock().unwrap().log, ["black", "lock", "shown"]);
     }
 
@@ -1180,7 +1186,7 @@ mod tests {
         assert_eq!(desk.lock().unwrap().guards.last(), Some(&"going"));
         assert_eq!(quit.try_recv(), Err(mpsc::TryRecvError::Empty));
         desk.lock().unwrap().black = false;
-        assert_eq!(quit.recv_timeout(GONE), Err(mpsc::RecvTimeoutError::Disconnected));
+        assert_eq!(quit.recv_timeout(GONE), Ok(()));
         assert_eq!(desk.lock().unwrap().guards.last(), Some(&"over"));
     }
 

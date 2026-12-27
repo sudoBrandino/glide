@@ -629,6 +629,18 @@ pub(crate) mod tests {
         assert_eq!(http.count("POST /v1/audit"), 1);
     }
 
+    #[test]
+    fn flush_bounded_sends_also_if_nobody_waits() {
+        let http = Arc::new(FakeHttp::default());
+        http.on("POST /v1/audit", 202, "");
+        let c = CloudClient::new("https://c.example.com", http.clone()).with_device("gd_x");
+        let q = Arc::new(AuditQueue::default());
+        q.local_end("ses_1", true);
+        q.flush_bounded(&c, Duration::ZERO);
+        assert!(q.flush_bounded(&c, Duration::from_secs(5)), "waits for the first one");
+        assert_eq!(http.count("POST /v1/audit"), 1, "sent once");
+    }
+
     /// A batch the periodic flusher took (the queue looks empty) is waited for, within the bound.
     #[test]
     fn flush_bounded_waits_for_a_batch_in_flight() {

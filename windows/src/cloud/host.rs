@@ -207,6 +207,13 @@ impl HostCloud {
         }
     }
 
+    /// Quitting: what is queued goes out while other things end first. Waits for nothing; `shutdown` does.
+    pub fn send_audit_now(&self) {
+        if let Some(a) = self.agent.get() {
+            a.audit.flush_bounded(&a.client, Duration::ZERO);
+        }
+    }
+
     /// Quitting: end a managed session as ended by the host user, let its thread report
     /// `session_state ended`, send the queued audit events, then stop. Waits at most `wait` in
     /// all, so events from the last seconds (a transfer just before quitting) aren't lost and a
