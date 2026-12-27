@@ -543,8 +543,26 @@ fn write_private_with(
 
 #[cfg(test)]
 pub(crate) fn temp_dir(tag: &str) -> PathBuf {
+    use std::sync::{Mutex, Once};
+    static DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    static REGISTERED: Once = Once::new();
+    extern "C" fn cleanup() {
+        if let Ok(mut dirs) = DIRS.lock() {
+            for d in dirs.drain(..) {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+    }
+    unsafe extern "C" {
+        fn atexit(cb: extern "C" fn()) -> std::ffi::c_int;
+    }
+    REGISTERED.call_once(|| {
+        // SAFETY: `cleanup` is a plain C-ABI function that only removes temp test dirs at exit.
+        unsafe { atexit(cleanup) };
+    });
     let d = std::env::temp_dir().join(format!("glide-cloud-{tag}-{}-{}", std::process::id(), super::backoff::random_unit().to_bits()));
     std::fs::create_dir_all(&d).unwrap();
+    DIRS.lock().unwrap_or_else(|e| e.into_inner()).push(d.clone());
     d
 }
 

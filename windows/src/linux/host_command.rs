@@ -450,7 +450,11 @@ const NETWORKS: &str = "10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fe
 
 /// What lets Glide through, for a terminal: the package's script, or what it does.
 pub fn allow_command(firewall: &str, port: u16) -> String {
-    if roots(ALLOW_SCRIPT) {
+    allow_command_with(firewall, port, roots(ALLOW_SCRIPT))
+}
+
+fn allow_command_with(firewall: &str, port: u16, has_script: bool) -> String {
+    if has_script {
         return format!("sudo {ALLOW_SCRIPT} {port}");
     }
     let each = if firewall == "ufw" {
@@ -767,8 +771,9 @@ mod tests {
         assert!(ufw_on("# x\nENABLED=yes\nLOGLEVEL=low\n"));
         assert!(!ufw_on("ENABLED=no\n") && !ufw_on("#ENABLED=yes\n") && !ufw_on(""));
         for (f, tool) in [("ufw", "ufw allow"), ("firewalld", "firewall-cmd")] {
-            let c = allow_command(f, 7500);
+            let c = allow_command_with(f, 7500, false);
             assert!(c.contains(tool) && c.contains("7500 ") && c.contains(NETWORKS) && !c.contains("0.0.0.0/0") && !c.contains(" /0"), "{c}");
+            assert_eq!(allow_command_with(f, 7500, true), format!("sudo {ALLOW_SCRIPT} 7500"));
         }
         // The script does what the command does, and polkit knows it by its path.
         let script = include_str!("../../../packaging/linux/allow-firewall");

@@ -906,7 +906,9 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             crate::bench::run(conn, secs, &mut dec, &mut sharp)
         };
         #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
-        let new = || crate::linux::decode::Decoder::new(crate::linux::decode::Kind::Processor);
+        let kind = crate::linux::decode::choose_here(&crate::linux::decode::Kind::ALL).kind;
+        #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
+        let new = || crate::linux::decode::Decoder::new(kind);
         #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
         let line = match (new(), new()) {
             (Ok(mut d), Ok(mut s)) => crate::bench::run(conn, secs, &mut d, &mut s),

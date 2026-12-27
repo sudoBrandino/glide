@@ -312,7 +312,11 @@ mod tests {
         let s = Shared { player: Player::new(JitterParams::default(), false), timing: Mutex::default() };
         let c = AudioConfig { codec: 1, sample_rate: 48_000, channels: 2, frame_samples: 480 };
         assert_eq!(s.player.on_config(&c), Some((48_000, 2)));
-        let now = now_us();
+        let mut now = now_us();
+        if now < 60_000 {
+            std::thread::sleep(std::time::Duration::from_micros(60_000 - now));
+            now = now_us();
+        }
         for i in 0..5 {
             // Recorded a while ago: time to play.
             s.player.on_frame(i, i as u64 * 10_000, &crate::audio::codec::encode_s16le(&[0.5; 960]), now - 50_000 + i as u64 * 10_000);
