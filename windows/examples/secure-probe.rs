@@ -1043,7 +1043,13 @@ mod probe {
             let _ = EnableWindow(window, true);
             say(format!("took the front: {took}, then in front: {}", if now.is_invalid() { "nobody" } else if now == window { "the window" } else { "another one" }));
             let start = Instant::now();
-            while GetForegroundWindow() != window && start.elapsed() < Duration::from_secs(5) {
+            // It takes the front first and gives the keys to its control right after that.
+            let thread = GetWindowThreadProcessId(window, None);
+            let back = || {
+                let mut i = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+                GetForegroundWindow() == window && GetGUIThreadInfo(thread, &mut i).is_ok() && !i.hwndFocus.is_invalid() && i.hwndFocus != window
+            };
+            while !back() && start.elapsed() < Duration::from_secs(5) {
                 std::thread::sleep(Duration::from_millis(10));
             }
             say(format!("after {} ms", start.elapsed().as_millis()));
