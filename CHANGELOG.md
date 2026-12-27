@@ -16,6 +16,16 @@ Write for testers and users: say what changed for them, not how.
 
 ## [Unreleased]
 
+## [1.0.0-rc.4] - 2026-12-27
+
+The fourth test version of 1.0.0, not for everyday use. It has everything listed under 1.0.0-rc.1 to rc.3, and this.
+
+### Fixed
+
+- Windows: after an installation or an update with `install.ps1`, Glide could run without a window that you could see, and opening it again didn't help. Now its window comes, whatever starts Glide.
+- Mac: when Glide quits while this Mac's screen is hidden, the other computer always hears that the hidden screen has ended.
+- Windows: `install.ps1` no longer asks whether to open Glide when its window is open already, and it says plainly when only old firewall rules are left to remove.
+
 ## [1.0.0-rc.3] - 2026-12-27
 
 The third test version of 1.0.0, not for everyday use. It has everything listed under 1.0.0-rc.1 and rc.2, and this.
