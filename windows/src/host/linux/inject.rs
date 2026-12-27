@@ -203,6 +203,9 @@ pub type Connect = Box<dyn Fn(&str) -> Result<Box<dyn Devices>, String> + Send>;
 pub struct Injector {
     held: Held,
     connect_to: Connect,
+    /// Whether the devices will type text, asked while they aren't there yet: the viewer hears it once, at
+    /// the start (`caps`), and on some desktops they come only with the first picture or somebody's permission.
+    will_type: fn() -> bool,
     devices: Option<Box<dyn Devices>>,
     last_try: Option<Instant>,
     last_error: Option<String>,
@@ -217,8 +220,8 @@ pub struct Injector {
 }
 
 impl Injector {
-    pub fn new(active: Arc<Activity>, out: &OutputInfo, connect_to: Connect, contacts: Pointing) -> Injector {
-        let mut i = Injector { connect_to, display: out.name.clone(), held: Held::default(), devices: None, last_try: None, last_error: None, active, pointers: Contacts::new(contacts), bound: BTreeMap::new(), touched: BTreeMap::new() };
+    pub fn new(active: Arc<Activity>, out: &OutputInfo, connect_to: Connect, will_type: fn() -> bool, contacts: Pointing) -> Injector {
+        let mut i = Injector { connect_to, will_type, display: out.name.clone(), held: Held::default(), devices: None, last_try: None, last_error: None, active, pointers: Contacts::new(contacts), bound: BTreeMap::new(), touched: BTreeMap::new() };
         i.connect();
         i
     }
@@ -418,7 +421,7 @@ impl InputSink for Injector {
     }
 
     fn caps(&self) -> u32 {
-        if self.devices.as_ref().is_some_and(|d| d.types_text()) { INPUT_CAPS_TEXT } else { 0 }
+        if self.devices.as_ref().map_or_else(self.will_type, |d| d.types_text()) { INPUT_CAPS_TEXT } else { 0 }
     }
 
     fn pointer_caps(&self) -> u32 {
@@ -1179,6 +1182,7 @@ mod tests {
         Injector {
             held: Held::default(),
             connect_to: Box::new(|_| Err(String::new())),
+            will_type: || false,
             devices: None,
             last_try: Some(Instant::now()),
             last_error: None,
@@ -1223,6 +1227,9 @@ mod tests {
         let mut i = without_desktop();
         i.pointers = Contacts::new(Pointing::gnome());
         assert!(i.pointer_caps() & INPUT_CAPS_TOUCH != 0, "needs no permission");
+        assert_eq!(i.caps(), 0);
+        i.will_type = || true;
+        assert_eq!(i.caps(), INPUT_CAPS_TEXT, "GNOME's devices come with the first picture");
         i.devices = Some(Box::new(Fake(tx.clone(), false)));
         assert_eq!(i.caps(), 0, "typed text only where the desktop's way of taking it is known");
         let c = |phase| InputEvent::Touch(vec![Contact { id: 3, phase, x: 0.5, y: 0.5, pressure: 0 }]);
