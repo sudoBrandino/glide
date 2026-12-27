@@ -696,7 +696,7 @@ impl Service {
     }
 
     /// The service stops: what has to be locked before that.
-    pub fn stopping(&self) -> Vec<Session> {
+    pub fn stopping(&mut self) -> Vec<Session> {
         self.again.stopping()
     }
 
@@ -733,6 +733,7 @@ impl Service {
                 News::Unlocked => format!("Session {session} was unlocked after a computer had sent input to its lock screen through Glide. It will be locked again when that computer has gone."),
                 News::OtherAccount => format!("Someone signed in to session {session} at a lock screen that a computer had sent input to through Glide. The session is being locked. Sign in again to use it."),
                 News::Locked => format!("Session {session} is locked again."),
+                News::LockedAtTheEnd => format!("Session {session} was locked because this service is stopping. A computer had unlocked it through Glide."),
                 News::Failed => format!("Session {session} couldn't be locked. Glide keeps trying."),
             });
         }
@@ -1751,6 +1752,28 @@ pub(crate) mod tests {
         s.lock_state(1, seen(true), gone + 4200);
         assert_eq!(result(look(&mut s, &locked(), gone + 4200)), Some(true));
         assert!(s.notes().is_empty() && has(&s.take_log(), "is locked again"));
+    }
+
+    #[test]
+    fn the_event_log_says_what_a_stopping_service_locked() {
+        let (mut s, t) = with(1);
+        let seen = |locked| Seen { at_the_screen: true, locked: Some(locked) };
+        look(&mut s, &field(), t);
+        s.helper_started(1, t);
+        saw(&mut s, LOCK, t);
+        look(&mut s, &field(), t);
+        s.lock_state(1, seen(true), t);
+        s.from_broker(ToService::Input { session: 1, watch: 6, prompt: 9, at: t, input: Input::KeyPress { usage: 0x28, modifiers: 0 } }, t);
+        s.lock_state(1, seen(false), t + 500);
+        // The viewer is still there, so nothing is due, but the service is told to stop.
+        assert_eq!((s.lock_now(t + 500), s.stopping()), (vec![], vec![1]));
+        s.lock_state(1, seen(true), t + 700);
+        assert!(s.stopping().is_empty());
+        let log = s.last_log();
+        let lines = |what: &str| log.iter().filter(|l| l.contains(what)).count();
+        assert_eq!((lines("Session 1 was unlocked"), lines("Session 1 was locked because this service is stopping"), lines("is locked again")), (1, 1, 0), "{log:?}");
+        // Nothing to lock again. The Enter went to a helper that hasn't said what became of it.
+        assert_eq!(s.notes(), [(1, LEFT_OVER)].into());
     }
 
     /// Whoever has taken over the broker can send it anything. That must not lock the person at the PC out.

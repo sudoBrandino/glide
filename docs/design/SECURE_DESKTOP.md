@@ -581,7 +581,7 @@ empty room. No setting. The privileged side does this, not the ordinary Glide:
   program on the PC can neither fake signs of life nor save them up.
 - **When the service stops**, it locks at once what a Mac had unlocked, also if that Mac is still connected: after a
   removal nobody would do it any more. It tries for up to 4 seconds, from the second try on also with disconnecting the
-  session. If the Mac had sent something off that Windows hasn't answered yet, it waits that long too. A stop doesn't
+  session. The event log says that it locked or disconnected it. If the Mac had sent something off that Windows hasn't answered yet, it waits that long too. A stop doesn't
   wait longer: a server that takes minutes to check a password can still unlock the PC after a removal.
 - The service starts `LockWorkStation` in that session with the user's own rights, so nothing of ours
   runs as SYSTEM on the normal desktop. Then it asks Windows whether the session is locked. A program

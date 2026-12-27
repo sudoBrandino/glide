@@ -55,6 +55,8 @@ struct Entry {
     sent: Option<Tick>,
     /// Unlocked after that: it has to be locked when the viewer goes.
     note: bool,
+    /// The service stops, and locks it for that reason alone: its viewer can still be there.
+    stops: bool,
     due: Option<Due>,
     /// The last unlock that locks the PC again at once, because the viewer had sent something off and was gone. Somebody at
     /// the PC did it, or Windows took very long over the viewer's password.
@@ -96,6 +98,8 @@ pub enum News {
     /// Another account's session, opened at a lock screen where a viewer had typed.
     OtherAccount,
     Locked,
+    /// Because the service stops.
+    LockedAtTheEnd,
     Failed,
 }
 
@@ -177,6 +181,10 @@ impl Again {
         let mut here = std::mem::take(self.sessions.entry(session).or_default());
         match seen.locked {
             Some(true) => {
+                let stops = std::mem::take(&mut here.stops);
+                if here.due.is_none() && stops {
+                    self.news.push((session, News::LockedAtTheEnd));
+                }
                 if here.due.take().is_some() {
                     self.news.push((session, News::Locked));
                     // Whoever signs in here now did it after that.
@@ -260,9 +268,14 @@ impl Again {
     }
 
     /// The service stops, and nobody may come after it: what a viewer has unlocked is locked now, also while that viewer
-    /// is still there.
-    pub fn stopping(&self) -> Vec<Session> {
-        self.sessions.iter().filter(|(_, e)| e.locked == Some(false) && (e.note || e.due.is_some())).map(|(s, _)| *s).collect()
+    /// is still there. The look that finds it locked says so in the event log.
+    pub fn stopping(&mut self) -> Vec<Session> {
+        let open = self.sessions.iter_mut().filter(|(_, e)| e.locked == Some(false) && (e.note || e.due.is_some()));
+        open.map(|(s, e)| {
+            e.stops = true;
+            *s
+        })
+        .collect()
     }
 
     /// Whether a viewer sent something off that Windows can still unlock a session on.
@@ -707,9 +720,33 @@ mod tests {
         pc.locked.insert(1, Some(false));
         pc.pass(1000);
         assert_eq!((pc.a.stopping(), pc.a.on_its_way(pc.now), pc.done.len()), (vec![1], false, 0));
+        // Nothing is said before it is locked, however often it was tried.
+        pc.pass(1000);
+        assert_eq!((pc.a.stopping(), pc.a.take_news()), (vec![1], vec![(1, News::Unlocked)]));
         // Once it is locked there is nothing to keep, and nothing to do.
         pc.locked.insert(1, Some(true));
-        pc.pass(250);
-        assert_eq!((pc.a.stopping(), pc.a.saved()), (vec![], BTreeMap::new()));
+        pc.pass(1000);
+        assert_eq!((pc.a.stopping(), pc.a.saved(), pc.a.take_news()), (vec![], BTreeMap::new(), vec![(1, News::LockedAtTheEnd)]));
+    }
+
+    #[test]
+    fn a_service_that_stops_says_once_what_it_locked() {
+        // The viewer has been gone for long, and the lock that is due then only works when the service stops: one line, not two.
+        let mut pc = Pc::unlocked_from_afar();
+        (pc.viewer, pc.obeys) = (false, false);
+        pc.pass(GONE + 1000);
+        assert_eq!(pc.a.stopping(), vec![1]);
+        pc.locked.insert(1, Some(true));
+        pc.pass(1000);
+        let news = pc.a.take_news();
+        assert_eq!(news.iter().filter(|(_, n)| matches!(n, News::Locked | News::LockedAtTheEnd)).collect::<Vec<_>>(), [&(1, News::Locked)], "{news:?}");
+        // Whoever unlocked it at the PC locks it again as well: that isn't the service's doing.
+        let mut pc = Pc::new();
+        pc.locked.insert(1, Some(false));
+        pc.pass(1000);
+        assert!(pc.a.stopping().is_empty());
+        pc.locked.insert(1, Some(true));
+        pc.pass(1000);
+        assert_eq!(pc.a.take_news(), vec![]);
     }
 }

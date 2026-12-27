@@ -247,7 +247,10 @@ pub fn run() -> Result<()> {
                         Event::Helper(_, Some(FromHelper::Left(why))) => still_there(why),
                         Event::Helper(m, Some(FromHelper::Clean { n, clean, seen })) if ending.as_ref().is_some_and(|e| e.n == m) => service.last_word(n, clean, seen),
                         Event::Helper(n, None) if ending.as_ref().is_some_and(|e| e.n == n) => ending = None,
-                        Event::Disconnected => disconnected = true,
+                        Event::Disconnected => {
+                            log(SERVICE, "A session that a computer had unlocked through Glide couldn't be locked, so it was disconnected before this service stopped. Whoever wants it back has to sign in.");
+                            disconnected = true;
+                        }
                         _ => {}
                     }
                 }

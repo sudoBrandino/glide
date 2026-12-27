@@ -22,7 +22,7 @@ $pipeC = '\\.\pipe\GlideSecureSetup'
 $begin = Get-Date
 $problems = [Collections.Generic.List[string]]::new()
 # So many checks run at least, also those that say SKIP. Whoever adds one counts it here. The first one is in both parts.
-$least = @{ 0 = 336; 1 = 257; 2 = 80 }[$Part]
+$least = @{ 0 = 338; 1 = 257; 2 = 82 }[$Part]
 $checks = [Collections.Generic.List[string]]::new()
 # The programs that the test has started.
 $probes = [Collections.Generic.List[object]]::new()
@@ -1325,8 +1325,10 @@ try {
     if (-not $v.Process.HasExited) { $v.Process.Kill() }
     $left = Get-Date
     Start-Sleep 3
-    Stop-Both
-    Start-Both
+    # As after a crash. One that is told to stop locks the PC at once, see below.
+    $before = Get-ServicePid GlideSecure
+    taskkill.exe /f /pid $before | Out-Null
+    Wait-Until { (Get-ServicePid GlideSecure) -notin 0, $before -and (Test-Up) }
     $good = Wait-For $isLocked 45
     $after = ((Get-Date) - $left).TotalSeconds
     Check 'half a minute after the viewer went, the PC locks again' ($good -and $after -gt 25) "$([int]$after) s"
@@ -1409,6 +1411,13 @@ try {
     Start-Sleep 3
     [IO.File]::WriteAllText("$work\pics\next\type", "$secret`n")
     Check 'and then the right password unlocks the PC' (Wait-For { ((Peek-Probe $v) -match ' screen ' | Select-Object -Last 1) -match 'screen Desktop Control None' }) ((Peek-Probe $v) -notmatch ' frame ')
+
+    # ---- a service that stops locks what a viewer has unlocked, also while that is still there ----
+
+    Stop-Both
+    Check 'a service that stops locks the PC at once' (Wait-For $isLocked 5)
+    Check 'and the event log says that it did' ((Get-Log) -match 'was locked because this service is stopping') (Get-Log)
+    Start-Both
 
     # ---- somebody at the PC types their own password when the viewer's connection ends ----
 
