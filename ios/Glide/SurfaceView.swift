@@ -10,6 +10,9 @@ final class SurfaceView: UIView {
     private let typing: TypingView
     private var link: CADisplayLink?
     private var hoverAt: CGPoint?
+    private var pencilAt: Pencil?
+    /// Somebody uses this one, and no other window.
+    var onTouch: () -> Void = {}
     private var escapeAt: TimeInterval = 0
     /// What the keyboard on the screen covers, from below.
     var covered: CGFloat = 0 { didSet { if covered != oldValue { setNeedsLayout() } } }
@@ -25,7 +28,11 @@ final class SurfaceView: UIView {
         model.onLayout = { [weak self] in self?.place() }
         model.controls.onStay = { [weak self] in self?.goBack() }
 
-        addGestureRecognizer(UIHoverGestureRecognizer(target: self, action: #selector(hovered)))
+        for (kind, action) in [(UITouch.TouchType.indirectPointer, #selector(hovered)), (.pencil, #selector(pencilHovered))] {
+            let hover = UIHoverGestureRecognizer(target: self, action: action)
+            hover.allowedTouchTypes = [NSNumber(value: kind.rawValue)]
+            addGestureRecognizer(hover)
+        }
         let kinds: [(UIScrollTypeMask, Selector)] = [(.continuous, #selector(scrolled)), (.discrete, #selector(wheeled))]
         for (mask, action) in kinds {
             let pan = UIPanGestureRecognizer(target: self, action: action)
@@ -106,9 +113,14 @@ final class SurfaceView: UIView {
 
     // MARK: Touches
 
+    private func id(_ t: UITouch) -> Int { ObjectIdentifier(t).hashValue }
+
+    /// The Pencil, where the other computer takes a pen. All else goes to `engine`.
+    private func isPen(_ t: UITouch, _ take: (Int, UITouch) -> Bool) -> Bool { t.type == .pencil && take(id(t), t) }
+
     private func engine(_ touches: Set<UITouch>) -> [TouchEngine.Touch] {
         touches.filter { $0.type != .indirectPointer }.map {
-            TouchEngine.Touch(id: ObjectIdentifier($0).hashValue, point: $0.preciseLocation(in: self), kind: $0.type == .pencil ? .pencil : .finger)
+            TouchEngine.Touch(id: id($0), point: $0.preciseLocation(in: self), kind: $0.type == .pencil ? .pencil : .finger)
         }
     }
 
@@ -121,36 +133,53 @@ final class SurfaceView: UIView {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         takeKeys()
+        onTouch()
         model.pictureTouched()
         // A finger on the screen takes the pointer back.
         if model.isCaptured, touches.contains(where: { $0.type == .direct }) { model.isCaptured = false }
         mouse(touches, event, up: false)
-        let t = engine(touches)
+        let t = engine(touches.filter { !isPen($0) { model.controls.penBegan($0, Pencil($1, in: self)) } })
         if !t.isEmpty { model.controls.began(t, touches.first!.timestamp) }
         wake()
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         mouse(touches, event, up: false)
-        let t = engine(touches)
+        let t = engine(touches.filter {
+            !isPen($0) { id, last in
+                // Every point of a line, not only one for each frame of this screen.
+                (event?.coalescedTouches(for: last) ?? [last]).reduce(false) { model.controls.penMoved(id, Pencil($1, in: self)) || $0 }
+            }
+        })
         if !t.isEmpty { model.controls.moved(t, touches.first!.timestamp) }
         wake()
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         mouse(touches, event, up: true)
-        let t = engine(touches)
+        let t = engine(touches.filter { !isPen($0) { model.controls.penEnded($0, Pencil($1, in: self)) } })
         if !t.isEmpty { model.controls.ended(t.map(\.id), touches.first!.timestamp) }
         wake()
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         mouse(touches, event, up: true)
-        if !engine(touches).isEmpty { model.controls.cancelled() }
+        if !engine(touches.filter { !isPen($0) { id, _ in model.controls.penCancelled(id) } }).isEmpty { model.controls.cancelled() }
     }
 
     /// iOS's own three-finger gestures (undo, copy) stay away.
     override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
+
+    @objc private func pencilHovered(_ g: UIHoverGestureRecognizer) {
+        guard g.state == .began || g.state == .changed else {
+            pencilAt = nil
+            return model.controls.penHoverEnded()
+        }
+        let p = Pencil(g, in: self)
+        guard !model.isCaptured, p != pencilAt else { return }
+        pencilAt = p
+        model.controls.penHovers(p)
+    }
 
     // MARK: Mouse and trackpad
 
@@ -225,6 +254,21 @@ final class SurfaceView: UIView {
 
     /// ⌘C and the like belong to the other computer: none of iOS's own commands is available here.
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool { false }
+}
+
+private extension Pencil {
+    @MainActor init(_ t: UITouch, in v: UIView) {
+        let a = t.azimuthUnitVector(in: v)
+        self.init(point: t.preciseLocation(in: v), force: t.force, maxForce: t.maximumPossibleForce, altitude: t.altitudeAngle, lean: CGPoint(x: a.dx, y: a.dy))
+        if #available(iOS 17.5, *) { roll = t.rollAngle }
+    }
+
+    /// Over the screen.
+    @MainActor init(_ g: UIHoverGestureRecognizer, in v: UIView) {
+        let a = g.azimuthUnitVector(in: v)
+        self.init(point: g.location(in: v), altitude: g.altitudeAngle, lean: CGPoint(x: a.dx, y: a.dy))
+        if #available(iOS 17.5, *) { roll = g.rollAngle }
+    }
 }
 
 extension SurfaceView: UIGestureRecognizerDelegate {

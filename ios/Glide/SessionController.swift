@@ -17,6 +17,9 @@ final class SessionController: UIViewController {
     private var refusal: DispatchWorkItem?
     private var question: (prompt: PowerPrompt, alert: UIAlertController)?
     private var asksLater: DispatchWorkItem?
+    private var padTimer: Timer?
+    /// The session that was used last: with several windows the game controllers play only there.
+    private static weak var front: SessionController?
 
     init(_ model: SessionModel) {
         self.model = model
@@ -56,6 +59,13 @@ final class SessionController: UIViewController {
             v.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             view.addSubview(v)
         }
+        surface.onTouch = { [weak self] in self?.comesToFront() }
+        // A controller's buttons are for the other computer, not for this screen.
+        if #available(iOS 18.0, *) {
+            let pads = GCEventInteraction()
+            pads.handledEventTypes = .gamepad
+            view.addInteraction(pads)
+        }
         addChild(top)
         top.view.backgroundColor = .clear
         top.didMove(toParent: self)
@@ -85,11 +95,20 @@ final class SessionController: UIViewController {
         super.viewDidAppear(animated)
         surface.takeKeys()
         monitorChanged()
+        comesToFront()
+        // Said again: a screen that hangs doesn't keep a car driving.
+        padTimer?.invalidate()
+        let t = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.lookAtPads() } }
+        RunLoop.main.add(t, forMode: .common)
+        padTimer = t
     }
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         surface.stopFrames()
+        padTimer?.invalidate()
+        padTimer = nil
+        Controllers.shared.play(false, in: model.link)
         Monitor.shared.release(model)
         releaseMouse()
     }
@@ -134,7 +153,11 @@ final class SessionController: UIViewController {
 
     private func isMine(_ n: Notification) -> Bool { (n.object as? UIScene) === view.window?.windowScene }
 
-    @objc private func resigns(_ n: Notification) { if isMine(n) { model.controls.releaseAll() } }
+    @objc private func resigns(_ n: Notification) {
+        guard isMine(n) else { return }
+        Controllers.shared.play(false, in: model.link)
+        model.controls.releaseAll()
+    }
 
     @objc private func leaves(_ n: Notification) {
         guard isMine(n) else { return }
@@ -158,6 +181,23 @@ final class SessionController: UIViewController {
     @objc private func activated(_ n: Notification) {
         guard isMine(n) else { return }
         surface.takeKeys()
+        comesToFront()
+    }
+
+    // MARK: Game controllers
+
+    private var isInFront: Bool { viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive }
+
+    private func comesToFront() {
+        Self.front = self
+        lookAtPads()
+    }
+
+    /// They play there while this session is in front and nothing of Glide's own is over it: a sheet or a question.
+    private func lookAtPads() {
+        if isInFront, Self.front?.isInFront != true { Self.front = self }
+        let on = isInFront && Self.front === self && presentedViewController == nil && top.presentedViewController == nil
+        Controllers.shared.play(on, in: model.link)
     }
 
     private func endBackground() {

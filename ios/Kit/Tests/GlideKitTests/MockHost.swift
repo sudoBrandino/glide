@@ -121,7 +121,7 @@ final class Client: @unchecked Sendable {
     let store: ComputerStore
     let target: ViewerTarget
     private let lock = NSLock()
-    private var last = LinkState(), all: [LinkState.Phase] = [], count = 0, said: [(text: String, seconds: TimeInterval)] = [], logged: [String] = [], arrow: [SessionLink.Cursor] = [], pause = 0.0, sounds: Set<String> = [], steps: [PictureRule.Step] = [], keys: Set<Data> = []
+    private var last = LinkState(), all: [LinkState.Phase] = [], count = 0, said: [(text: String, seconds: TimeInterval)] = [], logged: [String] = [], arrow: [SessionLink.Cursor] = [], pause = 0.0, sounds: Set<String> = [], steps: [PictureRule.Step] = [], keys: Set<Data> = [], shaken: [[UInt64]] = []
 
     var state: LinkState { lock.withLock { last } }
     var phases: [LinkState.Phase] { lock.withLock { all } }
@@ -134,6 +134,8 @@ final class Client: @unchecked Sendable {
     var notices: [String] { lock.withLock { said.map(\.text) } }
     /// For how long a notice stays.
     func seconds(_ notice: String) -> TimeInterval? { lock.withLock { said.last { $0.text == notice }?.seconds } }
+    /// The motors of game controllers: which one, strong, weak.
+    var rumbles: [[UInt64]] { lock.withLock { shaken } }
     var log: [String] { lock.withLock { logged } }
     var cursors: [SessionLink.Cursor] { lock.withLock { arrow } }
 
@@ -169,6 +171,7 @@ final class Client: @unchecked Sendable {
         link.log = { [weak self] l in self?.lock.withLock { self?.logged.append(l) } }
         link.onPicture = { [weak self] s, k in self?.lock.withLock { self?.steps.append(s); self?.keys.insert(k) } }
         link.onCursor = { [weak self] c in self?.lock.withLock { self?.arrow.append(c) } }
+        link.onPadRumble = { [weak self] id, strong, weak in self?.lock.withLock { self?.shaken.append([id, UInt64(strong), UInt64(weak)]) } }
         link.start()
     }
 

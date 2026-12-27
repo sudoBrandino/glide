@@ -87,6 +87,7 @@ final class SessionModel: ObservableObject {
             }
         }
         link.onHostPointer = { [weak self] p in DispatchQueue.main.async { self?.controls.hostPointer(p) } }
+        Controllers.shared.join(link)
         controls.send = { [weak link] in link?.send($0) }
         controls.onLayout = { [weak self] in self?.laidOut() }
         controls.onLatch = { [weak self] in if let self { self.latch = self.controls.latch } }
@@ -103,11 +104,13 @@ final class SessionModel: ObservableObject {
     /// A window that iOS closes takes its session with it.
     deinit {
         let id = id
+        Controllers.shared.leave(link)
         DispatchQueue.main.async { Self.release(id) }
     }
 
     private func release() {
         isOver = true
+        Controllers.shared.leave(link)
         Self.release(id)
     }
     private static func release(_ id: UUID) {
@@ -126,6 +129,7 @@ final class SessionModel: ObservableObject {
         state = s
         controls.host = s.host
         controls.takesText = s.caps.contains(.text)
+        controls.hostTakesPen = s.takesPen
         if let v = s.video, v != was.video { controls.setContent(CGSize(width: Int(v.width), height: Int(v.height))) }
         if s.overlay.card.isVisible, still == nil, s.hasStreamed { takeStill() } else if !s.overlay.card.isVisible, still != nil { still = nil }
         AppModel.shared.streams(id, s.phase == .streaming)

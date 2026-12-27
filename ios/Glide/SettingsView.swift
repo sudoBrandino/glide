@@ -6,6 +6,7 @@ struct SettingsView: View {
     @AppStorage(Preferences.nameKey) private var name = ""
     @AppStorage(Preferences.swapKey) private var swap = true
     @AppStorage(Preferences.keepKey) private var keeps = true
+    @AppStorage(Preferences.controllersKey) private var controllers = true
     @State private var showsGestures = false
     @State private var key = ""
     private var device: String { AppModel.shared.words.device }
@@ -25,6 +26,9 @@ struct SettingsView: View {
                     Toggle("Swap ⌘ and ⌃ for PCs", isOn: $swap)
                 } footer: { Text("For a hardware keyboard: ⌘C then copies on a PC, too.") }
                 Section {
+                    Toggle("Use game controllers on the other computer", isOn: $controllers).accessibilityIdentifier("game-controllers")
+                } footer: { Text("A controller that is connected to this \(device) works there while you see that computer.") }
+                Section {
                     Button { showsGestures = true } label: { row("Gestures") }
                     Link(destination: URL(string: "https://github.com/sudoBrandino/glide/blob/main/docs/PRIVACY.md")!) { row("Privacy") }
                     Link(destination: URL(string: "https://github.com/sudoBrandino/glide")!) { row("Source code") }
@@ -42,6 +46,8 @@ struct SettingsView: View {
         .sheet(isPresented: $showsGestures) { GestureSheet(mode: Preferences.touchMode) }
         // Off deletes the pictures at once.
         .onChange(of: keeps) { _, _ in AppModel.shared.reload() }
+        // Also in a session that another window shows.
+        .onChange(of: controllers) { _, on in Controllers.shared.turn(on) }
         .onAppear { key = (try? Identity.load()).map { GlideHandshake.fingerprint($0.publicKey.rawRepresentation) } ?? "–" }
     }
 

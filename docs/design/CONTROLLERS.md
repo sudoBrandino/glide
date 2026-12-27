@@ -70,6 +70,7 @@ there they are offered only if the computer has a single display.
 | Windows | XInput; PlayStation ones by their raw reports | `WM_POINTER` messages |
 | Linux | `/dev/input/event*`, which the desktop opens to the person at the screen | `wl_touch`, `zwp_tablet_v2` |
 | Mac | GameController | tablet data of mouse events; a Mac has no touchscreen |
+| iPhone and iPad | GameController | the Apple Pencil as a pen; fingers are gestures ([IOS.md](IOS.md#touch)) |
 
 - **When states are sent:** only while the session's window has the keyboard and nothing of Glide's own, such as a
   menu, has taken it. So you can play on your own computer beside a session. Handing the keyboard back with the

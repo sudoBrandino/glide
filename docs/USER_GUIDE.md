@@ -156,7 +156,8 @@ From Glide 1.0 on, on both computers. What you connect to the computer in front 
 - Connect one before or during a session. Xbox, PlayStation and most others work, up to four at once, with rumble.
   Games on the other computer see Xbox controllers.
 - They work there while the session's window has the keyboard. In another window, with the keyboard handed back, or
-  while your computer is locked, the controller stays with your computer.
+  while your computer is locked, the controller stays with your computer. On an iPhone or iPad they work while you see
+  the session.
 - If a controller can't work there, Glide says why when you press a button.
 - To keep controllers on your own computer, turn off **Use game controllers on the other computer** in
   Glide's settings.
@@ -169,6 +170,8 @@ From Glide 1.0 on, on both computers. What you connect to the computer in front 
 - Where touch isn't possible, fingers work as a mouse: tap to click, hold still for a right click, move to
   drag, two fingers to scroll.
 - A Mac takes the pen of a graphics tablet connected to it or to the computer you sit at.
+- **On an iPad,** the Apple Pencil is a pen on the other computer, with pressure and tilt, and hovering if yours can.
+  Where that computer takes no pen, it works as a mouse. Fingers keep the gestures of the app.
 
 If you may only watch a computer, none of this is sent.
 

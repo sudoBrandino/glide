@@ -3891,7 +3891,7 @@ class Session:
                 if self.args.file_evil:
                     threading.Thread(target=self.file_evil, daemon=True).start()
             if caps & CAP_INPUT_EXT:
-                pointers = gpads.INPUT_CAPS_TOUCH | gpads.INPUT_CAPS_PEN if caps & gpads.CAP_POINTER_INPUT else 0
+                pointers = 0 if self.args.no_pen or not caps & gpads.CAP_POINTER_INPUT else gpads.INPUT_CAPS_TOUCH | gpads.INPUT_CAPS_PEN
                 self.send_msg(input_caps(INPUT_CAPS_SCROLL | INPUT_CAPS_RELATIVE | INPUT_CAPS_LOCKS | INPUT_CAPS_CONSUMER | (0 if self.args.no_text else INPUT_CAPS_TEXT) | pointers))
                 log(f"{self.addr}: input extensions negotiated (sent InputCaps)")
             if caps & glide_power.CAP_POWER and (self.args.card or self.args.power or self.args.privacy):
@@ -3899,7 +3899,7 @@ class Session:
                 self.send_msg(glide_power.power_caps(self.args.power, self.args.power_flags, self.args.privacy, cards))
                 log(f"{self.addr}: network cards sent (PowerCaps)")
             if caps & gpads.CAP_GAMEPADS:
-                self.send_msg(gpads.pad_caps(gpads.PADS_OK, 4, gpads.PAD_RUMBLE))
+                self.send_msg(gpads.pad_caps(self.args.pad_status, *((0, 0) if self.args.pad_status else (4, gpads.PAD_RUMBLE))))
                 log(f"{self.addr}: game controllers negotiated (sent PadCaps)")
             # DisplayInfo (§3.3): pretend the Mac runs 1920x1080 Retina under "automatic".
             self.display_pref = 0
@@ -5101,6 +5101,8 @@ def main():
     ap.add_argument("--pair-confirm", choices=["yes", "no", "ask"], default="ask",
                     help="the (mock) Mac user's answer to a pairing code; ask = type the code on this terminal (yes if not a tty)")
     ap.add_argument("--no-text", action="store_true", help="don't offer typed text (InputCaps bit 4), like a host before 0.10")
+    ap.add_argument("--no-pen", action="store_true", help="take no touch and no pen (InputCaps bits 5 and 6)")
+    ap.add_argument("--pad-status", type=int, default=0, metavar="N", help="PadCaps status (§11.2): 0 takes controllers, 3 is set not to")
     ap.add_argument("--v1-host", action="store_true", help="behave like an old v1 host (read 54 bytes, close)")
     ap.add_argument("--clip-text", help="clipboard text to push to the client ~2 s after connect")
     ap.add_argument("--clip-png", help="PNG file to push to the client ~2 s after connect")
