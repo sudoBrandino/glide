@@ -10,6 +10,7 @@ use windows::Win32::System::Services::*;
 use windows::Win32::UI::WindowsAndMessaging::WTS_SESSION_LOCK;
 
 use crate::secure::broker::Session;
+use crate::secure::rights::{self, Rights};
 use crate::secure::watch::Notice;
 
 /// What Windows told the service since the last look.
@@ -164,8 +165,59 @@ pub fn start_again() -> Result<()> {
         let s = open(&m, name, SERVICE_CHANGE_CONFIG | SERVICE_START)?;
         // SAFETY: a valid handle; the structure and what it points to outlive the call.
         unsafe { ChangeServiceConfig2W(s.0, SERVICE_CONFIG_FAILURE_ACTIONS, Some((&raw const how).cast())) }.map_err(|e| format!("{name}: {e}"))?;
+        // Not only after a crash.
+        let errors = SERVICE_FAILURE_ACTIONS_FLAG { fFailureActionsOnNonCrashFailures: true.into() };
+        // SAFETY: the same.
+        unsafe { ChangeServiceConfig2W(s.0, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, Some((&raw const errors).cast())) }.map_err(|e| format!("{name}: {e}"))?;
     }
     Ok(())
+}
+
+/// Gives both services the limits back that they have from the installer, if they lost them (`secure::rights`). Whether this
+/// one had: Windows gives a process its rights when it starts, so it has to start again.
+pub fn limit() -> Result<bool> {
+    let m = manager()?;
+    let mut lost = false;
+    for (name, want) in [(MAIN, rights::service()), (BROKER, rights::broker())] {
+        let s = open(&m, name, SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG)?;
+        let why = |e| format!("{name}: {e}");
+        if limits(&s).map_err(why)?.same(&want) {
+            continue;
+        }
+        let sid = SERVICE_SID_INFO { dwServiceSidType: want.sid };
+        let mut list = want.list();
+        let privileges = SERVICE_REQUIRED_PRIVILEGES_INFOW { pmszRequiredPrivileges: PWSTR(list.as_mut_ptr()) };
+        // SAFETY: a valid handle; the structures and the list outlive the calls.
+        unsafe {
+            ChangeServiceConfig2W(s.0, SERVICE_CONFIG_SERVICE_SID_INFO, Some((&raw const sid).cast())).map_err(why)?;
+            ChangeServiceConfig2W(s.0, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, Some((&raw const privileges).cast())).map_err(why)?;
+        }
+        lost |= name == MAIN;
+    }
+    Ok(lost)
+}
+
+fn limits(s: &Open) -> windows::core::Result<Rights> {
+    // Windows' own limit for the answer. u64 for the alignment.
+    let ask = |what| {
+        let (mut buf, mut len) = (vec![0u64; 1024], 0);
+        // SAFETY: the bytes of the buffer, which has no other user meanwhile.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), 8192) };
+        // SAFETY: a valid handle, and a buffer that knows its size.
+        unsafe { QueryServiceConfig2W(s.0, what, Some(bytes), &mut len) }.map(|_| buf)
+    };
+    let (sid, privileges) = (ask(SERVICE_CONFIG_SERVICE_SID_INFO)?, ask(SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO)?);
+    let mut names = vec![];
+    // SAFETY: each buffer begins with its structure. The list is in the same buffer, or null; each name in it ends with 0,
+    // and the list with an empty one.
+    unsafe {
+        let mut at = (*privileges.as_ptr().cast::<SERVICE_REQUIRED_PRIVILEGES_INFOW>()).pmszRequiredPrivileges;
+        while !at.is_null() && *at.0 != 0 {
+            names.push(String::from_utf16_lossy(at.as_wide()));
+            at = PWSTR(at.0.add(at.as_wide().len() + 1));
+        }
+        Ok(Rights { sid: (*sid.as_ptr().cast::<SERVICE_SID_INFO>()).dwServiceSidType, privileges: names })
+    }
 }
 
 /// Both services, the one that the broker needs first.

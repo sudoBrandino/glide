@@ -22,7 +22,7 @@ $pipeC = '\\.\pipe\GlideSecureSetup'
 $begin = Get-Date
 $problems = [Collections.Generic.List[string]]::new()
 # So many checks run at least, also those that say SKIP. Whoever adds one counts it here. The first one is in both parts.
-$least = @{ 0 = 343; 1 = 262; 2 = 82 }[$Part]
+$least = @{ 0 = 348; 1 = 267; 2 = 82 }[$Part]
 $checks = [Collections.Generic.List[string]]::new()
 # The programs that the test has started.
 $probes = [Collections.Generic.List[object]]::new()
@@ -110,7 +110,8 @@ function Start-Session([string]$Name = 'glidetest') {
     Set-ItemProperty 'HKCU:\Software\Microsoft\Terminal Server Client' AuthenticationLevelOverride 0 -Type DWord
     cmdkey.exe /generic:TERMSRV/127.0.0.2 /user:"$env:COMPUTERNAME\$Name" /pass:$secret | Out-Null
     Start-Process mstsc.exe -ArgumentList '/v:127.0.0.2', '/w:800', '/h:600'
-    if (-not (Wait-For { (Get-UserSessions $Name).Count -gt $had } 90)) { query.exe session; throw "no session for $Name" }
+    # The first time Windows also makes the user's folders. On a busy PC that alone took more than 90 seconds.
+    if (-not (Wait-For { (Get-UserSessions $Name).Count -gt $had } 180)) { query.exe session; throw "no session for $Name" }
     cmdkey.exe /delete:TERMSRV/127.0.0.2 | Out-Null
 }
 function Get-UserSessions([string]$Name = 'glidetest') { , @([regex]::Matches((query.exe session) -join "`n", "$Name\s+(\d+)\s+Active") | ForEach-Object { [int]$_.Groups[1].Value }) }
@@ -465,7 +466,8 @@ try {
     Start-Sleep 1
     Check 'nor while the prompt is there' ((Get-Process consent -ErrorAction SilentlyContinue) -and (Peek-Probe $v)[-1] -match 'screen Other None None') (Peek-Probe $v)
     Resume-It $h
-    Check 'it goes on, and names the prompt' (Wait-For { (Peek-Probe $v)[-1] -match 'screen Prompt' }) (Peek-Probe $v)
+    # Not the last line: on the normal desktop the prompt is part of the desktop a moment later.
+    Check 'it goes on, and names the prompt' (Wait-For { (Peek-Probe $v) -match 'screen Prompt' }) (Peek-Probe $v)
     taskkill.exe /f /im consent.exe | Out-Null
     Check 'and the desktop after it' (Wait-For { (Peek-Probe $v)[-1] -match 'screen Desktop' }) (Peek-Probe $v)
     $v.Process.Kill(); if (-not $asker.HasExited) { $asker.Kill() }
@@ -597,6 +599,31 @@ try {
     $s.Process.Kill()
     Check 'pipe C was taken for a moment: the service gets it then' (Wait-For { (Probe admin 'open', $pipeC)[0] -eq 'client: allowed' } 8) (Probe admin 'open', $pipeC)
     Check 'and the log says nothing of it' (@((Get-Log) -match 'No computer can be allowed').Count -eq $said) (Get-Log)
+    Start-Both
+
+    # ---- what limits the services' rights is gone, as after an update that failed and was undone ----
+
+    $pair = 'GlideSecure', 'GlideSecureBroker'
+    $limits = { ($pair | ForEach-Object { "$_ $((sc.exe qsidtype $_) -match 'SERVICE_SID_TYPE:' -replace '.*:\s*') $(((sc.exe qprivs $_) -match 'Se\w+Privilege' -replace '.*:\s*' | ForEach-Object Trim) -join '+') $((sc.exe qfailureflag $_) -match 'FAILURE_ACTIONS_ON' -replace '.*:\s*')" }) -join '; ' }
+    $want = & $limits
+    Stop-Both
+    foreach ($s in $pair) {
+        sc.exe sidtype $s none | Out-Null
+        sc.exe failureflag $s 0 | Out-Null
+        # Not in the registry: Windows wouldn't start it any more.
+        sc.exe privs $s '' | Out-Null
+    }
+    $lost = & $limits
+    Check 'the limits of the rights are gone' ($lost -match 'GlideSecure NONE  FALSE; GlideSecureBroker NONE  FALSE') $lost
+    # The first process of each ends again, so this can fail.
+    Start-Service GlideSecureBroker -ErrorAction SilentlyContinue
+    Check 'the service sets them again, and both work' (Wait-For { (& $limits) -eq $want -and (Test-Up) }) (& $limits)
+    $now = $pair | ForEach-Object { Get-ServicePid $_ }
+    Start-Sleep 4
+    Check 'the processes that have them stay' (-not (Compare-Object $now ($pair | ForEach-Object { Get-ServicePid $_ })) -and (Test-Up)) $now
+    $r = Probe admin 'token', (Get-ServicePid GlideSecureBroker)
+    Check 'and the broker has no others' ($r[1] -eq 'privileges SeChangeNotifyPrivilege' -and $r[2] -match '^restricting SIDs [1-9]') $r
+    Check 'and the log says why they started again' ((Get-Log) -match 'GlideSecure: Stopped: Windows had lost what limits its rights') (Get-Log)
     Start-Both
     Stop-Both
     $s = Start-Probe user 'serve', $pipeC, '200'

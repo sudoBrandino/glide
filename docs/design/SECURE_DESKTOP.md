@@ -615,6 +615,12 @@ SYSTEM service it is too much. Someone who downloads the MSI themselves can chec
   keeps the services enabled if they were, and starts them. How a service starts can't depend on a property there, so two
   components hold the same program, and which one is installed depends on how the services started before.
 - An update doesn't wait until the services run: a damaged list, for example, must not keep Glide from being updated.
+- **An update that fails halfway** brings the old version back, with its services as they were. For that, the old version is
+  removed inside the new one's transaction (`afterInstallInitialize`). Removed any earlier, it would stay gone. Windows Installer
+  doesn't bring back everything: the services' own names in their processes, the short list of privileges and the restart
+  after an error are lost. The service would then have every privilege of SYSTEM, and the broker could write wherever its
+  account may. So the service checks these limits at each start, sets them again and starts again itself. The broker doesn't
+  open anything before it is limited (`secure::rights`).
 - **Updates** come only with a new MSI. The services never download or replace anything. The MSI
   already refuses to go back to an older version.
 - **Two versions.** Glide in the user's own folder can update itself, the services only come with the MSI. So one can be
@@ -975,7 +981,8 @@ Each belongs to the stage that builds what it tests; nothing goes to the next st
   right account is allowed.
 - **The installer:** as a standard user, only removal and upgrade are allowed. An upgrade keeps key and
   list, a removal deletes them, and neither is in a verbose log. An empty folder property removes
-  nothing. Another folder for Glide.
+  nothing. Another folder for Glide. An update that fails halfway leaves everything as it was, the limits of both
+  services too.
 - **Between processes:** a fake process ID on the pipe, a client that hides its token, a pipe with the
   same name created earlier, and writing to the shared memory from the broker's account. Owner and access
   of pipe B, of the key and of the list, also when a standard user started set-up.

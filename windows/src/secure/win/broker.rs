@@ -184,7 +184,31 @@ impl Door {
     }
 }
 
+/// So long the service has to limit this one's rights again, before Windows starts it again.
+const LIMITED: Duration = Duration::from_secs(2);
+
+/// Whether this process can write only where the broker may. The installer sets that, and the service again if it was lost.
+fn is_restricted() -> Result<bool> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Security::{GetTokenInformation, TokenRestrictedSids, TOKEN_GROUPS, TOKEN_QUERY};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let (mut token, mut len) = (HANDLE::default(), 0);
+    // u64 for the alignment.
+    let mut buf = vec![0u64; 1024];
+    // SAFETY: this process, valid out pointers, and the buffer has the size that is passed. Afterwards it begins with the structure.
+    unsafe {
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).map_err(|e| format!("own token: {e}"))?;
+        let token = super::io::Handle(token);
+        GetTokenInformation(token.0, TokenRestrictedSids, Some(buf.as_mut_ptr().cast()), 8192, &mut len).map_err(|e| format!("own token: {e}"))?;
+        Ok((*buf.as_ptr().cast::<TOKEN_GROUPS>()).GroupCount > 0)
+    }
+}
+
 pub fn run() -> Result<()> {
+    if !is_restricted()? {
+        // Nothing is open yet, and nothing is while it waits.
+        return if scm::wait(Some(Instant::now() + LIMITED), || false).stop { Ok(()) } else { Err("it has more rights than it should. It starts again without them".into()) };
+    }
     let folder = files::folder()?;
     // First of all, before other programs can take the names. Nobody gets in yet.
     let mut places = Place::all()?;

@@ -166,6 +166,12 @@ pub fn run() -> Result<()> {
     if let Err(e) = scm::start_again() {
         log(SERVICE, &format!("Windows won't start Glide's services again if they crash: {e}"));
     }
+    match scm::limit() {
+        Ok(false) => {}
+        // Not again and again: next time Windows has them.
+        Ok(true) => return Err("Windows had lost what limits its rights, for example after an update that failed. It starts again with them".into()),
+        Err(e) => log(SERVICE, &format!("Whether the rights of Glide's services are limited couldn't be checked: {e}")),
+    }
     let folder = files::folder()?;
     let list = prepare(&folder)?;
     let kept = wts::kept_notes().unwrap_or_else(|e| {
