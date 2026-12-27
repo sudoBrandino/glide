@@ -539,6 +539,10 @@ and asks first when you run it over SSH or from another computer. If Glide is al
 that was for 0.9: select it, click **−**, then **+**, and choose Glide in Applications ([more](#23-grant-screen-recording-and-accessibility)). **Replacing the app by hand? Open Glide once before
 you restart:** macOS doesn't start the new app at login until it has run once.
 
+**With the `.dmg` on a Mac.** Open it and double-click Glide there: if Glide is running, the new one offers to take its
+place, with **Install** and its version. If you would rather drag it to Applications, quit Glide first (menu bar → **Quit
+Glide**). Otherwise macOS refuses, because the item "Glide" is in use.
+
 **With the installer.** Run the installer again (`install.sh` or `install.ps1`, see [Quick install](#quick-install)), or
 `brew upgrade glide-host && glide-setup`. An update restarts Glide, which ends any session it
 runs: a computer controlling this one, or this one controlling another. If a session is live,

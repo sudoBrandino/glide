@@ -37,6 +37,8 @@ there.
 - **If Glide is already switched on in one of those two lists,** that was for 0.9 and doesn't count any more, and switching
   it off and on doesn't help. Select **Glide** there, click **−**, then **+**, and choose Glide in Applications. The steps that
   Glide shows beside System Settings say so, too.
+- **Mac, with the `.dmg` while Glide runs:** double-click Glide in the window that opens, and choose **Install 1.0.0**. If you
+  would rather drag it to Applications, quit Glide first: macOS doesn't replace an app that is in use.
 - **Mac, replacing the app by hand: open Glide once before you restart.** macOS doesn't start the new app at login until it
   has run once.
 - **Linux:** a Glide that is running goes on with the old version until you sign out and in again. After this update it
@@ -280,6 +282,8 @@ there.
 
 **Windows app**
 
+- After an installation or an update with `install.ps1`, Glide could run without a window that you could see, and opening it
+  again didn't help. Now its window comes, whatever starts Glide.
 - Computers that you add, rename, star or delete while a window to another computer is open stay that way. That window could
   write its older list back, and a new computer was gone. One that you unpair meanwhile stays unpaired.
 - The buttons in **Settings → This computer** that copy this PC's address and key copy them. They ended Glide.
