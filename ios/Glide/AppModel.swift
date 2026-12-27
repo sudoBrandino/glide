@@ -130,9 +130,9 @@ final class AppModel: ObservableObject {
 /// What the user chose, and what the app remembers for them.
 enum Preferences {
     private static var d: UserDefaults { .standard }
-    static let nameKey = "deviceName", swapKey = "swapCommandAndControl", keepKey = "keepLastPicture"
+    static let nameKey = "deviceName", swapKey = "swapCommandAndControl", keepKey = "keepLastPicture", controllersKey = "gameControllers"
 
-    static func register() { d.register(defaults: [swapKey: true, keepKey: true]) }
+    static func register() { d.register(defaults: [swapKey: true, keepKey: true, controllersKey: true]) }
 
     @MainActor static var deviceName: String {
         let n = (d.string(forKey: nameKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -147,6 +147,8 @@ enum Preferences {
     }
     static var swap: Bool { d.bool(forKey: swapKey) }
     static var keepsPicture: Bool { d.bool(forKey: keepKey) }
+    /// This device's game controllers work on the computers it controls.
+    static var controllers: Bool { d.bool(forKey: controllersKey) }
     static var muted: Bool {
         get { d.bool(forKey: "muted") }
         set { d.set(newValue, forKey: "muted") }

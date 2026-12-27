@@ -15,6 +15,10 @@ public enum LinkInput: Equatable, Sendable {
     case capsLock(Bool)
     /// Characters, for a host that takes them.
     case text(String)
+    /// The Pencil as a pen, for a host that takes one (`InputCaps.pen`).
+    case pen(PenState)
+    /// It is away from the screen.
+    case penLeft
     case releaseAll
 }
 
@@ -28,6 +32,14 @@ public final class SessionControls {
     public var host = HostType.unknown
     /// The host takes characters (`InputCaps.text`), not only keys of a US keyboard.
     public var takesText = false
+    /// The host takes a pen now, with pressure and tilt (`LinkState.takesPen`).
+    public var hostTakesPen = false
+    /// The Pencil is a pen there. Otherwise it is a mouse, and on a trackpad a finger.
+    public var takesPen: Bool { hostTakesPen && !isRemote }
+    /// The touch of the Pencil that is a pen there. It stays one until it is lifted.
+    private var penTouch: Int?
+    /// The host was told that the pen is there.
+    private var penIsNear = false
     public var remap = true
     /// Whether the picture is on another screen: then this one is only a trackpad, without zoom.
     public var isRemote = false { didSet { if isRemote != oldValue { modeChanged() } } }
@@ -90,6 +102,7 @@ public final class SessionControls {
         rolling = nil
         perform(touch.cancel())
         stay()
+        penLeft()
         touch.mode = isRemote ? .trackpad : chosen
         touch.zoomed = !isRemote && viewport.overflows
         pointerIsUnderFinger = mode == .direct
@@ -135,6 +148,7 @@ public final class SessionControls {
     // MARK: Touches
 
     public func began(_ t: [TouchEngine.Touch], _ now: TimeInterval) {
+        guard penTouch == nil else { return }  // the hand that holds it
         // On a trackpad the Pencil is a finger: there is nothing under it to draw on.
         perform(touch.began(isRemote ? t.map { .init(id: $0.id, point: $0.point) } : t, now))
         aim(now)
@@ -284,7 +298,73 @@ public final class SessionControls {
         onLayout()
     }
 
-    // MARK: A mouse or trackpad on the iPad, and a hovering Pencil
+    // MARK: The Pencil as a pen (§3.10)
+
+    /// It touches the screen. false: it is a mouse or a finger here, for `began`.
+    public func penBegan(_ id: Int, _ p: Pencil) -> Bool {
+        guard takesPen else {
+            penLeft()
+            return false
+        }
+        guard penTouch == nil else { return true }
+        // The hand that holds it may have been there first.
+        cancelled()
+        penTouch = id
+        pen(p, touches: true)
+        return true
+    }
+
+    /// false: that touch isn't a pen's.
+    public func penMoved(_ id: Int, _ p: Pencil) -> Bool {
+        guard id == penTouch else { return false }
+        pen(p, touches: true)
+        return true
+    }
+
+    public func penEnded(_ id: Int, _ p: Pencil) -> Bool {
+        guard id == penTouch else { return false }
+        pen(p, touches: false)
+        // Whether it is still over the screen, only some of them can tell: `penHovers` then follows.
+        penLeft()
+        keyUsed()
+        return true
+    }
+
+    /// The system took the touch.
+    public func penCancelled(_ id: Int) -> Bool {
+        guard id == penTouch else { return false }
+        penLeft()
+        return true
+    }
+
+    /// It is over the screen without touching it.
+    public func penHovers(_ p: Pencil) {
+        guard penTouch == nil else { return }
+        if takesPen { return pen(p, touches: false) }
+        penLeft()
+        hover(p.point)
+    }
+
+    /// It went away from over the screen.
+    public func penHoverEnded() { if penTouch == nil { penLeft() } }
+
+    private func penLeft() {
+        penTouch = nil
+        guard penIsNear else { return }
+        penIsNear = false
+        send(.penLeft)
+    }
+
+    private func pen(_ p: Pencil, touches: Bool) {
+        let n = viewport.normalized(p.point)
+        penIsNear = true
+        (pointerIsUnderFinger, hasPointed) = (touches, true)
+        pointer.set(n)
+        send(.pen(p.state(at: n, touches: touches)))
+        onLayout()
+    }
+
+    // MARK: A mouse or trackpad on the iPad, and a hovering Pencil where it is no pen
 
     public func hover(_ p: CGPoint) {
         pointerIsUnderFinger = false

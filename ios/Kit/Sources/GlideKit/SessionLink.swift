@@ -73,6 +73,12 @@ public struct LinkState: Equatable, Sendable {
     /// The other computer is locked and takes the password from here.
     public var unlocksHere = false
     public var caps: InputCaps = []
+    /// The Pencil can be a pen there, with pressure and tilt.
+    public var takesPen: Bool { phase == .streaming && inputReaches && caps.contains(.pen) }
+    /// The other computer's `PadCaps`: whether it takes game controllers. nil when it hasn't said.
+    public var padCaps: PadMessage?
+    /// What is pressed on a game controller goes there now.
+    public var padsActive = false
     /// Paste and Copy: the host takes the clipboard only when asked (`ClipboardSwitch`).
     public var clipboard = false
     public var soundOffered = false
@@ -182,6 +188,8 @@ public final class SessionLink: @unchecked Sendable {
     /// What to do with the picture that is shown now, or was taken before (`PictureRule`), and the key of the computer
     /// that it is from.
     public var onPicture: @Sendable (PictureRule.Step, _ hostKey: Data) -> Void = { _, _ in }
+    /// The strong and the weak motor of a game controller, until the next call.
+    public var onPadRumble: @Sendable (ViewerPads.ID, _ strong: UInt16, _ weak: UInt16) -> Void = { _, _, _ in }
     public var log: @Sendable (String) -> Void = { _ in }
     /// A decoder for a new connection. It calls `failed` when it needs a whole new picture.
     public var makeVideo: @Sendable (_ failed: @escaping @Sendable (String) -> Void) -> LinkVideo? = { _ in nil }
@@ -238,6 +246,12 @@ public final class SessionLink: @unchecked Sendable {
     private var typing = ClipboardTyping()
     private var input = ViewerInput()
     private var scroll = ScrollAccumulator()
+    private var pen = ViewerPen()
+    private var penTimer: DispatchSourceTimer?
+    private var pads = ViewerPads(on: true)
+    private var padTimer: DispatchSourceTimer?
+    /// What the app said last (`setPadsActive`).
+    private var padsWanted = false
     private var size: PictureSize
     private var sentSize: (w: Int, h: Int)?
     private var cursors: [UInt32: Cursor] = [:]
@@ -365,6 +379,8 @@ public final class SessionLink: @unchecked Sendable {
         queue.async { [self] in
             guard !self.over, self.visible else { return }
             self.visible = false
+            self.padsWanted = false
+            self.lookAtPads()
             self.apply(.releaseAll)
             if self.state.phase == .streaming, let v = self.state.video { self.video?.reset(codec: v.codec) }
             self.leaving = self.after(Self.keptInBackground) { [weak self] in self?.leave() }
@@ -543,7 +559,8 @@ public final class SessionLink: @unchecked Sendable {
         case let .button(b, d): (what, down) = (0x10000 + Int(b), d)
         // Of the keyboard on the screen: there is no release.
         case .text: (what, down) = (-1, true)
-        case .move, .delta, .scroll, .capsLock, .releaseAll: return false
+        case let .pen(p): (what, down) = (0x20000, p.touches)
+        case .move, .delta, .scroll, .capsLock, .penLeft, .releaseAll: return false
         }
         let p = typing.press(what, down: down, at: ProcessInfo.processInfo.systemUptime)
         if what < 0 { _ = typing.press(what, down: false, at: ProcessInfo.processInfo.systemUptime) }
@@ -572,6 +589,12 @@ public final class SessionLink: @unchecked Sendable {
     // MARK: Input
 
     private func apply(_ i: LinkInput) {
+        // Also without a session: a pen that touches since before the next one is no pen there until it was lifted.
+        switch i {
+        case let .pen(p): return sendPen(pen.pen(p, takes: gate.isOpen && state.takesPen, at: now).send)
+        case .penLeft: return sendPen(pen.left())
+        default: break
+        }
         guard state.phase == .streaming else { return }
         switch i {
         case let .move(x, y): if gate.isOpen { write(.mouseMove(x: x, y: y)) }
@@ -596,7 +619,75 @@ public final class SessionLink: @unchecked Sendable {
             write(.releaseAll)
             scroll.reset()
             gate.forgetHeld()
+            pen.release()
+        case .pen, .penLeft: break
         }
+    }
+
+    private func sendPen(_ states: [PenState]) {
+        for p in states { write(.pen(p)) }
+        guard pen.held, penTimer == nil else { return }
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + 0.25, repeating: 0.25)
+        t.setEventHandler { [weak self] in
+            guard let self else { return }
+            for p in self.pen.tick(at: self.now) { self.write(.pen(p)) }
+            guard !self.pen.held else { return }
+            self.penTimer?.cancel()
+            self.penTimer = nil
+        }
+        penTimer = t
+        t.activate()
+    }
+
+    // MARK: Game controllers (§11)
+
+    /// A controller of this device, for as long as it is connected. `rumble`: it has motors.
+    public func padPlugged(_ id: ViewerPads.ID, _ kind: PadKind, rumble: Bool) { queue.async { self.withPads { p, _, out in p.plugged(id, kind, rumble: rumble, &out) } } }
+    public func padGone(_ id: ViewerPads.ID) { queue.async { self.withPads { p, _, out in p.gone(id, &out) } } }
+    public func padState(_ id: ViewerPads.ID, _ s: PadState) { queue.async { self.withPads { $0.state(id, s, $1, &$2) } } }
+
+    /// The setting.
+    public func setPadsEnabled(_ on: Bool) { queue.async { self.withPads { p, _, out in p.turn(on, &out) } } }
+
+    /// Controllers play there: the session is in front, and nothing of Glide's own is over it. Say it again every half
+    /// second; an app that hangs lets go. What is pressed at that moment has to be said before.
+    public func setPadsActive(_ on: Bool) {
+        queue.async {
+            self.padsWanted = on
+            self.lookAtPads()
+        }
+    }
+
+    private func lookAtPads() {
+        let on = padsWanted && visible && state.phase == .streaming && gate.isOpen
+        withPads { $0.focus(on, $1, &$2) }
+    }
+
+    private func withPads(_ change: (inout ViewerPads, Double, inout [ViewerPads.Out]) -> Void) {
+        let t = now
+        var out: [ViewerPads.Out] = []
+        change(&pads, t, &out)
+        for o in out {
+            switch o {
+            case let .send(m): write(.pad(m))
+            case .releaseAll: apply(.releaseAll)
+            case let .motors(id, strong, weak): onPadRumble(id, strong, weak)
+            case let .note(text): say(text)
+            }
+        }
+        if state.padsActive != pads.active {
+            state.padsActive = pads.active
+            publish()
+        }
+        padTimer?.cancel()
+        padTimer = nil
+        guard let due = pads.dueIn(t) else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + max(due, 0.001), leeway: .milliseconds(1))
+        timer.setEventHandler { [weak self] in self?.withPads { $0.tick($1, &$2) } }
+        padTimer = timer
+        timer.activate()
     }
 
     private func write(_ m: ClientMessage) { if state.phase == .streaming { channel?.send(m.encoded) } }
@@ -888,7 +979,7 @@ public final class SessionLink: @unchecked Sendable {
         sentSize = s
         helloSent = true
         // The Mac viewer's, without what this app has nothing for: a host then sends nothing about it.
-        var caps = ViewerHello.caps(clipboard: false, files: false, udp: udp != nil).subtracting([.streams, .gamepads, .pointerInput, .secureScreens])
+        var caps = ViewerHello.caps(clipboard: false, files: false, udp: udp != nil).subtracting([.streams, .secureScreens])
         if sound?.playsOpus != true { caps.remove(.audioOpus) }
         ch.send(ClientMessage.hello(version: GlideHandshake.version, caps: caps, viewW: UInt16(clamping: s.w), viewH: UInt16(clamping: s.h),
                                     mode: .fast, maxFps: UInt8(clamping: setup.maxFps), name: setup.deviceName).encoded)
@@ -958,6 +1049,7 @@ public final class SessionLink: @unchecked Sendable {
             if x.isFinite, y.isFinite { onHostPointer(CGPoint(x: CGFloat(x), y: CGFloat(y))) }
         case let .hostType(t):
             state.host = t
+            pads.host = t
             if let e = store.update({ $0.markSystem(t, id: self.setup.connectionID, target: self.setup.target) }) { log("\(e)") }
             publish()
         case let .hostState(s):
@@ -988,6 +1080,12 @@ public final class SessionLink: @unchecked Sendable {
             input.caps = c
             state.caps = c
             publish()
+        case let .pad(p):
+            if case .caps = p {
+                state.padCaps = p
+                publish()
+            }
+            withPads { $0.hostSays(p, $1, &$2) }
         case .textMissing: if typing.missed() { say(ClipboardTyping.missing) }
         case let .clipboardCaps(formats, maxBytes):
             var clip = ViewerClipboard(on: false)
@@ -999,6 +1097,8 @@ public final class SessionLink: @unchecked Sendable {
         case let .clipboard(c): if clipOn, c.text != nil { copying?(c) }
         case let .displayList(streamed, selected, list): displaysChanged(streamed, selected, list)
         case let .displayChanged(id, reason, requested):
+            // The host took the pen away with that picture.
+            if id != state.displays?.streamed { pen.release() }
             guard let r = state.displays?.changed(to: id, reason: DisplayChangeReason(rawValue: reason), requested: requested) else { return }
             say(r.toast)
             remember(r.memory)
@@ -1079,6 +1179,7 @@ public final class SessionLink: @unchecked Sendable {
         state.overlay.streamStarted()
         gate = HostInputGate()
         input = ViewerInput()
+        pads.host = state.host
         scroll.reset()
         cursors = [:]
         cursorBytes = 0
@@ -1111,6 +1212,7 @@ public final class SessionLink: @unchecked Sendable {
         if state.muted { write(.audioEnable(false)) }
         tellSize()  // it may have changed since ClientHello
         publish()
+        lookAtPads()
         ping()
         lookForDirectWay(after: 1.5)
     }
@@ -1122,6 +1224,7 @@ public final class SessionLink: @unchecked Sendable {
         if gate.setOpen(open) {
             write(.releaseAll)
             scroll.reset()
+            pen.release()
         }
         state.inputReaches = open
         state.atDesktop = s.screen == .desktop
@@ -1129,6 +1232,7 @@ public final class SessionLink: @unchecked Sendable {
         state.screenWords = HostScreenText.shown(s, on: state.host, control: true)
         state.unlocksHere = s.screen == .lock && open && (state.host == .mac || state.host == .linux)
         publish()
+        lookAtPads()
     }
 
     private func displaysChanged(_ streamed: UInt32, _ selected: UInt32, _ list: [DisplayDescriptor]) {
@@ -1314,6 +1418,11 @@ public final class SessionLink: @unchecked Sendable {
         let last = last ?? (state.phase == .streaming ? .releaseAll : nil)
         let wasStreaming = state.phase == .streaming
         state.phase = .idle
+        // Nothing of this reaches the host any more, but the motors stop.
+        pen.release()
+        state.padsActive = false
+        lookAtPads()
+        withPads { p, _, out in p.restart(&out) }
         copying?(nil)
         video?.invalidate()
         video = nil
@@ -1335,6 +1444,7 @@ public final class SessionLink: @unchecked Sendable {
         state.pairing = nil
         state.displays = nil
         state.caps = []
+        state.padCaps = nil
         state.clipboard = false
         state.soundOffered = false
         state.power = nil

@@ -11,8 +11,8 @@ only: an iPhone or iPad can't be controlled.
 - Most of the code is tested on Linux. A simulator run checks the rest.
 
 Not in the first version: files, pictures on the clipboard, several displays at once, a meeting point, Glide
-Cloud, game controllers, waking a computer, touch and the pen as such on the other
-computer (both arrive as a mouse), and the microphone. The app doesn't announce any of it, so a host sends nothing about it.
+Cloud, waking a computer, touch as such on the other computer (it arrives as a mouse), and the microphone. The app
+announces none of it but touch, which comes with the pen, so a host sends nothing about the rest.
 
 ## Parts
 
@@ -142,12 +142,25 @@ clicks under the finger, and one moving finger moves the pointer. *Use as a trac
 - The keyboard doesn't make the picture smaller: the picture moves so that the pointer stays in sight.
 - **Help:** *Gestures*, in *More* and in the settings, lists them for the chosen way. A test tries every line of it with the
   gesture code.
-- **Apple Pencil** is always a pointer: touching presses the button at once, hovering moves the pointer.
+- **Apple Pencil** is a pen where the other computer takes one (§3.10), with pressure, tilt, the Pencil Pro's rotation, and
+  hovering. While it touches, the hand that holds it does nothing. Elsewhere it is a pointer: touching presses the button
+  at once, hovering moves the pointer. While the picture is on a monitor it is a finger on the trackpad.
 - **Mouse and trackpad on the iPad:** pointer, all buttons and scrolling go straight through. *Capture
   pointer* locks it and sends relative motion, for games and 3D, where the host takes that. A finger on
   the screen or Esc twice gives it back.
 - **Hardware keyboard:** keys are sent as keys, not as text. ⌘ and ⌃ are mapped for a PC as in the Mac app.
   iPadOS keeps a few combinations (⌘Tab, ⌘Space, ⌘H); the key row offers them.
+
+## Game controllers
+
+As on the Mac (§11, [CONTROLLERS.md](CONTROLLERS.md)): `Controllers` reads them away from the main thread, and `SessionLink`
+has the rules (`ViewerPads`).
+
+- They play there while the session is in front and no sheet or question is over it. With several windows, only in the one
+  used last. The screen says so again every 0.4 seconds; if it hangs for 2, everything is let go of.
+- In the background nothing stays pressed and the motors stop. The other computer keeps the controller until the
+  connection ends.
+- *Use game controllers on the other computer* in the settings is on at the start. Why one does nothing is said once.
 
 ## Keyboard on screen
 
@@ -213,8 +226,8 @@ permission, the icon from `brand/`, draft texts in `ios/AppStore.md`. Xcode Clou
 ## Tests
 
 1. `swift test` in `ios/Kit` on Linux: gestures, zoom, keys, paste, and the connection against the
-   mock host: pairing, refusal, a changed key, reconnecting, background.
+   mock host: pairing, refusal, a changed key, reconnecting, background, pen and game controllers.
 2. `.github/workflows/ios.yml`: first the Linux tests, then on one Mac the app in the simulator against the
    mock host, with screenshots as artifacts. Only for changes to the app, or by hand.
-3. Not covered by either: how it feels, real decoders and networks, Pencil, pointer capture and external displays. That needs a real
+3. Not covered by either: how it feels, real decoders and networks, Pencil, game controllers, pointer capture and external displays. That needs a real
    iPhone and iPad.
