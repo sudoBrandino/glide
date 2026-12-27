@@ -48,14 +48,24 @@ import Testing
 
     /// Everything from the copy there to the promise here, with macOS's part made up.
     @MainActor private final class Here {
-        let rig: PasteMountTests.Rig, here: PasteHere, sync: ClipboardSync
+        let rig: PasteMountTests.Rig, here: PasteHere, sync: ClipboardSync, mount: PasteMount
         let told = FilesGoOnTests.Box([FilePaste.Event]()), notified = FilesGoOnTests.Box([String]())
+        let timers = FilesGoOnTests.Box([@Sendable () -> Void]())
 
         init(_ end: FilePaste.End, _ look: PasteMount.Look?, _ sync: ClipboardSync) throws {
             rig = try PasteMountTests.Rig()
             rig.look.with { $0 = look }
             self.sync = sync
-            here = PasteHere(end, limits: FileLimits(), mount: { [rig] in let m = PasteMount($0, mark: Data(), system: rig.system); (m.asksAfter, m.checks, m.livesFor) = (0.1, 0.05, 0); return m }, notify: { [notified] t in notified.with { $0.append(t) } }) { [told] e in told.with { $0.append(e) } }
+            var system = rig.system
+            system.whenSlow = { [timers] ask in timers.with { $0.append(ask) } }
+            var made: PasteMount?
+            here = PasteHere(end, limits: FileLimits(), mount: {
+                let m = PasteMount($0, mark: Data(), system: system)
+                (m.checks, m.livesFor) = (0.05, 0)
+                made = m
+                return m
+            }, notify: { [notified] t in notified.with { $0.append(t) } }) { [told] e in told.with { $0.append(e) } }
+            mount = try #require(made)
             here.paste.turn(on: true)
             rig.from.host.send = { [weak here, weak host = rig.from.host] m, _ in
                 here?.paste.handle(m)
@@ -66,6 +76,13 @@ import Testing
             here.sync = sync
         }
         func copy() { rig.from.host.announce([rig.from.dir.appendingPathComponent("a.txt")]) }
+        /// Join the pending read last, so the copy's answer reaches the main queue before ours.
+        func answer(_ look: PasteMount.Look) async -> PasteMount.Answer {
+            await withCheckedContinuation { c in
+                mount.prepare { a in DispatchQueue.main.async { c.resume(returning: a) } }
+                rig.look.with { $0 = look }
+            }
+        }
         func end() { rig.look.with { $0 = $0 ?? .mayNot }; here.end(); sync.stop() }
         var texts: [String] { told.now.compactMap { switch $0 { case let .failed(t), let .info(t): t; default: nil } } }
     }
@@ -75,6 +92,8 @@ import Testing
         let h = try Here(end, nil, sync())
         defer { h.end() }
         h.copy()
+        try #require(try await wait { h.timers.now.count == 1 })
+        h.timers.now[0]()
         #expect(try await wait { h.texts == [PasteHere.Trouble.asking.text(end)] })
         #expect(!there)
         h.copy()
@@ -85,14 +104,24 @@ import Testing
         #expect(try await wait { there }, "as soon as it is allowed")
     }
 
-    @Test func whatIsCopiedHereWhileMacOSAsksStays() async throws {
+    /// Also if the connection comes back meanwhile, and the same files are asked about once more.
+    @Test(arguments: [false, true]) func whatIsCopiedHereWhileMacOSAsksStays(_ reconnected: Bool) async throws {
         defer { pb.releaseGlobally() }
         let h = try Here(.viewer, nil, sync())
         defer { h.end() }
         h.copy()
+        try #require(try await wait { h.timers.now.count == 1 })
+        h.timers.now[0]()
         #expect(try await wait { !h.texts.isEmpty })
         pb.clearContents()
         pb.setString("mine", forType: .string)
+        let next = sync()
+        defer { next.stop() }
+        if reconnected {
+            h.sync.stop()
+            h.here.sync = next
+            try await Task.sleep(for: .milliseconds(100))
+        }
         h.rig.look.with { $0 = .may }
         try await Task.sleep(for: .milliseconds(300))
         #expect(pb.string(forType: .string) == "mine")
@@ -100,19 +129,56 @@ import Testing
 
     @Test func afterANoItIsSaidOnceUntilItIsAllowed() async throws {
         defer { pb.releaseGlobally() }
-        let h = try Here(.viewer, .mayNot, sync())
+        let h = try Here(.viewer, nil, sync())
         defer { h.end() }
+        let denied = [PasteHere.Trouble.notAllowed.text(.viewer)]
         for c in 1...3 {
             h.copy()
-            #expect(try await wait { h.rig.reads.now.count == c })
-            try await Task.sleep(for: .milliseconds(50))
+            try #require(try await wait { h.timers.now.count == c })
+            #expect(await h.answer(.mayNot) == .notAllowed)
+            h.rig.look.with { $0 = nil }
+            #expect(h.texts == denied)
+            #expect(!there)
         }
-        #expect(try await wait { h.texts == [PasteHere.Trouble.notAllowed.text(.viewer)] })
-        #expect(!there)
+        h.copy()
+        try #require(try await wait { h.timers.now.count == 4 })
+        h.timers.now[2]()  // The third read's time is up, but the fourth only just began.
+        #expect(await h.answer(.may) == .ready)
+        #expect(try await wait { there }, "without a new session")
+        #expect(h.texts == denied)
+        #expect(h.rig.reads.now.count == 4)
+        h.rig.look.with { $0 = .mayNot }
+        _ = read()
+        #expect(try await wait { !there && h.texts == denied + denied }, "a new denial after success is reported")
+    }
+
+    @Test func aLateNoCannotTakeBackANewerCopy() async throws {
+        defer { pb.releaseGlobally() }
+        let h = try Here(.viewer, nil, sync())
+        defer { h.end() }
+        h.copy()
+        try #require(try await wait { h.timers.now.count == 1 })
+        #expect(await h.answer(.mayNot) == .notAllowed)
+        h.rig.look.with { $0 = nil }
+        // The read finishes, but the first waiter holds up delivery to PasteHere.
+        let held = FilesGoOnTests.Box(false), resume = DispatchSemaphore(value: 0)
+        defer { resume.signal() }
+        h.mount.prepare { _ in
+            held.with { $0 = true }
+            _ = resume.wait(timeout: .now() + 10)
+        }
+        h.copy()
+        await withCheckedContinuation { c in h.here.paste.flush { DispatchQueue.main.async { c.resume() } } }
+        async let late = h.answer(.mayNot)
+        try #require(try await wait { held.now })
         h.rig.look.with { $0 = .may }
         h.copy()
-        #expect(try await wait { there }, "without a new session")
-        #expect(h.texts.count == 1)
+        try #require(try await wait { there })
+        resume.signal()
+        let answer = await late
+        #expect(answer == .notAllowed)
+        #expect(h.texts == [PasteHere.Trouble.notAllowed.text(.viewer)])
+        #expect(there)
     }
 
     /// Allowed, promised, and then not any more.

@@ -173,36 +173,47 @@ final class PasteHere: @unchecked Sendable {
 
     /// One copy, while Glide finds out whether it can be pasted. Main thread.
     private final class Asked: @unchecked Sendable {
-        /// What `ClipboardSync.withdraw` said.
+        let clip: FilePaste.Clip, lost: Bool
+        /// What `ClipboardSync.withdraw` said when macOS began to ask.
         var after: Int?
-        var answered = false
+        /// `before`: not answered yet. If that is the same copy, what is known about it still holds.
+        init(_ clip: FilePaste.Clip, lost: Bool, before: Asked?) {
+            let same = before?.clip == clip ? before : nil
+            (self.clip, self.lost, after) = (clip, lost || same?.lost == true, same?.after)
+        }
     }
+    /// Reads finish one at a time, but their answers can reach the main queue out of order.
+    private var pending: Asked?
 
     /// Main thread: something else is on the other computer's clipboard. `lost`: no, but the pasteboard didn't take it.
     private func changed(lost: Bool = false) {
         again?.cancel()
         guard let clip = paste.current else {
+            pending = nil
             shown = nil
             sync?.promise { nil }
             return mount.release()  // programs that wait for the connection still have it for a while
         }
         guard let sync, !useless else { return }
-        let asked = Asked()
+        let asked = Asked(clip, lost: lost, before: pending)
+        pending = asked
         mount.prepare(asking: { [weak self, weak sync] in
             DispatchQueue.main.async {
-                guard let self, !asked.answered else { return }
-                asked.after = sync?.withdraw()
+                guard let self, self.pending === asked, self.paste.current == clip else { return }
+                let now = sync?.withdraw()
+                asked.after = asked.after ?? now
                 self.say(.asking)
             }
         }, { [weak self, weak sync] answer in
             DispatchQueue.main.async {
-                asked.answered = true
-                guard let self else { return }
+                guard let self, self.pending === asked else { return }
+                self.pending = nil
+                guard self.paste.current == clip else { return }
                 switch answer {
                 case .over: return
                 case .notAllowed: self.cant(.notAllowed)
                 case .refused: self.cant(.refused)
-                case .ready where lost:
+                case .ready where asked.lost:
                     self.useless = true
                     self.cant(.refused)
                 case .ready:
