@@ -248,9 +248,10 @@ try {
     New-ItemProperty "$wer\LocalDumps\secure-probe.exe" DumpType -PropertyType DWord -Value 2 -Force | Out-Null
     # Ours first. Windows can take long to write a file: once it has written the later ones, ours would be there too.
     # Now and then it writes none at all, which says nothing about ours: then all of them crash once more.
+    # On GitHub the files are there within 4 seconds, or a round has none after 60: so rather more rounds than long ones.
     $left = { param($Id) @(Get-ChildItem $dumps -Filter "*.$Id.dmp" -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Name): $($_.Length) bytes" }) }
     $all = @()
-    foreach ($round in 1..3) {
+    foreach ($round in 1..8) {
         $crashes = foreach ($whose in 'ours', 'any') {
             foreach ($how in 'read', 'abort') {
                 $p = Start-Process "$work\secure-probe.exe" -ArgumentList "$work\crash.txt", 'crash', $how, $whose -PassThru
@@ -259,8 +260,9 @@ try {
             }
         }
         $all += $crashes | Where-Object Whose -eq 'ours'
-        if (Wait-For { -not ($crashes | Where-Object { $_.Whose -eq 'any' -and -not @(& $left $_.Id).Count }) } 60) { break }
-        "note: Windows wrote no file for a crash (round $round)"
+        $none = { @($crashes | Where-Object { $_.Whose -eq 'any' -and -not @(& $left $_.Id).Count }) }
+        if (Wait-For { -not @(& $none).Count } 30) { break }
+        "note: Windows wrote no file for a crash (round ${round}: $((& $none).How -join ', '))"
     }
     $crashes = $all + @($crashes | Where-Object Whose -eq 'any')
     foreach ($c in $crashes) {
