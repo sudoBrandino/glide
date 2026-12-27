@@ -28,3 +28,40 @@ public func SecRandomCopyBytes(_ source: Int32, _ count: Int, _ bytes: UnsafeMut
     for i in 0..<count { bytes.storeBytes(of: UInt8.random(in: 0...255, using: &system), toByteOffset: i, as: UInt8.self) }
     return 0
 }
+
+// Files (FileTransfer.swift).
+
+/// Linux has no mark for downloads: none is set, and none is found.
+public let XATTR_NOFOLLOW: Int32 = 1
+@discardableResult
+public func setxattr(_ path: UnsafePointer<CChar>, _ name: UnsafePointer<CChar>, _ value: UnsafeRawPointer?, _ size: Int, _ position: UInt32, _ options: Int32) -> Int32 { errno = ENOTSUP; return -1 }
+@discardableResult
+public func fsetxattr(_ fd: Int32, _ name: UnsafePointer<CChar>, _ value: UnsafeRawPointer?, _ size: Int, _ position: UInt32, _ options: Int32) -> Int32 { errno = ENOTSUP; return -1 }
+public func getxattr(_ path: UnsafePointer<CChar>, _ name: UnsafePointer<CChar>, _ value: UnsafeMutableRawPointer?, _ size: Int, _ position: UInt32, _ options: Int32) -> Int { errno = ENOTSUP; return -1 }
+
+public let SYNC_VOLUME_WAIT: Int32 = 2
+@discardableResult
+public func fsync_volume_np(_ fd: Int32, _ flags: Int32) -> Int32 { fsync(fd) }
+
+/// `RENAME_NOREPLACE` of Linux's `renameat2`, looked up by name: not every version of Swift shows it.
+public let RENAME_EXCL: Int32 = 1
+private typealias RenameAt2 = @convention(c) (Int32, UnsafePointer<CChar>, Int32, UnsafePointer<CChar>, UInt32) -> Int32
+private let renameAt2 = dlsym(nil, "renameat2").map { unsafeBitCast($0, to: RenameAt2.self) }
+@discardableResult
+public func renameatx_np(_ from: Int32, _ old: UnsafePointer<CChar>, _ to: Int32, _ new: UnsafePointer<CChar>, _ flags: UInt32) -> Int32 {
+    guard let renameAt2 else { errno = ENOSYS; return -1 }
+    return renameAt2(from, old, to, new, flags)
+}
+@discardableResult
+public func renamex_np(_ old: UnsafePointer<CChar>, _ new: UnsafePointer<CChar>, _ flags: UInt32) -> Int32 { renameatx_np(AT_FDCWD, old, AT_FDCWD, new, flags) }
+
+extension stat {
+    public var st_mtimespec: timespec { st_mtim }
+}
+extension dirent {
+    public var d_namlen: UInt16 { withUnsafeBytes(of: d_name) { UInt16($0.prefix { $0 != 0 }.count) } }
+}
+/// `tv_usec` is an `Int32` on Darwin.
+extension timeval {
+    public init(tv_sec: Int, tv_usec: Int32) { self.init(tv_sec: tv_sec, tv_usec: Int(tv_usec)) }
+}

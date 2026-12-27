@@ -6,11 +6,12 @@ extension SessionModel {
     /// Where the overlay takes touches; everything else is the picture's.
     var touchable: [CGRect] {
         if state.pairing != nil || state.overlay.card.isVisible { return [CGRect(x: -1e4, y: -1e4, width: 2e4, height: 2e4)] }
-        return [state.phase == .streaming ? controlFrame : .zero, offersUnlock ? unlockFrame : .zero, hints.isEmpty ? .zero : hintFrame]
+        return [state.phase == .streaming ? controlFrame : .zero, offersUnlock ? unlockFrame : .zero, hints.isEmpty ? .zero : hintFrame,
+                transfer == nil ? .zero : transferFrame, received.isEmpty ? .zero : receivedFrame]
     }
 
     /// The other computer waits for its password, and there is no keyboard yet.
-    var offersUnlock: Bool { state.phase == .streaming && state.unlocksHere && !showsKeyboard && !showsHelp }
+    var offersUnlock: Bool { state.phase == .streaming && state.unlocksHere && !showsKeyboard && !isCovered }
     var offersPaste: Bool { state.clipboard && state.inputReaches }
     var offersDisplays: Bool { state.displays?.offersChoice == true }
     /// Shortcuts for the modifiers that are held in the key row.
@@ -35,7 +36,10 @@ struct SessionOverlay: View {
         .animation(.easeOut(duration: 0.2), value: model.state.phase)
         .animation(.easeOut(duration: 0.18), value: model.notice)
         .animation(.easeOut(duration: 0.12), value: model.isLeaving)
+        .animation(.easeOut(duration: 0.18), value: model.transfer == nil)
+        .animation(.easeOut(duration: 0.18), value: model.received)
         .sheet(isPresented: Binding(get: { model.showsHelp }, set: { if !$0 { model.showsHelp = false } })) { GestureSheet(mode: model.isOnMonitor ? .trackpad : model.mode) }
+        .modifier(FilesPages(model: model))
     }
 
     @ViewBuilder private var live: some View {
@@ -47,6 +51,14 @@ struct SessionOverlay: View {
             }
             if model.isLeaving { Toast(text: "Let go to leave") } else if let text = model.notice { Toast(text: text) }
             if model.isBusyCopying { Toast(text: "Copying…") }
+            if let t = model.transfer { TransferPill(text: t) { model.cancelTransfer() }.background(FrameReader { model.transferFrame = $0 }) }
+            if !model.received.isEmpty {
+                ReceivedPill(urls: model.received) {
+                    model.filesPage = .share(model.received)
+                    model.received = []
+                } close: { model.received = [] }
+                .background(FrameReader { model.receivedFrame = $0 })
+            }
             Spacer(minLength: 0)
             if model.showsStats, let s = model.stats { StatsView(stats: s) }
         }

@@ -81,6 +81,12 @@ public struct LinkState: Equatable, Sendable {
     public var padsActive = false
     /// Paste and Copy: the host takes the clipboard only when asked (`ClipboardSwitch`).
     public var clipboard = false
+    /// Pictures, too.
+    public var clipboardImages = false
+    /// The most that it takes at once.
+    public var clipboardMaxBytes = 0
+    /// What can be done with files, and what is on its way; nil when the other computer has nothing to do with files.
+    public var files: ViewerFiles.State?
     public var soundOffered = false
     public var muted = false
     /// Power commands and the privacy screen; nil when the other computer offers neither.
@@ -149,6 +155,8 @@ public final class SessionLink: @unchecked Sendable {
         public var networks: @Sendable () -> [WakeNetwork] = { Wake.networks() }
         /// How long it waits for a computer that restarts.
         public var restartLimit = Wake.restartLimit
+        /// Where files that arrive go (`ReceivedFiles`).
+        public var downloads = FileManager.default.temporaryDirectory.appendingPathComponent("glide-received", isDirectory: true)
 
         public init(target: ViewerTarget, connectionID: String? = nil, label: String, identity: Curve25519.KeyAgreement.PrivateKey, deviceName: String,
                     words: DeviceWords, host: HostType = .unknown, maxFps: Int = 60, muted: Bool = false, udp: Bool = true) {
@@ -190,6 +198,8 @@ public final class SessionLink: @unchecked Sendable {
     public var onPicture: @Sendable (PictureRule.Step, _ hostKey: Data) -> Void = { _, _ in }
     /// The strong and the weak motor of a game controller, until the next call.
     public var onPadRumble: @Sendable (ViewerPads.ID, _ strong: UInt16, _ weak: UInt16) -> Void = { _, _, _ in }
+    /// The files and folders that a transfer brought. They are complete and checked.
+    public var onReceived: @Sendable ([URL]) -> Void = { _ in }
     public var log: @Sendable (String) -> Void = { _ in }
     /// A decoder for a new connection. It calls `failed` when it needs a whole new picture.
     public var makeVideo: @Sendable (_ failed: @escaping @Sendable (String) -> Void) -> LinkVideo? = { _ in nil }
@@ -262,6 +272,15 @@ public final class SessionLink: @unchecked Sendable {
     private var clipSeq: UInt32 = 0
     private var clipOff: DispatchWorkItem?
     private var copying: ((ClipboardData?) -> Void)?
+    /// A picture is on its way to the other computer's clipboard, before the paste keys.
+    private var pasting = false
+    /// The transfers of this connection.
+    private var files: ViewerFiles?
+    /// Those that a lost connection cut short, until it is back (§6.9).
+    private let keptFiles = KeptTransfers()
+    private var filesLook: DispatchWorkItem?
+    /// The sheet with the other computer's folders, while it is open. Used on the main thread only.
+    private var browser: FileBrowser?
     private var power: HostPower
     /// It restarts because the person wanted that: how long to wait for it.
     private var backBy: TimeInterval?
@@ -280,6 +299,7 @@ public final class SessionLink: @unchecked Sendable {
         state.label = setup.label
         state.host = setup.host
         state.muted = setup.muted
+        keptFiles.onOver = { [weak self] _ in self?.queue.async { if let self, !self.over { self.say(FileWords.interrupted) } } }
     }
 
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
@@ -299,7 +319,7 @@ public final class SessionLink: @unchecked Sendable {
     public func close() {
         queue.async {
             self.over = true
-            self.drop("closed here")
+            self.drop("closed here", left: true)
             self.state.phase = .stopped
         }
     }
@@ -345,7 +365,7 @@ public final class SessionLink: @unchecked Sendable {
         queue.async {
             guard !self.over else { return }
             self.store.update { _ = $0.forget(self.setup.target) }
-            self.drop("pairing again")
+            self.drop("pairing again", left: true)
             self.state.keyChanged = false
             self.state.trouble = nil
             self.connect()
@@ -480,34 +500,49 @@ public final class SessionLink: @unchecked Sendable {
 
     // MARK: Clipboard (PROTOCOL.md §5): only when the user asks
 
-    /// Puts text on the other computer's clipboard and presses its paste keys.
-    public func paste(_ text: String, done: @escaping @Sendable (Bool) -> Void = { _ in }) {
+    /// Puts it on the other computer's clipboard and presses its paste keys.
+    public func paste(_ what: ClipboardPayload, done: @escaping @Sendable (Bool) -> Void = { _ in }) {
         queue.async {
-            let wire = ClipboardText.toWire(text)
-            guard self.state.phase == .streaming, self.gate.isOpen, let offer = self.clipOffer, !wire.isEmpty else { done(false); return }
-            guard wire.utf8.count <= offer.maxBytes else {
-                self.say("That is too much text to paste.")
+            guard self.state.phase == .streaming, self.gate.isOpen, let offer = self.clipOffer, !self.pasting else { done(false); return }
+            let message: ClipboardData
+            switch what.message(seq: self.clipSeq + 1, offer) {
+            case let .failure(no):
+                if let why = no.why { self.say(why) }
                 done(false)
                 return
+            case let .success(m): message = m
             }
             let gen = self.generation
             self.clipboard(on: true)
             self.clipSeq += 1
-            self.write(.clipboard(ClipboardData(seq: self.clipSeq, text: wire)))
+            self.write(.clipboard(message))
             // The other computer first has to put it on its clipboard, and the app there to read it.
-            _ = self.after(0.25) {
+            let keys = {
                 guard gen == self.generation else { done(false); return }
+                self.pasting = false
                 self.chord(Key.v)
                 self.clipboardOff(after: 1.5)
                 done(true)
             }
+            guard message.png != nil else { _ = self.after(0.25, keys); return }
+            // A picture can take a while to get there, and is unpacked there.
+            self.pasting = true
+            self.whenSent(gen, until: self.now + 20) { _ = self.after(0.5, keys) }
         }
     }
 
-    /// Presses the other computer's copy keys and waits for the text. nil = nothing came.
-    public func copy(done: @escaping @Sendable (_ text: String?, _ isPrivate: Bool) -> Void) {
+    public func paste(_ text: String, done: @escaping @Sendable (Bool) -> Void = { _ in }) { paste(ClipboardPayload(text: text), done: done) }
+
+    /// Runs `then` once next to nothing waits for the network any more, or that takes too long, or the connection is over.
+    private func whenSent(_ gen: Int, until end: TimeInterval, _ then: @escaping () -> Void) {
+        guard gen == generation, let ch = channel, now < end, ch.bytesInFlight + ch.socketUnackedBytes > 16 * 1024 else { return then() }
+        _ = after(0.05) { [weak self] in if let self { self.whenSent(gen, until: end, then) } else { then() } }
+    }
+
+    /// Presses the other computer's copy keys and waits for what that puts on its clipboard. Empty = nothing came.
+    public func copy(done: @escaping @Sendable (ClipboardCopyResult) -> Void) {
         queue.async {
-            guard self.state.phase == .streaming, self.gate.isOpen, self.clipOffer != nil, self.copying == nil else { done(nil, false); return }
+            guard self.state.phase == .streaming, self.gate.isOpen, let offer = self.clipOffer, self.copying == nil else { done(ClipboardCopyResult()); return }
             let gen = self.generation
             self.clipboard(on: true)
             var timeout: DispatchWorkItem?
@@ -515,11 +550,12 @@ public final class SessionLink: @unchecked Sendable {
                 timeout?.cancel()
                 self.copying = nil
                 self.clipboardOff(after: 0)
-                done(c?.text, c?.privacy == .concealed)
+                done(c.map(ClipboardCopyResult.init) ?? ClipboardCopyResult())
             }
             // What was copied before the switch isn't sent: let it arrive before the keys.
             _ = self.after(0.1) { if gen == self.generation, self.copying != nil { self.chord(Key.c) } }
-            timeout = self.after(2.1) { self.copying?(nil) }
+            // A picture has to be packed there, and is larger.
+            timeout = self.after(offer.formats & ClipboardData.capsPNG != 0 ? 4.1 : 2.1) { self.copying?(nil) }
         }
     }
 
@@ -584,6 +620,97 @@ public final class SessionLink: @unchecked Sendable {
     private func clipboardOff(after s: TimeInterval) {
         clipOff?.cancel()
         clipOff = after(s) { [weak self] in if self?.copying == nil { self?.clipboard(on: false) } }
+    }
+
+    // MARK: Files (§6) and the other computer's folders (§15)
+
+    /// Sends files and folders. They have to stay as they are until they are there: `held` is a folder of Glide's own with
+    /// copies of them, which goes away then (`OutgoingFiles`). `into`: the folder there (`FileBrowser.putting`), else
+    /// where that computer keeps what it receives.
+    public func sendFiles(_ urls: [URL], held: DropFolder? = nil, into: ((UInt32) -> Void)? = nil) {
+        queue.async {
+            guard self.state.phase == .streaming, let files = self.files else { self.say(FileWords.notConnected); return }
+            files.send(urls, held: held, into: into)
+            self.lookAtFiles()
+        }
+    }
+
+    /// Ends every transfer, also one that waits for the connection.
+    public func cancelFiles() {
+        queue.async {
+            if let files = self.files { files.cancelAll() } else { self.keptFiles.forget() }
+            self.lookAtFiles()
+        }
+    }
+
+    /// Shows the folders in `b`, on this connection and those that follow, until `stopBrowsing`. Main thread.
+    public func browse(_ b: FileBrowser) {
+        browser = b
+        queue.async { if self.state.files?.shows == true { self.connectBrowser() } }
+    }
+
+    public func stopBrowsing() {
+        browser?.disconnected("")
+        browser = nil
+    }
+
+    private func connectBrowser() {
+        guard let files, let ch = channel else { return }
+        // Not by way of `queue`: the folder that files go into has to be named right before they are offered.
+        DispatchQueue.main.async { [weak self, weak ch] in
+            guard let b = self?.browser else { return }
+            b.onGetting = { files.want($0, into: $1.dir, only: $1.only, done: $1.done) }
+            b.connected { m in ch?.send(ClientMessage.folder(m).encoded) }
+        }
+    }
+
+    private func makeFiles(_ ch: SecureChannel, key: Data) {
+        // What is urgent goes first: a part of a file is only sent while next to nothing else waits for the network.
+        var backlog = LinkBacklog(targetUs: 50_000)
+        let f = ViewerFiles(.init(downloadDir: setup.downloads, peer: state.name, kept: keptFiles), send: { [weak ch] m, onSent in
+            guard let ch else { onSent?(); return }
+            ch.send(ClientMessage.file(m).encoded, completion: onSent.map { f in { _ in f() } })
+        }, canSendBulk: { [weak ch] in
+            guard let ch else { return false }
+            let unacked = ch.socketUnackedBytes, inFlight = ch.bytesInFlight
+            backlog.sample(nowUs: hostTimeMicros(), processedTotal: ch.bytesProcessedTotal, unacked: unacked)
+            return !backlog.backedUp(pending: unacked + inFlight)
+        })
+        f.onNotice = { [weak self] n in self?.queue.async { self?.filesSay(n) } }
+        f.onLog = { [weak self] in self?.log("files: \($0)") }
+        f.identify(FilePeer(key: key))
+        files = f
+    }
+
+    private func filesSay(_ n: ViewerFiles.Notice) {
+        log("files: \(n.logText)")
+        lookAtFiles()
+        if case let .received(_, _, items) = n { onReceived(items) }
+        // Whoever left knows that nothing goes on.
+        guard !over, let text = FileWords.text(n, state.name) else { return }
+        say(text, seconds: max(4, Double(text.count) / 20))
+    }
+
+    /// How far they are. The transfers have a queue of their own, so this looks again shortly after everything that could
+    /// change it, and then for as long as something is on its way.
+    private func lookAtFiles() {
+        guard filesLook == nil, files != nil else { return }
+        filesLook = after(0.05) { [weak self] in self?.showFiles() }
+    }
+
+    private func showFiles() {
+        filesLook = nil
+        guard state.phase == .streaming, let files else { return }
+        var s = files.state
+        let moves = files.moves
+        if moves { s?.busy = true }
+        if s != state.files {
+            let shows = state.files?.shows == true
+            state.files = s
+            publish()
+            if s?.shows == true, !shows { connectBrowser() }
+        }
+        if moves { filesLook = after(0.25) { [weak self] in self?.showFiles() } }
     }
 
     // MARK: Input
@@ -869,7 +996,7 @@ public final class SessionLink: @unchecked Sendable {
         let gen = generation
         _ = after(s) { [weak self] in
             guard let self, gen == self.generation, self.state.phase == .streaming, self.race == nil, !self.addressOnly, self.visible else { return }
-            guard self.copying == nil, !self.typing.isOn, self.state.asks == nil else { return self.lookForDirectWay(after: 3) }
+            guard self.copying == nil, !self.pasting, !self.typing.isOn, self.state.asks == nil, self.files?.moves != true else { return self.lookForDirectWay(after: 3) }
             guard let c = try? self.store.load(), let pin = c.pinnedKey(for: self.setup.target) else { return }
             let ways = self.directWays(c)
             if !ways.isEmpty { self.startRace(ways.map { WayRace.Lane($0) }, pin) }
@@ -978,8 +1105,9 @@ public final class SessionLink: @unchecked Sendable {
         let s = size.request
         sentSize = s
         helloSent = true
-        // The Mac viewer's, without what this app has nothing for: a host then sends nothing about it.
-        var caps = ViewerHello.caps(clipboard: false, files: false, udp: udp != nil).subtracting([.streams, .secureScreens])
+        // The Mac viewer's, without what this app has nothing for: a host then sends nothing about it. Copied files are
+        // that, too: this app looks at the clipboard only when it is told to.
+        var caps = ViewerHello.caps(clipboard: false, files: true, udp: udp != nil).subtracting([.streams, .secureScreens, .viewerFileClip])
         if sound?.playsOpus != true { caps.remove(.audioOpus) }
         ch.send(ClientMessage.hello(version: GlideHandshake.version, caps: caps, viewW: UInt16(clamping: s.w), viewH: UInt16(clamping: s.h),
                                     mode: .fast, maxFps: UInt8(clamping: setup.maxFps), name: setup.deviceName).encoded)
@@ -1091,10 +1219,19 @@ public final class SessionLink: @unchecked Sendable {
             var clip = ViewerClipboard(on: false)
             clip.hello(ViewerHello.caps(clipboard: false, files: false, udp: false))
             _ = clip.offered(formats: formats, maxBytes: maxBytes)
-            clipOffer = clip.offer.flatMap { $0.switches && formats & ClipboardData.capsText != 0 ? $0 : nil }
+            clipOffer = clip.offer.flatMap { $0.switches && formats & (ClipboardData.capsText | ClipboardData.capsPNG) != 0 ? $0 : nil }
             state.clipboard = clipOffer != nil
+            state.clipboardImages = clipOffer != nil && formats & ClipboardData.capsPNG != 0
+            state.clipboardMaxBytes = clipOffer?.maxBytes ?? 0
             publish()
-        case let .clipboard(c): if clipOn, c.text != nil { copying?(c) }
+        case let .clipboard(c): if clipOn, c.text != nil || c.png != nil { copying?(c) }
+        case let .file(f):
+            files?.handle(f)
+            lookAtFiles()
+        case let .folder(f):
+            // First: the offer that follows an answer has to find its folder, however busy the main thread is.
+            files?.heard(f)
+            DispatchQueue.main.async { [weak self] in self?.browser?.handle(f) }
         case let .displayList(streamed, selected, list): displaysChanged(streamed, selected, list)
         case let .displayChanged(id, reason, requested):
             // The host took the pen away with that picture.
@@ -1185,6 +1322,7 @@ public final class SessionLink: @unchecked Sendable {
         cursorBytes = 0
         clipSeq = 0
         clipOn = false
+        if let channel, let hostKey { makeFiles(channel, key: hostKey) }
         power.connected()
         backBy = nil
         streamStart = now
@@ -1390,8 +1528,8 @@ public final class SessionLink: @unchecked Sendable {
         publish()
     }
 
-    /// `last`: what the other side should still hear.
-    private func drop(_ why: String, last: ClientMessage? = nil, keepsRace: Bool = false) {
+    /// `last`: what the other side should still hear. `left`: on purpose, so no transfer goes on later (§6.9).
+    private func drop(_ why: String, last: ClientMessage? = nil, keepsRace: Bool = false, left: Bool = false) {
         log("over: \(why)")
         generation += 1
         if !keepsRace {
@@ -1424,6 +1562,19 @@ public final class SessionLink: @unchecked Sendable {
         lookAtPads()
         withPads { p, _, out in p.restart(&out) }
         copying?(nil)
+        pasting = false
+        filesLook?.cancel()
+        filesLook = nil
+        if let files {
+            files.stop(lost: !left)
+            DispatchQueue.main.async { [weak self] in
+                guard let b = self?.browser else { return }
+                b.onGetting = { $1.done?(nil) }
+                b.disconnected("The connection was lost.")
+            }
+        }
+        files = nil
+        if left { keptFiles.forget() }
         video?.invalidate()
         video = nil
         sound?.end()
@@ -1446,6 +1597,9 @@ public final class SessionLink: @unchecked Sendable {
         state.caps = []
         state.padCaps = nil
         state.clipboard = false
+        state.clipboardImages = false
+        state.clipboardMaxBytes = 0
+        state.files = nil
         state.soundOffered = false
         state.power = nil
         state.asksToHide = false

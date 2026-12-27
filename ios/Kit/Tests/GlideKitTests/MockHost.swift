@@ -121,7 +121,7 @@ final class Client: @unchecked Sendable {
     let store: ComputerStore
     let target: ViewerTarget
     private let lock = NSLock()
-    private var last = LinkState(), all: [LinkState.Phase] = [], count = 0, said: [(text: String, seconds: TimeInterval)] = [], logged: [String] = [], arrow: [SessionLink.Cursor] = [], pause = 0.0, sounds: Set<String> = [], steps: [PictureRule.Step] = [], keys: Set<Data> = [], shaken: [[UInt64]] = []
+    private var last = LinkState(), all: [LinkState.Phase] = [], count = 0, said: [(text: String, seconds: TimeInterval)] = [], logged: [String] = [], arrow: [SessionLink.Cursor] = [], pause = 0.0, sounds: Set<String> = [], steps: [PictureRule.Step] = [], keys: Set<Data> = [], shaken: [[UInt64]] = [], came: [[URL]] = [], moved: [ViewerFiles.State] = []
 
     var state: LinkState { lock.withLock { last } }
     var phases: [LinkState.Phase] { lock.withLock { all } }
@@ -138,6 +138,11 @@ final class Client: @unchecked Sendable {
     var rumbles: [[UInt64]] { lock.withLock { shaken } }
     var log: [String] { lock.withLock { logged } }
     var cursors: [SessionLink.Cursor] { lock.withLock { arrow } }
+    /// Where received files go, and what each transfer brought.
+    let downloads: URL
+    var received: [[URL]] { lock.withLock { came } }
+    /// Every state of the transfers, one after the other.
+    var transfers: [ViewerFiles.State] { lock.withLock { moved } }
 
     init(_ host: MockHost, identity: Curve25519.KeyAgreement.PrivateKey = .init(), screen: CGSize = CGSize(width: 1179, height: 2556), store: ComputerStore? = nil, opus: Bool = true,
          at address: String = "127.0.0.1", target: ViewerTarget? = nil, networks: @escaping @Sendable () -> [WakeNetwork] = { [] }, restartLimit: TimeInterval = Wake.restartLimit,
@@ -147,11 +152,14 @@ final class Client: @unchecked Sendable {
         var setup = SessionLink.Setup(target: self.target, label: "Desk", identity: identity, deviceName: "Test phone", words: DeviceWords(device: "iPhone"))
         setup.networks = networks
         setup.restartLimit = restartLimit
+        downloads = host.folder.appendingPathComponent("received-\(UUID().uuidString)")
+        setup.downloads = downloads
         link = SessionLink(setup, store: self.store, screen: screen)
         link.onState = { [weak self] s in
             guard let self else { return }
             let isNew = self.lock.withLock { () -> Bool in
                 self.last = s
+                if let f = s.files, self.moved.last != f { self.moved.append(f) }
                 guard self.all.last != s.phase else { return false }
                 self.all.append(s.phase)
                 return true
@@ -168,6 +176,7 @@ final class Client: @unchecked Sendable {
         }
         link.makeSound = { [weak self] _ in Sound(opus: opus) { s in self?.lock.withLock { _ = self?.sounds.insert(s) } } }
         link.onNotice = { [weak self] n, s in self?.lock.withLock { self?.said.append((n, s)) } }
+        link.onReceived = { [weak self] u in self?.lock.withLock { self?.came.append(u) } }
         link.log = { [weak self] l in self?.lock.withLock { self?.logged.append(l) } }
         link.onPicture = { [weak self] s, k in self?.lock.withLock { self?.steps.append(s); self?.keys.insert(k) } }
         link.onCursor = { [weak self] c in self?.lock.withLock { self?.arrow.append(c) } }

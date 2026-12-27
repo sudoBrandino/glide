@@ -3,6 +3,7 @@ import GlideCore
 import GlideKit
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// One session as the screen sees it.
 @MainActor
@@ -34,6 +35,16 @@ final class SessionModel: ObservableObject {
     @Published private(set) var isLeaving = false
     /// What the fingers do.
     @Published var showsHelp = false { didSet { if showsHelp, !oldValue { controls.releaseAll() } } }
+    @Published var filesPage: FilesPage? { didSet { if filesPage != nil, oldValue == nil { covered() } } }
+    @Published var filesPick: FilesPick? { didSet { if filesPick != nil, oldValue == nil { covered() } } }
+    /// Files that are copied before they go (`OutgoingFiles`).
+    @Published var preparing: (words: String, work: Preparation)?
+    /// What arrived last, until it was looked at or closed.
+    @Published var received: [URL] = []
+    /// Where the person looked through the other computer's folders last.
+    private(set) lazy var folders = FolderModel(peer: state.name)
+    /// How many times the session was connected.
+    private(set) var connections = 0
     /// The mouse belongs to the other computer (iPad).
     @Published var isCaptured = false
     @Published private(set) var isOnMonitor = false
@@ -43,6 +54,9 @@ final class SessionModel: ObservableObject {
     var controlFrame = CGRect.zero
     var unlockFrame = CGRect.zero
     var hintFrame = CGRect.zero
+    var transferFrame = CGRect.zero
+    var receivedFrame = CGRect.zero
+    private var receivedEnds: DispatchWorkItem?
     private var barEnds: DispatchWorkItem?
     /// The screen lays out again.
     var onLayout: () -> Void = {}
@@ -78,6 +92,7 @@ final class SessionModel: ObservableObject {
         link.makeSound = { SoundPlayer(muted: $0) }
         link.onState = { [weak self] s in DispatchQueue.main.async { self?.apply(s) } }
         link.onNotice = { [weak self] t, s in DispatchQueue.main.async { self?.say(t, seconds: s) } }
+        link.onReceived = { [weak self] u in DispatchQueue.main.async { self?.arrived(u) } }
         link.onPicture = { layer.keep($0, of: $1) }
         link.onStats = { [weak self] s in DispatchQueue.main.async { if self?.showsStats == true { self?.stats = s } } }
         link.onCursor = { [weak self] c in
@@ -139,12 +154,17 @@ final class SessionModel: ObservableObject {
             isCaptured = false
             showsHelp = false
             showsBar = false
+            // While it connects again, the folders stay and say so.
+            if s.phase == .stopped, filesPage == .folders { filesPage = nil }
             if was.phase == .streaming { controls.releaseAll() }
         } else if was.phase != .streaming {
+            connections += 1
+            folders.browser.peer = s.name
             AppModel.shared.reload()
             UIAccessibility.post(notification: .announcement, argument: "Connected to \(s.name)")
             if !Preferences.barShown { showBarOnce() }
         }
+        if s.files?.busy == true, was.files?.busy != true, let p = s.files?.progress { UIAccessibility.post(notification: .announcement, argument: p) }
         if s.pairing != nil, was.pairing == nil { UIAccessibility.post(notification: .screenChanged, argument: nil) }
         AppSound.shared.plays(id, s.phase == .streaming && s.soundOffered && !s.muted ? link : nil)
         onLayout()
@@ -218,6 +238,24 @@ final class SessionModel: ObservableObject {
         Preferences.touchMode = m
     }
 
+    /// One of Glide's own pages opens over the picture.
+    private func covered() {
+        controls.releaseAll()
+        isCaptured = false
+    }
+
+    /// Files are here. The line about it goes away by itself; they stay in the list of received files.
+    private func arrived(_ urls: [URL]) {
+        guard !isOver, !urls.isEmpty else { return }
+        received = urls
+        UIAccessibility.post(notification: .announcement, argument: urls.count == 1 ? "Received \(urls[0].lastPathComponent)" : "Received \(urls.count) items")
+        receivedEnds?.cancel()
+        guard !UIAccessibility.isVoiceOverRunning else { return }
+        let w = DispatchWorkItem { [weak self] in self?.received = [] }
+        receivedEnds = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: w)
+    }
+
     /// A question opens: nothing stays held there, and the mouse answers it.
     func willAsk() {
         controls.releaseAll()
@@ -248,6 +286,17 @@ final class SessionModel: ObservableObject {
         link.paste(text)
     }
 
+    func paste(_ p: Pasted) {
+        if let t = p.text, !t.isEmpty { paste(t); return }
+        guard state.clipboardImages, let image = p.image else { return }
+        let most = state.clipboardMaxBytes, link = link
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            // A photo becomes a PNG, and smaller if it has to.
+            if let png = ClipboardImage.png(from: image, maxBytes: most) { link.paste(ClipboardPayload(png: png)); return }
+            DispatchQueue.main.async { self?.say("That picture can't be pasted.") }
+        }
+    }
+
     /// iOS asks whether Glide may read the clipboard: a menu can't have the system's own paste button.
     func typeClipboard() {
         guard let t = UIPasteboard.general.string, !t.isEmpty else { say("There is no text in the clipboard."); return }
@@ -270,16 +319,21 @@ final class SessionModel: ObservableObject {
     func copy() {
         guard !isBusyCopying else { return }
         isBusyCopying = true
-        link.copy { [weak self] text, isPrivate in
+        link.copy { [weak self] r in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isBusyCopying = false
-                guard let text, !text.isEmpty else { self.say("Nothing was copied. Select some text there first."); return }
-                if isPrivate {
-                    // A secret: not to other devices, and not for long.
-                    UIPasteboard.general.setItems([["public.utf8-plain-text": text]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
-                } else { UIPasteboard.general.string = text }
-                self.say("Copied to this \(AppModel.shared.words.device).", seconds: 2)
+                guard !r.isEmpty else {
+                    self.say(r.problem ?? "Nothing was copied. Select \(self.state.clipboardImages ? "something" : "some text") there first.")
+                    return
+                }
+                // As it came: nothing here unpacks the picture.
+                var item: [String: Any] = [:]
+                if let t = r.text { item[UTType.utf8PlainText.identifier] = t }
+                if let p = r.png { item[UTType.png.identifier] = p }
+                // A secret: not to other devices, and not for long.
+                UIPasteboard.general.setItems([item], options: r.isPrivate ? [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)] : [:])
+                self.say("Copied\(r.text == nil ? " the picture" : "") to this \(AppModel.shared.words.device).", seconds: 2)
             }
         }
     }
@@ -306,6 +360,9 @@ final class SessionModel: ObservableObject {
         controls.releaseAll()
         release()
         network.stop()
+        preparing?.work.isOver = true
+        preparing = nil
+        link.stopBrowsing()
         link.close()
         onClose()
     }

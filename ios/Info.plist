@@ -21,6 +21,8 @@
 	<key>NSLocalNetworkUsageDescription</key><string>Glide connects to your computers in this network, and finds the ones that are waiting to be paired.</string>
 	<key>NSBonjourServices</key>
 	<array><string>_glide._tcp</string></array>
+	<!-- "Save Image" in iOS's own sheet for a received picture. Glide itself never reads or changes the library. -->
+	<key>NSPhotoLibraryAddUsageDescription</key><string>Glide puts a received picture in your library when you choose to save it there.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key><true/>

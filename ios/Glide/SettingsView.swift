@@ -8,6 +8,7 @@ struct SettingsView: View {
     @AppStorage(Preferences.keepKey) private var keeps = true
     @AppStorage(Preferences.controllersKey) private var controllers = true
     @State private var showsGestures = false
+    @State private var showsReceived = false
     @State private var key = ""
     private var device: String { AppModel.shared.words.device }
 
@@ -30,6 +31,7 @@ struct SettingsView: View {
                 } footer: { Text("A controller that is connected to this \(device) works there while you see that computer.") }
                 Section {
                     Button { showsGestures = true } label: { row("Gestures") }
+                    Button { showsReceived = true } label: { row("Received files") }.accessibilityIdentifier("received-files")
                     Link(destination: URL(string: "https://github.com/sudoBrandino/glide/blob/main/docs/PRIVACY.md")!) { row("Privacy") }
                     Link(destination: URL(string: "https://github.com/sudoBrandino/glide")!) { row("Source code") }
                     Link(destination: URL(string: "https://getglide.dev")!) { row("Glide for your computers") }
@@ -44,6 +46,7 @@ struct SettingsView: View {
         }
         .tint(Theme.accent)
         .sheet(isPresented: $showsGestures) { GestureSheet(mode: Preferences.touchMode) }
+        .sheet(isPresented: $showsReceived) { ReceivedSheet(received: AppModel.shared.received) }
         // Off deletes the pictures at once.
         .onChange(of: keeps) { _, _ in AppModel.shared.reload() }
         // Also in a session that another window shows.

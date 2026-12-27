@@ -10,7 +10,7 @@ only: an iPhone or iPad can't be controlled.
 - One protocol implementation: the app uses `GlideCore`, the same code as the Mac app.
 - Most of the code is tested on Linux. A simulator run checks the rest.
 
-Not in the first version: files, pictures on the clipboard, several displays at once, a meeting point, Glide
+Not there yet: files that are copied on one side and pasted on the other, several displays at once, a meeting point, Glide
 Cloud, waking a computer, touch as such on the other computer (it arrives as a mouse), and the microphone. The app
 announces none of it but touch, which comes with the pen, so a host sends nothing about the rest.
 
@@ -19,7 +19,7 @@ announces none of it but touch, which comes with the pen, so a host sends nothin
 | Part | Where | Runs on |
 |---|---|---|
 | Protocol, crypto, pairing, saved computers, UDP video | `mac/Sources/GlideCore` (shared) | Mac, iOS, Linux (tests) |
-| The connection, gestures, zoom, keys, paste | `ios/Kit` (`GlideKit`) | iOS, Mac, Linux (tests) |
+| The connection, gestures, zoom, keys, paste, the files and pictures around it | `ios/Kit` (`GlideKit`) | iOS, Mac, Linux (tests) |
 | Screens, video layer, Keychain, system input | `ios/Glide` | iOS |
 | Video decoder and sound player | `mac/Sources/glide-host/Viewer/{Decoder,SoundPlayer}.swift`, compiled into the app as they are | Mac, iOS |
 
@@ -29,7 +29,9 @@ command line tools to ask (`Tailscale.swift`) and another output unit (`SoundPla
 
 `GlideKit` never imports UIKit. On Linux, small stand-ins replace Apple's modules: `CryptoKit` is swift-crypto, `Network` a TCP connection over sockets.
 The tests then run a real session against `tools/mock_host.py`. The stand-ins are never part of
-the app.
+the app. `DarwinStandIn` has the few file calls that Linux names differently; extended attributes don't exist there, so
+the mark of a downloaded file isn't tested. What `GlideCore` asks about files that this computer shows to others
+(`ManagedPermissions`, `HostDisks`) is a stub that says no in `Core/NoCloud.swift`: the app shows none.
 
 The Mac's `ViewerSession` holds connection, window and menus in one class. The app doesn't copy it:
 `SessionLink` does the connection only, without any interface, on one queue. The Mac app could use it later.
@@ -202,13 +204,40 @@ session shows it as an alert as soon as no sheet or menu is open.
 
 ## Clipboard
 
-Text only, and only when asked. The app connects with clipboard sync off (caps bit 24, §5):
+Text and pictures, and only when asked. The app connects with clipboard sync off (caps bit 24, §5):
 
 - **Paste** uses the system's paste button, so iOS never asks. It turns sync on, sends the text, presses ⌘V
   or Ctrl+V a quarter of a second later and turns sync off again. Hosts apply a clipboard a moment after they get it.
 - **Copy** turns sync on, presses ⌘C or Ctrl+C, waits up to two seconds for the text, puts it on the
   device's clipboard and turns sync off. Text marked private is only offered on this device and for two minutes.
-- With an older host there is neither.
+- **Pictures** go as PNG (`capsPNG`), up to the size that the host names. The paste button takes any picture; `ClipboardImage` turns
+  it into a PNG with at most 4096 pixels on the longer side and makes it smaller until it fits. If text is
+  there too, the text wins. The keys are pressed only once the picture has left and half a second more. *Copy* then waits up to four seconds.
+  A picture from the host is refused before any decoder sees it if it isn't a PNG or has more than 64 million pixels
+  (`ClipboardPNG`). One marked private is treated like private text.
+- With an older host there is neither. One without pictures still takes text.
+
+## Files
+
+The app says `files` in its hello, but not the parts it doesn't have (`streams`, `secureScreens`, `viewerFileClip`).
+Sending, receiving, going on after a lost connection and the folders are `ViewerFiles`, `KeptTransfers` and `FileBrowser` from
+`GlideCore`, as on the Mac. `LinkFiles.swift` connects them to `SessionLink`.
+
+- **More → Files** has *Send files…*, *Send photos…*, *Browse* with the computer's name, and *Received files*. What the host doesn't
+  take isn't there. *Received files* is in the settings, too, so it works without a session.
+- **What is sent** is copied first, into a folder of the app's own (`DropFolder`), and deleted when the transfer has ended. So the right to
+  read a picked file is given back at once, and a transfer can go on later with the same bytes. Within the device's own
+  storage such a copy takes no room. The photo picker gives only what was picked and needs no permission.
+- **What arrives** is in `Application Support/Glide/Received`: not in a backup, readable after the first unlock, and kept until somebody deletes
+  it. The share sheet opens it or saves it elsewhere. As with the other viewers, a paired host can send files unasked. Nothing is opened by itself.
+- **Browse** shows the other computer's folders in a sheet: download files and folders, send into the open folder, make a folder. The
+  numbers of folders count for one connection only. So what was picked for a folder isn't sent if the connection changed meanwhile.
+- **A pill** at the bottom shows the progress, with a cross that cancels. Another one says what arrived; it goes after 15 seconds,
+  or stays while VoiceOver is on.
+- While a sheet is open, keys, mouse and game controllers stay in the app, and held keys are released.
+- **In the background** a transfer goes on for the 20 seconds that the connection is kept. After that it waits, and goes on at
+  return if the host can (§6.9). Leaving the session ends it.
+- The search for a direct way waits while files move.
 
 ## Look
 
@@ -226,8 +255,8 @@ permission, the icon from `brand/`, draft texts in `ios/AppStore.md`. Xcode Clou
 ## Tests
 
 1. `swift test` in `ios/Kit` on Linux: gestures, zoom, keys, paste, and the connection against the
-   mock host: pairing, refusal, a changed key, reconnecting, background, pen and game controllers.
+   mock host: pairing, refusal, a changed key, reconnecting, background, pen, game controllers, pictures on the clipboard, files and folders.
 2. `.github/workflows/ios.yml`: first the Linux tests, then on one Mac the app in the simulator against the
    mock host, with screenshots as artifacts. Only for changes to the app, or by hand.
-3. Not covered by either: how it feels, real decoders and networks, Pencil, game controllers, pointer capture and external displays. That needs a real
+3. Not covered by either: how it feels, the system's pickers and share sheet, real decoders and networks, Pencil, game controllers, pointer capture and external displays. That needs a real
    iPhone and iPad.

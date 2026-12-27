@@ -74,7 +74,7 @@ final class SessionController: UIViewController {
         model.$state.map(\.asksForPassword).removeDuplicates().sink { [weak self] on in self?.surface.typesSecret = on }.store(in: &changes)
         model.$isCaptured.removeDuplicates().sink { [weak self] on in DispatchQueue.main.async { self?.captureChanged(on) } }.store(in: &changes)
         model.$showsBar.removeDuplicates().sink { [weak self] _ in DispatchQueue.main.async { self?.barChanged() } }.store(in: &changes)
-        model.$showsHelp.removeDuplicates().sink { [weak self] on in
+        Publishers.CombineLatest3(model.$showsHelp, model.$filesPage.map { $0 != nil }, model.$filesPick.map { $0 != nil }).map { $0 || $1 || $2 }.removeDuplicates().sink { [weak self] on in
             // The sheet gets the keys, then the picture again.
             DispatchQueue.main.async { if on { self?.view.endEditing(true) } else { self?.surface.takeKeys() } }
         }.store(in: &changes)
@@ -128,7 +128,7 @@ final class SessionController: UIViewController {
     /// A menu of the bar brought up iOS's keyboard when the picture had the keys (seen on iOS 27.2). With a real
     /// keyboard none comes up, and its keys go on reaching the other computer.
     private func barChanged() {
-        if !model.showsBar { if !model.showsHelp { surface.takeKeys() } } else if !hasRealKeyboard, surface.isFirstResponder { surface.resignFirstResponder() }
+        if !model.showsBar { if !model.isCovered { surface.takeKeys() } } else if !hasRealKeyboard, surface.isFirstResponder { surface.resignFirstResponder() }
     }
 
     private var hasRealKeyboard: Bool {

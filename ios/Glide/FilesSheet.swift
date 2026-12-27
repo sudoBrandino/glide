@@ -1,0 +1,354 @@
+import GlideCore
+import GlideKit
+import PhotosUI
+import QuickLook
+import SwiftUI
+
+// MARK: Over the picture
+
+/// What is on its way, with Cancel.
+struct TransferPill: View {
+    var text: String
+    var cancel: () -> Void
+
+    var body: some View {
+        FilesPill(symbol: "arrow.up.arrow.down", text: text) {
+            Button(action: cancel) { Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(Circle()) }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Cancel the transfer")
+                .accessibilityIdentifier("cancel-transfer")
+        }
+    }
+}
+
+/// What has arrived. It is in the list of received files, too.
+struct ReceivedPill: View {
+    var urls: [URL]
+    var share: () -> Void
+    var close: () -> Void
+
+    var body: some View {
+        FilesPill(symbol: "tray.and.arrow.down", text: urls.count == 1 ? "Received “\(urls[0].lastPathComponent)”" : "Received \(urls.count) items") {
+            HStack(spacing: 4) {
+                Button(action: share) { Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44).background(Theme.accent, in: Circle()) }
+                    .accessibilityLabel("Open or save")
+                    .accessibilityIdentifier("share-received")
+                Button(action: close) { Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(Circle()) }
+                    .accessibilityLabel("Close")
+            }
+            .buttonStyle(.plain)
+        }
+    }
+}
+
+private struct FilesPill<Buttons: View>: View {
+    var symbol: String
+    var text: String
+    @ViewBuilder var buttons: Buttons
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: symbol).accessibilityHidden(true)
+            Text(text).monospacedDigit().lineLimit(3).truncationMode(.middle).multilineTextAlignment(.leading).accessibilityAddTraits(.updatesFrequently)
+            buttons
+        }
+        .font(.subheadline.weight(.medium))
+        .foregroundStyle(.white)
+        .padding(.leading, 16).padding([.trailing, .vertical], 4)
+        .background(BarBack(shape: RoundedRectangle(cornerRadius: 26, style: .continuous)))
+        .frame(maxWidth: 480)
+        .transition(.opacity)
+        .environment(\.colorScheme, .dark)
+    }
+}
+
+/// The system's own sheet: other apps, "Save to Files", AirDrop.
+struct ShareSheet: UIViewControllerRepresentable {
+    var urls: [URL]
+    var done: () -> Void
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let c = UIActivityViewController(activityItems: urls, applicationActivities: nil)
+        c.completionWithItemsHandler = { _, _, _, _ in done() }
+        return c
+    }
+    func updateUIViewController(_ c: UIActivityViewController, context: Context) {}
+}
+
+/// The pages about files, over a session.
+struct FilesPages: ViewModifier {
+    @ObservedObject var model: SessionModel
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(item: $model.filesPage) { p in
+                switch p {
+                case .folders: FoldersSheet(model: model, folders: model.folders)
+                case .received: ReceivedSheet(received: AppModel.shared.received)
+                case let .share(urls): ShareSheet(urls: urls) { model.filesPage = nil }.presentationDetents([.medium, .large]).ignoresSafeArea()
+                }
+            }
+            .modifier(FilePickers(pick: $model.filesPick, files: { model.send($0) }, photos: { model.send($0) }))
+    }
+}
+
+// MARK: The other computer's folders
+
+private struct FoldersSheet: View {
+    @ObservedObject var model: SessionModel
+    @ObservedObject var folders: FolderModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var pick: FilesPick?
+    /// The folder that is open when the person starts to pick, for as long as they do.
+    @State private var into: ((UInt32) -> Void)?
+    @State private var selects = false
+    @State private var selected: Set<UInt32> = []
+    @State private var namesFolder = false
+    @State private var name = ""
+
+    private var browser: FileBrowser { folders.browser }
+    private var downloads: Bool { model.state.files?.downloads == true }
+    private var sends: Bool { model.state.files?.sends == true && browser.folder != nil }
+
+    var body: some View {
+        NavigationStack {
+            list
+                .navigationTitle(browser.path.last?.name ?? model.state.name).navigationBarTitleDisplayMode(.inline)
+                .toolbarTitleMenu { way }
+                .toolbar { bar }
+                .safeAreaInset(edge: .bottom) { bottom }
+        }
+        .tint(Theme.accent)
+        .modifier(FilePickers(pick: $pick, files: { model.send($0, into: into) }, photos: { model.send($0, into: into) }))
+        .alert("New folder", isPresented: $namesFolder) {
+            TextField("Name", text: $name)
+            Button("Make") { browser.makeFolder(name) }
+            Button("Cancel", role: .cancel) {}
+        }
+        .alert(folders.note ?? "", isPresented: Binding(get: { folders.note != nil }, set: { if !$0 { folders.note = nil } })) { Button("OK") {} }
+        .onAppear { model.link.browse(browser) }
+        .onDisappear { model.link.stopBrowsing() }
+        // Numbers of another folder.
+        .onChange(of: browser.path) { _, _ in endSelecting() }
+    }
+
+    @ViewBuilder private var list: some View {
+        if let p = browser.problem, !p.isEmpty {
+            ContentUnavailableView {
+                Label("This folder can’t be shown", systemImage: "folder.badge.questionmark")
+            } description: { Text(p) } actions: {
+                if model.state.phase == .streaming { Button("Try again") { browser.reload() } }
+            }
+        } else if browser.entries.isEmpty {
+            if browser.loading { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) } else { ContentUnavailableView("Nothing in this folder", systemImage: "folder") }
+        } else {
+            List {
+                Section {
+                    ForEach(browser.entries, id: \.id) { row($0) }
+                } footer: { if browser.cutShort { Text("There is more in this folder than can be listed.") } }
+            }
+            .listStyle(.plain)
+            .refreshable { browser.reload() }
+        }
+    }
+
+    private func row(_ e: FolderEntry) -> some View {
+        let opens = FileBrowser.canOpen(e), gets = FileBrowser.canGet(e) && downloads
+        return HStack(spacing: 12) {
+            Button { tap(e) } label: {
+                HStack(spacing: 12) {
+                    if selects { Image(systemName: selected.contains(e.id) ? "checkmark.circle.fill" : "circle").foregroundStyle(selected.contains(e.id) ? Theme.accent : Theme.faint) }
+                    Image(systemName: opens ? "folder.fill" : "doc").foregroundStyle(opens ? Theme.accent : Theme.faint).frame(width: 28).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(e.name).foregroundStyle(Theme.ink).lineLimit(2).truncationMode(.middle)
+                        if let d = details(e, opens) { Text(d).font(.footnote).foregroundStyle(Theme.faint) }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(selects ? !gets : !opens && !gets)
+            .accessibilityHint(selects ? "" : opens ? "Opens the folder" : gets ? "Downloads the file" : "")
+            .accessibilityAddTraits(selects && selected.contains(e.id) ? .isSelected : [])
+            if gets, !selects {
+                Button { get([e.id]) } label: { Image(systemName: "arrow.down.circle").font(.title3).frame(width: 44, height: 44).contentShape(Rectangle()) }
+                    .buttonStyle(.plain).foregroundStyle(Theme.accent)
+                    .accessibilityLabel("Download \(e.name)")
+            }
+        }
+    }
+
+    private func details(_ e: FolderEntry, _ opens: Bool) -> String? {
+        var all: [String] = []
+        if !opens { all.append(FileOffers.byteText(e.size)) }
+        if e.mtimeMs > 0, e.mtimeMs <= FileTimes.maxMs { all.append(Date(timeIntervalSince1970: Double(e.mtimeMs) / 1000).formatted(date: .abbreviated, time: .shortened)) }
+        return all.isEmpty ? nil : all.joined(separator: " · ")
+    }
+
+    private func tap(_ e: FolderEntry) {
+        if selects {
+            if selected.remove(e.id) == nil { selected.insert(e.id) }
+        } else if FileBrowser.canOpen(e) { browser.open(e) } else { get([e.id]) }
+    }
+
+    private func get(_ ids: [UInt32]) {
+        browser.get(ids, into: AppModel.shared.received.folder)
+        endSelecting()
+    }
+
+    private func endSelecting() {
+        selects = false
+        selected = []
+    }
+
+    /// The folders that this one is in, then the places to start from.
+    @ViewBuilder private var way: some View {
+        Section {
+            ForEach(Array(browser.path.enumerated().dropLast().reversed()), id: \.offset) { i, s in Button(s.name, systemImage: "folder") { browser.open(step: i) } }
+        }
+        Section { ForEach(browser.places, id: \.id) { p in Button(p.name, systemImage: "externaldrive") { browser.open(p) } } }
+    }
+
+    @ToolbarContentBuilder private var bar: some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            if browser.canGoUp {
+                Button { browser.goUp() } label: { Image(systemName: "chevron.up") }.accessibilityLabel("The folder above").accessibilityIdentifier("folder-up")
+            }
+        }
+        ToolbarItemGroup(placement: .topBarTrailing) {
+            Menu {
+                if sends {
+                    Section {
+                        Button("Send files here…", systemImage: "doc.badge.plus") { choose(.files) }
+                        Button("Send photos here…", systemImage: "photo") { choose(.photos) }
+                        Button("New folder…", systemImage: "folder.badge.plus") { name = ""; namesFolder = true }
+                    }
+                }
+                if downloads, !browser.entries.isEmpty { Button("Select", systemImage: "checkmark.circle") { selects = true } }
+                Section("Sort by") {
+                    order("Name", .name, up: true)
+                    order("Date", .date, up: false)
+                    order("Size", .size, up: false)
+                }
+                Toggle("Hidden files", isOn: Binding(get: { browser.showsHidden }, set: { browser.showsHidden = $0 }))
+            } label: { Image(systemName: "ellipsis.circle") }
+                .accessibilityLabel("More").accessibilityIdentifier("folder-more")
+            CloseButton { dismiss() }.keyboardShortcut(.cancelAction)
+        }
+    }
+
+    private func order(_ title: String, _ o: FileBrowser.Order, up: Bool) -> some View {
+        // The same one again: the other way round.
+        Button { browser.sort(by: o, ascending: browser.order == o ? !browser.ascending : up) } label: {
+            if browser.order == o { Label(title, systemImage: browser.ascending ? "chevron.up" : "chevron.down") } else { Text(title) }
+        }
+    }
+
+    private func choose(_ p: FilesPick) {
+        into = browser.putting()
+        if into != nil { pick = p }
+    }
+
+    @ViewBuilder private var bottom: some View {
+        VStack(spacing: 8) {
+            if let t = model.transfer {
+                TransferPill(text: t) { model.cancelTransfer() }
+            } else if !model.received.isEmpty {
+                HStack {
+                    Text(model.received.count == 1 ? "Received “\(model.received[0].lastPathComponent)”" : "Received \(model.received.count) items").lineLimit(2).truncationMode(.middle)
+                    Spacer(minLength: 12)
+                    ShareLink(items: model.received) { Label("Open or save", systemImage: "square.and.arrow.up") }.labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
+                }
+                .font(.subheadline.weight(.medium)).padding(.horizontal, 16)
+                .background(Theme.quiet, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            } else if let n = model.notice {
+                Text(n).font(.subheadline).foregroundStyle(Theme.faint).multilineTextAlignment(.center)
+            }
+            if selects {
+                HStack {
+                    Button("Cancel") { endSelecting() }
+                    Spacer()
+                    Button(selected.isEmpty ? "Download" : "Download \(selected.count)") { get(Array(selected)) }.buttonStyle(.borderedProminent).disabled(selected.isEmpty)
+                }
+            }
+        }
+        .padding(.horizontal, 16).padding(.vertical, model.transfer == nil && model.received.isEmpty && model.notice == nil && !selects ? 0 : 8)
+        .frame(maxWidth: .infinity)
+        .background(.bar)
+    }
+}
+
+// MARK: What came from other computers
+
+/// Also without a session: from the settings.
+struct ReceivedSheet: View {
+    var received: ReceivedFiles
+    @Environment(\.dismiss) private var dismiss
+    @State private var items: [ReceivedFiles.Item]?
+    @State private var shown: URL?
+    @State private var asks = false
+    @State private var problem: String?
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let items, !items.isEmpty {
+                    List {
+                        Section {
+                            ForEach(items) { row($0) }.onDelete { at in delete(at.map { items[$0] }) }
+                        } footer: { Text("Only on this \(AppModel.shared.words.device), and not in a backup. They stay until you delete them.") }
+                    }
+                } else if items != nil {
+                    ContentUnavailableView("No files yet", systemImage: "tray", description: Text("What you download from your computers, or what they send, shows up here."))
+                } else { ProgressView() }
+            }
+            .navigationTitle("Received files").navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if items?.isEmpty == false { Button("Delete all", role: .destructive) { asks = true } }
+                }
+                ToolbarItem(placement: .topBarTrailing) { CloseButton { dismiss() }.keyboardShortcut(.cancelAction) }
+            }
+        }
+        .tint(Theme.accent)
+        .quickLookPreview($shown)
+        .confirmationDialog("Delete all received files from this \(AppModel.shared.words.device)?", isPresented: $asks, titleVisibility: .visible) {
+            Button("Delete all", role: .destructive) { delete(items ?? []) }
+        }
+        .alert(problem ?? "", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) { Button("OK") {} }
+        .task { await look() }
+    }
+
+    private func row(_ i: ReceivedFiles.Item) -> some View {
+        HStack(spacing: 12) {
+            Button { if !i.isFolder { shown = i.url } } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: i.isFolder ? "folder.fill" : "doc").foregroundStyle(i.isFolder ? Theme.accent : Theme.faint).frame(width: 28).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(i.name).foregroundStyle(Theme.ink).lineLimit(2).truncationMode(.middle)
+                        Text("\(FileOffers.byteText(i.bytes)) · \(i.date.formatted(date: .abbreviated, time: .shortened))").font(.footnote).foregroundStyle(Theme.faint)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(i.isFolder)
+            ShareLink(item: i.url) { Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44).contentShape(Rectangle()) }
+                .buttonStyle(.plain).foregroundStyle(Theme.accent)
+                .accessibilityLabel("Open or save \(i.name)")
+        }
+    }
+
+    private func look() async {
+        let received = received
+        items = await Task.detached { received.all() }.value
+    }
+
+    private func delete(_ gone: [ReceivedFiles.Item]) {
+        for i in gone {
+            do { try received.delete(i) } catch { problem = "“\(i.name)” couldn’t be deleted." }
+        }
+        Task { await look() }
+    }
+}
