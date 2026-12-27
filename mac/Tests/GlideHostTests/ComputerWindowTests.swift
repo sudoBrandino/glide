@@ -116,6 +116,27 @@ import Testing
         #expect(editor.nearby?.frame.width == address.frame.width)
     }
 
+    /// It said "Can't listen on port 7420" for up to half a minute after Glide was listening again.
+    @Test func theBottomLineFollowsTheHost() async throws {
+        let list = ConnectionListController(load: { ViewerConfig() })
+        defer { list.window.setFrameAutosaveName("") }
+        var line = "Can't listen"
+        list.thisComputer = { (line, "Settings…") }
+        list.refreshFooter()
+        let shown = try #require(views(NSTextField.self, in: list.window.contentView).first { $0.stringValue == line })
+        line = "Ready."
+        HostStatus.shared.update { _ in }
+        for _ in 0..<100 where shown.stringValue != line { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(shown.stringValue == line)
+    }
+
+    @Test func aPortThatAnOlderGlideStillHasIsNoErrorAtFirst() {
+        #expect((0..<3).allSatisfy { Server.listenProblem(.posix(.EADDRINUSE), on: "port 7420", failures: $0) == nil })
+        for (error, failures) in [(NWError.posix(.EADDRINUSE), 3), (.posix(.EADDRINUSE), .max), (.posix(.EACCES), 0)] {
+            #expect(Server.listenProblem(error, on: "port 7420", failures: failures)?.hasPrefix("Can't listen on port 7420") == true)
+        }
+    }
+
     @Test func aFailedConnectionIsToldInWords() {
         #expect(NWError.posix(.ECONNREFUSED).words == "Connection refused")
     }

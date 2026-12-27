@@ -318,6 +318,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
             guard let self, self.editor == nil else { return }
             self.reload()
         }
+        NotificationCenter.default.addObserver(forName: HostStatus.changed, object: nil, queue: .main) { [weak self] _ in self?.refreshFooter() }
         // Before there is room for it, the first computer is scrolled to, and lies under its group's name.
         content.layoutSubtreeIfNeeded()
         reload()
