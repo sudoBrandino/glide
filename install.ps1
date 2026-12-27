@@ -38,10 +38,11 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
   -NoListen        with -Mac: dial only (reverse connect off; the default for a new computer)
   -Listen          forget the Mac's address: Glide only waits for the Mac to connect
   -Yes             unattended: no questions, keep the connection settings unless -Mac or -Listen
-                   says otherwise, no firewall rules, keep "Open Glide when I sign in" as it is,
-                   don't open Glide's window (Glide still starts in the background once, to take
-                   over a 0.7 setup, unless -NoLaunch). Refuses to update while a session is live
-                   (a Mac controlling this PC, or this PC controlling a Mac) unless -Force
+                   says otherwise, no firewall rules, keep "Open Glide when I sign in" as it is.
+                   Glide starts at the end as it does at sign-in: with its window if "Open Glide
+                   when I sign in" is on, else without (-NoLaunch: not at all). Refuses to update
+                   while a session is live (a Mac controlling this PC, or this PC controlling a
+                   Mac) unless -Force
   -Force           with -Yes or -Uninstall: act even while a session is live (it disconnects)
   -NoLaunch        don't start Glide at the end
   -Uninstall       remove Glide, its shortcut and its sign-in entry; refuses while a session is
@@ -835,7 +836,12 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             }
             return
         }
-        Info 'Windows Firewall has to let the Mac in. Changing it needs administrator rights (Windows asks).'
+        $missing = $todo.Count -gt 0 -or $todoTs.Count -gt 0
+        if ($missing) {
+            Info 'Windows Firewall has to let the Mac in. Changing it needs administrator rights (Windows asks).'
+        } else {
+            Info 'Old firewall rules for Glide are left over. Removing them needs administrator rights (Windows asks).'
+        }
         # Only what is missing: a rule that already admits the Mac (perhaps narrowed to its IP by
         # the user) is left as it is.
         $what = @($todo | ForEach-Object { "$($_.Label) (TCP $($_.Port))" }) -join ' and '
@@ -850,7 +856,13 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         if ($todo.Count -eq 0) { $question = $question.Substring(0, 1).ToUpper() + $question.Substring(1) }
         if ($todoTs.Count -gt 0) { Info "The Tailscale rule applies only on the $tsAlias adapter (Public profile) and only to tailnet addresses." }
         if (-not (Confirm "${question}?" $true)) {
-            Info 'No firewall rules. Windows asks on the first connection from the Mac instead.'
+            if ($todo.Count -gt 0) {
+                Info 'No firewall rules. Windows asks on the first connection from the Mac instead.'
+            } elseif ($missing) {
+                Info 'No rule for the Tailscale adapter.'
+            } else {
+                Info 'The old rules stay. This computer -> Repair in Glide removes them.'
+            }
             return
         }
         $remoteList = @()
@@ -1126,9 +1138,11 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             # 5. Start it. In the background first: the first start takes over a 0.7 setup (sign-in
             # entries, control of this PC) and starts the host agent if this PC can be controlled.
             if (-not $NoLaunch) {
+                # With "Open Glide when I sign in" on, that start opens its window, too.
+                $opens = Get-Autostart (Read-ViewerConfig)
                 $started = Start-Background $exe
                 if ($started -and $script:GlideWasRunning) { Ok 'started Glide again (it was running)' }
-                if ($started -and $Interactive -and (Confirm 'Open Glide now?' $true)) {
+                if ($started -and $Interactive -and ($opens -or (Confirm 'Open Glide now?' $true))) {
                     Start-Sleep -Milliseconds 800
                     Start-Exe $exe
                     Ok 'opened Glide'
