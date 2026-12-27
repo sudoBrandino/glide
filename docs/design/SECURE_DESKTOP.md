@@ -336,6 +336,10 @@ waiting times make that hard to use, but don't exclude it.
 - **The set-up window** talks to the service over a third pipe that accepts elevated administrators only. In the
   token of an administrator's ordinary programs that group only forbids, and the pipe has the label for high
   integrity as well. It takes one window at a time.
+  - A service that starts right after another one has stopped can find the name still taken: Windows hears that a service has
+    stopped before its process is gone. So it tries for ten seconds. Each try creates the first instance or fails, and the
+    service never joins a pipe that is there already. If the name stays taken, the event log says so, and set-up doesn't work
+    until the next start.
   - The window hears the Mac's name and which step comes next, never the code. It sends the code that the person
     typed, once for each attempt, and the permissions they chose.
   - The service takes the account from Windows. It opens set-up only for the session at the PC's screen, unlocked,

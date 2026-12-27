@@ -11,7 +11,7 @@ use crate::secure::hands::Left;
 use crate::secure::redraw::Slow;
 use crate::secure::pipe_c::{self, FromWindow, ToWindow};
 use crate::secure::pipe_h::{FromHelper, ToHelper};
-use crate::secure::service::{Kept, Restart, Service, LOOK_EVERY};
+use crate::secure::service::{patiently, Kept, Restart, Service, LOOK_EVERY};
 use crate::secure::wire::Input;
 use crate::secure::store::{decode_key, encode_key, List, KEY_FILE_LEN, MAX_LIST};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -25,6 +25,9 @@ use zeroize::{Zeroize, Zeroizing};
 const PATIENCE: Duration = Duration::from_secs(2);
 /// Messages that wait for the service. The broker waits when there are more.
 const WAITING: usize = 16;
+/// So often it tries to get the name of the set-up window's pipe, and how long it waits before each try. A service that has just
+/// stopped says so to Windows before its process is gone, and until then that has the name. The set-up window waits longer.
+const NAME_TRIES: (u32, Duration) = (100, Duration::from_millis(100));
 /// How soon it tries again to write the list: each time after twice as long, up to the second.
 const SAVE_AGAIN: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(10));
 /// At least so long between two looks, whatever the broker says.
@@ -191,10 +194,16 @@ pub fn run() -> Result<()> {
         // Elevated administrators only: in the token of an administrator's ordinary programs, that group only forbids.
         let access = Access::new(&format!("O:SYG:SYD:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;{:#x};;;BA)S:(ML;;NRNWNX;;;HI)", super::PIPE_CLIENT))?;
         // The name can't be taken while the service runs. If another program has it already, everything but set-up works.
-        match Name::take(PIPE_C, &access) {
-            Ok(name) => drop(std::thread::Builder::new().name("setup".into()).spawn(move || serve_windows(&name, &access, &inbox)).map_err(|e| format!("thread: {e}"))?),
-            Err(e) => log(SERVICE, &format!("No computer can be allowed until this service starts again: {e}")),
-        }
+        let mut first = Some(Name::take(PIPE_C, &access));
+        let run = move || {
+            // Each try is as strict as the first one: the pipe is this service's own from its first instance on, or there is none.
+            let once = || first.take().unwrap_or_else(|| Name::take(PIPE_C, &access));
+            match patiently(NAME_TRIES.0, || std::thread::sleep(NAME_TRIES.1), once) {
+                Ok(name) => serve_windows(&name, &access, &inbox),
+                Err(e) => log(SERVICE, &format!("No computer can be allowed until this service starts again: {e}")),
+            }
+        };
+        std::thread::Builder::new().name("setup".into()).spawn(run).map_err(|e| format!("thread: {e}"))?;
     }
     // Aside: a disk that hangs mustn't keep the service from looking at the screen.
     let (to_disk, lists) = sync_channel::<List>(1);

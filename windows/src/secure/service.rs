@@ -78,6 +78,19 @@ impl Kept {
     }
 }
 
+/// Until it works, and at most `tries` times. What the last one said.
+pub fn patiently<T, E>(tries: u32, mut wait: impl FnMut(), mut once: impl FnMut() -> Result<T, E>) -> Result<T, E> {
+    let mut last = once();
+    for _ in 1..tries {
+        if last.is_ok() {
+            break;
+        }
+        wait();
+        last = once();
+    }
+    last
+}
+
 /// Removals that wait for the disk. A broker that sends more is broken.
 const REMOVALS: usize = 64;
 
@@ -1752,6 +1765,23 @@ pub(crate) mod tests {
         s.lock_state(1, seen(true), gone + 4200);
         assert_eq!(result(look(&mut s, &locked(), gone + 4200)), Some(true));
         assert!(s.notes().is_empty() && has(&s.take_log(), "is locked again"));
+    }
+
+    #[test]
+    fn what_is_taken_for_a_moment_is_tried_again() {
+        // How often it was tried and waited for, when it works at the `works`th try.
+        let run = |works: u32| {
+            let (mut tried, mut waited) = (0, 0);
+            let end = patiently(5, || waited += 1, || {
+                tried += 1;
+                if tried >= works { Ok(tried) } else { Err(tried) }
+            });
+            (end, tried, waited)
+        };
+        assert_eq!(run(1), (Ok(1), 1, 0), "nobody waits for what works");
+        assert_eq!(run(3), (Ok(3), 3, 2));
+        assert_eq!(run(5), (Ok(5), 5, 4));
+        assert_eq!(run(6), (Err(5), 5, 4), "it gives up, and says why the last one failed");
     }
 
     #[test]

@@ -22,7 +22,7 @@ $pipeC = '\\.\pipe\GlideSecureSetup'
 $begin = Get-Date
 $problems = [Collections.Generic.List[string]]::new()
 # So many checks run at least, also those that say SKIP. Whoever adds one counts it here. The first one is in both parts.
-$least = @{ 0 = 339; 1 = 258; 2 = 82 }[$Part]
+$least = @{ 0 = 343; 1 = 262; 2 = 82 }[$Part]
 $checks = [Collections.Generic.List[string]]::new()
 # The programs that the test has started.
 $probes = [Collections.Generic.List[object]]::new()
@@ -586,6 +586,28 @@ try {
     Check "all are taken: the broker doesn't share them" (Wait-For { (Get-Log) -match 'GlideSecureBroker: Stopped: other programs have the names' })
     $s.Process.Kill()
     Check 'and serves them when they are free' (Wait-For { Test-Up })
+    # Set-up's: the service never shares it, but it tries for ten seconds, as the one before can take a moment to end.
+    Stop-Both
+    $s = Start-Probe user 'serve', $pipeC, '200'
+    Wait-Until { (Peek-Probe $s) -contains 'created' }
+    $said = @((Get-Log) -match 'No computer can be allowed').Count
+    # The service alone: waiting for the broker as well could take longer than it tries.
+    Start-Service GlideSecure
+    Start-Sleep 1
+    $s.Process.Kill()
+    Check 'pipe C was taken for a moment: the service gets it then' (Wait-For { (Probe admin 'open', $pipeC)[0] -eq 'client: allowed' } 8) (Probe admin 'open', $pipeC)
+    Check 'and the log says nothing of it' (@((Get-Log) -match 'No computer can be allowed').Count -eq $said) (Get-Log)
+    Start-Both
+    Stop-Both
+    $s = Start-Probe user 'serve', $pipeC, '200'
+    Wait-Until { (Peek-Probe $s) -contains 'created' }
+    Start-Both
+    Check 'it stays taken: the log says so' (Wait-For { @((Get-Log) -match 'No computer can be allowed .*GlideSecureSetup: .*Another program has this name').Count -gt $said } 30) (Get-Log)
+    $s.Process.Kill()
+    # An instance of the service's own would keep the name.
+    Check 'and the service has no part in it' (Wait-For { [IO.Directory]::GetFiles('\\.\pipe\') -notcontains $pipeC } 5)
+    Stop-Both
+    Start-Both
     Check 'the key is still the same' ((Get-FileHash "$data\broker.key").Hash -eq $key)
 
     # ---- signing out ----
