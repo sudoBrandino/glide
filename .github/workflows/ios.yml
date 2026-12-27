@@ -115,6 +115,11 @@ jobs:
               --hevc ios/UITests/desktop-windows.h265 --hevc444 "" --h264 "" --fps 30 --pair 2400 --pair-confirm yes --displays 1 --lock-on-key \
               --key-file "$OUT/key-$p" --paired-file "$OUT/paired-$p.json" > "$OUT/host-$p.log" 2>&1 &
           done
+          # A Mac host with power commands and the privacy screen for testPower.
+          "$OUT/venv/bin/python" tools/mock_host.py --bind 127.0.0.1 --port 7524 --name "Studio Mac" --host-type mac \
+            --hevc ios/UITests/desktop.h265 --hevc444 "" --h264 "" --fps 30 --pair 2400 --pair-confirm yes --displays 1 \
+            --power 31 --privacy 55 --privacy-ends-after 8 --lock-on-key \
+            --key-file "$OUT/key-7524" --paired-file "$OUT/paired-7524.json" > "$OUT/host-7524.log" 2>&1 &
           sleep 3; tail -n 3 "$OUT"/host-*.log
       - name: iPhone
         env:
@@ -123,6 +128,14 @@ jobs:
           TEST_RUNNER_WINDOWS: 127.0.0.1:7425
           TEST_RUNNER_SHOTS: ${{ github.workspace }}/out/shots
         run: ios/walk.sh "$IPHONE" iphone
+      - name: iPhone (power & privacy)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          TEST_RUNNER_HOST: 127.0.0.1:7524
+          TEST_RUNNER_SHOTS: ${{ github.workspace }}/out/shots
+        run: |
+          xcrun simctl uninstall "$IPHONE" dev.getglide.ios || true
+          ios/walk.sh "$IPHONE" power testPower
       - name: iPad
         if: ${{ !cancelled() && steps.build.outcome == 'success' && env.IPAD != '' }}
         env:
@@ -154,6 +167,8 @@ jobs:
           if grep -F "has a microphone" "$OUT"/host-*.log; then bad=1; fi
           # ⌘N, ⌘W and ⌘, of the iPad's keyboard: each arrived once, and not in this app.
           for k in 0x11 0x1A 0x36; do n=$(grep -cF "Key usage=$k down" "$OUT/host-7420.log" || true); echo "key $k: $n"; [ "$n" = 1 ] || bad=1; done
+          # Power commands (Lock=0, Shut Down=4) and privacy screen toggle arrived in testPower.
+          for m in "PrivacySwitch" "PowerCommand 0" "PowerCommand 4"; do grep -qF "$m" "$OUT/host-7524.log" || { echo "missing in host-7524.log: $m"; bad=1; }; done
           [ -z "${bad:-}" ]
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}

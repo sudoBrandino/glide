@@ -4,9 +4,9 @@ name: CodeQL
 # what they don't need. The weekly schedule and manual runs analyze all four languages
 # (actions, python, rust, swift). A PR analyzes Rust (~6 min) only when it changes Rust, and
 # never Swift: that takes a Mac for ~21 min, and there are five. Pushes to main analyze Swift
-# only when mac/ (or this workflow / .github/codeql/) changed, so non-Mac merges don't tie up a
-# Mac runner. Only a PR that changes this workflow or .github/codeql/ runs all four, so that a
-# broken setup shows before the merge.
+# only when mac/ or ios/ (or this workflow / .github/codeql/) changed, so non-Apple merges
+# don't tie up a Mac runner. Only a PR that changes this workflow or .github/codeql/ runs all
+# four, so that a broken setup shows before the merge.
 # Third-party actions are pinned to commit SHAs; Dependabot keeps them current.
 on:
   push:
@@ -71,7 +71,7 @@ jobs:
             if unchanged; then swift=false; fi  # only this workflow and its configuration
             if ! unchanged '*.rs' '*Cargo.toml' '*Cargo.lock' '*rust-toolchain.toml' '*.cargo/*'; then others+=', "rust"'; fi
           elif [ "$EVENT" = push ]; then
-            if unchanged 'mac/'; then swift=false; fi
+            if unchanged 'mac/' 'ios/'; then swift=false; fi
             others+=', "rust"'
           else
             others+=', "rust"'
@@ -129,12 +129,16 @@ jobs:
           languages: swift
           build-mode: manual
       - name: Build Swift targets
-        working-directory: mac
         run: |
-          if ! swift build; then
-            echo "::warning::default build system failed; retrying with --build-system native"
-            swift build --build-system native
-          fi
+          (
+            cd mac
+            if ! swift build; then
+              echo "::warning::default build system failed; retrying with --build-system native"
+              swift build --build-system native
+            fi
+          )
+          xcodebuild -project ios/Glide.xcodeproj -scheme Glide \
+            -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
       - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           category: "/language:swift"
