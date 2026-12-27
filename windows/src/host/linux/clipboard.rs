@@ -47,7 +47,7 @@ pub const SECRET: &str = "x-kde-passwordManagerHint";
 /// Marks what Glide itself put on the clipboard; the number names the content.
 const OWN: &str = "application/x-glide-copy-";
 /// Marks Glide's promise of files copied on the other computer (§6.7, §6.8). They are never sent back.
-const PROMISED: &str = "application/x-glide-files";
+pub const PROMISED: &str = "application/x-glide-files";
 
 /// A desktop's clipboard, however it is reached.
 pub trait Board: Send {
@@ -60,6 +60,14 @@ pub trait Board: Send {
     fn clear(&mut self) -> Result<(), String>;
     /// Puts Glide's content there. `secret`: it goes with this object.
     fn set(&mut self, types: Vec<String>, content: Copied, secret: bool) -> Result<(), String>;
+    /// Takes Glide's promised files off the clipboard if they are still what is there.
+    fn clear_promise(&mut self) -> Result<(), String> {
+        self.arrived()?;
+        if self.types().is_some_and(|t| t.iter().any(|m| m == PROMISED)) {
+            self.clear()?;
+        }
+        Ok(())
+    }
     /// Ordinary content of Glide's is there, and would be gone without this object.
     fn stays(&self) -> bool;
     /// Something else may be there since this was asked last, which can't be read and isn't a change.
@@ -447,18 +455,6 @@ impl Link {
         self.device.set_selection(Some(&source));
         self.state.source = Some(source);
     }
-
-    /// Promises files of the other computer, or takes that promise back.
-    fn promise(&mut self, files: Option<Files>) {
-        let Some(f) = files else {
-            // The desktop empties the clipboard with it, but only if nothing else was copied since.
-            self.state.source.take().iter().for_each(|s| s.destroy());
-            return;
-        };
-        // Clipboard histories skip secrets: they would keep paths that lead nowhere tomorrow.
-        let types = [PROMISED, SECRET].into_iter().chain(FILE_LISTS).map(String::from).collect();
-        self.offer(Copied { files: Some(f), ..Copied::default() }, types);
-    }
 }
 
 impl Board for Link {
@@ -487,6 +483,12 @@ impl Board for Link {
     fn set(&mut self, types: Vec<String>, content: Copied, secret: bool) -> Result<(), String> {
         self.offer(content, types);
         self.state.secret = secret;
+        self.q.flush().map_err(|e| format!("the Wayland connection ended: {e}"))
+    }
+
+    fn clear_promise(&mut self) -> Result<(), String> {
+        // The desktop empties the clipboard with it, but only if nothing else was copied since.
+        self.state.source.take().iter().for_each(|s| s.destroy());
         self.q.flush().map_err(|e| format!("the Wayland connection ended: {e}"))
     }
 
@@ -759,8 +761,14 @@ pub struct Placer {
 impl Placer {
     /// Err: this computer can't promise files that aren't here yet.
     pub fn start(paste: Paste) -> Result<Placer, String> {
+        Placer::start_on(paste, Box::new(open), false)
+    }
+
+    /// On the clipboard that `open` opens, again whenever the desktop is gone. `later`: open only
+    /// while files are actually promised, and retry when it can't be opened yet (GNOME).
+    pub fn start_on(paste: Paste, open: Open, later: bool) -> Result<Placer, String> {
         let at = Arc::new(Promised::mount(&crate::linux::socket::folder()?, paste.clone())?);
-        let link = Link::new()?;
+        let board = if later { None } else { Some(open()?) };
         let wake = Arc::new(Wake::new().map_err(|e| format!("eventfd: {e}"))?);
         let quit = Arc::new(AtomicBool::new(false));
         let (tx, done) = std::sync::mpsc::channel();
@@ -768,7 +776,12 @@ impl Placer {
         std::thread::Builder::new()
             .name("glide-paste".into())
             .spawn(move || {
-                keep_promise(link, &paste, &at, &w, &q);
+                let p = paste.clone();
+                let a = at.clone();
+                keep_promise(board, open, later, &paste, move |gen, clip| Copied {
+                    files: Some(Files { paste: p.clone(), at: a.clone(), gen, clip }),
+                    ..Copied::default()
+                }, &w, &q);
                 // Unmounted before `stop` returns, if no paste holds on to it.
                 drop(at);
                 let _ = tx.send(());
@@ -791,35 +804,121 @@ impl Placer {
     }
 }
 
-fn keep_promise(mut link: Link, paste: &Paste, at: &Arc<Promised>, wake: &Wake, quit: &AtomicBool) {
+/// When GNOME locks, it empties the clipboard by putting an empty text there, this long before it ends the
+/// session at most. (When the screen only goes blank, it ends the session and leaves the clipboard alone.)
+const EMPTIED: Duration = Duration::from_secs(1);
+
+/// Whether something else was copied here since a promise was put on the clipboard.
+#[derive(Default)]
+struct Replaced {
+    /// The promise has been there.
+    there: bool,
+    since: Option<Instant>,
+    /// In several forms: GNOME's empty text has only one.
+    surely: bool,
+}
+
+impl Replaced {
+    fn look(&mut self, types: &[String]) {
+        if types.iter().any(|t| t == PROMISED) {
+            *self = Replaced { there: true, ..Replaced::default() };
+        } else if self.there && !types.is_empty() {
+            self.since.get_or_insert_with(Instant::now);
+            self.surely |= types.iter().filter(|t| *t != SECRET).count() > 1;
+        }
+    }
+
+    /// Asked when the desktop ended the connection.
+    fn by_somebody(&self) -> bool {
+        self.surely || self.since.is_some_and(|t| t.elapsed() > EMPTIED)
+    }
+}
+
+/// Promises files of the other computer on `board`, or takes that promise back.
+fn promise(board: &mut dyn Board, content: Option<Copied>) -> Result<(), String> {
+    let Some(copied) = content else {
+        return board.clear_promise();
+    };
+    // Clipboard histories skip secrets: they would keep paths that lead nowhere tomorrow.
+    let types = [PROMISED, SECRET].into_iter().chain(FILE_LISTS).map(String::from).collect();
+    board.set(types, copied, false)
+}
+
+fn keep_promise(
+    mut board: Option<Box<dyn Board>>,
+    open: Open,
+    later: bool,
+    paste: &Paste,
+    make: impl Fn(u64, u32) -> Copied,
+    wake: &Wake,
+    quit: &AtomicBool,
+) {
     let mut placed = None;
+    let mut replaced = Replaced::default();
+    // A promise that was replaced isn't made again when the session comes back: the newer content stays.
+    let mut over = None;
+    let mut last_error = String::new();
     loop {
         let quitting = quit.load(Ordering::SeqCst);
-        let want = if quitting { None } else { paste.current() };
-        if want != placed {
-            link.promise(want.map(|(gen, clip)| Files { paste: paste.clone(), at: at.clone(), gen, clip }));
-            placed = want;
-        }
-        let went = match quitting {
-            true => link.q.flush().map_err(|e| e.to_string()),
-            false if link.state.finished => Err("the desktop ended the clipboard connection".into()),
-            false => wait(&mut link.q, &mut link.state, IDLE, Some(wake)),
-        };
+        let want = if quitting { None } else { paste.current().filter(|w| over != Some(*w)) };
         if quitting {
+            if let Some(b) = &mut board {
+                if placed.is_some() {
+                    let _ = promise(b.as_mut(), None);
+                }
+            }
             return;
         }
+        if want.is_none() && placed.is_none() && later {
+            // Release any temporary clipboard session (e.g. GNOME) when no files are promised.
+            board = None;
+            let _ = wake.wait(IDLE);
+            continue;
+        }
+        let b = match &mut board {
+            Some(b) => b,
+            None => match open() {
+                Ok(b) => {
+                    last_error.clear();
+                    board.insert(b)
+                }
+                Err(e) => {
+                    if e != last_error {
+                        paste.end().log(format_args!("clipboard: {e}; retrying"));
+                        last_error = e;
+                    }
+                    let _ = wake.wait(RETRY);
+                    continue;
+                }
+            },
+        };
+        let mut went = Ok(());
+        if want != placed {
+            went = promise(b.as_mut(), want.map(|(gen, clip)| make(gen, clip)));
+            if went.is_ok() {
+                placed = want;
+                replaced = Replaced::default();
+            }
+        }
+        if went.is_ok() {
+            if later && placed.is_none() {
+                board = None;
+                continue;
+            }
+            went = b.wait(wake);
+            replaced.look(&b.types().unwrap_or_default());
+        }
         if let Err(e) = went {
-            paste.end().log(format_args!("clipboard: {e}; retrying"));
-            link = loop {
-                std::thread::sleep(RETRY);
-                if quit.load(Ordering::SeqCst) {
-                    return;
-                }
-                if let Ok(l) = Link::new() {
-                    break l;
-                }
-            };
+            if replaced.by_somebody() {
+                over = placed;
+            }
+            if e != last_error {
+                paste.end().log(format_args!("clipboard: {e}; retrying"));
+                last_error = e;
+            }
+            board = None;
             placed = None;
+            let _ = wake.wait(RETRY);
         }
     }
 }
@@ -1101,5 +1200,147 @@ mod tests {
         let (r, w) = std::io::pipe().unwrap();
         paste(Box::new(move || data), w.into(), &running, |_| ());
         assert_eq!(read(r, 10, Duration::from_secs(5), &go).unwrap().len(), 10);
+    }
+
+    #[test]
+    fn promise_on_board_clears_only_own_offer_and_reoffers_after_lock() {
+        use crate::files::Limits;
+        use crate::paste::End;
+        use crate::protocol::{FileMsg, FILE_CAPS_PASTE};
+
+        #[derive(Default)]
+        struct Log {
+            opened: usize,
+            dropped: usize,
+            sets: Vec<Vec<String>>,
+            clears: usize,
+            current_types: Option<Vec<String>>,
+            fail_wait_once: bool,
+        }
+        struct FakeBoard(Arc<Mutex<Log>>);
+        impl Drop for FakeBoard {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().dropped += 1;
+            }
+        }
+        impl Board for FakeBoard {
+            fn changes(&self) -> u64 { 0 }
+            fn types(&self) -> Option<Vec<String>> {
+                self.0.lock().unwrap().current_types.clone()
+            }
+            fn ask(&self, _: &str) -> Result<PipeReader, String> {
+                Err("unused".into())
+            }
+            fn clear(&mut self) -> Result<(), String> {
+                let mut l = self.0.lock().unwrap();
+                l.clears += 1;
+                l.current_types = None;
+                Ok(())
+            }
+            fn set(&mut self, types: Vec<String>, _: Copied, secret: bool) -> Result<(), String> {
+                assert!(!secret);
+                let mut l = self.0.lock().unwrap();
+                l.current_types = Some(types.clone());
+                l.sets.push(types);
+                Ok(())
+            }
+            fn stays(&self) -> bool { false }
+            fn arrived(&mut self) -> Result<(), String> { Ok(()) }
+            fn wait(&mut self, wake: &Wake) -> Result<(), String> {
+                if std::mem::take(&mut self.0.lock().unwrap().fail_wait_once) {
+                    return Err("GNOME ended the clipboard connection, as it does when it locks".into());
+                }
+                wake.wait(Duration::from_millis(50))
+            }
+        }
+
+        // First: `clear_promise` clears only while `PROMISED` is still on the clipboard.
+        let log = Arc::new(Mutex::new(Log::default()));
+        let mut b = FakeBoard(log.clone());
+        promise(&mut b, Some(Copied::default())).unwrap();
+        assert_eq!(log.lock().unwrap().sets[0], [PROMISED, SECRET, FILE_LISTS[0], FILE_LISTS[1]]);
+        promise(&mut b, None).unwrap();
+        assert_eq!(log.lock().unwrap().clears, 1, "clears own promise");
+        promise(&mut b, Some(Copied::default())).unwrap();
+        // User copied ordinary text in the meantime: clearing our promise must NOT wipe it.
+        log.lock().unwrap().current_types = Some(vec![TEXT[0].into()]);
+        promise(&mut b, None).unwrap();
+        assert_eq!(log.lock().unwrap().clears, 1, "leaves user clipboard untouched");
+        drop(b);
+
+        // Second: `keep_promise` with `later = true` opens lazily, re-offers after GNOME lock,
+        // and drops its temporary board once the promise clears.
+        let log = Arc::new(Mutex::new(Log { fail_wait_once: true, ..Log::default() }));
+        let wake = Arc::new(Wake::new().unwrap());
+        let quit = Arc::new(AtomicBool::new(false));
+        let w = wake.clone();
+        let paste = Paste::new(End::Host, Limits::default(), true, move |_| w.wake());
+        paste.connected(Arc::new(|_, _| Ok(())), None);
+        paste.set_caps(FILE_CAPS_PASTE);
+
+        let l = log.clone();
+        let open: Open = Box::new(move || {
+            l.lock().unwrap().opened += 1;
+            Ok(Box::new(FakeBoard(l.clone())))
+        });
+        let (p, wk, q) = (paste.clone(), wake.clone(), quit.clone());
+        let handle = std::thread::spawn(move || keep_promise(None, open, true, &p, |_, _| Copied::default(), &wk, &q));
+
+        // While nothing is promised, no board is opened.
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(log.lock().unwrap().opened, 0, "no idle GNOME session before files are copied");
+
+        // Viewer copies files: board opens, offers promise, simulates lock-disconnect, re-opens and re-offers.
+        paste.on_message(FileMsg::Clip { clip: 1, items: 2 });
+        let until = Instant::now() + Duration::from_secs(3);
+        while log.lock().unwrap().sets.len() < 2 && Instant::now() < until {
+            wake.wake();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(log.lock().unwrap().opened, 2, "re-opened after lock disconnect");
+        assert_eq!(log.lock().unwrap().sets.len(), 2, "re-offered after lock disconnect");
+
+        // GNOME locks, and empties the clipboard with an empty text just before.
+        std::thread::sleep(Duration::from_millis(120));
+        {
+            let mut l = log.lock().unwrap();
+            (l.current_types, l.fail_wait_once) = (Some(vec![TEXT[0].into()]), true);
+        }
+        let until = Instant::now() + Duration::from_secs(4);
+        while log.lock().unwrap().sets.len() < 3 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(log.lock().unwrap().sets.len(), 3, "GNOME's empty text doesn't count as newer");
+
+        // Something else is copied here, then the screen goes blank: that stays, until the viewer copies files again.
+        let when = |what: &str, done: &dyn Fn(&Log) -> bool| {
+            let until = Instant::now() + Duration::from_secs(4);
+            while !done(&log.lock().unwrap()) {
+                assert!(Instant::now() < until, "{what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        std::thread::sleep(Duration::from_millis(120));
+        log.lock().unwrap().current_types = Some(TEXT.map(String::from).to_vec());
+        std::thread::sleep(Duration::from_millis(120));
+        log.lock().unwrap().fail_wait_once = true;
+        when("the session ends", &|l| l.dropped == 3);
+        std::thread::sleep(RETRY + Duration::from_millis(200));
+        when("the newer text stays", &|l| (l.opened, l.sets.len()) == (3, 3));
+        paste.on_message(FileMsg::Clip { clip: 2, items: 1 });
+        when("newly copied files are offered", &|l| l.sets.len() == 4);
+
+        // Promise ends (clipboard sync turned off): clears promise and drops the temporary board.
+        paste.switch(false);
+        let until = Instant::now() + Duration::from_secs(2);
+        while log.lock().unwrap().dropped < 4 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(log.lock().unwrap().clears, 1, "cleared promise on switch off");
+        assert_eq!(log.lock().unwrap().dropped, 4, "dropped temporary board when idle");
+
+        quit.store(true, Ordering::SeqCst);
+        wake.wake();
+        handle.join().unwrap();
     }
 }

@@ -5,7 +5,7 @@
 //! That goes for secrets too, so those are replaced before the session ends.
 
 use super::bus::{options, Bus};
-use super::clipboard::{is_secret, paste, read, Board, Copied, PNG, READ_LIMIT, SECRET, TEXT};
+use super::clipboard::{is_secret, paste, read, Board, Copied, PNG, PROMISED, READ_LIMIT, SECRET, TEXT};
 use super::gnome::{REMOTE, REMOTE_PATH, REMOTE_SESSION};
 use super::wl::{wait_fd, Wake};
 use dbus::arg::{PropMap, RefArg};
@@ -43,7 +43,10 @@ pub struct Kept {
 impl Kept {
     /// What is there now comes in `types`: marks GNOME's copy of a secret again.
     pub fn look(&mut self, types: &mut Vec<String>) {
-        if is_secret(types) {
+        if types.iter().any(|t| t == PROMISED) {
+            // Marked only to keep it out of clipboard histories. GNOME makes no copy of files, but may still
+            // have one of what was there before.
+        } else if is_secret(types) {
             self.secret = true;
         } else if self.secret && types.len() == 1 && types[0] != NOTHING {
             types.push(SECRET.into());
@@ -167,6 +170,17 @@ impl Board for Shell {
         self.select(types)
     }
 
+    fn clear_promise(&mut self) -> Result<(), String> {
+        // Round-trip so any `SelectionOwnerChanged` from our own `SetSelection` or a user copy
+        // since then has arrived before we check whether our promise is still on the clipboard.
+        let _: String = self.bus.get(REMOTE, &self.path, REMOTE_SESSION, "SessionId")?;
+        self.bus.read()?;
+        if self.types().is_some_and(|t| t.iter().any(|m| m == PROMISED)) {
+            self.clear()?;
+        }
+        Ok(())
+    }
+
     fn stays(&self) -> bool {
         false
     }
@@ -246,6 +260,11 @@ mod tests {
         assert!(!look(&[TEXT[0], TEXT[2]]), "something else was copied");
         assert!(!look(&[TEXT[0]]));
         assert!(look(&[PNG, SECRET]) && !look(&[NOTHING]) && !look(&[TEXT[0]]));
+        look(&[PROMISED, SECRET, "text/uri-list"]);
+        assert!(!look(&[PNG]), "a screenshot after files of the other computer");
+        assert!(look(&[TEXT[0], SECRET]));
+        look(&[PROMISED, SECRET, "text/uri-list"]);
+        assert!(look(&[TEXT[0]]), "GNOME's copy of the secret before them");
     }
 
     #[test]

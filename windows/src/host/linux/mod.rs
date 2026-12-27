@@ -222,7 +222,11 @@ impl Platform for Linux {
     }
 
     fn files(&self) -> Option<Arc<dyn crate::host::files::FileDesk>> {
-        Some(if self.way == Ok(Way::Portal) { Arc::new(files::Asking(self.asks_lock())) } else { Arc::new(files::Desk) })
+        Some(match self.way {
+            Ok(Way::Portal) => Arc::new(files::Asking(self.asks_lock())),
+            Ok(Way::Gnome) => Arc::new(files::Gnome(self.gnome.clone())),
+            _ => Arc::new(files::Desk),
+        })
     }
 
     fn pads(&self) -> Option<Arc<dyn crate::host::pads::PadDesk>> {
@@ -292,7 +296,11 @@ impl Platform for Linux {
             Ok(Way::Portal) => inject::Pointing::mouse_only(),
             _ => inject::Pointing::usual(),
         };
-        inject::Injector::new(self.active.clone(), out, connect, contacts)
+        let will_type: fn() -> bool = match self.way {
+            Ok(Way::Gnome | Way::Portal) => || inject::KeycodeTyper::from_desktop().is_ok(),
+            _ => || false,
+        };
+        inject::Injector::new(self.active.clone(), out, connect, will_type, contacts)
     }
 
     fn cursor(&self, tx: Sender, out: &OutputInfo, scale: f32) -> Result<Cursor, String> {

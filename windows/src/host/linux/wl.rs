@@ -45,6 +45,16 @@ impl Wake {
         // SAFETY: reads the 8 bytes an eventfd gives.
         unsafe { libc::read(self.0.as_raw_fd(), (&raw mut n).cast(), 8) };
     }
+
+    /// Waits up to `timeout` until `wake` is called.
+    pub fn wait(&self, timeout: Duration) -> Result<(), String> {
+        let mut fds = [pollfd(self.0.as_fd())];
+        poll(&mut fds, timeout)?;
+        if fds[0].revents != 0 {
+            self.clear();
+        }
+        Ok(())
+    }
 }
 
 fn poll(fds: &mut [libc::pollfd], timeout: Duration) -> Result<(), String> {
