@@ -3894,9 +3894,9 @@ class Session:
                 pointers = gpads.INPUT_CAPS_TOUCH | gpads.INPUT_CAPS_PEN if caps & gpads.CAP_POINTER_INPUT else 0
                 self.send_msg(input_caps(INPUT_CAPS_SCROLL | INPUT_CAPS_RELATIVE | INPUT_CAPS_LOCKS | INPUT_CAPS_CONSUMER | (0 if self.args.no_text else INPUT_CAPS_TEXT) | pointers))
                 log(f"{self.addr}: input extensions negotiated (sent InputCaps)")
-            if caps & glide_power.CAP_POWER and self.args.card:
-                cards = [glide_power.card(f"02:00:5e:10:20:{i:02x}", ip) for i, ip in enumerate(self.args.card)]
-                self.send_msg(glide_power.power_caps(0, 0, 0, cards))
+            if caps & glide_power.CAP_POWER and (self.args.card or self.args.power or self.args.privacy):
+                cards = [glide_power.card(f"02:00:5e:10:20:{i:02x}", ip) for i, ip in enumerate(self.args.card or [])]
+                self.send_msg(glide_power.power_caps(self.args.power, self.args.power_flags, self.args.privacy, cards))
                 log(f"{self.addr}: network cards sent (PowerCaps)")
             if caps & gpads.CAP_GAMEPADS:
                 self.send_msg(gpads.pad_caps(gpads.PADS_OK, 4, gpads.PAD_RUMBLE))
@@ -4769,6 +4769,21 @@ class Session:
         a.glide_version, a.update_to = a.update_to, None
         self.sock.shutdown(socket.SHUT_RDWR)
 
+    def on_power(self, m):
+        """§12: plays a power command or the privacy screen. The computer "goes away" with everything but a lock."""
+        name, f = glide_power.decode(m)
+        log(f"{self.addr}: {name} {f.get('action', f.get('on'))}")
+        if name == "PrivacySwitch":
+            self.send_msg(glide_power.privacy_state(f["on"], 0))
+            return
+        status = self.args.power_answers.pop(0) if self.args.power_answers else 0
+        self.send_msg(glide_power.power_result(f["action"], status))
+        if status == 0 and f["action"] == glide_power.LOCK:
+            self.send_msg(host_state(SCREEN_LOCK, ACCESS_SHOWN | ACCESS_INPUT))
+        elif status == 0:
+            time.sleep(.2)
+            raise EOFError("played a power command")
+
     def input_loop(self):
         def input_ok(vals, limit):
             # PROTOCOL.md §3: NaN/inf, |coordinate| > 1000 or |wheel| > 10000 notches is malformed.
@@ -4816,6 +4831,8 @@ class Session:
                     self.send_clip(text=self.args.clip_on_copy)
                 if self.args.lock_on_key and m[3] and u in (0x14, 0x28):  # Q locks, Enter unlocks
                     self.send_msg(host_state(SCREEN_LOCK if u == 0x14 else SCREEN_DESKTOP, ACCESS_SHOWN | ACCESS_INPUT))
+                if self.args.privacy and m[3] and 0x1E <= u <= 0x25:  # 1 to 8: the privacy screen ends for that reason
+                    threading.Timer(self.args.privacy_ends_after, self.send_msg, [glide_power.privacy_state(0, u - 0x1D)]).start()
             elif t in (0x17, 0x18, 0x19):
                 try:
                     kind, f = input_decode(m)
@@ -4841,6 +4858,8 @@ class Session:
                     log(f"{self.addr}: KeyExtra kind {f['kind']} (unknown, ignored)")
             elif t in (gpads.TOUCH, gpads.PEN) or 0xD8 <= t <= 0xDF:
                 self.on_pad(m)
+            elif t in (0xD1, 0xD3):
+                self.on_power(m)
             elif t == 0x15:
                 try:
                     vw, vh, screen = view_size_decode(m)
@@ -5044,6 +5063,12 @@ def main():
     ap.add_argument("--host-type", choices=[*HOST_TYPES, "none"], default="mac",
                     help="the computer to say this is (§3.8); none = say nothing, like a host before 0.9.6")
     ap.add_argument("--card", action="append", metavar="IPV4", help="a network card in PowerCaps (§12.1); can be given several times")
+    ap.add_argument("--power", type=int, default=0, metavar="BITS", help="the power commands in PowerCaps (§12.1), 31 = all; they are only played: all but a lock end the session")
+    ap.add_argument("--power-flags", type=int, default=glide_power.UNLOCKS, metavar="BITS", help="PowerCaps flags (§12.1)")
+    ap.add_argument("--power-answers", type=lambda s: [int(v) for v in s.split(",")], default=[], metavar="STATUS,…",
+                    help="what the first power commands are answered with (§12.2), one after the other; then 0")
+    ap.add_argument("--privacy", type=int, default=0, metavar="BITS", help="the privacy screen in PowerCaps (§12.1), 19 = as a Mac; the keys 1 to 8 end it for that reason (§12.4)")
+    ap.add_argument("--privacy-ends-after", type=float, default=0, metavar="SECS", help="so long after such a key")
     ap.add_argument("--glide-version", metavar="X.Y.Z", help="say this is the host's Glide (§3.11); without it, nothing, like an older host")
     ap.add_argument("--updated-by", choices=[*glide_update.HOW], default="itself", help="who updates it there")
     ap.add_argument("--update-to", metavar="X.Y.Z", help="what UpdateHost installs, played; without it, nothing newer is found")

@@ -77,7 +77,7 @@ final class SessionModel: ObservableObject {
         }
         link.makeSound = { SoundPlayer(muted: $0) }
         link.onState = { [weak self] s in DispatchQueue.main.async { self?.apply(s) } }
-        link.onNotice = { [weak self] t in DispatchQueue.main.async { self?.say(t) } }
+        link.onNotice = { [weak self] t, s in DispatchQueue.main.async { self?.say(t, seconds: s) } }
         link.onPicture = { layer.keep($0, of: $1) }
         link.onStats = { [weak self] s in DispatchQueue.main.async { if self?.showsStats == true { self?.stats = s } } }
         link.onCursor = { [weak self] c in
@@ -212,6 +212,13 @@ final class SessionModel: ObservableObject {
         controls.setMode(m)
         mode = m
         Preferences.touchMode = m
+    }
+
+    /// A question opens: nothing stays held there, and the mouse answers it.
+    func willAsk() {
+        controls.releaseAll()
+        isCaptured = false
+        showsBar = false
     }
 
     func toggleMute() {

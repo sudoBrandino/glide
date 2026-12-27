@@ -15,6 +15,8 @@ final class SessionController: UIViewController {
     private var background = UIBackgroundTaskIdentifier.invalid
     private var mouse: GCMouse?
     private var refusal: DispatchWorkItem?
+    private var question: (prompt: PowerPrompt, alert: UIAlertController)?
+    private var asksLater: DispatchWorkItem?
 
     init(_ model: SessionModel) {
         self.model = model
@@ -66,6 +68,7 @@ final class SessionController: UIViewController {
             // The sheet gets the keys, then the picture again.
             DispatchQueue.main.async { if on { self?.view.endEditing(true) } else { self?.surface.takeKeys() } }
         }.store(in: &changes)
+        model.$state.map(\.asks).removeDuplicates().sink { [weak self] _ in DispatchQueue.main.async { self?.ask() } }.store(in: &changes)
         model.$state.map(\.phase).removeDuplicates().sink { [weak self] p in if p == .paused { self?.endBackground() } }.store(in: &changes)
 
         let n = NotificationCenter.default
@@ -161,6 +164,42 @@ final class SessionController: UIViewController {
         guard background != .invalid else { return }
         UIApplication.shared.endBackgroundTask(background)
         background = .invalid
+    }
+
+    // MARK: Before something happens there
+
+    /// Shows the question of the session, or takes it away when it doesn't apply any more. It waits while something else
+    /// is open: a sheet, a menu, another question.
+    private func ask() {
+        asksLater?.cancel()
+        if let q = question {
+            guard q.prompt != model.state.asks else { return }
+            question = nil
+            if q.alert.presentingViewController != nil, !q.alert.isBeingDismissed { q.alert.dismiss(animated: true) }
+        }
+        guard let p = model.state.asks else { surface.takeKeys(); return }
+        guard top.presentedViewController == nil else {
+            let w = DispatchWorkItem { [weak self] in self?.ask() }
+            asksLater = w
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: w)
+            return
+        }
+        guard view.window != nil else { return }
+        let link = model.link, a = UIAlertController(title: p.question.title, message: p.question.text, preferredStyle: .alert)
+        let yes = UIAlertAction(title: p.question.yes, style: p.question.danger ? .destructive : .default) { _ in link.confirmPower(p.chosen) }
+        a.addAction(yes)
+        a.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in link.declinePower(p.chosen) })
+        // Return, meant for the other computer, must not say yes.
+        if !p.question.danger, !p.byComputer { a.preferredAction = yes }
+        if p.byComputer {
+            // Nor a tap that was on its way when this came up.
+            yes.isEnabled = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { yes.isEnabled = true }
+        }
+        model.willAsk()
+        view.endEditing(true)
+        question = (p, a)
+        present(a, animated: true)
     }
 
     // MARK: Monitor

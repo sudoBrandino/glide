@@ -174,7 +174,8 @@ If you may only watch a computer, none of this is sent.
 
 ## Wake, lock, restart and hide the screen
 
-You can do this from a Mac, a Windows PC or a Linux computer. What you can do depends on the computer you control.
+You can do this from a Mac, a Windows PC or a Linux computer, and all but waking from an iPhone or iPad, under **More**.
+What you can do depends on the computer you control.
 Both need the same recent version of Glide. A view-only session has none of it.
 
 ### Wake a sleeping computer

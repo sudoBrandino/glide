@@ -2,7 +2,8 @@ import Foundation
 
 // Power commands and the privacy screen on the viewer's side (docs/PROTOCOL.md §12): what the menu offers,
 // what the person is asked and told, and what a lost connection means after a command. The same as
-// windows/src/viewer/power.rs. Pure state: ViewerSession.swift shows the questions and sends the messages.
+// windows/src/viewer/power.rs. Pure state: ViewerSession.swift shows the questions and sends the messages, on an
+// iPhone or iPad SessionLink.swift does.
 
 /// What the menu shows of it.
 public struct PowerMenu: Equatable, Sendable {
@@ -45,8 +46,12 @@ public struct HostPower: Sendable {
     public private(set) var caps: PowerCaps?
     /// Its own screens are black now.
     public private(set) var hidden = false
-    /// It is in a network of this Mac, so it can be woken from here.
+    /// It is in a network of this device, so it can be woken from here.
     private var near = false
+    /// "This Mac can’t wake it": what this device is.
+    private let device: String
+    /// Whether this device can wake a sleeping computer in the same network at all.
+    private let canWake: Bool
     /// Which connection this is about.
     private var connection = 0
     /// The last command that it accepted.
@@ -54,20 +59,20 @@ public struct HostPower: Sendable {
     /// It said that it isn't locked, and the person wasn't asked yet what to do about that.
     private var openThere = false
 
-    public init() {}
+    public init(device: String = "Mac", canWake: Bool = true) { (self.device, self.canWake) = (device, canWake) }
 
     /// A new connection. Whether its screens are still black, the host says itself: nothing is asked for
     /// again, because somebody may be using that computer by now.
     public mutating func connected() {
         let n = connection + 1
-        self = HostPower()
+        self = HostPower(device: device, canWake: canWake)
         connection = n
     }
 
-    /// `PowerCaps`. `near`: one of its cards is in a network of this Mac (`Wake.plan`).
+    /// `PowerCaps`. `near`: one of its cards is in a network of this device (`Wake.plan`), and it can wake it.
     public mutating func offered(_ c: PowerCaps, near: Bool) { (caps, self.near) = (c, near) }
 
-    /// The person is asked first: also where this Mac couldn't wake it again.
+    /// The person is asked first: also where this device couldn't wake it again.
     private func asksFirst(_ c: PowerCaps, _ a: PowerAction) -> Bool { c.asksFirst(a) || a == .sleep && !near }
 
     public var menu: PowerMenu? {
@@ -140,7 +145,8 @@ public struct HostPower: Sendable {
                 : "Afterwards, somebody may have to switch it on again: not every computer can be woken when it is off."
             return PowerQuestion(title: "Shut down “\(name)”?", text: "\(unsaved)\n\n\(back)", yes: "Shut Down", danger: true)
         case .sleep:
-            return PowerQuestion(title: "Put “\(name)” to sleep?", text: "This Mac can’t wake it: that works only from the same network. Somebody has to wake it there before you can use it again.", yes: "Sleep", danger: false)
+            let why = canWake ? "This \(device) can’t wake it: that works only from the same network." : "This \(device) can’t wake it."
+            return PowerQuestion(title: "Put “\(name)” to sleep?", text: "\(why) Somebody has to wake it there before you can use it again.", yes: "Sleep", danger: false)
         }
     }
 

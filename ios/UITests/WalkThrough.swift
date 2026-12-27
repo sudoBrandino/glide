@@ -612,6 +612,70 @@ final class WalkThrough: XCTestCase {
         shot("large-list")
     }
 
+    /// Power commands and the privacy screen, with a mock host that has `--power 31 --privacy 55 --privacy-ends-after 8`.
+    @MainActor
+    func testPower() throws {
+        app.launch()
+        try openSheet(app.buttons["Type its address"], "Type its address")
+        app.textFields["address"].tap()
+        app.textFields["address"].typeText(Self.env["HOST"] ?? "127.0.0.1:7520")
+        app.navigationBars.buttons["Connect"].tap()
+        let match = app.buttons["pairing-yes"], alert = app.alerts.firstMatch
+        guard match.waitForExistence(timeout: 30) else { return XCTFail("no pairing code") }
+        pause(1.5)
+        match.tap()
+        guard controls.waitForExistence(timeout: 45) else { return XCTFail("no picture") }
+
+        step("hide the screen") {
+            try more("Hide the screen…")
+            guard alert.waitForExistence(timeout: 5) else { throw Missing(what: "the question") }
+            pause(1)
+            shot("power-hide")
+            alert.buttons["Hide It"].tap()
+            pause(1)
+            try more("Show the screen")
+            XCTAssertFalse(alert.waitForExistence(timeout: 2), "showing it needs no question")
+        }
+
+        step("not locked, behind a sheet") {
+            try session()
+            app.typeKey("4", modifierFlags: [])
+            try more("Gestures")
+            guard app.buttons["close"].waitForExistence(timeout: 5) else { throw Missing(what: "the sheet") }
+            XCTAssertFalse(alert.waitForExistence(timeout: 9), "it waits for the sheet")
+            app.buttons["close"].firstMatch.tap()
+            guard alert.waitForExistence(timeout: 5) else { throw Missing(what: "the offer to lock it") }
+            let lock = alert.buttons["Lock It Now"]
+            XCTAssertFalse(lock.isEnabled, "not at once")
+            pause(1.5)
+            XCTAssert(lock.isEnabled)
+            shot("power-not-locked")
+            lock.tap()
+            XCTAssert(app.buttons["Type the password"].waitForExistence(timeout: 5), "it is locked")
+        }
+
+        step("shut down") {
+            try more("Power")
+            pause(1)
+            shot("power-menu")
+            try choose("Shut Down…")
+            guard alert.waitForExistence(timeout: 5) else { throw Missing(what: "the question") }
+            pause(1)
+            shot("power-shut-down")
+            alert.buttons["Cancel"].tap()
+            try more("Power")
+            try choose("Shut Down…")
+            guard alert.waitForExistence(timeout: 5) else { throw Missing(what: "the question again") }
+            alert.buttons["Shut Down"].tap()
+            guard app.buttons["try-now"].waitForExistence(timeout: 10) else { throw Missing(what: "the page") }
+            pause(1)
+            XCTAssert(app.staticTexts["Studio Mac is shut down."].exists)
+            XCTAssertEqual(app.buttons["try-now"].label, "Try again")
+            shot("power-off")
+            spoken("power off", ["Try again", "Back to Computers"])
+        }
+    }
+
     /// Scrolls until `e` can be touched.
     @MainActor
     private func reach(_ e: XCUIElement) {

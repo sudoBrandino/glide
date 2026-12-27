@@ -40,6 +40,14 @@ public struct PairingPrompt: Equatable, Sendable {
     public var waiting = false
 }
 
+/// Before something happens on the other computer (PROTOCOL.md §12). `SessionLink.confirmPower` is a yes, `declinePower` a no.
+public struct PowerPrompt: Equatable, Sendable {
+    public var question: PowerQuestion
+    public var chosen: HostPower.Chosen
+    /// It comes because of what the computer said: a tap or key that was meant for that computer must not say yes.
+    public var byComputer = false
+}
+
 /// All that the screen shows about a session.
 public struct LinkState: Equatable, Sendable {
     public enum Phase: Equatable, Sendable { case idle, connecting, handshaking, pairing, authenticating, streaming, paused, stopped }
@@ -69,6 +77,12 @@ public struct LinkState: Equatable, Sendable {
     public var clipboard = false
     public var soundOffered = false
     public var muted = false
+    /// Power commands and the privacy screen; nil when the other computer offers neither.
+    public var power: PowerMenu?
+    /// A question comes before its screen is hidden ("…").
+    public var asksToHide = false
+    /// To ask now. It goes away by itself when it doesn't apply any more.
+    public var asks: PowerPrompt?
     /// "Connection unsteady…" while the host doesn't answer.
     public var silence: String?
     /// "The Mac is showing its lock screen. Unlock it here…"
@@ -96,6 +110,9 @@ public enum Trouble: Equatable, Sendable {
     case closed
     /// This device has no network.
     case offline
+    /// The person sent it to sleep, signed out, or switched it off: nothing is tried again. Or it restarts: that goes on
+    /// until it is back, or `stopped`.
+    case ended(HostPower.Ended)
     /// iOS keeps the app from the local network.
     case keptOut
     /// The key isn't the one it was paired with. The text has both.
@@ -124,6 +141,8 @@ public final class SessionLink: @unchecked Sendable {
         public var udp: Bool
         /// The networks this device is in.
         public var networks: @Sendable () -> [WakeNetwork] = { Wake.networks() }
+        /// How long it waits for a computer that restarts.
+        public var restartLimit = Wake.restartLimit
 
         public init(target: ViewerTarget, connectionID: String? = nil, label: String, identity: Curve25519.KeyAgreement.PrivateKey, deviceName: String,
                     words: DeviceWords, host: HostType = .unknown, maxFps: Int = 60, muted: Bool = false, udp: Bool = true) {
@@ -154,8 +173,8 @@ public final class SessionLink: @unchecked Sendable {
 
     // Set these before `start`. They are called on `queue`.
     public var onState: @Sendable (LinkState) -> Void = { _ in }
-    /// A short message over the picture.
-    public var onNotice: @Sendable (String) -> Void = { _ in }
+    /// A short message over the picture, and for how many seconds.
+    public var onNotice: @Sendable (String, TimeInterval) -> Void = { _, _ in }
     public var onCursor: @Sendable (Cursor) -> Void = { _ in }
     /// Where the other computer says its pointer is, 0...1 of the picture.
     public var onHostPointer: @Sendable (CGPoint) -> Void = { _ in }
@@ -229,6 +248,9 @@ public final class SessionLink: @unchecked Sendable {
     private var clipSeq: UInt32 = 0
     private var clipOff: DispatchWorkItem?
     private var copying: ((ClipboardData?) -> Void)?
+    private var power: HostPower
+    /// It restarts because the person wanted that: how long to wait for it.
+    private var backBy: TimeInterval?
     private var meter = SessionMeter()
     private var sessionLog = SessionLog()
     private var lastSample = SessionCounters()
@@ -240,6 +262,7 @@ public final class SessionLink: @unchecked Sendable {
         self.setup = setup
         self.store = store
         size = PictureSize(pixels: screen)
+        power = HostPower(device: setup.words.device, canWake: false)
         state.label = setup.label
         state.host = setup.host
         state.muted = setup.muted
@@ -247,6 +270,7 @@ public final class SessionLink: @unchecked Sendable {
 
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
     private func publish() { onState(state) }
+    private func say(_ text: String, seconds: TimeInterval = 4) { onNotice(text, seconds) }
     private func after(_ s: TimeInterval, _ body: @escaping () -> Void) -> DispatchWorkItem {
         let w = DispatchWorkItem(block: body)
         queue.asyncAfter(deadline: .now() + s, execute: w)
@@ -272,6 +296,8 @@ public final class SessionLink: @unchecked Sendable {
             guard !self.over else { return }
             self.drop("reconnecting")
             self.backoff.reset()
+            // It is asked for again: why it was over says nothing about this attempt. One that restarts is still waited for.
+            if self.backBy == nil, case .ended = self.state.trouble { self.state.trouble = nil }
             self.connect()
         }
     }
@@ -352,6 +378,7 @@ public final class SessionLink: @unchecked Sendable {
         leaving?.cancel()
         leaving = nil
         guard !visible, !over, state.phase != .stopped, state.phase != .paused else { return }
+        if state.phase == .streaming, power.ended(now: now) == .restarting { waitForRestart() }
         drop("in the background")
         state.phase = .paused
         state.overlay.busy(title: SessionCardText.connecting(state.label))
@@ -374,6 +401,67 @@ public final class SessionLink: @unchecked Sendable {
         }
     }
 
+    // MARK: Power and the privacy screen (§12)
+
+    /// Asks first where something can get lost or go wrong (`LinkState.asks`), else it is sent at once.
+    public func choosePower(_ a: PowerAction) { queue.async { self.ask(self.power.chosen(a, on: self.state.name, self.state.host)) } }
+
+    /// Hides the other computer's own screens, or shows them again.
+    public func chooseHiding() { queue.async { self.ask(self.power.choseHiding(on: self.state.name)) } }
+
+    /// Yes. Nothing happens if that connection is over: the question was about it.
+    public func confirmPower(_ chosen: HostPower.Chosen) {
+        queue.async {
+            if let m = self.power.confirmed(chosen) { self.write(m) }
+            self.answered(chosen)
+        }
+    }
+
+    /// No.
+    public func declinePower(_ chosen: HostPower.Chosen) { queue.async { self.answered(chosen) } }
+
+    private func ask(_ c: (question: PowerQuestion?, chosen: HostPower.Chosen)) {
+        guard state.phase == .streaming, state.asks?.byComputer != false else { return }
+        guard let q = c.question else {
+            if let m = power.confirmed(c.chosen) { write(m) }
+            return
+        }
+        // The computer's own question hasn't been seen yet if this could be chosen: it comes after this one.
+        if state.asks != nil { power.notLockedLater() }
+        state.asks = PowerPrompt(question: q, chosen: c.chosen)
+        publish()
+    }
+
+    private func answered(_ chosen: HostPower.Chosen) {
+        guard state.asks?.chosen == chosen else { return }
+        state.asks = nil
+        askNotLocked()
+        publish()
+    }
+
+    /// The computer says that it isn't locked. That waits while another question is there.
+    private func askNotLocked() {
+        guard state.phase == .streaming, state.asks == nil, power.saysNotLocked, let c = power.notLockedNow(on: state.name), let q = c.question else { return }
+        state.asks = PowerPrompt(question: q, chosen: c.chosen, byComputer: true)
+    }
+
+    /// What the computer said before about that is out of date.
+    private func forgetNotLocked() { if state.asks?.byComputer == true { state.asks = nil } }
+
+    private func powerChanged() {
+        state.power = power.menu
+        state.asksToHide = power.menu?.hidden != nil && power.choseHiding(on: state.name).question != nil
+        publish()
+    }
+
+    private func waitForRestart() {
+        backBy = now + setup.restartLimit
+        state.trouble = .ended(.restarting)
+    }
+
+    /// It is off or asleep because the person wanted that: no more attempts until they do.
+    private func stayAway(_ e: HostPower.Ended) { stop(e.line(state.name, wakes: false), .ended(e)) }
+
     // MARK: Clipboard (PROTOCOL.md §5): only when the user asks
 
     /// Puts text on the other computer's clipboard and presses its paste keys.
@@ -382,7 +470,7 @@ public final class SessionLink: @unchecked Sendable {
             let wire = ClipboardText.toWire(text)
             guard self.state.phase == .streaming, self.gate.isOpen, let offer = self.clipOffer, !wire.isEmpty else { done(false); return }
             guard wire.utf8.count <= offer.maxBytes else {
-                self.onNotice("That is too much text to paste.")
+                self.say("That is too much text to paste.")
                 done(false)
                 return
             }
@@ -426,7 +514,7 @@ public final class SessionLink: @unchecked Sendable {
         queue.async {
             guard self.state.typesClipboard else { return }
             self.typing.start(text, window: 0, connection: self.generation, at: ProcessInfo.processInfo.systemUptime)
-            self.onNotice(ClipboardTyping.started)
+            self.say(ClipboardTyping.started)
             self.typeOn()
         }
     }
@@ -440,12 +528,12 @@ public final class SessionLink: @unchecked Sendable {
         case .stopped: typingStopped()
         }
         if typing.isOn { _ = after(ClipboardTyping.pace) { [weak self] in self?.typeOn() } }
-        if typing.isOverWithGaps() { onNotice(ClipboardTyping.missing) }
+        if typing.isOverWithGaps() { say(ClipboardTyping.missing) }
     }
 
     private func typingStopped() {
         apply(.releaseAll)
-        onNotice(ClipboardTyping.stopped)
+        say(ClipboardTyping.stopped)
     }
 
     private func stopsTyping(_ i: LinkInput) -> Bool {
@@ -690,7 +778,7 @@ public final class SessionLink: @unchecked Sendable {
         let gen = generation
         _ = after(s) { [weak self] in
             guard let self, gen == self.generation, self.state.phase == .streaming, self.race == nil, !self.addressOnly, self.visible else { return }
-            guard self.copying == nil, !self.typing.isOn else { return self.lookForDirectWay(after: 3) }
+            guard self.copying == nil, !self.typing.isOn, self.state.asks == nil else { return self.lookForDirectWay(after: 3) }
             guard let c = try? self.store.load(), let pin = c.pinnedKey(for: self.setup.target) else { return }
             let ways = self.directWays(c)
             if !ways.isEmpty { self.startRace(ways.map { WayRace.Lane($0) }, pin) }
@@ -800,7 +888,6 @@ public final class SessionLink: @unchecked Sendable {
         sentSize = s
         helloSent = true
         // The Mac viewer's, without what this app has nothing for: a host then sends nothing about it.
-        // Of power, it only keeps the addresses of the network cards (`DirectWay`).
         var caps = ViewerHello.caps(clipboard: false, files: false, udp: udp != nil).subtracting([.streams, .gamepads, .pointerInput, .secureScreens])
         if sound?.playsOpus != true { caps.remove(.audioOpus) }
         ch.send(ClientMessage.hello(version: GlideHandshake.version, caps: caps, viewW: UInt16(clamping: s.w), viewH: UInt16(clamping: s.h),
@@ -875,16 +962,33 @@ public final class SessionLink: @unchecked Sendable {
             publish()
         case let .hostState(s):
             picture(pictureRule.said(s, at: now))
+            if s.screen == .lock {
+                power.isLocked()
+                forgetNotLocked()
+            }
             screenChanged(s.effective)
         case let .powerCaps(p):
+            // An iPhone or iPad can't wake anything yet: Apple has to allow an app to send to a whole network.
+            power.offered(p, near: false)
+            powerChanged()
             let target = setup.target
             guard let c = try? store.load(), c.wakeCards(for: target) != p.cards else { return }
             if let e = store.update({ $0.setWakeCards(p.cards, for: target) }) { log("\(e)") }
+        case let .powerResult(action, status):
+            guard let words = power.answered(action: action, status: status, on: state.host, now: now) else { return }
+            log("power: action \(action), status \(status)")
+            say(words, seconds: status == PowerStatus.ok ? 4 : 8)
+        case let .privacyState(on, reason):
+            log("privacy screen: \(on ? "on" : "off") (reason \(reason))")
+            if let words = power.privacy(on: on, reason: reason, on: state.host) { say(words, seconds: 6) }
+            forgetNotLocked()
+            askNotLocked()
+            powerChanged()
         case let .inputCaps(c):
             input.caps = c
             state.caps = c
             publish()
-        case .textMissing: if typing.missed() { onNotice(ClipboardTyping.missing) }
+        case .textMissing: if typing.missed() { say(ClipboardTyping.missing) }
         case let .clipboardCaps(formats, maxBytes):
             var clip = ViewerClipboard(on: false)
             clip.hello(ViewerHello.caps(clipboard: false, files: false, udp: false))
@@ -896,7 +1000,7 @@ public final class SessionLink: @unchecked Sendable {
         case let .displayList(streamed, selected, list): displaysChanged(streamed, selected, list)
         case let .displayChanged(id, reason, requested):
             guard let r = state.displays?.changed(to: id, reason: DisplayChangeReason(rawValue: reason), requested: requested) else { return }
-            onNotice(r.toast)
+            say(r.toast)
             remember(r.memory)
             followDisplay()
             publish()
@@ -980,6 +1084,8 @@ public final class SessionLink: @unchecked Sendable {
         cursorBytes = 0
         clipSeq = 0
         clipOn = false
+        power.connected()
+        backBy = nil
         streamStart = now
         gotPicture = false
         silence.start(now)
@@ -997,7 +1103,7 @@ public final class SessionLink: @unchecked Sendable {
         before?.close()  // the host has ended it by now
         before = nil
         if let knownAs {
-            onNotice(ViewerStatusText.known(knownAs))
+            say(ViewerStatusText.known(knownAs))
             self.knownAs = nil
         }
         log("streaming \(cfg.width)x\(cfg.height) \(cfg.codec)")
@@ -1144,6 +1250,11 @@ public final class SessionLink: @unchecked Sendable {
         if race != nil, state.phase == .connecting || state.phase == .handshaking {
             return addressFailed(why) { [weak self] in self?.failed(why, retryAfter: retryAfter, trouble) }
         }
+        if state.phase == .streaming, let e = power.ended(now: now) {
+            guard e == .restarting else { return stayAway(e) }
+            waitForRestart()
+        }
+        if let b = backBy, now >= b { return stayAway(.restarting) }
         drop(why)
         guard visible else {
             // In the background nothing is tried again; coming back does.
@@ -1152,8 +1263,8 @@ public final class SessionLink: @unchecked Sendable {
             publish()
             return
         }
-        let delay = retryAfter ?? backoff.next(), t = now
-        state.trouble = online ? trouble ?? .other(setup.words.fit(why)) : .offline
+        let restarts = backBy != nil, delay = retryAfter ?? (restarts ? 2 : backoff.next()), t = now
+        state.trouble = !online ? .offline : restarts && trouble != .keptOut ? .ended(.restarting) : trouble ?? .other(setup.words.fit(why))
         state.phase = .idle
         state.overlay.retrying(title: SessionCardText.retrying(state.label, wasStreaming: state.hasStreamed), detail: online ? setup.words.fit(why) : setup.words.offline, until: t + delay, now: t)
         publish()
@@ -1168,6 +1279,7 @@ public final class SessionLink: @unchecked Sendable {
     /// Over until the user does something.
     private func stop(_ why: String, _ trouble: Trouble? = nil, last: ClientMessage? = nil) {
         drop(why, last: last)
+        backBy = nil
         state.trouble = trouble ?? .other(setup.words.fit(why))
         state.phase = .stopped
         state.overlay.stopped(title: SessionCardText.stopped(state.label, wasStreaming: state.hasStreamed), detail: setup.words.fit(why))
@@ -1225,6 +1337,9 @@ public final class SessionLink: @unchecked Sendable {
         state.caps = []
         state.clipboard = false
         state.soundOffered = false
+        state.power = nil
+        state.asksToHide = false
+        state.asks = nil
         state.silence = nil
         state.noPicture = nil
         state.screenWords = nil
