@@ -360,7 +360,7 @@ private func privacyMachineTests() {
 
         r = Rig(); r.on(); r.c.lockShows = false; end(r)
         r.ticks(1, 1.3); r.c.isLocked = false; r.m.tick(now: 1.4)
-        check(!r.c.black && r.told == ["0\(reason)"] && r.c.asked <= 1, "privacy screen: whoever signs in meanwhile finds no black: \(what)")
+        check(!r.c.black && r.told == ["04"] && r.c.asked <= 1, "privacy screen: whoever signs in meanwhile finds no black, and the viewer hears that it is open: \(what)")
     }
     r = Rig(); r.on(); r.c.lockShows = false; r.c.locks = false; r.m.finish(now: 1)
     r.ticks(1, 4.9); r.c.isLocked = true; r.ticks(5, 5.9)

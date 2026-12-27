@@ -722,12 +722,12 @@ impl Late {
 
     fn quit(&self) -> ! {
         log("quitting");
+        // Before any session goes: until then the viewer hears why, and the organization, too.
+        crate::host::privacy::quit();
         if let Some(c) = &self.cloud {
             // Ends the managed session and sends queued audit events (bounded).
             c.shutdown(Duration::from_secs(2));
         }
-        // Before the session goes: until then the viewer hears why.
-        crate::host::privacy::quit();
         self.slot.stop_current();
         std::thread::sleep(Duration::from_millis(300));
         crate::host::fit::keeper::finish();
@@ -1433,10 +1433,10 @@ pub fn main(argv: Vec<String>) -> ExitCode {
                 Err(e) => eprintln!("{e}"),
             },
             "quit" | "exit" => {
+                crate::host::privacy::quit(); // first, as in `Late::quit`
                 if let Some(c) = &cloud {
                     c.shutdown(Duration::from_secs(2));
                 }
-                crate::host::privacy::quit();
                 slot.stop_current();
                 std::thread::sleep(Duration::from_millis(300));
                 crate::host::clipboard::secrets_gone(Duration::from_secs(2));

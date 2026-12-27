@@ -317,7 +317,8 @@ impl Machine {
         let locked = self.curtain.locked();
         let waited = now.saturating_duration_since(since);
         if wait.over(locked, || self.curtain.lock_screen(), now) || waited >= LOCK_LIMIT && wait.locked.is_some() {
-            return self.show(reason, now);
+            // Somebody signed in meanwhile: nobody may think that it is still locked.
+            return self.show(if locked == Some(false) { PRIVACY_NOT_LOCKED } else { reason }, now);
         }
         self.state = State::Locking { since, tries, reason, wait };
         if waited >= LOCK_LIMIT {
@@ -720,24 +721,34 @@ pub fn guard_main(lock: fn(u32), locked: fn() -> Option<bool>, lock_screen: fn()
     if end == End::Over {
         return;
     }
-    // Locked first, then the black goes: also when it is this process that takes it away. The lock
-    // itself may hang, so it isn't waited for.
-    let since = Instant::now();
+    // Locked first, then the black goes: also when it is this process that takes it away.
+    lock_first(end == End::Died, lock, locked, lock_screen);
+    if end == End::Hangs && host.end() {
+        ended();
+    }
+}
+
+/// `died`: the black is gone already. The lock itself may hang, so it isn't waited for.
+fn lock_first(died: bool, lock: fn(u32), locked: fn() -> Option<bool>, lock_screen: fn() -> LockScreen) {
+    let mut since = Instant::now();
     let (mut tries, mut wait) = (0, Wait::default());
-    while !wait.over(locked(), lock_screen, Instant::now()) && since.elapsed() < LOCK_LIMIT {
+    while !wait.over(locked(), lock_screen, Instant::now()) {
         if wait.locked.is_some() {
-            if end == End::Died {
-                break; // The black is gone already.
+            if died {
+                break;
             }
         } else if since.elapsed() >= LOCK_AGAIN * tries {
             let n = tries;
+            if n == 0 {
+                since = Instant::now(); // A desktop that hangs can take long to say that it isn't locked.
+            }
             let _ = std::thread::Builder::new().name("glide-lock".into()).spawn(move || lock(n));
             tries += 1;
         }
+        if since.elapsed() >= LOCK_LIMIT {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(20));
-    }
-    if end == End::Hangs && host.end() {
-        ended();
     }
 }
 
@@ -1033,7 +1044,7 @@ mod tests {
         *desk.lock().unwrap() = Desk { black: true, ..Default::default() };
         m.tick(now + TICK * 2);
         assert!(m.off() && !desk.lock().unwrap().black);
-        assert_eq!(t.lock().unwrap()[1..], [(false, PRIVACY_LOCKED)]);
+        assert_eq!(t.lock().unwrap()[1..], [(false, PRIVACY_NOT_LOCKED)], "it is open now");
         assert_eq!(desk.lock().unwrap().log, ["shown"], "not locked again");
     }
 
@@ -1354,6 +1365,23 @@ mod tests {
         assert_eq!(after(&[], true), End::Hangs, "never a word");
         assert_eq!(after(&[BEATS], true), End::Hangs, "no word any more");
         assert_eq!(after(&[BEATS, GOING], true), End::Hangs, "the black is still there");
+    }
+
+    #[test]
+    fn the_second_process_locks_however_long_the_desktop_hung() {
+        static ASKED: OnceLock<()> = OnceLock::new();
+        static LOCKED: OnceLock<Instant> = OnceLock::new();
+        let locked = || {
+            if ASKED.set(()).is_ok() {
+                std::thread::sleep(LOCK_LIMIT + TICK);
+            }
+            Some(LOCKED.get().is_some_and(|t| t.elapsed() >= SEC / 2))
+        };
+        let lock = |_| {
+            let _ = LOCKED.set(Instant::now());
+        };
+        lock_first(false, lock, locked, || LockScreen::Up);
+        assert_eq!(locked(), Some(true), "tried, and waited for");
     }
 
     /// This test plays all three: itself, a host that says that the black should go and then hangs, and

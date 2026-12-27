@@ -2,12 +2,21 @@
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 fn socket() -> Option<PathBuf> {
     let (run, sig) = (std::env::var_os("XDG_RUNTIME_DIR")?, std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?);
     Some(PathBuf::from(run).join("hypr").join(sig).join(".socket.sock"))
+}
+
+/// `limit` holds for connecting as well: a desktop that hangs takes no more connections once a few wait.
+fn connect(path: impl AsRef<Path>, limit: Duration) -> std::io::Result<UnixStream> {
+    let s = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+    s.set_read_timeout(Some(limit))?;
+    s.set_write_timeout(Some(limit))?;
+    s.connect(&socket2::SockAddr::unix(path)?)?;
+    Ok(std::os::fd::OwnedFd::from(s).into())
 }
 
 /// The answer to a `hyprctl` request.
@@ -17,10 +26,7 @@ pub fn ask(request: &str) -> Option<String> {
 
 /// `limit`: how long to wait for it.
 pub fn ask_for(request: &str, limit: Duration) -> Option<String> {
-    let mut s = UnixStream::connect(socket()?).ok()?;
-    let limit = Some(limit);
-    s.set_read_timeout(limit).ok()?;
-    s.set_write_timeout(limit).ok()?;
+    let mut s = connect(socket()?, limit).ok()?;
     s.write_all(request.as_bytes()).ok()?;
     let mut out = String::new();
     s.take(1 << 20).read_to_string(&mut out).ok()?;
@@ -42,9 +48,8 @@ pub fn lock_answer() -> Result<bool, &'static str> {
 /// lock, and shows the desktop until that program has drawn something. None = this version doesn't tell.
 pub fn lock_drawn() -> Option<bool> {
     // It doesn't answer now: not drawn, as far as anybody knows.
-    let Some(Ok(s)) = super::power::display(|k| std::env::var_os(k)).map(UnixStream::connect) else { return Some(false) };
-    let limit = Some(Duration::from_millis(500));
-    s.set_read_timeout(limit).and_then(|()| s.set_write_timeout(limit)).and_then(|()| ask_drawn(&s)).unwrap_or(Some(false))
+    let Some(Ok(s)) = super::power::display(|k| std::env::var_os(k)).map(|p| connect(p, Duration::from_millis(500))) else { return Some(false) };
+    ask_drawn(&s).unwrap_or(Some(false))
 }
 
 /// `hyprland_lock_notifier_v1`, by hand: this is asked by two processes while the desktop is busy, and the
@@ -169,6 +174,19 @@ fn has_device_in(devices: &str, device: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_desktop_that_takes_no_connection_holds_nothing_up() {
+        let at = std::env::temp_dir().join(format!("glide-hypr-test-{}", std::process::id()));
+        let s = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+        s.bind(&socket2::SockAddr::unix(&at).unwrap()).unwrap();
+        s.listen(1).unwrap();
+        let since = std::time::Instant::now();
+        let waiting: Vec<_> = (0..9).map_while(|_| connect(&at, Duration::from_millis(100)).ok()).collect();
+        std::fs::remove_file(&at).unwrap();
+        assert!((1..9).contains(&waiting.len()), "{}", waiting.len());
+        assert!(since.elapsed() < Duration::from_secs(5));
+    }
 
     /// Hyprland's side of `ask_drawn`: it knows `globals`, and sends `then` once it was asked for the lock.
     fn desktop(globals: &[&[u8]], then: &[&[u32]]) -> std::io::Result<Option<bool>> {
