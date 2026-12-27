@@ -256,7 +256,7 @@ pub fn main(mut l: AppLaunch) -> ExitCode {
     }
     super::update::start();
     std::thread::Builder::new().name("glide-supervisor".into()).spawn(supervise).expect("supervisor thread");
-    run_ui(act)
+    run_ui(act, l.background)
 }
 
 /// A second launch: hand the command line to the running app.
@@ -264,6 +264,17 @@ fn hand_over(l: AppLaunch) -> ExitCode {
     for _ in 0..10 {
         match pipe::connect(2000) {
             Ok(c) => {
+                // If the running copy is the other build (Microsoft Store vs MSI/zip), say so
+                // instead of silently bringing the wrong copy's window forward.
+                let self_pkg = super::packaged::is_packaged();
+                if super::packaged::process_is_packaged(c.peer_pid).is_some_and(|peer_pkg| peer_pkg != self_pkg) {
+                    let (heading, text) = crate::packaged::wrong_build_running_warning(self_pkg);
+                    crate::viewer_log!("side-by-side install: running Glide (pid {}) is the other build: {text}", c.peer_pid);
+                    if !l.background {
+                        prompt::say(None, Mark::Attention, heading, text);
+                    }
+                    return ExitCode::SUCCESS;
+                }
                 // It may take the foreground: this launch came from the user.
                 unsafe {
                     let _ = AllowSetForegroundWindow(c.peer_pid);
@@ -1430,7 +1441,22 @@ pub fn show_from_notice() {
     activate(Activation { this_computer: true, ..Default::default() });
 }
 
-fn run_ui(first: Activation) -> ExitCode {
+/// Checks once at startup whether both the Microsoft Store copy and an MSI/zip copy are
+/// installed on this PC. Always logged; notifies only when the user opened Glide (never on a
+/// silent `--background` sign-in start).
+fn check_other_install(notify: bool) {
+    let exe = app().exe.clone();
+    let _ = std::thread::Builder::new().name("glide-install-check".into()).spawn(move || {
+        let Some(other) = super::packaged::detect_other_install(&exe) else { return };
+        let (title, text) = crate::packaged::other_install_warning(super::packaged::is_packaged(), &other);
+        crate::viewer_log!("side-by-side install detected: {text}");
+        if notify {
+            warn(title, &text);
+        }
+    });
+}
+
+fn run_ui(first: Activation, background: bool) -> ExitCode {
     unsafe {
         let Ok(hinst) = GetModuleHandleW(None) else { return ExitCode::FAILURE };
         let class = w!("GlideApp");
@@ -1450,6 +1476,7 @@ fn run_ui(first: Activation) -> ExitCode {
         update_tray();
         SetTimer(Some(hwnd), RELOAD_TIMER, 5000, None);
         check_firewall();
+        check_other_install(!background);
         // After the window: its notifications need the tray icon.
         super::reverse::start(super::reverse::Side {
             exe: app().exe.clone(),

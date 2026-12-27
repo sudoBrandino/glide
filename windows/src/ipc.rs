@@ -206,6 +206,10 @@ pub struct AgentStatus {
     /// version may not know it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub outdated: bool,
+    /// Why the host couldn't bind its listening port (e.g., another Glide copy holds TCP 7421).
+    /// Left out when listening or unknown: an app of another version may not know it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_error: Option<String>,
     /// This PC's name as the other computer sees it.
     pub name: String,
     /// This PC's key fingerprint.
@@ -472,7 +476,7 @@ impl Msg {
                 for f in &s.files_open {
                     line_ok(&f.name, MAX_NAME)?;
                 }
-                for t in [&s.tailscale, &s.cloud_status, &s.cloud_session, &s.away.as_ref().map(|a| a.text.clone())].into_iter().flatten() {
+                for t in [&s.tailscale, &s.cloud_status, &s.cloud_session, &s.listen_error, &s.away.as_ref().map(|a| a.text.clone())].into_iter().flatten() {
                     line_ok(t, MAX_NAME * 2)?;
                 }
                 Ok(())
@@ -688,6 +692,7 @@ mod tests {
                 status: AgentStatus {
                     hold: true,
                     outdated: true,
+                    listen_error: None,
                     port: 7421,
                     lan_allowed: true,
                     pairing_allowed: true,
@@ -744,6 +749,10 @@ mod tests {
         // As every version so far understands them.
         assert_eq!(Msg::Focus { token: None }.encode(), "{\"type\":\"focus\"}\n");
         assert!(!Msg::Activate { background: true, this_computer: false, pair: false, settings: false, token: None }.encode().contains("settings"));
+        // listen_error is omitted when None and round-trips when Some.
+        assert!(!Msg::AgentStatus { status: AgentStatus::default() }.encode().contains("listen_error"));
+        let err_msg = Msg::AgentStatus { status: AgentStatus { listen_error: Some("TCP port 7421 is already used by Glide from the Microsoft Store.".into()), ..Default::default() } };
+        assert_eq!(parse(err_msg.encode().trim_end()).unwrap(), err_msg);
     }
 
     #[test]
@@ -798,6 +807,9 @@ mod tests {
         let mut st = AgentStatus { listening: vec!["0.0.0.0:7421".into(); MAX_LIST + 1], ..Default::default() };
         assert!(Msg::AgentStatus { status: st.clone() }.validate().is_err());
         st.listening.clear();
+        st.listen_error = Some("bad\nline".into());
+        assert!(Msg::AgentStatus { status: st.clone() }.validate().is_err());
+        st.listen_error = None;
         st.name = "PC\r".into();
         assert!(Msg::AgentStatus { status: st }.validate().is_err());
         assert!(parse(&"x".repeat(MAX_LINE + 1)).is_err());
