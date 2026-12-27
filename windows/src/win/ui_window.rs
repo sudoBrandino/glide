@@ -29,6 +29,17 @@ use windows::Win32::UI::Input::Ime::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+/// Shows a new window, also if whoever started Glide asked for a hidden one, as `install.ps1` did: Windows then goes
+/// by that the first time a program shows a window, whatever the program asks for, and only that one time.
+pub(super) fn show_new(h: HWND, how: SHOW_WINDOW_CMD) {
+    unsafe {
+        let _ = ShowWindow(h, how);
+        if !IsWindowVisible(h).as_bool() {
+            let _ = ShowWindow(h, how);
+        }
+    }
+}
+
 /// The contents of a window.
 pub trait Page {
     /// Whether something was chosen, for [`Page::act`].
@@ -190,7 +201,7 @@ pub fn run(spec: &Spec, page: &dyn Page) -> windows::core::Result<()> {
         if let Some(o) = enable {
             let _ = EnableWindow(o, false);
         }
-        let _ = ShowWindow(h, SW_SHOW);
+        show_new(h, SW_SHOW);
         let _ = UpdateWindow(h);
         if spec.prompt != Some(Prompt::Later) {
             let _ = SetForegroundWindow(h);

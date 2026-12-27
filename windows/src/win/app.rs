@@ -4685,9 +4685,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
 
     // Shown before the session starts: the first ClientHello asks for the size of the window as
     // it opens (maximized or fullscreen included), not of the hidden one.
-    unsafe {
-        let _ = ShowWindow(hwnd, show);
-    }
+    super::ui_window::show_new(hwnd, show);
     check_view(hwnd);
 
     // --- session thread (connect/listen, reconnect forever)
