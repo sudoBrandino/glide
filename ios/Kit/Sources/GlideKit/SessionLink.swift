@@ -131,6 +131,8 @@ public enum Trouble: Equatable, Sendable {
     case otherKey(String)
     /// The user said that the digits differ.
     case otherDigits
+    /// Nothing answers at its address, and why the meeting point didn't help either.
+    case away(AwayNoCall)
     case other(String)
 }
 
@@ -155,6 +157,8 @@ public final class SessionLink: @unchecked Sendable {
         public var networks: @Sendable () -> [WakeNetwork] = { Wake.networks() }
         /// How long it waits for a computer that restarts.
         public var restartLimit = Wake.restartLimit
+        /// Makes the connection to a meeting point.
+        public var sockets: CloudWebSocketFactory = AwayLine.sockets
         /// Where files that arrive go (`ReceivedFiles`).
         public var downloads = FileManager.default.temporaryDirectory.appendingPathComponent("glide-received", isDirectory: true)
 
@@ -234,6 +238,13 @@ public final class SessionLink: @unchecked Sendable {
     private var addressOnly = false
     /// The session that a direct one takes over from. The host ends it when the new one is accepted.
     private var before: SecureChannel?
+    /// The call through a meeting point, beside the attempts at its addresses.
+    private var awayTry: AwayTry?
+    private var awayRests = AwayRests()
+    /// The way of this connection, if that call came about. It lives until its call is over.
+    private var carrier: AwayCarrier?
+    /// This device's own server was offered in this connection: once is enough (§3.9).
+    private var offeredServer = false
     /// "This is Studio, already paired": a new address of a computer that is known.
     private var knownAs: String?
     /// ClientHello was sent: only now may the host send anything but the answer to the pairing.
@@ -302,6 +313,12 @@ public final class SessionLink: @unchecked Sendable {
         keptFiles.onOver = { [weak self] _ in self?.queue.async { if let self, !self.over { self.say(FileWords.interrupted) } } }
     }
 
+    deinit {
+        awayTry?.start?.cancel()
+        awayTry?.call?.cancel()
+        carrier?.close()
+    }
+
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
     private func publish() { onState(state) }
     private func say(_ text: String, seconds: TimeInterval = 4) { onNotice(text, seconds) }
@@ -330,6 +347,7 @@ public final class SessionLink: @unchecked Sendable {
             guard !self.over else { return }
             self.drop("reconnecting")
             self.backoff.reset()
+            self.awayRests = AwayRests()
             // It is asked for again: why it was over says nothing about this attempt. One that restarts is still waited for.
             if self.backBy == nil, case .ended = self.state.trouble { self.state.trouble = nil }
             self.connect()
@@ -342,6 +360,7 @@ public final class SessionLink: @unchecked Sendable {
             self.online = online
             self.noWay = []
             self.addressOnly = false
+            self.awayRests = AwayRests()  // why a call failed in the other network says nothing about this one
             self.lookForDirectWay(after: 1)
             guard online, !self.over, self.state.phase == .idle, self.retry != nil else { return }
             self.backoff.reset()
@@ -431,6 +450,7 @@ public final class SessionLink: @unchecked Sendable {
             case .streaming: self.requestKeyframe()
             case .paused, .idle:
                 self.backoff.reset()
+                self.awayRests = AwayRests()
                 self.connect()
             default: break
             }
@@ -842,6 +862,7 @@ public final class SessionLink: @unchecked Sendable {
         way = nil
         addressFailure = nil
         let lanes = direct.map { WayRace.Lane($0) } + others.filter { o in !direct.contains { $0.target == o } }.map { WayRace.Lane(.init($0), after: DirectWay.othersAfter) }
+        prepareAway(saved)
         if !lanes.isEmpty, let pin = known?.pinnedKey(for: target) { startRace(lanes, pin) }
         guard direct.isEmpty else {
             _ = after(DirectWay.headStart) { [weak self] in if let self, gen == self.generation { self.dial(place, gen) } }
@@ -862,7 +883,7 @@ public final class SessionLink: @unchecked Sendable {
                 switch found {
                 case let .nobody(refused, keptOut):
                     self.state.localNetworkOff = keptOut
-                    if keptOut { self.failed(self.setup.words.localNetworkOff, retryAfter: 3, .keptOut) } else { self.failed(nothing(self), refused ? .refused : .silent) }
+                    if keptOut { self.failed(self.setup.words.localNetworkOff, retryAfter: 3, .keptOut, answered: true) } else { self.failed(nothing(self), refused ? .refused : .silent) }
                 case let .found(conn, port):
                     self.log("\(target.typed) answers on port \(port)")
                     self.state.localNetworkOff = false
@@ -888,7 +909,7 @@ public final class SessionLink: @unchecked Sendable {
             case let .failed(e), let .waiting(e):
                 self.log("can't connect: \(e)")
                 self.state.localNetworkOff = Self.isKeptOut(conn)
-                guard !self.state.localNetworkOff else { self.failed(self.setup.words.localNetworkOff, retryAfter: 3, .keptOut); return }
+                guard !self.state.localNetworkOff else { self.failed(self.setup.words.localNetworkOff, retryAfter: 3, .keptOut, answered: true); return }
                 self.failed(nothing(self), Self.isRefusal(e) ? .refused : .silent)
             default: break
             }
@@ -927,7 +948,8 @@ public final class SessionLink: @unchecked Sendable {
     // MARK: Other ways to the same computer (`DirectWay`)
 
     private func directWays(_ c: ViewerConfig) -> [DirectWay.Way] {
-        DirectWay.ways(to: setup.target, in: c, networks: setup.networks()).filter { !noWay.contains($0.target.pinKey) }
+        // What a session from anywhere uses is no address in any network: then its own address is one of the ways, too.
+        DirectWay.ways(to: setup.target, first: carrier == nil ? nil : ViewerTarget(host: "from anywhere", port: 1), in: c, networks: setup.networks()).filter { !noWay.contains($0.target.pinKey) }
     }
 
     /// Its names in the local network, for when the router gave it a new address (`FindAgain`).
@@ -957,10 +979,133 @@ public final class SessionLink: @unchecked Sendable {
     /// The address didn't work. The other ways go on, and only when they fail too, `report` says why.
     private func addressFailed(_ why: String, _ report: @escaping () -> Void) {
         guard let race else { return report() }
-        drop(why, keepsRace: true)
+        drop(why, keepsOthers: true)
         state.phase = .connecting
         addressFailure = report
         race.hurry()
+    }
+
+    // MARK: From anywhere (docs/design/AWAY.md): the rules are the Mac viewer's
+
+    private final class AwayTry {
+        let link: AwayLink, learned: Bool, host: Data
+        /// The settings that it comes from.
+        let settings: AwaySettings
+        var start: DispatchWorkItem?
+        var call: AwayCall?
+        /// The address didn't work: how to report it if the server doesn't help either. `answered`: that says more.
+        var home: (answered: Bool, report: () -> Void)?
+        var failed: AwayNoCall?
+        init(_ link: AwayLink, learned: Bool, host: Data, _ settings: AwaySettings) { (self.link, self.learned, self.host, self.settings) = (link, learned, host, settings) }
+    }
+
+    /// Only for a paired computer: the server never helps to pair.
+    private func prepareAway(_ saved: ViewerConfig?) {
+        cancelAway()
+        guard !pairAgain, let pin = saved?.pinnedHosts[setup.target.pinKey], let host = pin.keyData else { return }
+        let own = store.away
+        guard let server = AwayRests.server(own: own, learned: pin.away) else { return }
+        let t = AwayTry(server.link, learned: server.learned, host: host, own)
+        awayTry = t
+        guard awayRests.mayCall(t.link, now: now) else {
+            t.failed = awayRests.last
+            return
+        }
+        // At home the address answers within this, and the server hears nothing of the connection.
+        t.start = after(AwayRests.headStart) { [weak self, weak t] in if let t { self?.startAway(t) } }
+    }
+
+    private func startAway(_ t: AwayTry) {
+        guard awayTry === t, t.call == nil, t.failed == nil else { return }
+        t.start?.cancel()
+        log("trying from anywhere, through \(t.link.name)")
+        t.call = AwayCall(t.link, own: setup.identity, host: t.host, factory: setup.sockets) { [weak self, queue] r in
+            queue.async {
+                if let self, self.awayTry === t { return self.awayCame(t, r) }
+                if case let .success(c) = r { c.close() }
+            }
+        }
+    }
+
+    private func cancelAway() {
+        awayTry?.start?.cancel()
+        awayTry?.call?.cancel()
+        awayTry = nil
+    }
+
+    private func awayCame(_ t: AwayTry, _ r: Result<AwayCarrier, AwayNoCall>) {
+        switch r {
+        case let .failure(e):
+            log("not from anywhere: \(e)")
+            t.failed = e
+            awayRests.failed(e, now: now)
+            settleAway(t)
+        case let .success(c):
+            // The address hasn't proven to be this computer by now.
+            awayTry = nil
+            drop("going on through \(t.link.name)")
+            carrier = c
+            state.phase = .connecting
+            state.localNetworkOff = false
+            state.overlay.busy(title: SessionCardText.connecting(state.label), detail: "from anywhere")
+            publish()
+            let gen = generation, file = store.awayURL, was = t.settings
+            // Turned off here, or another server: that ends this connection, too.
+            c.end(when: { AwaySettings.current(file).ends(was) })
+            arm(10, .silent) { "\($0.state.label) didn't answer in time." }
+            c.connect(sessionQueue: queue) { [weak self] conn in
+                guard let self, gen == self.generation, self.state.phase == .connecting else {
+                    conn?.cancel()
+                    return c.close()
+                }
+                guard let conn else { return self.failed("Can't connect to \(self.state.label): no local connection.") }
+                let ch = SecureChannel(connection: conn, queue: self.queue)
+                self.attach(ch, gen)
+                conn.stateUpdateHandler = { [weak self] st in
+                    guard let self, gen == self.generation else { return }
+                    switch st {
+                    case .failed, .cancelled: self.closed(nil)
+                    default: break
+                    }
+                }
+                self.handshake(gen)
+            }
+        }
+    }
+
+    /// The address didn't work. True while the server may still help; the attempt then goes on.
+    private func waitsForAway(_ why: String, answered: Bool, orElse report: @escaping () -> Void) -> Bool {
+        guard let t = awayTry, t.home == nil, state.phase == .connecting || state.phase == .handshaking else { return false }
+        t.home = (answered, report)
+        drop(why, keepsOthers: true)
+        state.phase = .connecting
+        state.overlay.busy(title: SessionCardText.connecting(state.label), detail: "from anywhere")
+        publish()
+        startAway(t)
+        settleAway(t)
+        return true
+    }
+
+    /// Both ways failed: says what helps most.
+    private func settleAway(_ t: AwayTry) {
+        guard awayTry === t, let home = t.home, let away = t.failed else { return }
+        awayTry = nil
+        if AwayRests.homeSaysMore(answered: home.answered, learned: t.learned, away: away) { return home.report() }
+        failed("Can't reach \(state.label) at its address or through the server: \(away)", .away(away))
+    }
+
+    /// The computer said where it can be reached from anywhere (PROTOCOL.md §3.9).
+    private func heardAwayServer(_ m: AwayServer) {
+        guard let key = hostKey else { return }
+        let r = AwayRests.heard(m, own: store.away, mayOffer: !offeredServer), target = setup.target, link = r.learned?.text
+        if let c = try? store.load(), let pin = c.pinnedHosts[target.pinKey], pin.away != link {
+            if let e = store.update({ $0.setAway(target, key: key, link) }) { log("\(e)") }
+            log(r.learned.map { "can be reached from anywhere through \($0.name)" } ?? "can't be reached from anywhere")
+        }
+        if let reply = r.reply {
+            offeredServer = true
+            write(.awayServer(reply))
+        }
     }
 
     /// Goes on over a way that has proved the pinned key, also in the middle of a session.
@@ -1019,6 +1164,8 @@ public final class SessionLink: @unchecked Sendable {
         if setup.udp {
             let u = UdpViewer(queue: queue) { [weak ch] m in ch?.send(ClientMessage.udp(m).encoded) }
             u.interface = way?.interface
+            // From anywhere, a port of the tunnel's stands for the computer. It takes video only once the way is direct.
+            if let carrier { u.tunnelPort = { carrier.videoPort(for: $0) } }
             u.log = { [weak self] in self?.log($0) }
             u.onReceived = { [meter] in meter.received(bytes: $0) }
             u.onFrame = { [weak self] d in if gen == self?.generation { self?.received(d) } }
@@ -1066,21 +1213,25 @@ public final class SessionLink: @unchecked Sendable {
             guard race == nil else { return addressFailed("\(e)") { [weak self] in self?.shaken(r, ch) } }
             switch e {
             case let SecureChannel.ViewerFailure.hostKeyChanged(_, presented):
+                // Often another computer that has the address now.
+                guard !waitsForAway("another computer answers there", answered: true, orElse: { [weak self] in self?.shaken(r, ch) }) else { return }
                 state.keyChanged = true
                 let text = setup.words.hostKeyChanged(state.label, presented: presented, type: state.host)
                 stop(text, .otherKey(text))
             case SecureChannel.ViewerFailure.hostPairingClosed:
                 failed(ViewerStatusText.pairingClosed(host: state.label, type: state.host), retryAfter: 3)
             case SecureChannel.ViewerFailure.hostIsV1:
-                failed("\(state.label) closed the connection without an answer. Is Glide running there?", .refused)
+                failed("\(state.label) closed the connection without an answer. Is Glide running there?", .refused, answered: true)
             case let GlideHandshake.HandshakeError.status(version, status):
                 let text = ViewerStatusText.refused(status: status, version: version, host: state.label)
-                if status == GlideHandshake.statusUnsupportedVersion { stop(text) } else { failed(text, retryAfter: status == GlideHandshake.statusRateLimited ? 5 : nil) }
+                if status == GlideHandshake.statusUnsupportedVersion { stop(text) } else { failed(text, retryAfter: status == GlideHandshake.statusRateLimited ? 5 : nil, answered: true) }
             default: failed("\(state.label) and this \(setup.words.device) couldn't agree on a secure connection.")
             }
         case let .success(c):
             race?.cancel()
             race = nil
+            cancelAway()  // this is the computer
+            guard carrier == nil || !c.pairing else { return stop("\(state.label) asked to pair from anywhere. Pair it again at home.") }
             hostKey = c.hostKey
             if c.known {
                 let target = setup.target
@@ -1160,7 +1311,7 @@ public final class SessionLink: @unchecked Sendable {
                 picture(pictureRule.answered(pingOf: now - Double(t - client) / 1_000_000))
                 let ms = Double(t - client) / 1000
                 rttMs = ms
-                if let codec = sound?.codec(rttMs: ms) { write(.sound(.codec(codec.rawValue))) }
+                if let codec = sound?.codec(rttMs: carrier == nil ? ms : .infinity) { write(.sound(.codec(codec.rawValue))) }
             }
             if now - streamStart >= 10 { backoff.reset() }
             if state.silence != nil { state.silence = nil; publish() }
@@ -1180,6 +1331,7 @@ public final class SessionLink: @unchecked Sendable {
             pads.host = t
             if let e = store.update({ $0.markSystem(t, id: self.setup.connectionID, target: self.setup.target) }) { log("\(e)") }
             publish()
+        case let .awayServer(m): heardAwayServer(m)
         case let .hostState(s):
             picture(pictureRule.said(s, at: now))
             if s.screen == .lock {
@@ -1325,12 +1477,14 @@ public final class SessionLink: @unchecked Sendable {
         if let channel, let hostKey { makeFiles(channel, key: hostKey) }
         power.connected()
         backBy = nil
+        awayRests.worked()
+        if let carrier { log("connected from anywhere\(carrier.direct == nil ? "" : ", directly")") }
         streamStart = now
         gotPicture = false
         silence.start(now)
         let target = setup.target, id = setup.connectionID, hostName = state.hostName
         // Another way than the address says nothing about where that one leads.
-        let peer = way == nil ? channel?.connection.currentPath?.remoteEndpoint.flatMap(Self.address) : nil
+        let peer = way == nil && carrier == nil ? channel?.connection.currentPath?.remoteEndpoint.flatMap(Self.address) : nil
         if let e = store.update({ c in
             c.markConnected(id: id, target: target, at: Date())
             c.nameByHost(hostName, id: id, target: target)
@@ -1466,6 +1620,7 @@ public final class SessionLink: @unchecked Sendable {
         s.rates = lastSample.timeUs == 0 ? SessionRates() : SessionRates.between(lastSample, sample)
         s.rttMs = rttMs
         s.udp = videoOnUdp
+        s.away = carrier.map { $0.direct == nil ? .relayed : .direct }
         s.view = sentSize ?? (0, 0)
         s.maxFps = setup.maxFps
         lastSample = sample
@@ -1486,12 +1641,15 @@ public final class SessionLink: @unchecked Sendable {
     }
 
     /// This attempt or session is over; the next one follows by itself.
-    private func failed(_ why: String, retryAfter: TimeInterval? = nil, _ trouble: Trouble? = nil) {
+    /// `answered`: the computer itself, or another one at its address, was there and refused.
+    private func failed(_ why: String, retryAfter: TimeInterval? = nil, _ trouble: Trouble? = nil, answered: Bool = false) {
         guard !over, state.phase != .stopped else { return }
         if way != nil, state.phase != .streaming { addressOnly = true }
         if race != nil, state.phase == .connecting || state.phase == .handshaking {
-            return addressFailed(why) { [weak self] in self?.failed(why, retryAfter: retryAfter, trouble) }
+            return addressFailed(why) { [weak self] in self?.failed(why, retryAfter: retryAfter, trouble, answered: answered) }
         }
+        if waitsForAway(why, answered: answered, orElse: { [weak self] in self?.failed(why, retryAfter: retryAfter, trouble, answered: answered) }) { return }
+        if carrier != nil, state.phase != .streaming { awayRests.failed(.failed(why), now: now) }
         if state.phase == .streaming, let e = power.ended(now: now) {
             guard e == .restarting else { return stayAway(e) }
             waitForRestart()
@@ -1529,10 +1687,12 @@ public final class SessionLink: @unchecked Sendable {
     }
 
     /// `last`: what the other side should still hear. `left`: on purpose, so no transfer goes on later (§6.9).
-    private func drop(_ why: String, last: ClientMessage? = nil, keepsRace: Bool = false, left: Bool = false) {
+    /// `keepsOthers`: the other addresses and the call through a meeting point go on.
+    private func drop(_ why: String, last: ClientMessage? = nil, keepsOthers: Bool = false, left: Bool = false) {
         log("over: \(why)")
         generation += 1
-        if !keepsRace {
+        if !keepsOthers {
+            cancelAway()
             race?.cancel()
             race = nil
             addressFailure = nil
@@ -1587,6 +1747,8 @@ public final class SessionLink: @unchecked Sendable {
             if let last { ch.sendFinal(last.encoded, drainTimeout: 0.3, sendTimeout: 1) { _ = ch } } else { ch.close() }
         }
         channel = nil
+        carrier = nil  // ends with the connection, once everything has arrived
+        offeredServer = false
         helloSent = false
         pending = nil
         clipOffer = nil

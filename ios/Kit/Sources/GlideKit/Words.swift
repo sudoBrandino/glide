@@ -75,11 +75,19 @@ public struct DeviceWords: Equatable, Sendable {
         }
     }
 
-    // How a computer is reached, all of it here and in ios/AppStore.md: this changes when Glide connects from
-    // anywhere by itself.
-    public static let network = "Both devices must be in the same network, or connected with a VPN."
+    // How a computer is reached, all of it here and in ios/AppStore.md. Glide has no public server: from anywhere only
+    // with one that somebody set up.
+    public static let network = "Both devices must be in the same network, or connected with a VPN or through a Glide server of your own."
     public static let address = "Glide shows it in its settings on that computer."
-    public static let away = "Away from home, turn on your VPN and use the computer’s address there."
+    public static let away = "Away from home, turn on your VPN and use the computer’s address there, or use a Glide server of your own (Settings → From anywhere)."
+
+    /// Under the switch "Connect from anywhere".
+    public var fromAnywhere: String {
+        "Away from home, Glide can reach your paired computers through a small server that you or somebody you know runs. Glide has none of its own. "
+            + "Paste its link here, or on one of your computers: this \(device) gets it from there the next time they are connected. Without a server, nothing is contacted."
+    }
+    /// A computer said where it can be reached.
+    public static let learnedServer = "The computer said that it can be reached through this server. You can turn that off in Glide’s settings, under From anywhere."
 
     /// Under the switch for the kept pictures.
     public var keepsPicture: String { "The list shows it. Only on this \(device), and never of a lock or sign-in screen. Other windows can be in it, also one that asks for a password." }

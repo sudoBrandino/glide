@@ -1,9 +1,38 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 // Glide Cloud isn't part of the app. These names are all that the shared files need of it.
 
-/// CloudTypes.swift throws it.
-public enum CloudError: Error { case invalid(String), decoding(String) }
+/// CloudTypes.swift and CloudWebSocket.swift throw it.
+public enum CloudError: Error { case invalid(String), decoding(String), transport(String) }
+
+/// Cloud/CloudClient.swift. Here it is only for the connection to a meeting point (`AwayLine`): it keeps nothing, sends no
+/// cookies and follows no redirects.
+public final class URLSessionTransport: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    public static let shared = URLSessionTransport()
+    public private(set) var session: URLSession!
+
+    override private init() {
+        super.init()
+        let c = URLSessionConfiguration.ephemeral
+        #if !os(Linux)
+        c.tlsMinimumSupportedProtocolVersion = .TLSv12
+        c.waitsForConnectivity = false
+        #endif
+        c.httpCookieAcceptPolicy = .never
+        c.httpShouldSetCookies = false
+        c.urlCache = nil
+        c.requestCachePolicy = .reloadIgnoringLocalCacheData
+        session = URLSession(configuration: c, delegate: self, delegateQueue: nil)
+    }
+
+    public func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
 
 /// Cloud/CloudPolicy.swift; no managed sessions here, so nothing asks these about files.
 enum ManagedPermissions {

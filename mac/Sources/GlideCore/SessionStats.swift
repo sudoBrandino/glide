@@ -55,6 +55,8 @@ public struct SessionStats: Equatable, Sendable {
     public var rttMs: Double?
     /// The video comes over UDP.
     public var udp = false
+    /// The session came about through a meeting point; nil = not, or not said.
+    public var away: Away?
     /// Whether the picture shown has the 4:4:4 layer's pixels; nil = that layer isn't used.
     public var sharp: Bool?
     /// The size and frame rate asked for.
@@ -70,6 +72,13 @@ public struct SessionStats: Equatable, Sendable {
         case playing(bufferMs: Double, dropouts: Int, silentMs: Double = 0, bridgedMs: Double = 0)
     }
 
+    public enum Away: Equatable, Sendable {
+        /// Directly between the two computers.
+        case direct
+        /// The server passes it on.
+        case relayed
+    }
+
     public init(computer: String) { self.computer = computer }
 
     public static func == (a: SessionStats, b: SessionStats) -> Bool { a.lines == b.lines }
@@ -82,6 +91,11 @@ public struct SessionStats: Equatable, Sendable {
         let codec = v.codec == .hevc ? "HEVC" : "H.264", chroma = v.chroma == .yuv444 ? "4:4:4" : "4:2:0"
         out.append(String(format: "%.1f Mbps", rates.mbps) + " \(udp ? "UDP" : "TCP")   \(v.width)×\(v.height) \(codec) \(chroma)" + (sharp == true ? " + 4:4:4" : ""))
         out.append("asked for \(view.w)×\(view.h), up to \(maxFps) fps")
+        switch away {
+        case nil: break
+        case .direct: out.append("from anywhere, directly")
+        case .relayed: out.append("from anywhere, through the server")
+        }
         switch sound {
         case nil: break
         case .muted: out.append("sound muted (\(ShortcutBindings.label(.mute)))")

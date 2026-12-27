@@ -89,6 +89,24 @@ public struct AwaySettings: Codable, Equatable, Sendable, ConfigKeys, CustomDebu
     public static func turnOff(_ url: URL) throws {
         try change(url) { $0 = AwaySettings(); $0.off = true; return true }
     }
+    /// A person turned it on or off here, and the link stays for later (the iPhone and iPad app's switch).
+    public static func turn(_ url: URL, on: Bool) throws {
+        try change(url) {
+            guard $0.off == on else { return false }
+            $0.off = !on
+            return true
+        }
+    }
+    /// A person removed the link here. Servers that other computers name for themselves still count.
+    public static func clear(_ url: URL) throws {
+        try change(url) {
+            guard $0.server != nil else { return false }
+            let off = $0.off
+            $0 = AwaySettings()
+            $0.off = off
+            return true
+        }
+    }
     /// The notice was seen.
     public static func seen(_ url: URL) throws {
         try change(url) {

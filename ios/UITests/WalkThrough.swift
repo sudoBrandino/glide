@@ -457,6 +457,9 @@ final class WalkThrough: XCTestCase {
             try tap(app.buttons["Settings"], "Settings")
             pause(1)
             shot("settings")
+            app.swipeUp()
+            pause(1)
+            shot("settings-from-anywhere")
             try tap(app.buttons["close"], "Close")
             pause(1)
         }

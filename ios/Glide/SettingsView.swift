@@ -1,4 +1,5 @@
 import GlideCore
+import GlideKit
 import SwiftUI
 
 struct SettingsView: View {
@@ -29,6 +30,7 @@ struct SettingsView: View {
                 Section {
                     Toggle("Use game controllers on the other computer", isOn: $controllers).accessibilityIdentifier("game-controllers")
                 } footer: { Text("A controller that is connected to this \(device) works there while you see that computer.") }
+                AwaySection(store: AppModel.shared.store, words: AppModel.shared.words)
                 Section {
                     Button { showsGestures = true } label: { row("Gestures") }
                     Button { showsReceived = true } label: { row("Received files") }.accessibilityIdentifier("received-files")
@@ -61,5 +63,60 @@ struct SettingsView: View {
             Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Theme.faint).accessibilityHidden(true)
         }
         .contentShape(Rectangle())
+    }
+}
+
+/// "From anywhere" (docs/design/AWAY.md): the switch, and the link of a server that the user or somebody they know runs.
+/// A session that goes through a server notices a change here by itself.
+private struct AwaySection: View {
+    var store: ComputerStore
+    var words: DeviceWords
+    @State private var isOn = true
+    /// The own server's name. The link itself isn't shown again: it has the server's key in it.
+    @State private var server: String?
+    @State private var link = ""
+    @State private var problem: String?
+
+    var body: some View {
+        Section {
+            Toggle("Connect from anywhere", isOn: Binding { isOn } set: { on in changed(store.turnAway(on: on)) }).accessibilityIdentifier("from-anywhere")
+            if let server {
+                LabeledContent("Your server", value: server).accessibilityIdentifier("away-server")
+                Button("Remove this server", role: .destructive) { changed(store.removeServer()) }.accessibilityIdentifier("away-remove")
+            } else {
+                TextField("Link of your server", text: $link, prompt: Text(verbatim: "https://meet.example.org/#KEY"))
+                    .keyboardType(.URL).textContentType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled().submitLabel(.done)
+                    .onSubmit(save).onChange(of: link) { _, _ in problem = nil }.accessibilityIdentifier("away-link")
+                if !link.isEmpty {
+                    HStack {
+                        Button("Clear") { link = "" }.accessibilityIdentifier("away-clear")
+                        Spacer()
+                        Button("Save", action: save).fontWeight(.semibold).accessibilityIdentifier("away-save")
+                    }
+                    // Two buttons in one row: each only where it is.
+                    .buttonStyle(.borderless)
+                }
+            }
+            if let problem { Text(problem).font(.footnote).foregroundStyle(.red).accessibilityIdentifier("away-problem") }
+        } header: { Text("From anywhere") } footer: { Text(words.fromAnywhere) }
+        .onAppear(perform: read)
+    }
+
+    private func save() {
+        guard !link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let wrong = store.useServer(link)
+        if wrong == nil { link = "" }
+        changed(wrong)
+    }
+
+    private func changed(_ wrong: String?) {
+        read()
+        problem = wrong
+        if let wrong { UIAccessibility.post(notification: .announcement, argument: wrong) }
+    }
+
+    private func read() {
+        let now = store.away
+        (isOn, server) = (!now.off, now.server.flatMap { AwayLink($0)?.name })
     }
 }

@@ -59,7 +59,7 @@ authorizes instead; see below.) See [THREAT_MODEL.md](THREAT_MODEL.md).
 ### The iPhone and iPad app
 
 The app only controls other computers. It follows the same rules as the other viewers: it talks to the
-computers you add, and to nobody else. Its key is in the iPhone's or iPad's Keychain and never leaves the
+computers you add, and to nobody else but a [meeting point](#meeting-point-only-if-you-set-one), if you or one of those computers has one. Its key is in the iPhone's or iPad's Keychain and never leaves the
 device. The saved computers (name, address, key fingerprint) stay in the app; like any app's data they are
 part of the device's own backup. What you copied on the device reaches the other computer only when you tap
 **Paste**, and the app takes what is copied there only when you choose **Copy from** with that computer's name. That is text or a picture. iOS asks once whether Glide may
@@ -97,7 +97,8 @@ relays or a peer relay (another device in your tailnet set up to forward traffic
 
 To reach your computers from anywhere without Tailscale, you can give Glide the link of a meeting point: a small server
 that you or somebody you know runs ([its README](../meet/README.md)). Glide has none built in, and its maintainers
-run none. Without a link, nothing in this section happens. The iPhone and iPad app has no meeting point.
+run none. Without a link, nothing in this section happens. The iPhone and iPad app only connects
+to computers: it asks the server while it looks for one of them, and never waits there.
 
 You enter the link on one computer. Computers paired with it take it over the next time they are connected. A computer that is now
 reachable through a server it got this way says so, with the server's name and the computer it came from, until you have
@@ -106,7 +107,7 @@ isn't used any more, and Glide tells you.
 
 | What | Sent to | When | How to stop it |
 |---|---|---|---|
-| The server's access key, and a number for each paired computer that means nothing elsewhere | the meeting point, over HTTPS | all the time, on a computer that can be controlled; on the one you control from, while it looks for a computer | remove the link or turn it off (This computer → **From anywhere**; on Linux `glide host anywhere off`) |
+| The server's access key, and a number for each paired computer that means nothing elsewhere | the meeting point, over HTTPS | all the time, on a computer that can be controlled; on the one you control from, while it looks for a computer | remove the link or turn it off (This computer → **From anywhere**; on Linux `glide host anywhere off`; on iPhone and iPad **Settings → From anywhere**) |
 | A few empty questions, to learn its own internet address (STUN) | the address servers that the meeting point names, normally itself | at the start of each connection through it | the same |
 | Both computers' addresses, also those inside your home network | the other computer, encrypted so that the server can't read them | at the start of each connection through it | the same |
 | The session, end to end encrypted | the other computer directly; through the meeting point where no direct way exists | while such a session runs | the same, or end the session |
@@ -121,7 +122,8 @@ At home, computers still connect directly, and nothing of the session goes throu
 it, so that it can be reached.
 
 The link is in `away.json` next to Glide's other settings, readable only by you. A server that a computer you control told this one about is in the list of
-saved computers.
+saved computers. On iPhone and iPad both files are in the app's own storage, and in the device's backup if you make one. The key in the link lets
+somebody use the server, not your computers: for those they need the key of a paired device, which is never in a backup.
 
 ### Installing and updating
 

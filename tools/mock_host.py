@@ -106,6 +106,7 @@ import glide_udp as gu  # noqa: E402
 import glide_pads as gpads  # noqa: E402
 import glide_power  # noqa: E402
 import glide_update  # noqa: E402
+import glide_away  # noqa: E402
 T0 = time.monotonic_ns()
 
 
@@ -3907,6 +3908,8 @@ class Session:
             self.send_msg(bytes([0x02]) + struct.pack("<H", 2) + struct.pack("<H", len(host)) + host + self.config_body(st))
             if self.args.host_type != "none":  # none = a host before 0.9.6
                 self.send_msg(host_type(HOST_TYPES[self.args.host_type]))
+            if self.args.away:
+                self.send_msg(glide_away.enc_handover({"none": 0, "off": 2}.get(self.args.away, 1), self.args.away))
             if self.args.lock_on_key:
                 self.send_msg(host_state(SCREEN_DESKTOP, ACCESS_SHOWN | ACCESS_INPUT))
             if self.args.glide_version:
@@ -5029,6 +5032,10 @@ class Session:
                 self.on_pad(m)
             elif t in (0xD1, 0xD3):
                 self.on_power(m)
+            elif t == 0x48:
+                state, link = glide_away.dec_handover(m) or (None, None)
+                # The link holds the server's key: only its name.
+                log(f"{self.addr}: AwayServer {state} {link.split('#')[0] if link else ''}".rstrip())
             elif t == 0x15:
                 try:
                     vw, vh, screen = view_size_decode(m)
@@ -5240,6 +5247,7 @@ def main():
                     help="what the first power commands are answered with (§12.2), one after the other; then 0")
     ap.add_argument("--privacy", type=int, default=0, metavar="BITS", help="the privacy screen in PowerCaps (§12.1), 19 = as a Mac; the keys 1 to 8 end it for that reason (§12.4)")
     ap.add_argument("--privacy-ends-after", type=float, default=0, metavar="SECS", help="so long after such a key")
+    ap.add_argument("--away", metavar="LINK|none|off", help="where this host says it can be reached from anywhere (AwayServer, §3.9); without it, nothing, like an older host")
     ap.add_argument("--glide-version", metavar="X.Y.Z", help="say this is the host's Glide (§3.11); without it, nothing, like an older host")
     ap.add_argument("--updated-by", choices=[*glide_update.HOW], default="itself", help="who updates it there")
     ap.add_argument("--update-to", metavar="X.Y.Z", help="what UpdateHost installs, played; without it, nothing newer is found")

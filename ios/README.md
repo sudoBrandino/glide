@@ -19,8 +19,8 @@ Controls a Mac, a Windows PC or a Linux computer that runs Glide. How it works a
 3. In the app, allow it to find devices in your network. The computer shows up; tap **Pair**, or enter its address.
 4. The app shows six digits. A Mac shows them, too: compare. Windows and Linux ask for them: type them there.
 
-Both must be in the same network, or connected with a VPN such as Tailscale. The app can't use a
-[meeting point](../meet/README.md) yet.
+Both must be in the same network, or connected with a VPN such as Tailscale. Once paired, a computer can also be reached
+through a [meeting point](../meet/README.md), a small server of your own: **Settings → From anywhere**. There is no public one.
 
 ## Build
 
