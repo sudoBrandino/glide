@@ -132,7 +132,10 @@ pub fn screen(session: u32, f: &Facts, policy: Policy, may: Permissions, helper:
         (Kind::Desktop, View::Elsewhere { .. }) => Screen::DESKTOP,
         // Behind this one is the lock screen, though Windows doesn't say so yet. What somebody types next is for that, and not
         // for the ordinary Glide.
-        (Kind::Desktop, View::Saver) if f.saver_asks && may.lock && f.can_lock => Screen::closed(Kind::Lock, Why::Clock),
+        (Kind::Desktop, View::Saver) if f.saver_asks => Screen::closed(
+            Kind::Lock,
+            if !f.can_lock { Why::Policy } else if !may.lock { Why::NotAllowed } else { Why::Clock },
+        ),
         // The others belong to the desktop, and the ordinary Glide ends them.
         (Kind::Desktop, View::Saver) => Screen::DESKTOP,
         (Kind::Desktop, _) => unknown,
@@ -244,8 +247,11 @@ pub(crate) mod tests {
         for (f, may, good) in [
             (f.clone(), LOCK, Screen::closed(Kind::Lock, Why::Clock)),
             (Facts { saver_asks: false, ..f.clone() }, LOCK, Screen::DESKTOP),
-            (f.clone(), Permissions::default(), Screen::DESKTOP),
-            (Facts { can_lock: false, ..f.clone() }, LOCK, Screen::DESKTOP),
+            (f.clone(), Permissions::default(), Screen::closed(Kind::Lock, Why::NotAllowed)),
+            (f.clone(), Permissions { prompts: true, lock: false }, Screen::closed(Kind::Lock, Why::NotAllowed)),
+            (Facts { can_lock: false, ..f.clone() }, LOCK, Screen::closed(Kind::Lock, Why::Policy)),
+            (Facts { can_lock: false, ..f.clone() }, Permissions::default(), Screen::closed(Kind::Lock, Why::Policy)),
+            (Facts { can_lock: false, saver_asks: false, ..f.clone() }, Permissions::default(), Screen::DESKTOP),
             (Facts { locked: Some(true), ..f.clone() }, LOCK, Screen::closed(Kind::Lock, Why::Clock)),
             (Facts { locked: Some(true), ..f.clone() }, Permissions::default(), Screen::closed(Kind::Lock, Why::NotAllowed)),
             // The Ctrl+Alt+Del screen, or a prompt.

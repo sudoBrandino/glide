@@ -129,7 +129,7 @@ counts for one second. How it is put together:
 | locked | the sign-in screen | the lock screen, with a picture |
 | locked | the normal desktop | the lock screen with its clock, no picture |
 | locked | a screen saver's desktop | the same. A key ends the saver |
-| nothing | a screen saver's desktop, and Windows asks for a password after it | the same: Windows locks the PC as soon as the saver ends |
+| nothing | a screen saver's desktop, and Windows asks for a password after it | the same: Windows locks the PC as soon as the saver ends. Also closed for a Mac that may not use the lock screen, and where a policy turns locking off |
 | locked or `consent.exe` | a program that isn't expected there, or the service can't confirm it | closed, without a picture |
 | nothing, but the policy forbids the feature | mustn't run | the desktop, on the service's look alone |
 
