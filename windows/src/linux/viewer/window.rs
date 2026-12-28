@@ -535,6 +535,11 @@ impl Window {
         self.toplevel.set_fullscreen(m.map(|m| &m.proxy));
     }
 
+    /// Whether this window currently holds a keyboard-shortcuts inhibitor.
+    pub fn keeps_shortcuts(&self) -> bool {
+        self.inhibitor.is_some()
+    }
+
     /// Asks the desktop to leave its own shortcuts to this window while it has the keyboard. False =
     /// the desktop doesn't offer that.
     pub fn keep_shortcuts(&mut self, on: bool) -> bool {

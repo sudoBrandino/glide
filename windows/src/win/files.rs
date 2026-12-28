@@ -229,6 +229,7 @@ fn on_paste_event(e: paste::Event) {
         }
         paste::Event::Failed(m) => ctx.notify(Notice::Failed(m)),
         paste::Event::Info(m) => ctx.notify(Notice::Info(m)),
+        paste::Event::Quiet => ctx.notify(Notice::Info(paste::QUIET_TEXT.into())),
         paste::Event::Pasted { files, bytes, names, session } => {
             crate::viewer_log!("paste: {} pasted ({})", count_files(files), human_bytes(bytes));
             audit(session, false, &Transferred { files, bytes, names, partial: false });

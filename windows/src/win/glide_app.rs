@@ -1116,6 +1116,13 @@ fn on_client(c: Arc<Conn>) {
             (Some(Role::Launch), Msg::QueryHealth {}) => {
                 let _ = c.send(&Msg::Health { standing: standing() });
             }
+            (Some(Role::Launch), Msg::QueryAgentStatus {}) => {
+                let status = {
+                    let st = state();
+                    st.agent_conn.as_ref().and_then(|_| st.status.as_ref().map(|(s, _)| s.clone()))
+                };
+                let _ = c.send(&Msg::AgentStatusReply { status });
+            }
             (Some(Role::Agent), m) => from_agent(&c, m),
             (Some(Role::Session), Msg::SessionState { state: now }) => {
                 if let Some(s) = state().sessions.iter_mut().find(|s| Arc::ptr_eq(&s.conn, &c)) {

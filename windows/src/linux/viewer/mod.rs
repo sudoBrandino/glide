@@ -813,7 +813,9 @@ impl View {
         let asks = w.question.is_some();
         w.window.blacken(self.met && !asks);
         // Not before there is a computer they could go to: GNOME asks the user, on top of the question about pairing.
-        if !w.window.keep_shortcuts(self.met && self.keyboard.captured && !asks) && !std::mem::replace(&mut self.told_shortcuts, true) {
+        // With several display windows, wait until each window has focus so GNOME doesn't stack its questions on top of each other.
+        let want_shortcuts = self.met && self.keyboard.captured && !asks && (w.window.keeps_shortcuts() || self.focus.window == Some(w.id));
+        if !w.window.keep_shortcuts(want_shortcuts) && want_shortcuts && !std::mem::replace(&mut self.told_shortcuts, true) {
             crate::viewer_log!("this desktop doesn't hand over its shortcuts; keys it uses itself stay here");
         }
         w.look_at_bar(self.held != 0);

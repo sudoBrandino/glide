@@ -147,6 +147,48 @@ fn hand_over_in(dir: &Path, l: AppLaunch, token: Option<String>) -> bool {
     answered
 }
 
+/// What the running app answered to `QueryAgentStatus`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StatusQuery {
+    /// The app is running and gave the host agent's latest status.
+    Status(Box<ipc::AgentStatus>),
+    /// The app is running, but the host agent hasn't reported status yet.
+    Waiting,
+    /// No app answered on the socket (none runs, or an older version without this query).
+    NoApp,
+}
+
+/// Asks the running app for the host agent's latest status.
+pub fn query_agent_status() -> StatusQuery {
+    let Ok(d) = folder() else { return StatusQuery::NoApp };
+    query_agent_status_in(&d)
+}
+
+fn query_agent_status_in(dir: &Path) -> StatusQuery {
+    let Ok(c) = connect_in(dir) else { return StatusQuery::NoApp };
+    let hello = Msg::Hello { v: ipc::VERSION, role: Role::Launch, pid: std::process::id(), id: None, version: env!("CARGO_PKG_VERSION").into() };
+    if c.send(&hello).is_err() || c.send(&Msg::QueryAgentStatus {}).is_err() {
+        c.close();
+        return StatusQuery::NoApp;
+    }
+    let (tx, rx) = mpsc::channel();
+    let reading = c.clone();
+    std::thread::spawn(move || {
+        let _ = reading.read_loop(|m| {
+            if let Msg::AgentStatusReply { status } = m {
+                let _ = tx.send(status);
+            }
+        });
+    });
+    let reply = rx.recv_timeout(ANSWER_LIMIT);
+    c.close();
+    match reply {
+        Ok(Some(s)) => StatusQuery::Status(Box::new(s)),
+        Ok(None) => StatusQuery::Waiting,
+        Err(_) => StatusQuery::NoApp,
+    }
+}
+
 /// The app's end. Dropping it removes the socket; connections that are open stay so.
 pub struct Server {
     path: PathBuf,
@@ -300,6 +342,35 @@ mod tests {
         })
         .unwrap();
         assert!(!hand_over_in(&d, l, None));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn host_status_can_be_asked_through_the_running_app() {
+        let d = dir("status");
+        assert_eq!(query_agent_status_in(&d), StatusQuery::NoApp, "nothing runs");
+        let want = ipc::AgentStatus { port: 7422, name: "Box".into(), key: "ab12 cd34".into(), host_session: ipc::HostSession::Direct, ..Default::default() };
+        let reply = want.clone();
+        let server = serve_in(&d, move |c| {
+            let reply = reply.clone();
+            let _ = c.read_loop(|m| {
+                if let Msg::QueryAgentStatus {} = m {
+                    let _ = c.send(&Msg::AgentStatusReply { status: Some(reply.clone()) });
+                }
+            });
+        })
+        .unwrap();
+        assert_eq!(query_agent_status_in(&d), StatusQuery::Status(Box::new(want)));
+        drop(server);
+        let _empty = serve_in(&d, |c| {
+            let _ = c.read_loop(|m| {
+                if let Msg::QueryAgentStatus {} = m {
+                    let _ = c.send(&Msg::AgentStatusReply { status: None });
+                }
+            });
+        })
+        .unwrap();
+        assert_eq!(query_agent_status_in(&d), StatusQuery::Waiting);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

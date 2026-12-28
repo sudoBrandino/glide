@@ -754,12 +754,15 @@ class Tests:
             count = lambda: int(self.d.eval(f"{windows}.length"))
             got = lambda: re.findall(r"Clipboard <- client .* bytes '(.*?)'", log())
             wait("both windows", lambda: count() == 2, 20)
-            self.d.answer_questions(2)
+            # Only the focused window asks for shortcuts; GNOME does not stack two dialogs at once.
+            self.d.answer_questions(1)
             for i in (0, 1, 0):
                 self.d.eval(f"{windows}[{i}].activate(global.get_current_time())")
                 time.sleep(0.5)
+                assert int(self.d.eval("Main.modalCount")) <= 1, "stacked shortcut questions"
+                wait("the question gone", lambda: self.d.allow() or self.d.eval("Main.modalCount") == "0")
                 self.d.copy(f"in front {i} {len(got())}")
-                wait("the viewer's text", lambda: len(got()) and got()[-1] == self.d.copied())
+                wait("the viewer's text", lambda: self.d.allow() or (len(got()) and got()[-1] == self.d.copied()))
             assert got() == ["in front 0 0", "in front 1 1", "in front 0 2"], "each text once"
             self.d.eval(f"{windows}[1].delete(global.get_current_time())")
             wait("one window", lambda: count() == 1)
