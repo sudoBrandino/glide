@@ -20,6 +20,7 @@ const ENTER: [u16; 2] = [0x28, 0x58];
 const ESCAPE: u16 = 0x29;
 const BACKSPACE: u16 = 0x2A;
 const TAB: u16 = 0x2B;
+const SPACE: u16 = 0x2C;
 const F10: u16 = 0x43;
 const HOME: u16 = 0x4A;
 const END: u16 = 0x4D;
@@ -240,7 +241,7 @@ impl Hands {
                     if !others || !self.has_moved(now.program) {
                         self.moved = None;
                     }
-                    if !text_plain {
+                    if !text_plain || usage == SPACE && !key_plain {
                         self.moved = now.program;
                     }
                     self.tabs = if self.moved.is_some() { self.tabs } else { 0 };
@@ -772,6 +773,8 @@ mod tests {
             ("Alt and Enter", vec![A, with(0x28, MOD_ALT)], true),
             ("Shift and Enter", vec![A, with(0x28, MOD_SHIFT)], false),
             ("Shift and the other Enter", vec![A, with(0x58, MOD_SHIFT)], false),
+            ("AltGr and Space", vec![A, with(SPACE, MOD_ALTGR)], true),
+            ("Space alone, or with Shift", vec![A, key(SPACE), with(SPACE, MOD_SHIFT)], false),
             ("AltGr and Tab", vec![A, with(TAB, MOD_ALTGR)], true),
             ("AltGr and Home", vec![A, with(HOME, MOD_ALTGR)], true),
             ("AltGr and End", vec![A, with(END, MOD_ALTGR)], true),

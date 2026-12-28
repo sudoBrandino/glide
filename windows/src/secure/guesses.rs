@@ -3,7 +3,7 @@
 
 use super::broker::Session;
 use super::pipe_b::Tick;
-use super::wire::{Button, Input, MOD_ALT, MOD_CTRL, MOD_SHIFT};
+use super::wire::{Button, Input, MOD_ALT, MOD_ALTGR, MOD_CTRL, MOD_SHIFT};
 use std::collections::BTreeMap;
 
 /// The first one with a pause. Whoever knows the password mistypes it now and then, so an unlock takes the ones before
@@ -167,15 +167,16 @@ impl Guesses {
         let sent = match *input {
             Input::KeyPress { usage: 0x28 | 0x58, .. } | Input::Click { .. } => true,
             // With Ctrl it can press a button too. With Alt it opens the menu of the window, and then the keys are there.
+            // AltGr goes out as both.
             Input::KeyPress { usage: 0x2C, modifiers } => {
                 let presses = e.moved || prompt && e.clicked && !e.typed;
-                e.moved |= modifiers & (MOD_ALT | MOD_CTRL) != 0;
+                e.moved |= modifiers & (MOD_ALT | MOD_CTRL | MOD_ALTGR) != 0;
                 presses
             }
             Input::KeyPress { usage, modifiers } if prompt && (short_way(usage, modifiers) || writes(usage) && std::mem::take(&mut e.letters)) => true,
-            // What can lead to a button. Not left and right: they move in the password.
+            // What can lead to a button. Not left and right: they move in the password. Nor a letter with AltGr.
             Input::KeyPress { usage, modifiers } => {
-                e.moved |= matches!(usage, 0x2B | 0x3A..=0x45 | 0x51 | 0x52) || modifiers & (MOD_ALT | MOD_CTRL) != 0;
+                e.moved |= matches!(usage, 0x2B | 0x3A..=0x45 | 0x51 | 0x52) || modifiers & (MOD_ALT | MOD_CTRL) != 0 || modifiers & MOD_ALTGR != 0 && !writes(usage);
                 e.letters |= usage == F10;
                 false
             }
@@ -1047,6 +1048,9 @@ mod tests {
             ("with Ctrl, which presses it too", vec![key(4), TAB, Input::KeyPress { usage: 0x2C, modifiers: MOD_CTRL }], 1),
             ("the menu of the window, and Space there", vec![key(4), Input::KeyPress { usage: 0x2C, modifiers: MOD_ALT }, SPACE], 1),
             ("Space after Ctrl+Space", vec![key(4), Input::KeyPress { usage: 0x2C, modifiers: MOD_CTRL }, SPACE], 1),
+            ("Space after AltGr+Space", vec![key(4), Input::KeyPress { usage: 0x2C, modifiers: MOD_ALTGR }, SPACE], 1),
+            ("Space after AltGr and an arrow", vec![key(4), Input::KeyPress { usage: 0x50, modifiers: MOD_ALTGR }, SPACE], 1),
+            ("Space after a letter with AltGr", vec![key(4), Input::KeyPress { usage: 0x14, modifiers: MOD_ALTGR }, SPACE], 0),
             ("only Alt+Space", vec![key(4), Input::KeyPress { usage: 0x2C, modifiers: MOD_ALT }], 0),
             ("Shift and Space in the password", vec![key(4), Input::KeyPress { usage: 0x2C, modifiers: MOD_SHIFT }, SPACE], 0),
             ("after up", vec![key(4), key(0x52), SPACE], 1),

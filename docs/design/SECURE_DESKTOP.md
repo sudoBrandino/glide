@@ -809,7 +809,8 @@ Glide.
   - No unlock ends this pause or takes anything off the row: it says nothing about the administrator's account. The same goes for
     every row with a password at a prompt in it.
   - Escape sends nothing off and never counts. After a click or an answer, Space can press a button or be in the password. It counts
-    for the row then, but not as a try. Alt+Space and Ctrl+Space can lead away from the field, as Tab does.
+    for the row then, but not as a try. Space with Alt, Ctrl or AltGr can lead away from the
+    field, as Tab does.
 
   So once a prompt is part of a row, Windows counts eight at most, or one more than the lock screen alone had before it.
   AltGr goes to the PC together with Ctrl: on a keyboard without AltGr that key would be Alt, and press a button.
