@@ -447,7 +447,7 @@ try {
             Start-Sleep 3
             $h = Get-Helper
             Check 'one helper, in the session at the screen' ($h.Count -eq 1 -and $h[0].SessionId -eq (Get-Process -Id $PID).SessionId) @($h | ForEach-Object { "$($_.Id) in $($_.SessionId)" })
-            Check 'the prompt opens for an allowed viewer, with picture' (Wait-For { (Peek-Probe $v)[-1] -match 'screen Prompt Control None' -and ((Peek-Probe $v) -match 'frame') }) (Peek-Probe $v)
+            Check 'the prompt opens for an allowed viewer, with picture' (Wait-For { ((Peek-Probe $v) -match ' screen ' | Select-Object -Last 1) -match 'screen Prompt Control None' -and (Peek-Probe $v)[-1] -match ' frame ' }) (Peek-Probe $v)
         } else {
             Check 'a prompt on the normal desktop is part of the desktop' ((Wait-For { (Peek-Probe $v)[-1] -match 'screen Desktop' }) -and (Get-Process consent -ErrorAction SilentlyContinue)) (Peek-Probe $v)
         }
