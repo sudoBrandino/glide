@@ -35,6 +35,9 @@ const IDLE_FETCH: Duration = Duration::from_secs(10);
 /// A read fails when nothing arrived for this long.
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const LISTING_TIMEOUT: Duration = Duration::from_secs(20);
+/// Tell the user after this long without data that a Mac may be asking for permission (matches `FilePaste.quiet`).
+const QUIET_AFTER: Duration = Duration::from_secs(5);
+pub const QUIET_TEXT: &str = "The other computer hasn't sent the copied files yet. If it's a Mac, it may be asking there whether Glide may read them";
 /// A failed listing is remembered this long: one paste may ask several times.
 const FAILURE_KEPT: Duration = Duration::from_secs(2);
 /// Unwanted files are received and dropped, instead of starting a new fetch, up to this size.
@@ -438,6 +441,8 @@ pub enum Event {
     Changed,
     Failed(String),
     Info(String),
+    /// A paste has waited past `QUIET_AFTER` without data (`QUIET_TEXT`).
+    Quiet,
     /// These files were pasted (for the audit log), in this managed session.
     Pasted { files: u32, bytes: u64, names: Vec<String>, session: Option<String> },
 }
@@ -511,10 +516,27 @@ struct State {
     wakers: Vec<(u64, Waker)>,
     last_waker: u64,
     last_failure: Option<(u32, Instant)>,
+    quiet_told: HashSet<u32>,
+    #[cfg(test)]
+    quiet_after: Option<Duration>,
     events: Vec<Event>,
 }
 
 impl State {
+    fn quiet_after(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(d) = self.quiet_after {
+            return d;
+        }
+        QUIET_AFTER
+    }
+
+    fn quiet(&mut self, clip: u32) {
+        if self.quiet_told.insert(clip) {
+            self.end.log(format_args!("clip {clip}: still waiting for {}", self.end.source()));
+            self.events.push(Event::Quiet);
+        }
+    }
     fn send(&self, m: FileMsg) {
         if let Some(o) = &self.outbox {
             let _ = o.send(m);
@@ -704,6 +726,7 @@ impl Paste {
             st.negotiated = false;
             st.clips.clear();
             st.cancelled.clear();
+            st.quiet_told.clear();
             for i in (0..st.fetches.len()).rev() {
                 st.fail(i, PasteError::Lost, None);
             }
@@ -729,6 +752,7 @@ impl Paste {
             }
             // A program that already has the list gets no further file of it.
             st.cancelled.extend(st.clips.drain(..).map(|c| c.0));
+            st.quiet_told.clear();
             for i in (0..st.fetches.len()).rev() {
                 st.fetches[i].queue.clear();
                 st.fail(i, PasteError::Cancelled, Some(status::CANCELLED));
@@ -764,6 +788,7 @@ impl Paste {
                 let new = (items > 0 && receive).then_some(clip);
                 if let Some(c) = new {
                     st.clips.retain(|k| k.0 != c);
+                    st.quiet_told.remove(&c);
                     st.clips.push_back((c, ListingState::New));
                     if st.clips.len() > CLIPS_KEPT {
                         st.clips.pop_front();
@@ -862,7 +887,14 @@ impl Paste {
                         let ListingState::Raw { status, detail, total, files } = std::mem::replace(s, ListingState::Building) else { unreachable!() };
                         Next::Build(status, detail, total, files)
                     }
-                    ListingState::Requested(_) | ListingState::Building => Next::Wait,
+                    ListingState::Requested(at) => {
+                        let elapsed = at.elapsed();
+                        if elapsed >= st.quiet_after() {
+                            st.quiet(clip);
+                        }
+                        Next::Wait
+                    }
+                    ListingState::Building => Next::Wait,
                     ListingState::Ready(l) => {
                         let l = l.clone();
                         st.cancelled.remove(&clip);
@@ -873,7 +905,7 @@ impl Paste {
             match next {
                 Next::Done(r) => return r,
                 Next::Wait if started.elapsed() > LISTING_TIMEOUT * 2 => return Err(PasteError::TimedOut),
-                Next::Wait => w.wait(Duration::from_millis(500)),
+                Next::Wait => w.wait(Duration::from_millis(500).min(self.quiet_after())),
                 Next::Build(s, detail, total, files) => {
                     let limits = self.sh.cfg.lock().unwrap().limits;
                     let r = if s == status::OK { build_listing(self.sh.end, gen, clip, total, &files, &limits) } else { Err((s, detail.clone())) };
@@ -959,6 +991,10 @@ impl Paste {
     pub fn busy(&self) -> bool {
         !self.sh.st.lock().unwrap().fetches.is_empty()
     }
+
+    fn quiet_after(&self) -> Duration {
+        self.sh.st.lock().unwrap().quiet_after()
+    }
 }
 
 // ------------------------------------------------------------------ reading
@@ -1037,10 +1073,15 @@ impl Reader {
                     if w.given_up() {
                         return Err(self.fail(PasteError::Cancelled, Some(status::CANCELLED)));
                     }
-                    if last_rx.unwrap_or(since).max(since).elapsed() >= READ_TIMEOUT {
+                    let waited = last_rx.unwrap_or(since).max(since).elapsed();
+                    if waited >= READ_TIMEOUT {
                         return Err(self.fail(PasteError::TimedOut, Some(status::CANCELLED)));
                     }
-                    w.wait(Duration::from_millis(500));
+                    let quiet_after = self.p.quiet_after();
+                    if waited >= quiet_after {
+                        self.p.sh.with(|st| st.quiet(self.listing.clip));
+                    }
+                    w.wait(Duration::from_millis(500).min(quiet_after));
                     continue;
                 }
                 Step::Failed(e) => return Err(self.fail(e, None)),
@@ -2009,5 +2050,67 @@ pub(crate) mod tests {
         let mut b = p.reader(&second, 1).unwrap();
         assert_eq!(b.read(&mut buf, &then(vec![])), Err(PasteError::Failed(status::SOURCE_CHANGED, String::new())));
         assert_eq!(sent.try_iter().next(), None, "nothing is asked for");
+    }
+
+    #[test]
+    fn quiet_notice_fires_once_per_clip_when_paste_waits() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let seen = events.clone();
+        let p = Paste::new(End::Viewer, Limits::default(), true, move |e| seen.lock().unwrap().push(e));
+        let (tx, _sent) = mpsc::channel();
+        {
+            let mut st = p.sh.st.lock().unwrap();
+            st.outbox = Some(tx);
+            st.quiet_after = Some(Duration::from_millis(20));
+        }
+        p.set_caps(u32::MAX);
+        // 1. Slow listing fires Event::Quiet once; a subsequent slow read on the same clip does not repeat it.
+        p.on_message(FileMsg::Clip { clip: 1, items: 1 });
+        let (gen, clip) = p.current().unwrap();
+        let p2 = p.clone();
+        let answer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            p2.on_message(FileMsg::ClipListing { clip: 1, status: 0, detail: String::new(), total_bytes: 4, files: vec![entry("a", 4)] });
+        });
+        let l = p.listing(gen, clip, &ThreadWaiter::new()).unwrap();
+        answer.join().unwrap();
+        assert_eq!(events.lock().unwrap().iter().filter(|e| matches!(e, Event::Quiet)).count(), 1);
+        let mut r = p.reader(&l, 0).unwrap();
+        let p3 = p.clone();
+        let data = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            let id = 0xC000_0001;
+            p3.on_message(FileMsg::Chunk { id, index: 0, offset: 0, data: b"abcd".to_vec() });
+            p3.on_message(FileMsg::End { id, index: 0, sha256: Sha256::digest(b"abcd").into() });
+        });
+        let mut buf = [0; 4];
+        assert_eq!(r.read(&mut buf, &ThreadWaiter::new()), Ok(4));
+        data.join().unwrap();
+        assert_eq!(events.lock().unwrap().iter().filter(|e| matches!(e, Event::Quiet)).count(), 1);
+        // 2. A new clip with a fast listing and slow read fires Event::Quiet once during the read.
+        p.on_message(FileMsg::Clip { clip: 2, items: 1 });
+        let (gen, clip) = p.current().unwrap();
+        let l2 = p
+            .listing(
+                gen,
+                clip,
+                &Then(
+                    p.clone(),
+                    std::cell::RefCell::new(VecDeque::from([FileMsg::ClipListing { clip: 2, status: 0, detail: String::new(), total_bytes: 4, files: vec![entry("b", 4)] }])),
+                ),
+            )
+            .unwrap();
+        assert_eq!(events.lock().unwrap().iter().filter(|e| matches!(e, Event::Quiet)).count(), 1);
+        let mut r2 = p.reader(&l2, 0).unwrap();
+        let p4 = p.clone();
+        let data2 = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            let id = 0xC000_0002;
+            p4.on_message(FileMsg::Chunk { id, index: 0, offset: 0, data: b"efgh".to_vec() });
+            p4.on_message(FileMsg::End { id, index: 0, sha256: Sha256::digest(b"efgh").into() });
+        });
+        assert_eq!(r2.read(&mut buf, &ThreadWaiter::new()), Ok(4));
+        data2.join().unwrap();
+        assert_eq!(events.lock().unwrap().iter().filter(|e| matches!(e, Event::Quiet)).count(), 2);
     }
 }

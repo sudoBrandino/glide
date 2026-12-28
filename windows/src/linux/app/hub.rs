@@ -202,6 +202,9 @@ impl Hub {
                 let viewers = self.state().sessions.len() as u32;
                 let _ = c.send(&Msg::Sessions { host, cloud_session: None, viewers });
             }
+            (Some(Role::Launch), Msg::QueryAgentStatus {}) => {
+                let _ = c.send(&Msg::AgentStatusReply { status: self.status() });
+            }
             (Some(Role::Agent), m) => self.agent_says(&c, m),
             (Some(Role::Session), Msg::SessionState { state }) => {
                 self.state().sessions.iter_mut().filter(|s| Arc::ptr_eq(&s.conn, &c)).for_each(|s| s.doing = state);

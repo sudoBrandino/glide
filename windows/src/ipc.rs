@@ -408,6 +408,13 @@ pub enum Msg {
         cloud_session: Option<String>,
         viewers: u32,
     },
+    /// Launch (`glide host`) → app: ask for the host agent's latest status while the window owns the socket.
+    QueryAgentStatus {},
+    /// App → launch: answer to `QueryAgentStatus` (`None` when the agent hasn't reported yet).
+    AgentStatusReply {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<AgentStatus>,
+    },
 }
 
 fn text_ok(s: &str, max: usize) -> Result<(), String> {
@@ -424,6 +431,28 @@ fn line_ok(s: &str, max: usize) -> Result<(), String> {
     text_ok(s, max)?;
     if s.contains('\n') {
         return Err("line break in a one-line field".into());
+    }
+    Ok(())
+}
+
+fn validate_agent_status(s: &AgentStatus) -> Result<(), String> {
+    if s.listening.len() > MAX_LIST {
+        return Err("too many listening addresses".into());
+    }
+    for a in &s.listening {
+        line_ok(a, 64)?;
+    }
+    line_ok(&s.local_address, MAX_NAME)?;
+    line_ok(&s.name, MAX_NAME)?;
+    line_ok(&s.key, 128)?;
+    if s.files_open.len() > MAX_LIST {
+        return Err("too many connections".into());
+    }
+    for f in &s.files_open {
+        line_ok(&f.name, MAX_NAME)?;
+    }
+    for t in [&s.tailscale, &s.cloud_status, &s.cloud_session, &s.listen_error, &s.away.as_ref().map(|a| a.text.clone())].into_iter().flatten() {
+        line_ok(t, MAX_NAME * 2)?;
     }
     Ok(())
 }
@@ -460,27 +489,8 @@ impl Msg {
                     _ => Ok(()),
                 }
             }
-            Msg::AgentStatus { status: s } => {
-                if s.listening.len() > MAX_LIST {
-                    return Err("too many listening addresses".into());
-                }
-                for a in &s.listening {
-                    line_ok(a, 64)?;
-                }
-                line_ok(&s.local_address, MAX_NAME)?;
-                line_ok(&s.name, MAX_NAME)?;
-                line_ok(&s.key, 128)?;
-                if s.files_open.len() > MAX_LIST {
-                    return Err("too many connections".into());
-                }
-                for f in &s.files_open {
-                    line_ok(&f.name, MAX_NAME)?;
-                }
-                for t in [&s.tailscale, &s.cloud_status, &s.cloud_session, &s.listen_error, &s.away.as_ref().map(|a| a.text.clone())].into_iter().flatten() {
-                    line_ok(t, MAX_NAME * 2)?;
-                }
-                Ok(())
-            }
+            Msg::AgentStatus { status: s } => validate_agent_status(s),
+            Msg::AgentStatusReply { status } => status.as_ref().map_or(Ok(()), validate_agent_status),
             Msg::PairPrompt { seq, code, name, peer, viewer_key, host_key } => {
                 if *seq == 0 {
                     return Err("seq 0".into());
@@ -731,6 +741,9 @@ mod tests {
             Msg::QuerySessions {},
             Msg::Sessions { host: HostSession::Cloud, cloud_session: Some("Ada".into()), viewers: 2 },
             Msg::Sessions { host: HostSession::None, cloud_session: None, viewers: 0 },
+            Msg::QueryAgentStatus {},
+            Msg::AgentStatusReply { status: None },
+            Msg::AgentStatusReply { status: Some(AgentStatus { port: 7422, name: "Box".into(), key: "ab12".into(), ..Default::default() }) },
         ];
         for m in all {
             let line = m.encode();

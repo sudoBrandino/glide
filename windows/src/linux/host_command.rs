@@ -192,7 +192,7 @@ fn status() -> Result<(), String> {
         }
     );
     if running {
-        if let Ok(s) = Agent::wait(Duration::from_secs(3)).and_then(|mut a| a.status(Duration::from_secs(3))) {
+        if let Some(s) = fetch_status() {
             say!("{}", address(&s));
             say!("Key: {}", s.key);
             if let Some(a) = &s.away {
@@ -221,6 +221,20 @@ fn status() -> Result<(), String> {
         say!("{n}");
     }
     Ok(())
+}
+
+/// Gets the host's live status: from the open Glide window when one owns the socket, or directly
+/// from the host agent otherwise.
+fn fetch_status() -> Option<AgentStatus> {
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        match socket::query_agent_status() {
+            Ok(Some(s)) => return Some(s),
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(200)),
+            Ok(None) => return None,
+            Err(()) => return Agent::wait(Duration::from_secs(3)).and_then(|mut a| a.status(Duration::from_secs(3))).ok(),
+        }
+    }
 }
 
 /// An update has replaced the files the host runs from.

@@ -53,6 +53,7 @@ impl Files {
             paste::Event::Changed => p.get().iter().for_each(|p| p.changed()),
             paste::Event::Failed(m) => tells(Notice::Failed(m)),
             paste::Event::Info(m) => tells(Notice::Info(m)),
+            paste::Event::Quiet => tells(Notice::Info(paste::QUIET_TEXT.into())),
             paste::Event::Pasted { files, bytes, .. } => crate::viewer_log!("paste: {} pasted ({})", count_files(files), human_bytes(bytes)),
         });
         paste.switch(sync);

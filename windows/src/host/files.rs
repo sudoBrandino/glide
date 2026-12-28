@@ -491,6 +491,7 @@ impl Pasting {
             // The program that pastes says so itself. The text can name a file, which no log may.
             paste::Event::Failed(_) => log(&format!("session {id}: files: a paste of files copied on the viewer failed")),
             paste::Event::Info(_) => log(&format!("session {id}: files: the viewer left out some of the copied files")),
+            paste::Event::Quiet => log(&format!("session {id}: files: still waiting for the viewer to send copied files")),
         });
         match desk.promise(paste.clone())? {
             Ok(started) => {
