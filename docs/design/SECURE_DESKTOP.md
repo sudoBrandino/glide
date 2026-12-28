@@ -756,9 +756,9 @@ Glide.
 - **Guessing.** Windows' own limit on wrong passwords locks the account for everybody, also at the PC, and many PCs
   have none. So the service slows down the Mac: three tries are free, then it takes no keys or clicks from there for 5
   seconds, then for 10 and 15, and from the sixth try on for 15 minutes each time. Each pause is in the event log, but
-  not when Windows just takes long to unlock: it is written at the next input or after 30 seconds. The person at the PC
-  never waits. A try is Enter, a click, or Space on a button after something was typed: what Windows makes of it, a
-  service can't see. Enter with an empty field is one too, because the lock screen sends it off and Windows counts a
+  not when Windows just takes long to unlock: it is written at the next input or after 30 seconds. One that an unlock
+  doesn't end is written at once. The person at the PC never waits. A try is Enter, a click, or Space on a button after
+  something was typed: what Windows makes of it, a service can't see. Enter with an empty field is one too, because the lock screen sends it off and Windows counts a
   wrong password *(VM)*. Only the Enter right after a try is free: it closes the message. It counts again after 20
   seconds, after Ctrl+Alt+Del and for a new viewer, because the message can be gone then. A letter,
   Tab or Escape doesn't close it *(VM)*.
@@ -766,11 +766,20 @@ Glide.
   **A click without a letter before it** can be on the arrow of an empty field, and Windows counts that as a wrong
   password too, also for Space after such a click *(VM)*. But it can be anywhere else as well, and the service doesn't
   see what was hit. So these are counted apart: they bring no short pause, but the seventh in a row, tries included,
-  brings the pause of 15 minutes, which an unlock ends. Only every second one counts, because after a wrong password
-  the next one can do no more than close the message. So ten clicks and then the password cost nothing. An unlock takes
-  four clicks off again, not all of them: it can be the unlock of another account. *Known limit:* with such an unlock
-  Windows can count ten on the lock screen alone, for example after five clicks on the arrow, a wrong password,
-  somebody's PIN, and four more clicks. A connection that drops all the time looks the same from here. The service
+  brings the pause of 15 minutes. Only every second one counts, because after a wrong password the next one can do no
+  more than close the message. So ten clicks and then the password cost nothing. An unlock ends this pause and takes
+  something off again, but not everything: it can be the unlock of another account.
+  - Up to two that count, so four clicks, go with it. If there were more, two go together with the try before the unlock.
+    After two clicks that count and a password, all three go: a connection that drops costs that each time. The next pause
+    then comes one click that counts sooner, at the sixth.
+  - Once two tries came without an unlock between them, one was wrong for certain. From then on in this row an unlock takes
+    no click off and doesn't end the pause for clicks. The one for a password stays from the eighth on, clicks included.
+
+  So with one unlock Windows counts nine at most, for example after five clicks on the arrow, a wrong password, somebody's
+  PIN, and three more. *Known limit:* on the lock screen alone it can count ten after two unlocks or more, with everything
+  less than ten minutes apart and no password that was wrong for certain: six clicks on the arrow, a PIN, two more, a
+  PIN, and two more.
+  A connection that drops all the time looks the same from here. The service
   doesn't ask Windows for its own count. For Microsoft and domain accounts that may not be there to read, and this way
   works the same for all.
 
@@ -800,7 +809,7 @@ Glide.
   - No unlock ends this pause or takes anything off the row: it says nothing about the administrator's account. The same goes for
     every row with a password at a prompt in it.
   - Escape sends nothing off and never counts. After a click or an answer, Space can press a button or be in the password. It counts
-    for the row then, but not as a try.
+    for the row then, but not as a try. Alt+Space and Ctrl+Space can lead away from the field, as Tab does.
 
   So once a prompt is part of a row, Windows counts eight at most, or one more than the lock screen alone had before it.
   AltGr goes to the PC together with Ctrl: on a keyboard without AltGr that key would be Alt, and press a button.
@@ -818,7 +827,9 @@ Glide.
   PIN or another account's password. After the eighth and the ninth it has to be somebody at the PC.
 - **Half a password.** When the Mac goes, or another one takes its place, the helper takes back what was typed since
   the last Enter: End, Shift+Home and Backspace, only while the program that got the keys is in front on the secure
-  desktop. If a Tab or a click came after the letters, something else may have the focus. Then the helper also sends
+  desktop. If a Tab or a click came after the letters, something else may have the focus. Only Enter without any other key
+  sends the letters off: with AltGr, Ctrl or Alt it counts like a Tab, and with Shift they are taken to be there still. Then
+  the helper also sends
   Escape, which says no to a prompt but leaves the lock screen's field as it is. After a new look it goes round all
   buttons with Shift+Tab and does the same at each: 16 stops in one go, however many there are, and the same way back.
   So the focus is in the field again if somebody typed there, or if only the viewer's own Tabs led away from it:
@@ -878,7 +889,7 @@ Glide.
 
   Somebody at the PC may be typing at the same time, and nothing tells their letters from the viewer's in the field.
   So the helper clears nothing until nobody has pressed a key or a mouse button there for a minute, unless the
-  viewer's Enter has sent all of it off since. It asks Windows when the last input was, at every look and right
+  viewer's Enter has come since. It asks Windows when the last input was, at every look and right
   before it clears, and leaves out its own. It never reads which key it was. A mouse that only moves doesn't count.
   A busy PC can set that time late. The helper waits up to 0.1 seconds for the time of its own keys. What comes more
   than 0.04 seconds after the call that sent them counts as somebody's at the PC, although it can still be Glide's:
@@ -901,7 +912,8 @@ Glide.
   waits a minute because of it.
 
   A viewer's Enter doesn't say that letters typed at the PC are gone: whoever typed them can have moved on to the eye,
-  and Enter then only shows them. So the next viewer doesn't wait, but the field is cleared for it. If Windows doesn't
+  and Enter then only shows them. So the next viewer doesn't wait, but the field is cleared for it, with the round on the
+  lock screen, and a prompt that is still there is refused. If Windows doesn't
   say which desktop is on the screen, what is pressed counts as well.
 
   If no other viewer comes, there is no helper that could clear the field later, and the
