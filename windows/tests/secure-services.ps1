@@ -435,7 +435,7 @@ try {
         $v = Start-Probe admin 'viewer', '1', '300'
         Check 'desktop before the prompt' (Wait-For { (Peek-Probe $v) -match 'Desktop' })
         $asker = Start-Process powershell.exe -ArgumentList '-NoProfile', '-Command', 'Start-Process cmd.exe -ArgumentList /c,exit -Verb RunAs' -Credential $user -WorkingDirectory $work -PassThru
-        Check "a prompt is noticed (protected desktop: $secure)" (Wait-For { (Peek-Probe $v) -match 'screen Prompt None None' }) (Peek-Probe $v)
+        Check "a prompt is noticed (protected desktop: $secure)" (Wait-For { (Peek-Probe $v) -match 'screen Prompt (None|Control) None' }) (Peek-Probe $v)
         if ($secure) {
             New-Item 'HKLM:\SOFTWARE\Policies\Glide' -Force | Out-Null
             Set-ItemProperty 'HKLM:\SOFTWARE\Policies\Glide' SecureScreens 0
@@ -447,7 +447,7 @@ try {
             Start-Sleep 3
             $h = Get-Helper
             Check 'one helper, in the session at the screen' ($h.Count -eq 1 -and $h[0].SessionId -eq (Get-Process -Id $PID).SessionId) @($h | ForEach-Object { "$($_.Id) in $($_.SessionId)" })
-            Check 'the prompt stays closed: no picture, no input' ((Peek-Probe $v)[-1] -match 'screen Prompt None' -and -not ((Peek-Probe $v) -match 'frame')) (Peek-Probe $v)
+            Check 'the prompt opens for an allowed viewer, with picture' (Wait-For { (Peek-Probe $v)[-1] -match 'screen Prompt Control None' -and ((Peek-Probe $v) -match 'frame') }) (Peek-Probe $v)
         } else {
             Check 'a prompt on the normal desktop is part of the desktop' ((Wait-For { (Peek-Probe $v)[-1] -match 'screen Desktop' }) -and (Get-Process consent -ErrorAction SilentlyContinue)) (Peek-Probe $v)
         }

@@ -1925,7 +1925,8 @@ pub(crate) mod tests {
             clock.set(s);
             let before = tried.get();
             u.done(|| start + Duration::from_secs(clock.get()), || {
-                (tried.set(before + 1), clock.set(s + 7));
+                tried.set(before + 1);
+                clock.set(s + 7);
                 false
             });
             tried.get() > before
