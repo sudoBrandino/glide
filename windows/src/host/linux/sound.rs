@@ -21,6 +21,7 @@ const RETRY: Duration = Duration::from_secs(1);
 
 pub struct Sound {
     stop: pw::channel::Sender<()>,
+    quitting: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -28,9 +29,11 @@ impl Sound {
     /// `quiet`: nothing is sent while it is set.
     pub fn start(out: AudioOut, quiet: Arc<AtomicBool>) -> Result<Sound, String> {
         let (stop, stopped) = pw::channel::channel::<()>();
+        let quitting = Arc::new(AtomicBool::new(false));
         let (ready, is_ready) = mpsc::channel();
-        let thread = std::thread::Builder::new().name("glide-sound".into()).spawn(move || run(out, quiet, stopped, Some(ready))).map_err(|e| format!("thread: {e}"))?;
-        let s = Sound { stop, thread: Some(thread) };
+        let q = quitting.clone();
+        let thread = std::thread::Builder::new().name("glide-sound".into()).spawn(move || run(out, quiet, stopped, q, Some(ready))).map_err(|e| format!("thread: {e}"))?;
+        let s = Sound { stop, quitting, thread: Some(thread) };
         is_ready.recv().map_err(|_| "the sound thread ended".to_string())??;
         Ok(s)
     }
@@ -38,6 +41,7 @@ impl Sound {
 
 impl Drop for Sound {
     fn drop(&mut self) {
+        self.quitting.store(true, Ordering::Release);
         let _ = self.stop.send(());
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -48,7 +52,7 @@ impl Drop for Sound {
 type Ready = Option<mpsc::Sender<Result<(), String>>>;
 
 /// Captures until stopped. `ready` hears whether it worked the first time; if not, that was it.
-fn run(out: AudioOut, quiet: Arc<AtomicBool>, stopped: pw::channel::Receiver<()>, mut ready: Ready) {
+fn run(out: AudioOut, quiet: Arc<AtomicBool>, stopped: pw::channel::Receiver<()>, quitting: Arc<AtomicBool>, mut ready: Ready) {
     pw::init();
     let main = match pw::main_loop::MainLoopRc::new(None) {
         Ok(m) => m,
@@ -61,19 +65,23 @@ fn run(out: AudioOut, quiet: Arc<AtomicBool>, stopped: pw::channel::Receiver<()>
     };
     let stop = Rc::new(Cell::new(false));
     let _stopped = stopped.attach(main.loop_(), {
-        let (main, stop) = (main.clone(), stop.clone());
+        let (main, stop, quitting) = (main.clone(), stop.clone(), quitting.clone());
         move |()| {
+            quitting.store(true, Ordering::Release);
             stop.set(true);
             main.quit();
         }
     });
     let out = Rc::new(RefCell::new(out));
     let mut last_error = String::new();
-    while !stop.get() {
+    while !quitting.load(Ordering::Acquire) && !stop.get() {
         let Err(e) = capture(&main, &out, &quiet, &mut ready) else { continue };
         if let Some(r) = ready.take() {
             let _ = r.send(Err(e));
             return;
+        }
+        if quitting.load(Ordering::Acquire) || stop.get() {
+            break;
         }
         if e != last_error {
             log(&format!("audio: {e}; retrying"));
@@ -85,6 +93,9 @@ fn run(out: AudioOut, quiet: Arc<AtomicBool>, stopped: pw::channel::Receiver<()>
             move |_| main.quit()
         });
         let _ = timer.update_timer(Some(RETRY), None);
+        if quitting.load(Ordering::Acquire) || stop.get() {
+            break;
+        }
         main.run();
     }
 }
@@ -192,8 +203,10 @@ mod tests {
         let tx = Sender::with_writer(Box::new(std::io::sink()), None, Sealer::new(&crate::handshake::random32()));
         let out = AudioOut::new(tx, Arc::new(AudioSwitch::default()));
         let (stop, stopped) = pw::channel::channel::<()>();
-        let thread = std::thread::spawn(move || run(out, Arc::new(AtomicBool::new(true)), stopped, None));
-        let s = Sound { stop, thread: Some(thread) };
+        let quitting = Arc::new(AtomicBool::new(false));
+        let q = quitting.clone();
+        let thread = std::thread::spawn(move || run(out, Arc::new(AtomicBool::new(true)), stopped, q, None));
+        let s = Sound { stop, quitting, thread: Some(thread) };
         // It waits before it tries again.
         std::thread::sleep(RETRY / 4);
         let (tx, ended) = mpsc::channel();
