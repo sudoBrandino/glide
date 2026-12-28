@@ -239,14 +239,13 @@ impl Stream {
                 break;
             };
             for _ in 0..k {
-                let seq = self.next;
+                #[cfg(test)]
+                self.abandoned.push(self.next);
                 self.next += 1;
                 if let Some(m) = self.slots.pop_front().and_then(|s| s.message) {
                     self.buffered -= m.bytes.len();
                 }
                 self.lost_frames += 1;
-                #[cfg(test)]
-                self.abandoned.push(seq);
             }
         }
     }
