@@ -131,8 +131,9 @@ Per-machine install to `C:\Program Files\Glide`. Properties:
 The MSI installs `Glide.exe` (with `glide-client.exe` and `glide-host.exe`, small programs that
 start it, for 0.7 scripts) and one Start menu entry, **Glide**. Without `DISABLELANMODE=1` it adds
 inbound Windows Firewall rules for LAN connections, scoped to `Glide.exe`, Domain and Private
-profiles: **Glide** on TCP 7421 (another computer controls this PC), and with `REVERSECONNECT=1` **Glide
-(reverse connect)** on TCP 7420. Managed sessions don't need them (they are outbound only).
+profiles: **Glide** and **Glide (Domain)** on TCP 7421 (another computer controls this PC), and with
+`REVERSECONNECT=1` **Glide (reverse connect)** and **Glide (reverse connect, Domain)** on TCP 7420.
+Managed sessions don't need them (they are outbound only).
 Upgrading from 0.7 removes its shortcuts, sign-in entries and firewall rules
 (`glide-client.exe` 7420, `glide-host.exe` 7421) with the old version. Because 0.7 always added
 the 7420 rule, that upgrade adds **Glide (reverse connect)** too, unless you pass

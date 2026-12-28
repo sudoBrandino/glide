@@ -28,9 +28,14 @@ pub const PROTO_ANY: i32 = 256;
 pub const HOST_RULE: &str = "Glide Host";
 /// Glide.exe's Allow rule for the host agent's port (TCP 7421; the MSI and install.ps1 add it too).
 pub const APP_RULE: &str = "Glide";
+/// The MSI's Domain-profile companion to `APP_RULE` (WiX keys rules by Name and takes one Profile
+/// per element, so Domain and Private are separate rules).
+pub const APP_DOMAIN_RULE: &str = "Glide (Domain)";
 /// Glide.exe's Allow rule for reverse connect (the Mac connects to this PC, TCP 7420): only while
 /// a saved computer has it on.
 pub const REVERSE_RULE: &str = "Glide (reverse connect)";
+/// The MSI's Domain-profile companion to `REVERSE_RULE`.
+pub const REVERSE_DOMAIN_RULE: &str = "Glide (reverse connect, Domain)";
 /// The programs Glide.exe replaced. Their rules (in Glide.exe's own folder only) are removed by
 /// the repair: they are forwarders now and never listen.
 pub const OLD_EXES: [&str; 2] = ["glide-host.exe", "glide-client.exe"];
@@ -278,19 +283,33 @@ pub fn host_repair(rules: &[Rule], exe: &str, port: u16) -> HostRepair {
     HostRepair::Apply { add_allow: check.rules.allow == 0, disable }
 }
 
-/// Glide's own Allow rule `name` for `exe` on TCP `port`, as the repair, the MSI and install.ps1
-/// add it: enabled, inbound, TCP (or any protocol), on both Private and Domain networks. A rule
-/// Windows created from its firewall prompt never counts, whatever its name (Glide.exe's file
-/// description is "Glide", so a prompt rule can carry it): it covers the one network type that was
-/// active when the prompt was answered, and answering a later prompt differently replaces it.
-fn own_rule(r: &Rule, exe: &str, port: u16, name: &str) -> bool {
-    const BOTH: u32 = PROFILE_PRIVATE | PROFILE_DOMAIN;
-    r.name.eq_ignore_ascii_case(name) && r.enabled && r.inbound && r.allow && r.for_exe(exe) && r.admits_tcp(port) && r.profiles & BOTH == BOTH && r.prompt != Some(true)
+fn is_own_name(rule_name: &str, name: &str) -> bool {
+    rule_name.eq_ignore_ascii_case(name)
+        || match name {
+            APP_RULE => rule_name.eq_ignore_ascii_case(APP_DOMAIN_RULE),
+            REVERSE_RULE => rule_name.eq_ignore_ascii_case(REVERSE_DOMAIN_RULE),
+            _ => false,
+        }
 }
 
-/// `exe` has Glide's own rule `name` for TCP `port` (`own_rule`).
+/// Profiles covered by one of Glide's own Allow rules for `exe` on TCP `port` (matching `name` or
+/// its MSI Domain companion): enabled, inbound, TCP (or any protocol), and not created by Windows'
+/// own firewall prompt (Glide.exe's file description is "Glide", so a prompt rule can carry it,
+/// covers only the network type active when answered, and is replaced if answered again).
+fn own_rule_profiles(r: &Rule, exe: &str, port: u16, name: &str) -> u32 {
+    if is_own_name(&r.name, name) && r.enabled && r.inbound && r.allow && r.for_exe(exe) && r.admits_tcp(port) && r.prompt != Some(true) {
+        r.profiles
+    } else {
+        0
+    }
+}
+
+/// `exe` has Glide's own rule(s) `name` for TCP `port` covering both Private and Domain networks —
+/// either one combined rule (`install.ps1` / Repair) or the MSI's Private + Domain pair.
 pub fn has_own_rule(rules: &[Rule], exe: &str, port: u16, name: &str) -> bool {
-    rules.iter().any(|r| own_rule(r, exe, port, name))
+    const BOTH: u32 = PROFILE_PRIVATE | PROFILE_DOMAIN;
+    let covered = rules.iter().fold(0, |acc, r| acc | own_rule_profiles(r, exe, port, name));
+    covered & BOTH == BOTH
 }
 
 /// What Glide.exe's repair changes. Indices are into the rules it was decided from.
@@ -324,7 +343,7 @@ pub fn app_repair(rules: &[Rule], exe: &str, port: u16, reverse: Option<u16>, bl
                 r.source == Source::Local
                     && r.inbound
                     && r.allow
-                    && r.name.eq_ignore_ascii_case(name)
+                    && is_own_name(&r.name, name)
                     && r.for_exe(exe)
                     // Only a rule like the ones Glide adds, known not to be Windows' own.
                     && r.protocol == PROTO_TCP
@@ -681,6 +700,34 @@ mod tests {
         assert_eq!(repair_result(&plan, 0), "Windows Firewall repair: done (nothing to change)");
         let c = AppCheck { host: host_check(&rules, GLIDE, 7421, false, false), reverse: None, old: 0, own: true, packaged: false };
         assert!(c.ok() && !c.can_repair());
+    }
+
+    #[test]
+    fn app_repair_keeps_msi_private_and_domain_pair() {
+        let rules = vec![
+            rule(APP_RULE, true, PROTO_TCP, "7421", PROFILE_PRIVATE, GLIDE),
+            rule(APP_DOMAIN_RULE, true, PROTO_TCP, "7421", PROFILE_DOMAIN, GLIDE),
+            rule(REVERSE_RULE, true, PROTO_TCP, "7420", PROFILE_PRIVATE, GLIDE),
+            rule(REVERSE_DOMAIN_RULE, true, PROTO_TCP, "7420", PROFILE_DOMAIN, GLIDE),
+        ];
+        assert!(has_own_rule(&rules, GLIDE, 7421, APP_RULE));
+        assert!(has_own_rule(&rules, GLIDE, 7420, REVERSE_RULE));
+        assert_eq!(app_repair(&rules, GLIDE, 7421, Some(7420), false), AppRepair::default());
+
+        // Missing the Domain companion (e.g. older MSI) still triggers Repair, which replaces the stale rules.
+        let private_only = vec![rule(APP_RULE, true, PROTO_TCP, "7421", PROFILE_PRIVATE, GLIDE)];
+        assert!(!has_own_rule(&private_only, GLIDE, 7421, APP_RULE));
+        let plan = app_repair(&private_only, GLIDE, 7421, None, false);
+        assert_eq!((plan.remove, plan.add), (vec![0], vec![(APP_RULE, 7421)]));
+
+        // Stale wrong-port Domain companion is cleaned up alongside the stale Private rule; a Public rule stays.
+        let stale = vec![
+            rule(APP_RULE, true, PROTO_TCP, "7500", PROFILE_PRIVATE, GLIDE),
+            rule(APP_DOMAIN_RULE, true, PROTO_TCP, "7500", PROFILE_DOMAIN, GLIDE),
+            rule(APP_DOMAIN_RULE, true, PROTO_TCP, "7421", PROFILE_PUBLIC, GLIDE),
+        ];
+        let plan = app_repair(&stale, GLIDE, 7421, None, false);
+        assert_eq!((plan.remove, plan.add), (vec![0, 1], vec![(APP_RULE, 7421)]));
     }
 
     #[test]

@@ -220,11 +220,13 @@
 
       <!-- Inbound rules for LAN mode, scoped to Glide.exe, Domain and Private networks only: the host
            agent listens on 7421 (a Mac controls this PC); the viewer on 7420 only for reverse
-           connect (a Mac host dials this PC), with REVERSECONNECT=1. -->
+           connect (a Mac host dials this PC), with REVERSECONNECT=1.
+           WiX FirewallException keys rules by Name and takes one Profile per element, so the
+           Domain rules use distinct names instead of being overwritten by the Private rules. -->
       <Component Id="FirewallApp" Bitness="always64">
         <RegistryValue Root="HKLM" Key="SOFTWARE\Glide\Installer" Name="FirewallApp" Type="integer"
                        Value="1" KeyPath="yes" />
-        <fw:FirewallException Id="FwAppDomain" Name="Glide" Description="Glide, LAN connections from a Mac viewer (TCP 7421)"
+        <fw:FirewallException Id="FwAppDomain" Name="Glide (Domain)" Description="Glide, LAN connections from a Mac viewer (TCP 7421, Domain)"
                               Program="[#GlideExe]" Port="7421" Protocol="tcp" Scope="any" Profile="domain" />
         <fw:FirewallException Id="FwAppPrivate" Name="Glide" Description="Glide, LAN connections from a Mac viewer (TCP 7421)"
                               Program="[#GlideExe]" Port="7421" Protocol="tcp" Scope="any" Profile="private" />
@@ -232,7 +234,7 @@
       <Component Id="FirewallReverse" Bitness="always64" Condition="REVERSECONNECT = 1">
         <RegistryValue Root="HKLM" Key="SOFTWARE\Glide\Installer" Name="ReverseConnect" Type="integer"
                        Value="1" KeyPath="yes" />
-        <fw:FirewallException Id="FwReverseDomain" Name="Glide (reverse connect)" Description="Glide, a Mac host connects to this PC (TCP 7420)"
+        <fw:FirewallException Id="FwReverseDomain" Name="Glide (reverse connect, Domain)" Description="Glide, a Mac host connects to this PC (TCP 7420, Domain)"
                               Program="[#GlideExe]" Port="7420" Protocol="tcp" Scope="any" Profile="domain" />
         <fw:FirewallException Id="FwReversePrivate" Name="Glide (reverse connect)" Description="Glide, a Mac host connects to this PC (TCP 7420)"
                               Program="[#GlideExe]" Port="7420" Protocol="tcp" Scope="any" Profile="private" />
