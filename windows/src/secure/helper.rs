@@ -76,6 +76,16 @@ pub enum View {
     Open { program: Program, pid: u32, prompt: u64 },
 }
 
+impl View {
+    /// The process of the prompt in front, if there is one.
+    pub fn prompt_pid(self) -> Option<u32> {
+        match self {
+            View::Open { program: Program::Prompt, pid, .. } => Some(pid),
+            _ => None,
+        }
+    }
+}
+
 /// What the numbers are for: a new one each time any of it changes.
 type Shown = (Window, Display, Program);
 

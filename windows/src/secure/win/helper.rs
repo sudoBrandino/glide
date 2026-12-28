@@ -355,7 +355,7 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
                     Need::Answer => {
                         let yes = eyes.answers(front);
                         let look = eyes.look();
-                        helper.look(&look, tick());
+                        let view = helper.look(&look, tick());
                         if hands.at_the_pc(look.may_be_here()) {
                             rules.pressed_here(tick(), helper.process());
                         }
@@ -363,7 +363,7 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
                             clearing = false;
                             rules.empty();
                             // Before the first picture.
-                            say(FromHelper::Clean { n: asked, clean: true, seen: hands.watched() })?;
+                            say(FromHelper::Clean { n: asked, clean: true, seen: hands.watched(), prompt_pid: view.prompt_pid() })?;
                             if let Some(s) = waits.over(tick()) {
                                 say(FromHelper::Slow(s))?;
                             }
@@ -456,12 +456,12 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
                 }
                 // Without waiting until the field was drawn again: the next helper does that before its first picture.
                 ToHelper::End(n) => {
-                    let (stays, seen) = clear(&mut eyes, &mut helper, &mut hands, &mut rules);
+                    let (stays, seen, prompt_pid) = clear(&mut eyes, &mut helper, &mut hands, &mut rules);
                     hands.release();
                     if let Some(why) = rules.left(tick(), true).filter(|_| stays) {
                         say(FromHelper::Left(why))?;
                     }
-                    return say(FromHelper::Clean { n, clean: !stays, seen });
+                    return say(FromHelper::Clean { n, clean: !stays, seen, prompt_pid });
                 }
                 ToHelper::Input { prompt, at, input } => {
                     // The viewer can have changed since the line was drawn, and another window can have come above it.
@@ -505,8 +505,8 @@ fn give<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut 
 }
 
 /// Takes back what a viewer typed and didn't send, if its window is still in front on this desktop. Something can be open
-/// above it for a moment, so this tries for a while. Gives `Hands::last_word`.
-fn clear<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut Hands, rules: &mut Rules) -> (bool, Tick) {
+/// above it for a moment, so this tries for a while. Gives `Hands::last_word`, and the prompt whose field is clean now.
+fn clear<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut Hands, rules: &mut Rules) -> (bool, Tick, Option<u32>) {
     let began = Instant::now();
     loop {
         let at = tick();
@@ -524,7 +524,8 @@ fn clear<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut
             clear_once(helper, view, hands, rules);
         }
         if !rules.more_to_clear() || look.winlogon == Some(false) || began.elapsed() > CLEARING {
-            return rules.last_word(hands.watched());
+            let (stays, seen) = rules.last_word(hands.watched());
+            return (stays, seen, view.prompt_pid().filter(|_| here && !stays));
         }
         std::thread::sleep(ESCAPED);
     }

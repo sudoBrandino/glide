@@ -15,7 +15,7 @@ use super::setup::Setup;
 use super::pipe_h::{Before, FromHelper, Text, ToHelper};
 use super::store::List;
 use super::watch::{self, Facts, Helper, Notice, PastClock, Policy};
-use super::wire::{Access, Input, Kind, Screen, Why};
+use super::wire::{Access, Button, Input, Kind, Screen, Why};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant};
 
@@ -227,7 +227,7 @@ impl Field {
 struct HalfTyped {
     /// Its process. None: whichever comes first, because this is from before the service started.
     pid: Option<u32>,
-    /// The lock screen came after that.
+    /// The lock screen came after that, or the helper has cleared another field since. So it doesn't know about this one any more.
     behind: bool,
 }
 
@@ -568,7 +568,8 @@ impl Service {
                 // A prompt unlocks nothing: whoever goes after answering one leaves the PC as it was.
                 match (place, input) {
                     (Place::Lock, _) => self.again.input(session, &input, now),
-                    (Place::Prompt(pid), Input::KeyPress { .. }) => {
+                    // The menu of the right button can paste something.
+                    (Place::Prompt(pid), Input::KeyPress { .. } | Input::Click { button: Button::Right, .. }) => {
                         let h = self.half_typed.entry(session).or_insert(HalfTyped { pid: Some(pid), behind: false });
                         if h.pid.is_some_and(|p| p != pid) {
                             *h = HalfTyped { pid: Some(pid), behind: false };
@@ -583,7 +584,7 @@ impl Service {
                     self.guesses.message_gone(session);
                     w.wish = Some(Wish::Attention(prompt, at));
                 } else {
-                    if let Some(h) = self.helper.as_mut().filter(|_| matches!(input, Input::KeyPress { .. })) {
+                    if let Some(h) = self.helper.as_mut().filter(|_| matches!(input, Input::KeyPress { .. } | Input::Click { button: Button::Right, .. })) {
                         h.field.typed = true;
                     }
                     self.to_helper.push(ToHelper::Input { prompt, at, input });
@@ -882,9 +883,15 @@ impl Service {
         }
     }
 
-    /// The helper has cleared the field in front, and nothing was typed since.
-    fn prompt_is_clean(&mut self, session: Session, came_back: bool) {
-        if self.half_typed.get(&session).is_some_and(|h| !h.behind || came_back) {
+    /// The helper has cleared the field in front, and nothing was typed since. `pid`: the prompt that it was. None: it was
+    /// another field, or none was left. The lock screen can be there before Windows says so. If the prompt has ended instead,
+    /// `at_a_prompt` sees that.
+    fn prompt_is_clean(&mut self, session: Session, came_back: bool, pid: Option<u32>) {
+        let Some(h) = self.half_typed.get(&session) else { return };
+        let same = pid.is_some_and(|p| h.pid.is_none_or(|own| own == p));
+        if !same {
+            self.lock_came(session);
+        } else if !h.behind || came_back {
             self.half_typed.remove(&session);
         }
     }
@@ -893,7 +900,7 @@ impl Service {
     fn ask(&mut self, before: Before) {
         let Some(h) = &mut self.helper else { return };
         self.asked = self.asked.wrapping_add(1);
-        h.field = Field { asked: self.asked, clean: None, before: !matches!(before, Before::Unwatched(_)) && h.field.dirty(), typed: false };
+        h.field = Field { asked: self.asked, clean: None, before: matches!(before, Before::LeftOver) || !matches!(before, Before::Unwatched(_)) && h.field.dirty(), typed: false };
         self.to_helper.push(ToHelper::Clear { n: self.asked, before });
     }
 
@@ -921,15 +928,15 @@ impl Service {
         (ToHelper::End(self.asked), self.helper_gone())
     }
 
-    /// The helper that was told to end has said whether the field is clean.
-    pub fn last_word(&mut self, n: u32, clean: bool, seen: Tick) {
+    /// The helper that was told to end has said whether the field is clean, and which prompt's (`FromHelper::Clean`).
+    pub fn last_word(&mut self, n: u32, clean: bool, seen: Tick, prompt_pid: Option<u32>) {
         match self.ending {
             Some((session, asked)) if asked == n => {
                 self.seen.insert(session, seen);
                 if clean {
                     self.left_over.remove(&session);
                     // If the lock screen has come, that is all it says something about.
-                    self.prompt_is_clean(session, false);
+                    self.prompt_is_clean(session, false, prompt_pid);
                 } else {
                     self.left_over.insert(session);
                 }
@@ -967,19 +974,24 @@ impl Service {
         match m {
             FromHelper::Saw { at, view } => {
                 h.saw = Some((at, view));
-                self.setup.saw(h.session, view, at);
+                let session = h.session;
+                self.setup.saw(session, view, at);
+                if matches!(view, View::Open { program: Program::Lock, .. }) {
+                    // Windows' own word about it can come later than the helper's next one about its field.
+                    self.lock_came(session);
+                }
                 vec![]
             }
             // The caller writes them to the event log.
             FromHelper::Stopped(_) | FromHelper::Left(_) | FromHelper::Slow(_) => vec![],
-            FromHelper::Clean { n, clean, seen } => {
+            FromHelper::Clean { n, clean, seen, prompt_pid } => {
                 self.seen.insert(h.session, seen);
                 // The answer to an earlier question says nothing about the viewer that has come since.
                 if n == h.field.asked {
                     h.field.clean = Some(clean);
                     let (session, came_back) = (h.session, h.came_back);
                     if clean && !h.field.typed {
-                        self.prompt_is_clean(session, came_back);
+                        self.prompt_is_clean(session, came_back, prompt_pid);
                     }
                 }
                 vec![]
@@ -1514,10 +1526,11 @@ pub(crate) mod tests {
         all[0]
     }
 
-    /// The helper answers the question that waits, and gets everything else that does.
+    /// The helper answers the question that waits, for what it saw last, and gets everything else that does.
     fn says_clean(s: &mut Service, clean: bool, t: Tick) -> Before {
         let (n, before) = asked(&s.take_to_helper());
-        assert_eq!(s.from_helper(FromHelper::Clean { n, clean, seen: t }, t), []);
+        let prompt_pid = s.view(1).and_then(View::prompt_pid);
+        assert_eq!(s.from_helper(FromHelper::Clean { n, clean, seen: t, prompt_pid }, t), []);
         before
     }
 
@@ -1609,12 +1622,12 @@ pub(crate) mod tests {
             assert_eq!(before, Before::Known);
             assert!(!leaves(&mut s, watch, t), "on its way before the question");
             // The answers to the questions before are for viewers that have gone.
-            s.from_helper(FromHelper::Clean { n: n - 1, clean: true, seen: t }, t);
+            s.from_helper(FromHelper::Clean { n: n - 1, clean: true, seen: t, prompt_pid: None }, t);
             assert!(!leaves(&mut s, watch, t), "an earlier answer");
-            s.from_helper(FromHelper::Clean { n, clean: false, seen: t }, t);
+            s.from_helper(FromHelper::Clean { n, clean: false, seen: t, prompt_pid: None }, t);
             assert!(!leaves(&mut s, watch, t), "somebody at the PC is typing");
             if watch == 9 {
-                s.from_helper(FromHelper::Clean { n, clean: true, seen: t }, t);
+                s.from_helper(FromHelper::Clean { n, clean: true, seen: t, prompt_pid: None }, t);
                 assert!(leaves(&mut s, watch, t), "a minute later");
             }
         }
@@ -1644,9 +1657,9 @@ pub(crate) mod tests {
                 let (last, _) = s.helper_ends();
                 let ToHelper::End(n) = last else { panic!("{last:?}") };
                 // An answer to something else, on its way for longer.
-                s.last_word(n - 1, true, t);
+                s.last_word(n - 1, true, t, None);
                 if let Some(clean) = word {
-                    s.last_word(n, clean, t);
+                    s.last_word(n, clean, t, None);
                 }
             } else {
                 s.helper_gone();
@@ -1676,10 +1689,10 @@ pub(crate) mod tests {
         };
         let (n, before) = start(&mut s, 6, t);
         assert_eq!(before, Before::Unwatched(0), "nobody ever has");
-        s.from_helper(FromHelper::Clean { n, clean: true, seen: t + 1 }, t);
+        s.from_helper(FromHelper::Clean { n, clean: true, seen: t + 1, prompt_pid: None }, t);
         let (ToHelper::End(n), _) = s.helper_ends() else { panic!() };
-        s.last_word(n - 1, true, t + 9);
-        s.last_word(n, true, t + 5);
+        s.last_word(n - 1, true, t + 9, None);
+        s.last_word(n, true, t + 5, None);
         assert_eq!(start(&mut s, 7, t).1, Before::Unwatched(t + 5));
         // This one crashes.
         s.helper_gone();
@@ -2051,7 +2064,7 @@ pub(crate) mod tests {
         helper_at_the_field(&mut s, 7, t);
         assert_eq!(says_clean(&mut s, false, t), Before::LeftOver);
         let (ToHelper::End(n), _) = s.helper_ends() else { panic!() };
-        s.last_word(n, true, t);
+        s.last_word(n, true, t, None);
         assert_eq!(s.notes().get(&1).map_or(0, |b| b & LEFT_OVER), 0);
     }
 
@@ -2177,7 +2190,7 @@ pub(crate) mod tests {
             s.from_broker(ToService::Viewer { session: 1, watch: watch + 1, viewer: Some([1; 32]) }, t);
             for m in s.take_to_helper() {
                 if let ToHelper::Clear { n, .. } = m {
-                    s.from_helper(FromHelper::Clean { n, clean: true, seen: t }, t);
+                    s.from_helper(FromHelper::Clean { n, clean: true, seen: t, prompt_pid: None }, t);
                 }
             }
         }
@@ -2233,7 +2246,7 @@ pub(crate) mod tests {
                         saw(&mut s, LOCK, t);
                         for m in s.take_to_helper() {
                             if let ToHelper::Clear { n, .. } = m {
-                                s.from_helper(FromHelper::Clean { n, clean: true, seen: t }, t);
+                                s.from_helper(FromHelper::Clean { n, clean: true, seen: t, prompt_pid: None }, t);
                             }
                         }
                         look(&mut s, &f, t);
@@ -2580,9 +2593,9 @@ pub(crate) mod tests {
             assert_eq!(s.from_helper(PICTURE, t + 3), [], "not before it is clean");
             front(&mut s, PROMPT, &prompt(6), t + 4);
             assert_eq!(questions(&mut s), [], "once");
-            s.from_helper(FromHelper::Clean { n, clean: false, seen: t + 4 }, t + 4);
+            s.from_helper(FromHelper::Clean { n, clean: false, seen: t + 4, prompt_pid: None }, t + 4);
             assert_eq!((s.from_helper(PICTURE, t + 4), s.notes().len()), (vec![], 1), "somebody at the PC is typing");
-            s.from_helper(FromHelper::Clean { n, clean: true, seen: t + 5 }, t + 5);
+            s.from_helper(FromHelper::Clean { n, clean: true, seen: t + 5, prompt_pid: Some(6) }, t + 5);
             assert_eq!((s.from_helper(PICTURE, t + 5).len(), s.notes().len()), (1, 0));
             // The next lock screen is nothing to it.
             front(&mut s, OVER, &behind(), t + 6);
@@ -2599,7 +2612,7 @@ pub(crate) mod tests {
         front(&mut s, OVER, &behind(), t + 1);
         s.from_broker(ToService::Viewer { session: 1, watch: 6, viewer: None }, t + 1);
         let (ToHelper::End(n), _) = s.helper_ends() else { panic!() };
-        s.last_word(n, true, t + 1);
+        s.last_word(n, true, t + 1, None);
         assert_eq!((s.left_over(), s.notes().get(&1).map(|n| n & (IN_A_PROMPT | LEFT_OVER))), (vec![1], Some(IN_A_PROMPT)), "the lock screen's field is clean");
         s.looked_aside(1, &behind());
         assert_eq!(s.left_over(), [1]);
@@ -2618,9 +2631,9 @@ pub(crate) mod tests {
         front(&mut s, PROMPT, &prompt(6), t + 3);
         let (m, before) = asked(&s.take_to_helper());
         assert_eq!(before, Before::LeftOver);
-        // Locked again before the answer: that can be about the lock screen.
+        // Locked again before the answer: that can be from before it.
         s.notice(1, Notice::Locked, t + 4);
-        s.from_helper(FromHelper::Clean { n: m, clean: true, seen: t + 4 }, t + 4);
+        s.from_helper(FromHelper::Clean { n: m, clean: true, seen: t + 4, prompt_pid: Some(6) }, t + 4);
         assert_eq!(s.notes().get(&1).map_or(0, |n| n & IN_A_PROMPT), IN_A_PROMPT);
         front(&mut s, PROMPT, &prompt(6), t + 5);
         assert_eq!(asked(&s.take_to_helper()).1, Before::LeftOver, "after {n} and {m}");
@@ -2667,7 +2680,93 @@ pub(crate) mod tests {
         front(&mut s, PROMPT, &prompt(6), t);
         let (n, _) = asked(&s.take_to_helper());
         give(&mut s, 9, LETTER, t);
-        s.from_helper(FromHelper::Clean { n, clean: true, seen: t }, t);
+        s.from_helper(FromHelper::Clean { n, clean: true, seen: t, prompt_pid: Some(6) }, t);
         assert!(kept(&s));
+    }
+
+    /// The lock screen can be there before Windows tells the service. What the helper then says is about that one's field, or
+    /// about none at all.
+    #[test]
+    fn a_lock_that_nobody_has_heard_of_yet_hides_no_half_a_password() {
+        let kept = |s: &Service| s.notes().get(&1).map_or(0, |n| n & IN_A_PROMPT) != 0;
+        // The viewer has gone. The helper ends with the clock or the sign-in field in front, or with another prompt. Windows' word
+        // comes after that, or never.
+        for prompt_pid in [None, Some(7)] {
+            for notice in [true, false] {
+                let (mut s, t) = at_the_prompt();
+                give(&mut s, 9, LETTER, t);
+                s.from_broker(ToService::Viewer { session: 1, watch: 6, viewer: None }, t);
+                let (ToHelper::End(n), _) = s.helper_ends() else { panic!() };
+                s.last_word(n, true, t + 1, prompt_pid);
+                assert!(kept(&s), "{prompt_pid:?}");
+                if notice {
+                    s.notice(1, Notice::Locked, t + 2);
+                }
+                // The same prompt comes back, with the next viewer in front of it.
+                s.from_broker(ToService::Viewer { session: 1, watch: 7, viewer: Some([1; 32]) }, t + 3);
+                s.helper_started(1, t + 3);
+                s.take_to_helper();
+                front(&mut s, PROMPT, &prompt(6), t + 3);
+                assert_eq!((asked(&s.take_to_helper()).1, s.from_helper(PICTURE, t + 3)), (Before::LeftOver, vec![]), "{prompt_pid:?} {notice}");
+            }
+        }
+        // It ends with this very prompt in front: then its field is clean.
+        let (mut s, t) = at_the_prompt();
+        give(&mut s, 9, LETTER, t);
+        let (ToHelper::End(n), _) = s.helper_ends() else { panic!() };
+        s.last_word(n, true, t + 1, Some(6));
+        assert!(!kept(&s));
+        // Another viewer takes its place while the PC is locked. The helper goes on.
+        for prompt_pid in [None, Some(6)] {
+            let (mut s, t) = at_the_prompt();
+            give(&mut s, 9, LETTER, t);
+            s.from_broker(ToService::Viewer { session: 1, watch: 7, viewer: Some([1; 32]) }, t + 1);
+            let (n, before) = asked(&s.take_to_helper());
+            assert_eq!(before, Before::Known);
+            // It has seen the lock screen, or it hasn't said so.
+            if prompt_pid.is_some() {
+                saw(&mut s, OVER, t + 2);
+            }
+            s.from_helper(FromHelper::Clean { n, clean: true, seen: t + 2, prompt_pid }, t + 2);
+            assert!(kept(&s), "{prompt_pid:?}");
+            front(&mut s, PROMPT, &prompt(6), t + 3);
+            assert_eq!((asked(&s.take_to_helper()).1, s.from_helper(PICTURE, t + 3)), (Before::LeftOver, vec![]), "{prompt_pid:?}");
+        }
+        // From before the service started nobody knows the process: any prompt that is clean will do, and no lock screen.
+        for (prompt_pid, stays) in [(None, true), (Some(6), false)] {
+            let mut s = Service::new(at_the_prompt().0.list.clone(), &[(1, IN_A_PROMPT)].into(), 100_000);
+            s.from_broker(ToService::Viewer { session: 1, watch: 6, viewer: Some([1; 32]) }, t);
+            s.helper_started(1, t);
+            s.take_to_helper();
+            front(&mut s, PROMPT, &prompt(6), t);
+            let (n, before) = asked(&s.take_to_helper());
+            s.from_helper(FromHelper::Clean { n, clean: true, seen: t, prompt_pid }, t);
+            assert_eq!((before, kept(&s)), (Before::LeftOver, stays));
+        }
+    }
+
+    /// The right mouse button opens a menu that can paste a password. A left click only answers.
+    #[test]
+    fn a_menu_at_a_prompt_can_leave_a_password_too() {
+        for (button, stays) in [(Button::Right, true), (Button::Left, false)] {
+            let (mut s, t) = at_the_prompt();
+            assert_eq!(give(&mut s, 9, Input::Click { x: 1, y: 1, button }, t), []);
+            assert_eq!(s.notes().get(&1).copied().unwrap_or(0), if stays { IN_A_PROMPT | LEFT_OVER } else { 0 }, "{button:?}");
+        }
+    }
+
+    /// The prompt has letters, although the lock screen's field was clean. If the helper goes now, the next one has to know.
+    #[test]
+    fn what_was_left_counts_as_there_until_the_helper_says_that_it_is_gone() {
+        let (mut s, t) = at_the_prompt();
+        give(&mut s, 9, LETTER, t);
+        front(&mut s, OVER, &behind(), t + 1);
+        s.from_broker(ToService::Viewer { session: 1, watch: 7, viewer: Some([1; 32]) }, t + 1);
+        assert_eq!(says_clean(&mut s, true, t + 1), Before::Known);
+        assert!(!s.helper.as_ref().unwrap().field.dirty());
+        front(&mut s, PROMPT, &prompt(6), t + 2);
+        assert!(s.helper.as_ref().unwrap().field.dirty());
+        assert_eq!(says_clean(&mut s, true, t + 2), Before::LeftOver);
+        assert!(!s.helper.as_ref().unwrap().field.dirty());
     }
 }

@@ -271,7 +271,7 @@ pub fn run() -> Result<()> {
                 for e in inbox.take() {
                     match e {
                         Event::Helper(_, Some(FromHelper::Left(why))) => still_there(why),
-                        Event::Helper(m, Some(FromHelper::Clean { n, clean, seen })) if ending.as_ref().is_some_and(|e| e.n == m) => service.last_word(n, clean, seen),
+                        Event::Helper(m, Some(FromHelper::Clean { n, clean, seen, prompt_pid })) if ending.as_ref().is_some_and(|e| e.n == m) => service.last_word(n, clean, seen, prompt_pid),
                         Event::Helper(n, None) if ending.as_ref().is_some_and(|e| e.n == n) => ending = None,
                         Event::Disconnected(session) => {
                             if disconnected.insert(session) {
@@ -344,7 +344,7 @@ pub fn run() -> Result<()> {
                 Event::Helper(_, Some(FromHelper::Left(why))) => still_there(why),
                 Event::Helper(_, Some(FromHelper::Slow(s))) => slow(s),
                 Event::Helper(n, m) if ending.as_ref().is_some_and(|e| e.n == n) => match m {
-                    Some(FromHelper::Clean { n, clean, seen }) => service.last_word(n, clean, seen),
+                    Some(FromHelper::Clean { n, clean, seen, prompt_pid }) => service.last_word(n, clean, seen, prompt_pid),
                     Some(_) => {}
                     None => ending = None,
                 },
