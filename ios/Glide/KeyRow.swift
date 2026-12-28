@@ -8,7 +8,7 @@ import UIKit
 final class KeyRowView: UIInputView {
     private let host: UIHostingController<KeyRow>
 
-    init(_ model: SessionModel) {
+    init(_ model: PictureModel) {
         host = UIHostingController(rootView: KeyRow(model: model))
         super.init(frame: CGRect(x: 0, y: 0, width: 320, height: KeyRow.height), inputViewStyle: .keyboard)
         allowsSelfSizing = false
@@ -25,7 +25,7 @@ final class KeyRowView: UIInputView {
 }
 
 struct KeyRow: View {
-    @ObservedObject var model: SessionModel
+    @ObservedObject var model: PictureModel
     @State private var page = Page.main
     static let height: CGFloat = 52
     private enum Page { case main, arrows, functions }

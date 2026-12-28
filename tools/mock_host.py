@@ -77,7 +77,8 @@
   10, 30 and 90 s. --selftest includes an impaired UDP loopback.
 - Every display at once (§13, caps bit 29): the same video for each display the viewer opens a stream
   for, with --displays N to choose from and up to --max-streams beside the first (0 = a host that can't).
-  Over UDP each has a path of its own. --display-unplug-after also ends such a stream.
+  Over UDP each has a path of its own. --display-unplug-after also ends such a stream; with no display
+  selected it unplugs the one of the first extra stream. CursorPos follows the pointer from stream to stream.
 
 Usage:
   python3 tools/mock_host.py [--port 7421 | --connect HOST:PORT [--once]] [--fps 60]
@@ -3754,6 +3755,7 @@ class Session:
         self.max_streams = 0  # §13: extra streams this session may have; 0 = not negotiated
         self.extras = {}  # §13: number -> ExtraStream
         self.hybrid = self.paused = False
+        self.pointer_on = 0  # §13: the stream whose display the pointer is on
 
     def recv_exact(self, n):
         buf = bytearray()
@@ -4849,6 +4851,17 @@ class Session:
 
     # Every display at once (§13).
 
+    def pointer(self, stream, x, y):
+        """CursorPos for the stream whose display the pointer is on. Nothing while there is only one."""
+        if stream == self.pointer_on == 0:
+            return
+        self.pointer_on = stream
+        m = bytes([0x41]) + struct.pack("<ffB", x, y, 1)
+        if stream == 0:
+            self.send_msg(m)
+        elif stream in self.extras:
+            self.extras[stream].send_msg(m)
+
     def end_extras(self, which, reason):
         for n, x in list(self.extras.items()):
             if which(x):
@@ -4904,6 +4917,13 @@ class Session:
             time.sleep(n)
             sel = next((d for d in self.mock_displays if d["id"] == self.selected and not d["flags"] & DISP_BUILTIN), None)
             if sel is None:
+                x = next(iter(self.extras.values()), None)
+                if x:  # only an extra stream loses its display
+                    log(f"{self.addr}: hot-plug: unplugging display {x.display}")
+                    with self.lock:
+                        self.mock_displays = [d for d in self.mock_displays if d["id"] != x.display]
+                    self.end_extras(lambda y: y is x, gs.R_NO_DISPLAY)
+                    self.send_display_list()
                 continue
             log(f"{self.addr}: hot-plug: unplugging {sel['name']!r} ({sel['id']})")
             with self.lock:
@@ -4979,9 +4999,11 @@ class Session:
                 continue
             if t == 0x10:
                 moves += 1
+                x, y = struct.unpack("<ff", m[1:9])
+                if input_ok((x, y), 1000):
+                    self.pointer(0, x, y)
                 if self.args.quiet_input or moves % 30 != 1:
                     continue
-                x, y = struct.unpack("<ff", m[1:9])
                 if not input_ok((x, y), 1000):
                     log(f"{self.addr}: malformed MouseMove {m.hex()} dropped (§3)")
                     continue
@@ -5161,11 +5183,15 @@ class ExtraStream(Session):
         t = m[0]
         if t == 0x10 and len(m) == 9:
             x, y = struct.unpack("<ff", m[1:9])
+            self.session.pointer(self.number, x, y)
             if not self.args.quiet_input:
                 log(f"{self.addr}: MouseMove x={x:.4f} y={y:.4f} on display {self.display}")
+        elif t == gpads.PEN:
+            self.on_pad(m)
         elif t == 0x15 and len(m) == 5:
             log(f"{self.addr}: ViewSize {'%dx%d' % struct.unpack('<HH', m[1:5])}")
         elif t == 0x20:
+            log(f"{self.addr}: RequestKeyframe")
             self.restart.set()
         elif t == gu.MSG_UDP_ANSWER:
             if self.udp and self.udp.answer is None:
@@ -5197,6 +5223,13 @@ def stream_selftest(check):
     while inner(1).count(0x40) < 3 and time.monotonic() < deadline:
         time.sleep(.005)
     check(states() == [(1, 1, a, 0)] and inner(1)[0] == 0x03 and 0x40 in inner(1), "a stream opens: StreamState, VideoConfig, frames")
+    s.pointer(0, .5, .5)
+    alone = not [m for m in sent if m[0] == 0x41]
+    s.on_stream(gs.data(1, bytes([0x10]) + struct.pack("<ff", .25, .75)))
+    there = inner(1).count(0x41) == 1
+    s.pointer(0, .5, .5)
+    check(alone and there and bytes([0x41]) + struct.pack("<ffB", .5, .5, 1) in sent,
+          "CursorPos comes for the stream that the pointer is on")
     s.on_stream(gs.open_(1, b, 640, 480))
     check(len(states()) == 1, "StreamOpen for a number in use is dropped")
     s.on_stream(gs.open_(2, 999, 640, 480))

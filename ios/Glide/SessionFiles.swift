@@ -77,9 +77,6 @@ final class Preparation: @unchecked Sendable {
 }
 
 extension SessionModel {
-    /// A sheet or a picker is over the picture: the keys belong to it.
-    var isCovered: Bool { showsHelp || filesPage != nil || filesPick != nil }
-
     /// What the transfers do now, for the line with Cancel.
     var transfer: String? {
         if let p = preparing { return p.words }

@@ -238,7 +238,7 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(c.frames, 0)
         XCTAssertTrue(until(6) { c.frames > 5 && c.state.noPicture == nil })
         XCTAssertFalse(c.phases.contains(.idle), "one connection all the time")
-        XCTAssertFalse(host.log.contains("every display at once"), "this app shows one display at a time")
+        XCTAssertFalse(host.log.contains("StreamOpen"), "one display, until somebody opens another")
     }
 
     /// The app itself stood still: the answers are there, only not read yet.

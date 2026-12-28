@@ -136,7 +136,8 @@ public struct Viewport: Equatable, Sendable {
         return CGPoint(x: r.minX + n.x * r.width, y: r.minY + n.y * r.height)
     }
 
-    private func unclamped(_ p: CGPoint) -> CGPoint {
+    /// The same, outside of 0...1 where it is beside the picture.
+    func unclamped(_ p: CGPoint) -> CGPoint {
         let r = rect
         guard r.width > 0, r.height > 0 else { return CGPoint(x: 0.5, y: 0.5) }
         return CGPoint(x: (p.x - r.minX) / r.width, y: (p.y - r.minY) / r.height)

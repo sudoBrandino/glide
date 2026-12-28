@@ -5,34 +5,21 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// One session as the screen sees it.
+/// One session as the screen sees it, and the picture in its own window.
 @MainActor
-final class SessionModel: ObservableObject {
-    let link: SessionLink
-    let controls: SessionControls
-    let picture = PictureView()
+final class SessionModel: PictureModel {
     let target: ViewerTarget
     /// The picture that the list shows of this computer.
     let kept: UIImage?
     private let entry: String?
 
-    @Published private(set) var state = LinkState()
     @Published private(set) var stats: SessionStats?
-    @Published private(set) var notice: String?
-    @Published private(set) var latch = ModifierLatch()
-    @Published private(set) var mode: TouchMode
-    @Published private(set) var isZoomed = false
     @Published private(set) var isBusyCopying = false
     /// The clipboard, to be typed there after a yes.
     @Published var toType: (text: ClipboardTyping.Text, question: ClipboardTyping.Question)?
     @Published var showsStats = false
-    /// The bar is out of its handle.
-    @Published var showsBar = false { didSet { barEnds?.cancel() } }
-    @Published var showsKeyboard = false { didSet { if showsKeyboard { showsBar = false } } }
     /// The last picture of a session that is interrupted.
     @Published private(set) var still: UIImage?
-    /// The picture is pinched so small that letting go leaves.
-    @Published private(set) var isLeaving = false
     /// What the fingers do.
     @Published var showsHelp = false { didSet { if showsHelp, !oldValue { controls.releaseAll() } } }
     @Published var filesPage: FilesPage? { didSet { if filesPage != nil, oldValue == nil { covered() } } }
@@ -45,40 +32,32 @@ final class SessionModel: ObservableObject {
     private(set) lazy var folders = FolderModel(peer: state.name)
     /// How many times the session was connected.
     private(set) var connections = 0
-    /// The mouse belongs to the other computer (iPad).
-    @Published var isCaptured = false
-    @Published private(set) var isOnMonitor = false
+    /// While a monitor shows this one: another display on this screen.
+    @Published private(set) var second: ExtraDisplayModel?
 
-    /// Where the handle or the bar is, in the window. The same for the line with a button at the top and the
-    /// shortcuts above the keyboard.
-    var controlFrame = CGRect.zero
+    // Where these are in the window, like `controlFrame`.
     var unlockFrame = CGRect.zero
-    var hintFrame = CGRect.zero
     var transferFrame = CGRect.zero
     var receivedFrame = CGRect.zero
     private var receivedEnds: DispatchWorkItem?
-    private var barEnds: DispatchWorkItem?
-    /// The screen lays out again.
-    var onLayout: () -> Void = {}
-    var onClose: () -> Void = {}
-    private var noticeEnds: DispatchWorkItem?
-    private var sentZoom: CGFloat = 1
-    private var zoomLater: DispatchWorkItem?
-    private let id = UUID()
+    /// The windows of other displays find their session by it.
+    let id = UUID()
+    /// Held on the other computer, so the same in all windows.
+    let modifiers = HeldModifiers()
+    private static let running = NSMapTable<NSUUID, SessionModel>.strongToWeakObjects()
     private var isOver = false
     private let network: NetworkMonitor
 
     init(_ setup: SessionLink.Setup, store: ComputerStore, kept: UIImage?) {
         self.kept = kept
         entry = setup.connectionID
-        mode = Preferences.touchMode
-        controls = SessionControls(mode: Preferences.touchMode)
-        controls.host = setup.host
         target = setup.target
-        controls.remap = Preferences.swap
-        link = SessionLink(setup, store: store, screen: UIScreen.main.nativeBounds.size)
-        network = NetworkMonitor(self.link)
-        let link = self.link, layer = picture.picture
+        let link = SessionLink(setup, store: store, screen: UIScreen.main.nativeBounds.size)
+        network = NetworkMonitor(link)
+        super.init(link, SessionControls(mode: Preferences.touchMode, modifiers: modifiers))
+        controls.host = setup.host
+        Self.running.setObject(self, forKey: id as NSUUID)
+        let layer = picture.picture
         link.log = { viewerLog($0) }
         link.makeVideo = { [weak link] failed in
             let d = VideoDecoder()
@@ -102,24 +81,20 @@ final class SessionModel: ObservableObject {
             }
         }
         link.onHostPointer = { [weak self] p in DispatchQueue.main.async { self?.controls.hostPointer(p) } }
+        link.onDragged = { [weak self] p in DispatchQueue.main.async { self?.controls.dragged(to: p) } }
         Controllers.shared.join(link)
         controls.send = { [weak link] in link?.send($0) }
-        controls.onLayout = { [weak self] in self?.laidOut() }
-        controls.onLatch = { [weak self] in if let self { self.latch = self.controls.latch } }
-        controls.onKeyboard = { [weak self] in self?.showsKeyboard.toggle() }
-        controls.onLeaveReady = { [weak self] on in
-            self?.isLeaving = on
-            // One can feel where letting go begins to leave, and a little less that it doesn't any more.
-            UIImpactFeedbackGenerator(style: on ? .medium : .light).impactOccurred()
-        }
-        controls.onLeave = { [weak self] in self?.close() }
-        controls.onHold = { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
     }
+
+    /// The session that a window with another of its displays belongs to; nil = it has ended.
+    static func running(_ id: UUID) -> SessionModel? { running.object(forKey: id as NSUUID).flatMap { $0.isOver ? nil : $0 } }
 
     /// A window that iOS closes takes its session with it.
     deinit {
         let id = id
         Controllers.shared.leave(link)
+        // With the windows of its other displays.
+        link.close()
         DispatchQueue.main.async { Self.release(id) }
     }
 
@@ -141,10 +116,7 @@ final class SessionModel: ObservableObject {
     private func apply(_ s: LinkState) {
         guard !isOver else { return }
         let was = state
-        state = s
-        controls.host = s.host
-        controls.takesText = s.caps.contains(.text)
-        controls.hostTakesPen = s.takesPen
+        follow(s)
         if let v = s.video, v != was.video { controls.setContent(CGSize(width: Int(v.width), height: Int(v.height))) }
         if s.overlay.card.isVisible, still == nil, s.hasStreamed { takeStill() } else if !s.overlay.card.isVisible, still != nil { still = nil }
         AppModel.shared.streams(id, s.phase == .streaming)
@@ -170,32 +142,9 @@ final class SessionModel: ObservableObject {
         onLayout()
     }
 
-    private func laidOut() {
-        // Also called while the screen lays out: only what changed.
-        if isZoomed != controls.viewport.isZoomed { isZoomed.toggle() }
-        onLayout()
-        // A monitor shows the whole picture.
-        let z = isOnMonitor ? 1 : controls.viewport.zoom
-        guard abs(z - sentZoom) > 0.01 else { return }
-        zoomLater?.cancel()
-        let w = DispatchWorkItem { [weak self] in
-            self?.sentZoom = z
-            self?.link.setZoom(z)
-        }
-        zoomLater = w
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: w)
-    }
+    override func sendZoom(_ z: CGFloat) { link.setZoom(z) }
 
     // MARK: What the buttons do
-
-    func say(_ text: String, seconds: Double = 4) {
-        notice = text
-        UIAccessibility.post(notification: .announcement, argument: text)
-        noticeEnds?.cancel()
-        let w = DispatchWorkItem { [weak self] in self?.notice = nil }
-        noticeEnds = w
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: w)
-    }
 
     /// The first time the bar is there, and then slides into its handle: so one has seen where it went.
     private func showBarOnce() {
@@ -209,21 +158,6 @@ final class SessionModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: w)
     }
 
-    /// A menu of the bar opens: the bar doesn't slide away under it.
-    func keepBar() {
-        guard let w = barEnds else { return }
-        w.cancel()
-        barEnds = nil
-        Preferences.barShown = true
-    }
-
-    /// The picture is touched: the bar isn't needed any more.
-    func pictureTouched() {
-        guard showsBar else { return }
-        Preferences.barShown = true
-        showsBar = false
-    }
-
     private func takeStill() {
         let layer = picture.picture
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -232,11 +166,13 @@ final class SessionModel: ObservableObject {
         }
     }
 
-    func setMode(_ m: TouchMode) {
-        controls.setMode(m)
-        mode = m
+    func chooseMode(_ m: TouchMode) {
+        setMode(m)
         Preferences.touchMode = m
     }
+
+    /// A sheet or a picker is over the picture: the keys belong to it.
+    override var isCovered: Bool { showsHelp || filesPage != nil || filesPick != nil }
 
     /// One of Glide's own pages opens over the picture.
     private func covered() {
@@ -266,19 +202,6 @@ final class SessionModel: ObservableObject {
     func toggleMute() {
         link.setMuted(!state.muted)
         Preferences.muted = !state.muted
-    }
-
-    func type(_ text: String) {
-        let missing = controls.type(text)
-        guard let c = missing.first else {
-            // Another keyboard layout there makes other letters of them.
-            if !controls.takesText, state.clipboard, !Preferences.usLettersSaid, text.contains(where: \.isLetter) {
-                Preferences.usLettersSaid = true
-                say("Letters go to \(state.host.theOther) as on a US keyboard. If one comes out wrong, use Paste.", seconds: 6)
-            }
-            return
-        }
-        say("“\(c)” can't be typed on \(state.host.theOther) yet. Copy it and use Paste.")
     }
 
     func paste(_ text: String) {
@@ -340,9 +263,20 @@ final class SessionModel: ObservableObject {
 
     func setMonitor(_ pixels: CGSize?) {
         isOnMonitor = pixels != nil
+        if !isOnMonitor { second?.close() }
         controls.isRemote = isOnMonitor
         link.setScreen(pixels ?? UIScreen.main.nativeBounds.size)
         laidOut()
+    }
+
+    /// The monitor keeps its display, and this screen shows another one instead of being a trackpad. nil: a trackpad again.
+    func showHere(_ display: UInt32?) {
+        second?.close()
+        guard let display, isOnMonitor else { return }
+        let m = ExtraDisplayModel(self, display: display)
+        m.onClose = { [weak self, weak m] in if let self, self.second === m { self.second = nil } }
+        m.controls.onKeyboard = { [weak self] in self?.showsKeyboard.toggle() }
+        second = m
     }
 
     /// The list shows this computer as it was.
@@ -355,7 +289,7 @@ final class SessionModel: ObservableObject {
         }
     }
 
-    func close() {
+    override func close() {
         keepPicture()
         controls.releaseAll()
         release()

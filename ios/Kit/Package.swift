@@ -11,7 +11,7 @@ let coreFiles = [
     "FindAgain", "HIDKeymap", "HostInputGate", "InputLogic", "JitterBuffer", "LogText", "MediaRecovery", "Messages", "Nearby", "Noise", "Pads", "Pairing", "Pins", "Power",
     "SecureInputGate", "SecureLink", "SecureOuter", "SecureScreens", "SecureScreensText", "SecureWire", "SecurityKeys", "SessionLog", "SoundMessages",
     "SessionStats", "StreamLimits", "Streams", "Tailscale", "TouchPen", "Unfinished", "UdpVideo", "UdpVideoReceiver", "UdpViewer", "UpdateWire", "USBDriverIndex", "USBIP", "USBRedirect", "Version", "VideoBacklog", "VideoSendQueue", "ViewSize",
-    "ViewerConfig", "ViewerDisplays", "ViewerFiles", "ViewerInput", "ViewerLogic", "ViewerPads", "ViewerPower", "ViewerSessionOverlay", "ViewerShortcuts",
+    "ViewerConfig", "ViewerDisplays", "ViewerFiles", "ViewerInput", "ViewerLogic", "ViewerPads", "ViewerPanes", "ViewerPower", "ViewerSessionOverlay", "ViewerShortcuts",
 ].map { "GlideCore/\($0).swift" } + ["NoCloud.swift"]
 
 #if os(Linux)

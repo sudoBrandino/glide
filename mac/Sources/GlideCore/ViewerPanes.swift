@@ -3,6 +3,9 @@ import Foundation
 /// The windows of a session (PROTOCOL.md §13): the main stream's, and with *Show All Displays* one for
 /// every other display of the host. This decides which there should be and which streams the host is
 /// asked for; `ViewerSession` opens and closes them. The same rules as windows/src/viewer/panes.rs.
+///
+/// On an iPhone or iPad (`onlyChosen`) no display gets a window by itself, only those that somebody asks
+/// for (`open`), and one that can't be seen has no stream (`hide`). GlideKit's `LinkStreams` does the rest there.
 public struct ViewerPanes {
     /// One of the session's windows. A side window keeps its number across reconnects.
     public enum Pane: Hashable, Sendable { case main, side(Int) }
@@ -35,6 +38,7 @@ public struct ViewerPanes {
 
     /// The user wants every display.
     public private(set) var on = false
+    private let onlyChosen: Bool
     /// How many extra streams the connected host sends; 0 = it can't, or there is no connection.
     private var max: UInt8 = 0
     /// This connection's displays, once they came.
@@ -54,7 +58,9 @@ public struct ViewerPanes {
     public private(set) var front = Pane.main
     private var told: UInt8 = 0
 
-    public init(on: Bool = false) { self.on = on }
+    public init(on: Bool = false) { (self.on, onlyChosen) = (on, false) }
+    /// A display gets a window only when somebody asks for it.
+    public init(onlyChosen: Bool) { (on, self.onlyChosen) = (onlyChosen, onlyChosen) }
 
     // MARK: What the windows need to know
 
@@ -162,6 +168,24 @@ public struct ViewerPanes {
         return pane(of: display)
     }
 
+    /// With `onlyChosen`: a window for one more display. `id` is a number that no other side window has had. False = it
+    /// has a window already, isn't there, or the host can't send more.
+    public mutating func open(_ display: UInt32, as id: Int) -> Bool {
+        guard onlyChosen, max > 0, extras.count < Int(max), pane(of: display) == nil, let d = list?.first(where: { $0.id == display }) else { return false }
+        extras.append(Side(id: id, who: d.identity, display: d.id))
+        return true
+    }
+
+    /// The main window can be seen again.
+    public mutating func openMain() { (mainOpen, closed) = (true, []) }
+
+    /// A side window can't be seen: its stream ends until `viewed` says how large it is.
+    public mutating func hide(_ id: Int) {
+        guard let i = extras.firstIndex(where: { $0.id == id }) else { return }
+        if let n = extras[i].stream { leaving.append(n) }
+        (extras[i].stream, extras[i].open, extras[i].view, extras[i].trouble) = (nil, false, nil, nil)
+    }
+
     /// The window in use.
     public mutating func focus(_ p: Pane) { front = p }
 
@@ -249,7 +273,7 @@ public struct ViewerPanes {
         for c in closed {
             if let id = c.match(in: free) { free.removeAll { $0.id == id } }
         }
-        for d in free where extras.count < Int(max) {
+        for d in free where !onlyChosen && extras.count < Int(max) {
             extras.append(Side(id: nextId, who: d.identity, display: d.id))
             nextId += 1
         }

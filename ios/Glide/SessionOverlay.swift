@@ -14,8 +14,6 @@ extension SessionModel {
     var offersUnlock: Bool { state.phase == .streaming && state.unlocksHere && !showsKeyboard && !isCovered }
     var offersPaste: Bool { state.clipboard && state.inputReaches }
     var offersDisplays: Bool { state.displays?.offersChoice == true }
-    /// Shortcuts for the modifiers that are held in the key row.
-    var hints: [NamedKeys] { showsKeyboard && state.phase == .streaming ? KeyNames.hints(state.host, latch) : [] }
 }
 
 /// Everything over the picture.
@@ -24,7 +22,7 @@ struct SessionOverlay: View {
 
     var body: some View {
         ZStack {
-            if model.isOnMonitor { TrackpadHint() }
+            if model.isOnMonitor, model.second == nil { TrackpadHint() }
             if model.state.phase == .streaming { live }
             if let p = model.state.pairing {
                 PairingPage(model: model, prompt: p).transition(.opacity)
@@ -38,7 +36,7 @@ struct SessionOverlay: View {
         .animation(.easeOut(duration: 0.12), value: model.isLeaving)
         .animation(.easeOut(duration: 0.18), value: model.transfer == nil)
         .animation(.easeOut(duration: 0.18), value: model.received)
-        .sheet(isPresented: Binding(get: { model.showsHelp }, set: { if !$0 { model.showsHelp = false } })) { GestureSheet(mode: model.isOnMonitor ? .trackpad : model.mode) }
+        .sheet(isPresented: Binding(get: { model.showsHelp }, set: { if !$0 { model.showsHelp = false } })) { GestureSheet(mode: model.isOnMonitor && model.second == nil ? .trackpad : model.mode) }
         .modifier(FilesPages(model: model))
     }
 
@@ -50,6 +48,7 @@ struct SessionOverlay: View {
                 if model.offersUnlock { UnlockBar(model: model, text: text) } else { Toast(text: text, symbol: "lock") }
             }
             if model.isLeaving { Toast(text: "Let go to leave") } else if let text = model.notice { Toast(text: text) }
+            if let m = model.second { ExtraWords(model: m) }
             if model.isBusyCopying { Toast(text: "Copying…") }
             if let t = model.transfer { TransferPill(text: t) { model.cancelTransfer() }.background(FrameReader { model.transferFrame = $0 }) }
             if !model.received.isEmpty {
@@ -75,7 +74,7 @@ struct Dark: ViewModifier {
     func body(content: Content) -> some View { content.environment(\.colorScheme, isOn ? .dark : scheme) }
 }
 
-private struct Toast: View {
+struct Toast: View {
     var text: String
     var symbol: String?
 
@@ -121,8 +120,8 @@ private struct UnlockBar: View {
 }
 
 /// Above the keyboard while ⌘, ⌃ or ⌥ is held: what goes with it.
-private struct HintStrip: View {
-    @ObservedObject var model: SessionModel
+struct HintStrip: View {
+    @ObservedObject var model: PictureModel
 
     var body: some View {
         VStack {

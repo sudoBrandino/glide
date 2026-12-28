@@ -213,6 +213,31 @@ private func paneTests() {
     check(!one.possible && old.single && !old.possible && old.next(view: (1, 1), nowUs: 0).isEmpty, "windows: one display, or an older host: as ever")
     problems += r.problems
 
+    // On an iPhone or iPad only what somebody asks for has a window, and a stream while it can be seen.
+    r = PaneRig([1, 2, 3], on: false)
+    r.p = ViewerPanes(onlyChosen: true)
+    r.connect([1, 2, 3])
+    var chosen = [r.displays == [1], !r.p.open(1, as: 7), !r.p.open(9, as: 7), r.p.open(3, as: 7), !r.p.open(3, as: 8)]
+    r.run()
+    chosen += [r.displays == [1, 3], r.p.sides == [7]]
+    r.p.hide(7)
+    for m in r.p.next(view: (640, 480), nowUs: r.now) { chosen.append(m == .close(stream: 1)); r.sent.removeAll { $0.stream == 1 } }
+    _ = r.p.onState(stream: 1, open: false, display: 0, reason: 0, nowUs: r.now)
+    chosen += [r.p.next(view: (640, 480), nowUs: r.now).isEmpty, r.p.sides == [7]]
+    r.run()  // `viewed`: it can be seen again
+    chosen.append(r.displays == [1, 3])
+    _ = r.p.close(.main); r.run()
+    chosen.append(r.displays == [3])
+    r.p.openMain(); r.run()
+    chosen.append(r.displays == [1, 3])
+    r.p.lost(); r.connect([1, 2, 3])
+    chosen += [r.displays == [1, 3], r.p.sides == [7]]
+    r.streamed = 3
+    r.p.onDisplays(streamed: 3, [display(1), display(2), display(3)])
+    chosen.append(r.p.sides.isEmpty)
+    check(!chosen.contains(false), "windows: only those that somebody asks for \(chosen)")
+    problems += r.problems
+
     // The host may fit the display to this screen once it is certain that only that one is shown.
     var fits = [ViewerPanes().showsOne, !ViewerPanes(on: true).showsOne, one.showsOne, old.showsOne]
     r = PaneRig([1, 2], on: true)

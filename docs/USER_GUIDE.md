@@ -138,6 +138,14 @@ somebody has to choose at the computer what is shown, since that is one display.
   shown. Each display then keeps its own size, and the choice under *Display mode* counts again afterwards.
 - Glide remembers your choice for each computer. Turn *Show all displays* off to go back to one window.
 
+**On an iPhone or iPad** Glide shows one display until you ask for another, to save battery. Open the bar in a session and tap *Displays*:
+
+- **A tap on a display** shows it in the same window.
+- **Open in new window** (iPad) shows it beside the first, in Split View or Stage Manager. To close it, use the cross in that
+  window's bar, or choose the display in the same menu again. Leaving the session closes all its windows.
+- **Show on this iPad** (or iPhone) is there while a monitor is connected. The monitor keeps its display, and your screen shows
+  another one instead of being a trackpad. Choose it again to get the trackpad back.
+
 A display that can't be shown says so in its own window, and the others go on. Usually the graphics card has
 no room for another picture then. In a session through Glide Cloud, the choice isn't remembered.
 

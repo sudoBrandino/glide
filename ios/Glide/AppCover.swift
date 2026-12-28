@@ -30,7 +30,7 @@ final class AppCover {
 
     @objc private func leaves(_ n: Notification) {
         guard let scene = n.object as? UIWindowScene, scene.session.role == .windowApplication, covers[ObjectIdentifier(scene)] == nil, let w = scene.windows.first(where: { $0.rootViewController != nil }),
-              AppModel.shared.showsPictures || w.rootViewController?.presentedViewController is SessionController else { return }
+              AppModel.shared.showsPictures || w.rootViewController?.presentedViewController is SessionController || w.rootViewController is ExtraDisplayController else { return }
         // Over everything in the window, a sheet too.
         let c = UIImageView(image: drawing)
         c.backgroundColor = UIColor(Theme.page)
