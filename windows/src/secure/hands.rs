@@ -717,6 +717,98 @@ mod tests {
         }
     }
 
+    /// A person answers a prompt, and nobody else. The keys that clear its field never say yes, and no only if letters of a viewer
+    /// can be anywhere among its buttons.
+    #[test]
+    fn clearing_says_yes_to_no_prompt_and_no_only_for_letters_of_a_viewer() {
+        let at = |t| Now { lock: false, began: 1, ..now(t) };
+        let shift = |down| Event::Key(hid_to_key(0xE1).unwrap(), down);
+        let field = [press(END), vec![shift(true)], press(HOME), vec![shift(false)], press(BACKSPACE)].concat();
+        let no = [field.clone(), press(ESCAPE)].concat();
+        let key = |usage| Input::KeyPress { usage, modifiers: 0 };
+        let (tab, click) = (key(TAB), Input::Click { x: 1, y: 2, button: Button::Left });
+        let here = |h: &mut Hands| h.pressed_here(T, Some((70, 1)));
+        let nothing = |_: &mut Hands| {};
+        type There = fn(&mut Hands);
+        let there: There = here;
+        let nobody: There = nothing;
+        for (what, inputs, then, keys, again) in [
+            ("nobody has touched it", vec![], nobody, vec![], false),
+            ("a viewer went from button to button", vec![tab, click, key(0x4F)], nobody, vec![], false),
+            ("letters in the field", vec![A], nobody, field.clone(), false),
+            ("sent off", vec![A, ENTER_KEY], nobody, vec![], false),
+            ("letters, and then Tab", vec![A, tab], nobody, no.clone(), true),
+            ("letters, and then a click", vec![A, click], nobody, no.clone(), true),
+            ("letters, and then the short way to a button", vec![A, Input::KeyPress { usage: 0x1C, modifiers: MOD_ALT }], nobody, no.clone(), true),
+            ("somebody at the PC types", vec![], there, field.clone(), false),
+            ("they go on where a viewer has typed", vec![A], there, no.clone(), true),
+            // Where the viewer left the focus, nobody knows. It can be a button, and their letters in no field at all.
+            ("they go on where a viewer has pressed Tab", vec![tab], there, no.clone(), true),
+        ] {
+            let mut h = hands();
+            inputs.iter().for_each(|i| assert!(matches!(send(&mut h, *i, at(T)), Do::Send(_)), "{what}"));
+            then(&mut h);
+            let mut clear = |t| {
+                let e = h.clear(&at(t), |_| false);
+                h.cleared(true, false);
+                e
+            };
+            if then as usize == there as usize {
+                assert_eq!(clear(T + THEIRS - 1), [], "{what}: not under their hands");
+            }
+            assert_eq!(clear(T + THEIRS), keys, "{what}");
+            // Until it has gone. Never the round, whose Tabs lead to Yes.
+            assert_eq!(clear(T + THEIRS), if again { keys } else { vec![] }, "{what}");
+        }
+        // What an earlier helper left: nobody knows where the focus is. Also there not under anybody's hands.
+        let mut h = hands();
+        h.left_over(T);
+        assert_eq!((h.clear(&at(T + THEIRS - 1), |_| false), h.more_to_clear()), (vec![], true));
+        assert_eq!(h.clear(&at(T + THEIRS), |_| false), no);
+        // What nobody watched. From before the prompt it can't be in there, and from its first moments it isn't worth a no.
+        for (last, keys, waits) in [(T - 1, vec![], false), (T + COMES_UP, field.clone(), false), (T + COMES_UP + 1, field.clone(), true)] {
+            let mut h = hands();
+            h.nobody_watched(last);
+            let n = |t| Now { began: T, ..at(t) };
+            assert_eq!(h.clear(&n(last + NEXT_KEY), |_| false), if waits { vec![] } else { keys.clone() }, "{last}");
+            if waits {
+                assert_eq!(h.clear(&n(last + THEIRS), |_| false), keys, "{last}");
+            }
+        }
+    }
+
+    /// Windows shows the next prompt as soon as the first one is answered.
+    #[test]
+    fn the_next_prompt_gets_nothing_of_the_one_before() {
+        let first = Now { lock: false, ..now(T) };
+        let next = Now { prompt: Some(8), program: Some((71, 1)), ..first };
+        let yes = Input::KeyPress { usage: 0x1C, modifiers: MOD_ALT };
+        // On its way as the first one goes: by the number of the first, which the service still has, or has not any more.
+        for open in [7, 8] {
+            let mut h = hands();
+            h.open(open);
+            assert_eq!(h.input(7, T, yes, &next, 0, |_| false), Do::Drop, "{open}");
+            h.open(8);
+            for i in [yes, ENTER_KEY, A] {
+                assert_eq!(h.input(8, T, i, &next, 0, |_| false), Do::Nothing, "nothing behind it either");
+            }
+        }
+        // A key that is still held from the first one doesn't make a "y" the answer to the next.
+        let mut h = hands();
+        send(&mut h, yes, first);
+        h.open(8);
+        let Do::Send(e) = h.input(8, T, Input::KeyPress { usage: 0x1C, modifiers: 0 }, &next, 0, |u| u == 0xE2) else { panic!() };
+        assert_eq!(e, [vec![Event::Key(hid_to_key(0xE2).unwrap(), false)], press(0x1C)].concat());
+        // Letters in the first one, and the focus anywhere: the no for it doesn't go to the next.
+        let mut h = hands();
+        for i in [A, Input::KeyPress { usage: TAB, modifiers: 0 }] {
+            send(&mut h, i, first);
+        }
+        assert!(!h.clear(&first, |_| false).is_empty());
+        h.cleared(true, false);
+        assert_eq!((h.clear(&next, |_| false), h.more_to_clear()), (vec![], false));
+    }
+
     /// A lock screen, as far as the keys for clearing matter: the field is 0, and the eye is there only while it has text.
     struct Screen {
         /// The places without the eye, and where that is.

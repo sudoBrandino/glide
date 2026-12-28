@@ -794,6 +794,30 @@ fn the_helpers_drop_reaches_the_viewer_and_back() {
     assert_eq!(pc.out(), [Out::DropSeen(7), Out::Input { session: 7, prompt: 6, input: YES }]);
 }
 
+/// The list can change, or the policy, while somebody sits in front of the prompt.
+#[test]
+fn a_prompt_closes_when_the_permission_for_it_goes() {
+    let take: [fn(&mut Pc); 2] = [
+        |pc| {
+            pc.b.allowed_mut().0.insert((public(1), KIM.into()), Permissions { prompts: false, lock: true });
+            pc.b.recheck(pc.now);
+            pc.collect();
+        },
+        |pc| pc.screen(Screen::closed(Kind::Prompt, Why::Policy)),
+    ];
+    for take in take {
+        let (mut pc, mut v) = Pc::at_prompt(5);
+        pc.input(&mut v, 5, YES);
+        assert_eq!(pc.arrived(), [(5, YES)]);
+        take(&mut pc);
+        pc.news(&mut v);
+        pc.frame(5, true);
+        pc.input(&mut v, 5, YES);
+        assert_eq!(pc.arrived(), []);
+        assert_eq!(pc.news(&mut v), [ToViewer::InputDropped { drop: 1, why: Dropped::OtherPrompt }], "no picture");
+    }
+}
+
 #[test]
 fn ctrl_alt_del_only_on_the_lock_screen() {
     let (mut pc, mut v) = Pc::at_prompt(5);
