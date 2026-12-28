@@ -3,7 +3,7 @@
 
 use super::broker::Session;
 use super::pipe_b::Tick;
-use super::wire::{Input, MOD_ALT, MOD_CTRL};
+use super::wire::{Button, Input, MOD_ALT, MOD_CTRL, MOD_SHIFT};
 use std::collections::BTreeMap;
 
 /// The first one with a pause. Whoever knows the password mistypes it now and then, so an unlock takes the ones before
@@ -31,6 +31,7 @@ const CLICKS: u32 = 2;
 const ANSWER: Tick = 30_000;
 /// The message about a wrong password goes by itself when the clock comes back, after about 30 seconds. In ms.
 const MESSAGE: Tick = 20_000;
+const F10: u16 = 0x43;
 /// One try is forgotten in this time. In ms.
 const FORGET: Tick = LONGEST;
 
@@ -77,8 +78,21 @@ struct Entry {
     /// The last one of them. If it was a wrong password, there is a message now, and the next one can only close that.
     /// So every second one counts.
     half: Option<Tick>,
-    /// There was a click since the last unlock, so Space can press a button.
+    /// There was a click since the last unlock, or this prompt was answered in vain. So Space can press a button.
     clicked: bool,
+    /// What can have been an empty password at a prompt, in the same row: Windows counts that as a wrong one. No unlock takes any
+    /// of them off: it says nothing about the administrator's account that a prompt asks for.
+    prompt_blind: u32,
+    /// Something was sent off with a key at this prompt. One that asks only for yes or no has gone after that.
+    prompt_submitted: bool,
+    /// F10 can show the letters of a prompt's buttons. Then the next one presses its button, without Alt.
+    letters: bool,
+    /// The last prompt that got anything. The lock screen can have been in front of it since.
+    last_prompt: Option<u32>,
+    /// Something in this row went to a prompt. From then on no unlock makes the row shorter (`full`), or ends its pause.
+    prompts: bool,
+    /// All that `blind` ever had in this row, also what an unlock took off.
+    clicks: u32,
     /// For the event log: tries, and the pause in seconds. Only for the lock screen, where an unlock can still say that the
     /// last one was right.
     news: Option<(u32, u16)>,
@@ -88,7 +102,7 @@ struct Entry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pause {
     pub session: Session,
-    /// 0: clicks only.
+    /// 0: nothing was typed. Clicks on the lock screen, or answers to prompts.
     pub tries: u32,
     pub seconds: u16,
     /// The last one went to a prompt.
@@ -109,9 +123,10 @@ pub struct Guesses {
 impl Guesses {
     /// Input from a viewer that would go to the helper. `Err`: not before so many seconds.
     ///
-    /// Nobody can see here whether a prompt asks for a password or only for yes or no. So only what was typed there makes a try:
-    /// yes and no, by a click, Enter, Space or Alt with a letter, never do. And nothing says that a password was right there: a
-    /// prompt also goes when somebody says no, and by itself after a while. So each one counts, right ones too.
+    /// Nobody can see here whether a prompt asks for a password or only for yes or no, and Windows counts an empty password as a
+    /// wrong one. So yes and no bring no short pause, but there are only so many of them in a row (`Entry::full`). A second answer
+    /// by a key to the same prompt is a try: one that asks for yes or no would have gone. And nothing says that a password was
+    /// right there: a prompt also goes when somebody says no, and by itself after a while. So each one counts, right ones too.
     pub fn input(&mut self, session: Session, place: Place, input: &Input, now: Tick) -> Result<(), u16> {
         let e = self.sessions.entry(session).or_default();
         // Neither can try anything.
@@ -126,6 +141,12 @@ impl Guesses {
         if e.place != place {
             // The field before has gone, and what was typed there with it.
             (e.place, e.typed, e.message, e.moved, e.clicked, e.half) = (place, false, false, false, false, None);
+            if let Place::Prompt(pid) = place {
+                // One that comes back from behind the lock screen has the keys where they were.
+                e.clicked = e.last_prompt == Some(pid);
+                (e.prompt_submitted, e.letters) = (e.prompt_submitted && e.clicked, e.letters && e.clicked);
+                e.last_prompt = Some(pid);
+            }
         }
         let prompt = place != Place::Lock;
         // An empty field, and a click that hits nobody knows what, matter only on the lock screen. As long as nobody has looked,
@@ -133,19 +154,42 @@ impl Guesses {
         let open = prompt || e.locked == Some(false);
         let message = std::mem::take(&mut e.message) && now.saturating_sub(e.since) < MESSAGE;
         let half = e.half.is_some_and(|t| now.saturating_sub(t) < MESSAGE);
+        if opens_menu(input) {
+            // Its *Paste* writes into the field, by a click or a key that looks like any other.
+            (e.typed, e.moved) = (true, true);
+            return Ok(());
+        }
+        let click = matches!(input, Input::Click { .. });
         let sent = match *input {
             Input::KeyPress { usage: 0x28 | 0x58, .. } | Input::Click { .. } => true,
-            Input::KeyPress { usage: 0x2C, .. } => e.moved,
-            // Tab, and what can be the short way to a button.
+            Input::KeyPress { usage: 0x2C, .. } => e.moved || prompt && e.clicked && !e.typed,
+            Input::KeyPress { usage, modifiers } if prompt && (short_way(usage, modifiers) || writes(usage) && std::mem::take(&mut e.letters)) => true,
+            // What can lead to a button. Not left and right: they move in the password.
             Input::KeyPress { usage, modifiers } => {
-                e.moved |= usage == 0x2B || modifiers & (MOD_ALT | MOD_CTRL) != 0;
+                e.moved |= matches!(usage, 0x2B | 0x3A..=0x45 | 0x51 | 0x52) || modifiers & (MOD_ALT | MOD_CTRL) != 0;
+                e.letters |= usage == F10;
                 false
             }
             _ => false,
         };
-        let click = matches!(input, Input::Click { .. });
-        e.clicked |= click;
         let space = matches!(input, Input::KeyPress { usage: 0x2C, .. });
+        // At a prompt this one can be in the password or press a button, and nobody here sees which.
+        let either = prompt && space && !sent && e.clicked;
+        // After a prompt was answered in vain, the keys can go to a button too.
+        e.clicked |= click || prompt && sent;
+        if either || prompt && sent && !e.typed && (click || !e.prompt_submitted) {
+            e.typed |= either;
+            e.moved &= !sent;
+            e.prompt_submitted |= sent && !click;
+            e.next_in_row(now);
+            e.prompts = true;
+            e.prompt_blind = e.prompt_blind.saturating_add(1);
+            if e.full() {
+                (e.until, e.firm) = (now + LONGEST, true);
+                self.news.push(Pause { session, tries: 0, seconds: (LONGEST / 1000) as u16, prompt });
+            }
+            return Ok(());
+        }
         if (click && !e.typed || space && !sent && e.clicked) && !open {
             e.typed |= space;
             if message || half {
@@ -154,10 +198,10 @@ impl Guesses {
             }
             e.half = Some(now);
             e.next_in_row(now);
-            e.blind = e.blind.saturating_add(1);
+            (e.blind, e.clicks) = (e.blind.saturating_add(1), e.clicks.saturating_add(1));
             // Tries that were all followed by an unlock are somebody's whose connection drops: they don't lose their clicks.
-            if e.blind + if e.wrong { e.row } else { e.open } >= MOST_CLICKS {
-                (e.until, e.firm) = (now + LONGEST, false);
+            if e.blind + e.prompt_blind + if e.wrong { e.row } else { e.open } >= MOST_CLICKS || e.prompts && e.full() {
+                (e.until, e.firm) = (now + LONGEST, e.prompts);
                 e.news = Some((0, (LONGEST / 1000) as u16));
             }
             return Ok(());
@@ -165,25 +209,27 @@ impl Guesses {
         if !sent {
             // It may close the message, on one Windows or another.
             e.half = e.half.filter(|_| !matches!(input, Input::KeyPress { usage: 0x29, .. }));
-            e.typed |= matches!(*input, Input::KeyPress { usage, modifiers } if !matches!(usage, 0x29..=0x2B | 0x3A..=0x52) && !(prompt && short_way(usage, modifiers)));
+            e.typed |= matches!(*input, Input::KeyPress { usage, .. } if !matches!(usage, 0x29..=0x2B | 0x3A..=0x52));
             return Ok(());
         }
-        // The lock screen sends off an empty field too, and Windows counts it as a wrong password. A click can be anywhere,
-        // and at a prompt Enter is the answer to a question.
-        let empty = !message && !open && !click;
+        // The lock screen sends off an empty field too, and Windows counts it as a wrong password. A click can be anywhere. At a
+        // prompt, what comes as far as this is a try.
+        let empty = prompt || !message && !open && !click;
         if !std::mem::take(&mut e.typed) && !empty {
             return Ok(());
         }
         (e.moved, e.message, e.half) = (false, true, None);
+        e.prompt_submitted |= prompt;
         e.forget(now);
         e.tries = e.tries.saturating_add(1);
         e.since = now;
         e.next_in_row(now);
-        // Another one is only needed because the one before didn't unlock.
-        e.wrong |= e.open > 0;
+        // Another one is only needed because the one before didn't unlock. And no unlock says that one at a prompt was right.
+        e.wrong |= e.open > 0 || prompt;
+        e.prompts |= prompt;
         (e.row, e.open) = (e.row.saturating_add(1), e.open.saturating_add(1));
-        let long = e.row >= MOST || e.blind > 0 && e.row + e.blind >= MOST_CLICKS;
-        e.firm = e.row >= MOST && e.wrong;
+        let long = e.full();
+        e.firm = long && (e.prompts || e.wrong && e.row >= MOST);
         if long || e.tries >= FREE {
             let pause = if long { LONGEST } else { PAUSES.get((e.tries - FREE) as usize).copied().unwrap_or(LONGEST) };
             e.until = now + pause;
@@ -230,8 +276,12 @@ impl Guesses {
             if e.tries > off && e.forgiven.is_none_or(|t| now.saturating_sub(t) >= FORGET) {
                 (off, e.forgiven) = (FREE, Some(now));
             }
-            (e.tries, e.open, e.typed, e.moved, e.message, e.news) = (e.tries.saturating_sub(off), 0, false, false, false, None);
-            (e.blind, e.half, e.clicked) = (e.blind.saturating_sub(CLICKS), None, false);
+            (e.tries, e.open, e.message, e.news) = (e.tries.saturating_sub(off), 0, false, None);
+            (e.blind, e.half) = (e.blind.saturating_sub(CLICKS), None);
+            // The lock screen's field and buttons have gone. Those of a prompt behind it haven't.
+            if e.place == Place::Lock {
+                (e.typed, e.moved, e.clicked) = (false, false, false);
+            }
             e.until = if e.firm { e.until } else { 0 };
         }
         e.locked = locked.or(e.locked);
@@ -256,9 +306,25 @@ impl Guesses {
     }
 }
 
-/// Alt with a letter presses a button, and writes nothing. With Ctrl as well it is AltGr, which does.
+/// Alt with a letter presses a button, and writes nothing. With Ctrl as well it is AltGr, which does. The right Alt key alone is
+/// AltGr too: `hands` presses Ctrl with it, for keyboards where it would be Alt. Not with the digits of the keypad: those write a
+/// letter by its number.
 fn short_way(usage: u16, modifiers: u8) -> bool {
-    (0x04..=0x1D).contains(&usage) && modifiers & (MOD_ALT | MOD_CTRL) == MOD_ALT
+    writes(usage) && modifiers & (MOD_ALT | MOD_CTRL) == MOD_ALT
+}
+
+/// The keys that have a letter on one keyboard or another: in Russian also those beside Enter. Without Space and the keypad.
+fn writes(usage: u16) -> bool {
+    matches!(usage, 0x04..=0x27 | 0x2D..=0x38 | 0x64 | 0x87 | 0x89)
+}
+
+/// The menu of a field, by the right mouse button or Shift+F10. By itself it sends nothing off.
+fn opens_menu(input: &Input) -> bool {
+    match *input {
+        Input::Click { button, .. } => button == Button::Right,
+        Input::KeyPress { usage: F10, modifiers } => modifiers & MOD_SHIFT != 0,
+        _ => false,
+    }
 }
 
 impl Entry {
@@ -266,7 +332,15 @@ impl Entry {
     fn next_in_row(&mut self, now: Tick) {
         if self.last.replace(now).is_none_or(|t| now.saturating_sub(t) >= ROW) {
             (self.row, self.open, self.wrong, self.blind) = (0, 0, false, 0);
+            (self.prompt_blind, self.prompts, self.clicks) = (0, false, 0);
         }
+    }
+
+    /// Windows can have counted so many wrong passwords in this row that the pause is the longest one. Once a prompt had any of
+    /// them, there are never more than `MOST`, or one more than the lock screen alone had before.
+    fn full(&self) -> bool {
+        let n = self.row + self.prompt_blind;
+        n >= MOST || self.prompts && n + self.clicks >= MOST || self.blind > 0 && n + self.blind >= MOST_CLICKS
     }
 
     fn forget(&mut self, now: Tick) {
@@ -277,7 +351,6 @@ impl Entry {
 
 #[cfg(test)]
 mod tests {
-    use super::super::wire::Button;
     use super::*;
 
     const T: Tick = 1_000_000;
@@ -461,7 +534,7 @@ mod tests {
         /// `hits`: a click is on the arrow, or on the button that closes the message.
         fn gets(&mut self, i: &Input, hits: bool) {
             let presses = match *i {
-                Input::Click { .. } => hits,
+                Input::Click { button, .. } => hits && button == Button::Left,
                 Input::KeyPress { usage: 0x28, .. } => true,
                 Input::KeyPress { usage: 0x2C, .. } => self.arrow || self.message,
                 Input::KeyPress { usage: 0x2B, .. } => { self.arrow = !self.arrow; false }
@@ -705,8 +778,15 @@ mod tests {
 
     const YES: Input = Input::KeyPress { usage: 0x1C, modifiers: MOD_ALT };
 
+    const RIGHT: Input = Input::Click { x: 1, y: 1, button: Button::Right };
+    const MENU: Input = Input::KeyPress { usage: F10, modifiers: MOD_SHIFT };
+    const TAB: Input = key(0x2B);
+
+    /// What Windows shows in the log for a pause that no password brought.
+    const ANSWERS: Pause = Pause { session: 1, tries: 0, seconds: 900, prompt: true };
+
     #[test]
-    fn yes_and_no_at_a_prompt_are_never_tries() {
+    fn a_few_answers_at_prompts_are_no_tries_and_cost_nothing() {
         // In front of a new session, and also if Windows doesn't say that it is open, or says so too late.
         for seen in [None, Some(None), Some(Some(true)), Some(Some(false))] {
             let mut g = Guesses::default();
@@ -718,14 +798,258 @@ mod tests {
                     1 => &[ENTER],
                     2 => &[YES],
                     3 => &[key(0x50), ENTER],
-                    4 => &[key(0x2B), SPACE],
+                    4 => &[TAB, SPACE],
                     // The details first, and then no.
-                    _ => &[CLICK, CLICK, SPACE],
+                    _ => &[CLICK, CLICK, key(0x29)],
                 };
-                answer.iter().for_each(|i| assert_eq!(g.input(1, Place::Prompt(pid), i, T), Ok(()), "{seen:?} {pid}"));
+                // Six of them together, seven answers, and then nothing for ten minutes.
+                let now = T + Tick::from(pid / 6) * ROW;
+                answer.iter().for_each(|i| assert_eq!(g.input(1, Place::Prompt(pid), i, now), Ok(()), "{seen:?} {pid}"));
+                let e = &g.sessions[&1];
+                assert_eq!((e.tries, e.row, e.blind, e.until), (0, 0, 0, 0), "{seen:?} {pid}");
             }
-            assert_eq!((g.sessions[&1].tries, g.sessions[&1].blind, g.take_news()), (0, 0, vec![]), "{seen:?}");
+            assert_eq!(g.take_news(), [], "{seen:?}");
         }
+        // Escape answers no, and sends nothing off.
+        let mut g = Guesses::default();
+        (0..100).for_each(|pid| assert_eq!(g.input(1, Place::Prompt(pid % 3), &key(0x29), T), Ok(())));
+        assert_eq!(g.sessions[&1].prompt_blind, 0);
+    }
+
+    /// Windows Server 2025 counts an empty password at a prompt as a wrong one, without a message in between.
+    #[test]
+    fn empty_answers_never_lock_the_administrator_out() {
+        let other = Input::KeyPress { usage: 0x33, modifiers: MOD_ALT };
+        for (what, answer) in [("Enter", ENTER), ("Alt+Y", YES), ("a key beside Enter with Alt", other), ("a click", CLICK)] {
+            // The same prompt, which stays open: from the second key on they are tries, with the short pauses.
+            let (mut g, mut now) = (Guesses::default(), T);
+            let mut sent = 0;
+            while g.input(1, Place::Prompt(7), &answer, now).is_ok() {
+                sent += 1;
+                let left = g.sessions[&1].until.saturating_sub(now);
+                now += if left < LONGEST { left } else { 0 };
+            }
+            let click = answer == CLICK;
+            assert_eq!((sent, g.sessions[&1].tries), if click { (8, 0) } else { (7, 6) }, "{what}");
+            assert!(sent < WINDOWS.0 && now - T < ROW);
+            let news = g.take_news();
+            assert_eq!(news.last(), Some(&if click { ANSWERS } else { Pause { tries: 6, ..ANSWERS } }), "{what}");
+            // A new one each time, and an unlock with a PIN after each: that says nothing about the administrator's account.
+            for unlocks in [false, true] {
+                let mut g = Guesses::default();
+                for round in 0..3 {
+                    let now = T + round * LONGEST;
+                    for pid in 1..=10 {
+                        let place = Place::Prompt(pid);
+                        assert_eq!(g.input(1, place, &answer, now), if pid <= MOST { Ok(()) } else { Err(900) }, "{what} {pid}");
+                        if unlocks {
+                            g.look(1, Some(true), now);
+                            g.look(1, Some(false), now);
+                        }
+                    }
+                    assert_eq!(g.take_news(), [ANSWERS], "{what}");
+                    assert_eq!(g.input(1, Place::Lock, &key(4), now + LONGEST - 1), Err(1), "the lock screen waits as well");
+                }
+                assert_eq!(g.input(1, Place::Prompt(11), &answer, T + 3 * LONGEST), Ok(()));
+            }
+            // Seven are free again ten minutes after the last one.
+            let mut g = Guesses::default();
+            for n in 0..70 {
+                assert_eq!(g.input(1, Place::Prompt(n), &answer, T + Tick::from(n / 7) * ROW), Ok(()), "{what} {n}");
+            }
+            assert_eq!(g.take_news(), [], "{what}");
+        }
+    }
+
+    /// The keys can still be on the button that sent the last one off, or that was clicked. Also after the lock screen was in
+    /// front of the prompt.
+    #[test]
+    fn space_on_a_button_of_a_prompt_counts_each_time() {
+        for first in [vec![CLICK], vec![ENTER], vec![TAB, SPACE], vec![TAB, ENTER], vec![YES], vec![key(4), CLICK], vec![key(4), key(F10)]] {
+            for between in [vec![], vec![key(4)]] {
+                for locks in [false, true] {
+                    let mut g = Guesses::default();
+                    let mut now = T;
+                    first.iter().for_each(|i| g.input(1, Place::Prompt(1), i, now).unwrap());
+                    let mut n = 0;
+                    while g.sessions[&1].until < now + LONGEST {
+                        now = now.max(g.sessions[&1].until);
+                        if locks {
+                            g.look(1, Some(true), now);
+                            g.input(1, Place::Lock, &key(0x1E), now).unwrap();
+                            g.look(1, Some(false), now);
+                        }
+                        between.iter().for_each(|i| g.input(1, Place::Prompt(1), i, now).unwrap());
+                        g.input(1, Place::Prompt(1), &SPACE, now).unwrap();
+                        n += 1;
+                        assert!(n <= MOST, "{first:?} {between:?} {locks}");
+                    }
+                }
+            }
+        }
+        // A password with spaces, after a click into the field: one try.
+        let mut g = Guesses::default();
+        [CLICK, key(4), SPACE, key(4), SPACE, key(4), ENTER].iter().for_each(|i| assert_eq!(g.input(1, Place::Prompt(1), i, T), Ok(())));
+        assert_eq!((g.sessions[&1].tries, g.sessions[&1].until), (1, 0));
+    }
+
+    #[test]
+    fn what_sends_off_a_password_at_a_prompt() {
+        let ctrl_v = Input::KeyPress { usage: 0x19, modifiers: MOD_CTRL };
+        for (what, inputs, tries) in [
+            ("Alt with a letter", vec![key(4), YES], 1),
+            ("the same without a password", vec![YES], 0),
+            ("a key beside Enter with Alt", vec![key(4), Input::KeyPress { usage: 0x33, modifiers: MOD_ALT }], 1),
+            ("Space after Tab", vec![key(4), TAB, SPACE], 1),
+            ("after up", vec![key(4), key(0x52), SPACE], 1),
+            ("after down", vec![key(4), key(0x51), SPACE], 1),
+            ("after F6", vec![key(4), key(0x3F), SPACE], 1),
+            ("Space in the password, after left and right", vec![key(4), key(0x50), key(0x4F), SPACE], 0),
+            ("the menu, and a click on Yes", vec![RIGHT, CLICK], 1),
+            ("the menu by its keys", vec![MENU, key(0x51), ENTER], 1),
+            ("the menu, and Space on Paste", vec![RIGHT, SPACE], 1),
+            ("only the menu", vec![RIGHT, RIGHT, MENU], 0),
+            ("Ctrl+V", vec![ctrl_v, ENTER], 1),
+            ("F10, and the letter of the button", vec![key(4), key(F10), key(0x1C)], 1),
+            // One that asks only for yes or no has gone after the first.
+            ("Enter twice", vec![ENTER, ENTER], 1),
+            ("Enter behind a password", vec![key(4), ENTER, ENTER], 2),
+        ] {
+            let mut g = Guesses::default();
+            inputs.iter().for_each(|i| assert_eq!(g.input(1, Place::Prompt(1), i, T), Ok(()), "{what}"));
+            assert_eq!(g.sessions[&1].tries, tries, "{what}");
+        }
+        // Again and again, each of them pauses like Enter.
+        for sends in [vec![YES], vec![key(0x51), SPACE], vec![key(0x52), SPACE], vec![key(0x3F), SPACE], vec![RIGHT, CLICK, CLICK], vec![MENU, key(0x51), ENTER, ENTER]] {
+            let (mut g, mut now, mut n) = (Guesses::default(), T, 0);
+            while g.sessions.get(&1).is_none_or(|e| e.until < now + LONGEST) {
+                for i in [key(4)].iter().chain(&sends) {
+                    now = now.max(g.sessions.get(&1).map_or(0, |e| e.until));
+                    g.input(1, Place::Prompt(1), i, now).unwrap();
+                }
+                n += 1;
+                assert!(n <= 6, "{sends:?}");
+            }
+        }
+    }
+
+    /// Their own PIN unlocks the PC, without a try. That says nothing about the password of an administrator.
+    #[test]
+    fn a_pin_in_between_doesnt_help_with_the_password_of_an_administrator() {
+        let mut g = Guesses::default();
+        let pin = |g: &mut Guesses, now| {
+            g.look(1, Some(true), now);
+            g.look(1, Some(false), now);
+        };
+        for n in 1..=MOST {
+            let place = Place::Prompt(n);
+            [key(4), ENTER].iter().for_each(|i| assert_eq!(g.input(1, place, i, T), Ok(()), "{n}"));
+            pin(&mut g, T);
+        }
+        assert_eq!(g.input(1, Place::Prompt(9), &key(4), T), Err(900));
+        pin(&mut g, T + 1000);
+        assert_eq!(g.input(1, Place::Prompt(9), &ENTER, T + 1000), Err(899));
+        assert_eq!(g.input(1, Place::Lock, &ENTER, T + 1000), Err(899));
+        assert_eq!(g.input(1, Place::Prompt(9), &ENTER, T + LONGEST), Ok(()));
+    }
+
+    /// Whatever a Mac sends to prompts and to the lock screen: Windows never counts ten for the administrator. Each prompt asks for
+    /// that password, the lock screen shows that account too, and in between the PC is unlocked with the PIN of another one. After
+    /// an answer in vain the keys can be anywhere.
+    #[test]
+    fn no_way_through_prompts_and_the_lock_screen_locks_the_account() {
+        let mut x = 98765u32;
+        let mut any = |n: u32| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x % n };
+        let (mut paused, mut most, mut mixed) = (0, 0, 0);
+        for round in 0..20_000 {
+            let mut g = Guesses::default();
+            g.input(1, Place::Lock, &Input::Pointer { x: 1, y: 1 }, T).unwrap();
+            g.look(1, Some(false), T);
+            let all = [ENTER, CLICK, SPACE, YES, TAB, key(4), key(0x29), RIGHT, MENU, key(0x51), key(F10), key(0x3F)];
+            let some: Vec<&Input> = all.iter().filter(|_| any(2) == 0).collect();
+            if some.is_empty() {
+                continue;
+            }
+            // One prompt that stays, or many. Some rounds never lock the PC, and in some somebody at the PC unlocks it too.
+            let (many, locks, here) = (any(2) == 0, any(3) > 0, any(2) == 0);
+            let hits = [1, 1, 3][any(3) as usize];
+            let (mut now, mut last, mut count) = (T, T, 0);
+            // What the lock screen alone had in this row, and whether a prompt has had one.
+            let (mut alone, mut asked) = (0, false);
+            let (mut pid, mut button, mut letters) = (1, false, false);
+            let mut lock = None::<LockScreen>;
+            for _ in 0..150 {
+                if locks && any(12) == 0 {
+                    match lock.take() {
+                        None => {
+                            lock = Some(LockScreen::default());
+                            g.look(1, Some(true), now);
+                        }
+                        // The PIN has to get through as well, unless somebody at the PC types it.
+                        Some(w) if g.input(1, Place::Lock, &key(0x1E), now).is_err() && !(here && asked) => lock = Some(w),
+                        Some(_) => g.look(1, Some(false), now),
+                    }
+                }
+                if many && any(3) == 0 {
+                    (pid, button, letters) = (pid + 1, false, false);
+                }
+                let i = some[any(some.len() as u32) as usize];
+                let place = if lock.is_some() { Place::Lock } else { Place::Prompt(pid) };
+                if g.input(1, place, i, now).is_err() {
+                    paused += 1;
+                    // Sometimes it waits, and sometimes it tries something else first.
+                    now = if any(3) == 0 { g.sessions[&1].until } else { now + 1000 };
+                    continue;
+                }
+                let hit = any(hits) == 0;
+                let wrong = match &mut lock {
+                    Some(w) => {
+                        let before = w.wrong;
+                        w.gets(i, hit);
+                        w.wrong > before
+                    }
+                    None => {
+                        let presses = match *i {
+                            Input::Click { button, .. } => button == Button::Left && hit,
+                            Input::KeyPress { usage: 0x28, .. } => true,
+                            Input::KeyPress { usage: 0x2C, .. } => button,
+                            Input::KeyPress { modifiers, .. } if modifiers & MOD_ALT != 0 => true,
+                            // Behind F10 a letter is enough.
+                            Input::KeyPress { usage: 4, .. } => letters,
+                            _ => false,
+                        };
+                        letters = *i == key(F10) || letters && !presses && *i != key(4);
+                        button = match *i {
+                            _ if presses => any(3) > 0,
+                            Input::Click { .. } | Input::KeyPress { usage: 0x2B | 0x51 | 0x3F, .. } => any(2) == 0,
+                            _ => button,
+                        };
+                        presses
+                    }
+                };
+                if wrong {
+                    if now - last >= WINDOWS.1 {
+                        (count, alone, asked) = (0, 0, false);
+                    }
+                    (last, count) = (now, count + 1);
+                    asked |= lock.is_none();
+                    if !asked {
+                        alone = count;
+                    } else {
+                        mixed += u32::from(alone > 0);
+                        most = most.max(count);
+                        assert!(count <= MOST.max(alone + 1), "round {round}: {count} after {alone}, {some:?}");
+                        assert!(count < WINDOWS.0 || alone + 1 >= WINDOWS.0, "round {round}: {some:?}");
+                    }
+                }
+                now += [0, 50, 3000, 25_000][any(4) as usize];
+                if let Some(w) = lock.as_mut().filter(|w| w.message && now - last >= 30_000) {
+                    // The clock has come back, and Windows makes the field anew.
+                    (w.message, w.arrow) = (false, false);
+                }
+            }
+        }
+        assert!(paused > 1000 && mixed > 1000 && most >= MOST, "{paused} {mixed} {most}");
     }
 
     #[test]

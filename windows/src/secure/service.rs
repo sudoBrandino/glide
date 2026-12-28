@@ -833,7 +833,9 @@ impl Service {
             });
         }
         for Pause { session, tries, seconds, prompt } in self.guesses.take_news() {
-            self.log.push(if tries == 0 {
+            self.log.push(if tries == 0 && prompt {
+                format!("A computer has answered administrator prompts in session {session} many times through Glide without typing a password. Windows can count each of them as a wrong one. It has to wait for {seconds} seconds now. The PC's own keyboard and mouse don't.")
+            } else if tries == 0 {
                 format!("A computer has clicked on the lock screen of session {session} many times through Glide without unlocking it. It has to wait for {seconds} seconds now. The PC's own keyboard and mouse don't.")
             } else if prompt {
                 format!("A computer has sent {tries} passwords to session {session} through Glide, the last one to an administrator prompt. Glide can't see whether they were right. It has to wait for {seconds} seconds now. The PC's own keyboard doesn't.")
@@ -2490,14 +2492,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn yes_and_no_never_make_a_viewer_wait_but_passwords_do() {
+    fn a_few_answers_make_no_viewer_wait_but_passwords_do() {
         let (mut s, t) = at_the_prompt();
         let alt = |usage| Input::KeyPress { usage, modifiers: super::super::wire::MOD_ALT };
-        for i in [ENTER, CLICK, alt(0x1C), alt(0x11), Input::KeyPress { usage: 0x29, modifiers: 0 }].repeat(20) {
-            assert_eq!(give(&mut s, 9, i, t), [], "{i:?}");
-        }
         let waits = |s: &mut Service| s.take_log().into_iter().filter(|l| l.contains("has to wait")).collect::<Vec<_>>();
+        // Seven prompts one after the other, and Escape as often as anybody likes.
+        for (pid, i) in (6..).zip([ENTER, CLICK, alt(0x1C), alt(0x11), ENTER, CLICK, ENTER]) {
+            let number = 3 + u64::from(pid);
+            front(&mut s, View::Open { program: Program::Prompt, pid, prompt: number }, &prompt(pid), t);
+            for i in [Input::KeyPress { usage: 0x29, modifiers: 0 }, i] {
+                assert_eq!(give(&mut s, number, i, t), [], "{pid} {i:?}");
+            }
+        }
         assert_eq!(waits(&mut s), [""; 0]);
+        // Any of them can have been an empty password, and Windows counts those. So the next one brings the long pause.
+        front(&mut s, View::Open { program: Program::Prompt, pid: 13, prompt: 16 }, &prompt(13), t);
+        assert_eq!(give(&mut s, 16, CLICK, t), []);
+        assert_eq!(waits(&mut s), ["A computer has answered administrator prompts in session 1 many times through Glide without typing a password. Windows can count each of them as a wrong one. It has to wait for 900 seconds now. The PC's own keyboard and mouse don't."]);
+        assert_eq!(give(&mut s, 16, ENTER, t), [FromService::Dropped { session: 1, watch: 6, wait: 900 }]);
+        let (mut s, t) = at_the_prompt();
         // Three passwords at three prompts. It is in the log at once: no unlock can say that the last one was right.
         for (n, end) in [(0, ENTER), (1, CLICK), (2, ENTER)] {
             let (pid, number) = (6 + n, 9 + u64::from(n));
