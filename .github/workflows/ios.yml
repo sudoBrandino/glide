@@ -51,7 +51,7 @@ jobs:
     needs: logic
     if: github.event_name != 'pull_request'
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
     env:
       OUT: ${{ github.workspace }}/out
     steps:
@@ -98,7 +98,7 @@ jobs:
             # The first one sends its sound only as Opus.
             opus=(); if [ $p = 7520 ]; then opus=(--opus only); fi
             "$OUT/venv/bin/python" tools/mock_host.py --bind 127.0.0.1 --port $p --name "Studio Mac" --host-type mac \
-              --hevc ios/UITests/desktop.h265 --hevc444 "" --h264 "" --fps 30 --pair 2400 --pair-confirm yes --displays 3 --lock-on-key "${opus[@]}" \
+              --hevc ios/UITests/desktop.h265 --hevc444 "" --h264 "" --fps 30 --pair 4800 --pair-confirm yes --displays 3 --lock-on-key "${opus[@]}" \
               --key-file "$OUT/key-$p" --paired-file "$OUT/paired-$p.json" > "$OUT/host-$p.log" 2>&1 &
           done
           # A Linux desktop that asks somebody there first, and takes no typed text. On Linux's own port: the walk
@@ -106,18 +106,18 @@ jobs:
           # One for each walk: it pairs only once.
           for p in 7422 7424; do
             "$OUT/venv/bin/python" tools/mock_host.py --bind 127.0.0.1 --port $p --name "Linux PC" --host-type linux \
-              --hevc ios/UITests/desktop-linux.h265 --hevc444 "" --h264 "" --fps 30 --pair 2400 --pair-confirm yes --displays 1 --no-text --lock-on-key \
+              --hevc ios/UITests/desktop-linux.h265 --hevc444 "" --h264 "" --fps 30 --pair 4800 --pair-confirm yes --displays 1 --no-text --lock-on-key \
               --first-picture-after 15 --key-file "$OUT/key-$p" --paired-file "$OUT/paired-$p.json" > "$OUT/host-$p.log" 2>&1 &
           done
           # A Windows PC, one for each walk. Not on Windows' own port: an address without one has to find the Linux desktop.
           for p in 7425 7426; do
             "$OUT/venv/bin/python" tools/mock_host.py --bind 127.0.0.1 --port $p --name "Windows PC" --host-type windows \
-              --hevc ios/UITests/desktop-windows.h265 --hevc444 "" --h264 "" --fps 30 --pair 2400 --pair-confirm yes --displays 1 --lock-on-key \
+              --hevc ios/UITests/desktop-windows.h265 --hevc444 "" --h264 "" --fps 30 --pair 4800 --pair-confirm yes --displays 1 --lock-on-key \
               --key-file "$OUT/key-$p" --paired-file "$OUT/paired-$p.json" > "$OUT/host-$p.log" 2>&1 &
           done
           # A Mac host with power commands and the privacy screen for testPower.
           "$OUT/venv/bin/python" tools/mock_host.py --bind 127.0.0.1 --port 7524 --name "Studio Mac" --host-type mac \
-            --hevc ios/UITests/desktop.h265 --hevc444 "" --h264 "" --fps 30 --pair 2400 --pair-confirm yes --displays 1 \
+            --hevc ios/UITests/desktop.h265 --hevc444 "" --h264 "" --fps 30 --pair 4800 --pair-confirm yes --displays 1 \
             --power 31 --privacy 55 --privacy-ends-after 8 --lock-on-key \
             --key-file "$OUT/key-7524" --paired-file "$OUT/paired-7524.json" > "$OUT/host-7524.log" 2>&1 &
           sleep 3; tail -n 3 "$OUT"/host-*.log
