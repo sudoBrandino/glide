@@ -421,6 +421,10 @@ somebody you know runs. [How to set one up](../meet/README.md). No port needs to
    Linux.
 2. Connect your computers once at home. Those you've paired get the link by themselves, and say so.
 
+**On an iPhone or iPad** there is nothing to set up if the computer already has a server: connect to it once at home, and Glide knows it from then on. The details of
+that computer show it as *Meeting point*. You can also paste the link in the app under **Settings → From anywhere**; a paired
+computer without a server then takes it over at the next connection. **Connect from anywhere** in the same place turns all of it off and keeps the link.
+
 From then on you connect as always. At home Glide takes the way through your own network, elsewhere the one over the internet, directly between the two
 computers where the routers allow it and otherwise through the server. The server can't see or change a session
 ([what it does learn](PRIVACY.md#meeting-point-only-if-you-set-one)). The window with the other

@@ -10,7 +10,7 @@ only: an iPhone or iPad can't be controlled.
 - One protocol implementation: the app uses `GlideCore`, the same code as the Mac app.
 - Most of the code is tested on Linux. A simulator run checks the rest.
 
-Not there yet: files that are copied on one side and pasted on the other, several displays at once, a meeting point, Glide
+Not there yet: files that are copied on one side and pasted on the other, several displays at once, Glide
 Cloud, waking a computer, touch as such on the other computer (it arrives as a mouse), and the microphone. The app
 announces none of it but touch, which comes with the pen, so a host sends nothing about the rest.
 
@@ -59,6 +59,26 @@ The Mac's `ViewerSession` holds connection, window and menus in one class. The a
   another app costs nothing. Then it is closed and all keys are released. Coming back connects again at once,
   with the last picture in grey until the new one is there. The app switcher shows a cover instead of
   the other computer's screen, in the list as in a session.
+
+## From anywhere
+
+The rules, the calls and the tunnel are those of the Mac viewer: [AWAY.md](AWAY.md) and `GlideCore/Away`, without the host's part. `SessionLink`
+puts them around its own connection.
+
+- There is no public server. Without a link, own or learned, nothing is contacted.
+- **Where the link comes from:** a paired computer names its server when a session starts (PROTOCOL.md §3.9), and that is kept with its key, for
+  this computer only. Or the user pastes one under **Settings → From anywhere**. Then it is also offered to a paired computer that has none.
+- **The switch** covers both and keeps the link. The Mac has only *Turn off*, which removes it: on a phone a link is hard to type again. Once saved, only the
+  server's name is shown, because the link has the server's key in it. The details of a computer show the server that it named, as *Meeting point*.
+- **The address comes first.** The server hears of a connection only when nothing has answered for 0.7 seconds or the address has failed.
+  Whichever comes first wins and ends the other. Only a paired computer is called, and nothing is paired this way.
+- After a call that failed, Glide waits 3 seconds, later up to 30, before it calls again, and tries the address in between. A tap on *Try now*, another
+  network and coming back to the app call at once: on a phone these are the moments when something has changed.
+- If both fail, the page says what helps more: usually why the call failed. If the computer never named the server and isn't there, the
+  address's error.
+- **During such a session** everything is as usual, with Opus for the sound. The numbers say whether it goes directly or through the server. When the device comes into the
+  computer's network, the session moves to the direct way. The tunnel's end is never remembered as an address.
+- Leaving, the end of the 20 seconds in the background, the switch, and another or no server end the call and the tunnel at once.
 
 ## The list
 
@@ -255,8 +275,9 @@ permission, the icon from `brand/`, draft texts in `ios/AppStore.md`. Xcode Clou
 ## Tests
 
 1. `swift test` in `ios/Kit` on Linux: gestures, zoom, keys, paste, and the connection against the
-   mock host: pairing, refusal, a changed key, reconnecting, background, pen, game controllers, pictures on the clipboard, files and folders.
+   mock host: pairing, refusal, a changed key, reconnecting, background, pen, game controllers, pictures on the clipboard, files and folders,
+   and from anywhere, with a meeting point inside the test.
 2. `.github/workflows/ios.yml`: first the Linux tests, then on one Mac the app in the simulator against the
    mock host, with screenshots as artifacts. Only for changes to the app, or by hand.
-3. Not covered by either: how it feels, the system's pickers and share sheet, real decoders and networks, Pencil, game controllers, pointer capture and external displays. That needs a real
+3. Not covered by either: how it feels, the system's pickers and share sheet, real decoders and networks (also routers between two homes), Pencil, game controllers, pointer capture and external displays. That needs a real
    iPhone and iPad.

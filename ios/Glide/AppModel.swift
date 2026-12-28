@@ -70,6 +70,8 @@ final class AppModel: ObservableObject {
 
     func key(_ c: SavedConnection) -> Data? { c.target.flatMap(config.pinnedKey) }
     func isPaired(_ c: SavedConnection) -> Bool { key(c) != nil }
+    /// The server through which the computer said it can be reached. Only its name: the link has a key in it.
+    func meetingPoint(_ c: SavedConnection) -> String? { c.target.flatMap { config.pinnedHosts[$0.pinKey]?.away }.flatMap { AwayLink($0)?.name } }
     func picture(_ c: SavedConnection) -> UIImage? { key(c).flatMap { pictures[$0] } }
     var showsPictures: Bool { !pictures.isEmpty }
 
@@ -92,7 +94,7 @@ final class AppModel: ObservableObject {
     func tried(_ id: String, _ s: LinkState) {
         let isSilent: Bool
         switch s.trouble {
-        case .silent, .refused, .mute: isSilent = true
+        case .silent, .refused, .mute, .away: isSilent = true
         case nil where s.phase == .streaming: isSilent = false
         default: return
         }

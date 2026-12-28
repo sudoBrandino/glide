@@ -5,7 +5,8 @@ import PackageDescription
 // needs: the same files, through the symbolic link Core/GlideCore. On Linux, for `swift test` only,
 // stand-ins replace the Apple modules that part imports (Linux/).
 let coreFiles = [
-    "AnnexB", "Bytes", "Channel", "Cloud/CloudText", "Cloud/CloudTypes", "Cloud/JSONValue", "ClipboardFormatted", "ClipboardLogic", "ClipboardPNG", "ClipboardTyping", "ConfigFile", "Crypto", "DialPolicy", "DirectWay", "DisplayModePolicy", "Displays", "DropFolder",
+    "AnnexB", "Away/AwayAddress", "Away/AwayCall", "Away/AwayCarrier", "Away/AwayFlow", "Away/AwayKeys", "Away/AwayLine", "Away/AwayLink", "Away/AwayLocal",
+    "Away/AwayRanges", "Away/AwaySettings", "Away/AwaySockets", "Away/AwayStun", "Away/AwayTunnel", "Away/AwayWire", "Bytes", "Channel", "Cloud/CloudText", "Cloud/CloudTypes", "Cloud/CloudWebSocket", "Cloud/JSONValue", "ClipboardFormatted", "ClipboardLogic", "ClipboardPNG", "ClipboardTyping", "ConfigFile", "Crypto", "DialPolicy", "DirectWay", "DisplayModePolicy", "Displays", "DropFolder",
     "FileBacklog", "FileBrowser", "FileClipHost", "FileKept", "FileNames", "FilePaste", "FileTransfer", "FileWaits",
     "FindAgain", "HIDKeymap", "HostInputGate", "InputLogic", "JitterBuffer", "LogText", "MediaRecovery", "Messages", "Nearby", "Noise", "Pads", "Pairing", "Pins", "Power",
     "SecureInputGate", "SecureLink", "SecureOuter", "SecureScreens", "SecureScreensText", "SecureWire", "SecurityKeys", "SessionLog", "SoundMessages",

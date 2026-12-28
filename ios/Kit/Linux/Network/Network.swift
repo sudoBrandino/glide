@@ -12,7 +12,10 @@ public enum NWError: Error, CustomStringConvertible {
     }
 }
 
-public struct IPv4Address: CustomStringConvertible, Sendable { public let description: String }
+public struct IPv4Address: CustomStringConvertible, Sendable {
+    public let description: String
+    public static let loopback = IPv4Address(description: "127.0.0.1")
+}
 public struct IPv6Address: CustomStringConvertible, Sendable { public let description: String }
 
 public enum NWEndpoint: Sendable {
@@ -59,7 +62,7 @@ public final class NWParameters {
     public init(tls: Never?, tcp: NWProtocolTCP.Options) {}
 }
 
-public struct NWPath { public var remoteEndpoint: NWEndpoint? }
+public struct NWPath { public var localEndpoint: NWEndpoint?, remoteEndpoint: NWEndpoint? }
 
 public final class NWConnection: @unchecked Sendable {
     public enum State { case setup, waiting(NWError), preparing, ready, failed(NWError), cancelled }
@@ -69,7 +72,15 @@ public final class NWConnection: @unchecked Sendable {
     }
 
     public var stateUpdateHandler: ((State) -> Void)?
-    public var currentPath: NWPath? { NWPath(remoteEndpoint: .hostPort(host: host, port: port)) }
+    public var currentPath: NWPath? { NWPath(localEndpoint: local, remoteEndpoint: .hostPort(host: host, port: port)) }
+    /// nil until it is connected.
+    private var local: NWEndpoint? {
+        let fd = lock.withLock { self.fd }
+        var a = sockaddr_in(), n = socklen_t(MemoryLayout<sockaddr_in>.size)
+        guard fd >= 0, withUnsafeMutablePointer(to: &a, { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &n) } }) == 0,
+              a.sin_family == sa_family_t(AF_INET), let port = NWEndpoint.Port(rawValue: UInt16(bigEndian: a.sin_port)) else { return nil }
+        return .hostPort(host: .ipv4(IPv4Address(description: String(cString: inet_ntoa(a.sin_addr)))), port: port)
+    }
 
     private let host: NWEndpoint.Host, port: NWEndpoint.Port
     private var queue: DispatchQueue!

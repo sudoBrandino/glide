@@ -1,13 +1,14 @@
 import Dispatch
 import Foundation
 
-#if canImport(Darwin)
+// By the system, not by what can be imported: the iPhone app's tests on Linux have a stand-in for Darwin.
+#if !os(Linux)
 import Darwin
 private let datagram = SOCK_DGRAM, stream = SOCK_STREAM
 private let noSignal: Int32 = 0
 #else
 import Glibc
-private let datagram = Int32(SOCK_DGRAM.rawValue), stream = Int32(SOCK_STREAM.rawValue)
+private let datagram = Int32(Glibc.SOCK_DGRAM.rawValue), stream = Int32(Glibc.SOCK_STREAM.rawValue)
 private let noSignal = Int32(MSG_NOSIGNAL)
 #endif
 
@@ -18,7 +19,7 @@ extension AwayAddress {
     func withSockaddr<R>(_ body: (UnsafePointer<sockaddr>, socklen_t) -> R) -> R {
         if isIPv6 {
             var a = sockaddr_in6()
-            #if canImport(Darwin)
+            #if !os(Linux)
             a.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
             #endif
             a.sin6_family = sa_family_t(AF_INET6)
@@ -27,7 +28,7 @@ extension AwayAddress {
             return withUnsafePointer(to: &a) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { body($0, socklen_t(MemoryLayout<sockaddr_in6>.size)) } }
         }
         var a = sockaddr_in()
-        #if canImport(Darwin)
+        #if !os(Linux)
         a.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         #endif
         a.sin_family = sa_family_t(AF_INET)
@@ -89,7 +90,7 @@ private func option(_ fd: Int32, _ level: Int32, _ name: Int32, _ value: Int32) 
 private func prepare(_ fd: Int32) {
     _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
     _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
-    #if canImport(Darwin)
+    #if !os(Linux)
     _ = option(fd, SOL_SOCKET, SO_NOSIGPIPE, 1)
     #endif
 }

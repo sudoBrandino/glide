@@ -10,7 +10,7 @@ repository, and nothing personal belongs in this file.
 **Age rating:** no objectionable content; no web browsing by the app itself
 
 **Promotional text (170):**
-Use your Mac, Windows PC or Linux computer from your iPhone or iPad. Needs Glide on the computer, and the same network or a VPN. Encrypted, open source, no account.
+Use your Mac, Windows PC or Linux computer from your iPhone or iPad. Needs Glide on the computer, and the same network, a VPN or your own server. Encrypted, no account.
 
 **Description:**
 
@@ -18,7 +18,7 @@ Use your Mac, Windows PC or Linux computer from your iPhone or iPad. Needs Glide
 >
 > WHAT YOU NEED
 > • Glide on the computer you want to use. It is free at getglide.dev, for macOS 14 or later, 64-bit Windows 10 and 11, and as a preview for Linux.
-> • Your iPhone or iPad in the same network as that computer, or connected to it with a VPN.
+> • Your iPhone or iPad in the same network as that computer, or connected to it with a VPN. Or a small Glide server that you run yourself; there is no public one.
 >
 > MADE FOR FINGERS
 > • Tap to click, hold for a right-click, scroll, drag and pinch to zoom.

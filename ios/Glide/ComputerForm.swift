@@ -104,6 +104,11 @@ struct DetailsSheet: View {
                         Text(GlideHandshake.fingerprint(key)).font(.footnote.monospaced()).textSelection(.enabled)
                     } header: { Text("Its key") } footer: { Text("Glide on that computer shows the same one. If they ever differ, it is another computer.") }
                 }
+                if let server = app.meetingPoint(computer) {
+                    Section {
+                        LabeledContent("Meeting point", value: server).accessibilityIdentifier("meeting-point")
+                    } footer: { Text(DeviceWords.learnedServer) }
+                }
                 if let twin = app.twins[computer.id] {
                     Section {
                         Button("Combine with “\(twin)”") { app.combine(computer); dismiss() }

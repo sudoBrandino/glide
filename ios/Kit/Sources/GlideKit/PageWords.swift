@@ -17,7 +17,7 @@ extension DeviceWords {
         let card = s.overlay.card
         guard s.pairing == nil, card.isVisible else { return nil }
         if case let .hostScreen(title, detail) = card { return PageWords(title: title, detail: detail) }
-        guard let t = s.trouble else { return PageWords(title: s.name, detail: card.title.hasPrefix("Connecting") ? "Connecting…" : card.title) }
+        guard let t = s.trouble else { return PageWords(title: s.name, detail: card.title.hasPrefix("Connecting") ? card.detail.isEmpty ? "Connecting…" : "Connecting \(card.detail)…" : card.title) }
         var again = PageWords.Action.tryNow, goesOn = " Glide keeps trying."
         if s.phase == .stopped { (again, goesOn) = (.tryAgain, "") }
         switch t {
@@ -36,6 +36,11 @@ extension DeviceWords {
             return PageWords(title: "\(s.name) has another key", detail: "This may be a different computer. If you installed Glide there again, pair it again.", action: .pairAgain, hasHelp: true)
         case .otherDigits:
             return PageWords(title: "Not paired", detail: "If the digits weren’t the same, someone may be in between. Try it in your own network.", action: .tryAgain)
+        case let .away(why):
+            // What the system says about a network can end with a full stop.
+            var e = "\(why)"
+            while e.hasSuffix(".") { e.removeLast() }
+            return PageWords(title: "\(s.name) doesn’t answer", detail: "Not at its address, and not through the server: \(e)." + goesOn, action: again, hasHelp: true)
         case let .other(why): return PageWords(title: card.isBusy ? s.name : card.title, detail: why, action: again)
         }
     }
@@ -52,7 +57,7 @@ extension DeviceWords {
         }
         return [
             ("On \(s.host.theOther)", there),
-            ("On this \(device)", "Use the same network as \(s.host.theOther), or turn on your VPN."),
+            ("On this \(device)", "Use the same network as \(s.host.theOther), turn on your VPN, or use a Glide server of your own (Settings → From anywhere)."),
             ("Its address", "Glide tries \(target.typed). If the computer has another one now, change it in the list."),
         ]
     }

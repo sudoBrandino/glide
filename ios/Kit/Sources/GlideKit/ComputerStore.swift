@@ -1,11 +1,18 @@
 import Foundation
 import GlideCore
 
-/// The saved computers and the pinned host keys: `viewer.json`, the same file as in the Mac app. Any thread.
+/// The saved computers and the pinned host keys: `viewer.json`, the same file as in the Mac app. And this device's own
+/// meeting point: `away.json`. Any thread.
 public final class ComputerStore: @unchecked Sendable {
     public let url: URL
 
-    public init(directory: URL) { url = directory.appendingPathComponent("viewer.json") }
+    /// What the user set under "From anywhere" (`AwaySettings`).
+    public let awayURL: URL
+
+    public init(directory: URL) {
+        url = directory.appendingPathComponent("viewer.json")
+        awayURL = directory.appendingPathComponent(AwaySettings.file)
+    }
 
     public func load() throws -> ViewerConfig { try ConfigFile.read(ViewerConfig.self, from: url) ?? ViewerConfig() }
 
@@ -19,6 +26,28 @@ public final class ComputerStore: @unchecked Sendable {
             }
             return nil
         } catch { return error }
+    }
+
+    // MARK: From anywhere (docs/design/AWAY.md)
+
+    /// Off when the file can't be read.
+    public var away: AwaySettings { .current(awayURL) }
+
+    /// The user typed or pasted this. Returns what is wrong with it.
+    public func useServer(_ text: String) -> String? {
+        guard let link = AwayLink(text) else { return "This isn’t the link of a Glide server. It looks like https://meet.example.org/#KEY." }
+        return changeAway { try AwaySettings.set($0, link) }
+    }
+    public func removeServer() -> String? { changeAway(AwaySettings.clear) }
+    /// Off stays: then no server is asked, also not one that a paired computer named.
+    public func turnAway(on: Bool) -> String? { changeAway { try AwaySettings.turn($0, on: on) } }
+
+    private func changeAway(_ change: (URL) throws -> Void) -> String? {
+        do {
+            try ViewerPaths.ensureDirectory(awayURL.deletingLastPathComponent())
+            try change(awayURL)
+            return nil
+        } catch { return "That couldn’t be saved." }
     }
 
     /// Saves a computer. At a new address, the same computer needs no new pairing.
