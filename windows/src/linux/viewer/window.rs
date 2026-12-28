@@ -170,6 +170,8 @@ impl Dropped {
 
 /// A display of this computer.
 struct Monitor {
+    /// Registry name, so `GlobalRemove` drops the unplugged monitor instead of leaving a dead duplicate.
+    global: u32,
     proxy: wl_output::WlOutput,
     name: String,
     mode: (i32, i32),
@@ -180,8 +182,8 @@ struct Monitor {
 }
 
 impl Monitor {
-    fn new(proxy: wl_output::WlOutput) -> Monitor {
-        Monitor { proxy, name: String::new(), mode: (0, 0), refresh: 0, turned: false }
+    fn new(global: u32, proxy: wl_output::WlOutput) -> Monitor {
+        Monitor { global, proxy, name: String::new(), mode: (0, 0), refresh: 0, turned: false }
     }
 
     fn pixels(&self) -> (i32, i32) {
@@ -606,7 +608,7 @@ fn cover(surface: &wl_surface::WlSurface, black: &ShmBuffer) {
 fn bind_outputs(globals: &GlobalList, qh: &QueueHandle<State>) -> Vec<Monitor> {
     let list = globals.contents().clone_list();
     let outputs = list.iter().filter(|g| g.interface == wl_output::WlOutput::interface().name);
-    outputs.map(|g| Monitor::new(globals.registry().bind(g.name, g.version.min(4), qh, ()))).collect()
+    outputs.map(|g| Monitor::new(g.name, globals.registry().bind(g.name, g.version.min(4), qh, ()))).collect()
 }
 
 impl State {
@@ -634,7 +636,19 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
         match ev {
             // Another display was plugged in.
             wl_registry::Event::Global { name, interface, version } if interface == wl_output::WlOutput::interface().name => {
-                s.outputs.push(Monitor::new(r.bind(name, version.min(4), qh, ())));
+                s.outputs.push(Monitor::new(name, r.bind(name, version.min(4), qh, ())));
+            }
+            // A display was unplugged: drop it so re-plugging never leaves a dead duplicate behind.
+            wl_registry::Event::GlobalRemove { name } => {
+                if let Some(i) = s.outputs.iter().position(|m| m.global == name) {
+                    let removed = s.outputs.remove(i);
+                    if s.on_output.as_ref() == Some(&removed.proxy) {
+                        s.on_output = None;
+                    }
+                    if removed.proxy.version() >= 3 {
+                        removed.proxy.release();
+                    }
+                }
             }
             _ => {}
         }

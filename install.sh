@@ -1391,7 +1391,7 @@ uninstall() {
       fi
     fi
     if [[ $OPT_PURGE == 1 ]]; then
-      defaults delete "$l" WithdrawnUpdateKeys >/dev/null 2>&1 || true
+      defaults delete "$l" >/dev/null 2>&1 || true
     fi
   done
   if [[ $OPT_PURGE == 1 ]]; then

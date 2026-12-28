@@ -21,30 +21,70 @@ import VideoToolbox
 // $GLIDE_PROBE_CONFIG); the first connection pairs (the host must be in pairing mode; the code is
 // printed here and must be confirmed on both sides; GLIDE_PAIR_CONFIRM=yes answers here).
 
+let probeUsage = """
+Usage: glide-probe [host] [--port N] [--seconds N] [--mode fast|sharp|hybrid]
+                   [--view-width N] [--listen] [--animate] [--animate-for N]
+                   [--png out.png] [--forget-host]
+                   [--pattern [--pattern-cell PT] [--pattern-kind target|draw] [--pattern-hz HZ]]
+       glide-probe --pattern-only [--seconds N] [--pattern-cell PT] [--pattern-kind target|draw] [--pattern-hz HZ]
+"""
+
 var args = Array(CommandLine.arguments.dropFirst())
+func failArgs(_ message: String) -> Never {
+    FileHandle.standardError.write(Data("glide-probe: \(message)\n\(probeUsage)\n".utf8))
+    exit(2)
+}
 func take(_ f: String) -> String? {
-    guard let i = args.firstIndex(of: f), i + 1 < args.count else { return nil }
+    guard let i = args.firstIndex(of: f) else { return nil }
+    guard i + 1 < args.count else { failArgs("\(f) requires a value") }
     defer { args.removeSubrange(i...i + 1) }
     return args[i + 1]
 }
 func flag(_ f: String) -> Bool { if let i = args.firstIndex(of: f) { args.remove(at: i); return true }; return false }
 
-let port = UInt16(take("--port") ?? "7420")!
+if flag("--help") || flag("-h") {
+    print(probeUsage)
+    exit(0)
+}
+
+func parsePort(_ s: String) -> UInt16 { guard let v = UInt16(s) else { failArgs("invalid --port: \(s)") }; return v }
+func parseDouble(_ f: String, _ s: String) -> Double { guard let v = Double(s) else { failArgs("invalid \(f): \(s)") }; return v }
+func parseUInt16(_ f: String, _ s: String) -> UInt16 { guard let v = UInt16(s) else { failArgs("invalid \(f): \(s)") }; return v }
+
+let port = parsePort(take("--port") ?? "7420")
 let forgetHost = flag("--forget-host")
-let seconds = Double(take("--seconds") ?? "8")!
+let seconds = parseDouble("--seconds", take("--seconds") ?? "8")
 let modeArg = take("--mode")
-let mode: StreamMode = modeArg == "sharp" ? .sharp : modeArg == "hybrid" ? .hybrid : .fast
+let mode: StreamMode
+switch modeArg {
+case nil, "fast": mode = .fast
+case "sharp": mode = .sharp
+case "hybrid": mode = .hybrid
+case let other?: failArgs("invalid --mode: \(other)")
+}
 let pngPath = take("--png")
 let animate = flag("--animate")
-let animateFor = Double(take("--animate-for") ?? "") ?? 1e9
-let viewW = UInt16(take("--view-width") ?? "2560")!
+let animateFor = take("--animate-for").map { parseDouble("--animate-for", $0) } ?? 1e9
+let viewW = parseUInt16("--view-width", take("--view-width") ?? "2560")
 let listenMode = flag("--listen")
 let patternOnly = flag("--pattern-only")
 let showPattern = flag("--pattern") || patternOnly
-let patternCell = CGFloat(Double(take("--pattern-cell") ?? "8") ?? 8)
-let patternKind: UInt8 = take("--pattern-kind") == "draw" ? BlockCode.kindDraw : BlockCode.kindTarget
+let patternCell = CGFloat(parseDouble("--pattern-cell", take("--pattern-cell") ?? "8"))
+let patternKindArg = take("--pattern-kind")
+let patternKind: UInt8
+switch patternKindArg {
+case nil, "target": patternKind = BlockCode.kindTarget
+case "draw": patternKind = BlockCode.kindDraw
+case let other?: failArgs("invalid --pattern-kind: \(other)")
+}
 /// Update the code only this often (0 = every display frame). Low rates mimic typing: isolated frames.
-let patternHz = Double(take("--pattern-hz") ?? "0") ?? 0
+let patternHz = parseDouble("--pattern-hz", take("--pattern-hz") ?? "0")
+if let bad = args.first(where: { $0.hasPrefix("-") }) {
+    failArgs("unknown option: \(bad)")
+}
+if args.count > 1 {
+    failArgs("unexpected argument: \(args[1])")
+}
 let host = args.first ?? "127.0.0.1"
 
 // MARK: Decoder

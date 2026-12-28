@@ -2053,7 +2053,8 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
             }
             NetEvent::Msg(HostMsg::HostState { screen, access }) => {
                 let now = HostScreen::from_wire(screen, access);
-                crate::viewer_log!("the host's screen: {screen}, shown {}, input {}", now.shown, now.input);
+                let unsure = if access & protocol::HOST_ACCESS_UNSURE != 0 { ", unsure" } else { "" };
+                crate::viewer_log!("the host's screen: {screen}, shown {}, input {}{unsure}", now.shown, now.input);
                 shared.set_host_screen(Some(now), &tx);
                 platform.post(Event::HostScreen);
             }

@@ -224,7 +224,9 @@ main() {
       else
         say "could not remove all of $user's Glide settings"
       fi
-      sudo -n -H -u "$user" /usr/bin/defaults delete "${HOST_IDS[0]}" WithdrawnUpdateKeys </dev/null >/dev/null 2>&1
+      for id in "${HOST_IDS[@]}"; do
+        sudo -n -H -u "$user" /usr/bin/defaults delete "$id" </dev/null >/dev/null 2>&1 || true
+      done
     fi
   done < <(dscl . -list /Users UniqueID 2>/dev/null)
 

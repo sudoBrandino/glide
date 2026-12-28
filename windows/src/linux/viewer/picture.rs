@@ -293,6 +293,8 @@ pub struct Screen {
 
 /// The thread looks after its notes at least this often.
 const TICK: Duration = Duration::from_millis(100);
+/// While a decoded picture waits for the desktop to release a buffer, check again at display cadence.
+const PAINT_RETRY: Duration = Duration::from_millis(16);
 
 /// How long a note stays.
 const NOTE_SHOWN: Duration = Duration::from_millis(1600);
@@ -373,9 +375,10 @@ impl Painter {
     }
 
     /// Shows the decoder's last picture, which stands for the frames `ids`.
-    fn paint(&mut self, d: &Decoder, ids: &[u32], frames: &[Decoded]) -> Result<(), String> {
-        let Some(size) = d.size() else { return Ok(()) };
-        let Some(i) = self.free(size)? else { return Ok(()) };
+    /// Returns `Ok(false)` when every buffer is still in use by the desktop so the caller can retry once one frees.
+    fn paint(&mut self, d: &Decoder, ids: &[u32], frames: &[Decoded]) -> Result<bool, String> {
+        let Some(size) = d.size() else { return Ok(true) };
+        let Some(i) = self.free(size)? else { return Ok(false) };
         let (buffer, busy) = &mut self.buffers.all[i];
         self.converter.to_bgrx(d, buffer.pixels_mut())?;
         *busy = true;
@@ -393,7 +396,7 @@ impl Painter {
         let stats = &source.feed().stats;
         stats.presented.fetch_add(1, Ordering::Relaxed);
         stats.session.presented(frames, now);
-        Ok(())
+        Ok(true)
     }
 
     /// What the window is waiting for (None = nothing): a card, over a picture that isn't live.
@@ -621,6 +624,11 @@ impl Stream {
     }
 }
 
+fn loop_wait(moves_in: Option<Duration>, pending_picture: bool) -> Duration {
+    let wait = moves_in.unwrap_or(TICK).min(TICK);
+    if pending_picture { wait.min(PAINT_RETRY) } else { wait }
+}
+
 /// Runs until `Quit`. `on_change` is told when the decoder had to be changed.
 pub fn run(rx: RenderReceiver<RenderCmd>, kind: Kind, screen: Screen, on_change: impl Fn(Choice) + Send + 'static) -> Result<(), String> {
     let (source, busy) = (screen.source.clone(), screen.busy.clone());
@@ -628,20 +636,21 @@ pub fn run(rx: RenderReceiver<RenderCmd>, kind: Kind, screen: Screen, on_change:
     painter.status(source.card())?;
     let mut stream = Stream { kind, decoder: None, codec: None, need_keyframe: true, fallback: Fallback::default(), on_change: Box::new(on_change), source: source.clone() };
     let (mut batch, mut ids, mut frames) = (Vec::new(), Vec::new(), Vec::new());
+    let mut pending_picture = false;
     loop {
         // The queue lost frames: only a keyframe helps, which it asked for itself.
-        stream.need_keyframe |= rx.recv_batch(&mut batch, Some(painter.moves_in().unwrap_or(TICK).min(TICK)));
-        let (mut new_picture, start) = (false, now_us());
-        ids.clear();
-        frames.clear();
+        stream.need_keyframe |= rx.recv_batch(&mut batch, Some(loop_wait(painter.moves_in(), pending_picture)));
+        let start = now_us();
         for cmd in batch.drain(..) {
             match cmd {
                 RenderCmd::Quit => return Ok(()),
                 RenderCmd::Config { cfg, restart } => {
                     if !restart {
                         painter.screen.stage.lock().unwrap().clear();
-                        new_picture = false;
                     }
+                    pending_picture = false;
+                    ids.clear();
+                    frames.clear();
                     stream.codec = Some(cfg.codec);
                     stream.start();
                 }
@@ -657,12 +666,21 @@ pub fn run(rx: RenderReceiver<RenderCmd>, kind: Kind, screen: Screen, on_change:
                                 source.shared.latency.lock().unwrap().on_decode(frame_id, start, done);
                             }
                             source.feed().stats.decode_us_total.fetch_add(done - start, Ordering::Relaxed);
+                            if ids.len() >= 64 {
+                                ids.remove(0);
+                                frames.remove(0);
+                            }
                             ids.push(frame_id);
                             frames.push(Decoded { arrival, start, done });
-                            new_picture = true;
+                            pending_picture = true;
                         }
                         Some(false) => {}
-                        None => rx.request_keyframe(),
+                        None => {
+                            pending_picture = false;
+                            ids.clear();
+                            frames.clear();
+                            rx.request_keyframe();
+                        }
                     }
                 }
                 RenderCmd::Status(text) => painter.status(text)?,
@@ -675,10 +693,15 @@ pub fn run(rx: RenderReceiver<RenderCmd>, kind: Kind, screen: Screen, on_change:
                 RenderCmd::Resize(..) | RenderCmd::Redraw => {}
             }
         }
-        // Only the newest: the others are too late already.
-        if let Some(d) = stream.decoder.as_ref().filter(|_| new_picture) {
-            painter.paint(d, &ids, &frames)?;
-            busy.fetch_add(now_us().saturating_sub(start), Ordering::Relaxed);
+        // Only the newest: the others are too late already. If every buffer is busy, keep `pending_picture`
+        // so the picture paints as soon as the desktop releases one.
+        if let Some(d) = stream.decoder.as_ref().filter(|_| pending_picture) {
+            if painter.paint(d, &ids, &frames)? {
+                pending_picture = false;
+                ids.clear();
+                frames.clear();
+                busy.fetch_add(now_us().saturating_sub(start), Ordering::Relaxed);
+            }
         }
         painter.keep_messages()?;
         painter.listen()?;
@@ -800,5 +823,13 @@ mod tests {
         let p = Place::fit((1067, 601), 180, video);
         let (x, _) = p.position(video, 1066.0, 0.0);
         assert!((x - 1599.0 / 1600.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pending_picture_retries_at_display_cadence() {
+        assert_eq!(loop_wait(None, false), TICK);
+        assert_eq!(loop_wait(None, true), PAINT_RETRY);
+        assert_eq!(loop_wait(Some(Duration::from_millis(5)), true), Duration::from_millis(5));
+        assert_eq!(loop_wait(Some(Duration::from_millis(50)), true), PAINT_RETRY);
     }
 }
