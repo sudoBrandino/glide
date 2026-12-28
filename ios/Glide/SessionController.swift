@@ -125,12 +125,15 @@ final class SessionController: PictureController {
         if p.byComputer {
             // Nor a tap that was on its way when this came up.
             yes.isEnabled = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { yes.isEnabled = true }
         }
         model.willAsk()
         view.endEditing(true)
         question = (p, a)
-        present(a, animated: true)
+        present(a, animated: true) {
+            if p.byComputer {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { yes.isEnabled = true }
+            }
+        }
     }
 
     // MARK: Monitor
