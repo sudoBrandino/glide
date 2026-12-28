@@ -477,8 +477,8 @@ fn probes_feedback_and_delay_window() {
     // srtt = (7 * 6 + 22) / 8 = 8 ms, deadline 52 ms.
     send(&mut r, 2, &Payload::Probe { ack: true, id: 100, sent: 0 }.encode(), 45000);
     r.path(path(true, 1), 50000);
-    send(&mut r, 3, &fragments(0, 0, &frame(0, 0, 1500))[0], 51000);
-    send(&mut r, 4, &fragments(1, RESYNC, &frame(1, 1, 1))[0], 61000);
+    send(&mut r, 3, &fragments(0, INDEPENDENT, &frame(0, FRAME_FLAG_SHARP, 1500))[0], 51000);
+    send(&mut r, 4, &fragments(1, 0, &frame(1, 0, 1))[0], 61000);
     r.tick(110999);
     assert!(ids(&r).is_empty());
     r.tick(111000);
@@ -714,8 +714,8 @@ fn shuffled_fragments_repeated_repairs_and_deadlines() {
     let mut r = Receiver::new(&offer(), None, 0, 0);
     r.path(path(true, 1), 0);
     let a = fragments(0, RESYNC, &frame(90, 1, 4000));
-    let b = fragments(1, 0, &frame(100, 0, 2000));
-    let c = fragments(2, RESYNC, &frame(110, 1, 2000));
+    let b = fragments(1, INDEPENDENT, &frame(100, FRAME_FLAG_SHARP, 2000));
+    let c = fragments(2, 0, &frame(110, 0, 2000));
     for (i, p) in [&a[3], &b[1], &a[0], &c[1], &a[2], &c[0]].into_iter().enumerate() {
         send(&mut r, i as u64, p, i as u64 * 100);
     }
