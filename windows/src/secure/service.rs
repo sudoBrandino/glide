@@ -106,11 +106,12 @@ impl UntilItWorks {
         UntilItWorks { done: false, next: None }
     }
 
-    /// Whether it has worked. `once` does it, unless it has worked or was tried just now.
-    pub fn done(&mut self, now: Instant, once: impl FnOnce() -> bool) -> bool {
-        if !self.done && self.next.is_none_or(|t| now >= t) {
+    /// Whether it has worked. `once` does it, unless it has worked or was tried just now. `now` is asked again after it: a try
+    /// can take longer than the pause, and the next one mustn't follow at once.
+    pub fn done(&mut self, now: impl Fn() -> Instant, once: impl FnOnce() -> bool) -> bool {
+        if !self.done && self.next.is_none_or(|t| now() >= t) {
             self.done = once();
-            self.next = Some(now + TRY_AGAIN);
+            self.next = Some(now() + TRY_AGAIN);
         }
         self.done
     }
@@ -1816,7 +1817,7 @@ pub(crate) mod tests {
         let (start, tried) = (Instant::now(), std::cell::Cell::new(0));
         let mut u = UntilItWorks::new();
         let mut at = |s, works| {
-            u.done(start + Duration::from_secs(s), || {
+            u.done(|| start + Duration::from_secs(s), || {
                 tried.set(tried.get() + 1);
                 works
             })
@@ -1829,6 +1830,18 @@ pub(crate) mod tests {
         assert!(at(10, true), "never too late");
         assert!(at(10, false) && at(1000, false));
         assert_eq!(tried.get(), 3, "what has worked stays so");
+        // Windows takes seven seconds to say no.
+        let (mut u, clock) = (UntilItWorks::new(), std::cell::Cell::new(0));
+        let mut at = |s| {
+            clock.set(s);
+            let before = tried.get();
+            u.done(|| start + Duration::from_secs(clock.get()), || {
+                (tried.set(before + 1), clock.set(s + 7));
+                false
+            });
+            tried.get() > before
+        };
+        assert_eq!([0, 7, 11, 12].map(&mut at), [true, false, false, true], "the pause counts from the end of a try");
     }
 
     /// Fast user switching: two sessions that computers have unlocked, and only one of them could be disconnected.

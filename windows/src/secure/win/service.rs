@@ -170,15 +170,19 @@ fn prepare(folder: &Path) -> Result<List> {
 pub fn run() -> Result<()> {
     // Before anything that can take its time: a broker without its limits waits for this.
     let again = scm::start_again();
-    // Nothing is open yet, and nothing is while this one, or the next broker, has more rights than it should.
-    scm::limit().map_err(|e| format!("Whether the rights of Glide's services are limited couldn't be checked: {e}"))?;
+    let limited = scm::limit().map_err(|e| format!("Whether the rights of Glide's services are limited couldn't be checked: {e}"));
     // For the next process that is set now. This one has what Windows gave it when it started.
-    super::io::own_token().and_then(|t| rights::service().limits(SERVICE_SID, &t)).map_err(|e| format!("Windows had lost what limits its rights, for example after an update that failed: {e}. It starts again with them"))?;
+    let limited = limited.and_then(|()| {
+        let own = super::io::own_token().and_then(|t| rights::service().limits(SERVICE_SID, &t));
+        own.map_err(|e| format!("Windows had lost what limits its rights, for example after an update that failed: {e}. It starts again with them"))
+    });
     // Also if there is nothing to say yet: older lines are in it.
     super::log_is_closed();
     if let Err(e) = again {
         log(SERVICE, &format!("Windows won't start Glide's services again if they crash: {e}"));
     }
+    // Nothing is open yet, and nothing is while this one, or the next broker, has more rights than it should.
+    limited?;
     let folder = files::folder()?;
     let list = prepare(&folder)?;
     let kept = wts::kept_notes().unwrap_or_else(|e| {
@@ -576,11 +580,13 @@ fn serve_windows(_name: &Name, access: &Access, inbox: &Inbox) {
                     // Without one it hears that all the same. Not for a window that has gone: the next one waits for this thread.
                     let over = || inbox.broker.load(Ordering::SeqCst) || conn.is_gone();
                     let _ = patiently(BROKER_TRIES.0, || std::thread::sleep(BROKER_TRIES.1), || over().then_some(()).ok_or(()));
-                    inbox.push(Event::WindowOpened(conn.clone(), session, by));
-                    while let Some(m) = read(None) {
-                        inbox.push(Event::Window(m));
+                    if !conn.is_gone() {
+                        inbox.push(Event::WindowOpened(conn.clone(), session, by));
+                        while let Some(m) = read(None) {
+                            inbox.push(Event::Window(m));
+                        }
+                        inbox.push(Event::WindowGone);
                     }
-                    inbox.push(Event::WindowGone);
                 }
             }
             // It learns ours.

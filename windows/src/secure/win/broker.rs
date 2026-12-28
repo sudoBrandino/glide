@@ -196,8 +196,18 @@ pub fn run() -> Result<()> {
     // and the service again if it was lost.
     if let Err(e) = super::io::own_token().and_then(|t| rights::broker().limits(BROKER_SID, &t)) {
         // Nothing is open yet, and nothing is while it waits. If it ended any earlier, Windows might not start it again.
-        let until = Instant::now() + LIMITED;
-        while Instant::now() < until && !scm::broker_is_set().unwrap_or(false) {
+        let (until, mut said) = (Instant::now() + LIMITED, false);
+        while Instant::now() < until {
+            match scm::broker_is_set() {
+                Ok(true) => break,
+                Ok(false) => {}
+                // It can work at the next look. Once is enough.
+                Err(e) if !said => {
+                    log(BROKER, &format!("Whether its rights are limited again couldn't be checked: {e}"));
+                    said = true;
+                }
+                Err(_) => {}
+            }
             if scm::wait(Some(Instant::now() + LOOK), || false).stop {
                 return Ok(());
             }

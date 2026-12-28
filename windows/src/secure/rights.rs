@@ -34,10 +34,10 @@ const NUMBERS: [(&str, u64); 4] = [("SeAssignPrimaryTokenPrivilege", 3), ("SeInc
 /// What a running process has, by its own token.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Token {
-    /// The SIDs of its groups.
+    /// The SIDs of its groups that count for what it may do. Not those that only forbid.
     pub groups: Vec<String>,
-    /// So many SIDs restrict what it may write.
-    pub restricting: usize,
+    /// The SIDs that restrict what it may write.
+    pub restricting: Vec<String>,
     /// Windows' numbers of its privileges, turned on or not: a program can turn on what it has.
     pub privileges: Vec<u64>,
 }
@@ -45,8 +45,9 @@ pub struct Token {
 impl Rights {
     /// Whether a process with this token is limited like that. `own`: the service's own SID. What is wrong, if not.
     pub fn limits(&self, own: &str, t: &Token) -> Result<(), String> {
-        let named = if self.sid == RESTRICTED { t.restricting > 0 } else { t.groups.iter().any(|g| g == own) };
-        if !named {
+        // With another list than its own, it could write where that one may.
+        let list = if self.sid == RESTRICTED { &t.restricting } else { &t.groups };
+        if !list.iter().any(|g| g == own) {
             return Err(if self.sid == RESTRICTED { "it can write wherever its account may" } else { "it doesn't have its own name" }.into());
         }
         let may = |n: &u64| NUMBERS.iter().any(|(name, number)| number == n && self.privileges.iter().any(|p| p == name));
@@ -118,12 +119,13 @@ mod tests {
 
     #[test]
     fn a_running_service_needs_its_name_and_no_other_privilege() {
-        let good = Token { groups: vec!["S-1-5-32-544".into(), OWN.into()], restricting: 0, privileges: numbers(&service()) };
+        let good = Token { groups: vec!["S-1-5-32-544".into(), OWN.into()], restricting: vec![], privileges: numbers(&service()) };
         assert_eq!(service().limits(OWN, &good), Ok(()));
         assert_eq!(service().limits(OWN, &Token { privileges: vec![7, 23], ..good.clone() }), Ok(()), "fewer are no danger");
         for groups in [vec![], vec!["S-1-5-32-544".to_string()], vec![format!("{OWN}0")]] {
             assert!(service().limits(OWN, &Token { groups, ..good.clone() }).is_err());
         }
+        assert!(service().limits(OWN, &Token { groups: vec![], restricting: vec![OWN.into()], ..good.clone() }).is_err(), "a list that only restricts gives it no name");
         // SeDebug, SeLoadDriver, SeTakeOwnership, SeImpersonate, and one that has the number of a good one in it.
         for more in [20, 10, 9, 29, 23 | 1 << 32] {
             let mut t = good.clone();
@@ -135,12 +137,16 @@ mod tests {
 
     #[test]
     fn a_running_broker_needs_its_limits_and_no_other_privilege() {
-        let good = Token { groups: vec![], restricting: 4, privileges: vec![23] };
+        // Everyone, its sign-in, what any such process may write, and its own name.
+        let good = Token { groups: vec![], restricting: ["S-1-1-0", "S-1-5-5-0-9", "S-1-5-33", OWN].map(String::from).into(), privileges: vec![23] };
         assert_eq!(numbers(&broker()), [23]);
         assert_eq!(broker().limits(OWN, &good), Ok(()));
         assert_eq!(broker().limits(OWN, &Token { privileges: vec![], ..good.clone() }), Ok(()));
         // Its name alone limits nothing.
-        assert!(broker().limits(OWN, &Token { groups: vec![OWN.into()], restricting: 0, ..good.clone() }).is_err());
+        assert!(broker().limits(OWN, &Token { groups: vec![OWN.into()], restricting: vec![], ..good.clone() }).is_err());
+        for other in ["S-1-1-0".to_string(), format!("{OWN}0"), "S-1-5-80".into()] {
+            assert!(broker().limits(OWN, &Token { restricting: vec![other], ..good.clone() }).is_err(), "limited like another one");
+        }
         // SeImpersonate and SeCreateGlobal, which every service gets without a list, and what only the other service may have.
         for more in [29, 30, 7, 3, 5] {
             assert!(broker().limits(OWN, &Token { privileges: vec![23, more], ..good.clone() }).is_err(), "{more}");

@@ -99,7 +99,7 @@ fn log_is_closed() -> bool {
     static STATE: Mutex<(UntilItWorks, bool)> = Mutex::new((UntilItWorks::new(), false));
     let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
     let (closed, said) = &mut *state;
-    closed.done(std::time::Instant::now(), || {
+    closed.done(std::time::Instant::now, || {
         let done = close_log();
         if let (Err(e), false) = (&done, *said) {
             let text = format!("The event log of {SERVICE} couldn't be closed to other users, so nothing is written there until it can be: {e}");
