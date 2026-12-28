@@ -34,8 +34,19 @@ const MESSAGE: Tick = 20_000;
 /// One try is forgotten in this time. In ms.
 const FORGET: Tick = LONGEST;
 
+/// Where the input goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Place {
+    #[default]
+    Lock,
+    /// An administrator prompt, by the process of its `consent.exe`. Each has one of its own.
+    Prompt(u32),
+}
+
 #[derive(Debug, Default)]
 struct Entry {
+    /// Where the last input went.
+    place: Place,
     /// Something was typed since the last try.
     typed: bool,
     /// Nothing came since the last try. The next Enter then closes the message about a wrong password.
@@ -68,29 +79,58 @@ struct Entry {
     half: Option<Tick>,
     /// There was a click since the last unlock, so Space can press a button.
     clicked: bool,
-    /// For the event log: tries, and the pause in seconds.
+    /// For the event log: tries, and the pause in seconds. Only for the lock screen, where an unlock can still say that the
+    /// last one was right.
     news: Option<(u32, u16)>,
+}
+
+/// A pause, for the event log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pause {
+    pub session: Session,
+    /// 0: clicks only.
+    pub tries: u32,
+    pub seconds: u16,
+    /// The last one went to a prompt.
+    pub prompt: bool,
+}
+
+/// One that the lock screen brought.
+fn paused(session: Session, (tries, seconds): (u32, u16)) -> Pause {
+    Pause { session, tries, seconds, prompt: false }
 }
 
 #[derive(Debug, Default)]
 pub struct Guesses {
     sessions: BTreeMap<Session, Entry>,
-    news: Vec<(Session, u32, u16)>,
+    news: Vec<Pause>,
 }
 
 impl Guesses {
     /// Input from a viewer that would go to the helper. `Err`: not before so many seconds.
-    pub fn input(&mut self, session: Session, input: &Input, now: Tick) -> Result<(), u16> {
+    ///
+    /// Nobody can see here whether a prompt asks for a password or only for yes or no. So only what was typed there makes a try:
+    /// yes and no, by a click, Enter, Space or Alt with a letter, never do. And nothing says that a password was right there: a
+    /// prompt also goes when somebody says no, and by itself after a while. So each one counts, right ones too.
+    pub fn input(&mut self, session: Session, place: Place, input: &Input, now: Tick) -> Result<(), u16> {
         let e = self.sessions.entry(session).or_default();
         // Neither can try anything.
         if matches!(input, Input::Pointer { .. } | Input::Wheel { .. }) {
             return Ok(());
         }
-        self.news.extend(e.news.take().map(|(n, pause)| (session, n, pause)));
+        self.news.extend(e.news.take().map(|n| paused(session, n)));
         if now < e.until {
             return Err((e.until - now).div_ceil(1000).try_into().unwrap_or(u16::MAX));
         }
         e.refused = false;
+        if e.place != place {
+            // The field before has gone, and what was typed there with it.
+            (e.place, e.typed, e.message, e.moved, e.clicked, e.half) = (place, false, false, false, false, None);
+        }
+        let prompt = place != Place::Lock;
+        // An empty field, and a click that hits nobody knows what, matter only on the lock screen. As long as nobody has looked,
+        // it can be that.
+        let open = prompt || e.locked == Some(false);
         let message = std::mem::take(&mut e.message) && now.saturating_sub(e.since) < MESSAGE;
         let half = e.half.is_some_and(|t| now.saturating_sub(t) < MESSAGE);
         let sent = match *input {
@@ -106,7 +146,7 @@ impl Guesses {
         let click = matches!(input, Input::Click { .. });
         e.clicked |= click;
         let space = matches!(input, Input::KeyPress { usage: 0x2C, .. });
-        if (click && !e.typed || space && !sent && e.clicked) && e.locked != Some(false) {
+        if (click && !e.typed || space && !sent && e.clicked) && !open {
             e.typed |= space;
             if message || half {
                 e.half = None;
@@ -125,12 +165,12 @@ impl Guesses {
         if !sent {
             // It may close the message, on one Windows or another.
             e.half = e.half.filter(|_| !matches!(input, Input::KeyPress { usage: 0x29, .. }));
-            e.typed |= matches!(input, Input::KeyPress { usage, .. } if !matches!(usage, 0x29..=0x2B | 0x3A..=0x52));
+            e.typed |= matches!(*input, Input::KeyPress { usage, modifiers } if !matches!(usage, 0x29..=0x2B | 0x3A..=0x52) && !(prompt && short_way(usage, modifiers)));
             return Ok(());
         }
         // The lock screen sends off an empty field too, and Windows counts it as a wrong password. A click can be anywhere,
-        // and at a prompt Enter is the answer to a question. As long as nobody has looked, it can be the lock screen.
-        let empty = !message && e.locked != Some(false) && !click;
+        // and at a prompt Enter is the answer to a question.
+        let empty = !message && !open && !click;
         if !std::mem::take(&mut e.typed) && !empty {
             return Ok(());
         }
@@ -147,7 +187,13 @@ impl Guesses {
         if long || e.tries >= FREE {
             let pause = if long { LONGEST } else { PAUSES.get((e.tries - FREE) as usize).copied().unwrap_or(LONGEST) };
             e.until = now + pause;
-            e.news = Some((e.tries, (pause / 1000) as u16));
+            let seconds = (pause / 1000) as u16;
+            if prompt {
+                // There is no answer to wait for.
+                self.news.push(Pause { session, tries: e.tries, seconds, prompt });
+            } else {
+                e.news = Some((e.tries, seconds));
+            }
         }
         Ok(())
     }
@@ -177,7 +223,7 @@ impl Guesses {
         let Some(e) = self.sessions.get_mut(&session) else { return };
         // Too late for an answer to that try: whoever unlocked it now, the line belongs in the log.
         if now.saturating_sub(e.since) >= ANSWER {
-            self.news.extend(e.news.take().map(|(n, pause)| (session, n, pause)));
+            self.news.extend(e.news.take().map(|n| paused(session, n)));
         }
         if locked == Some(false) && e.locked == Some(true) {
             let mut off = 1;
@@ -194,7 +240,7 @@ impl Guesses {
     /// Only these sessions still have somebody signed in.
     pub fn signed_in(&mut self, there: impl Fn(Session) -> bool) {
         for (s, e) in self.sessions.iter_mut().filter(|(s, _)| !there(**s)) {
-            self.news.extend(e.news.take().map(|(n, pause)| (*s, n, pause)));
+            self.news.extend(e.news.take().map(|n| paused(*s, n)));
         }
         self.sessions.retain(|s, _| there(*s));
     }
@@ -205,10 +251,14 @@ impl Guesses {
         self.sessions.iter().filter(|(_, e)| e.news.is_some()).map(|(s, _)| *s)
     }
 
-    /// Session, tries, and the pause in seconds.
-    pub fn take_news(&mut self) -> Vec<(Session, u32, u16)> {
+    pub fn take_news(&mut self) -> Vec<Pause> {
         std::mem::take(&mut self.news)
     }
+}
+
+/// Alt with a letter presses a button, and writes nothing. With Ctrl as well it is AltGr, which does.
+fn short_way(usage: u16, modifiers: u8) -> bool {
+    (0x04..=0x1D).contains(&usage) && modifiers & (MOD_ALT | MOD_CTRL) == MOD_ALT
 }
 
 impl Entry {
@@ -238,18 +288,22 @@ mod tests {
         Input::KeyPress { usage, modifiers: 0 }
     }
 
+    fn line((session, tries, seconds): (Session, u32, u16)) -> Pause {
+        Pause { session, tries, seconds, prompt: false }
+    }
+
     fn locked() -> Guesses {
         let mut g = Guesses::default();
-        g.input(1, &Input::Pointer { x: 1, y: 1 }, T).unwrap();
+        g.input(1, Place::Lock, &Input::Pointer { x: 1, y: 1 }, T).unwrap();
         g.look(1, Some(true), T);
         g
     }
 
     /// One password with Enter. The pause after it, in seconds.
     fn guess(g: &mut Guesses, now: Tick) -> u16 {
-        g.input(1, &key(4), now).unwrap();
-        g.input(1, &ENTER, now).unwrap();
-        g.input(1, &key(4), now).err().unwrap_or(0)
+        g.input(1, Place::Lock, &key(4), now).unwrap();
+        g.input(1, Place::Lock, &ENTER, now).unwrap();
+        g.input(1, Place::Lock, &key(4), now).err().unwrap_or(0)
     }
 
     #[test]
@@ -258,21 +312,21 @@ mod tests {
         let mut now = T;
         let pauses: Vec<u16> = (0..12).map(|_| { let p = guess(&mut g, now); now += p as Tick * 1000; p }).collect();
         assert_eq!(pauses, [0, 0, 5, 10, 15, 900, 900, 900, 900, 900, 900, 900]);
-        assert_eq!(g.take_news()[..2], [(1, 3, 5), (1, 4, 10)]);
+        assert_eq!(g.take_news()[..2], [(1, 3, 5), (1, 4, 10)].map(line));
         assert_eq!(g.take_news(), []);
         // It ends to the millisecond, and says how long it still takes.
         let mut g = locked();
         while guess(&mut g, T) == 0 {}
         for (at, left) in [(T + 1, Err(5)), (T + 4001, Err(1)), (T + 4999, Err(1)), (T + 5000, Ok(()))] {
-            assert_eq!(g.input(1, &ENTER, at), left);
+            assert_eq!(g.input(1, Place::Lock, &ENTER, at), left);
         }
         // Whatever could try something waits, and nothing else does.
         for i in [key(4), key(0x2B), CLICK, ENTER] {
-            assert!(g.input(1, &i, T).is_err());
+            assert!(g.input(1, Place::Lock, &i, T).is_err());
         }
-        assert_eq!(g.input(1, &Input::Pointer { x: 1, y: 1 }, T), Ok(()));
-        assert_eq!(g.input(1, &Input::Wheel { x: 1, y: 1, dy: 1 }, T), Ok(()));
-        assert_eq!(g.input(2, &key(4), T), Ok(()), "another session");
+        assert_eq!(g.input(1, Place::Lock, &Input::Pointer { x: 1, y: 1 }, T), Ok(()));
+        assert_eq!(g.input(1, Place::Lock, &Input::Wheel { x: 1, y: 1, dy: 1 }, T), Ok(()));
+        assert_eq!(g.input(2, Place::Lock, &key(4), T), Ok(()), "another session");
     }
 
     /// Windows' default on a new Windows 11 PC: ten wrong ones, each within ten minutes of the one before.
@@ -325,7 +379,7 @@ mod tests {
             g.look(1, Some(true), now);
             guess(&mut g, now);
             g.look(1, Some(false), now + 1000);
-            assert_eq!(g.input(1, &key(4), now + 1000), Ok(()), "{n}");
+            assert_eq!(g.input(1, Place::Lock, &key(4), now + 1000), Ok(()), "{n}");
         }
         // A wrong one after so many does. And with wrong ones among eight, the pause stays, whoever unlocks.
         let now = T + 50 * 60_000;
@@ -341,15 +395,15 @@ mod tests {
             }
             now += if n == MOST { 0 } else { Tick::from(pause) * 1000 };
         }
-        assert_eq!(g.input(1, &key(4), now + 1000), Err(899));
-        assert_eq!(g.input(1, &key(4), now + LONGEST), Ok(()));
+        assert_eq!(g.input(1, Place::Lock, &key(4), now + 1000), Err(899));
+        assert_eq!(g.input(1, Place::Lock, &key(4), now + LONGEST), Ok(()));
     }
 
     #[test]
     fn what_counts_as_a_try() {
         let tries = |inputs: &[Input]| {
             let mut g = locked();
-            inputs.iter().for_each(|i| _ = g.input(1, i, T));
+            inputs.iter().for_each(|i| _ = g.input(1, Place::Lock, i, T));
             g.sessions[&1].tries
         };
         let alt = Input::KeyPress { usage: 5, modifiers: MOD_ALT };
@@ -373,22 +427,22 @@ mod tests {
         }
         // The message is gone by itself. And nobody has looked yet.
         let mut g = Guesses::default();
-        [T, T, T + 1, T + 1 + MESSAGE].iter().for_each(|at| g.input(1, &ENTER, *at).unwrap());
+        [T, T, T + 1, T + 1 + MESSAGE].iter().for_each(|at| g.input(1, Place::Lock, &ENTER, *at).unwrap());
         assert_eq!(g.sessions[&1].tries, 3);
         // Closing the message costs nothing, also after a pause.
         let mut g = locked();
         let mut now = T;
         for n in 1..=5 {
-            [key(4), ENTER].iter().for_each(|i| g.input(1, i, now).unwrap());
+            [key(4), ENTER].iter().for_each(|i| g.input(1, Place::Lock, i, now).unwrap());
             now = g.sessions[&1].until.max(now) + 2000;
-            g.input(1, &ENTER, now).unwrap();
+            g.input(1, Place::Lock, &ENTER, now).unwrap();
             assert_eq!(g.sessions[&1].tries, n);
         }
         // At a prompt.
         let mut g = Guesses::default();
-        g.input(1, &Input::Pointer { x: 1, y: 1 }, T).unwrap();
+        g.input(1, Place::Lock, &Input::Pointer { x: 1, y: 1 }, T).unwrap();
         g.look(1, Some(false), T);
-        [ENTER, key(0x2B), key(0x2C), ENTER, ENTER].iter().for_each(|i| g.input(1, i, T).unwrap());
+        [ENTER, key(0x2B), key(0x2C), ENTER, ENTER].iter().for_each(|i| g.input(1, Place::Lock, i, T).unwrap());
         assert_eq!(g.sessions[&1].tries, 0);
     }
 
@@ -446,7 +500,7 @@ mod tests {
                 }
                 let i = some[any(some.len() as u32) as usize];
                 let hits = round % 3 == 0 || any(3) == 0;
-                if g.input(1, i, now).is_err() {
+                if g.input(1, Place::Lock, i, now).is_err() {
                     paused += 1;
                     now = g.sessions[&1].until;
                     continue;
@@ -472,8 +526,8 @@ mod tests {
         // Ten clicks before the right password: with a slip before it, or with two spaces in it.
         for typed in [vec![key(4), ENTER, ENTER, key(4), ENTER], vec![key(4), SPACE, key(4), SPACE, key(4), ENTER]] {
             let mut g = locked();
-            (0..10).for_each(|n| assert_eq!(g.input(1, &CLICK, T + n * 500), Ok(()), "{n}"));
-            typed.iter().for_each(|i| assert_eq!(g.input(1, i, T + 10_000), Ok(()), "{typed:?}"));
+            (0..10).for_each(|n| assert_eq!(g.input(1, Place::Lock, &CLICK, T + n * 500), Ok(()), "{n}"));
+            typed.iter().for_each(|i| assert_eq!(g.input(1, Place::Lock, i, T + 10_000), Ok(()), "{typed:?}"));
             g.look(1, Some(false), T + 11_000);
             assert_eq!(g.take_news(), []);
         }
@@ -482,37 +536,37 @@ mod tests {
         for n in 0..50 {
             let now = T + n * 60_000;
             g.look(1, Some(true), now);
-            (0..4).for_each(|_| assert_eq!(g.input(1, &CLICK, now), Ok(()), "{n}"));
-            assert_eq!(g.input(1, &key(4), now), Ok(()), "{n}");
-            g.input(1, &ENTER, now).unwrap();
+            (0..4).for_each(|_| assert_eq!(g.input(1, Place::Lock, &CLICK, now), Ok(()), "{n}"));
+            assert_eq!(g.input(1, Place::Lock, &key(4), now), Ok(()), "{n}");
+            g.input(1, Place::Lock, &ENTER, now).unwrap();
             g.look(1, Some(false), now + 1000);
         }
         // At a prompt nobody counts them.
         let mut g = locked();
         g.look(1, Some(false), T);
-        (0..100).for_each(|_| assert_eq!(g.input(1, &CLICK, T), Ok(())));
+        (0..100).for_each(|_| assert_eq!(g.input(1, Place::Lock, &CLICK, T), Ok(())));
     }
 
     #[test]
     fn too_many_clicks_have_a_pause_that_ends() {
         let clicks = || {
             let mut g = locked();
-            let n = (0..).take_while(|_| g.input(1, &CLICK, T).is_ok()).count();
-            assert_eq!((n, g.input(1, &key(4), T)), (13, Err(900)), "keys wait as well");
-            assert_eq!((g.take_news(), g.take_news()), (vec![(1, 0, 900)], vec![]));
+            let n = (0..).take_while(|_| g.input(1, Place::Lock, &CLICK, T).is_ok()).count();
+            assert_eq!((n, g.input(1, Place::Lock, &key(4), T)), (13, Err(900)), "keys wait as well");
+            assert_eq!((g.take_news(), g.take_news()), (vec![line((1, 0, 900))], vec![]));
             g
         };
         let mut g = clicks();
-        assert_eq!((g.input(1, &key(4), T + LONGEST), g.input(1, &CLICK, T + LONGEST)), (Ok(()), Ok(())));
+        assert_eq!((g.input(1, Place::Lock, &key(4), T + LONGEST), g.input(1, Place::Lock, &CLICK, T + LONGEST)), (Ok(()), Ok(())));
         // Somebody unlocks at the PC.
         let mut g = clicks();
         g.look(1, Some(false), T);
         g.look(1, Some(true), T);
-        assert_eq!(g.input(1, &key(4), T), Ok(()));
+        assert_eq!(g.input(1, Place::Lock, &key(4), T), Ok(()));
         // Another connection doesn't help.
         let mut g = clicks();
         g.message_gone(1);
-        assert_eq!(g.input(1, &CLICK, T), Err(900));
+        assert_eq!(g.input(1, Place::Lock, &CLICK, T), Err(900));
     }
 
     #[test]
@@ -521,7 +575,7 @@ mod tests {
         while guess(&mut g, T) == 0 {}
         g.look(1, None, T);
         g.look(1, Some(true), T);
-        assert!(g.input(1, &key(4), T).is_err());
+        assert!(g.input(1, Place::Lock, &key(4), T).is_err());
         g.look(1, Some(false), T);
         assert_eq!(g.sessions[&1].tries, 0);
         assert_eq!(guess(&mut g, T), 0);
@@ -571,8 +625,8 @@ mod tests {
             for _ in 0..2 {
                 guess(&mut g, T);
             }
-            g.input(1, &key(4), T).unwrap();
-            g.input(1, &ENTER, T).unwrap();
+            g.input(1, Place::Lock, &key(4), T).unwrap();
+            g.input(1, Place::Lock, &ENTER, T).unwrap();
             for at in (0..slow).step_by(250) {
                 g.look(1, Some(true), T + at);
                 assert_eq!(g.take_news(), [], "{slow}: after {at}");
@@ -589,15 +643,15 @@ mod tests {
             for _ in 0..2 {
                 guess(&mut g, T);
             }
-            g.input(1, &key(4), T).unwrap();
-            g.input(1, &ENTER, T).unwrap();
+            g.input(1, Place::Lock, &key(4), T).unwrap();
+            g.input(1, Place::Lock, &ENTER, T).unwrap();
             assert_eq!(g.take_news(), []);
             if asks {
-                assert!(g.input(1, &key(4), T + 1).is_err());
+                assert!(g.input(1, Place::Lock, &key(4), T + 1).is_err());
             } else {
                 g.look(1, Some(true), T + ANSWER);
             }
-            assert_eq!(g.take_news(), [(1, 3, 5)], "{asks}");
+            assert_eq!(g.take_news(), [line((1, 3, 5))], "{asks}");
             g.look(1, Some(true), T + 2 * ANSWER);
             assert_eq!(g.take_news(), [], "{asks}");
         }
@@ -610,26 +664,26 @@ mod tests {
             for _ in 0..2 {
                 guess(&mut g, T);
             }
-            g.input(1, &key(4), T).unwrap();
-            g.input(1, &ENTER, T).unwrap();
+            g.input(1, Place::Lock, &key(4), T).unwrap();
+            g.input(1, Place::Lock, &ENTER, T).unwrap();
             assert_eq!(g.waiting().collect::<Vec<_>>(), [1]);
             g
         };
         // Signed out, or the service stops.
         let mut g = third();
         g.signed_in(|_| false);
-        assert_eq!((g.take_news(), g.waiting().count()), (vec![(1, 3, 5)], 0));
+        assert_eq!((g.take_news(), g.waiting().count()), (vec![line((1, 3, 5))], 0));
         // Nobody looked for a while, for example because the PC slept, and then somebody else has unlocked it.
         let mut g = third();
         g.look(1, Some(false), T + ANSWER);
-        assert_eq!((g.take_news(), g.waiting().count()), (vec![(1, 3, 5)], 0));
+        assert_eq!((g.take_news(), g.waiting().count()), (vec![line((1, 3, 5))], 0));
         // At a prompt nothing is locked, and nothing says that the password was right.
         let mut g = third();
         g.look(1, Some(false), T);
-        g.input(1, &key(4), T).unwrap();
+        g.input(1, Place::Lock, &key(4), T).unwrap();
         for _ in 0..FREE {
-            g.input(1, &key(4), T).ok();
-            g.input(1, &ENTER, T).ok();
+            g.input(1, Place::Lock, &key(4), T).ok();
+            g.input(1, Place::Lock, &ENTER, T).ok();
         }
         g.take_news();
         g.look(1, Some(false), T + ANSWER);
@@ -647,5 +701,82 @@ mod tests {
         assert_eq!(g.sessions[&1].tries, 1);
         g.signed_in(|s| s != 1);
         assert!(g.sessions.is_empty());
+    }
+
+    const YES: Input = Input::KeyPress { usage: 0x1C, modifiers: MOD_ALT };
+
+    #[test]
+    fn yes_and_no_at_a_prompt_are_never_tries() {
+        // In front of a new session, and also if Windows doesn't say that it is open, or says so too late.
+        for seen in [None, Some(None), Some(Some(true)), Some(Some(false))] {
+            let mut g = Guesses::default();
+            g.input(1, Place::Lock, &Input::Pointer { x: 1, y: 1 }, T).unwrap();
+            seen.into_iter().for_each(|locked| g.look(1, locked, T));
+            for pid in 0..60 {
+                let answer: &[Input] = match pid % 6 {
+                    0 => &[CLICK],
+                    1 => &[ENTER],
+                    2 => &[YES],
+                    3 => &[key(0x50), ENTER],
+                    4 => &[key(0x2B), SPACE],
+                    // The details first, and then no.
+                    _ => &[CLICK, CLICK, SPACE],
+                };
+                answer.iter().for_each(|i| assert_eq!(g.input(1, Place::Prompt(pid), i, T), Ok(()), "{seen:?} {pid}"));
+            }
+            assert_eq!((g.sessions[&1].tries, g.sessions[&1].blind, g.take_news()), (0, 0, vec![]), "{seen:?}");
+        }
+    }
+
+    #[test]
+    fn passwords_at_prompts_count_together_with_those_at_the_lock_screen() {
+        let try_it = |g: &mut Guesses, place, now| {
+            g.input(1, place, &key(4), now).unwrap();
+            g.input(1, place, &ENTER, now).unwrap();
+        };
+        // The same prompt again and again, or a new one for each.
+        for new in [false, true] {
+            let (mut g, mut now) = (Guesses::default(), T);
+            let pauses: Vec<Tick> = (0..8).map(|n| {
+                try_it(&mut g, Place::Prompt(if new { n } else { 7 }), now);
+                let pause = g.sessions[&1].until.saturating_sub(now) / 1000;
+                now += pause * 1000;
+                pause
+            }).collect();
+            assert_eq!(pauses, [0, 0, 5, 10, 15, 900, 900, 900]);
+            assert_eq!(g.take_news()[0], Pause { prompt: true, ..line((1, 3, 5)) }, "at once: nothing will say that it was right");
+            assert_eq!(g.waiting().count(), 0);
+        }
+        // Somebody goes from the lock screen to a prompt. An unlock takes off no more than it does there.
+        let mut g = locked();
+        guess(&mut g, T);
+        g.look(1, Some(false), T);
+        assert_eq!(g.sessions[&1].tries, 0);
+        for pid in 1..=3 {
+            try_it(&mut g, Place::Prompt(pid), T);
+        }
+        assert_eq!(g.input(1, Place::Lock, &key(4), T), Err(5), "the lock screen waits as well");
+        // The one with a click on Yes, and with letters by AltGr or from the clipboard.
+        for (what, typed) in [("a letter", key(4)), ("AltGr", Input::KeyPress { usage: 4, modifiers: MOD_ALT | MOD_CTRL }), ("Ctrl+V", Input::KeyPress { usage: 0x19, modifiers: MOD_CTRL }), ("a digit by its number", Input::KeyPress { usage: 0x5C, modifiers: MOD_ALT })] {
+            let mut g = Guesses::default();
+            [typed, CLICK].iter().for_each(|i| g.input(1, Place::Prompt(1), i, T).unwrap());
+            assert_eq!(g.sessions[&1].tries, 1, "{what}");
+        }
+    }
+
+    /// Letters that were typed at one prompt aren't in the field of the next, and not on the lock screen.
+    #[test]
+    fn what_was_typed_goes_with_its_prompt() {
+        for next in [Place::Prompt(2), Place::Lock] {
+            let mut g = Guesses::default();
+            g.look(1, Some(false), T);
+            [key(4), key(0x29)].iter().for_each(|i| g.input(1, Place::Prompt(1), i, T).unwrap());
+            g.input(1, next, &CLICK, T).unwrap();
+            assert_eq!(g.sessions[&1].tries, 0, "{next:?}");
+        }
+        // The same prompt with another number is the same field.
+        let mut g = Guesses::default();
+        [key(4), Input::Pointer { x: 1, y: 1 }, CLICK].iter().for_each(|i| g.input(1, Place::Prompt(1), i, T).unwrap());
+        assert_eq!(g.sessions[&1].tries, 1);
     }
 }

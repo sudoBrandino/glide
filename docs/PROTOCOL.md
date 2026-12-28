@@ -3468,7 +3468,8 @@ broker closes the inner connection.
   for 15 minutes after the sixth and each further one. A try is Enter, a click, or Space on a button after
   something was typed. About a dozen clicks without anything typed bring the 15 minutes too, until an unlock. If an
   allowed viewer has the PC locked again twice in a row and was gone each time, `ShowSignIn` and Ctrl+Alt+Del get the
-  same answer (`InputDropped`, reason 3) for 15 minutes. The count belongs to the Windows session, not to the connection. The viewer hears how
+  same answer (`InputDropped`, reason 3) for 15 minutes. The count belongs to the Windows session, not to the connection. Passwords at an administrator
+  prompt count as well, also right ones; its Yes and No never do. The viewer hears how
   many seconds are left, sends nothing but pointer moves until then, and tells the person that the PC's own
   keyboard works.
 - After it dropped an input, the broker sends `InputDropped` with a new `drop` number and drops every other

@@ -155,7 +155,10 @@ pub fn screen(session: u32, f: &Facts, policy: Policy, may: Permissions, helper:
         (Kind::Lock, View::Open { program: Program::Lock, prompt, .. }) if locked => {
             if may.lock { Screen::open(kind, prompt) } else { Screen::closed(kind, Why::NotAllowed) }
         }
-        // Prompts come with their own part.
+        // Not locked, and no `LogonUI.exe` there: `kind` says so.
+        (Kind::Prompt, View::Open { program: Program::Prompt, prompt, .. }) => {
+            if may.prompts { Screen::open(kind, prompt) } else { Screen::closed(kind, Why::NotAllowed) }
+        }
         _ => Screen::closed(kind, Why::None),
     }
 }
@@ -291,9 +294,65 @@ pub(crate) mod tests {
             assert_eq!(see(&f, LOCK, open).access, Access::None, "{what}");
         }
         assert_eq!(screen(1, &locked, Policy { secure_screens: Some(0), managed: false }, LOCK, Helper::Says(Some(open))), Screen::closed(Kind::Lock, Why::Policy));
-        let prompt = View::Open { program: Program::Prompt, pid: 5, prompt: 9 };
-        let f = Facts { locked: Some(false), programs: run(true, false), confirmed: Some((Program::Prompt, 5)), ..locked.clone() };
-        assert_eq!(see(&f, Permissions { prompts: true, lock: true }, prompt), Screen::closed(Kind::Prompt, Why::None), "not yet");
+    }
+
+    #[test]
+    fn a_prompt_opens_when_all_agree() {
+        const PROMPTS: Permissions = Permissions { prompts: true, lock: false };
+        let open = View::Open { program: Program::Prompt, pid: 5, prompt: 9 };
+        let up = Facts { programs: run(true, false), confirmed: Some((Program::Prompt, 5)), ..desktop(1, "S") };
+        let see = |f: &Facts, may, v| screen(1, f, Policy::default(), may, Helper::Says(Some(v)));
+        for may in [PROMPTS, Permissions { prompts: true, lock: true }] {
+            assert_eq!(see(&up, may, open), Screen::open(Kind::Prompt, 9));
+        }
+        for may in [LOCK, Permissions::default()] {
+            assert_eq!(see(&up, may, open), Screen::closed(Kind::Prompt, Why::NotAllowed), "{may:?}");
+        }
+        // Nothing has to be locked again after a prompt, and the clock and the screen saver aren't there.
+        for f in [Facts { can_lock: false, ..up.clone() }, Facts { clock: Some(PastClock::AnyKey), ..up.clone() }, Facts { saver_asks: false, ..up.clone() }] {
+            assert_eq!(see(&f, PROMPTS, open), Screen::open(Kind::Prompt, 9), "{f:?}");
+        }
+        for why in [Why::OtherWindow, Why::AccessibilityMenu] {
+            assert_eq!(see(&up, PROMPTS, View::Blocked(why)), Screen::closed(Kind::Prompt, why));
+        }
+        // Whose window it is has to be sure before anything is said about it, also about the permission.
+        let unknown = Screen::closed(Kind::Other, Why::None);
+        for (what, f) in [
+            ("the service found no such program", Facts { confirmed: None, ..up.clone() }),
+            ("another process", Facts { confirmed: Some((Program::Prompt, 6)), ..up.clone() }),
+            ("another program", Facts { confirmed: Some((Program::Lock, 5)), ..up.clone() }),
+            ("Windows doesn't say whether it is locked", Facts { locked: None, ..up.clone() }),
+            ("nor which programs run", Facts { programs: None, ..up.clone() }),
+            ("Remote Desktop", Facts { remote: true, ..up.clone() }),
+            ("nobody is signed in", Facts { account: None, ..up.clone() }),
+            ("no such program by its name", Facts { programs: run(false, false), ..up.clone() }),
+        ] {
+            for may in [PROMPTS, LOCK] {
+                assert_eq!(see(&f, may, open), unknown, "{what}");
+            }
+        }
+        assert_eq!(see(&Facts { at_the_screen: Some(2), ..up.clone() }, PROMPTS, open), Screen::closed(Kind::OtherSession, Why::None));
+        // A prompt that is up while the PC gets locked, or beside the Ctrl+Alt+Del screen.
+        for f in [Facts { locked: Some(true), ..up.clone() }, Facts { programs: run(true, true), ..up.clone() }] {
+            for may in [PROMPTS, Permissions { prompts: true, lock: true }] {
+                let s = see(&f, may, open);
+                assert_eq!((s.kind, s.access), (Kind::Lock, Access::None), "{f:?}");
+            }
+        }
+        // The lock screen's program doesn't get in through the permission for prompts.
+        let lock = Facts { confirmed: Some((Program::Lock, 5)), ..up.clone() };
+        assert_eq!(see(&lock, PROMPTS, View::Open { program: Program::Lock, pid: 5, prompt: 9 }), Screen::closed(Kind::Prompt, Why::None));
+        for policy in [Policy { secure_screens: Some(0), managed: false }, Policy { secure_screens: None, managed: true }] {
+            assert_eq!(screen(1, &up, policy, PROMPTS, Helper::Says(Some(open))), Screen::closed(Kind::Prompt, Why::Policy));
+        }
+        for h in [Helper::NotNeeded, Helper::Says(None), Helper::Says(Some(View::Unknown)), Helper::Says(Some(View::Other))] {
+            assert_eq!(screen(1, &up, Policy::default(), PROMPTS, h), Screen::closed(Kind::Prompt, Why::None), "{h:?}");
+        }
+        // On the normal desktop it belongs to the ordinary Glide, whoever may do what.
+        for may in [PROMPTS, LOCK] {
+            assert_eq!(see(&up, may, View::Elsewhere { for_ms: AWAY as u32 - 1 }), Screen::closed(Kind::Prompt, Why::None));
+            assert_eq!(see(&up, may, View::Elsewhere { for_ms: AWAY as u32 }), Screen::DESKTOP);
+        }
     }
 
     #[test]

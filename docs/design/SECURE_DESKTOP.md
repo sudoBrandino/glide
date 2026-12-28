@@ -561,7 +561,8 @@ empty room. No setting. The privileged side does this, not the ordinary Glide:
   that lock screen appeared. Every such input passes through the service, so it knows. It can't know who typed the
   password: Windows doesn't tell a service whether input came from the keyboard. Someone at the PC who unlocks just
   after a Mac typed there therefore finds the PC locked again once that Mac leaves. Moving the pointer and the wheel
-  can't unlock anything and don't count.
+  can't unlock anything and don't count. Neither does anything at an administrator prompt: whoever answers one and goes
+  leaves the PC as it was.
 - **The exception:** if no Mac was connected for the 30 seconds before the unlock, someone at the PC did it, and there
   is no note. Letters in the field unlock nothing by themselves. But Windows can take minutes over a right password,
   for example when it asks a server. So after Enter, Space, a digit (the last one of a PIN sends it off), a click or
@@ -777,8 +778,17 @@ Glide.
   ends with the service itself, which only an administrator can restart. An unlock ends the pause and takes its own try
   off the count, and once in 15 minutes two slips before it as well. Not all: it can be the unlock of another account
   than the one that was tried, again and again. One more is forgotten every 15 minutes. A PIN is sent off without Enter,
-  so it isn't counted; the PC's security chip limits those tries itself. A prompt that asks for a password counts as
-  well, but nothing there says that it was right (2.7).
+  so it isn't counted; the PC's security chip limits those tries itself.
+
+  **At an administrator prompt** the same count goes on: whoever has to wait at one has to wait at the other. The service
+  can't see whether a prompt asks for a password or only for yes or no, so only an Enter, a click or Space after something
+  was typed is a try. Yes and No never are, whether by Enter, a click, Space, Escape, or Alt with a letter. What was typed
+  at one prompt doesn't count for the next. Nothing says that a password was right there: a prompt also goes away when
+  somebody says no, and by itself after a while. So right ones count too, until they are forgotten or the PC is
+  unlocked, and somebody who types an administrator's password for one prompt after the other has to wait from the third
+  on. An allowance for prompts that go away would give everybody free tries, because they can start the next one
+  themselves. The pause is in the event log at once. *Still to be measured:* whether Windows counts an Enter in the empty
+  field of a prompt as a wrong password. If it does, that has to count as well.
 
   **Why the jump to 15 minutes:** new Windows 11 PCs lock an account for ten minutes after ten wrong
   passwords, and count from the start again ten minutes after the last one
@@ -798,7 +808,9 @@ Glide.
   buttons with Shift+Tab and does the same at each: 16 stops in one go, however many there are, and the same way
   back. So the focus is in the field again if somebody typed there, or if only the viewer's own Tabs led away from
   it: otherwise the next Enter would press another button. None of these keys presses a button. A prompt gets Escape
-  again until it has gone, and never the round. While something else is open above the field, it waits, and the next
+  again until it has gone, and never the round. It gets none if no viewer typed there, with one exception: if a viewer
+  has moved the focus and then somebody at the PC types, nobody knows where those letters are, and the prompt is refused
+  after their quiet minute. While something else is open above the field, it waits, and the next
   viewer gets no picture and no input until this is done. Otherwise the next person at the PC could finish the
   password, or look at it with the eye beside the field. In a list of accounts these keys only move the focus: the
   chosen account stays. *(Seen on Server 2025; on Windows 11 in stage 3.)* Caps Lock comes back at the same time.
@@ -880,6 +892,13 @@ Glide.
   the event log says so.
 
   The service keeps what it remembers with its notes for locking again, so a restart doesn't lose it.
+
+  **A prompt behind the lock screen.** The helper remembers one field, and when the PC is locked, that is the lock
+  screen's. A prompt can be behind it and come back with half a password. So the service remembers by itself that a
+  viewer has typed at a prompt, and in which process. What the helper says about the lock screen doesn't change that. When
+  the prompt is in front again, the helper is told that something was left there: it waits until nobody at the PC has
+  pressed anything for a minute, clears the field and says no, before anybody gets a picture, also whoever typed it. The
+  service forgets it when that process has ended, when another prompt is in front, or when the user signs out.
 
   *Known limit:* while the viewer keeps moving the pointer, Windows' time of the last input is nearly always the
   viewer's own, so single keys that somebody presses at the PC can be missed. The next key without that counts. Clearing
@@ -1154,8 +1173,9 @@ Left for the later parts by the security review of 2.3:
   directly each time it starts, as `wevtutil sl` does (this worked 80 times out of 80), and writes nothing there until that
   has worked. If it fails, the common log says so, and the lines after that try again, at most every five seconds. It doesn't rely on what Windows says the rule is: that may be the one in the registry, not the one in use. The
   test reads the log as a user who isn't an administrator.
-- **2.7:** the helper remembers letters in one program only. Half a password at a prompt is forgotten when the PC is
-  locked in between, and the clock of that lock screen must not count as "the field has gone" for it.
+- **2.7 (done):** the helper remembers letters in one program only. Half a password at a prompt was forgotten when the PC
+  was locked in between, and the clock of that lock screen counted as "the field has gone" for it. Now the service
+  remembers it (see *Half a password*).
 - **A screen saver** has a desktop of its own, where the helper isn't. If the PC is locked, or Windows asks for a
   password after the saver, the Mac gets the lock screen's clock (`reason` 5), and `ShowSignIn` ends the saver: the same
   small program presses the same key, on the saver's desktop. If the clock comes after it, a second key press brings up
