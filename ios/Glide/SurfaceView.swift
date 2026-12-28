@@ -6,18 +6,20 @@ import UIKit
 /// The picture and every kind of input for it: fingers, Pencil, mouse, trackpad, keyboards.
 @MainActor
 final class SurfaceView: UIView {
-    let model: SessionModel
+    let model: PictureModel
     private let typing: TypingView
     private var link: CADisplayLink?
     private var hoverAt: CGPoint?
     private var pencilAt: Pencil?
+    /// false: the keys go to another picture in the same window.
+    var takesKeys = true
     /// Somebody uses this one, and no other window.
     var onTouch: () -> Void = {}
     private var escapeAt: TimeInterval = 0
     /// What the keyboard on the screen covers, from below.
     var covered: CGFloat = 0 { didSet { if covered != oldValue { setNeedsLayout() } } }
 
-    init(_ model: SessionModel) {
+    init(_ model: PictureModel) {
         self.model = model
         typing = TypingView(model)
         super.init(frame: .zero)
@@ -53,7 +55,7 @@ final class SurfaceView: UIView {
     required init?(coder: NSCoder) { nil }
 
     override var accessibilityLabel: String? {
-        get { "Screen of \(model.state.name)" }
+        get { model.screenName }
         set {}
     }
 
@@ -66,6 +68,7 @@ final class SurfaceView: UIView {
         var free = whole
         free.size.height -= max(covered - safeAreaInsets.bottom, 0)
         model.controls.setBounds(free, whole: whole)
+        if window != nil { model.sized(CGSize(width: bounds.width * traitCollection.displayScale, height: bounds.height * traitCollection.displayScale)) }
         place()
     }
 
@@ -75,7 +78,7 @@ final class SurfaceView: UIView {
         let c = model.controls
         guard model.picture.superview == self else { (model.picture.superview as? MonitorView)?.setNeedsLayout(); return }
         // Under the finger nobody needs a second pointer.
-        model.picture.place(c.leaving?.rect ?? c.viewport.rect, content: c.viewport.content, ring: c.isAiming, pointer: c.leaving != nil || c.pointerIsUnderFinger || model.isCaptured || model.state.phase != .streaming ? nil : c.pointer.position)
+        model.picture.place(c.leaving?.rect ?? c.viewport.rect, content: c.viewport.content, ring: c.isAiming, pointer: c.leaving != nil || c.pointerIsUnderFinger || model.isCaptured || !model.isLive ? nil : c.pointer.position)
     }
 
     /// Let go before it was small enough to leave: the picture returns to its place.
@@ -220,7 +223,7 @@ final class SurfaceView: UIView {
     override var canBecomeFirstResponder: Bool { true }
 
     func takeKeys() {
-        guard !typing.isFirstResponder, !isFirstResponder, !model.isCovered, model.state.asks == nil else { return }
+        guard takesKeys, !typing.isFirstResponder, !isFirstResponder, !model.isCovered, model.state.asks == nil else { return }
         becomeFirstResponder()
     }
 
@@ -280,17 +283,17 @@ extension SurfaceView: UIGestureRecognizerDelegate {
 extension SurfaceView: UIPointerInteractionDelegate {
     /// The other computer's pointer is drawn instead of the iPad's.
     func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
-        model.state.phase == .streaming && !model.isOnMonitor ? .hidden() : nil
+        model.isLive && !model.isOnMonitor ? .hidden() : nil
     }
 }
 
 /// Takes the text of the keyboard on the screen.
 @MainActor
 final class TypingView: UIView, UIKeyInput {
-    private let model: SessionModel
+    private let model: PictureModel
     private lazy var row = KeyRowView(model)
 
-    init(_ model: SessionModel) {
+    init(_ model: PictureModel) {
         self.model = model
         super.init(frame: .zero)
         isAccessibilityElement = false

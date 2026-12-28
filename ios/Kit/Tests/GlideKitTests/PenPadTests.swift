@@ -220,7 +220,7 @@ final class PenPadTests: XCTestCase {
         let said = try XCTUnwrap(host.log.components(separatedBy: "caps=0b").dropFirst().first?.prefix { "01".contains($0) })
         let caps = CodecCaps(rawValue: try XCTUnwrap(UInt32(said, radix: 2)))
         XCTAssertTrue(caps.isSuperset(of: [.pointerInput, .gamepads, .inputExt]))
-        XCTAssertTrue(caps.isDisjoint(with: [.streams, .secureScreens]))
+        XCTAssertTrue(caps.isDisjoint(with: [.secureScreens]))
         XCTAssertTrue(c.state.takesPen)
         XCTAssertEqual(c.state.padCaps, .caps(status: 0, maxPads: 4, features: 1))
         XCTAssertFalse(c.state.padsActive)

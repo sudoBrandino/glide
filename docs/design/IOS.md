@@ -10,7 +10,7 @@ only: an iPhone or iPad can't be controlled.
 - One protocol implementation: the app uses `GlideCore`, the same code as the Mac app.
 - Most of the code is tested on Linux. A simulator run checks the rest.
 
-Not there yet: files that are copied on one side and pasted on the other, several displays at once, Glide
+Not there yet: files that are copied on one side and pasted on the other, Glide
 Cloud, waking a computer, touch as such on the other computer (it arrives as a mouse), and the microphone. The app
 announces none of it but touch, which comes with the pen, so a host sends nothing about the rest.
 
@@ -126,7 +126,8 @@ off and deletes all of them at once.
   Opus only if iOS gives it a decoder.
 - **External display:** the picture moves to the monitor, full size, and the device becomes a trackpad
   and keyboard, whatever the fingers do otherwise. For a mouse the device's screen stands for the whole monitor.
-- **Split View and Stage Manager** work at every size. Several windows can each hold a session.
+- **Split View and Stage Manager** work at every size. Several windows can each hold a session, or show other displays of
+  one ([below](#several-displays-at-once)).
 
 ## Touch
 
@@ -179,7 +180,7 @@ As on the Mac (§11, [CONTROLLERS.md](CONTROLLERS.md)): `Controllers` reads them
 has the rules (`ViewerPads`).
 
 - They play there while the session is in front and no sheet or question is over it. With several windows, only in the one
-  used last. The screen says so again every 0.4 seconds; if it hangs for 2, everything is let go of.
+  used last; two windows of the same session don't interrupt each other. The screen says so again every 0.4 seconds; if it hangs for 2, everything is let go of.
 - In the background nothing stays pressed and the motors stop. The other computer keeps the controller until the
   connection ends.
 - *Use game controllers on the other computer* in the settings is on at the start. Why one does nothing is said once.
@@ -204,7 +205,37 @@ wrong, and "ß" or "字" can't be typed. Then the app says so and offers Paste; 
   picture. After three seconds the app says so; there is no time limit.
 - A Mac or Linux computer that is locked can be unlocked from here (§3.7). A line at the top says so, with a button
   for the keyboard. A Windows lock screen takes no input from away, so nothing invites a password there.
-- Several displays are a list in the bar, in the order in which they stand on the desk.
+- Several displays are a list in the bar, in the order in which they stand on the desk. A tap shows another one in the
+  same window.
+
+## Several displays at once
+
+*Every display at once* (§13), but only the ones somebody asks for. Nothing opens by itself, also not at the next session: each
+picture costs battery, heat and network. Below the list, *Displays* has what the device can do, if the host sends more than one:
+
+- **Open in new window** (iPad). The window belongs to the session of the window it was opened from and has only a small
+  bar: keyboard, zoom, and a cross that closes it. Pinching the picture small closes it, too. A display that has a window has a checkmark there, with
+  *Show the window* and *Close the window*.
+- **Show on this iPad** or iPhone, while a monitor is connected: the monitor keeps its display, and this screen shows
+  another one instead of being a trackpad. Fingers then work on the display they touch. The entry again makes it a trackpad.
+
+How it is built:
+
+- **`LinkStreams`** (GlideKit) has the streams, on `SessionLink`'s queue. Which to ask for is decided by `ViewerPanes`, as on the Mac,
+  in a mode where only chosen displays get a window. Each has its own decoder, `VideoBacklog`, UDP path and picture size. As soon as there are two, no decoder may hold up the
+  connection: one that stands still leaves out its own pictures and asks for a new one.
+- **`PictureModel` and `PictureController`** are what all windows have in common: picture, touch, mouse, Pencil, keyboard, zoom. `SessionModel` and
+  `SessionController` add the session; `ExtraDisplayModel` and `ExtraDisplayController` add one stream.
+- **Input:** positions, pen and touch go with the stream of their window; keys, buttons and the wheel are the session's. Before a click or
+  a wheel without a position the pointer comes to that window's display. A drag that leaves a picture goes on where that display's neighbour is,
+  if it is shown. Held modifiers count in all windows. The window used last has the game controllers and says `StreamFocus`.
+- **The main window takes a display that another one shows:** that one closes. A display that is unplugged takes its window with it.
+- **A window nobody sees** has no stream. If only the main window is hidden, its stream pauses and the session stays; the 20 seconds
+  begin when none can be seen. The app switcher shows the cover for these windows, too.
+- **After a lost connection** the windows wait and get their displays again. If the session ends, or its own window is closed, they close.
+- **A window that iOS brings back** finds its session by a number that is only in memory. After the app was ended there is none, and
+  the window shows the list of computers.
+- With a meeting point all but the main picture stay on TCP, as the protocol says.
 
 ## Power and the privacy screen
 
@@ -239,7 +270,7 @@ Text and pictures, and only when asked. The app connects with clipboard sync off
 
 ## Files
 
-The app says `files` in its hello, but not the parts it doesn't have (`streams`, `secureScreens`, `viewerFileClip`).
+The app says `files` in its hello, but not the parts it doesn't have (`secureScreens`, `viewerFileClip`).
 Sending, receiving, going on after a lost connection and the folders are `ViewerFiles`, `KeptTransfers` and `FileBrowser` from
 `GlideCore`, as on the Mac. `LinkFiles.swift` connects them to `SessionLink`.
 
@@ -275,9 +306,9 @@ permission, the icon from `brand/`, draft texts in `ios/AppStore.md`. Xcode Clou
 ## Tests
 
 1. `swift test` in `ios/Kit` on Linux: gestures, zoom, keys, paste, and the connection against the
-   mock host: pairing, refusal, a changed key, reconnecting, background, pen, game controllers, pictures on the clipboard, files and folders,
+   mock host: pairing, refusal, a changed key, reconnecting, background, pen, game controllers, pictures on the clipboard, files and folders, several displays,
    and from anywhere, with a meeting point inside the test.
 2. `.github/workflows/ios.yml`: first the Linux tests, then on one Mac the app in the simulator against the
    mock host, with screenshots as artifacts. Only for changes to the app, or by hand.
-3. Not covered by either: how it feels, the system's pickers and share sheet, real decoders and networks (also routers between two homes), Pencil, game controllers, pointer capture and external displays. That needs a real
+3. Not covered by either: how it feels, the system's pickers and share sheet, real decoders and networks (also routers between two homes), Pencil, game controllers, pointer capture, external displays and several windows. That needs a real
    iPhone and iPad.

@@ -22,11 +22,25 @@ public enum LinkInput: Equatable, Sendable {
     case releaseAll
 }
 
-/// Touches, keys and the zoom of one session on the screen. Main thread.
+/// The modifiers of the key row. They are held on the other computer, so all windows of a session have the same ones.
+/// Main thread.
+public final class HeldModifiers {
+    fileprivate(set) public var latch = ModifierLatch() { didSet { if latch != oldValue { for u in users { u.tell() } } } }
+    private var users: [(owner: () -> AnyObject?, tell: () -> Void)] = []
+    public init() {}
+
+    fileprivate func add(_ c: SessionControls) {
+        users.removeAll { $0.owner() == nil }
+        users.append(({ [weak c] in c }, { [weak c] in c?.onLatch() }))
+    }
+}
+
+/// Touches, keys and the zoom of one picture on the screen. Main thread.
 public final class SessionControls {
     public private(set) var viewport = Viewport()
     public private(set) var pointer = RemotePointer()
-    public private(set) var latch = ModifierLatch()
+    private let modifiers: HeldModifiers
+    public private(set) var latch: ModifierLatch { get { modifiers.latch } set { modifiers.latch = newValue } }
     public private(set) var touch: TouchEngine
     /// The other computer's system: names, and whether ⌘ and ⌃ change places.
     public var host = HostType.unknown
@@ -88,10 +102,16 @@ public final class SessionControls {
     private var held: (key: UInt16, next: TimeInterval)?
     static let repeatAfter = 0.4, repeatEvery = 0.045
     private var mouseButtons = 0
+    private var touchHolds = false
+    /// Other displays have windows, too: a drag that leaves this picture says where it is, and can go on there.
+    public var crosses = false
     /// This device has moved the pointer.
     private var hasPointed = false
 
-    public init(mode: TouchMode) { (chosen, touch) = (mode, TouchEngine(mode: mode)) }
+    public init(mode: TouchMode, modifiers: HeldModifiers = HeldModifiers()) {
+        (chosen, touch, self.modifiers) = (mode, TouchEngine(mode: mode), modifiers)
+        modifiers.add(self)
+    }
 
     public var mode: TouchMode { touch.mode }
     public func setMode(_ m: TouchMode) {
@@ -134,6 +154,12 @@ public final class SessionControls {
         guard !hasPointed else { return }
         pointer.set(p)
         change { if $0.isStart, $0.overflows { $0.show(pointer.position) } }
+        onLayout()
+    }
+    /// A drag that began in another window goes on here.
+    public func dragged(to p: CGPoint) {
+        (hasPointed, pointerIsUnderFinger) = (true, false)
+        pointer.set(p)
         onLayout()
     }
     public func toggleZoom() { change { $0.toggleZoom(at: mode != .direct ? $0.point(pointer.position) : CGPoint(x: $0.bounds.midX, y: $0.bounds.midY)) } }
@@ -253,7 +279,7 @@ public final class SessionControls {
             case let .pointTo(p):
                 guard !isRemote else { break }
                 pointerIsUnderFinger = mode != .pointer
-                point(to: viewport.normalized(p))
+                point(to: spot(p))
             case let .moveBy(dx, dy, seconds):
                 pointerIsUnderFinger = false
                 pointer.move(dx: dx, dy: dy, seconds: seconds, in: viewport.rect)
@@ -263,6 +289,7 @@ public final class SessionControls {
                 // The pointer may never have moved: say where the click is.
                 if mode != .direct, down { sendPointer() }
                 send(.button(b, down: down))
+                touchHolds = down
                 if !down { keyUsed() }
             case let .scroll(dx, dy): send(.scroll(dx: Double(dx), dy: Double(dy), precise: true))
             case let .pan(dx, dy):
@@ -287,9 +314,13 @@ public final class SessionControls {
     /// For tests: the clock that `frame` uses.
     func rollFrom(_ now: TimeInterval) { rolledAt = now }
 
+    private func spot(_ p: CGPoint) -> CGPoint { crosses && (touchHolds || mouseButtons != 0) ? viewport.unclamped(p) : viewport.normalized(p) }
+
     private func point(to n: CGPoint) {
         pointer.set(n)
-        sendPointer()
+        hasPointed = true
+        send(.move(x: Float(n.x), y: Float(n.y)))
+        onLayout()
     }
 
     private func sendPointer() {
@@ -368,7 +399,7 @@ public final class SessionControls {
 
     public func hover(_ p: CGPoint) {
         pointerIsUnderFinger = false
-        guard isRemote else { return point(to: viewport.normalized(p)) }
+        guard isRemote else { return point(to: spot(p)) }
         // This screen stands for the whole monitor, so the mouse reaches every corner there.
         let b = viewport.bounds
         guard b.width > 0, b.height > 0 else { return }
@@ -392,7 +423,6 @@ public final class SessionControls {
 
     public func tapModifier(_ m: ModifierLatch.Modifier) {
         send(latch.tap(m))
-        onLatch()
     }
 
     public func press(_ strokes: [KeyStroke]) {
@@ -447,7 +477,8 @@ public final class SessionControls {
         hardwareKeys = [:]
         held = nil
         mouseButtons = 0
-        if !latch.releaseAll().isEmpty { onLatch() }
+        touchHolds = false
+        _ = latch.releaseAll()
         send(.releaseAll)
     }
 
@@ -455,7 +486,6 @@ public final class SessionControls {
         let up = latch.used()
         guard !up.isEmpty else { return }
         send(up)
-        onLatch()
     }
 
     private func send(_ strokes: [KeyStroke]) { for s in strokes { send(.key(s.usage, down: s.down)) } }

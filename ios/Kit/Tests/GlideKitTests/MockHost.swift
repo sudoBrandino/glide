@@ -92,6 +92,7 @@ final class Client: @unchecked Sendable {
         private let queue = DispatchQueue(label: "decoder"), backlog = VideoBacklog()
         init(_ frames: @escaping () -> Void, failed: @escaping (String) -> Void) { (self.frames, self.failed) = (frames, failed) }
         var needsKeyframe: Bool { backlog.needsKeyframe }
+        var mayWait: Bool { get { backlog.mayWait } set { backlog.mayWait = newValue } }
         func reset(codec: Codec) { backlog.reset() }
         func decode(_ annexB: Data, keyframe: Bool, _ arrival: FrameArrival) {
             guard backlog.take(keyframe: keyframe) else { return }

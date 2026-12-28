@@ -4,9 +4,15 @@ import SwiftUI
 import UIKit
 
 /// A thin handle at the edge. Pulled or tapped it is the bar; a touch on the picture puts it away again.
-struct SessionBar: View {
-    @ObservedObject var model: SessionModel
+struct EdgeBar<Items: View, End: View>: View {
+    @ObservedObject var model: PictureModel
     var size: CGSize
+    /// Of `items`.
+    var count: Int
+    /// `isRight`: the bar is at the right edge.
+    @ViewBuilder var items: (_ isRight: Bool) -> Items
+    /// Apart from the others: leaving.
+    @ViewBuilder var end: (_ isRight: Bool) -> End
     @Environment(\.accessibilityReduceMotion) private var still
     @State private var place = Preferences.handle
     @State private var drag: CGPoint?
@@ -14,7 +20,8 @@ struct SessionBar: View {
     /// iOS can end a drag without a word, at the bottom edge for example.
     @GestureState private var isDragged = false
 
-    private static let button: CGFloat = 48, margin: CGFloat = 8
+    private var button: CGFloat { BarButton.side }
+    private let margin: CGFloat = 8
 
     var body: some View {
         ZStack {
@@ -89,32 +96,41 @@ struct SessionBar: View {
     // MARK: The bar
 
     /// With little height, above a keyboard for example, it lies down.
-    private var lies: Bool { size.height < length + 2 * Self.margin }
-    private var length: CGFloat { CGFloat(count) * Self.button + 8 + Self.button }
-    private var count: Int { 2 + (model.offersPaste ? 1 : 0) + (model.offersDisplays ? 1 : 0) }
+    private var lies: Bool { size.height < length + 2 * margin }
+    private var length: CGFloat { CGFloat(count) * button + 8 + button }
 
-    private var whole: CGSize { lies ? CGSize(width: length, height: Self.button) : CGSize(width: Self.button, height: length) }
-    private var middle: CGPoint { place.center(CGSize(width: whole.width + 2 * Self.margin, height: whole.height + 2 * Self.margin), in: size) }
+    private var whole: CGSize { lies ? CGSize(width: length, height: button) : CGSize(width: button, height: length) }
+    private var middle: CGPoint { place.center(CGSize(width: whole.width + 2 * margin, height: whole.height + 2 * margin), in: size) }
 
     private var bar: some View {
         (lies ? AnyLayout(HStackLayout(spacing: 8)) : AnyLayout(VStackLayout(spacing: 8))) {
-            (lies ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))) {
-                BarButton(title: "Keyboard", symbol: "keyboard", isRight: place.isRight, side: Self.button) {
-                    model.showsBar = false
-                    model.showsKeyboard = true
-                }
-                if model.offersPaste { paste }
-                if model.offersDisplays { DisplayMenu(model: model, side: Self.button) }
-                MoreMenu(model: model, side: Self.button)
-            }
-            .background(BarBack(shape: Capsule()))
-            BarButton(title: "Leave \(model.state.name)", symbol: "xmark", isRight: place.isRight, side: Self.button) { model.close() }
-                .background(BarBack(shape: Circle()))
-                .accessibilityIdentifier("disconnect")
+            (lies ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))) { items(place.isRight) }
+                .background(BarBack(shape: Capsule()))
+            end(place.isRight).background(BarBack(shape: Circle()))
         }
         .foregroundStyle(.white)
         .position(middle)
         .accessibilityAction(.escape) { model.showsBar = false }
+    }
+}
+
+/// The bar of the session's own window.
+struct SessionBar: View {
+    @ObservedObject var model: SessionModel
+    var size: CGSize
+
+    private var count: Int { 2 + (model.offersPaste ? 1 : 0) + (model.offersDisplays ? 1 : 0) }
+
+    var body: some View {
+        EdgeBar(model: model, size: size, count: count) { isRight in
+            KeyboardButton(model: model, isRight: isRight)
+            if model.offersPaste { paste }
+            if model.offersDisplays { DisplayMenu(model: model, side: BarButton.side) }
+            MoreMenu(model: model, side: BarButton.side)
+        } end: { isRight in
+            BarButton(title: "Leave \(model.state.name)", symbol: "xmark", isRight: isRight) { model.close() }
+                .accessibilityIdentifier("disconnect")
+        }
     }
 
     /// The system's own button: iOS then doesn't ask whether Glide may read the clipboard.
@@ -131,8 +147,13 @@ struct SessionBar: View {
         .tint(Color(white: 0.2))
         // It grows with the text, the bar doesn't.
         .dynamicTypeSize(.large)
-        .frame(width: Self.button, height: Self.button)
+        .frame(width: BarButton.side, height: BarButton.side)
     }
+}
+
+extension PictureModel {
+    var zoomTitle: String { isZoomed ? "Whole picture" : "Zoom in" }
+    var zoomSymbol: String { isZoomed ? "arrow.down.right.and.arrow.up.left" : "plus.magnifyingglass" }
 }
 
 /// Under everything that lies on the picture: white words can be read on it, also over a white window.
@@ -143,26 +164,38 @@ struct BarBack<S: InsettableShape>: View {
     }
 }
 
+struct KeyboardButton: View {
+    var model: PictureModel
+    var isRight: Bool
+
+    var body: some View {
+        BarButton(title: "Keyboard", symbol: "keyboard", isRight: isRight) {
+            model.showsBar = false
+            model.showsKeyboard = true
+        }
+    }
+}
+
 /// A symbol. A long press shows its name.
-private struct BarButton: View {
+struct BarButton: View {
+    static let side: CGFloat = 48
     var title: String
     var symbol: String
     var isRight: Bool
-    var side: CGFloat
     var act: () -> Void
     @State private var named = false
 
     var body: some View {
         Image(systemName: symbol)
             .font(.system(size: 18, weight: .medium))
-            .frame(width: side, height: side)
+            .frame(width: Self.side, height: Self.side)
             .contentShape(Rectangle())
             .overlay(alignment: isRight ? .trailing : .leading) {
                 if named {
                     Text(title).font(.subheadline.weight(.medium)).fixedSize()
                         .padding(.horizontal, 12).padding(.vertical, 8)
                         .background(BarBack(shape: Capsule()))
-                        .padding(isRight ? .trailing : .leading, side + 10)
+                        .padding(isRight ? .trailing : .leading, Self.side + 10)
                         .transition(.opacity)
                 }
             }
@@ -185,14 +218,57 @@ private struct DisplayMenu: View {
         BarMenu(title: "Displays", symbol: "rectangle.on.rectangle", id: "displays") {
             model.keepBar()
             guard let displays = model.state.displays else { return [] }
-            return displays.list.map { d in
+            let all = displays.list.map { d in
                 UIAction(title: displays.shortName(d.id), state: d.id == displays.streamed ? .on : .off) { _ in
                     model.showsBar = false
                     model.link.selectDisplay(d.id)
                 }
             }
+            return model.state.offersExtraDisplays ? [UIMenu(options: .displayInline, children: all)] + others(displays) : all
         }
         .frame(width: side, height: side)
+    }
+
+    /// The others, at the same time.
+    private func others(_ displays: ViewerDisplays) -> [UIMenuElement] {
+        let state = model.state, more = state.otherDisplays
+        var menus: [UIMenuElement] = []
+        if model.isOnMonitor {
+            menus.append(UIMenu(title: "Show on this \(AppModel.shared.words.device)", image: UIImage(systemName: AppModel.shared.words.device.lowercased()), children: more.map { d in
+                let isOn = model.second?.display == d.id
+                return UIAction(title: displays.shortName(d.id), attributes: isOn || canOpen(d.id, instead: model.second) ? [] : .disabled, state: isOn ? .on : .off) { _ in
+                    model.showsBar = false
+                    model.showHere(isOn ? nil : d.id)
+                }
+            }))
+        }
+        if UIApplication.shared.supportsMultipleScenes {
+            menus.append(UIMenu(title: "Open in new window", image: UIImage(systemName: "macwindow.badge.plus"), children: more.map { d in
+                let name = displays.shortName(d.id)
+                if let w = ExtraDisplayController.window(of: d.id, model.link) {
+                    return UIMenu(title: name, image: UIImage(systemName: "checkmark"), children: [
+                        UIAction(title: "Show the window", image: UIImage(systemName: "macwindow")) { _ in
+                            model.showsBar = false
+                            w.bringForward(from: model.picture.window?.windowScene)
+                        },
+                        UIAction(title: "Close the window", image: UIImage(systemName: "xmark")) { _ in
+                            model.showsBar = false
+                            w.model.close()
+                        },
+                    ])
+                }
+                return UIAction(title: name, attributes: canOpen(d.id) ? [] : .disabled) { _ in
+                    model.showsBar = false
+                    ExtraDisplayController.open(d.id, of: model)
+                }
+            }))
+        }
+        return menus
+    }
+
+    private func canOpen(_ display: UInt32, instead: ExtraDisplayModel? = nil) -> Bool {
+        let state = model.state
+        return state.extra(showing: display) == nil && (state.hasRoomForExtraDisplay || instead?.pane != nil)
     }
 }
 
@@ -236,10 +312,11 @@ private struct MoreMenu: View {
         if state.soundOffered || state.muted {
             picture.append(entry(state.muted ? "Sound on" : "Mute", state.muted ? "speaker.wave.2" : "speaker.slash") { model.toggleMute() })
         }
-        if !model.isOnMonitor {
-            picture.append(entry(model.isZoomed ? "Whole picture" : "Zoom in", model.isZoomed ? "arrow.down.right.and.arrow.up.left" : "plus.magnifyingglass") { model.controls.toggleZoom() })
+        // With a monitor, what this screen shows beside it.
+        if let here: PictureModel = model.isOnMonitor ? model.second : model {
+            picture.append(entry(here.zoomTitle, here.zoomSymbol) { here.controls.toggleZoom() })
             let on = model.mode == .trackpad
-            picture.append(entry("Use as a trackpad", "rectangle.and.hand.point.up.left", isOn: on) { model.setMode(on ? Preferences.ownMode : .trackpad) })
+            picture.append(entry("Use as a trackpad", "rectangle.and.hand.point.up.left", isOn: on) { model.chooseMode(on ? Preferences.ownMode : .trackpad) })
         }
         if UIDevice.current.userInterfaceIdiom == .pad, state.caps.contains(.relative) {
             picture.append(entry("Capture the pointer", "cursorarrow.motionlines") { model.isCaptured = true })

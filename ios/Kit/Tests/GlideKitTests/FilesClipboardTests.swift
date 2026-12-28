@@ -79,7 +79,7 @@ final class FilesClipboardTests: XCTestCase {
         let hex = try XCTUnwrap(line.range(of: "caps=0b[01]+", options: .regularExpression), String(line))
         let caps = CodecCaps(rawValue: try XCTUnwrap(UInt32(line[hex].dropFirst(7), radix: 2)))
         XCTAssertTrue(caps.contains(.files) && caps.contains(.clipboardSwitch))
-        for no in [CodecCaps.streams, .secureScreens, .clipboard, .fileClip, .viewerFileClip] { XCTAssertTrue(caps.isDisjoint(with: no), "\(no)") }
+        for no in [CodecCaps.secureScreens, .clipboard, .fileClip, .viewerFileClip] { XCTAssertTrue(caps.isDisjoint(with: no), "\(no)") }
         XCTAssertTrue(until(5) { c.state.files != nil })
         XCTAssertEqual(c.state.files, ViewerFiles.State(sends: true, gets: true), "no folders without the host's word")
         XCTAssertTrue(c.state.clipboard && c.state.clipboardImages)

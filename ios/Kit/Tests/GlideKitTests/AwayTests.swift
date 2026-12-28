@@ -118,7 +118,7 @@ final class AwayTests: XCTestCase {
         // What it announces is the same as at home.
         let said = try XCTUnwrap(host.log.components(separatedBy: "caps=0b").dropFirst().first?.prefix { "01".contains($0) })
         let caps = CodecCaps(rawValue: try XCTUnwrap(UInt32(said, radix: 2)))
-        XCTAssertTrue(caps.isDisjoint(with: [.streams, .secureScreens]), "\(said)")
+        XCTAssertTrue(caps.isDisjoint(with: [.secureScreens]), "\(said)")
 
         // Leaving ends the call, on both sides.
         c.link.close()

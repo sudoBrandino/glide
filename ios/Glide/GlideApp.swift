@@ -26,6 +26,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication, configurationForConnecting session: UISceneSession, options: UIScene.ConnectionOptions) -> UISceneConfiguration {
         let c = UISceneConfiguration(name: nil, sessionRole: session.role)
         if session.role == .windowExternalDisplayNonInteractive { c.delegateClass = MonitorScene.self }
+        else if ExtraScene.isMeant(session, options) { c.delegateClass = ExtraScene.self }
         return c
     }
 }

@@ -28,6 +28,7 @@ Use your Mac, Windows PC or Linux computer from your iPhone or iPad. Needs Glide
 > AT HOME ON THE IPAD
 > • Use a keyboard, trackpad or mouse. Apple Pencil works as a pointer.
 > • Split View and several windows, each with a computer of its own.
+> • See several displays of a computer at once, each in its own window, or one on a connected monitor and one on the iPad.
 >
 > YOUR COMPUTERS AT A GLANCE
 > • The list shows each computer's screen as you left it. The picture stays on your device, is never one of a lock screen, and can be turned off.
@@ -40,9 +41,6 @@ Use your Mac, Windows PC or Linux computer from your iPhone or iPad. Needs Glide
 > • No account, no ads, no tracking.
 > • Every connection is encrypted from end to end. You pair a computer once, with six digits.
 > • The app looks at your clipboard only when you tap Paste or Type the clipboard.
->
-> NOT IN THIS VERSION
-> • Seeing several displays at once. You can switch between them.
 >
 > Glide is open source.
 

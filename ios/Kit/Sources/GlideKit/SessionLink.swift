@@ -11,6 +11,8 @@ public protocol LinkVideo: AnyObject {
     func decode(_ annexB: Data, keyframe: Bool, _ arrival: FrameArrival)
     /// It left pictures out, has caught up, and the whole picture it asked for hasn't come.
     var needsKeyframe: Bool { get }
+    /// `VideoBacklog.mayWait`: false while other displays come through the same connection.
+    var mayWait: Bool { get set }
     func invalidate()
 }
 
@@ -59,6 +61,10 @@ public struct LinkState: Equatable, Sendable {
     public var host = HostType.unknown
     public var video: VideoConfig?
     public var displays: ViewerDisplays?
+    /// How many displays the other computer sends beside the first one; 0 = it can't.
+    public var streamCapsMax: UInt8 = 0
+    /// Those that are open (`SessionLink.openExtraDisplay`).
+    public var extras: [ExtraDisplay] = []
     public var pairing: PairingPrompt?
     /// The host's key isn't the one it was paired with.
     public var keyChanged = false
@@ -196,6 +202,8 @@ public final class SessionLink: @unchecked Sendable {
     public var onCursor: @Sendable (Cursor) -> Void = { _ in }
     /// Where the other computer says its pointer is, 0...1 of the picture.
     public var onHostPointer: @Sendable (CGPoint) -> Void = { _ in }
+    /// A drag that began in the window of another display goes on here, 0...1 of the picture.
+    public var onDragged: @Sendable (CGPoint) -> Void = { _ in }
     public var onStats: @Sendable (SessionStats) -> Void = { _ in }
     /// What to do with the picture that is shown now, or was taken before (`PictureRule`), and the key of the computer
     /// that it is from.
@@ -259,7 +267,10 @@ public final class SessionLink: @unchecked Sendable {
     private var streamStart = 0.0
     private var gotPicture = false
     private var rttMs: Double?
+    /// The session's own window is on the screen.
     private var visible = true
+    /// Any of its windows is.
+    private var anyVisible: Bool { visible || streams.areShown }
     private var online = true
     private var leaving: DispatchWorkItem?
     private var over = false
@@ -267,7 +278,7 @@ public final class SessionLink: @unchecked Sendable {
     private var typing = ClipboardTyping()
     private var input = ViewerInput()
     private var scroll = ScrollAccumulator()
-    private var pen = ViewerPen()
+    private var pen = SessionPen<ViewerPanes.Pane>()
     private var penTimer: DispatchSourceTimer?
     private var pads = ViewerPads(on: true)
     private var padTimer: DispatchSourceTimer?
@@ -278,6 +289,12 @@ public final class SessionLink: @unchecked Sendable {
     private var cursors: [UInt32: Cursor] = [:]
     private var cursorBytes = 0
     private var lastKeyframeRequest = -Double.infinity
+    /// The displays beside the main one (§13).
+    private let streams: LinkStreams
+    /// The display from last time was asked for: the host still says that it sends another one.
+    private var restoring: UInt32?
+    private let extraLock = NSLock()
+    private var lastExtra = 0
     private var clipOffer: ViewerClipboard.Offer?
     private var clipOn = false
     private var clipSeq: UInt32 = 0
@@ -306,10 +323,17 @@ public final class SessionLink: @unchecked Sendable {
         self.setup = setup
         self.store = store
         size = PictureSize(pixels: screen)
+        streams = LinkStreams(queue: queue)
         power = HostPower(device: setup.words.device, canWake: false)
         state.label = setup.label
         state.host = setup.host
         state.muted = setup.muted
+        streams.mainSize = { [weak self] in self?.size.request ?? (0, 0) }
+        streams.onChange = { [weak self] in self?.extrasChanged() }
+        streams.onMainCursor = { [weak self] in self?.onCursor($0) }
+        streams.onMainDragged = { [weak self] in self?.onDragged($0) }
+        streams.onUnplugged = { [weak self] in self?.say("“\($0)” went away.") }
+        streams.log = { [weak self] in self?.log($0) }
         keptFiles.onOver = { [weak self] _ in self?.queue.async { if let self, !self.over { self.say(FileWords.interrupted) } } }
     }
 
@@ -337,6 +361,7 @@ public final class SessionLink: @unchecked Sendable {
         queue.async {
             self.over = true
             self.drop("closed here", left: true)
+            self.endExtras()
             self.state.phase = .stopped
         }
     }
@@ -385,13 +410,17 @@ public final class SessionLink: @unchecked Sendable {
             guard !self.over else { return }
             self.store.update { _ = $0.forget(self.setup.target) }
             self.drop("pairing again", left: true)
+            self.endExtras()
             self.state.keyChanged = false
             self.state.trouble = nil
             self.connect()
         }
     }
 
-    public func send(_ i: LinkInput) { queue.async { if !self.stopsTyping(i) { self.apply(i) } } }
+    /// `extra`: the window of another display that it was done in (`openExtraDisplay`); nil = the session's own.
+    public func send(_ i: LinkInput, in extra: Int? = nil) {
+        queue.async { if !self.stopsTyping(i) { self.apply(i, in: extra.map { .side($0) } ?? .main) } }
+    }
 
     public func setMuted(_ on: Bool) {
         queue.async {
@@ -407,7 +436,7 @@ public final class SessionLink: @unchecked Sendable {
 
     public func selectDisplay(_ id: UInt32) { queue.async { if self.state.displays != nil { self.write(.selectDisplay(id: id)) } } }
 
-    public func refreshPicture() { queue.async { if self.state.phase == .streaming { self.requestKeyframe() } } }
+    public func refreshPicture() { queue.async { if self.state.phase == .streaming { self.requestKeyframe(); self.streams.refresh() } } }
 
     /// The zoom, or the screen the picture is on, changed.
     public func setZoom(_ z: CGFloat) { queue.async { self.size.setZoom(z, now: self.now); self.tellSize() } }
@@ -418,12 +447,21 @@ public final class SessionLink: @unchecked Sendable {
         queue.async { [self] in
             guard !self.over, self.visible else { return }
             self.visible = false
-            self.padsWanted = false
-            self.lookAtPads()
-            self.apply(.releaseAll)
+            self.windowLeft()
             if self.state.phase == .streaming, let v = self.state.video { self.video?.reset(codec: v.codec) }
-            self.leaving = self.after(Self.keptInBackground) { [weak self] in self?.leave() }
+            // Others are still looked at: only this picture stops.
+            if self.streams.areShown { self.streams.showMain(false) }
         }
+    }
+
+    /// One of the session's windows left the screen.
+    private func windowLeft() {
+        apply(.releaseAll)
+        guard !anyVisible else { return }
+        padsWanted = false
+        lookAtPads()
+        leaving?.cancel()
+        leaving = after(Self.keptInBackground) { [weak self] in self?.leave() }
     }
 
     /// iOS is about to stop the app. `done` is called when the other side knows.
@@ -432,7 +470,7 @@ public final class SessionLink: @unchecked Sendable {
     private func leave() {
         leaving?.cancel()
         leaving = nil
-        guard !visible, !over, state.phase != .stopped, state.phase != .paused else { return }
+        guard !anyVisible, !over, state.phase != .stopped, state.phase != .paused else { return }
         if state.phase == .streaming, power.ended(now: now) == .restarting { waitForRestart() }
         drop("in the background")
         state.phase = .paused
@@ -444,17 +482,79 @@ public final class SessionLink: @unchecked Sendable {
         queue.async {
             guard !self.over, !self.visible else { return }
             self.visible = true
-            self.leaving?.cancel()
-            self.leaving = nil
-            switch self.state.phase {
-            case .streaming: self.requestKeyframe()
-            case .paused, .idle:
-                self.backoff.reset()
-                self.awayRests = AwayRests()
-                self.connect()
-            default: break
-            }
+            self.streams.showMain(true)
+            if self.state.phase == .streaming { self.requestKeyframe() }
+            self.windowCame()
         }
+    }
+
+    private func windowCame() {
+        leaving?.cancel()
+        leaving = nil
+        guard state.phase == .paused || state.phase == .idle else { return }
+        backoff.reset()
+        awayRests = AwayRests()
+        connect()
+    }
+
+    // MARK: Other displays at the same time (§13)
+
+    /// Shows one more display of `LinkState.otherDisplays`, in a window of `pixels`. The result is its number for everything
+    /// below, and in `LinkState.extras`; `output.onEnd` is called once when it is over, also when it can't be opened. It
+    /// stays through a lost connection. Nothing is sent for other displays before this.
+    @discardableResult
+    public func openExtraDisplay(_ display: UInt32, pixels: CGSize, _ output: ExtraOutput) -> Int {
+        let id = extraLock.withLock { lastExtra += 1; return lastExtra }
+        queue.async {
+            guard !self.over, self.state.phase == .streaming else { return output.onEnd(.refused) }
+            self.streams.open(display, as: id, pixels: pixels, output)
+        }
+        return id
+    }
+
+    public func closeExtraDisplay(_ id: Int) {
+        queue.async {
+            self.sendPen(self.pen.left(.side(id)))  // while its stream is still there to say so
+            self.streams.close(id)
+            if !self.over, !self.anyVisible, self.leaving == nil { self.windowLeft() }
+        }
+    }
+
+    /// The window that is used now; nil = the session's own. The other computer sends that display first when it gets tight.
+    public func focusStream(_ id: Int?) { queue.async { self.streams.focus(id) } }
+
+    /// Its window, or the zoom in it, changed.
+    public func resizeExtraDisplay(_ id: Int, pixels: CGSize) { queue.async { self.streams.setPixels(id, pixels) } }
+    public func zoomExtraDisplay(_ id: Int, _ z: CGFloat) { queue.async { self.streams.setZoom(id, z) } }
+
+    /// Its window left the screen, or is back. Meanwhile the other computer sends nothing for it.
+    public func showExtraDisplay(_ id: Int, _ on: Bool) {
+        queue.async {
+            guard !self.over, self.streams.has(id), self.streams.isShown(id) != on else { return }
+            if !on { self.sendPen(self.pen.left(.side(id))) }
+            self.streams.show(id, on)
+            if on { self.windowCame() } else { self.windowLeft() }
+        }
+    }
+
+    private func extrasChanged() {
+        // With several displays none holds up the connection.
+        video?.mayWait = streams.isEmpty
+        if takeExtras() { publish() }
+    }
+
+    private func endExtras() {
+        streams.end()
+        takeExtras()
+    }
+
+    /// Whether anything is new.
+    @discardableResult
+    private func takeExtras() -> Bool {
+        let all = streams.list
+        guard state.extras != all || state.streamCapsMax != streams.max else { return false }
+        (state.extras, state.streamCapsMax) = (all, streams.max)
+        return true
     }
 
     // MARK: Power and the privacy screen (§12)
@@ -593,7 +693,7 @@ public final class SessionLink: @unchecked Sendable {
 
     private func typeOn() {
         let streaming = state.phase == .streaming
-        switch typing.step(.init(window: visible ? 0 : nil, takes: state.typesClipboard, connection: streaming ? generation : nil, host: state.host), at: ProcessInfo.processInfo.systemUptime) {
+        switch typing.step(.init(window: anyVisible ? 0 : nil, takes: state.typesClipboard, connection: streaming ? generation : nil, host: state.host), at: ProcessInfo.processInfo.systemUptime) {
         case .wait: break
         case let .send(m):
             for m in m { if case .releaseAll = m { apply(.releaseAll) } else { write(m) } }
@@ -735,22 +835,23 @@ public final class SessionLink: @unchecked Sendable {
 
     // MARK: Input
 
-    private func apply(_ i: LinkInput) {
+    private func apply(_ i: LinkInput, in pane: ViewerPanes.Pane = .main) {
         // Also without a session: a pen that touches since before the next one is no pen there until it was lifted.
         switch i {
-        case let .pen(p): return sendPen(pen.pen(p, takes: gate.isOpen && state.takesPen, at: now).send)
-        case .penLeft: return sendPen(pen.left())
+        case let .pen(p): return sendPen(pen.pen(p, in: pane, takes: gate.isOpen && state.takesPen, at: now).send)
+        case .penLeft: return sendPen(pen.left(pane))
         default: break
         }
         guard state.phase == .streaming else { return }
         switch i {
-        case let .move(x, y): if gate.isOpen { write(.mouseMove(x: x, y: y)) }
+        case let .move(x, y): if gate.isOpen { point(streams.place(x, y, from: pane)) }
         case let .delta(dx, dy):
             guard gate.isOpen else { return }
             for m in input.motion(dx: dx, dy: dy) { write(m) }
         case let .button(b, down): if gate.button(b, down: down) { write(.mouseButton(button: b, down: down)) }
         case let .scroll(dx, dy, precise):
             guard gate.isOpen, let n = scroll.add(dx: dx, dy: dy, precise: precise) else { return }
+            point(streams.bringPointer(to: pane))
             write(input.scroll(dx: n.dx, dy: n.dy, precise: precise))
         case let .key(usage, down): if gate.key(usage, down: down) { write(.key(usage: usage, down: down)) }
         case let .text(s):
@@ -771,14 +872,19 @@ public final class SessionLink: @unchecked Sendable {
         }
     }
 
-    private func sendPen(_ states: [PenState]) {
-        for p in states { write(.pen(p)) }
+    private func point(_ to: (stream: UInt8, x: Float, y: Float)?) {
+        if let to { write(.mouseMove(x: to.x, y: to.y).about(to.stream)) }
+    }
+
+    /// The other computer ends the pen itself where a stream ends.
+    private func sendPen(_ states: [SessionPen<ViewerPanes.Pane>.Sent]) {
+        for (pane, p) in states { if let n = streams.stream(of: pane) { write(.pen(p).about(n)) } }
         guard pen.held, penTimer == nil else { return }
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + 0.25, repeating: 0.25)
         t.setEventHandler { [weak self] in
             guard let self else { return }
-            for p in self.pen.tick(at: self.now) { self.write(.pen(p)) }
+            for (pane, p) in self.pen.tick(at: self.now) { if let n = self.streams.stream(of: pane) { self.write(.pen(p).about(n)) } }
             guard !self.pen.held else { return }
             self.penTimer?.cancel()
             self.penTimer = nil
@@ -807,7 +913,7 @@ public final class SessionLink: @unchecked Sendable {
     }
 
     private func lookAtPads() {
-        let on = padsWanted && visible && state.phase == .streaming && gate.isOpen
+        let on = padsWanted && anyVisible && state.phase == .streaming && gate.isOpen
         withPads { $0.focus(on, $1, &$2) }
     }
 
@@ -1140,7 +1246,7 @@ public final class SessionLink: @unchecked Sendable {
         guard state.phase == .streaming, way?.interface == nil else { return }
         let gen = generation
         _ = after(s) { [weak self] in
-            guard let self, gen == self.generation, self.state.phase == .streaming, self.race == nil, !self.addressOnly, self.visible else { return }
+            guard let self, gen == self.generation, self.state.phase == .streaming, self.race == nil, !self.addressOnly, self.anyVisible else { return }
             guard self.copying == nil, !self.pasting, !self.typing.isOn, self.state.asks == nil, self.files?.moves != true else { return self.lookForDirectWay(after: 3) }
             guard let c = try? self.store.load(), let pin = c.pinnedKey(for: self.setup.target) else { return }
             let ways = self.directWays(c)
@@ -1160,14 +1266,9 @@ public final class SessionLink: @unchecked Sendable {
             self.queue.async { if gen == self.generation { self.decoderFailed(why) } }
         }
         sound = makeSound(state.muted)
+        video?.mayWait = streams.isEmpty
         videoOnUdp = false
-        if setup.udp {
-            let u = UdpViewer(queue: queue) { [weak ch] m in ch?.send(ClientMessage.udp(m).encoded) }
-            u.interface = way?.interface
-            // From anywhere, a port of the tunnel's stands for the computer. It takes video only once the way is direct.
-            if let carrier { u.tunnelPort = { carrier.videoPort(for: $0) } }
-            u.log = { [weak self] in self?.log($0) }
-            u.onReceived = { [meter] in meter.received(bytes: $0) }
+        if let u = makeUdp(ch) {
             u.onFrame = { [weak self] d in if gen == self?.generation { self?.received(d) } }
             u.onLoss = { [sessionLog] in sessionLog.udpLost(frames: $0, resyncs: $1) }
             u.onPath = { [weak self] on in
@@ -1188,6 +1289,18 @@ public final class SessionLink: @unchecked Sendable {
             guard let self, gen == self.generation else { return }
             self.closed(e)
         }
+    }
+
+    private func makeUdp(_ ch: SecureChannel, stream: UInt8 = 0) -> UdpViewer? {
+        guard setup.udp else { return nil }
+        let u = UdpViewer(queue: queue) { [weak ch] m in ch?.send(ClientMessage.udp(m).about(stream).encoded) }
+        u.interface = way?.interface
+        // From anywhere, a port of the tunnel's stands for the computer. It takes video only once the way is direct, and
+        // only of the main display: another one's offer is declined.
+        if let carrier { u.tunnelPort = { stream == 0 ? carrier.videoPort(for: $0) : nil } }
+        u.log = { [weak self] in self?.log((stream == 0 ? "" : "stream \(stream): ") + $0) }
+        u.onReceived = { [meter] in meter.received(bytes: $0) }
+        return u
     }
 
     private func handshake(_ gen: Int) {
@@ -1258,7 +1371,7 @@ public final class SessionLink: @unchecked Sendable {
         helloSent = true
         // The Mac viewer's, without what this app has nothing for: a host then sends nothing about it. Copied files are
         // that, too: this app looks at the clipboard only when it is told to.
-        var caps = ViewerHello.caps(clipboard: false, files: true, udp: udp != nil).subtracting([.streams, .secureScreens, .viewerFileClip])
+        var caps = ViewerHello.caps(clipboard: false, files: true, udp: udp != nil).subtracting([.secureScreens, .viewerFileClip])
         if sound?.playsOpus != true { caps.remove(.audioOpus) }
         ch.send(ClientMessage.hello(version: GlideHandshake.version, caps: caps, viewW: UInt16(clamping: s.w), viewH: UInt16(clamping: s.h),
                                     mode: .fast, maxFps: UInt8(clamping: setup.maxFps), name: setup.deviceName).encoded)
@@ -1297,6 +1410,7 @@ public final class SessionLink: @unchecked Sendable {
             state.soundOffered = sound?.offered ?? false
             publish()
         case let .udp(p): udp?.handle(p, hostIP: channel?.connection.currentPath?.remoteEndpoint.flatMap(Self.address))
+        case let .stream(m): streams.heard(m)
         case let .videoConfig(cfg):
             udp?.config()  // hands over the last frames before this one
             video?.reset(codec: cfg.codec)
@@ -1321,11 +1435,12 @@ public final class SessionLink: @unchecked Sendable {
             let c = Cursor.shape(w: Int(w), h: Int(h), hotX: Int(hx), hotY: Int(hy), bgra: bgra)
             cursors[id] = c
             cursorBytes += bgra.count
-            onCursor(c)
-        case let .cursorShapeRef(id): onCursor(cursors[id] ?? .standard)
+            streams.cursor(c)
+        case let .cursorShapeRef(id): streams.cursor(cursors[id] ?? .standard)
         case let .cursorPos(x, y, visible):
-            onCursor(.visible(visible))
-            if x.isFinite, y.isFinite { onHostPointer(CGPoint(x: CGFloat(x), y: CGFloat(y))) }
+            let p = x.isFinite && y.isFinite ? CGPoint(x: CGFloat(x), y: CGFloat(y)) : nil
+            streams.hostPointer(p, visible: visible)
+            if let p { onHostPointer(p) }
         case let .hostType(t):
             state.host = t
             pads.host = t
@@ -1391,6 +1506,8 @@ public final class SessionLink: @unchecked Sendable {
             guard let r = state.displays?.changed(to: id, reason: DisplayChangeReason(rawValue: reason), requested: requested) else { return }
             say(r.toast)
             remember(r.memory)
+            restoring = nil
+            if let d = state.displays { streams.onDisplays(main: id, d) }
             followDisplay()
             publish()
         default: break
@@ -1475,6 +1592,11 @@ public final class SessionLink: @unchecked Sendable {
         clipSeq = 0
         clipOn = false
         if let channel, let hostKey { makeFiles(channel, key: hostKey) }
+        restoring = nil
+        if let ch = channel {
+            streams.connected(.init(send: { [weak self] in self?.write($0) }, udp: { [weak self, weak ch] n in ch.flatMap { self?.makeUdp($0, stream: n) } },
+                                    hostIP: { [weak ch] in ch?.connection.currentPath?.remoteEndpoint.flatMap(Self.address) }, host: { [weak self] in self?.state.host ?? .unknown }))
+        }
         power.connected()
         backBy = nil
         awayRests.worked()
@@ -1533,8 +1655,13 @@ public final class SessionLink: @unchecked Sendable {
         } else {
             state.displays = ViewerDisplays(streamed: streamed, selected: selected, list: list)
             let last = (try? store.load())?.lastDisplays[setup.target.pinKey]
-            if let id = state.displays?.restore(last) { write(.selectDisplay(id: id)) }
+            if let id = state.displays?.restore(last) {
+                write(.selectDisplay(id: id))
+                restoring = id
+            }
         }
+        // Another window may show the display that the host begins with: that one isn't taken from it for a moment.
+        if let d = state.displays { streams.onDisplays(main: streamed == 0 ? 0 : restoring ?? streamed, d) }
         followDisplay()
         publish()
     }
@@ -1611,6 +1738,7 @@ public final class SessionLink: @unchecked Sendable {
         write(.ping(clientTimeUs: hostTimeMicros()))
         size.tick(now)
         tellSize()
+        streams.tick()
         if visible { picture(pictureRule.tick(at: now)) }
         sound?.update()
         if video?.needsKeyframe == true { decoderFailed("it was too slow") }
@@ -1656,7 +1784,7 @@ public final class SessionLink: @unchecked Sendable {
         }
         if let b = backBy, now >= b { return stayAway(.restarting) }
         drop(why)
-        guard visible else {
+        guard anyVisible else {
             // In the background nothing is tried again; coming back does.
             state.phase = .paused
             state.overlay.busy(title: SessionCardText.connecting(state.label))
@@ -1679,6 +1807,7 @@ public final class SessionLink: @unchecked Sendable {
     /// Over until the user does something.
     private func stop(_ why: String, _ trouble: Trouble? = nil, last: ClientMessage? = nil) {
         drop(why, last: last)
+        endExtras()
         backBy = nil
         state.trouble = trouble ?? .other(setup.words.fit(why))
         state.phase = .stopped
@@ -1747,6 +1876,9 @@ public final class SessionLink: @unchecked Sendable {
             if let last { ch.sendFinal(last.encoded, drainTimeout: 0.3, sendTimeout: 1) { _ = ch } } else { ch.close() }
         }
         channel = nil
+        streams.lost()
+        takeExtras()
+        restoring = nil
         carrier = nil  // ends with the connection, once everything has arrived
         offeredServer = false
         helloSent = false
