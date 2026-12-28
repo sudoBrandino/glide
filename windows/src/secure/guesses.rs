@@ -964,7 +964,16 @@ mod tests {
     #[test]
     fn empty_answers_never_lock_the_administrator_out() {
         let other = Input::KeyPress { usage: 0x33, modifiers: MOD_ALT };
-        for (what, answer) in [("Enter", ENTER), ("Alt+Y", YES), ("a key beside Enter with Alt", other), ("a click", CLICK)] {
+        let altgr_enter = Input::KeyPress { usage: 0x28, modifiers: MOD_ALTGR };
+        let altgr_keypad_enter = Input::KeyPress { usage: 0x58, modifiers: MOD_ALTGR };
+        for (what, answer) in [
+            ("Enter", ENTER),
+            ("AltGr+Enter", altgr_enter),
+            ("AltGr+keypad Enter", altgr_keypad_enter),
+            ("Alt+Y", YES),
+            ("a key beside Enter with Alt", other),
+            ("a click", CLICK),
+        ] {
             // The same prompt, which stays open: from the second key on they are tries, with the short pauses.
             let (mut g, mut now) = (Guesses::default(), T);
             let mut sent = 0;

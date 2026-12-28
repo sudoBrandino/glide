@@ -248,7 +248,8 @@ impl Hands {
                     (self.typed, self.emptied) = (now.program, false);
                 } else if ENTER.contains(&usage) {
                     if !key_plain {
-                        // Nobody knows what it does, but it doesn't send the field off.
+                        // AltGr+Enter can submit a password on Server 2025. Count the try in Guesses,
+                        // but keep clearing the field in case the key did something else.
                         self.moved = now.program;
                     } else if modifiers == 0 && !self.has_moved(now.program) {
                         // It takes everything in the field, whoever typed it. But if somebody at the PC did, they can have gone
@@ -914,7 +915,7 @@ mod tests {
         }
     }
 
-    /// Only Enter alone sends a field off. With AltGr it goes out with Ctrl and Alt.
+    /// Only plain Enter lets us assume the field is empty. AltGr also sends Ctrl and Alt.
     #[test]
     fn an_enter_with_a_modifier_takes_nobodys_letters() {
         const P: Option<Process> = Some((70, 1));

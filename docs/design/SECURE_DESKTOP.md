@@ -828,11 +828,12 @@ Glide.
   PIN or another account's password. After the eighth and the ninth it has to be somebody at the PC.
 - **Half a password.** When the Mac goes, or another one takes its place, the helper takes back what was typed since
   the last Enter: End, Shift+Home and Backspace, only while the program that got the keys is in front on the secure
-  desktop. If a Tab or a click came after the letters, something else may have the focus. Only Enter without any other key
-  sends the letters off: with AltGr, Ctrl or Alt it counts like a Tab, and with Shift they are taken to be there still. Then
-  the helper also sends
-  Escape, which says no to a prompt but leaves the lock screen's field as it is. After a new look it goes round all
-  buttons with Shift+Tab and does the same at each: 16 stops in one go, however many there are, and the same way back.
+  desktop. If a Tab or a click came after the letters, something else may have the focus. Only plain Enter in the field
+  lets the helper assume the letters are gone. AltGr+Enter can submit a password on Server 2025 and counts as a try even
+  with an empty field. For clearing, the helper assumes the letters may still be there after any modified Enter. With
+  AltGr, Ctrl or Alt it also assumes the focus may have moved. The helper then sends Escape, which says no to a prompt
+  but leaves the lock screen's field as it is. After a new look it goes round all buttons with Shift+Tab and does the
+  same at each, 16 stops in one go, however many there are, and the same way back.
   So the focus is in the field again if somebody typed there, or if only the viewer's own Tabs led away from it:
   otherwise the next Enter would press another button. None of these keys presses a button. A prompt gets Escape again
   until it has gone, and never the round. It gets none if nobody typed there. If somebody at the PC did and then left
