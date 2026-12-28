@@ -835,7 +835,7 @@ private func secureSessionTests() {
     r.pass(1)
     check(r.arrived().isEmpty, "secure: no key goes out while the PC doesn't take any")
     r.pass(60)
-    check(r.s.waitLeft == nil && SecureScreensText.notice(r.s, pc: "PC")!.contains("type it again"), "secure: then type it again")
+    check(r.s.waitLeft == nil && SecureScreensText.notice(r.s, pc: "PC")!.contains("try again"), "secure: then try again")
     r.type(6)
     check(r.arrived() == [.keyPress(usage: 6, modifiers: [])] && SecureScreensText.notice(r.s, pc: "PC") == nil, "secure: and it goes on")
 
@@ -845,7 +845,7 @@ private func secureSessionTests() {
     r.broker!.raw(Data([0x24, 1, 0, 0, 0, 200, 9, 9, 9]))
     r.pump()
     _ = r.broker!.take()
-    check(r.s.waitLeft == nil && SecureScreensText.notice(r.s, pc: "PC")!.contains("type it again"), "secure: an unknown reason only says that input was lost")
+    check(r.s.waitLeft == nil && SecureScreensText.notice(r.s, pc: "PC")!.contains("try again"), "secure: an unknown reason only says that input was lost")
     r.pass(1.1)
     r.type(6)
     check(r.arrived() == [.keyPress(usage: 6, modifiers: [])], "secure: and the connection stays")
@@ -1042,7 +1042,7 @@ private func secureUnseenTests() {
     check(r.arrived().count == 1, "secure unseen: after a second they have seen it")
 
     // The protected connection ends in the middle of a password, and the same screen comes back with an empty field.
-    func lost(_ r: Rig) -> Bool { SecureScreensText.notice(r.s, pc: "PC")?.contains("type it again") == true }
+    func lost(_ r: Rig) -> Bool { SecureScreensText.notice(r.s, pc: "PC")?.contains("try again") == true }
     func again(_ r: Rig, _ meanwhile: () -> Void = {}) {
         r.s.closed(r.conn, now: r.now)
         r.broker = nil
