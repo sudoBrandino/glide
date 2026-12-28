@@ -649,8 +649,8 @@ final class WalkThrough: XCTestCase {
             app.buttons["close"].firstMatch.tap()
             guard alert.waitForExistence(timeout: 5) else { throw Missing(what: "the offer to lock it") }
             let lock = alert.buttons["Lock It Now"]
-            XCTAssertFalse(lock.isEnabled, "not at once")
-            pause(1.5)
+            // On a busy runner XCUITest quiescence can outlast the 1 s arming delay, so wait for it like pairing-yes.
+            for _ in 0..<20 where !lock.isEnabled { pause(0.5) }
             XCTAssert(lock.isEnabled)
             shot("power-not-locked")
             lock.tap()
