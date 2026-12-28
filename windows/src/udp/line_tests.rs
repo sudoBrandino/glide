@@ -601,9 +601,9 @@ fn a_slow_line_keeps_the_session() {
 #[test]
 fn a_pause_is_no_failed_path() {
     // For how long, whether it loses everything, and at most: pictures from in between, and ms until one made
-    // after it shows. In 0.35 s there is no sure sign of a pause yet. After a loss, the viewer first waits a
-    // while for the pictures before.
-    let cases = [(350, false, 20, 500), (500, false, 10, 280), (800, false, 10, 280), (350, true, 12, 420), (500, true, 0, 380), (800, true, 0, 380)];
+    // after it shows. In 0.35 s there is no sure sign of a pause yet. After a loss, a complete resync keyframe
+    // skips past dead earlier frames instead of waiting for their deadlines.
+    let cases = [(350, false, 20, 500), (500, false, 10, 280), (800, false, 10, 280), (350, true, 12, 420), (500, true, 0, 220), (800, true, 0, 220)];
     let run = |(ms, lost, old, new): (u64, bool, usize, u64)| {
         for at in [2100, 2171, 2333] {
             let (from, to) = (at * MS, (at + ms) * MS);

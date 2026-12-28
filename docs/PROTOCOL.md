@@ -2891,6 +2891,10 @@ Each frame is cut into fragments, one per datagram:
   Otherwise, the viewer delivers nothing more of the epoch until a resync point (bit1) is complete,
   and asks for one through `Feedback.resync_after` (§9.4). A viewer that has waited
   `2 s + min(5 · srtt, 2 s)` for a resync point sends `UdpClose(epoch, 2)` (§9.7).
+- **Skipping ahead to a complete keyframe.** If an older message is still incomplete while a later
+  base resync point (bit1 set, bit3 clear, valid base-layer keyframe) is already complete, the viewer
+  skips past the earlier messages at once instead of waiting for their deadlines and delivers from the
+  newest complete base resync point onward (advancing `next_seq` and clearing `resync_after`).
 - **Host retransmission buffer.** The host keeps each message's fragments until `Feedback`
   acknowledges it (`next_seq` past it), and at most 1 s after its last fragment was first sent (so a
   large message paced out slowly still gets its full second of repair) or 32 MiB in all, the oldest

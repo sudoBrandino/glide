@@ -293,8 +293,9 @@ fn shuffled_delivery_is_ordered() {
             order.swap(i, next() as usize % 100);
         }
         for (time, &seq) in order.iter().enumerate() {
-            let msg = frame(seq, FRAME_FLAG_KEYFRAME, 1);
-            let f = Fragment { seq, len: msg.len(), data: &msg, flags: RESYNC, ..part(seq, 0, 1) };
+            let (msg_flags, frag_flags) = if seq == 0 { (FRAME_FLAG_KEYFRAME, RESYNC) } else { (0, 0) };
+            let msg = frame(seq, msg_flags, 1);
+            let f = Fragment { seq, len: msg.len(), data: &msg, flags: frag_flags, ..part(seq, 0, 1) };
             if next() % 5 == 0 {
                 continue;
             }
@@ -302,14 +303,60 @@ fn shuffled_delivery_is_ordered() {
             s.add(f, 1151, time as u64, None);
         }
         for seq in 0..100 {
-            let msg = frame(seq, FRAME_FLAG_KEYFRAME, 1);
-            s.add(Fragment { seq, len: msg.len(), data: &msg, flags: RESYNC, ..part(seq, 0, 1) }, 1151, 100, None);
+            let (msg_flags, frag_flags) = if seq == 0 { (FRAME_FLAG_KEYFRAME, RESYNC) } else { (0, 0) };
+            let msg = frame(seq, msg_flags, 1);
+            s.add(Fragment { seq, len: msg.len(), data: &msg, flags: frag_flags, ..part(seq, 0, 1) }, 1151, 100, None);
         }
         assert_eq!(s.ready.len(), 100);
         for (i, msg) in s.ready.iter().enumerate() {
             assert!(matches!(msg,HostMsg::VideoFrame{frame_id,..} if *frame_id==i as u32));
         }
     }
+}
+
+/// After a pause or burst loss, a complete base resync keyframe is delivered at once instead of
+/// waiting for dead earlier messages to hit their deadlines (§9.3).
+#[test]
+fn skips_incomplete_frames_to_complete_resync_keyframe() {
+    let mut r = Receiver::new(&offer(), None, 0, 0);
+    r.path(path(true, 1), 10);
+    send(&mut r, 0, &fragments(0, RESYNC, &frame(0, FRAME_FLAG_KEYFRAME, 1))[0], 100);
+    assert_eq!(ids(&r), [0]);
+
+    // Missing msg 1 (unseen) and msg 2 (incomplete). Neither a sharp keyframe (msg 3),
+    // nor a non-resync P-frame (msg 4), nor an incomplete resync keyframe (msg 5) skips ahead.
+    send(&mut r, 1, &fragments(2, 0, &frame(2, 0, 1500))[0], 1000);
+    send(&mut r, 2, &fragments(3, INDEPENDENT, &frame(3, FRAME_FLAG_KEYFRAME | FRAME_FLAG_SHARP, 1))[0], 1500);
+    send(&mut r, 3, &fragments(4, 0, &frame(4, 0, 1))[0], 2000);
+    let key5 = fragments(5, RESYNC, &frame(5, FRAME_FLAG_KEYFRAME, 1500));
+    send(&mut r, 4, &key5[0], 2500);
+    assert_eq!(ids(&r), [0]);
+
+    // Completing msg 5 jumps straight over 1..=4 without waiting for their 180+ ms deadlines,
+    // delivers 5 immediately, and drops all NACKs for the skipped frames.
+    send(&mut r, 5, &key5[1], 3000);
+    assert_eq!(ids(&r), [0, 5]);
+    r.tick(15_000);
+    let fb = reports(&r).pop().unwrap();
+    assert_eq!((fb.next, fb.resync_after), (6, u32::MAX));
+    assert!(fb.nacks.is_empty());
+
+    // An incomplete resync keyframe in between is also skipped when a later complete one arrives.
+    let mut s = Stream::default();
+    let k0 = frame(0, FRAME_FLAG_KEYFRAME, 1);
+    s.add(Fragment { seq: 0, len: k0.len(), data: &k0, flags: RESYNC, ..part(0, 0, 1) }, 1151, 0, None);
+    let bad = frame(1, 0, 1500);
+    let bad_p = fragments(1, 0, &bad);
+    let Payload::Fragment(f1) = Payload::decode(&bad_p[0], 1151, true).unwrap() else { unreachable!() };
+    s.add(f1, 1151, 1000, None);
+    let k2_big = fragments(2, RESYNC, &frame(2, FRAME_FLAG_KEYFRAME, 1500));
+    let Payload::Fragment(f2) = Payload::decode(&k2_big[0], 1151, true).unwrap() else { unreachable!() };
+    s.add(f2, 1151, 2000, None);
+    let k3 = frame(3, FRAME_FLAG_KEYFRAME, 1);
+    s.add(Fragment { seq: 3, len: k3.len(), data: &k3, flags: RESYNC, ..part(3, 0, 1) }, 1151, 3000, None);
+    let delivered: Vec<u32> = s.ready.iter().map(|m| match m { HostMsg::VideoFrame { frame_id, .. } => *frame_id, _ => unreachable!() }).collect();
+    assert_eq!(delivered, [0, 3]);
+    assert_eq!(s.abandoned, [1, 2]);
 }
 
 /// The host sends only the first part of a keyframe before it hears from the viewer, which says nothing

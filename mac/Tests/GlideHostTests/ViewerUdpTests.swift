@@ -160,6 +160,29 @@ import Testing
         #expect(fb.nextSeq == 10 && fb.rxPackets == 12 && fb.resyncAfter == .max)
     }
 
+    @Test func skipsIncompleteFramesToCompleteKeyframe() throws {
+        let rig = Rig(), resync = UdpFragment.resync
+        rig.path(true, 1, at: 10)
+        rig.send(0, Self.fragments(0, resync, Self.frame(0, key: true))[0], 100)
+        #expect(rig.ids == [0])
+
+        // Missing msg 1 (unseen) and msg 2 (incomplete). Sharp keyframes, P-frames, and incomplete
+        // resync keyframes do not trigger a skip.
+        rig.send(1, Self.fragments(2, 0, Self.frame(2, 1500))[0], 1000)
+        rig.send(2, Self.fragments(3, UdpFragment.independent, Self.frame(3, key: true, sharp: true))[0], 1500)
+        rig.send(3, Self.fragments(4, 0, Self.frame(4))[0], 2000)
+        let key5 = Self.fragments(5, resync, Self.frame(5, key: true, 1500))
+        rig.send(4, key5[0], 2500)
+        #expect(rig.ids == [0])
+
+        // Completing msg 5 skips 1...4 immediately without waiting for their deadlines and clears NACKs.
+        rig.send(5, key5[1], 3000)
+        #expect(rig.ids == [0, 5])
+        rig.r.tick(nowUs: 15_000)
+        let fb = try #require(rig.reports.last)
+        #expect(fb.nextSeq == 6 && fb.resyncAfter == .max && fb.nacks.isEmpty)
+    }
+
     @Test func framesBeforeTheirPathAndASilentHost() {
         var rig = Rig()
         let resync = UdpFragment.resync

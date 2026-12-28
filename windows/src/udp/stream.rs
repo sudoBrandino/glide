@@ -195,31 +195,59 @@ impl Stream {
         true
     }
 
+    fn is_resync_key(&self, m: &Message) -> bool {
+        m.holes.is_empty()
+            && m.flags == RESYNC
+            && m.bytes.first() == Some(&MSG_VIDEO_FRAME)
+            && self.filter.as_ref().is_none_or(|filter| filter(&m.bytes))
+            && matches!(
+                HostMsg::decode_slice(&m.bytes),
+                Ok(HostMsg::VideoFrame { flags, .. }) if flags & (FRAME_FLAG_KEYFRAME | FRAME_FLAG_SHARP) == FRAME_FLAG_KEYFRAME
+            )
+    }
+
     fn drain(&mut self, now: u64) {
-        while self.slots.front().and_then(|s| s.message.as_ref()).is_some_and(|m| m.holes.is_empty()) {
-            let seq = self.next;
-            self.next += 1;
-            let m = self.slots.pop_front().unwrap().message.unwrap();
-            self.buffered -= m.bytes.len();
-            if m.bytes[0] != MSG_VIDEO_FRAME || self.filter.as_ref().is_some_and(|filter| !filter(&m.bytes)) {
-                self.lost(seq, now);
-                continue;
+        loop {
+            while self.slots.front().and_then(|s| s.message.as_ref()).is_some_and(|m| m.holes.is_empty()) {
+                let seq = self.next;
+                self.next += 1;
+                let m = self.slots.pop_front().unwrap().message.unwrap();
+                self.buffered -= m.bytes.len();
+                if m.bytes[0] != MSG_VIDEO_FRAME || self.filter.as_ref().is_some_and(|filter| !filter(&m.bytes)) {
+                    self.lost(seq, now);
+                    continue;
+                }
+                let Ok(msg @ HostMsg::VideoFrame { flags, .. }) = HostMsg::decode_slice(&m.bytes) else {
+                    self.lost(seq, now);
+                    continue;
+                };
+                let key = m.flags == RESYNC && flags & (FRAME_FLAG_KEYFRAME | FRAME_FLAG_SHARP) == FRAME_FLAG_KEYFRAME;
+                if key {
+                    self.resync_after = None;
+                    self.waiting_since = None;
+                } else if seq == 0 {
+                    self.lost(seq, now);
+                    continue;
+                } else if self.resync_after.is_some() {
+                    continue;
+                }
+                self.ready.push(msg);
             }
-            let Ok(msg @ HostMsg::VideoFrame { flags, .. }) = HostMsg::decode_slice(&m.bytes) else {
-                self.lost(seq, now);
-                continue;
+            // If an older message is still incomplete while a later base resync keyframe is already
+            // complete, jump straight to the newest such keyframe instead of waiting for old deadlines (§9.3).
+            let Some(k) = (1..self.slots.len()).rev().find(|&i| self.slots[i].message.as_ref().is_some_and(|m| self.is_resync_key(m))) else {
+                break;
             };
-            let key = m.flags == RESYNC && flags & (FRAME_FLAG_KEYFRAME | FRAME_FLAG_SHARP) == FRAME_FLAG_KEYFRAME;
-            if key {
-                self.resync_after = None;
-                self.waiting_since = None;
-            } else if seq == 0 {
-                self.lost(seq, now);
-                continue;
-            } else if self.resync_after.is_some() {
-                continue;
+            for _ in 0..k {
+                let seq = self.next;
+                self.next += 1;
+                if let Some(m) = self.slots.pop_front().and_then(|s| s.message) {
+                    self.buffered -= m.bytes.len();
+                }
+                self.lost_frames += 1;
+                #[cfg(test)]
+                self.abandoned.push(seq);
             }
-            self.ready.push(msg);
         }
     }
 

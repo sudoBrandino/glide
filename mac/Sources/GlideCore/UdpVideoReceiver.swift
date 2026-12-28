@@ -152,23 +152,41 @@ struct UdpFrameStream {
         return true
     }
 
+    private func isResyncKey(_ m: Message) -> Bool {
+        guard m.holes.isEmpty, m.flags == UdpFragment.resync,
+              case let .videoFrame(_, _, keyframe, _, sharp, _, _)? = try? HostMessage.decode(m.bytes) else { return false }
+        return keyframe && !sharp
+    }
+
     private mutating func drain(_ now: UInt64) {
-        while let m = slots.first?.message, m.holes.isEmpty {
-            let seq = next
-            next += 1
-            slots.removeFirst()
-            buffered -= m.bytes.count
-            guard case let .videoFrame(_, _, keyframe, _, sharp, _, _)? = try? HostMessage.decode(m.bytes) else { lost(seq, now); continue }
-            if m.flags == UdpFragment.resync, keyframe, !sharp {
-                resyncAfter = nil
-                waitingSince = nil
-            } else if seq == 0 {
-                lost(seq, now)
-                continue
-            } else if resyncAfter != nil {
-                continue
+        while true {
+            while let m = slots.first?.message, m.holes.isEmpty {
+                let seq = next
+                next += 1
+                slots.removeFirst()
+                buffered -= m.bytes.count
+                guard case let .videoFrame(_, _, keyframe, _, sharp, _, _)? = try? HostMessage.decode(m.bytes) else { lost(seq, now); continue }
+                if m.flags == UdpFragment.resync, keyframe, !sharp {
+                    resyncAfter = nil
+                    waitingSince = nil
+                } else if seq == 0 {
+                    lost(seq, now)
+                    continue
+                } else if resyncAfter != nil {
+                    continue
+                }
+                ready.append(m.bytes)
             }
-            ready.append(m.bytes)
+            // If an older message is still incomplete while a later base resync keyframe is complete,
+            // jump straight to the newest complete keyframe instead of waiting for old deadlines (§9.3).
+            guard slots.count > 1, let k = (1..<slots.count).reversed().first(where: { slots[$0].message.map(isResyncKey) == true }) else { break }
+            for _ in 0..<k {
+                let seq = next
+                next += 1
+                if let m = slots.removeFirst().message { buffered -= m.bytes.count }
+                lostFrames += 1
+                onAbandon?(seq)
+            }
         }
     }
 
