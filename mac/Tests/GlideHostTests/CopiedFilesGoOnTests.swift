@@ -244,7 +244,9 @@ import Testing
             var at: [UInt32: UInt64] = [:], data: [UInt32: Data] = [:], ends: [UInt32: Data] = [:], refused: UInt8?, why = ""
             try await FilesGoOnTests.eventually("the fetch ends") {
                 if self.said.now.contains(where: { if case .cancel(id, _, _) = $0 { true } else { false } }) { return true }
-                return self.c.queue.sync { self.c.progress.isEmpty || self.c.progress.allSatisfy { $0.done == $0.total } } && self.said.now.contains { if case .end(id, _, _) = $0 { true } else { false } } && files.with { let n = self.said.now.count; defer { $0 = n }; return $0 == n }
+                let done = self.c.queue.sync { self.c.progress.isEmpty || self.c.progress.allSatisfy { $0.done == $0.total } }
+                let ended = self.said.now.contains(where: { if case .end(id, _, _) = $0 { true } else { false } })
+                return done && ended && files.with { last in let n = self.said.now.count; defer { last = n }; return last == n }
             }
             for m in said.now {
                 switch m {
