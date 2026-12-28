@@ -444,6 +444,21 @@ private final class TestBar {
 }
 
 @Suite struct StreamLimitsTests {
+    @Test func theWindowFitsThePictureAndTheCard() {
+        let room = CGSize(width: 1512, height: 850), least = SessionWindowSizing.smallest
+        func size(_ w: CGFloat, _ h: CGFloat, room r: CGSize? = nil) -> CGSize { SessionWindowSizing.content(for: CGSize(width: w, height: h), scale: 2, room: r ?? room) }
+        #expect(size(1920, 1080) == CGSize(width: 960, height: 540), "one pixel for one")
+        #expect(abs(size(3840, 2160).height - 850) < 0.01 && size(3840, 2160).width <= 1512, "as large as the screen")
+        for (w, h) in [(320.0, 200.0), (640, 480), (2, 2), (1000, 100), (200, 800)] {
+            let s = size(w, h)
+            #expect(abs(s.width / s.height - w / h) < 0.001 * w / h, "its shape")
+            #expect(s.width <= room.width + 0.01 && s.height <= room.height + 0.01)
+        }
+        for s in [size(320, 200), size(640, 480), size(2, 2)] { #expect(s.width >= least.width && s.height >= least.height) }
+        #expect(size(320, 200, room: CGSize(width: 300, height: 300)).width <= 300, "a screen that small comes first")
+        #expect(size(0, 0) == least)
+    }
+
     @Test func displaySizeAndCaps() {
         #expect(StreamResolution.display.request(w: 3456, h: 2234) == (3456, 2234))
         #expect(StreamResolution.display.request(w: 1601, h: 901) == (1600, 900))

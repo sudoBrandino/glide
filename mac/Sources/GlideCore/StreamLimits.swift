@@ -86,4 +86,17 @@ public enum SessionWindowSizing {
         let a = old.width / old.height, b = new.width / new.height
         return abs(a - b) / a > 0.01
     }
+
+    /// The status card fits in this with its text, the countdown and both buttons (points).
+    public static let smallest = CGSize(width: 460, height: 260)
+
+    /// The window's content for a picture of `picture` pixels, in points: one pixel of it on one of the screen's, in its
+    /// shape. A very small one is enlarged, so that the card can be read, and none is larger than `room`.
+    public static func content(for picture: CGSize, scale: CGFloat, room: CGSize?) -> CGSize {
+        guard picture.width > 0, picture.height > 0, scale > 0 else { return smallest }
+        let w = picture.width / scale, h = picture.height / scale
+        var times = max(1, smallest.width / w, smallest.height / h)
+        if let room, room.width > 0, room.height > 0 { times = min(times, room.width / w, room.height / h) }
+        return CGSize(width: w * times, height: h * times)
+    }
 }

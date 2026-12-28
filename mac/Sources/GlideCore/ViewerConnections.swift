@@ -190,6 +190,12 @@ extension ViewerConfig {
         return p
     }
 
+    /// What to call a saved connection. A file that was edited by hand can have one without a name: then it is what the
+    /// computer calls itself, or its address.
+    public func shownName(of s: SavedConnection) -> String {
+        [s.name, pairing(for: s)?.name ?? "", s.target?.typed ?? s.address].first { !$0.allSatisfy(\.isWhitespace) } ?? ""
+    }
+
     /// Distinct group names, sorted case-insensitively (for the group picker).
     public var connectionGroups: [String] {
         var seen = Set<String>()
@@ -202,7 +208,12 @@ extension ViewerConfig {
     /// grouped (ungrouped first, then groups A→Z), favorites first within a group, then by name.
     public func connectionRows(filter: String = "", now: Date = Date()) -> [ConnectionRow] {
         let f = filter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let matching = connections.filter { s in
+        let named = connections.map { s in
+            var s = s
+            s.name = shownName(of: s)
+            return s
+        }
+        let matching = named.filter { s in
             f.isEmpty || s.name.lowercased().contains(f) || s.address.lowercased().contains(f) || (s.group ?? "").lowercased().contains(f)
         }
         let sorted = matching.enumerated().sorted { a, b in

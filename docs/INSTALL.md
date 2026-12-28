@@ -297,7 +297,8 @@ which is still there for assistive apps:
 
 1. Click **+** below the list and choose Glide, under **Recently Requested** or with **Choose App…** in Applications.
 2. Click **Override System Protections**. **Choose Apps** isn't enough: the other computer's mouse and keyboard are for
-   everything on this Mac. If you clicked it, Glide says so: click **Allow…** there again (or **−** below the list) and begin again.
+   everything on this Mac, and when you control another computer from here, ⌘Tab and the like would stay on this Mac.
+   If you clicked it, Glide says so: click **Allow…** there again (or **−** below the list) and begin again.
 3. Click **OK** for each of the five points (scroll down for the last ones), then **Allow System & App Protection Override**.
 4. Enter your Mac password and click **Modify Settings**.
 

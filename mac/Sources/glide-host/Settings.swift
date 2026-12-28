@@ -706,6 +706,7 @@ struct SettingsView: View {
                     .disabled(v == nil)
                 toggle("Also sync passwords from password managers", v?.clipboardSecrets ?? false) { on in m.setViewer("the clipboard setting") { $0.clipboardSecrets = on } }
                     .disabled(v == nil || v?.clipboard == false)
+                note("For computers that you control from this Mac. While another computer controls this Mac, the clipboard switches under Sharing count instead. To never sync, turn it off in both places.")
                 toggle("Exchange files with the other computer", v?.files ?? true) { on in m.setViewer("the file transfer setting") { $0.files = on } }
                     .disabled(v == nil)
                 note("Drop files on the session to send them. What you receive is saved in the folder chosen under Sharing. Applies from the next connection.")
@@ -1079,6 +1080,8 @@ struct SettingsView: View {
                 toggle("Send this Mac's sound to the viewer", m.config.audio?.isEnabled ?? true) { m.setAudio($0) }
             } header: {
                 Text("Clipboard and sound")
+            } footer: {
+                note("For computers that control this Mac. While you control another computer from here, the clipboard switches under General count instead. To never sync, turn it off in both places.")
             }
             Section {
                 toggle("Lock, sleep, restart and shut down", m.config.power?.isEnabled ?? true) { m.setPower($0) }

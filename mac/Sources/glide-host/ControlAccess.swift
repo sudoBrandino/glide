@@ -8,10 +8,13 @@ enum ControlAccess {
 
     static var all: Bool { now == .all }
 
+    /// `now` was refused once, which says nothing yet: ask again after a second (`MacPermission.Watch`).
+    static var unsure: Bool { lock.withLock { watch.unsure } }
+
     /// For an answer that is needed once: takes a second longer when it isn't clear at first.
     static func settled() -> MacPermission.Access {
         let first = now
-        guard lock.withLock({ watch.unsure }) else { return first }
+        guard unsure else { return first }
         Thread.sleep(forTimeInterval: 1.1)
         return now
     }

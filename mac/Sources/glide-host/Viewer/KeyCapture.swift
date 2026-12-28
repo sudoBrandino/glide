@@ -33,6 +33,10 @@ protocol KeySink: AnyObject {
 final class KeyCapture {
     weak var sink: KeySink?
     var remap: Bool
+    /// The event tap is there, but Glide may only use some apps, so macOS keeps ⌘Tab and the like (main thread).
+    var onLimited: (() -> Void)?
+    /// What this Mac allows, and whether that has to be asked again to be sure. For the tests.
+    var access: () -> (now: MacPermission.Access, unsure: Bool) = { (ControlAccess.now, ControlAccess.unsure) }
     private var monitor: Any?
     private var tap: CFMachPort?
     private var tapSource: CFRunLoopSource?
@@ -103,7 +107,8 @@ final class KeyCapture {
         tapSource = nil
     }
 
-    /// Installs the event tap if this process is trusted for Accessibility.
+    /// Installs the event tap if this process is trusted for Accessibility. Also when that is only for some apps: macOS
+    /// makes the tap then, too, and `checkAccess` says what is missing.
     private func startTap() {
         guard tap == nil else { return }
         guard AXIsProcessTrusted() else {
@@ -125,7 +130,24 @@ final class KeyCapture {
         CGEvent.tapEnable(tap: t, enable: true)
         tap = t
         tapSource = src
-        viewerLog("keyboard event tap installed: system shortcuts go to the other computer while the viewer is focused")
+        viewerLog("keyboard event tap installed")
+        checkAccess()
+    }
+
+    /// Says in the log, and with `onLimited`, whether the tap gets the system shortcuts. It never waits: one refusal is
+    /// asked about again a moment later (`again`: how much later).
+    func checkAccess(again: TimeInterval? = 1.1) {
+        let a = access()
+        if a.unsure, let again {
+            DispatchQueue.main.asyncAfter(deadline: .now() + again) { [weak self] in self?.checkAccess(again: nil) }
+            return
+        }
+        guard a.now == .someApps else {
+            viewerLog("system shortcuts go to the other computer while the viewer is focused")
+            return
+        }
+        viewerLog("\(MacPermission.control.name) is limited to chosen apps: system shortcuts (⌘Tab, ⌘Space, …) stay with this Mac")
+        onLimited?()
     }
 
     private var isISO: Bool {

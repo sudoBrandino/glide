@@ -33,6 +33,18 @@ import Testing
         #expect(NSImage(systemSymbolName: "display", accessibilityDescription: nil) != nil)
     }
 
+    /// A file edited by hand can have an entry without a name. Its session's window had one, its row didn't.
+    @Test func anEntryWithoutANameIsCalledAsItsComputer() throws {
+        let c = SavedConnection(name: " ", address: "desk.local"), t = try #require(c.target)
+        var config = ViewerConfig(connections: [c, SavedConnection(name: "Box", address: "box.local")])
+        #expect(config.shownName(of: c) == "desk.local")
+        #expect(config.connectionRows().map(\.name) == ["Box", "desk.local"])
+        config.pin(t, key: Data(repeating: 7, count: 32), name: "Desk", at: Date())
+        #expect(config.shownName(of: c) == "Desk")
+        #expect(config.connectionRows(filter: "desk").map(\.name) == ["Desk"])
+        #expect(config.shownName(of: config.connections[1]) == "Box")
+    }
+
     @Test func macFavoriteRecentlyUsed() throws {
         let now = Date()
         let used = ISO8601DateFormatter().string(from: now.addingTimeInterval(-3 * 3600))
