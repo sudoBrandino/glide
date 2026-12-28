@@ -127,6 +127,24 @@ pub fn last_input(now: Tick, input: u32) -> Tick {
     now.saturating_sub((now as u32).wrapping_sub(input).cast_signed().max(0) as Tick)
 }
 
+/// What somebody at the PC may have left in a field, and in which program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Theirs {
+    /// Pressed in its first moments (`COMES_UP`), and nothing after that: most likely what brought it up.
+    AtFirst(Process),
+    /// They were typing. The inner None: whichever is in front.
+    Typed(Option<Process>),
+}
+
+impl Theirs {
+    fn can_be_in(self, program: Option<Process>) -> bool {
+        match self {
+            Theirs::AtFirst(p) => Some(p) == program,
+            Theirs::Typed(p) => p.is_none() || p == program,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Hands {
     /// The window that the service lets input go to; 0: none.
@@ -159,8 +177,8 @@ pub struct Hands {
     left: Option<Left>,
     /// When somebody at the PC last pressed something that no Enter from away has sent off.
     here: Option<Tick>,
-    /// They may have typed into this program, and nothing says that it is gone. The inner None: whichever is in front.
-    theirs: Option<Option<Process>>,
+    /// They may have typed there, and nothing says that it is gone. An Enter from away doesn't either, so this stays after it.
+    theirs: Option<Theirs>,
     /// The last input from before this helper looked. The first program in front tells whether that can be in a field.
     before: Option<Tick>,
     /// When the program in front began, by the first look at it. Each look reckons it from the PC's clock, and that can be
@@ -209,32 +227,40 @@ impl Hands {
         match input {
             Input::KeyPress { usage, modifiers } => {
                 let Some(key) = key(usage) else { return Do::Nothing };
-                // Alt with a letter can be the short way to a button.
-                let plain = modifiers & (MOD_ALT | MOD_CTRL) == 0;
+                // Alt with a letter can be the short way to a button. With AltGr it is another letter, but all other keys go
+                // out with Ctrl and Alt then.
+                let text_plain = modifiers & (MOD_ALT | MOD_CTRL) == 0;
+                let key_plain = text_plain && modifiers & MOD_ALTGR == 0;
                 self.round = false;
                 if text(usage) {
                     // The first letter goes to where the keys are now, so what led there doesn't matter: the field to clear is that
                     // one. But letters that are there already, a viewer's or somebody's at the PC, can be in another one.
-                    let theirs = self.theirs.is_some_and(|p| p.is_none() || p == now.program);
+                    let theirs = self.theirs.is_some_and(|t| t.can_be_in(now.program));
                     let others = theirs || self.typed == now.program;
                     if !others || !self.has_moved(now.program) {
                         self.moved = None;
                     }
-                    if !plain {
+                    if !text_plain {
                         self.moved = now.program;
                     }
                     self.tabs = if self.moved.is_some() { self.tabs } else { 0 };
                     (self.typed, self.emptied) = (now.program, false);
-                } else if ENTER.contains(&usage) && plain && !self.has_moved(now.program) {
-                    // It takes everything in the field, whoever typed it. But if somebody at the PC did, they can have gone
-                    // on to the eye, and then it only shows theirs. So the next one doesn't wait, but the field is cleared.
-                    (self.typed, self.here) = (None, None);
-                } else if !ENTER.contains(&usage) {
-                    // Enter on the eye beside the field only shows what is in it.
-                    if !matches!(usage, HOME | END) || !plain {
+                } else if ENTER.contains(&usage) {
+                    if !key_plain {
+                        // Nobody knows what it does, but it doesn't send the field off.
+                        self.moved = now.program;
+                    } else if modifiers == 0 && !self.has_moved(now.program) {
+                        // It takes everything in the field, whoever typed it. But if somebody at the PC did, they can have gone
+                        // on to the eye, and then it only shows theirs. So the next one doesn't wait, but `theirs` stays, and the
+                        // field is cleared. Enter on the eye beside the field only shows what is in it. With Shift it may do
+                        // nothing.
+                        (self.typed, self.here) = (None, None);
+                    }
+                } else {
+                    if !matches!(usage, HOME | END) || !key_plain {
                         self.moved = now.program;
                     }
-                    if usage == TAB && plain {
+                    if usage == TAB && key_plain {
                         self.tabs += if modifiers & MOD_SHIFT == 0 { 1 } else { -1 };
                     }
                     if usage == F10 && modifiers & MOD_SHIFT != 0 {
@@ -277,7 +303,7 @@ impl Hands {
     /// Somebody at the PC pressed a key or a button on this desktop, with this program in front. It can have taken the
     /// focus elsewhere. If no viewer has typed anything, it still can be the start of a password: the next one waits.
     pub fn pressed_here(&mut self, at: Tick, program: Option<Process>) {
-        (self.here, self.theirs) = (self.here.max(Some(at)), Some(program));
+        (self.here, self.theirs) = (self.here.max(Some(at)), Some(Theirs::Typed(program)));
         self.moved = self.typed.or(self.moved);
         (self.emptied, self.gone) = (false, None);
         self.tabs = 0;
@@ -289,7 +315,7 @@ impl Hands {
         self.gone = Some(at);
         // Pressed while no program was in front, such as the Enter that unlocks the PC. Otherwise it would count for the
         // next lock screen. If the one from before comes back, its beginning tells.
-        if self.theirs == Some(None) {
+        if self.theirs == Some(Theirs::Typed(None)) {
             self.theirs = None;
             self.before = self.before.max(self.here.take()).or(Some(0));
         }
@@ -357,16 +383,17 @@ impl Hands {
                 // Not worth a minute, but what is there goes before the first picture. On the lock screen always: after
                 // the PC's clock was set back it looks newer than it is. Not with Escape, which can bring its clock back:
                 // this comes for nearly everyone who locks the PC and goes to the Mac.
-                self.theirs = Some(now.program);
                 // Only what came after it is somebody who goes on.
                 self.here = self.here.filter(|t| *t > last);
+                let typing = self.here.is_some() || matches!(self.theirs, Some(t @ Theirs::Typed(_)) if t.can_be_in(now.program));
+                self.theirs = Some(if typing { Theirs::Typed(now.program) } else { Theirs::AtFirst(program) });
                 if now.lock {
                     (self.moved, self.round) = (now.program, true);
                 }
             }
         }
         if let Some(program) = now.program {
-            let theirs = self.theirs.filter(|p| p.is_none_or(|p| p == program));
+            let theirs = self.theirs.filter(|t| t.can_be_in(now.program));
             if self.typed != Some(program) && (self.typed.is_some() || theirs.is_none()) {
                 // It has ended, and the field with it.
                 self.empty();
@@ -385,13 +412,15 @@ impl Hands {
                 self.tries = self.tries.saturating_add(1);
                 // It goes on, but not at every look.
                 self.asked = self.tries <= TRIES || self.tries.is_multiple_of(TRIES);
-                if theirs.is_some() {
+                let typing = matches!(theirs, Some(Theirs::Typed(_)));
+                if typing {
                     // Whatever comes to the front after this, theirs was here.
-                    self.theirs = Some(now.program);
+                    self.theirs = Some(Theirs::Typed(now.program));
                 }
-                // Whoever was there can have gone on to a button, or from the password to the name. If they were typing, and
-                // then left it for a minute, a prompt is refused for that too: otherwise the next viewer could look at it.
-                if now.lock && self.typed.is_none() || theirs.is_some() && self.here.is_some() {
+                // Whoever was there can have gone on to a button, or from the password to the name. If they were typing, a prompt
+                // is refused for that too, a minute after they left it, or without that wait if a viewer's Enter came since:
+                // otherwise the next viewer could look at it.
+                if typing || now.lock && self.typed.is_none() {
                     self.moved = now.program;
                 }
             }
@@ -692,7 +721,8 @@ mod tests {
     fn what_was_typed_is_cleared_in_its_own_window() {
         let shift = |down| Event::Key(hid_to_key(0xE1).unwrap(), down);
         let cleared = || [press(END), vec![shift(true)], press(HOME), vec![shift(false)], press(BACKSPACE)].concat();
-        let key = |usage| Input::KeyPress { usage, modifiers: 0 };
+        let with = |usage, modifiers| Input::KeyPress { usage, modifiers };
+        let key = |usage| with(usage, 0);
         let click = Input::Click { x: 1, y: 2, button: Button::Left };
         let (right, menu) = (Input::Click { x: 1, y: 2, button: Button::Right }, Input::KeyPress { usage: F10, modifiers: MOD_SHIFT });
         let up = |_| false;
@@ -732,6 +762,19 @@ mod tests {
             ("Ctrl and Tab", vec![A, Input::KeyPress { usage: TAB, modifiers: MOD_CTRL }], true),
             ("after Tab and Enter", vec![A, key(TAB), ENTER_KEY, A], true),
             ("other letters", vec![A, Input::KeyPress { usage: 0x05, modifiers: MOD_ALTGR | MOD_SHIFT }], false),
+            // An "@" on a German keyboard.
+            ("a letter with AltGr", vec![with(0x14, MOD_ALTGR)], false),
+            ("and an Enter behind it", vec![with(0x14, MOD_ALTGR), ENTER_KEY, A], false),
+            // These send nothing off, so the letters are still there.
+            ("AltGr and Enter", vec![A, with(0x28, MOD_ALTGR)], true),
+            ("AltGr and the other Enter", vec![A, with(0x58, MOD_ALTGR | MOD_SHIFT)], true),
+            ("Ctrl and Enter", vec![A, with(0x28, MOD_CTRL)], true),
+            ("Alt and Enter", vec![A, with(0x28, MOD_ALT)], true),
+            ("Shift and Enter", vec![A, with(0x28, MOD_SHIFT)], false),
+            ("Shift and the other Enter", vec![A, with(0x58, MOD_SHIFT)], false),
+            ("AltGr and Tab", vec![A, with(TAB, MOD_ALTGR)], true),
+            ("AltGr and Home", vec![A, with(HOME, MOD_ALTGR)], true),
+            ("AltGr and End", vec![A, with(END, MOD_ALTGR)], true),
             ("in the field", vec![A, key(HOME), A, key(END), key(BACKSPACE), key(0x4C)], false),
             ("before it was typed", vec![key(TAB), click, A], false),
             ("after an Enter in the field", vec![key(TAB), A, ENTER_KEY, A], false),
@@ -866,6 +909,85 @@ mod tests {
             }
             assert!(!h.clear(&at(T), |_| false).is_empty(), "{lock}: sent off with that Enter");
         }
+    }
+
+    /// Only Enter alone sends a field off. With AltGr it goes out with Ctrl and Alt.
+    #[test]
+    fn an_enter_with_a_modifier_takes_nobodys_letters() {
+        const P: Option<Process> = Some((70, 1));
+        for lock in [true, false] {
+            let at = |t| Now { lock, ..now(t) };
+            for usage in ENTER {
+                for modifiers in 1..16 {
+                    let enter = Input::KeyPress { usage, modifiers };
+                    let mut h = hands();
+                    for i in [A, enter] {
+                        send(&mut h, i, at(T));
+                    }
+                    let moved = modifiers != MOD_SHIFT;
+                    assert_eq!((h.typed, h.moved), (P, P.filter(|_| moved)), "{lock} {usage:#x} {modifiers}");
+                    assert!(!h.clear(&at(T), |_| false).is_empty());
+                    // Somebody at the PC is typing: the next viewer still waits.
+                    let mut h = hands();
+                    h.pressed_here(T, P);
+                    send(&mut h, enter, at(T));
+                    assert_eq!((h.clear(&at(T + THEIRS - 1), |_| false), h.more_to_clear()), (vec![], true), "{lock} {usage:#x} {modifiers}");
+                }
+            }
+            // Nor does it count as a way from the field that Shift+Tab leads back.
+            let mut h = hands();
+            for modifiers in [0, MOD_ALTGR, MOD_ALTGR | MOD_SHIFT, MOD_CTRL] {
+                send(&mut h, Input::KeyPress { usage: TAB, modifiers }, at(T));
+            }
+            assert_eq!(h.tabs, 1, "{lock}");
+        }
+    }
+
+    /// They type a password at a prompt and go on to the eye. A viewer's Enter then only shows it: the next viewer mustn't see that.
+    #[test]
+    fn an_enter_of_a_viewer_doesnt_hide_that_somebody_at_the_pc_has_typed() {
+        const P: Option<Process> = Some((70, 1));
+        let refused = [keys(EMPTY), press(ESCAPE)].concat();
+        for lock in [true, false] {
+            let at = |t| Now { lock, began: T, ..now(t) };
+            for inputs in [vec![ENTER_KEY], vec![ENTER_KEY, A], vec![A, ENTER_KEY], vec![A, ENTER_KEY, A]] {
+                let mut h = hands();
+                h.pressed_here(T, P);
+                inputs.iter().for_each(|i| drop(send(&mut h, *i, at(T))));
+                // The viewer goes. Nobody waits for that minute.
+                assert_eq!(h.clear(&at(T), |_| false), refused, "{lock} {inputs:?}");
+                h.cleared(true, lock);
+                assert!(h.more_to_clear(), "{lock} {inputs:?}");
+                let events = h.clear(&at(T), |_| false);
+                h.cleared(true, lock);
+                if lock {
+                    assert!(events.contains(&Event::Key(hid_to_key(TAB).unwrap(), true)) && !h.more_to_clear(), "{inputs:?}: the round");
+                } else {
+                    assert_eq!((events, h.more_to_clear()), (refused.clone(), true), "{inputs:?}: until it has gone");
+                }
+            }
+        }
+        // What only brought the prompt up still isn't worth a no, also with a viewer's keys behind it.
+        let at = |t| Now { lock: false, began: T, ..now(t) };
+        for inputs in [vec![], vec![ENTER_KEY], vec![A], vec![A, ENTER_KEY, A]] {
+            let mut h = hands();
+            h.nobody_watched(T + COMES_UP);
+            assert_eq!(h.clear(&at(T + COMES_UP + NEXT_KEY), |_| false), keys(EMPTY));
+            assert_eq!(h.theirs, Some(Theirs::AtFirst((70, 1))));
+            // Windows didn't take those.
+            h.cleared(false, false);
+            inputs.iter().for_each(|i| drop(send(&mut h, *i, at(T + 9000))));
+            assert_eq!(h.clear(&at(T + 9000), |_| false), keys(EMPTY), "{inputs:?}");
+            h.cleared(true, false);
+            assert!(!h.more_to_clear(), "{inputs:?}");
+        }
+        // They go on after those first moments, and a viewer's Enter comes before it was looked at.
+        let mut h = hands();
+        h.nobody_watched(T + 2500);
+        assert_eq!(h.clear(&at(T + 2600), |_| false), []);
+        h.pressed_here(T + 2650, P);
+        send(&mut h, ENTER_KEY, at(T + 2700));
+        assert_eq!(h.clear(&at(T + 2500 + NEXT_KEY), |_| false), refused);
     }
 
     /// Somebody pressed something while no window was in front, and it was cleared on the lock screen. Then the PC is unlocked, and
@@ -1080,7 +1202,10 @@ mod tests {
         for i in [A, ENTER_KEY, A] {
             send(&mut h, i, now(T));
         }
-        assert_eq!((clear(&mut h, T), h.more_to_clear()), (keys(EMPTY), false));
+        // Or it only pressed the eye that they had gone on to. So nobody waits, but it goes round.
+        assert_eq!((clear(&mut h, T), h.more_to_clear()), ([keys(EMPTY), press(ESCAPE)].concat(), true));
+        assert_ne!(clear(&mut h, T), []);
+        assert!(!h.more_to_clear());
     }
 
     #[test]
@@ -1136,15 +1261,14 @@ mod tests {
         send(&mut h, A, Now { program: Some((71, 1)), ..now(T) });
         h.pressed_here(T, P);
         assert_eq!(step(&mut h, T, true), (false, false, true));
-        // A viewer's Enter sent it off, or only pressed the eye that they had gone on to: nobody waits, but it goes.
+        // A viewer's Enter sent it off, or only pressed the eye that they had gone on to: nobody waits, but it goes, and a prompt
+        // is refused.
         for lock in [true, false] {
             let mut h = hands();
             h.pressed_here(T, P);
             send(&mut h, ENTER_KEY, now(T));
-            assert_eq!(step(&mut h, T, lock), (true, lock, lock));
-            if lock {
-                assert_eq!(step(&mut h, T, lock), (true, false, false));
-            }
+            assert_eq!(step(&mut h, T, lock), (true, true, true));
+            assert_eq!(step(&mut h, T, lock), (true, !lock, !lock));
         }
     }
 
