@@ -766,12 +766,13 @@ Glide.
   **A click without a letter before it** can be on the arrow of an empty field, and Windows counts that as a wrong
   password too, also for Space after such a click *(VM)*. But it can be anywhere else as well, and the service doesn't
   see what was hit. So these are counted apart: they bring no short pause, but the seventh in a row, tries included,
-  brings the pause of 15 minutes, which an unlock ends. Only every second one
-  counts, because after a wrong password the next one can do no more than close the message. So ten clicks and then the
-  password cost nothing. An unlock takes four clicks off again, not all of them: it can be the unlock of another account.
-  With one such unlock Windows counts nine at most.
-  The service doesn't ask Windows for its own count. For Microsoft and domain accounts that may not be there to read,
-  and this way works the same for all.
+  brings the pause of 15 minutes, which an unlock ends. Only every second one counts, because after a wrong password
+  the next one can do no more than close the message. So ten clicks and then the password cost nothing. An unlock takes
+  four clicks off again, not all of them: it can be the unlock of another account. *Known limit:* with such an unlock
+  Windows can count ten on the lock screen alone, for example after five clicks on the arrow, a wrong password,
+  somebody's PIN, and four more clicks. A connection that drops all the time looks the same from here. The service
+  doesn't ask Windows for its own count. For Microsoft and domain accounts that may not be there to read, and this way
+  works the same for all.
 
   The count belongs to the
   Windows session and is in the service, so connecting again doesn't help, and neither does another broker or helper. It
@@ -780,15 +781,29 @@ Glide.
   than the one that was tried, again and again. One more is forgotten every 15 minutes. A PIN is sent off without Enter,
   so it isn't counted; the PC's security chip limits those tries itself.
 
-  **At an administrator prompt** the same count goes on: whoever has to wait at one has to wait at the other. The service
-  can't see whether a prompt asks for a password or only for yes or no, so only an Enter, a click or Space after something
-  was typed is a try. Yes and No never are, whether by Enter, a click, Space, Escape, or Alt with a letter. What was typed
-  at one prompt doesn't count for the next. Nothing says that a password was right there: a prompt also goes away when
-  somebody says no, and by itself after a while. So right ones count too, until they are forgotten or the PC is
-  unlocked, and somebody who types an administrator's password for one prompt after the other has to wait from the third
-  on. An allowance for prompts that go away would give everybody free tries, because they can start the next one
-  themselves. The pause is in the event log at once. *Still to be measured:* whether Windows counts an Enter in the empty
-  field of a prompt as a wrong password. If it does, that has to count as well.
+  **At an administrator prompt** the same count goes on: whoever has to wait at one has to wait at the other. The
+  service can't see whether a prompt asks for a password or only for yes or no. After something was typed, an Enter, a
+  click, Space on a button, or Alt with a letter is a try. The menu of the field counts as typing, by the right mouse
+  button or Shift+F10: its *Paste* writes there. What was typed at one prompt doesn't count for the next. Nothing says
+  that a password was right there: a prompt also goes away when somebody says no, and by itself after a while. So right
+  ones count too, until they are forgotten or the PC is unlocked, and somebody who types an administrator's password
+  for one prompt after the other has to wait from the third on. An allowance for prompts that go away would give
+  everybody free tries, because they can start the next one themselves. The pause is in the event log at once.
+
+  **An answer without a password** can be a plain yes or no. But a prompt that asks for a password sends the empty field off, and
+  Windows counts that as a wrong one, each time, by Enter, Alt+Y or a click, without a message in between *(Server 2025: ten
+  Enters locked the administrator's account in 31 seconds)*. So there are only so many of them:
+  - They bring no short pause, and seven in a row cost nothing. The eighth brings the pause of 15 minutes, together with all tries
+    and clicks less than ten minutes apart. A new prompt for each doesn't help.
+  - A second one by a key at the same prompt is a try, with the short pauses as well. One that asks only for yes or no has gone after
+    the first.
+  - No unlock ends this pause or takes anything off the row: it says nothing about the administrator's account. The same goes for
+    every row with a password at a prompt in it.
+  - Escape sends nothing off and never counts. After a click or an answer, Space can press a button or be in the password. It counts
+    for the row then, but not as a try.
+
+  So once a prompt is part of a row, Windows counts eight at most, or one more than the lock screen alone had before it.
+  AltGr goes to the PC together with Ctrl: on a keyboard without AltGr that key would be Alt, and press a button.
 
   **Why the jump to 15 minutes:** new Windows 11 PCs lock an account for ten minutes after ten wrong
   passwords, and count from the start again ten minutes after the last one
@@ -805,16 +820,17 @@ Glide.
   the last Enter: End, Shift+Home and Backspace, only while the program that got the keys is in front on the secure
   desktop. If a Tab or a click came after the letters, something else may have the focus. Then the helper also sends
   Escape, which says no to a prompt but leaves the lock screen's field as it is. After a new look it goes round all
-  buttons with Shift+Tab and does the same at each: 16 stops in one go, however many there are, and the same way
-  back. So the focus is in the field again if somebody typed there, or if only the viewer's own Tabs led away from
-  it: otherwise the next Enter would press another button. None of these keys presses a button. A prompt gets Escape
-  again until it has gone, and never the round. It gets none if no viewer typed there, with one exception: if a viewer
-  has moved the focus and then somebody at the PC types, nobody knows where those letters are, and the prompt is refused
-  after their quiet minute. While something else is open above the field, it waits, and the next
-  viewer gets no picture and no input until this is done. Otherwise the next person at the PC could finish the
-  password, or look at it with the eye beside the field. In a list of accounts these keys only move the focus: the
-  chosen account stays. *(Seen on Server 2025; on Windows 11 in stage 3.)* Caps Lock comes back at the same time.
-  The service gives the helper half a second for this before it ends it.
+  buttons with Shift+Tab and does the same at each: 16 stops in one go, however many there are, and the same way back.
+  So the focus is in the field again if somebody typed there, or if only the viewer's own Tabs led away from it:
+  otherwise the next Enter would press another button. None of these keys presses a button. A prompt gets Escape again
+  until it has gone, and never the round. It gets none if nobody typed there. If somebody at the PC did and then left
+  it for a minute, the prompt is refused: they can have gone on from the password to the name or to the eye, and nobody
+  knows where their letters are. The menu of the field, by the right mouse button or Shift+F10, counts as typing and as
+  moving the focus. While something else is open above the field, it waits, and the next viewer gets no picture and no
+  input until this is done. Otherwise the next person at the PC could finish the password, or look at it with the eye
+  beside the field. In a list of accounts these keys only move the focus: the chosen account stays. *(Seen on Server
+  2025; on Windows 11 in stage 3.)* Caps Lock comes back at the same time. The service gives the helper half a second
+  for this before it ends it.
 
   Windows takes the keys at once and draws the empty field some time later. Until then a picture would still show the
   letters. That is so after an Enter as well, which leaves nothing to clear. So the helper says "clean" only when all of
@@ -871,17 +887,18 @@ Glide.
   as somebody goes on typing. That doesn't depend on whether a viewer had typed anything itself.
 
   A new helper hasn't seen what was pressed before it started. The one before says until when it has watched, and the
-  service passes that on. If Windows' last input is later than that, or if there was no helper, it can be somebody
-  who is typing: the minute counts from it, and then the field is cleared as well. A prompt doesn't get Escape for
-  that. Nobody waits for input from the first three seconds of a lock screen or a prompt: the keys of Windows+L come up
-  again, and the viewer's mouse still moves on the desktop. Otherwise nearly everyone who locks the PC and goes to the
-  Mac would wait for a minute. But it can be letters, so the helper clears the field once before the first picture, on
-  the lock screen with the round and without Escape, which can bring back its clock *(Windows 11: stage 3)*. It does
-  that when nothing has been pressed for 2 seconds. If another key comes by then, somebody is typing a password there,
-  and the minute counts. Input from before a prompt came up can't be in its field. On the lock screen that is cleared
-  too: Windows says when the program began by the PC's clock, and after that was set back, the lock screen looks newer
-  than it is. *Known limit:* a prompt looks newer then as well, and there it isn't cleared. The helper asks for that once
-  for each program: if the clock is put right during those 2 seconds, nobody waits a minute because of it.
+  service passes that on. If Windows' last input is later than that, or if there was no helper, it can be somebody who
+  is typing: the minute counts from it, and then the field is cleared as well, and a prompt refused. Nobody waits for
+  input from the first three seconds of a lock screen or a prompt: the keys of Windows+L come up again, and the
+  viewer's mouse still moves on the desktop. Otherwise nearly everyone who locks the PC and goes to the Mac would wait
+  for a minute. But it can be letters, so the helper clears the field once before the first picture, without Escape:
+  that would refuse a prompt, and can bring back the lock screen's clock *(Windows 11: stage 3)*. On the lock screen it
+  makes the round as well. It does that when nothing has been pressed for 2 seconds. If another key comes by then,
+  somebody is typing a password there, and the minute counts. Input from before a prompt came up can't be in its field.
+  On the lock screen that is cleared too: Windows says when the program began by the PC's clock, and after that was set
+  back, the lock screen looks newer than it is. *Known limit:* a prompt looks newer then as well, and there it isn't
+  cleared. The helper asks for that once for each program: if the clock is put right during those 2 seconds, nobody
+  waits a minute because of it.
 
   A viewer's Enter doesn't say that letters typed at the PC are gone: whoever typed them can have moved on to the eye,
   and Enter then only shows them. So the next viewer doesn't wait, but the field is cleared for it. If Windows doesn't
@@ -895,10 +912,12 @@ Glide.
 
   **A prompt behind the lock screen.** The helper remembers one field, and when the PC is locked, that is the lock
   screen's. A prompt can be behind it and come back with half a password. So the service remembers by itself that a
-  viewer has typed at a prompt, and in which process. What the helper says about the lock screen doesn't change that. When
-  the prompt is in front again, the helper is told that something was left there: it waits until nobody at the PC has
-  pressed anything for a minute, clears the field and says no, before anybody gets a picture, also whoever typed it. The
-  service forgets it when that process has ended, when another prompt is in front, or when the user signs out.
+  viewer has typed at a prompt, and in which process. The helper says which prompt's field is clean, and only that one
+  is forgotten. What it says about the lock screen or the clock doesn't change anything, also if they come before
+  Windows tells the service that the PC is locked. When the prompt is in front again, the helper is told that something
+  was left there: it waits until nobody at the PC has pressed anything for a minute, clears the field and says no,
+  before anybody gets a picture, also whoever typed it. The service forgets it when that process has ended, when
+  another prompt is in front, or when the user signs out.
 
   *Known limit:* while the viewer keeps moving the pointer, Windows' time of the last input is nearly always the
   viewer's own, so single keys that somebody presses at the PC can be missed. The next key without that counts. Clearing

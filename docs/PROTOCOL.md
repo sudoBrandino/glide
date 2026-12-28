@@ -3469,13 +3469,15 @@ broker closes the inner connection.
   something was typed. About a dozen clicks without anything typed bring the 15 minutes too, until an unlock. If an
   allowed viewer has the PC locked again twice in a row and was gone each time, `ShowSignIn` and Ctrl+Alt+Del get the
   same answer (`InputDropped`, reason 3) for 15 minutes. The count belongs to the Windows session, not to the connection. Passwords at an administrator
-  prompt count as well, also right ones; its Yes and No never do. The viewer hears how
+  prompt count as well, also right ones. Its Yes and No bring no short pause, but the eighth of them in a row, each less than ten
+  minutes after the one before, brings the 15 minutes, and no unlock ends those. A second one by a key at the same prompt
+  counts as a password. The viewer hears how
   many seconds are left, sends nothing but pointer moves until then, and tells the person that the PC's own
   keyboard works.
 - After it dropped an input, the broker sends `InputDropped` with a new `drop` number and drops every other
   input until `DropSeen` with that number arrives. The viewer sends `DropSeen` only after the quiet pause,
   never at once. So the rest of a password, a Tab or an Enter can't arrive behind a missing letter. The
-  viewer tells the person that some input didn't arrive, and to clear the field and type it again. After two
+  viewer tells the person that some input didn't arrive, and to clear the field and try again if they were typing. After two
   "too old" in a row it says that the connection is too slow for this screen.
 - Helper: before it accepts input for a new prompt number, it releases all modifiers, because someone may
   hold one from before.
