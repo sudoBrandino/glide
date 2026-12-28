@@ -23,8 +23,9 @@ const ROW: Tick = 600_000;
 const MOST: u32 = 8;
 /// From this one on in such a row, clicks have the longest pause (see `Entry::blind`), with the tries among them.
 const MOST_CLICKS: u32 = MOST - 1;
-/// So many of them an unlock takes off again. Who clicks around a little each time
-/// never gets a pause. All of them would be too many: clicks on another account's arrow, an unlock, and the same again.
+/// So many of them an unlock takes off again. Who clicks around a little each time never gets a pause. All of them would be too
+/// many: clicks on another account's arrow, an unlock, and the same again. If there were more, the unlock takes off no more than
+/// this together with its own try, and none at all once a password was wrong for certain.
 const CLICKS: u32 = 2;
 /// If the PC is still locked after so long, Windows has said no. Until then the event log doesn't count a try as a wrong
 /// one, unless the next input shows it earlier. In ms.
@@ -93,8 +94,11 @@ struct Entry {
     prompts: bool,
     /// All that `blind` ever had in this row, also what an unlock took off.
     clicks: u32,
-    /// For the event log: tries, and the pause in seconds. Only for the lock screen, where an unlock can still say that the
-    /// last one was right.
+    /// An unlock in this row took off so many more than `CLICKS`, with its own try among them: a few clicks and then the password.
+    /// So the next clicks have their pause that much sooner, or one unlock would be enough for ten.
+    over: u32,
+    /// For the event log: tries, and the pause in seconds. Only for a pause that an unlock still ends: it can say that the last
+    /// one was right.
     news: Option<(u32, u16)>,
 }
 
@@ -162,7 +166,12 @@ impl Guesses {
         let click = matches!(input, Input::Click { .. });
         let sent = match *input {
             Input::KeyPress { usage: 0x28 | 0x58, .. } | Input::Click { .. } => true,
-            Input::KeyPress { usage: 0x2C, .. } => e.moved || prompt && e.clicked && !e.typed,
+            // With Ctrl it can press a button too. With Alt it opens the menu of the window, and then the keys are there.
+            Input::KeyPress { usage: 0x2C, modifiers } => {
+                let presses = e.moved || prompt && e.clicked && !e.typed;
+                e.moved |= modifiers & (MOD_ALT | MOD_CTRL) != 0;
+                presses
+            }
             Input::KeyPress { usage, modifiers } if prompt && (short_way(usage, modifiers) || writes(usage) && std::mem::take(&mut e.letters)) => true,
             // What can lead to a button. Not left and right: they move in the password.
             Input::KeyPress { usage, modifiers } => {
@@ -186,7 +195,7 @@ impl Guesses {
             e.prompt_blind = e.prompt_blind.saturating_add(1);
             if e.full() {
                 (e.until, e.firm) = (now + LONGEST, true);
-                self.news.push(Pause { session, tries: 0, seconds: (LONGEST / 1000) as u16, prompt });
+                e.pause_news(&mut self.news, session, 0, LONGEST);
             }
             return Ok(());
         }
@@ -200,9 +209,10 @@ impl Guesses {
             e.next_in_row(now);
             (e.blind, e.clicks) = (e.blind.saturating_add(1), e.clicks.saturating_add(1));
             // Tries that were all followed by an unlock are somebody's whose connection drops: they don't lose their clicks.
-            if e.blind + e.prompt_blind + if e.wrong { e.row } else { e.open } >= MOST_CLICKS || e.prompts && e.full() {
-                (e.until, e.firm) = (now + LONGEST, e.prompts);
-                e.news = Some((0, (LONGEST / 1000) as u16));
+            if e.blind + e.prompt_blind + e.over + if e.wrong { e.row } else { e.open } >= MOST_CLICKS || e.prompts && e.full() {
+                // After a wrong password, an unlock says nothing about these either.
+                (e.until, e.firm) = (now + LONGEST, e.prompts || e.wrong);
+                e.pause_news(&mut self.news, session, 0, LONGEST);
             }
             return Ok(());
         }
@@ -229,17 +239,11 @@ impl Guesses {
         e.prompts |= prompt;
         (e.row, e.open) = (e.row.saturating_add(1), e.open.saturating_add(1));
         let long = e.full();
-        e.firm = long && (e.prompts || e.wrong && e.row >= MOST);
+        e.firm = long && (e.prompts || e.wrong && e.row + e.blind >= MOST);
         if long || e.tries >= FREE {
             let pause = if long { LONGEST } else { PAUSES.get((e.tries - FREE) as usize).copied().unwrap_or(LONGEST) };
             e.until = now + pause;
-            let seconds = (pause / 1000) as u16;
-            if prompt {
-                // There is no answer to wait for.
-                self.news.push(Pause { session, tries: e.tries, seconds, prompt });
-            } else {
-                e.news = Some((e.tries, seconds));
-            }
+            e.pause_news(&mut self.news, session, e.tries, pause);
         }
         Ok(())
     }
@@ -272,12 +276,17 @@ impl Guesses {
             self.news.extend(e.news.take().map(|n| paused(session, n)));
         }
         if locked == Some(false) && e.locked == Some(true) {
+            // Their own try and these are together no more than `CLICKS`, unless there were only a few.
+            let clicks = if e.wrong { 0 } else if e.blind > CLICKS { CLICKS.saturating_sub(e.open) } else { CLICKS };
+            if !e.wrong {
+                e.over = e.over.max((e.blind.min(clicks) + e.open).saturating_sub(CLICKS));
+            }
             let mut off = 1;
             if e.tries > off && e.forgiven.is_none_or(|t| now.saturating_sub(t) >= FORGET) {
                 (off, e.forgiven) = (FREE, Some(now));
             }
             (e.tries, e.open, e.message, e.news) = (e.tries.saturating_sub(off), 0, false, None);
-            (e.blind, e.half) = (e.blind.saturating_sub(CLICKS), None);
+            (e.blind, e.half) = (e.blind.saturating_sub(clicks), None);
             // The lock screen's field and buttons have gone. Those of a prompt behind it haven't.
             if e.place == Place::Lock {
                 (e.typed, e.moved, e.clicked) = (false, false, false);
@@ -332,7 +341,18 @@ impl Entry {
     fn next_in_row(&mut self, now: Tick) {
         if self.last.replace(now).is_none_or(|t| now.saturating_sub(t) >= ROW) {
             (self.row, self.open, self.wrong, self.blind) = (0, 0, false, 0);
-            (self.prompt_blind, self.prompts, self.clicks) = (0, false, 0);
+            (self.prompt_blind, self.prompts, self.clicks, self.over) = (0, false, 0, 0);
+        }
+    }
+
+    /// A line for the event log about a pause that has just begun. At a prompt there is no answer to wait for, and an unlock doesn't
+    /// end a firm one: that line is there at once. Otherwise the right password would take it away, and the pause would stay.
+    fn pause_news(&mut self, log: &mut Vec<Pause>, session: Session, tries: u32, pause: Tick) {
+        let (prompt, seconds) = (self.place != Place::Lock, (pause / 1000) as u16);
+        if prompt || self.firm {
+            log.push(Pause { session, tries, seconds, prompt });
+        } else {
+            self.news = Some((tries, seconds));
         }
     }
 
@@ -569,7 +589,7 @@ mod tests {
                 if n == unlock {
                     g.look(1, Some(false), now);
                     g.look(1, Some(true), now);
-                    w.message = false;
+                    (w.message, w.arrow) = (false, false);
                 }
                 let i = some[any(some.len() as u32) as usize];
                 let hits = round % 3 == 0 || any(3) == 0;
@@ -587,8 +607,10 @@ mod tests {
                     assert!(w.wrong <= MOST + u32::from(unlock <= n), "{some:?}");
                 }
                 now += [0, 50, 3000, 25_000][any(4) as usize];
-                // After about 30 seconds the message goes by itself.
-                w.message &= now - last < 30_000;
+                if w.message && now - last >= 30_000 {
+                    // The clock has come back, and Windows makes the field anew.
+                    (w.message, w.arrow) = (false, false);
+                }
             }
         }
         assert!(paused > 1000 && most == (true, MOST + 1), "{paused} {most:?}");
@@ -640,6 +662,127 @@ mod tests {
         let mut g = clicks();
         g.message_gone(1);
         assert_eq!(g.input(1, Place::Lock, &CLICK, T), Err(900));
+    }
+
+    fn pin(g: &mut Guesses, now: Tick) {
+        g.look(1, Some(false), now);
+        g.look(1, Some(true), now);
+    }
+
+    /// Clicks until one counts, or until a pause.
+    fn click(g: &mut Guesses, now: Tick) {
+        let before = g.sessions[&1].clicks;
+        while g.sessions[&1].clicks == before && g.input(1, Place::Lock, &CLICK, now).is_ok() {}
+    }
+
+    /// What Windows can have counted when the clicks have a pause.
+    fn clicks_until_a_pause(g: &mut Guesses, now: Tick) -> u32 {
+        while g.sessions[&1].until <= now {
+            click(g, now);
+        }
+        g.sessions[&1].clicks + g.sessions[&1].row
+    }
+
+    /// Clicks on the arrow of another account, and somebody's own PIN, which is no try. Windows locks that account after ten.
+    #[test]
+    fn one_unlock_never_makes_ten_of_clicks_and_tries() {
+        // Five clicks and a password, or two, which are what a connection that drops costs each time.
+        for (clicks, all) in [(5, 9), (2, 9)] {
+            let mut g = locked();
+            (0..clicks).for_each(|_| click(&mut g, T));
+            [ENTER, ENTER].iter().for_each(|i| g.input(1, Place::Lock, i, T).unwrap());
+            assert_eq!((g.sessions[&1].clicks, g.sessions[&1].row), (clicks, 1));
+            pin(&mut g, T);
+            assert_eq!(clicks_until_a_pause(&mut g, T), all, "{clicks}");
+        }
+        // Every order of clicks and tries, with the unlock after each number of them.
+        let mut most = 0;
+        for order in 0..1u32 << 11 {
+            for unlock in 0..11 {
+                let (mut g, mut now) = (locked(), T);
+                for n in 0..11 {
+                    if n == unlock {
+                        pin(&mut g, now);
+                    }
+                    let left = g.sessions[&1].until.saturating_sub(now);
+                    if left > ROW {
+                        continue;
+                    }
+                    now += left;
+                    if order >> n & 1 == 0 {
+                        click(&mut g, now);
+                    } else {
+                        [key(4), ENTER].iter().for_each(|i| g.input(1, Place::Lock, i, now).unwrap());
+                    }
+                }
+                most = most.max(g.sessions[&1].clicks + g.sessions[&1].row);
+                assert!(most < WINDOWS.0, "{order:b} {unlock}");
+            }
+        }
+        assert_eq!(most, MOST + 1);
+    }
+
+    /// Two tries without an unlock between them: the first one was wrong. From then on an unlock takes no click off, and doesn't
+    /// end the pause.
+    #[test]
+    fn after_a_wrong_password_no_unlock_helps_with_clicks() {
+        for unlocks in [false, true] {
+            let mut g = locked();
+            [key(4), ENTER, key(4), ENTER].iter().for_each(|i| g.input(1, Place::Lock, i, T).unwrap());
+            assert!(g.sessions[&1].wrong);
+            (0..3).for_each(|_| click(&mut g, T));
+            if unlocks {
+                pin(&mut g, T);
+            }
+            assert_eq!(clicks_until_a_pause(&mut g, T), MOST_CLICKS, "{unlocks}");
+            assert_eq!(g.take_news(), [line((1, 0, 900))], "{unlocks}: at once");
+            pin(&mut g, T + 1000);
+            assert_eq!(g.input(1, Place::Lock, &key(4), T + 1000), Err(899), "{unlocks}");
+            assert_eq!(g.input(1, Place::Lock, &key(4), T + LONGEST), Ok(()), "{unlocks}");
+        }
+        // The clicks first, and then a password after each unlock.
+        let (mut g, mut now) = (locked(), T);
+        (0..4).for_each(|_| click(&mut g, T));
+        for n in 1.. {
+            [key(4), ENTER].iter().for_each(|i| g.input(1, Place::Lock, i, now).unwrap());
+            if n > 1 {
+                pin(&mut g, now);
+            }
+            let left = g.sessions[&1].until.saturating_sub(now);
+            if left > ROW {
+                break;
+            }
+            now += left;
+        }
+        assert_eq!(g.sessions[&1].clicks + g.sessions[&1].row, MOST);
+    }
+
+    /// An unlock doesn't end these, so it doesn't take their line away either, however soon it comes.
+    #[test]
+    fn a_pause_that_stays_is_in_the_log_at_once() {
+        // Eight tries, with wrong ones among them.
+        let mut g = locked();
+        for n in 1..=MOST {
+            g.look(1, Some(true), T);
+            [key(4), ENTER].iter().for_each(|i| g.input(1, Place::Lock, i, g.sessions[&1].until.max(T)).unwrap());
+            if n == MOST {
+                assert_eq!((g.take_news().last().map(|p| (p.seconds, p.prompt)), g.waiting().count()), (Some((900, false)), 0));
+            }
+            if n % 2 == 0 {
+                g.look(1, Some(false), g.sessions[&1].since + 1000);
+            }
+        }
+        assert!(g.sessions[&1].until > T + LONGEST - 1);
+        // Prompts first, and then the lock screen: by a password, and by clicks.
+        for last in [vec![key(4), ENTER], vec![CLICK]] {
+            let mut g = Guesses::default();
+            (1..MOST).for_each(|pid| g.input(1, Place::Prompt(pid), &ENTER, T).unwrap());
+            g.look(1, Some(true), T);
+            last.iter().for_each(|i| g.input(1, Place::Lock, i, T).unwrap());
+            let tries = g.sessions[&1].tries;
+            g.look(1, Some(false), T + 1000);
+            assert_eq!((g.take_news(), g.input(1, Place::Lock, &ENTER, T + 1000)), (vec![line((1, tries, 900))], Err(899)), "{last:?}");
+        }
     }
 
     #[test]
@@ -901,6 +1044,11 @@ mod tests {
             ("the same without a password", vec![YES], 0),
             ("a key beside Enter with Alt", vec![key(4), Input::KeyPress { usage: 0x33, modifiers: MOD_ALT }], 1),
             ("Space after Tab", vec![key(4), TAB, SPACE], 1),
+            ("with Ctrl, which presses it too", vec![key(4), TAB, Input::KeyPress { usage: 0x2C, modifiers: MOD_CTRL }], 1),
+            ("the menu of the window, and Space there", vec![key(4), Input::KeyPress { usage: 0x2C, modifiers: MOD_ALT }, SPACE], 1),
+            ("Space after Ctrl+Space", vec![key(4), Input::KeyPress { usage: 0x2C, modifiers: MOD_CTRL }, SPACE], 1),
+            ("only Alt+Space", vec![key(4), Input::KeyPress { usage: 0x2C, modifiers: MOD_ALT }], 0),
+            ("Shift and Space in the password", vec![key(4), Input::KeyPress { usage: 0x2C, modifiers: MOD_SHIFT }, SPACE], 0),
             ("after up", vec![key(4), key(0x52), SPACE], 1),
             ("after down", vec![key(4), key(0x51), SPACE], 1),
             ("after F6", vec![key(4), key(0x3F), SPACE], 1),
