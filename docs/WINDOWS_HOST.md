@@ -520,8 +520,8 @@ It works the same for a Linux computer, and the other way round when that comput
 or later and macOS 15 or later on the Mac. With macOS 14, or without that permission, the files go to its download folder:
 press ⌃⌥⇧V in the session, or on a PC that controls the Mac choose **Files → Send files to the Mac…** (on Linux: **Send
 files copied here to the Mac**).
-A paste goes on after a lost connection only with 1.0 or later on both, and only of files copied on a Windows or Linux
-computer. Of files copied on a Mac it ends with an error; copy them again there.
+A paste on a Mac goes on after a lost connection only with 1.0 or later on both. A paste on a Windows or Linux computer
+ends with an error then; paste again once Glide is connected.
 
 ### Relative mouse
 

@@ -64,6 +64,9 @@ public final class ViewerFiles: @unchecked Sendable {
         public var onlyWanted = false
         /// Files copied there, for programs here. Outlives the connection, as `kept`.
         public var paste: FilePaste?
+        /// Files copied here that programs there may still be pasting. Outlives the connection, as `kept`. nil: nothing of
+        /// that goes on.
+        public var keptClips: KeptClips?
         public init(downloadDir: URL, limits: FileLimits = FileLimits(), peer: String, permissions: CloudPermissions? = nil, kept: KeptTransfers = KeptTransfers()) {
             self.downloadDir = downloadDir; self.limits = limits; self.peer = peer; self.permissions = permissions; self.kept = kept
         }
@@ -86,11 +89,13 @@ public final class ViewerFiles: @unchecked Sendable {
     private let maySend: Bool, mayGet: Bool, mayAnnounce: Bool
     private let makeCopied: (FileLimits) -> FileClipHost
     private let paste: FilePaste?
+    private let keptClips: KeptClips?
     private let lock = NSLock()
     /// The other computer's `FileCaps`.
     private var caps: UInt32?
     /// Files copied here. nil while the other computer can't paste them.
     private var copied: FileClipHost?
+    private var whoValue: FilePeer?
     /// The clips whose list was asked for, until `beforeListing` has looked.
     private var looking: Set<UInt32> = []
 
@@ -109,6 +114,8 @@ public final class ViewerFiles: @unchecked Sendable {
         // What this session doesn't allow doesn't wait for another one either.
         if paste == nil { o.paste?.disconnected() }
         paste?.connected { filtered($0, nil) }
+        keptClips = o.keptClips
+        if !mayAnnounce { o.keptClips?.forget() }
         makeCopied = { theirs in
             let c = FileClipHost(limits: o.limits.min(theirs), peer: .host)
             c.canSendBulk = canSendBulk
@@ -146,9 +153,20 @@ public final class ViewerFiles: @unchecked Sendable {
     public var moves: Bool { engine.busy || state?.busy == true }
 
     /// Whom this connection turned out to be with: what an earlier one to it left goes on (§6.9).
-    public func identify(_ peer: FilePeer) { who = peer; engine.identify(peer); paste?.identify(peer) }
-    /// The computer at the other end, and in a managed session the user there. Main thread.
-    public private(set) var who: FilePeer?
+    public func identify(_ peer: FilePeer) {
+        // The copied files may be there already, or come later.
+        let c: FileClipHost? = lock.withLock {
+            defer { whoValue = peer }
+            return whoValue == nil ? copied : nil
+        }
+        keptClips?.forget(allBut: peer)
+        if let c { goOn(c, peer) }
+        engine.identify(peer)
+        paste?.identify(peer)
+    }
+    /// The computer at the other end, and in a managed session the user there.
+    public var who: FilePeer? { lock.withLock { whoValue } }
+    private func goOn(_ c: FileClipHost, _ who: FilePeer) { if let keptClips { c.goOn(from: keptClips, as: who) } }
 
     static func text(_ p: [FileTransferEngine.Progress]) -> String? {
         guard !p.isEmpty else { return nil }
@@ -194,11 +212,17 @@ public final class ViewerFiles: @unchecked Sendable {
     public func withdraw() { pasting?.withdraw() }
 
     /// Clipboard sync was turned off: nothing copied until now can be pasted any more.
-    public func revokeCopied() { pasting?.revoke() }
+    public func revokeCopied() {
+        let c = pasting
+        c?.revoke()
+        keptClips?.forget(before: c)
+    }
 
     public func cancelAll() {
         engine.cancelAll()
-        pasting?.cancelAll()
+        let c = pasting
+        c?.cancelAll()
+        keptClips?.forget(before: c)
         paste?.cancelAll()
     }
 
@@ -209,9 +233,10 @@ public final class ViewerFiles: @unchecked Sendable {
         let told = DispatchGroup()
         told.enter()
         engine.stop(lost: lost) { told.leave() }
+        if !lost { keptClips?.forget() }
         if let c = pasting {
             told.enter()
-            c.stop { told.leave() }
+            c.stop(lost: lost) { told.leave() }
         }
         if let paste {
             if lost { paste.lost() } else { paste.disconnected() }
@@ -239,19 +264,26 @@ public final class ViewerFiles: @unchecked Sendable {
         case let .caps(flags, maxTotalBytes, maxFiles):
             paste?.setCaps(flags)
             let needs = FileMessage.capsPaste | FileMessage.capsReceive
-            let gone: FileClipHost? = lock.withLock {
+            let (gone, new, who): (FileClipHost?, FileClipHost?, FilePeer?) = lock.withLock {
                 caps = flags
                 let before = copied
-                guard mayAnnounce, flags & needs == needs else { copied = nil; return before }
+                guard mayAnnounce, flags & needs == needs else { copied = nil; return (before, nil, nil) }
                 if before == nil {
                     let c = makeCopied(FileLimits(maxTotalBytes: maxTotalBytes, maxFiles: Int(maxFiles)))
                     c.onEvent = { [weak self] in self?.on($0) }
                     c.isLocked = { [weak self] in self?.isLocked() ?? true }
                     copied = c
+                    return (nil, c, whoValue)
                 }
-                return nil
+                return (nil, nil, nil)
             }
             gone?.revoke()
+            gone?.stop()
+            let c = pasting
+            // A host that can't go on, or can't paste, isn't asked.
+            if c == nil || flags & FileMessage.capsPasteResume == 0 { keptClips?.forget(before: c) }
+            c?.setCaps(flags)
+            if let new, let who { goOn(new, who) }
             engine.handle(m)
         case let .pullResult(status, detail):
             // On success an offer follows.

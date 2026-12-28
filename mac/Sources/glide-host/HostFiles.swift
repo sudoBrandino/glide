@@ -54,9 +54,11 @@ final class SessionFiles: @unchecked Sendable {
     /// Those of connections that are only for files (§15.1): the same viewer can have the screen as well.
     static let keptAlone = overTold(KeptTransfers(beside: kept))
     /// Nothing goes on any more: for `peer`, or for anybody.
-    static func forgetKept(_ peer: FilePeer? = nil) { kept.forget(peer); keptAlone.forget(peer); keptPastes.forget(peer) }
+    static func forgetKept(_ peer: FilePeer? = nil) { kept.forget(peer); keptAlone.forget(peer); keptPastes.forget(peer); keptClips.forget(peer) }
     /// Where files copied on viewers' computers are pasted here.
     static let keptPastes = KeptPastes<PasteHere> { $0.end() }
+    /// The lists of files copied here that viewers may still be pasting.
+    static let keptClips = KeptClips()
     /// Who is told about viewers that look through this Mac's files.
     static let visits = HostVisits { HostNotifier.shared.tell($0) }
 
@@ -93,7 +95,7 @@ final class SessionFiles: @unchecked Sendable {
         func set() { lock.withLock { on = true } }
         var isSet: Bool { lock.withLock { on } }
     }
-    var pasteboard = NSPasteboard.general
+    lazy var pasteboard = NSPasteboard.general
     /// A `pull` waits for the main thread. It answers those that come meanwhile, too.
     private var pulling = false
     private let pullLock = NSLock()
@@ -108,7 +110,8 @@ final class SessionFiles: @unchecked Sendable {
         self.config = config
         let flags = capsFlags ?? ((config.receive ? FileMessage.capsReceive : 0) | FileMessage.capsSend)
         let alone = folders?.alone == true, pastes = flags & FileMessage.capsPaste != 0 && !alone
-        self.capsFlags = flags | (peer != nil ? FileMessage.capsResume | (pastes ? FileMessage.capsPasteResume : 0) : 0)
+        let goesOn = !alone && flags & (FileMessage.capsPaste | FileMessage.capsClip) != 0
+        self.capsFlags = flags | (peer != nil ? FileMessage.capsResume | (goesOn ? FileMessage.capsPasteResume : 0) : 0)
         self.allowSend = allowSend && !alone
         self.clipboardOn = clipboardOn && !alone
         self.peer = peer
@@ -139,6 +142,11 @@ final class SessionFiles: @unchecked Sendable {
             c.canSendBulk = engine.canSendBulk
             c.isLocked = { [weak self] in self?.isLocked() ?? true }
             c.onEvent = { [weak self] e in self?.on(e) }
+            c.setCaps(self.capsFlags)
+            if let peer, !alone { c.goOn(from: Self.keptClips, as: peer) }
+        } else if let peer, !alone {
+            // What isn't allowed in this session doesn't wait for another one.
+            Self.keptClips.forget(peer)
         }
         if pastes {
             let tell: (FilePaste.Event) -> Void = { [weak self, toldAll] e in if let self, !toldAll.isSet { self.on(e) } else { Self.unheard(e) } }
@@ -192,13 +200,13 @@ final class SessionFiles: @unchecked Sendable {
     }
 
     func handle(_ m: FileMessage) {
-        if FileClipHost.wants(m) { copied?.handle(m); return }
+        if let copied, FileClipHost.wants(m) { return copied.handle(m) }
         if let p = pasteHere?.paste, p.wants(m) { return p.handle(m) }
         switch m {
-        // About pastes (§6.9): files copied there can't be pasted in this session, and what was copied here doesn't go on
-        // yet. A list that isn't kept gets the same answer.
+        // About pastes that can't go on in this session (§6.9). A list that isn't kept gets the same answer.
         case let .resume(id, _, _, _) where FileMessage.isFetchId(id) || FileMessage.isHostFetchId(id):
             engine.send(.resumeAt(id: id, status: FileStatus.nothing, detail: "", index: 0, offset: 0), false)
+        case _ where FileClipHost.wants(m): break
         case .pull: pull()
         case let .offer(id, total, files):
             log("<- offer \(String(format: "%08x", id)): \(FileOffers.fileText(files.count)), \(FileOffers.byteText(total))")
@@ -221,7 +229,7 @@ final class SessionFiles: @unchecked Sendable {
         let pastes = DispatchGroup()
         if let here = pasteHere { stop(here, lost: lost, pastes) }
         pastes.enter()
-        if let copied { copied.stop { pastes.leave() } } else { pastes.leave() }
+        if let copied { copied.stop(lost: lost) { pastes.leave() } } else { pastes.leave() }
         engine.stop(lost: lost) { pastes.notify(queue: self.engine.queue) { withExtendedLifetime(self) { done?() } } }
     }
 
