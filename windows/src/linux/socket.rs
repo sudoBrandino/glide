@@ -151,7 +151,7 @@ fn hand_over_in(dir: &Path, l: AppLaunch, token: Option<String>) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 pub enum StatusQuery {
     /// The app is running and gave the host agent's latest status.
-    Status(ipc::AgentStatus),
+    Status(Box<ipc::AgentStatus>),
     /// The app is running, but the host agent hasn't reported status yet.
     Waiting,
     /// No app answered on the socket (none runs, or an older version without this query).
@@ -183,7 +183,7 @@ fn query_agent_status_in(dir: &Path) -> StatusQuery {
     let reply = rx.recv_timeout(ANSWER_LIMIT);
     c.close();
     match reply {
-        Ok(Some(s)) => StatusQuery::Status(s),
+        Ok(Some(s)) => StatusQuery::Status(Box::new(s)),
         Ok(None) => StatusQuery::Waiting,
         Err(_) => StatusQuery::NoApp,
     }
@@ -360,7 +360,7 @@ mod tests {
             });
         })
         .unwrap();
-        assert_eq!(query_agent_status_in(&d), StatusQuery::Status(want));
+        assert_eq!(query_agent_status_in(&d), StatusQuery::Status(Box::new(want)));
         drop(server);
         let _empty = serve_in(&d, |c| {
             let _ = c.read_loop(|m| {

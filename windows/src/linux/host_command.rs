@@ -229,7 +229,7 @@ fn fetch_status() -> Option<AgentStatus> {
     let until = Instant::now() + Duration::from_secs(3);
     loop {
         match socket::query_agent_status() {
-            socket::StatusQuery::Status(s) => return Some(s),
+            socket::StatusQuery::Status(s) => return Some(*s),
             socket::StatusQuery::Waiting if Instant::now() < until => std::thread::sleep(Duration::from_millis(200)),
             socket::StatusQuery::Waiting => return None,
             socket::StatusQuery::NoApp => return Agent::wait(Duration::from_secs(3)).and_then(|mut a| a.status(Duration::from_secs(3))).ok(),
