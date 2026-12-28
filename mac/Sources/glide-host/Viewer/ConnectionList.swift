@@ -363,6 +363,13 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         }
     }
 
+    /// A session saved something about its computer (paired, connected, what it is): the list behind it shows that now. Not
+    /// in the middle of something here; the window reads the file again anyway when it gets the keyboard.
+    func refresh() {
+        guard editor == nil, window.attachedSheet == nil, testConnection == nil, testFinder == nil else { return }
+        reload()
+    }
+
     /// Re-reads viewer.json and redraws, keeping the selection (or selecting `select`).
     func reload(select: String? = nil) {
         let keep = select ?? selectedRow?.id ?? selectedTailscale.map { "ts:" + $0.id } ?? selectedCloud.map { "cloud:" + $0.id }
@@ -654,7 +661,9 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         let lanBlocked = ManagedViewer.shared.lanBlockedReason
         switch items[i] {
         case let .row(r):
-            var look = ComputerRowLook.saved(r, kind: saved(r)?.kind ?? .unknown, lanBlocked: lanBlocked)
+            let c = saved(r)
+            // Before the first connection Tailscale may know what it is.
+            var look = ComputerRowLook.saved(r, kind: ViewerStatusText.kind(of: c, target: c?.target, status: tailscaleStatus), lanBlocked: lanBlocked)
             if let twin = sameComputer(r), lanBlocked == nil {
                 look.subtitle += " · Same computer as “\(twin.name)”"
                 look.toolTip = look.subtitle

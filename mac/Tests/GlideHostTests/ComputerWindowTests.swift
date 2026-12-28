@@ -56,6 +56,25 @@ import Testing
         window(news, saved: "100 100 210 300 0 0 1512 944 ") { #expect($0.frame.size == $0.minSize) }
     }
 
+    /// The list behind a session showed "Not paired yet" and "Never connected" until somebody clicked on it.
+    @Test func theListFollowsASession() throws {
+        var config = ViewerConfig(connections: [SavedConnection(name: "Desk", address: "desk.local")])
+        let list = ConnectionListController(updates: UpdatesModel(card: UpdateCard(state: UpdateShown(title: "Glide")), banner: nil), load: { config })
+        defer { list.window.setFrameAutosaveName("") }
+        list.window.setContentSize(NSSize(width: 660, height: 480))
+        let texts = {
+            list.window.layoutIfNeeded()
+            return views(NSTextField.self, in: list.window.contentView).map(\.stringValue)
+        }
+        list.refresh()
+        #expect(texts().contains("Not paired yet") && texts().contains("Never connected"))
+        let c = config.connections[0], t = try #require(c.target)
+        config.pin(t, key: Data(repeating: 7, count: 32), name: "DESK-PC", at: Date())
+        config.markConnected(id: c.id, target: t, at: Date())
+        list.refresh()
+        #expect(texts().contains("Paired with DESK-PC") && texts().contains("Last used just now"))
+    }
+
     /// An update, its progress and an error come and go while the window is open.
     @Test func theWindowKeepsItsSizeWhileNewsComesAndGoes() throws {
         let news = UpdatesModel(card: UpdateCard(state: UpdateShown(title: "Glide")), banner: nil)

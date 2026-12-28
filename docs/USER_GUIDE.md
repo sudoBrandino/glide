@@ -70,6 +70,8 @@ Pair New Viewer… and the setup checklist (This Computer); display mode and vir
 (Display); clipboard, audio, power commands, hiding the screen and file transfer with the received-files folder (Sharing); and the
 address for reverse connect, listening, Tailscale-only, the config folder and Reset Settings,
 which keeps paired viewers, this Mac's key and the switch (Advanced).
+Clipboard sync has a switch for each role: the one under General counts while you control another computer from this Mac,
+the one under Sharing while this Mac is controlled. To never sync, turn off both.
 `glide-host --settings-preview OUT.png --tab NAME` renders a tab without a server.
 
 ## The Windows viewer

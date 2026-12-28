@@ -5,6 +5,8 @@ import AppKit
 final class ToastView: NSVisualEffectView {
     private let label = NSTextField(wrappingLabelWithString: "")
     private var hideWork: DispatchWorkItem?
+    /// It stays until `release`, and then for this long.
+    private(set) var held: TimeInterval?
     private(set) var text = ""
 
     init() {
@@ -36,34 +38,50 @@ final class ToastView: NSVisualEffectView {
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    func show(_ text: String, seconds: TimeInterval) {
+    /// `hold`: the seconds only begin with `release`.
+    func show(_ text: String, seconds: TimeInterval, hold: Bool = false) {
         label.stringValue = text
         hideWork?.cancel()
+        hideWork = nil
+        held = hold ? seconds : nil
         self.text = text
         isHidden = false
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.15
             animator().alphaValue = 1
         }
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.4
-                self.animator().alphaValue = 0
-            }, completionHandler: { [weak self] in
-                guard let self, self.hideWork == nil else { return }
-                self.isHidden = true
-            })
-            self.hideWork = nil
-        }
+        if !hold { hide(after: seconds) }
+    }
+
+    /// Somebody can see it now: one that was held goes after its time.
+    func release() {
+        guard let seconds = held else { return }
+        held = nil
+        hide(after: seconds)
+    }
+
+    private func hide(after seconds: TimeInterval) {
+        let work = DispatchWorkItem { [weak self] in self?.fadeOut() }
         hideWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
     }
 
+    private func fadeOut() {
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.4
+            self.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            guard let self, self.hideWork == nil, self.held == nil else { return }
+            self.isHidden = true
+        })
+        hideWork = nil
+    }
+
     /// Ends `text` early, if it is what shows.
     func hide(_ text: String) {
-        guard self.text == text, let work = hideWork else { return }
-        work.perform()
-        work.cancel()
+        guard self.text == text, hideWork != nil || held != nil else { return }
+        hideWork?.cancel()
+        held = nil
+        fadeOut()
     }
 }

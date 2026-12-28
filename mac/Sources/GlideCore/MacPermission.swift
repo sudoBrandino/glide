@@ -78,6 +78,10 @@ public struct MacPermission: Equatable, Sendable {
             + "Click Allow… and then Override System Protections, not Choose Apps.",
         note: "The mouse and keyboard would do nothing in all the others. Click Done there, start again, and click Override System Protections instead of Choose Apps.")
 
+    /// In a session, when this Mac's own Glide may only use some apps: the key tap is there, but macOS keeps its shortcuts.
+    public static let someAppsKeys = "⌘Tab and other system shortcuts stay on this Mac, because Glide may only use some apps. "
+        + "To send them to the other computer, remove Glide in \(control.path), add it again and click Override System Protections."
+
     static let allow = "Allow Glide"
     static let switchOn = Step("Switch on", "Glide", ", and enter your Mac password if macOS asks")
 

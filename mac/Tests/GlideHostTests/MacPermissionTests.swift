@@ -32,6 +32,28 @@ import Testing
         }
     }
 
+    /// The key tap can be installed then, but macOS keeps ⌘Tab: the session says so, once it is sure.
+    @Test @MainActor func aSessionSaysWhySystemShortcutsStay() async throws {
+        func says(_ answers: [(MacPermission.Access, Bool)]) async throws -> (said: Int, asked: Int) {
+            let k = KeyCapture(remap: false)
+            var said = 0, asked = 0
+            k.onLimited = { said += 1 }
+            k.access = {
+                asked += 1
+                return answers[min(asked, answers.count) - 1]
+            }
+            k.checkAccess(again: 0.01)
+            let end = Date() + 5
+            while asked < answers.count, Date() < end { try await Task.sleep(for: .milliseconds(10)) }
+            return (said, asked)
+        }
+        #expect(try await says([(.someApps, false)]) == (1, 1))
+        #expect(try await says([(.all, false)]) == (0, 1))
+        #expect(try await says([(.all, true), (.someApps, false)]) == (1, 2))
+        #expect(try await says([(.all, true), (.all, false)]) == (0, 2), "one refusal was an accident")
+        #expect(MacPermission.someAppsKeys.contains(MacPermission.control.path))
+    }
+
     @Test func oneRefusalTakesNothingAway() {
         var w = MacPermission.Watch(MacPermission.control(on: .init(majorVersion: 27, minorVersion: 3, patchVersion: 1)))
         #expect(w.now(trusted: true, at: 0) { true } == .all && w.unsure)

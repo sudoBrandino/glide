@@ -342,14 +342,8 @@ final class SessionWindow: NSObject, VideoViewInput {
         guard cfg.width > 0, cfg.height > 0 else { return }
         window.contentAspectRatio = NSSize(width: CGFloat(cfg.width), height: CGFloat(cfg.height))
         guard resize, !isFullScreen else { return }
-        // 1:1 physical pixels, shrunk (aspect kept) to fit the screen.
-        let scale = window.backingScaleFactor
-        var size = NSSize(width: CGFloat(cfg.width) / scale, height: CGFloat(cfg.height) / scale)
-        if let vis = (window.screen ?? NSScreen.main)?.visibleFrame {
-            let maxContent = window.contentRect(forFrameRect: vis).size
-            let fit = PointerMath.fitRect(content: size, in: CGRect(origin: .zero, size: maxContent))
-            if fit.width < size.width { size = fit.size }
-        }
+        let size = SessionWindowSizing.content(for: encodedSize, scale: window.backingScaleFactor,
+                                               room: (window.screen ?? NSScreen.main).map { window.contentRect(forFrameRect: $0.visibleFrame).size })
         var frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
         let old = window.frame
         // On a whole point, so that video pixels fall on screen pixels.

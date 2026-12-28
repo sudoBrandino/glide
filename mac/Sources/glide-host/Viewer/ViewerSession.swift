@@ -142,6 +142,8 @@ final class ViewerSession: NSObject, KeySink {
     var onEnd: (() -> Void)?
     /// The status card's "Back to Computers": show the computer list (the window closes too).
     var onBackToComputers: (() -> Void)?
+    /// viewer.json has something new about this computer that the list shows (main thread).
+    var onSaved: (() -> Void)?
 
     /// The main stream's window; closed while the user only wants the other displays (§13).
     private let main: SessionWindow
@@ -305,6 +307,9 @@ final class ViewerSession: NSObject, KeySink {
     /// Kept until the next one: an item's action may run just after the menu has closed.
     private var controlsMenu: NSMenu?
     private var hintShown = false
+    /// This Mac keeps its system shortcuts (`KeyCapture.onLimited`). Said once while Glide runs, not in every session.
+    private var keysLimited = false
+    private static var saidKeysLimited = false
     private var toast: ToastView { front.toast }
     /// The Glide that runs there, and an update of it (§3.11).
     private var hostGlide = HostGlide()
@@ -356,6 +361,10 @@ final class ViewerSession: NSObject, KeySink {
         SharpSupport.shared.start()
         main.owner = self
         keys.sink = self
+        keys.onLimited = { [weak self] in
+            self?.keysLimited = true
+            self?.sayKeysLimited()
+        }
         pads.note = { [weak self] text in DispatchQueue.main.async { self?.toast.show(text, seconds: 4) } }
     }
 
@@ -390,7 +399,7 @@ final class ViewerSession: NSObject, KeySink {
         guard ViewerLANGate.mustEnd(managedSession: cloud != nil, pairing: phase == .pairing, policy: mv.policy) else { return }
         if let why = mv.lanBlockedReason {
             viewerLog("LAN mode turned off (\(why)): ending the session with \(label)")
-            stop(message: "LAN connections were \(why), so the session with \(label) ended.", left: true)
+            stop(message: "LAN connections were \(why), so the session with \(shownName) ended.", left: true)
         } else {
             viewerLog("pairing turned off by \(mv.orgName): ending the pairing with \(label)")
             stop(message: pairingOffText)
@@ -815,7 +824,7 @@ final class ViewerSession: NSObject, KeySink {
     private func pasted(_ e: FilePaste.Event) {
         switch e {
         case .changed: break
-        case let .failed(why), let .broken(why): filesNotice(.failed(why))
+        case let .failed(why), let .broken(why): filesNotice(.failed(why), fromElsewhere: true)
         case let .info(m): filesNotice(.info(m))
         case .quiet: filesNotice(.info(FilePaste.quietText))
         case let .pasted(files, bytes, names):
@@ -825,7 +834,9 @@ final class ViewerSession: NSObject, KeySink {
         }
     }
 
-    private func filesNotice(_ n: ViewerFiles.Notice) {
+    /// `fromElsewhere`: about something in another program here. Finder's own message can lie right over it, so it stays
+    /// until somebody is back in the session.
+    private func filesNotice(_ n: ViewerFiles.Notice, fromElsewhere: Bool = false) {
         viewerLog("files: \(n.logText)")
         let text: String
         switch n {
@@ -841,9 +852,11 @@ final class ViewerSession: NSObject, KeySink {
         case let .info(m): text = m
         case .paused: text = "File transfer paused: connection lost. It goes on when the connection is back"
         }
-        toast.show(text, seconds: max(4, Double(text.count) / 20))  // time to read a long one
+        toast.show(text, seconds: Self.readingTime(text), hold: fromElsewhere && !isKey)
         updateTransfer()
     }
+
+    private static func readingTime(_ text: String) -> TimeInterval { max(4, Double(text.count) / 20) }
 
     /// Progress in the title and the connection bar.
     private func updateTransfer() {
@@ -997,6 +1010,19 @@ final class ViewerSession: NSObject, KeySink {
         toast.show(ShortcutBindings.hint, seconds: 5)
     }
 
+    /// Why ⌘Tab does nothing on the other computer. After the hint at the start, which is up for five seconds.
+    private func sayKeysLimited() {
+        guard keysLimited, phase == .streaming, cloud?.permissions?.control ?? true, !Self.saidKeysLimited else { return }
+        Self.saidKeysLimited = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.5) { [weak self] in
+            guard let self, self.phase == .streaming else {
+                Self.saidKeysLimited = false  // the next one says it
+                return
+            }
+            self.toast.show(MacPermission.someAppsKeys, seconds: Self.readingTime(MacPermission.someAppsKeys))
+        }
+    }
+
     // MARK: Connection
 
     @objc private func willSleep() {
@@ -1050,14 +1076,14 @@ final class ViewerSession: NSObject, KeySink {
         pairConfirmed = false
         guard sharpAsked else {
             // Only when the app was started right into this session.
-            showBusy(SessionCardText.connecting(label))
+            showBusy(SessionCardText.connecting(shownName))
             return SharpSupport.shared.whenKnown(atMost: 1.5) { [weak self] in
                 guard let self, self.generation == gen, self.phase == .connecting else { return }
                 self.connect(sharpAsked: true)
             }
         }
         if let cloud {
-            showBusy(SessionCardText.connecting(label))  // until Glide Cloud says more
+            showBusy(SessionCardText.connecting(shownName))  // until Glide Cloud says more
             connectCloud(cloud, gen: gen)
             return
         }
@@ -1071,7 +1097,7 @@ final class ViewerSession: NSObject, KeySink {
         savedFailure = nil
         prepareAway()
         guard let saved, startRace(saved) else { return connectCandidate(index: 0, gen: gen) }
-        showBusy(SessionCardText.connecting(label))
+        showBusy(SessionCardText.connecting(shownName))
         DispatchQueue.main.asyncAfter(deadline: .now() + DirectWay.headStart) { [weak self] in self?.dialUsual(gen) }
     }
 
@@ -1218,7 +1244,7 @@ final class ViewerSession: NSObject, KeySink {
             drop("trying the way through \(t.link.name)")
             phase = .connecting
             (dialCandidates, candidateIndex, savedIndex, savedFailure, dialedPort) = ([], 0, 0, nil, nil)
-            showBusy(SessionCardText.connecting(label), detail: "from anywhere")
+            showBusy(SessionCardText.connecting(shownName), detail: "from anywhere")
             let gen = generation
             carrier = c
             // Turned off here, or another server: also this connection ends.
@@ -1231,7 +1257,7 @@ final class ViewerSession: NSObject, KeySink {
                         conn?.cancel()
                         return c.close()
                     }
-                    guard let conn else { return self.failed(gen, "Can't connect to \(self.label): no local connection", retryAfter: nil) }
+                    guard let conn else { return self.failed(gen, "Can't connect to \(self.shownName): no local connection", retryAfter: nil) }
                     self.attach(conn, gen: gen)
                     conn.stateUpdateHandler = { [weak self] st in
                         switch st {
@@ -1253,7 +1279,7 @@ final class ViewerSession: NSObject, KeySink {
         drop(h.message, keepOthers: true)
         phase = .connecting
         if let w = waitingText { showBusy(w.title, detail: w.detail) } else {
-            showBusy(SessionCardText.connecting(label), detail: "from anywhere")
+            showBusy(SessionCardText.connecting(shownName), detail: "from anywhere")
         }
         startAway(t)
         settleAway(t)
@@ -1265,7 +1291,7 @@ final class ViewerSession: NSObject, KeySink {
         guard awayTry === t, let h = t.home, let away = t.failed else { return }
         awayTry = nil
         guard AwayRests.homeSaysMore(answered: h.answered, learned: t.learned, away: away) else {
-            return failed(generation, "Can't reach \(label) at its address or through the server: \(away)", retryAfter: nil)
+            return failed(generation, "Can't reach \(shownName) at its address or through the server: \(away)", retryAfter: nil)
         }
         guard let title = h.alert else { return failed(generation, h.message, retryAfter: h.retryAfter) }
         stop(message: h.message)
@@ -1333,7 +1359,7 @@ final class ViewerSession: NSObject, KeySink {
         let cand = dialCandidates[index]
         let viaTS = Tailscale.isTailscaleAddress(cand.host) && cand.host.lowercased() != target.host.lowercased()
         if let w = waitingText { showBusy(w.title, detail: w.detail) } else {
-            showBusy(SessionCardText.connecting(label), detail: index > savedIndex ? "Looking for it as \(cand.host)" : viaTS ? "via Tailscale (\(cand.host))" : "")
+            showBusy(SessionCardText.connecting(shownName), detail: index > savedIndex ? "Looking for it as \(cand.host)" : viaTS ? "via Tailscale (\(cand.host))" : "")
         }
         guard let port = NWEndpoint.Port(rawValue: cand.port) else { stop(message: "Bad port \(cand.port)"); return }
         let conn = cand.portGiven ? NWConnection(host: NWEndpoint.Host(cand.host), port: port, using: SecureChannel.tcpParameters()) : nil
@@ -1344,7 +1370,7 @@ final class ViewerSession: NSObject, KeySink {
             channel = nil
         }
         let ch = channel
-        let label = self.label
+        let label = shownName
         let hasFallback = index < savedIndex
         let isCurrent: () -> Bool = { [weak self] in
             guard let self else { return false }
@@ -1492,7 +1518,7 @@ final class ViewerSession: NSObject, KeySink {
             case .connecting, .handshaking, .pairing, .authenticating:
                 if self.fallBackFromSubstitute(gen, "Timed out \(what)") { return }
                 let hint = self.phase == .connecting && self.cloud == nil && self.carrier == nil ? "\n" + ViewerStatusText.portHint(self.portForAdvice(self.target), type: self.adviceType) : ""
-                self.failed(gen, "Timed out \(what) (\(self.label))" + hint, retryAfter: nil)
+                self.failed(gen, "Timed out \(what) (\(self.shownName))" + hint, retryAfter: nil)
             default: break
             }
         }
@@ -1549,14 +1575,14 @@ final class ViewerSession: NSObject, KeySink {
                 }
                 if !lookElsewhere(gen, "Another computer answers at \(target.display)", orElse: report) { report() }
             case SecureChannel.ViewerFailure.hostPairingClosed:
-                failed(gen, ViewerStatusText.pairingClosed(host: label, type: adviceType), retryAfter: 3)
+                failed(gen, ViewerStatusText.pairingClosed(host: shownName, type: adviceType), retryAfter: 3)
             case SecureChannel.ViewerFailure.hostIsV1:
-                failed(gen, "\(label) closed the connection without answering (not a Glide v2 host?)", retryAfter: nil, answered: true)
+                failed(gen, "\(shownName) closed the connection without answering (not a Glide v2 host?)", retryAfter: nil, answered: true)
             case GlideHandshake.HandshakeError.status(let version, let st):
-                let text = ViewerStatusText.refused(status: st, version: version, host: label)
+                let text = ViewerStatusText.refused(status: st, version: version, host: shownName)
                 if st == GlideHandshake.statusUnsupportedVersion { stop(message: text) } else { failed(gen, text, retryAfter: st == GlideHandshake.statusRateLimited ? 5 : nil, answered: true) }
             default:
-                failed(gen, "Handshake with \(label) failed: \(e)", retryAfter: nil)
+                failed(gen, "Handshake with \(shownName) failed: \(e)", retryAfter: nil)
             }
         case .success(let vc):
             cancelAway()  // this is the computer
@@ -1568,13 +1594,13 @@ final class ViewerSession: NSObject, KeySink {
             }
             if vc.pairing, !mayPair {
                 // The host started a pairing this Mac may not take part in.
-                stop(message: cloud != nil ? "\(label) asked to pair over Glide Cloud. Not connecting." : pairingOffText)
+                stop(message: cloud != nil ? "\(shownName) asked to pair over Glide Cloud. Not connecting." : pairingOffText)
                 return
             }
             if vc.pairing {
                 phase = .pairing
                 pendingPair = vc
-                showBusy("Pairing with \(label)…")
+                showBusy("Pairing with \(shownName)…")
             } else {
                 phase = .authenticating
                 sendHello(ch, hostKey: vc.hostKey)
@@ -1755,6 +1781,7 @@ final class ViewerSession: NSObject, KeySink {
                     stop(message: "The host accepted pairing, but Glide could not save its key: \(error.localizedDescription)")
                     return
                 }
+                onSaved?()
                 viewerLog("paired; pinned host key \(GlideHandshake.fingerprint(key)) for \(t.pinKey)")
                 repair = false
                 forcePair = false
@@ -1765,12 +1792,12 @@ final class ViewerSession: NSObject, KeySink {
                 sendHello(ch, hostKey: key)
                 return
             }
-            let text = ViewerStatusText.authResult(code, host: label, type: adviceType)
+            let text = ViewerStatusText.authResult(code, host: shownName, type: adviceType)
             // Under one of its names (after `target`) it is the computer itself that said no.
             if code != .ok, candidateIndex < savedIndex, fallBackFromSubstitute(gen, text) { return }
             if cloud != nil {
                 cloud?.reportError("handshake_failed", "the host refused the session (\(code))")
-                stop(message: "\(label) refused the managed session (\(code)).")
+                stop(message: "\(shownName) refused the managed session (\(code)).")
                 return
             }
             switch code {
@@ -1801,6 +1828,7 @@ final class ViewerSession: NSObject, KeySink {
                     c.markConnected(id: id, target: t, at: Date())
                     if let key { c.renamePin(t, key: key, name: name) }
                 }
+                onSaved?()
                 if let key { rememberPlace(key: key, hostName: name) }
             }
             viewerLog("connected to '\(name)': \(cfg.width)x\(cfg.height) \(cfg.codec)")
@@ -1840,6 +1868,7 @@ final class ViewerSession: NSObject, KeySink {
                 toast.show(ViewerStatusText.known(knownAs), seconds: 5)
                 self.knownAs = nil
             }
+            sayKeysLimited()
         case let .videoConfig(cfg):
             main.apply(cfg)
         case let .stream(s):
@@ -1889,6 +1918,7 @@ final class ViewerSession: NSObject, KeySink {
             if cloud == nil {
                 let to = target, id = connectionID
                 ViewerStore.update { $0.markSystem(t, id: id, target: to) }
+                onSaved?()
             }
             viewerLog("host type: \(t)")
             pads.hostType(t)
@@ -2172,7 +2202,7 @@ final class ViewerSession: NSObject, KeySink {
     /// What the card says instead of "connecting", and why it tries again at once.
     private var waitingText: (title: String, detail: String)? {
         if backBy != nil { return ("\(computerName) is restarting", "Waiting for it to come back. This can take a few minutes.") }
-        return waker?.phase == .waking ? (WakeText.waking(label), WakeText.wakingDetail) : nil
+        return waker?.phase == .waking ? (WakeText.waking(shownName), WakeText.wakingDetail) : nil
     }
 
     // MARK: Relative mouse and lock keys (§3.6)
@@ -2470,7 +2500,7 @@ final class ViewerSession: NSObject, KeySink {
                 gate?.tick(received: [ch?.secondsSinceLastReceive, udp?.secondsSinceLastReceive].compactMap { $0 }.min())
             }
             if gate?.isGone == true {
-                self.failed(self.generation, "Connection to \(self.label) timed out", retryAfter: nil)
+                self.failed(self.generation, "Connection to \(self.shownName) timed out", retryAfter: nil)
                 return
             }
             self.show(silence: ConnectionSilence.text(after: silence, on: self.hostType))
@@ -2535,7 +2565,7 @@ final class ViewerSession: NSObject, KeySink {
             viewerLog("\(message); retrying in \(delay) s")
             let said = hostGlide.isRestarting() ? "Glide is being updated there." : message
             let detail = waker?.phase == .gaveUp ? "\(said)\nIt couldn’t be woken. \(Wake.advice(wakeCards))" : said
-            overlay.retrying(title: SessionCardText.retrying(label, wasStreaming: hasStreamed), detail: detail, until: now + delay, now: now)
+            overlay.retrying(title: SessionCardText.retrying(shownName, wasStreaming: hasStreamed), detail: detail, until: now + delay, now: now)
             applyOverlay()
             startCountdown()
         }
@@ -2553,13 +2583,13 @@ final class ViewerSession: NSObject, KeySink {
         let why = err.map { "\($0)" } ?? "closed"
         if fallBackFromSubstitute(gen, "Closed (\(why))") { return }
         if cloud != nil {
-            stop(message: phase == .streaming ? "The session with \(label) ended." : "\(label) closed the connection (\(why)).")
+            stop(message: phase == .streaming ? "The session with \(shownName) ended." : "\(shownName) closed the connection (\(why)).")
             return
         }
         switch phase {
-        case .streaming: failed(gen, "Connection to \(label) lost (\(why))", retryAfter: nil)
+        case .streaming: failed(gen, "Connection to \(shownName) lost (\(why))", retryAfter: nil)
         case .pairing: failed(gen, "Pairing failed: the host closed the connection", retryAfter: nil)
-        default: failed(gen, "\(label) closed the connection (\(why))", retryAfter: nil)
+        default: failed(gen, "\(shownName) closed the connection (\(why))", retryAfter: nil)
         }
     }
 
@@ -2651,7 +2681,7 @@ final class ViewerSession: NSObject, KeySink {
         stopWaking()
         backBy = nil
         if let message { viewerLog(message) }
-        overlay.stopped(title: SessionCardText.stopped(label, wasStreaming: hasStreamed), detail: message ?? "")
+        overlay.stopped(title: SessionCardText.stopped(shownName, wasStreaming: hasStreamed), detail: message ?? "")
         applyOverlay()
     }
 
@@ -2999,6 +3029,7 @@ final class ViewerSession: NSObject, KeySink {
 
     func windowBecameKey(_ w: SessionWindow) {
         tellTurns()
+        for w in windows { w.toast.release() }
         secure?.keyboard(here: true)
         // macOS can choose this window itself, while somebody types on: then its card gets no keys either.
         if !Self.turns.isFree(for: self) { applyOverlay() }

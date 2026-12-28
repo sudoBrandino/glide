@@ -153,11 +153,12 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         l.onConnect = { [weak self] c in
             guard let self, let t = c.target else { return }
             let cfg = (try? ViewerStore.load()) ?? ViewerConfig()
-            self.open(target: t, connectionID: c.id, label: c.name.isEmpty ? t.display : c.name, config: cfg)
+            self.open(target: t, connectionID: c.id, label: cfg.shownName(of: c), config: cfg)
         }
         l.onShowFiles = { [weak self] c in
             guard let self, let t = c.target else { return }
-            self.showFiles(target: t, connectionID: c.id, label: c.name.isEmpty ? t.display : c.name, config: (try? ViewerStore.load()) ?? ViewerConfig())
+            let cfg = (try? ViewerStore.load()) ?? ViewerConfig()
+            self.showFiles(target: t, connectionID: c.id, label: cfg.shownName(of: c), config: cfg)
         }
         l.onConnectTailscale = { [weak self] peer, status in
             guard let self, let t = peer.hostTarget(magicDNSEnabled: status.magicDNSEnabled) else { return }
@@ -207,8 +208,8 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
             showList()
             return
         }
-        let name = cfg.connections.first { $0.id == r.connectionID }?.name
-        let open = { self.open(target: r.target, connectionID: r.connectionID, label: (name?.isEmpty == false ? name : nil) ?? r.target.display,
+        let name = cfg.connections.first { $0.id == r.connectionID }.map(cfg.shownName)
+        let open = { self.open(target: r.target, connectionID: r.connectionID, label: name ?? r.target.display,
                                config: cfg, forcePair: self.options.pair) }
         // The first Tailscale probe runs off the main thread; the session dials once it's in.
         if usesTailscale(cfg) { TailscaleCache.shared.refresh { _ in open() } } else { open() }
@@ -307,6 +308,7 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
             self.list?.reload()
             self.updatePresence()
         }
+        s.onSaved = { [weak self] in self?.list?.refresh() }
         s.onAppCommand = { [weak self] c in self?.sessionCommand(c) }
         s.onBackToComputers = { [weak self] in self?.showList() }
         sessions.add(s, key: key)
