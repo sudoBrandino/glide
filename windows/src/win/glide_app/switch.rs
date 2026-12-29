@@ -339,7 +339,7 @@ pub(in crate::win) fn save_disabled_msi_rules(names: &[String]) -> Result<(), St
     Ok(())
 }
 
-pub(in crate::win) fn clear_disabled_msi_rules() {
+fn clear_disabled_msi_rules() {
     unsafe {
         let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, KEY, DISABLED_MSI);
     }

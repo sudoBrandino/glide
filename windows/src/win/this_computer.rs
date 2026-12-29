@@ -284,9 +284,6 @@ impl ThisComputer {
                 let _ = tx.send(Checked { repaired, result: None, port, reverse, firewall_move, note: None });
                 return;
             }
-            if repaired == Some(Ok(Repaired::Done)) {
-                app::switch::clear_disabled_msi_rules();
-            }
             let result = if repaired.is_some() { log("after Repair") } else { fw::app_check(&exe, port, reverse).ok() };
             let firewall_move = pending_move(&exe);
             let _ = tx.send(Checked { repaired, result, port, reverse, firewall_move, note: None });

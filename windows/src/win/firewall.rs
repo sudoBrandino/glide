@@ -489,14 +489,7 @@ pub fn app_check_rules(exe: &Path, port: u16, reverse: Option<u16>) -> Result<(l
     let _com = Com::init();
     let s = snapshot_with(exe, logic::APP_RULE, &old_programs(exe))?;
     let path = exe.to_string_lossy();
-    let check = logic::AppCheck {
-        host: logic::host_check(&s.rules, &path, port, s.public, s.blocks_all),
-        reverse: reverse.map(|r| logic::host_check(&s.rules, &path, r, s.public, s.blocks_all)),
-        old: logic::old_rules(&s.rules, &path).len(),
-        own: logic::has_own_rule(&s.rules, &path, port, logic::APP_RULE)
-            && reverse.is_none_or(|r| logic::has_own_rule(&s.rules, &path, r, logic::REVERSE_RULE)),
-        packaged: false,
-    };
+    let check = logic::app_check(&s.rules, &path, port, reverse, s.public, s.blocks_all);
     let check = if super::packaged::is_packaged() { logic::apply_packaged_manifest(check, port) } else { check };
     Ok((check, s.rules))
 }
