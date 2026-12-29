@@ -838,6 +838,7 @@ final class Session: @unchecked Sendable {
                 }
                 files = f
                 if let copied = f.copied { clipboard?.onFiles = { urls in if let urls { copied.announce(urls) } else { copied.withdraw() } } }
+                if !caps.contains(.clipboard) { f.copied?.revoke() }  // it was turned off there while nobody was connected
                 if let p = f.pasteHere, let clip = clipboard {
                     p.paste.turn(on: caps.contains(.clipboard))
                     DispatchQueue.main.async { p.sync = clip }

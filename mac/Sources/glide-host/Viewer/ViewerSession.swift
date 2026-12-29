@@ -205,6 +205,8 @@ final class ViewerSession: NSObject, KeySink {
         }
         return k
     }()
+    /// Files copied here that programs on the other computer may still be pasting then.
+    private let keptClips = KeptClips()
     private var filesOn: Bool
     /// Files copied on the other computer, for programs here to paste (§6.7). For all connections of this window.
     private lazy var pasteHere: PasteHere = {
@@ -657,6 +659,8 @@ final class ViewerSession: NSObject, KeySink {
         let secrets = clipSecrets != cfg.clipboardSecrets
         clipSecrets = cfg.clipboardSecrets
         pasteHere.paste.turn(on: cfg.clipboard)
+        // Also while the connection is away, or isn't complete yet.
+        if !cfg.clipboard { if let files { files.revokeCopied() } else { keptClips.forget() } }
         // A managed session isn't connected again: that would be a new request for its host to approve.
         defer { tellClipboard() }  // after an off is complete here
         switch clip.set(cfg.clipboard, streaming: phase == .streaming) {
@@ -802,7 +806,7 @@ final class ViewerSession: NSObject, KeySink {
     /// The transfers of one connection. Video, sound and input go first: a chunk is only sent while
     /// next to nothing else waits for the network.
     private func makeFiles(_ ch: SecureChannel) -> ViewerFiles {
-        let f = ViewerFiles.over(ch, peer: label, permissions: cloud?.permissions, kept: keptFiles, paste: PasteMount.works ? pasteHere.paste : nil)
+        let f = ViewerFiles.over(ch, peer: label, permissions: cloud?.permissions, kept: keptFiles, paste: PasteMount.works ? pasteHere.paste : nil, keptClips: keptClips)
         pasteSession = cloud?.sessionId
         if let sid = cloud?.sessionId {
             f.onAudit = { sent, t in
@@ -922,8 +926,9 @@ final class ViewerSession: NSObject, KeySink {
 
     private func cancelFiles() {
         if PromisedDrop.cancel(self) { toast.show("File transfer cancelled", seconds: 3) }
-        files?.cancelAll()
-        pasteHere.paste.cancelAll()  // also while the connection is away
+        // Also while the connection is away.
+        if let files { files.cancelAll() } else { keptClips.forget() }
+        pasteHere.paste.cancelAll()
     }
 
     private func showReceivedFiles() {
@@ -1489,7 +1494,7 @@ final class ViewerSession: NSObject, KeySink {
         microphone = cloud == nil && MicrophoneInput.usable ? makeMicrophone(ch) : nil
         files?.stop(lost: true)
         let files = filesOn ? makeFiles(ch) : nil
-        if files == nil { pasteHere.paste.disconnected() }  // nothing goes on in a session without files
+        if files == nil { pasteHere.paste.disconnected(); keptClips.forget() }  // nothing goes on in a session without files
         self.files = files
         let perms = cloud?.permissions
         let handle = { [weak self, weak ch, weak feed] (d: Data) in
@@ -2652,7 +2657,7 @@ final class ViewerSession: NSObject, KeySink {
         microphone = nil
         files?.stop(lost: !left)
         files = nil
-        if left { keptFiles.forget(); pasteHere.paste.disconnected(); PromisedDrop.cancel(self) }
+        if left { keptFiles.forget(); keptClips.forget(); pasteHere.paste.disconnected(); PromisedDrop.cancel(self) }
         shownTransfer = nil
         stopClipboard()
         clip.ended()
@@ -2741,6 +2746,7 @@ final class ViewerSession: NSObject, KeySink {
         PromisedDrop.cancel(self)
         if let files { files.stop(done) } else { done() }
         keptFiles.forget()
+        keptClips.forget()
         pasteHere.end()
     }
 

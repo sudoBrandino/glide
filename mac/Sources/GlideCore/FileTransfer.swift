@@ -438,9 +438,18 @@ public final class FileIncoming {
     }
 }
 
+/// Which file it is: the same for as long as it exists, whatever its name, and not the same for another one that took its
+/// place.
+struct FileId: Equatable {
+    var volume: dev_t, number: ino_t
+    init(_ st: stat) { volume = st.st_dev; number = st.st_ino }
+}
+
 public struct FileSource {
     public var url: URL
     public var entry: FileEntry
+    /// Which one it was when the list was made.
+    var known: FileId?
 }
 
 public struct FileCollection {
@@ -468,7 +477,7 @@ public enum FileCollector {
         var out = FileCollection()
         func add(_ url: URL, _ rel: String, _ st: stat) -> FileFailure? {
             out.total += UInt64(st.st_size)
-            out.files.append(FileSource(url: url, entry: FileEntry(path: rel, size: UInt64(st.st_size), mtimeMs: mtimeMs(st))))
+            out.files.append(FileSource(url: url, entry: FileEntry(path: rel, size: UInt64(st.st_size), mtimeMs: mtimeMs(st)), known: FileId(st)))
             if out.files.count > limits.maxFiles { return FileFailure(FileStatus.tooLarge, "more than \(limits.maxFiles) files") }
             if out.total > limits.maxTotalBytes { return FileFailure(FileStatus.tooLarge, "more than \(FileOffers.byteText(limits.maxTotalBytes))") }
             return nil
@@ -532,7 +541,8 @@ public struct FileTransferred: Equatable, Sendable {
 
 /// One outgoing transfer: yields chunk/end messages in order, hashing as it reads. `strict` (§6.7,
 /// where the list may be older than the reading): the modification time must match the list too,
-/// before and after, and a changed or missing file is reported by its path alone.
+/// before and after, and a changed or missing file is reported by its path alone. In the middle of a file it must also be the
+/// very file of the list (§6.9).
 public final class FileOutgoing {
     public let id: UInt32
     let files: [FileSource]
@@ -555,9 +565,10 @@ public final class FileOutgoing {
     /// `FilePick.may`.
     var may: ((Int32) throws -> Bool)?
 
-    /// Starts with file `first` of `c`.
-    public init(id: UInt32, _ c: FileCollection, first: Int = 0, strict: Bool = false) {
-        self.id = id; files = c.files; total = c.total; self.strict = strict; self.first = first; idx = first
+    /// Starts with byte `offset` of file `first` of `c`, at most that file's size. `sent` and `total` count from there.
+    public init(id: UInt32, _ c: FileCollection, first: Int = 0, offset: UInt64 = 0, strict: Bool = false) {
+        self.id = id; files = c.files; self.strict = strict; self.first = first; idx = first; skip = offset
+        total = first == 0 ? c.total - offset : c.files[first...].reduce(0) { $0 + $1.entry.size } - offset
     }
     deinit { if fd >= 0 { close(fd) } }
 
@@ -566,6 +577,8 @@ public final class FileOutgoing {
     public var filesSent: Int { idx }
     /// `next` would open another file now.
     public var startsFile: Bool { fd < 0 && idx < files.count }
+    /// What the other side has already must be read first (`catchUp`).
+    var isBehind: Bool { skip > 0 }
     public var offer: FileMessage { .offer(id: id, totalBytes: total, files: files.map(\.entry)) }
     /// What the other side calls this transfer by (§6.9).
     var fingerprint: Data { offerHash.of(offer) }
@@ -611,6 +624,9 @@ public final class FileOutgoing {
         return FileFailure(FileStatus.sourceChanged, strict ? path : "'\(path)' \(what)")
     }
 
+    /// In the middle of a list's file only if it is the one that the first part came from.
+    private func sameFile(_ st: stat) -> Bool { !strict || skip == 0 || files[idx].known == FileId(st) }
+
     private func sameTime(_ st: stat) -> Bool { !(strict || resumed) || FileCollector.mtimeMs(st) == files[idx].entry.mtimeMs }
 
     /// Opens the next file and checks that it is still the one in the list.
@@ -626,7 +642,7 @@ public final class FileOutgoing {
         }
         if let may, try !may(fd) { throw FileFailure(FileStatus.noAccess, "'\(f.entry.path)' is not where it was") }
         var st = stat()
-        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, UInt64(st.st_size) == f.entry.size, sameTime(st) else { throw changed("changed") }
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, UInt64(st.st_size) == f.entry.size, sameTime(st), sameFile(st) else { throw changed("changed") }
     }
 
     /// The next `want` bytes of the open file, or less if it ends there. They count for its hash.
