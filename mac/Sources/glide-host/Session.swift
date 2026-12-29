@@ -85,6 +85,9 @@ final class Session: @unchecked Sendable {
     }
     /// The viewer set caps bit 13: DisplayList / DisplayChanged / SelectDisplay (PROTOCOL.md §3.5).
     private var displaysEnabled = false
+    private var matchEnabled = false
+    private var matchOptions = (physical: false, virtual: false)  // displayLock
+    private var widthBeforeMatch: Int?  // main queue
     /// How this session hands over the server for reaching this Mac from anywhere (PROTOCOL.md §3.9); nil
     /// in a managed session. Set before `start()`.
     var handover: AwayHandover?
@@ -800,6 +803,7 @@ final class Session: @unchecked Sendable {
             log("session \(id): '\(logName)' (\(GlideHandshake.fingerprint(viewerKey ?? Data()))) authenticated from \(peer) (proto v\(version), view \(vw)x\(vh)\(viewW != Int(vw) || viewH != Int(vh) ? " -> \(viewW)x\(viewH)" : ""), caps \(caps.rawValue), mode \(mode), fps \(maxFps))")
             inputQueue.async { self.injector.setViewerKeyboardType(caps.viewerKeyboardType) }
             displaysEnabled = caps.contains(.displays)
+            matchEnabled = caps.contains([.displays, .displayMatch]) && ManagedPermissions.hostAdaptsDisplay(permissions)
             // Managed sessions: the grant's permissions narrow what is offered and accepted (§6.3).
             let perms = permissions
             let clipSend = perms.map(ManagedPermissions.hostSendsClipboard) ?? true
@@ -878,6 +882,7 @@ final class Session: @unchecked Sendable {
                 return
             }
             DisplayModeController.shared.sessionBegan(id: id, viewW: viewW, viewH: viewH, viewerHz: Int(maxFps)) { [weak self] in
+                self?.refreshMatchOptions()
                 self?.channel.queue.async {
                     guard let self, !self.ended else { return }
                     self.startStreaming(caps: caps, mode: mode, maxFps: maxFps, viewW: viewW)
@@ -996,6 +1001,9 @@ final class Session: @unchecked Sendable {
             }
         case let .latencyReport(r):
             updateViewerLatency(timingEnabled && r.hasTimingData ? r : nil)
+        case let .matchDisplay(request):
+            guard matchEnabled, helloSent, ManagedPermissions.hostAdaptsDisplay(permissions) else { return }
+            DispatchQueue.main.async { [weak self] in self?.matchDisplay(request) }
         case let .setDisplayPreference(m):
             guard let p = DisplayModePreference(wire: m) else { peerLog("session \(id): unknown display preference \(m)"); return }
             DisplayModeController.shared.setSessionPreference(id: id, p) { [weak self] _ in self?.sendDisplayInfo() }
@@ -1295,6 +1303,7 @@ final class Session: @unchecked Sendable {
             if let viewW { p.setMaxWidth(min(settings.maxWidth, viewW)) }
             send(.stream(.state(stream: 0, open: true, display: ActiveDisplay.current(), reason: 0)))
         } else {
+            if matchEnabled { DispatchQueue.main.async { [id] in DisplayModeController.shared.endMatch(id: id) } }
             displayLock.withLock { announcedDisplay = nil }
             streams?.mainClosed()
             inputQueue.async { self.injector.leave(nil) }
@@ -1387,6 +1396,7 @@ final class Session: @unchecked Sendable {
                 if stopped.final || ended { return }
                 attempt -= 1
             } catch {
+                if matchEnabled { DispatchQueue.main.async { [id] in DisplayModeController.shared.endMatch(id: id, failed: true) } }
                 if attempt <= 3 || attempt % 15 == 0 {
                     log("session \(id): capture unavailable (attempt \(attempt), screen recording \(CGPreflightScreenCaptureAccess() ? "granted" : "NOT granted")): \(error.localizedDescription) — waking display and retrying")
                 }
@@ -1405,10 +1415,12 @@ final class Session: @unchecked Sendable {
     private func watchDisplayChanges() {
         preferenceObserver = NotificationCenter.default.addObserver(forName: DisplayModeController.preferenceChanged, object: nil, queue: .main) { [weak self] _ in
             self?.sendDisplayInfo()
+            if self?.matchEnabled == true { self?.refreshMatchOptions(); self?.sendDisplayList() }
         }
         displayObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             self?.sendDisplayInfo()
             ActiveDisplay.refreshNames()
+            self?.refreshMatchOptions()
             self?.sendDisplayList()  // a display came or went, or a mode/arrangement changed (deduplicated)
             guard let self, !self.ended else { return }
             self.inputQueue.async { self.injector.refreshDisplayBounds() }
@@ -1534,10 +1546,54 @@ final class Session: @unchecked Sendable {
         sendDisplayInfo()
     }
 
+    /// Only the current owner can offer a mode change. Main queue.
+    private func refreshMatchOptions() {
+        guard matchEnabled else { return }
+        let options = DisplayModeController.shared.matchOptions(id: id)
+        displayLock.withLock { matchOptions = options }
+    }
+
+    private func matchDisplay(_ request: DisplayMatch) {
+        guard !ended, let p = pipeline else { return }
+        let (shown, offered) = displayLock.withLock { (announcedDisplay, matchOptions) }
+        guard request.kind == .restore || (!mainClosed && shown == request.display &&
+              (request.kind == .virtual ? offered.virtual : offered.physical)) else {
+            send(.displayMatchResult(token: request.token, result: .refused))
+            return
+        }
+        DisplayModeController.shared.match(id: id, request) { [weak self, weak p] result in
+            guard let self, !self.ended, let p else { return }
+            // Request Retina detail independently of the old ViewSize. Leave the host's
+            // encoder limit and adaptive caps in force. Release puts the old limit back.
+            if result == .matched, let size = request.size {
+                if self.widthBeforeMatch == nil { self.widthBeforeMatch = p.options.maxWidth }
+                p.setMaxWidth(min(self.settings.maxWidth, size.width * 2))
+            } else if let old = self.widthBeforeMatch {
+                self.widthBeforeMatch = nil
+                p.setMaxWidth(old)
+            }
+            if !self.mainClosed {
+                self.scheduleRecapture(p, after: 0.3, why: "window matching changed", onlyIfTargetChanged: true)
+            }
+            self.refreshMatchOptions()
+            self.sendDisplayList()
+            self.sendDisplayInfo()
+            self.send(.displayMatchResult(token: request.token, result: result))
+        }
+    }
+
     /// DisplayList (§3.5) if the viewer supports it and it changed since the last one. Any thread.
     private func sendDisplayList() {
         guard displaysEnabled, helloSent, !ended else { return }
-        let ds = ActiveDisplay.displays()
+        var ds = ActiveDisplay.displays()
+        if matchEnabled {
+            let offers = displayLock.withLock { matchOptions }
+            for i in ds.indices {
+                let virtual = ActiveDisplay.isVirtual(ds[i].id)
+                if virtual { ds[i].flags |= DisplayDescriptor.flagVirtual }
+                if virtual ? offers.virtual : offers.physical { ds[i].flags |= DisplayDescriptor.flagMatch }
+            }
+        }
         let streamed = mainClosed ? 0 : displayLock.withLock { announcedDisplay } ?? ActiveDisplay.current()
         let sel = ActiveDisplay.selection
         let msg = HostMessage.displayList(streamed: streamed, selected: sel.map { $0.match(in: ds) ?? $0.id } ?? 0, displays: ds).encoded

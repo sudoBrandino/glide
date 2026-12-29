@@ -52,6 +52,8 @@ final class SessionModel: PictureModel {
         self.kept = kept
         entry = setup.connectionID
         target = setup.target
+        var setup = setup
+        setup.isPad = UIDevice.current.userInterfaceIdiom == .pad
         let link = SessionLink(setup, store: store, screen: UIScreen.main.nativeBounds.size)
         network = NetworkMonitor(link)
         super.init(link, SessionControls(mode: Preferences.touchMode, modifiers: modifiers, fillHeight: Preferences.fillHeight))
@@ -117,6 +119,9 @@ final class SessionModel: PictureModel {
         guard !isOver else { return }
         let was = state
         follow(s)
+        if s.ipadDisplay != was.ipadDisplay || (s.matchResult == .matched && was.matchResult != .matched) {
+            controls.fitDesktop(s.ipadDisplay != nil)
+        }
         if let v = s.video, v != was.video { controls.setContent(CGSize(width: Int(v.width), height: Int(v.height))) }
         if s.overlay.card.isVisible, still == nil, s.hasStreamed { takeStill() } else if !s.overlay.card.isVisible, still != nil { still = nil }
         AppModel.shared.streams(id, s.phase == .streaming)
@@ -140,6 +145,19 @@ final class SessionModel: PictureModel {
         if s.pairing != nil, was.pairing == nil { UIAccessibility.post(notification: .screenChanged, argument: nil) }
         AppSound.shared.plays(id, s.phase == .streaming && s.soundOffered && !s.muted ? link : nil)
         onLayout()
+    }
+
+    override func sized(_ pixels: CGSize) {
+        guard UIDevice.current.userInterfaceIdiom == .pad, !isOnMonitor else { return }
+        // SurfaceView has already excluded the safe insets. "whole" never loses
+        // the space covered by the software keyboard.
+        link.setIPadWindow(controls.viewport.whole.size)
+    }
+
+    func chooseDisplayFit(_ choice: IPadDisplayChoice?, on display: DisplayDescriptor? = nil) {
+        showsBar = false
+        controls.fitDesktop(choice != nil)
+        link.chooseIPadDisplay(choice, on: display)
     }
 
     override func sendZoom(_ z: CGFloat) { link.setZoom(z) }
@@ -265,6 +283,9 @@ final class SessionModel: PictureModel {
         isOnMonitor = pixels != nil
         if !isOnMonitor { second?.close() }
         controls.isRemote = isOnMonitor
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            link.setIPadWindow(isOnMonitor ? nil : controls.viewport.whole.size)
+        }
         link.setScreen(pixels ?? UIScreen.main.nativeBounds.size)
         laidOut()
     }

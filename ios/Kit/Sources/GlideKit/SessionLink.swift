@@ -61,6 +61,12 @@ public struct LinkState: Equatable, Sendable {
     public var host = HostType.unknown
     public var video: VideoConfig?
     public var displays: ViewerDisplays?
+    public var ipadDisplay: IPadDisplayChoice?
+    public var matchResult: DisplayMatch.Result?
+    public var shownDisplay: DisplayDescriptor? { displays.flatMap { d in d.list.first { $0.id == d.streamed } } }
+    public var fittedWorkspace: DisplayDescriptor? {
+        otherDisplays.first { $0.isGlideVirtual && $0.offersMatch && extra(showing: $0.id) == nil }
+    }
     /// How many displays the other computer sends beside the first one; 0 = it can't.
     public var streamCapsMax: UInt8 = 0
     /// Those that are open (`SessionLink.openExtraDisplay`).
@@ -158,6 +164,7 @@ public final class SessionLink: @unchecked Sendable {
         public var host: HostType
         public var maxFps: Int
         public var muted: Bool
+        public var isPad = false
         public var udp: Bool
         /// The networks this device is in.
         public var networks: @Sendable () -> [WakeNetwork] = { Wake.networks() }
@@ -285,6 +292,12 @@ public final class SessionLink: @unchecked Sendable {
     /// What the app said last (`setPadsActive`).
     private var padsWanted = false
     private var size: PictureSize
+    private var windowSize: DisplayMatch.Size?
+    private var windowSettling: DispatchWorkItem?
+    private var matchToken: UInt32 = 0
+    private var matchRequest: DisplayMatch?
+    private var matchTimeout: DispatchWorkItem?
+    private var previousDisplay: UInt32?
     private var sentSize: (w: Int, h: Int)?
     private var cursors: [UInt32: Cursor] = [:]
     private var cursorBytes = 0
@@ -434,7 +447,59 @@ public final class SessionLink: @unchecked Sendable {
 
     public func restartSound() { queue.async { self.sound?.restart() } }
 
-    public func selectDisplay(_ id: UInt32) { queue.async { if self.state.displays != nil { self.write(.selectDisplay(id: id)) } } }
+    public func selectDisplay(_ id: UInt32) {
+        queue.async { [self] in
+            guard let displays = state.displays else { return }
+            if id != displays.streamed, state.ipadDisplay != nil { chooseFit(.whole) }
+            write(.selectDisplay(id: id))
+        }
+    }
+
+    /// The safe window without the keyboard. A monitor takes the picture away (nil).
+    public func setIPadWindow(_ points: CGSize?) {
+        queue.async { [self] in
+            guard setup.isPad else { return }
+            let next = points.flatMap(PictureSize.matchWindow)
+            guard next != windowSize else { return }
+            windowSize = next
+            windowSettling?.cancel()
+            windowSettling = nil
+            guard points != nil else { stopMatching(); publish(); return }
+            windowSettling = after(0.8) { [weak self] in
+                guard let self else { return }
+                self.windowSettling = nil
+                if self.windowSize == nil { self.stopMatching() } else { self.followWindow() }
+                self.publish()
+            }
+        }
+    }
+
+    /// The menu captured a particular display. A hot plug while it was open shouldn't
+    /// authorize a different screen or take another window's display away from it.
+    public func chooseIPadDisplay(_ choice: IPadDisplayChoice?, on display: DisplayDescriptor? = nil) {
+        queue.async { [self] in
+            guard setup.isPad, state.phase == .streaming, state.host == .mac else { return }
+            if let choice, choice != .whole {
+                guard let display, choice.applies(to: display), state.inputReaches, state.atDesktop,
+                      let current = state.displays?.list.first(where: { $0.id == display.id }),
+                      current.identity == display.identity, choice.applies(to: current),
+                      current.id == state.displays?.streamed || current == state.fittedWorkspace else {
+                    say("That display isn’t available. Choose a display again.")
+                    return
+                }
+                chooseFit(choice)
+                if current.id != state.displays?.streamed {
+                    previousDisplay = state.displays?.streamed
+                    restoring = current.id
+                    write(.selectDisplay(id: current.id))
+                    return
+                }
+            } else { chooseFit(choice) }
+            followWindow()
+            tellSize()
+            publish()
+        }
+    }
 
     public func refreshPicture() { queue.async { if self.state.phase == .streaming { self.requestKeyframe(); self.streams.refresh() } } }
 
@@ -483,6 +548,7 @@ public final class SessionLink: @unchecked Sendable {
             guard !self.over, !self.visible else { return }
             self.visible = true
             self.streams.showMain(true)
+            self.followWindow()
             if self.state.phase == .streaming { self.requestKeyframe() }
             self.windowCame()
         }
@@ -1375,6 +1441,7 @@ public final class SessionLink: @unchecked Sendable {
         // The Mac viewer's, without what this app has nothing for: a host then sends nothing about it. Copied files are
         // that, too: this app looks at the clipboard only when it is told to.
         var caps = ViewerHello.caps(clipboard: false, files: true, udp: udp != nil).subtracting([.secureScreens, .viewerFileClip])
+        if setup.isPad { caps.insert(.displayMatch) }
         if sound?.playsOpus != true { caps.remove(.audioOpus) }
         ch.send(ClientMessage.hello(version: GlideHandshake.version, caps: caps, viewW: UInt16(clamping: s.w), viewH: UInt16(clamping: s.h),
                                     mode: .fast, maxFps: UInt8(clamping: setup.maxFps), name: setup.deviceName).encoded)
@@ -1502,6 +1569,8 @@ public final class SessionLink: @unchecked Sendable {
             // First: the offer that follows an answer has to find its folder, however busy the main thread is.
             files?.heard(f)
             DispatchQueue.main.async { [weak self] in self?.browser?.handle(f) }
+        case let .displayMatchResult(token, result):
+            matched(token, result)
         case let .displayList(streamed, selected, list): displaysChanged(streamed, selected, list)
         case let .displayChanged(id, reason, requested):
             // The host took the pen away with that picture.
@@ -1510,6 +1579,11 @@ public final class SessionLink: @unchecked Sendable {
             say(r.toast)
             remember(r.memory)
             restoring = nil
+            if reason == DisplayChangeReason.unavailable.rawValue, previousDisplay != nil {
+                chooseFit(.whole)
+            } else if reason == DisplayChangeReason.host.rawValue, state.ipadDisplay != nil {
+                chooseFit(.whole)
+            }
             if let d = state.displays { streams.onDisplays(main: id, d) }
             followDisplay()
             publish()
@@ -1616,6 +1690,7 @@ public final class SessionLink: @unchecked Sendable {
             c.nameByHost(hostName, id: id, target: target)
             if let key = c.pinnedKey(for: target) {
                 pinnedKey = key
+                if setup.isPad, key == hostKey { state.ipadDisplay = c.pinnedHosts[target.pinKey]?.ipadDisplay }
                 c.renamePin(target, key: key, name: hostName)
                 c.rememberPlace(target, key: key, hostName: hostName, dns: nil, peer: peer)
             }
@@ -1656,6 +1731,7 @@ public final class SessionLink: @unchecked Sendable {
         }
         state.inputReaches = open
         state.atDesktop = s.screen == .desktop
+        followWindow()
         state.overlay.hostScreenChanged(s, on: state.host)
         state.screenWords = HostScreenText.shown(s, on: state.host, control: true)
         state.unlocksHere = s.screen == .lock && open && (state.host == .mac || state.host == .linux)
@@ -1681,6 +1757,7 @@ public final class SessionLink: @unchecked Sendable {
     }
 
     private func followDisplay() {
+        followWindow()
         guard let d = state.displays, let shown = d.list.first(where: { $0.id == d.streamed }) else { return }
         size.setDisplay(pixelWidth: Int(shown.pixelWidth), now: now)
         tellSize()
@@ -1692,8 +1769,74 @@ public final class SessionLink: @unchecked Sendable {
         if let e = store.update({ if case let .remember(d) = m { $0.lastDisplays[key] = d } else { $0.lastDisplays[key] = nil } }) { log("\(e)") }
     }
 
+    private func chooseFit(_ choice: IPadDisplayChoice?) {
+        previousDisplay = nil
+        stopMatching()
+        state.ipadDisplay = choice
+        if let hostKey, let e = store.update({ $0.setIPadDisplay(choice, for: hostKey) }) { log("\(e)") }
+        publish()
+    }
+
+    private func stopMatching() {
+        matchTimeout?.cancel()
+        matchTimeout = nil
+        if let old = matchRequest, state.matchResult == .matched || state.matchResult == nil {
+            matchToken &+= 1
+            write(.matchDisplay(DisplayMatch(token: matchToken, display: old.display, virtual: false, size: nil)))
+        }
+        matchRequest = nil
+        state.matchResult = nil
+    }
+
+    private func followWindow() {
+        guard setup.isPad, state.phase == .streaming, state.host == .mac, visible, restoring == nil,
+              state.inputReaches, state.atDesktop, windowSettling == nil, let target = windowSize,
+              let shown = state.shownDisplay, state.ipadDisplay?.applies(to: shown) == true else { return }
+        guard matchRequest?.display != shown.id || matchRequest?.size != target else { return }
+        matchToken &+= 1
+        let request = DisplayMatch(token: matchToken, display: shown.id, virtual: shown.isGlideVirtual, size: target)
+        matchRequest = request
+        state.matchResult = nil
+        write(.matchDisplay(request))
+        matchTimeout?.cancel()
+        matchTimeout = after(12) { [weak self] in
+            guard let self, self.matchRequest == request else { return }
+            self.stopMatching()
+            self.failedMatch("The Mac didn’t confirm the new size.")
+        }
+    }
+
+    private func matched(_ token: UInt32, _ result: DisplayMatch.Result) {
+        guard token == matchRequest?.token else { return }
+        matchTimeout?.cancel()
+        matchTimeout = nil
+        state.matchResult = result
+        switch result {
+        case .matched:
+            previousDisplay = nil
+            say(state.shownDisplay?.isGlideVirtual == true ? "Virtual display matched to this window." : "Mac display matched to this window.")
+        case .unavailable:
+            // Keep the choice. A different, settled window shape may have a real mode.
+            say(state.fittedWorkspace == nil
+                ? "No matching mode. Showing the whole desktop. For a separate workspace, enable an extra virtual display on the Mac and reconnect."
+                : "No matching mode. Showing the whole desktop. Choose Match iPad for a separate workspace.", seconds: 8)
+        case .overridden, .released: failedMatch("The display changed on the Mac.")
+        case .refused: failedMatch("The Mac couldn’t match this window.")
+        }
+        publish()
+    }
+
+    private func failedMatch(_ reason: String) {
+        let back = previousDisplay
+        chooseFit(.whole)
+        if let back, back != state.displays?.streamed { write(.selectDisplay(id: back)) }
+        say(reason + " Showing the whole desktop.", seconds: 6)
+    }
+
     private func tellSize() {
-        guard state.phase == .streaming else { return }
+        // The Mac already captures the fitted window at Retina detail. Neither a pinch
+        // nor the resulting DisplayList / VideoConfig is a reason to change modes again.
+        guard state.phase == .streaming, matchRequest == nil else { return }
         let s = size.request
         if let old = sentSize, old == s { return }
         sentSize = s
@@ -1901,6 +2044,12 @@ public final class SessionLink: @unchecked Sendable {
         clipOn = false
         rttMs = nil
         state.pairing = nil
+        matchTimeout?.cancel()
+        matchTimeout = nil
+        matchRequest = nil
+        previousDisplay = nil
+        state.ipadDisplay = nil
+        state.matchResult = nil
         state.displays = nil
         state.caps = []
         state.padCaps = nil

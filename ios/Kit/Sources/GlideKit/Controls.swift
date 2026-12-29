@@ -133,6 +133,7 @@ public final class SessionControls {
 
     // MARK: Layout
 
+    public func fitDesktop(_ on: Bool) { change { $0.fitDesktop(on) } }
     public func setContent(_ size: CGSize) { change { place(&$0) { $0.setContent(size) } } }
     /// `whole`: the same without the keyboard.
     public func setBounds(_ r: CGRect, whole: CGRect? = nil) { change { place(&$0) { $0.setBounds(r, whole: whole) } } }

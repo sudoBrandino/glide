@@ -17,7 +17,7 @@ extension HostConfig {
 /// main queue.
 ///
 /// Physical displays are left in their own mode unless the Mac user or the viewer explicitly picks
-/// Crisp, Retina or Smooth (`DisplayModePolicy.switchesPhysicalDisplay`; docs/DISPLAY_MANAGEMENT.md):
+/// Crisp, Retina, Smooth or a session-only window match (docs/DISPLAY_MANAGEMENT.md):
 /// Automatic sizes only Glide's virtual display, and the viewer scales the physical display's
 /// picture. An explicit switch (CGConfigureDisplayWithDisplayMode) is always restored.
 ///
@@ -66,6 +66,7 @@ final class DisplayModeController: @unchecked Sendable {
     /// Monitors that just stopped mirroring the virtual display (GlideCore, unit-tested): macOS's
     /// own mode change on them is not a manual one, and other restores wait for restoreAfterMirror.
     private var mirrorSettle = MirrorSettle()
+    private let matching = DisplayMatchSession()
     private var viewDebounce: DispatchWorkItem?
     private var settleWaiters: [() -> Void] = []
     /// Human-readable last action, for the menu.
@@ -128,6 +129,7 @@ final class DisplayModeController: @unchecked Sendable {
     /// once the display has settled.
     func sessionBegan(id: Int, viewW: Int, viewH: Int, viewerHz: Int, then: @escaping () -> Void) {
         DispatchQueue.main.async { [self] in
+            matching.end()
             pendingRestore?.cancel(); pendingRestore = nil
             keptPhysicalLogged = nil
             viewDebounce?.cancel(); viewDebounce = nil
@@ -183,6 +185,7 @@ final class DisplayModeController: @unchecked Sendable {
     func sessionEnded(id: Int) {
         DispatchQueue.main.async { [self] in
             guard owner == id else { return }
+            matching.end()
             owner = nil
             sessionPreference = nil
             viewer = nil
@@ -206,6 +209,7 @@ final class DisplayModeController: @unchecked Sendable {
     var restoreTarget: DisplayModeInfo? { settings.restore }
 
     func setPreference(_ p: DisplayModePreference) {
+        matching.end()
         persist { $0.mode = p.rawValue }
         sessionPreference = nil  // the Mac user's explicit choice wins over the viewer's
         // A manual change this session is kept unless the new choice switches physical displays;
@@ -222,6 +226,7 @@ final class DisplayModeController: @unchecked Sendable {
     func setSessionPreference(id: Int, _ p: DisplayModePreference, then: @escaping (_ switched: Bool) -> Void) {
         DispatchQueue.main.async { [self] in
             guard owner == id else { then(false); return }
+            matching.end()
             sessionPreference = p
             userOverride = DisplayModePolicy.manualOverride(userOverride, afterPicking: effectivePreference)
             log("display: viewer chose \(p.rawValue) for this session")
@@ -250,11 +255,16 @@ final class DisplayModeController: @unchecked Sendable {
         NotificationCenter.default.post(name: Self.preferenceChanged, object: nil)
     }
 
-    func setRestoreOnDisconnect(_ on: Bool) { persist { $0.restoreOnDisconnect = on } }
+    func setRestoreOnDisconnect(_ on: Bool) {
+        if !on, matching.current?.request.kind == .physical { matching.end() }
+        persist { $0.restoreOnDisconnect = on }
+        NotificationCenter.default.post(name: Self.preferenceChanged, object: nil)
+    }
 
     /// Settings → Reset: the policy back to its defaults (automatic, Retina on 4K viewers, restore
     /// on disconnect). A mode still to be restored is kept.
     func resetPreferences() {
+        matching.end()
         persist { $0.mode = nil; $0.highDPIViewer = nil; $0.restoreOnDisconnect = nil }
         sessionPreference = nil
         userOverride = owner != nil && DisplayModePolicy.manualOverride(userOverride, afterPicking: effectivePreference)
@@ -266,6 +276,7 @@ final class DisplayModeController: @unchecked Sendable {
     /// Restore the pre-Glide mode immediately (menu action). Mid-session this also stops
     /// auto-switching for the rest of the session.
     func restoreNow(reason: String) {
+        matching.end()
         if owner != nil { userOverride = true }
         restore(reason: reason)
     }
@@ -273,6 +284,7 @@ final class DisplayModeController: @unchecked Sendable {
     /// What the policy would pick for the current viewer (for the menu).
     func describeChoice() -> String? {
         guard let v = viewer else { return nil }
+        if matching.current != nil { return "matching the viewer’s window" }
         if ActiveDisplay.isVirtual(displayID) { return VirtualDisplayManager.shared.plan.map { "virtual display \($0)" } }
         if !DisplayModePolicy.switchesPhysicalDisplay(effectivePreference) { return "physical display kept in its own mode" }
         let style = DisplayModePolicy.resolve(effectivePreference, viewerW: v.w, viewerH: v.h, highDPIChoice: settings.highDPIChoice)
@@ -287,6 +299,8 @@ final class DisplayModeController: @unchecked Sendable {
         guard !exiting, owner != nil, let v = viewer else { return false }
         let served = displayID
         if served != trackedDisplay { return followServedDisplay(reason: reason) }
+        // ViewSize is an encoder limit while the viewer matches a window.
+        if matching.current != nil { return false }
         if ActiveDisplay.isVirtual(served) {
             // Never CGConfigureDisplayWithDisplayMode a virtual display (VirtualDisplay.swift):
             // re-apply its own settings instead.
@@ -585,6 +599,7 @@ final class DisplayModeController: @unchecked Sendable {
     private func followServedDisplay(reason: String) -> Bool {
         let old = trackedDisplay
         trackedDisplay = displayID
+        matching.end()
         // A manual change on the old display says nothing about this one.
         userOverride = false
         log("display: now serving display \(displayID) (was \(old)), current \(currentMode().map { "\($0)" } ?? "?")")
@@ -652,6 +667,7 @@ final class DisplayModeController: @unchecked Sendable {
             return
         case let .pauseSession(drop):
             userOverride = true
+            matching.end(manual: true)
             lastAction = "mode changed manually to \(cur); auto-switching paused until the next session"
             log("display: " + lastAction! + (drop ? "; dropping pending restore" : ""))
             if drop { pendingRestore?.cancel(); pendingRestore = nil; setRestoreTarget(nil) }
@@ -752,5 +768,76 @@ func restoreDisplaysBeforeExit(reason: String) {
 extension DisplayModeInfo {
     init(_ m: CGDisplayMode) {
         self.init(width: m.width, height: m.height, pixelWidth: m.pixelWidth, pixelHeight: m.pixelHeight, refreshRate: m.refreshRate)
+    }
+}
+
+// MARK: Matching a window (§3.3)
+
+extension DisplayModeController {
+    /// Checked again at the point of use. A virtual display must already be in service.
+    func matchOptions(id: Int) -> (physical: Bool, virtual: Bool) {
+        guard owner == id, !exiting, settings.preference != .manual, effectivePreference != .manual else { return (false, false) }
+        return (settings.restoreEnabled && !userOverride, VirtualDisplayManager.shared.acceptsWindowSize)
+    }
+
+    func endMatch(id: Int, failed: Bool = false) {
+        guard owner == id else { return }
+        matching.end(failed ? .refused : .overridden)
+    }
+
+    /// Main queue, after the session checks permission and which display is captured.
+    func match(id: Int, _ request: DisplayMatch, answer: @escaping (DisplayMatch.Result) -> Void) {
+        let served = request.display
+        guard owner == id, !exiting, matching.current == nil || matching.current?.request.display == served else {
+            answer(.refused); return
+        }
+        guard let size = request.size else {
+            answer(matching.end(.released) ? .released : .refused)
+            return
+        }
+        let options = matchOptions(id: id)
+        guard served == displayID, served == trackedDisplay, ActiveDisplay.isOnline(served),
+              ActiveDisplay.isVirtual(served) == (request.kind == .virtual),
+              request.kind == .virtual ? options.virtual : options.physical else {
+            matching.end(.refused)
+            answer(.refused)
+            return
+        }
+        let attempt = matching.begin(request, answer: answer)
+        let v = VirtualDisplayManager.shared
+        if request.kind == .virtual {
+            guard let original = v.plan else { matching.end(.refused); return }
+            let plan = VirtualDisplayPlan(modeWidth: size.width, modeHeight: size.height, hiDPI: true,
+                                          refreshRate: original.refreshRate, style: .retina)
+            matching.remember { !v.owns(served) || v.fitWindow(original, on: served) { _ in } }
+            let ok = v.fitWindow(plan, on: served) { [weak self] success in
+                self?.matching.verified(attempt, success: success)
+            }
+            if !ok { matching.end(.refused) }
+            return
+        }
+
+        guard CGDisplayIsInMirrorSet(served) == 0, !fromMirror, let cur = currentMode(of: served),
+              settings.restore == nil || restoreTargetID() == served else { matching.end(.refused); return }
+        let all = modes(of: served)
+        guard let target = size.choose(from: all.map(\.info), current: cur) else { matching.end(.unavailable); return }
+        if target.sameSize(cur) { matching.verified(attempt, success: true); return }
+        // No mode switch unless the old mode can be selected again and is safely on disk.
+        guard all.contains(where: { $0.info.sameSize(cur) }),
+              let mode = all.first(where: { $0.info == target })?.mode,
+              settings.restore != nil || setRestoreTarget(cur, on: served) else { matching.end(.refused); return }
+        matching.remember { [weak self] in
+            guard let self, self.settings.restore != nil else { return true }
+            return self.restore(reason: "window matching ended") != nil
+        }
+        guard configure(mode, on: served, from: cur) else { matching.end(.refused); return }
+        waitForSettle { [weak self] in
+            guard let self, self.matching.current === attempt else { return }
+            let actual = self.currentMode()
+            let ok = self.displayID == served && actual?.sameSize(target) == true
+            // Returning to the previous mode after this point is a manual change.
+            if ok { self.tracker.reset(current: actual) }
+            self.matching.verified(attempt, success: ok)
+        }
     }
 }

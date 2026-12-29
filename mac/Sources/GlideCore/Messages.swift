@@ -37,6 +37,8 @@ public struct CodecCaps: OptionSet, Sendable {
     public static let displays = CodecCaps(rawValue: 1 << 13)
     /// Every display at once (§13). Means nothing without `displays`.
     public static let streams = CodecCaps(rawValue: 1 << 29)
+    /// Session-only matching of a specific display to a window (§3.3). Requires displays.
+    public static let displayMatch = CodecCaps(rawValue: 1 << 30)
     /// Input extensions: the viewer understands InputCaps and sends §3.6 messages.
     public static let inputExt = CodecCaps(rawValue: 1 << 12)
     /// Security-key forwarding (§7): the viewer understands SkCaps and the channel messages.
@@ -628,6 +630,7 @@ public enum ClientMessage {
     case latencyReport(LatencyReport)
     /// Mac display-mode preference for this session (`DisplayModePreference.wireValue`, §3.3).
     case setDisplayPreference(mode: UInt8)
+    case matchDisplay(DisplayMatch)
     /// §3.5: stream display `id` (0 = the host's default).
     case selectDisplay(id: UInt32)
     /// §3.6: notches like mouseWheel; `precise` = touchpad / high-resolution wheel.
@@ -669,7 +672,7 @@ public enum ClientMessage {
         switch self {
         case .mouseMove, .mouseButton, .mouseWheel, .key, .scroll, .mouseDelta, .keyExtra, .touch, .pen, .pad: return true
         case .hello, .releaseAll, .viewSize, .viewSizeOnScreen, .requestKeyframe, .setMode, .ping, .clipboard, .clipboardSwitch, .clipboardTakes, .audioEnable, .pairConfirm, .file,
-             .latencyEnable, .latencyReport, .setDisplayPreference, .selectDisplay, .securityKey, .usb, .udp, .awayServer, .folder, .filesHello, .powerCommand, .privacySwitch, .sound, .updateHost: return false
+             .latencyEnable, .latencyReport, .setDisplayPreference, .matchDisplay, .selectDisplay, .securityKey, .usb, .udp, .awayServer, .folder, .filesHello, .powerCommand, .privacySwitch, .sound, .updateHost: return false
         // Input for another display (§13) is input too.
         case let .stream(.data(_, inner)): return (try? ClientMessage.decode(inner))?.isInput ?? true
         case .stream: return false
@@ -743,6 +746,8 @@ public enum ClientMessage {
             return w.data
         case let .setDisplayPreference(m):
             var w = ByteWriter(capacity: 2); w.u8(0x16); w.u8(m); return w.data
+        case let .matchDisplay(m):
+            var w = ByteWriter(capacity: 15); w.u8(0x16); w.u8(5); m.write(&w); return w.data
         case let .selectDisplay(id):
             var w = ByteWriter(capacity: 5); w.u8(0x1A); w.u32(id); return w.data
         case let .scroll(precise, dx, dy):
@@ -819,7 +824,9 @@ public enum ClientMessage {
             let n = try r.u16(), f = try r.u8()
             return .latencyReport(LatencyReport(samples: n, flags: f, hostUs: try r.u32(), networkUs: try r.u32(), queueUs: try r.u32(), decodeUs: try r.u32(),
                                                 renderUs: try r.u32(), scanoutUs: try r.u32(), totalUs: try r.u32(), groundTruthUs: try r.u32()))
-        case 0x16: return .setDisplayPreference(mode: try r.u8())
+        case 0x16:
+            let mode = try r.u8()
+            return mode == 5 ? .matchDisplay(try DisplayMatch.read(&r)) : .setDisplayPreference(mode: mode)
         case 0x1A: return .selectDisplay(id: try r.u32())
         case AwayServer.messageType: return .awayServer(try AwayServer.read(&r))
         case 0x17: return .scroll(precise: try r.u8() & 1 != 0, dx: try inputF32(&r, limit: maxWheelNotches), dy: try inputF32(&r, limit: maxWheelNotches))
@@ -1013,6 +1020,7 @@ public enum HostMessage {
     case frameTiming(FrameTiming)
     /// Current display preference (`DisplayModePreference.wireValue`) and mode: "looks like" size in
     /// points, `hidpi` = Retina backing (§3.3). Sent after ServerHello and whenever it changes.
+    case displayMatchResult(token: UInt32, result: DisplayMatch.Result)
     case displayInfo(preference: UInt8, modeW: UInt16, modeH: UInt16, hidpi: Bool)
     /// §3.5 (caps bit 13 only): the Mac's displays in list order; `selected` 0 = following the default.
     case displayList(streamed: UInt32, selected: UInt32, displays: [DisplayDescriptor])
@@ -1117,6 +1125,8 @@ public enum HostMessage {
             var w = ByteWriter(capacity: 9); w.u8(0x51); w.u32(f); w.u32(m); return w.data
         case let .audioConfig(c):
             var w = ByteWriter(capacity: 9); w.u8(0x60); c.write(&w); return w.data
+        case let .displayMatchResult(token, result):
+            var w = ByteWriter(capacity: 6); w.u8(0x4B); w.u32(token); w.u8(result.rawValue); return w.data
         case let .displayInfo(p, mw, mh, hi):
             var w = ByteWriter(capacity: 7); w.u8(0x05); w.u8(p); w.u16(mw); w.u16(mh); w.u8(hi ? 1 : 0); return w.data
         case let .displayList(streamed, selected, ds):
@@ -1190,6 +1200,10 @@ public enum HostMessage {
         case StreamMessage.types: return .stream(try StreamMessage.decode(d, from: .host))
         case 0xE0, 0xE4: return .sound(try SoundMessage.read(type: t, &r))
         case 0x81: return .frameTiming(try FrameTiming.read(&r))
+        case 0x4B:
+            let token = try r.u32()
+            guard let result = DisplayMatch.Result(rawValue: try r.u8()) else { throw WireError.malformed("DisplayMatchResult") }
+            return .displayMatchResult(token: token, result: result)
         case 0x05: return .displayInfo(preference: try r.u8(), modeW: try r.u16(), modeH: try r.u16(), hidpi: try r.u8() != 0)
         case 0x06:
             let streamed = try r.u32(), selected = try r.u32(), n = Int(try r.u8())

@@ -205,7 +205,7 @@ public enum ManagedPermissions {
     /// mode, so it needs control.
     public static func hostAccepts(_ m: ClientMessage, _ p: CloudPermissions) -> Bool {
         switch m {
-        case .mouseMove, .mouseButton, .mouseWheel, .key, .scroll, .mouseDelta, .keyExtra, .touch, .pen, .setDisplayPreference,
+        case .mouseMove, .mouseButton, .mouseWheel, .key, .scroll, .mouseDelta, .keyExtra, .touch, .pen, .setDisplayPreference, .matchDisplay,
              .powerCommand, .privacySwitch:
             return hostAcceptsInput(p)
         case let .pad(m):
@@ -312,7 +312,7 @@ public enum ManagedPermissions {
     /// Whether the viewer may send `m` to the host.
     public static func viewerMaySend(_ m: ClientMessage, _ p: CloudPermissions) -> Bool {
         switch m {
-        case .mouseMove, .mouseButton, .mouseWheel, .key, .scroll, .mouseDelta, .keyExtra, .touch, .pen, .setDisplayPreference,
+        case .mouseMove, .mouseButton, .mouseWheel, .key, .scroll, .mouseDelta, .keyExtra, .touch, .pen, .setDisplayPreference, .matchDisplay,
              .powerCommand, .privacySwitch:
             return p.control
         case let .pad(m): return padAllowed(m, p)
@@ -352,6 +352,7 @@ public enum ManagedPermissions {
         case let .usb(u): return usbAllowed(u)
         case .awayServer: return false
         case let .folder(f): return folderAllowed(f, p, fromViewer: false)
+        case .displayMatchResult: return p.control
         case .powerCaps, .powerResult, .privacyState: return p.control  // PROTOCOL.md §12.5
         case .hostApp, .updateState: return false  // §3.11: the organization updates its computers
         case .authResult, .pairReveal, .serverHello, .videoConfig, .sharpLayerConfig, .pong, .videoFrame, .cursorPos, .cursorShape,
@@ -370,7 +371,7 @@ public enum ManagedPermissions {
         if !hostSendsCopiedFiles(p) { c.remove(.fileClip) }
         if !viewerSendsCopiedFiles(p) { c.remove(.viewerFileClip) }
         if !p.audio { c.remove(.audioPCM); c.remove(.audioOpus) }
-        if !p.control { c.subtract([.gamepads, .pointerInput]) }
+        if !p.control { c.subtract([.gamepads, .pointerInput, .displayMatch]) }
         // Bit 17 only for a granted kind this build implements (PROTOCOL.md §7.2 step 1).
         if effective(p).securityKeys.kinds & SecurityKeyPolicy.implementedKinds == 0 { c.remove(.securityKeys) }
         if !p.control { c.remove(.power) }  // PROTOCOL.md §12.5

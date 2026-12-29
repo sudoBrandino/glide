@@ -36,6 +36,11 @@ public struct DisplayDescriptor: Equatable, Sendable {
     public static let flagHiDPI: UInt8 = 1 << 2
     /// What `SelectDisplay(0)` streams.
     public static let flagDefault: UInt8 = 1 << 3
+    /// Only with the window matching extension (§3.3).
+    public static let flagVirtual: UInt8 = 1 << 4
+    public static let flagMatch: UInt8 = 1 << 5
+    public var isGlideVirtual: Bool { flags & Self.flagVirtual != 0 }
+    public var offersMatch: Bool { flags & Self.flagMatch != 0 }
     /// Hosts list at most this many displays.
     public static let listMax = 32
 
@@ -126,5 +131,23 @@ public enum DisplaySelection {
     public static func unrequestedReason(selection: DisplayIdentity?, now: UInt32, displays: [DisplayDescriptor]) -> DisplayChangeReason {
         guard let s = selection else { return .defaultChanged }
         return s.match(in: displays) == now ? .restored : .fallback
+    }
+}
+
+/// Kept on the pairing. Only the same physical screen may be resized automatically.
+public enum IPadDisplayChoice: Codable, Equatable, Sendable {
+    case whole
+    case physical(DisplayIdentity)
+    case virtual
+
+    public func applies(to d: DisplayDescriptor) -> Bool {
+        guard d.id != 0, d.offersMatch else { return false }
+        switch self {
+        case .whole: return false
+        case .virtual: return d.isGlideVirtual
+        case let .physical(saved):
+            return !d.isGlideVirtual && saved.sameHardware(d) &&
+                (saved.serial != 0 || (saved.id == d.id && saved.name == d.name))
+        }
     }
 }
