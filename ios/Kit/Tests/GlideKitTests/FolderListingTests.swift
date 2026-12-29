@@ -50,6 +50,24 @@ final class FolderListingTests: XCTestCase {
         XCTAssertEqual(ids.count, listing.selected.count)
     }
 
+    func testHiddenDuplicateIDCannotExpandADownload() {
+        reply([entry(2, "map.jpg"), entry(2, "other", .folder), entry(3, "map.txt")])
+        XCTAssertTrue(listing.omittedDuplicates)
+        listing.query = "map"
+        listing.toggleAll()
+        XCTAssertEqual(listing.matches.map(\.name), ["map.txt"])
+        XCTAssertEqual(listing.selected, [3])
+        browser.get(Array(listing.selected), into: FileManager.default.temporaryDirectory)
+        guard case let .get(_, ids)? = sent.last else { return XCTFail("Expected a download") }
+        XCTAssertEqual(ids, [3])
+
+        browser.reload()
+        reply([entry(2, "map.jpg")])
+        XCTAssertFalse(listing.omittedDuplicates)
+        listing.toggleAll()
+        XCTAssertEqual(listing.selected, [2])
+    }
+
     func testFilterChangesClearEvenWhenBroadeningAndSortKeepsTheSelection() {
         reply([entry(2, "one.txt"), entry(3, "two.txt"), entry(4, "other", .other)])
         listing.toggleAll()

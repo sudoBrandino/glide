@@ -146,7 +146,7 @@ private struct FoldersSheet: View {
         } else {
             List {
                 Section {
-                    if listing.matches.isEmpty {
+                    if listing.matches.isEmpty, !listing.query.isEmpty {
                         if browser.loading { ProgressView() } else { ContentUnavailableView.search }
                     }
                     ForEach(listing.matches, id: \.id) { row($0) }
@@ -155,7 +155,10 @@ private struct FoldersSheet: View {
                     if canSelect, !listing.query.isEmpty {
                         Button { selects = true } label: { Text("Select").frame(minHeight: 44) }.textCase(nil)
                     }
-                } footer: { if browser.cutShort { Text("There is more in this folder than can be listed.") } }
+                } footer: {
+                    if listing.omittedDuplicates { Text("Some items are hidden because the computer gave them the same number.") }
+                    if browser.cutShort { Text("There is more in this folder than can be listed.") }
+                }
             }
             .listStyle(.plain)
             .scrollDismissesKeyboard(.immediately)

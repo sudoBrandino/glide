@@ -15,6 +15,7 @@ public struct FolderListing {
     private var entries: [FolderEntry] = []
     private var ready = false
     private var eligible: Set<UInt32> = []
+    public private(set) var omittedDuplicates = false
     public private(set) var matches: [FolderEntry] = []
     public private(set) var selected: Set<UInt32> = []
     public var query = "" {
@@ -30,7 +31,12 @@ public struct FolderListing {
     /// Called on every browser change. A reload keeps the old rows on screen at first.
     /// Forget their numbers immediately, even if the new answer arrives before the next frame.
     public mutating func update(_ browser: FileBrowser) {
-        entries = browser.entries
+        // FileBrowser.get resolves each number against the entire folder, including filtered-out rows.
+        // Drop both rows of an ambiguous pair before search, even if just one name would match.
+        var seen: Set<UInt32> = [], repeated: Set<UInt32> = []
+        for entry in browser.entries where !seen.insert(entry.id).inserted { repeated.insert(entry.id) }
+        omittedDuplicates = !repeated.isEmpty
+        entries = omittedDuplicates ? browser.entries.filter { !repeated.contains($0.id) } : browser.entries
         ready = !browser.loading && browser.problem == nil
         if path != browser.path || browser.problem != nil {
             path = browser.path
