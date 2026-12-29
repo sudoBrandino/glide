@@ -1176,17 +1176,21 @@ fn busy_session_ids() -> Vec<String> {
     [open_session_ids(), launching_session_ids()].concat()
 }
 
-/// Reverse connect started a session process for `id` (`true`), or that process ended (`false`).
-fn session_launched(id: &str, started: bool) {
+/// Serialize reverse session startup with the handover's idle check.
+fn session_launched(id: &str, started: bool) -> bool {
     {
         let mut st = state();
         if started {
+            if st.quitting || st.launching.get(id).is_some_and(|t| t.elapsed() < LAUNCH_GRACE) {
+                return false;
+            }
             st.launching.insert(id.to_string(), Instant::now());
         } else {
             st.launching.remove(id);
         }
     }
     post(WM_REFRESH);
+    true
 }
 
 // ---------------------------------------------------------------------------------------------
