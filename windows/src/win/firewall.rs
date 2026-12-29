@@ -234,11 +234,11 @@ fn snapshot_with(exe: &Path, name: &str, also: &[std::path::PathBuf]) -> Result<
 
 /// `snapshot_with` through `policy` (the elevated one in Repair: its rules can be changed).
 fn snapshot_of(policy: INetFwPolicy2, exe: &Path, name: &str, also: &[std::path::PathBuf]) -> Result<Snapshot, String> {
-    let exe = exe.to_string_lossy();
-    let also: Vec<String> = also.iter().map(|p| logic::norm_path(&p.to_string_lossy())).collect();
+    let exe = logic::norm_path(&exe.to_string_lossy());
+    let also: Vec<String> = also.iter().map(|p| logic::norm_path(&p.to_string_lossy())).filter(|p| !p.is_empty()).collect();
     let keep = |r: &Rule| {
         let app = logic::norm_path(&r.app);
-        app == logic::norm_path(&exe) || r.name.eq_ignore_ascii_case(name) || also.contains(&app)
+        (!app.is_empty() && (app == exe || also.contains(&app))) || (!name.is_empty() && r.name.eq_ignore_ascii_case(name))
     };
     unsafe {
         let list = policy.Rules().map_err(|e| format!("Windows Firewall rules: {e}"))?;
@@ -307,11 +307,12 @@ fn migration_paths(old: &Path, new: &Path) -> Vec<std::path::PathBuf> {
 }
 
 /// What moving the rules from `old_exe` to `new_exe` would change (`firewall::migrate_plan`), and the rules
-/// it was decided from. Reads only, without administrator rights.
-pub fn check_migration(old_exe: &Path, new_exe: &Path) -> Result<(FirewallMigration, Vec<Rule>), String> {
+/// it was decided from. `old_exe` can be empty; `off`: the MSI's rules that were turned off earlier. Reads
+/// only, without administrator rights.
+pub fn check_migration(old_exe: &Path, new_exe: &Path, off: &[String]) -> Result<(FirewallMigration, Vec<Rule>), String> {
     let _com = Com::init();
     let s = snapshot_with(old_exe, "", &migration_paths(old_exe, new_exe))?;
-    let plan = logic::migrate_plan(&s.rules, &old_exe.to_string_lossy(), &new_exe.to_string_lossy());
+    let plan = logic::migrate_plan(&s.rules, &old_exe.to_string_lossy(), &new_exe.to_string_lossy(), off);
     Ok((plan, s.rules))
 }
 
@@ -384,8 +385,9 @@ pub enum Moved {
 /// first; then Windows asks for an administrator for its own firewall object (`elevated_policy`), so
 /// nothing of Glide's runs elevated. Fails closed: the MSI's wider rules go off first, then the copies are
 /// made, and the old rules go only once all copies are there. After an error, what is left can be done
-/// by calling this again. Err: what to tell the user.
-pub fn apply_migration(owner: HWND, old_exe: &Path, new_exe: &Path) -> Result<Moved, String> {
+/// by calling this again. `keep` remembers the names of the MSI's rules that go off, before anything is
+/// changed: an upgrade turns them on again. Err: what to tell the user.
+pub fn apply_migration(owner: HWND, old_exe: &Path, new_exe: &Path, off: &[String], keep: impl FnOnce(&[String]) -> Result<(), String>) -> Result<Moved, String> {
     use super::prompt::{self, Kind, Mark};
     const READ: &str = "Glide couldn’t read Windows Firewall. No changes made.";
     if super::packaged::is_packaged() || !super::glide_app::msi_installed(new_exe) {
@@ -395,7 +397,7 @@ pub fn apply_migration(owner: HWND, old_exe: &Path, new_exe: &Path) -> Result<Mo
         crate::viewer_log!("firewall move: {e}");
         READ.to_string()
     };
-    let (plan, rules) = check_migration(old_exe, new_exe).map_err(read)?;
+    let (plan, rules) = check_migration(old_exe, new_exe, off).map_err(read)?;
     if !plan.changes() {
         return Ok(Moved::Done(plan.notes));
     }
@@ -417,12 +419,13 @@ pub fn apply_migration(owner: HWND, old_exe: &Path, new_exe: &Path) -> Result<Mo
     let policy = elevated_policy(owner)?;
     let s = snapshot_of(policy, old_exe, "", &migration_paths(old_exe, new_exe)).map_err(read)?;
     // Decided again from what Windows has now. The order it lists them in may differ, the changes may not.
-    let plan = logic::migrate_plan(&s.rules, &old_exe.to_string_lossy(), &new_exe.to_string_lossy());
+    let plan = logic::migrate_plan(&s.rules, &old_exe.to_string_lossy(), &new_exe.to_string_lossy(), off);
     let now = logic::describe_migration(&plan, &s.rules);
     if !logic::same_changes(&agreed, &now) {
         crate::viewer_log!("firewall move: not what was agreed to: {now:?}");
         return Err("The firewall rules changed in the meantime. No changes made. Look at them again.".into());
     }
+    keep(&logic::turned_off(&plan, &s.rules, off))?;
     move_rules(&s, &plan, new_exe).map_err(|what| {
         format!("Windows Firewall couldn’t finish moving Glide’s rules. It stopped at this: {what}\n\nThe old rules that are left stay as they are. Try again, or change them in Windows Firewall.")
     })?;
