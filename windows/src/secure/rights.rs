@@ -94,9 +94,11 @@ mod tests {
     #[test]
     fn an_update_that_fails_brings_the_old_version_back() {
         let wxs = packaging("Glide.wxs");
-        let secure = wxs.split("<?ifdef Secure?>").nth(1).unwrap().split("<?else?>").next().unwrap();
-        assert!(secure.contains("<?define RemoveOld = afterInstallInitialize?>"), "{secure}");
-        assert!(wxs.contains("<MajorUpgrade Schedule=\"$(var.RemoveOld)\""));
+        let (before, rest) = wxs.split_once("<MajorUpgrade").expect("MajorUpgrade element");
+        let tag = rest.split_once('>').expect("closing >").0;
+        assert!(tag.contains("Schedule=\"afterInstallInitialize\""), "<MajorUpgrade{tag}>");
+        assert!(!rest.contains("<MajorUpgrade"), "expected a single unconditional MajorUpgrade element");
+        assert_eq!(before.matches("<?if").count(), before.matches("<?endif?>").count(), "MajorUpgrade must not be gated behind a conditional");
     }
 
     #[test]
