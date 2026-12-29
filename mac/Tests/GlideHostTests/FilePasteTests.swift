@@ -212,6 +212,8 @@ import Testing
         _ = try Self.all(try r.reader(try r.listing(), "a"))
         #expect(r.paste.busy)
         try await FilesGoOnTests.eventually("it ends") { !r.paste.busy }
+        // The fetch can be gone while its notification is still queued.
+        await withCheckedContinuation { c in r.paste.flush { c.resume() } }
         #expect(r.pasted == [.pasted(files: 1, bytes: 10, names: ["a"])])
     }
 
