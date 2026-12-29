@@ -249,27 +249,52 @@ pub(crate) fn watch_msi_switch() {
     });
 }
 
-/// Modal windows run inside the main event loop. End from the tray thread like an update,
-/// after the agent has stopped. If the installed program cannot start, resume supervision.
+/// Ends this process for a switch to the machine install without blocking the UI thread while
+/// stopping the host agent (up to 13 s). Guarded by an `AtomicBool` so repeated `WM_SWITCH`
+/// messages never spawn concurrent shutdown workers. Once the agent has stopped (and the
+/// installed Glide has launched in the guided path), posts `WM_SWITCH_EXIT` so the UI thread
+/// removes its thread-local tray icon and exits cleanly.
 pub(super) fn leave() {
-    #[cfg(feature = "secure-screens")]
-    let next = state().launch_after_switch.take();
-    stop_agent(Duration::from_secs(13));
-    #[cfg(feature = "secure-screens")]
-    if let Some(new) = next {
-        let launched = installed().is_some_and(|p| same_path(&p, &new))
-            && setup::spawn_args(&new, &[app_args::FROM_SWITCH_FLAG.into()]).is_ok();
-        if !launched {
+    static LEAVING: AtomicBool = AtomicBool::new(false);
+    if LEAVING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("glide-switch-leave".into()).spawn(|| {
+        #[cfg(feature = "secure-screens")]
+        let next = state().launch_after_switch.take();
+        stop_agent(Duration::from_secs(13));
+        #[cfg(feature = "secure-screens")]
+        if let Some(new) = next {
+            let launched = installed().is_some_and(|p| same_path(&p, &new))
+                && setup::spawn_args(&new, &[app_args::FROM_SWITCH_FLAG.into()]).is_ok();
+            if !launched {
+                state().watching = false;
+                LEAVING.store(false, Ordering::SeqCst);
+                resume();
+                prompt::say(None, Mark::Attention, "Glide couldn’t switch", "The installed Glide couldn’t start. This copy is still running.");
+                return;
+            }
+        }
+        post(WM_SWITCH_EXIT);
+        // Safety net if the UI thread is already gone or doesn't pump `WM_SWITCH_EXIT`.
+        std::thread::sleep(Duration::from_secs(1));
+        std::process::exit(0);
+    });
+    if let Err(e) = spawned {
+        crate::viewer_log!("switch: couldn't start shutdown thread: {e}");
+        LEAVING.store(false, Ordering::SeqCst);
+        #[cfg(feature = "secure-screens")]
+        if state().launch_after_switch.take().is_some() {
             state().watching = false;
             resume();
             prompt::say(None, Mark::Attention, "Glide couldn’t switch", "The installed Glide couldn’t start. This copy is still running.");
             return;
         }
+        if let Some(t) = TRAY.take() {
+            t.remove();
+        }
+        std::process::exit(0);
     }
-    if let Some(t) = TRAY.take() {
-        t.remove();
-    }
-    std::process::exit(0);
 }
 
 /// Read without Store::open, whose normal first-run migrations can replace damaged settings.
@@ -404,12 +429,61 @@ fn remember(old: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn remove_program(path: &Path) {
-    if !ordinary(path, false) {
-        return;
+struct DirGuard(HANDLE);
+
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an owned file handle returned by `CreateFileW`.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
     }
+}
+
+/// Opens `path` without traversing a reparse point, confirms via `GetFileInformationByHandle`
+/// that the opened handle is an ordinary directory (not a junction or symlink), and holds the
+/// handle without `FILE_SHARE_DELETE` so it cannot be renamed or swapped while known children are
+/// removed.
+fn open_ordinary_dir(path: &Path) -> Option<DirGuard> {
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    let w = wide(&path.to_string_lossy());
+    // SAFETY: `w` is NUL-terminated; the returned handle is closed by `DirGuard::drop`.
+    let h = unsafe {
+        CreateFileW(
+            PCWSTR(w.as_ptr()),
+            (FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES).0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .ok()?;
+    let guard = DirGuard(h);
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `guard.0` is a valid open handle and `info` is a valid output buffer.
+    if unsafe { GetFileInformationByHandle(guard.0, &mut info) }.is_err() {
+        return None;
+    }
+    let attrs = info.dwFileAttributes;
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 || attrs & FILE_ATTRIBUTE_DIRECTORY.0 == 0 {
+        return None;
+    }
+    Some(guard)
+}
+
+fn remove_program(path: &Path) {
     // Retry briefly: Windows may still be tearing down the exiting process's image mapping.
+    // Re-check that `path` is still an ordinary non-reparse file before every delete attempt.
     for attempt in 0..10 {
+        if is_reparse_point(path) || !ordinary(path, false) {
+            return;
+        }
         match fs::remove_file(path) {
             Ok(()) => return,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
@@ -424,31 +498,48 @@ fn remove_program(path: &Path) {
     }
 }
 
-/// No recursive deletes. Check FILE_ATTRIBUTE_REPARSE_POINT first so a junction/symlink is
-/// unlinked and never traversed; keep unexpected files and logs intact.
+/// No recursive deletes. Opens `.update` and each known subdirectory with
+/// `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT`, confirms via
+/// `GetFileInformationByHandle` that it is not a reparse point, holds the handle without
+/// `FILE_SHARE_DELETE` while deleting known children, and re-verifies `is_reparse_point` before
+/// every delete. Keeps `*.log*` and unknown files intact.
 fn clear_update(dir: &Path) {
     if is_reparse_point(dir) {
         unlink_reparse(dir);
         return;
     }
-    if !ordinary(dir, true) {
+    let Some(dir_guard) = open_ordinary_dir(dir) else {
         return;
-    }
+    };
     for name in ["new", "old", "run"] {
         let folder = dir.join(name);
         if is_reparse_point(&folder) {
             unlink_reparse(&folder);
-        } else if ordinary(&folder, true) {
+            continue;
+        }
+        if let Some(sub_guard) = open_ordinary_dir(&folder) {
             for exe in migrate::EXE_NAMES.into_iter().chain(["THIRD_PARTY_NOTICES.txt"]) {
+                if is_reparse_point(dir) || is_reparse_point(&folder) {
+                    return;
+                }
                 remove_program(&folder.join(exe));
             }
-            let _ = fs::remove_dir(folder);
+            drop(sub_guard);
+            if !is_reparse_point(dir) && !is_reparse_point(&folder) {
+                let _ = fs::remove_dir(&folder);
+            }
         }
     }
     for name in ["job.json", "job.tmp", "glide-update.txt"] {
+        if is_reparse_point(dir) {
+            return;
+        }
         remove_program(&dir.join(name));
     }
-    let _ = fs::remove_dir(dir);
+    drop(dir_guard);
+    if !is_reparse_point(dir) {
+        let _ = fs::remove_dir(dir);
+    }
 }
 
 /// Only after proof. Leave an unrelated copy's entries alone even if this one is running.

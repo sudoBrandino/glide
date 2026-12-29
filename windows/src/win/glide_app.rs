@@ -73,8 +73,11 @@ const WM_NOTICE: u32 = WM_APP + 6;
 const WM_UPDATE_NOTICE: u32 = WM_APP + 7;
 /// An update is ready: end this process, so that the helper can replace its files.
 const WM_UPDATE_LEAVE: u32 = WM_APP + 8;
-/// Switching to the machine install: stop the agent and exit (or start the installed Glide first).
+/// Switching to the machine install: stop the agent off the UI thread and exit (or start the installed Glide first).
 const WM_SWITCH: u32 = WM_APP + 9;
+/// Posted back to the UI thread once `switch::leave`'s worker has stopped the agent: remove the
+/// thread-local tray icon and exit.
+const WM_SWITCH_EXIT: u32 = WM_APP + 10;
 
 const RELOAD_TIMER: usize = 1;
 
@@ -269,29 +272,50 @@ pub fn main(mut l: AppLaunch) -> ExitCode {
     // Only relaunch the previous copy on rollback if it was actually running and handed over
     // (never blindly launch a dormant path discovered from Run/Start Menu).
     let takeover = handed_over.map(|old| (old, true)).or_else(|| switch::discover(&exe).map(|old| (old, false)));
-    let (plan, switched) = if let Some((old, restart)) = takeover {
+    let (plan, switched) = if let Some((old, handed_over)) = takeover {
         crate::viewer_log!("switch: taking over from {}", old.display());
         let found = match switch::settings(&old) {
             Ok(f) => f,
-            Err(e) => return switch::failed(&old, restart, &e),
+            Err(e) => return switch::failed(&old, handed_over, &e),
         };
-        let plan = migrate::plan(&found);
+        let mut plan = migrate::plan(&found);
         {
             let mut st = state();
+            // `--host-agent` (`host_main.rs`) does not read `allowControl` from `host.json` (it
+            // only checks the `AllowControl` policy); the app's `State::allow` decides whether to
+            // start it. Setting `st.allow` from the in-memory plan lets first-run takeover with a
+            // derived `allow_control == true` start and verify the agent cleanly without writing
+            // `host.json`, `config.json`, Run, or Start Menu before verification passes.
             st.allow = plan.allow_control;
             st.forced = plan.forced;
             st.open_at_signin = plan.open_at_signin;
             st.machine_run = machine_run();
         }
         if let Err(e) = pipe::serve(on_client) {
-            return switch::failed(&old, restart, &format!("Its windows can’t reach each other. {e}"));
+            return switch::failed(&old, handed_over, &format!("Its windows can’t reach each other. {e}"));
         }
         ensure_supervisor();
         if let Err(e) = switch::verify_agent() {
-            return switch::failed(&old, restart, &e);
+            return switch::failed(&old, handed_over, &e);
+        }
+        // Verification passed: persist derived first-run choices before `switch::finish` deletes
+        // the old shortcuts/Run entries those values were derived from (still leaving Run/Start
+        // Menu untouched if saving fails).
+        if let (Some(on), Some(p)) = (plan.save_allow_control, host_json()) {
+            crate::viewer_log!("switch: saving Allow this computer to be controlled = {on}");
+            if let Err(e) = crate::host::trust::set_allow_control(&p, on) {
+                return switch::failed(&old, handed_over, &format!("Glide couldn’t save host.json. {e}"));
+            }
+            plan.save_allow_control = None;
+        }
+        if let Some(on) = plan.save_open_at_signin {
+            if let Err(e) = config_store().try_update(|c| c.open_at_signin = Some(on)) {
+                return switch::failed(&old, handed_over, &format!("Glide couldn’t save config.json. {e}"));
+            }
+            plan.save_open_at_signin = None;
         }
         if let Err(e) = switch::finish(&old, &exe, &plan) {
-            return switch::failed(&old, restart, &e);
+            return switch::failed(&old, handed_over, &e);
         }
         let plan = apply_migration_plan(&exe, launched_by_task, &found, plan);
         (plan, true)
@@ -1983,6 +2007,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         WM_SWITCH => {
             switch::leave();
             LRESULT(0)
+        }
+        WM_SWITCH_EXIT => {
+            if let Some(t) = TRAY.take() {
+                t.remove();
+            }
+            std::process::exit(0);
         }
         WM_REFRESH => {
             update_tray();

@@ -431,7 +431,8 @@ fn copy_rule(list: &INetFwRules, from: &INetFwRule, source: &Rule, exe: &Path, t
             read_limits(&stored, &mut found);
             found.app = logic::norm_path(&found.app);
             let wanted = Rule { name: String::from_utf16_lossy(temp), app: logic::norm_path(&exe.to_string_lossy()), prompt: None, ..source.clone() };
-            if found != wanted {
+            let stored_edge = stored.cast::<INetFwRule2>()?.EdgeTraversalOptions()?;
+            if found != wanted || stored_edge != edge {
                 return Err(windows::core::Error::from(E_FAIL));
             }
             stored.SetName(&BSTR::from(logic::carried_name(source)))
