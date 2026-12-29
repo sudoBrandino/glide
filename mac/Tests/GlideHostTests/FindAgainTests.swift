@@ -144,14 +144,29 @@ import Testing
             "studio.example.lan:7420",
             "10.0.1.4:7420",
             "10.0.1.5:7420",
+            "studio:7420",
             "renamed.local:7420",
             "10.8.0.2:7420",
         ])
 
-        // Existing `.local` pairing with only PowerCaps wake cards (no foundAt / DNS yet) still gets the LAN IP.
+        // Existing `.local` pairing with only PowerCaps wake cards (no foundAt / DNS yet) gets the LAN IP and bare hostname.
         let legacyPin = PinnedHostEntry(key: key.hex, name: "Studio", paired: "")
         let legacy = FindAgain.candidates([], target: local, pin: legacyPin, wakeCards: [cards[0]], skipBefore: true)
-        #expect(legacy.all.map(\.display) == ["studio.local:7420", "10.0.1.4:7420"])
+        #expect(legacy.all.map(\.display) == ["studio.local:7420", "10.0.1.4:7420", "studio:7420"])
+
+        // Bare hostname extraction rejects multi-label, invalid, or numeric-only labels.
+        #expect(FindAgain.bareLocalName("Studio-Mac.LOCAL.") == "studio-mac")
+        for bad in ["sub.studio.local", "12345.local", "-bad.local", ".local", "studio.lan"] {
+            #expect(FindAgain.bareLocalName(bad) == nil, "\(bad)")
+        }
+
+        // VPN tunnel without a direct LAN way starts `.local` fallbacks with zero delay; LAN stays .local-first.
+        let vpnOnly = [WakeNetwork(ip: IPv4("10.8.0.2")!, prefix: 24, name: "utun3", isTunnel: true)]
+        let lanOnly = [WakeNetwork(ip: IPv4("10.0.1.9")!, prefix: 24, name: "en0", isTunnel: false)]
+        #expect(DirectWay.othersDelay(for: local, networks: vpnOnly, hasDirect: false) == 0)
+        #expect(DirectWay.othersDelay(for: local, networks: vpnOnly + lanOnly, hasDirect: true) == DirectWay.othersAfter)
+        #expect(DirectWay.othersDelay(for: local, networks: lanOnly, hasDirect: false) == DirectWay.othersAfter)
+        #expect(DirectWay.othersDelay(for: ViewerTarget(host: "studio.example.lan", port: 7420), networks: vpnOnly, hasDirect: false) == DirectWay.othersAfter)
 
         // Unpaired `.local` never dials fallback IPs.
         #expect(FindAgain.candidates([], target: local, pin: nil, wakeCards: cards, skipBefore: false).all == [local])

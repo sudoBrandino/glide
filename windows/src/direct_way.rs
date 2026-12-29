@@ -135,6 +135,62 @@ pub fn race<T: Send + 'static>(
     }
 }
 
+/// True when dialing a `.local` mDNS name while a VPN tunnel is active and no same-subnet direct way
+/// exists: mDNS will not cross the L3 VPN, so pinned-key fallbacks should race immediately alongside it.
+pub fn should_race_local_fallbacks(target: &str, networks: &[Network], has_direct: bool) -> bool {
+    !has_direct && crate::find_again::is_local_name(target) && networks.iter().any(|n| n.tunnel)
+}
+
+/// Races `usual` immediately alongside each pinned-key fallback address in `addrs` (staggered by
+/// `STAGGER`). Returns the first `Ok`, or `is_final()` immediately. If all fail, returns `usual`'s
+/// own error (never a fallback's `HostKeyChanged`).
+pub fn race_fallbacks<T: Send + 'static>(
+    addrs: Vec<String>,
+    turn: &Arc<Turn>,
+    fallback: impl Fn(&str) -> Result<T, ConnectError> + Send + Sync + 'static,
+    usual: impl FnOnce() -> Result<T, ConnectError> + Send + 'static,
+) -> Result<T, ConnectError> {
+    if addrs.is_empty() {
+        return usual();
+    }
+    let (tx, rx) = mpsc::channel::<(bool, Result<T, ConnectError>)>();
+    let fallback = Arc::new(fallback);
+    let mut open = 0usize;
+    for (i, addr) in addrs.into_iter().enumerate() {
+        let (tx, turn, fallback) = (tx.clone(), turn.clone(), fallback.clone());
+        let run = move || {
+            std::thread::sleep(STAGGER * i as u32);
+            let r = if turn.is_over() { Err(Turn::too_late()) } else { fallback(&addr) };
+            if let (Err(e), false) = (&r, turn.is_over()) {
+                crate::viewer_log!("{addr} isn't the computer ({e})");
+            }
+            let _ = tx.send((true, r));
+        };
+        open += usize::from(std::thread::Builder::new().name("glide-dial-fallback".into()).spawn(run).is_ok());
+    }
+    let tx_usual = tx.clone();
+    std::thread::Builder::new().name("glide-dial-usual".into()).spawn(move || drop(tx_usual.send((false, usual())))).map_err(ConnectError::Io)?;
+    let (mut usual_done, mut failed) = (false, None);
+    loop {
+        if open == 0 && usual_done {
+            return Err(failed.unwrap_or(ConnectError::ClosedBeforeHandshake));
+        }
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok((_, Ok(v))) => return Ok(v),
+            Ok((_, Err(e))) if e.is_final() => {
+                turn.give_up();
+                return Err(e);
+            }
+            Ok((true, Err(_))) => open -= 1,
+            Ok((false, Err(e))) => {
+                usual_done = true;
+                failed = Some(e);
+            }
+            Err(_) => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,5 +281,38 @@ mod tests {
         let s = connect(Way { to: l.local_addr().unwrap(), from: [127, 0, 0, 1].into() }).unwrap();
         assert_eq!(s.local_addr().unwrap(), l.accept().unwrap().1);
         assert!(s.read_timeout().unwrap().is_none());
+    }
+
+    #[test]
+    fn local_vpn_fallbacks_race_immediately_only_over_a_tunnel_without_direct_way() {
+        let (home, tunnel) = (net("192.168.1.9", 24, false), net("10.8.0.2", 24, true));
+        assert!(should_race_local_fallbacks("studio.local:7420", &[tunnel], false));
+        assert!(!should_race_local_fallbacks("studio.local:7420", &[tunnel, home], true), "direct LAN way already goes first");
+        assert!(!should_race_local_fallbacks("studio.local:7420", &[home], false), "LAN stays .local-first without VPN");
+        assert!(!should_race_local_fallbacks("studio.example.lan:7420", &[tunnel], false), "non-.local is unicast already");
+
+        // Winning fallback finishes well before a slow `.local` dial.
+        let turn: Arc<Turn> = Arc::default();
+        let (a, b, start) = (turn.clone(), turn.clone(), Instant::now());
+        let res = race_fallbacks(
+            vec!["10.0.1.4:7420".into()],
+            &turn,
+            move |_| a.run(|| Ok(1)),
+            move || {
+                std::thread::sleep(800 * MS);
+                b.run(|| Ok(2))
+            },
+        );
+        assert!(matches!(res, Ok(1)));
+        assert!(start.elapsed() < 300 * MS, "{:?}", start.elapsed());
+
+        // A stranger's HostKeyChanged on a fallback is ignored; usual's own error is reported.
+        let err = race_fallbacks::<u8>(
+            vec!["10.0.1.4:7420".into()],
+            &Arc::default(),
+            |_| Err(ConnectError::HostKeyChanged { pinned: [1; 32], presented: [2; 32] }),
+            || Err(ConnectError::HostIsV1),
+        );
+        assert!(matches!(err, Err(ConnectError::HostIsV1)));
     }
 }

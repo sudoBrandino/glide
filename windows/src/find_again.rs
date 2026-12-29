@@ -31,6 +31,22 @@ pub fn is_local_name(target: &str) -> bool {
     host.len() > ".local".len() && !host.bytes().any(|b| b.is_ascii_whitespace()) && host.ends_with(".local")
 }
 
+/// Strips `.local` from a single-label mDNS name (`studio.local` → `studio`) so the system resolver
+/// can try VPN or LAN DNS search domains when mDNS doesn't reach the host.
+pub fn bare_local_name(target: &str) -> Option<String> {
+    let parsed = crate::net::parse_addr(target);
+    let host = parsed.rsplit_once(':').map_or(parsed.as_str(), |(h, _)| h);
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let label = host.strip_suffix(".local")?;
+    let valid = !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && label.bytes().any(|b| b.is_ascii_alphabetic());
+    valid.then(|| label.to_string())
+}
+
 /// Ordered fallback `HOST:PORT` candidates for a paired `.local` target when mDNS doesn't reach it
 /// (such as across VLANs or over an L3 VPN): unicast DNS names, last private peer IP (`found_at`),
 /// up to four usable private LAN card IPs (`wake_ips`), other `.local` names, then `others`.
@@ -60,6 +76,9 @@ pub fn local_fallbacks(target: &str, names: &[String], found_at: Option<&str>, w
     }
     for ip in wake_ips.iter().copied().filter(|ip| can_change(crate::peers::canonical(*ip))).take(4) {
         push(format_host_port(&crate::peers::canonical(ip).to_string(), port));
+    }
+    if let Some(bare) = bare_local_name(target) {
+        push(format_host_port(&bare, port));
     }
     for n in names.iter().filter(|n| is_local_name(n)) {
         push(format_host_port(n, port));
@@ -260,10 +279,15 @@ mod tests {
         let others = vec!["10.8.0.2:7420".into()];
         assert_eq!(
             local_fallbacks("studio.local:7420", &names, Some("10.0.1.4:7420"), &wake, &others),
-            ["studio.example.lan:7420", "10.0.1.4:7420", "10.0.1.5:7420", "renamed.local:7420", "10.8.0.2:7420"]
+            ["studio.example.lan:7420", "10.0.1.4:7420", "10.0.1.5:7420", "studio:7420", "renamed.local:7420", "10.8.0.2:7420"]
         );
-        // Existing `.local` pairing with only wake cards (no found_at or DNS yet) still gets the LAN IP.
-        assert_eq!(local_fallbacks("studio.local:7420", &[], None, &["10.0.1.4".parse().unwrap()], &[]), ["10.0.1.4:7420"]);
+        // Existing `.local` pairing with only wake cards (no found_at or DNS yet) gets the LAN IP and bare hostname.
+        assert_eq!(local_fallbacks("studio.local:7420", &[], None, &["10.0.1.4".parse().unwrap()], &[]), ["10.0.1.4:7420", "studio:7420"]);
+        // Bare hostname extraction rejects multi-label, invalid, or numeric-only labels.
+        assert_eq!(bare_local_name("Studio-Mac.LOCAL.:7420").as_deref(), Some("studio-mac"));
+        for bad in ["sub.studio.local:7420", "12345.local:7420", "-bad.local:7420", ".local:7420", "studio.lan:7420"] {
+            assert_eq!(bare_local_name(bad), None, "{bad}");
+        }
         // Unicast DNS names aren't treated as `.local`.
         assert!(local_fallbacks("studio.example.lan:7420", &names, Some("10.0.1.4:7420"), &wake, &others).is_empty());
     }

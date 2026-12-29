@@ -1401,7 +1401,7 @@ pub(crate) fn session_thread(mut s: Session) {
         *last_refused.borrow_mut() = None;
         let sk = SkSetup { usable: sk_usable(s, &connector.hello, None), usb: usb_usable(s, &hello, None), host_label: sk_host_label(s) };
         let place = if inbound { None } else { PlaceLookup::start(s, &conn) };
-        if let Some(peer) = Place::of(s).usual_peer(&conn).filter(|_| !inbound && conn.away().is_none()) {
+        if let Some(peer) = Place::of(s).usual_peer(&conn, &shared.pin_target).filter(|_| !inbound && conn.away().is_none()) {
             s.platform.store().lock().unwrap().remember_host(&shared.pin_target, &conn.host_key, Some(peer.port()), None);
         }
         let reason = run_connection(s, conn, sk);
@@ -1512,12 +1512,24 @@ fn dial(
     let place = Place::of(s);
     let port = auth.pinned.map(|_| place.port.unwrap_or(protocol::DEFAULT_PORT));
     let candidates = place.candidates(crate::tailscale::resolve_dial(addr, port, ts, s.connector.prefer_tailscale).candidates, auth);
+    let networks = s.platform.networks();
     let ways = if auth.request_pairing {
         Vec::new()
     } else {
         let st = s.platform.store().lock().unwrap();
-        crate::direct_way::ways(&st.config, &shared.pin_target, shared.pin_fallback.as_deref(), &candidates, &s.platform.networks())
+        crate::direct_way::ways(&st.config, &shared.pin_target, shared.pin_fallback.as_deref(), &candidates, &networks)
     };
+    let saved_target = candidates.last().map(String::as_str).unwrap_or(addr);
+    let vpn_fallbacks = if ways.is_empty()
+        && !auth.request_pairing
+        && auth.pinned.is_some()
+        && crate::direct_way::should_race_local_fallbacks(saved_target, &networks, false)
+    {
+        crate::find_again::local_fallbacks(saved_target, &place.names, place.found_at.as_deref(), &place.wake_ips, &place.others)
+    } else {
+        Vec::new()
+    };
+    let raced_local = !vpn_fallbacks.is_empty();
     let direct = {
         let (auth, hello, answered) = (auth.clone(), hello.clone(), answered.clone());
         move |w, turn: &crate::net::Turn| {
@@ -1550,7 +1562,7 @@ fn dial(
                 handshake(s)
             });
             match saved {
-                Err(e) if worth_looking(&e) && !turn.is_over() => {
+                Err(e) if worth_looking(&e) && !raced_local && !turn.is_over() => {
                     let fallbacks;
                     let (names, others): (&[String], &[String]) = if crate::find_again::is_local_name(target) {
                         fallbacks = crate::find_again::local_fallbacks(target, &place.names, place.found_at.as_deref(), &place.wake_ips, &place.others);
@@ -1564,9 +1576,26 @@ fn dial(
             }
         }
     };
+    let (auth_fb, hello_fb, answered_fb) = (auth.clone(), hello.clone(), answered.clone());
     let home = move |turn: &Arc<crate::net::Turn>| {
         let (a, b) = (turn.clone(), turn.clone());
-        crate::direct_way::race(ways, turn, move |w| direct(w, &a), move || usual(&b))
+        if !vpn_fallbacks.is_empty() {
+            let c = turn.clone();
+            let fb_timeout = timeout.min(crate::find_again::NAME_TIMEOUT);
+            crate::direct_way::race_fallbacks(
+                vpn_fallbacks,
+                turn,
+                move |name| {
+                    let stream = crate::net::tcp_connect(name, fb_timeout)?;
+                    let conn = Connection::from_stream_in_turn(stream, &auth_fb, &hello_fb, &c)?;
+                    answered_fb.store(true, Ordering::Relaxed);
+                    Ok(conn)
+                },
+                move || usual(&b),
+            )
+        } else {
+            crate::direct_way::race(ways, turn, move |w| direct(w, &a), move || usual(&b))
+        }
     };
     let given_up = || shared.quit.load(Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed);
     elsewhere.dial(s.platform.store(), s.platform.elsewhere_allowed(), shared.pin_fallback.as_deref(), auth, hello, given_up, home)
@@ -1603,11 +1632,12 @@ impl Place {
         pin.map(|p| Place { names: p.network_names.clone(), found_at: p.found_at.clone(), port: p.port, others, wake_ips }).unwrap_or_default()
     }
 
-    /// Where `conn` leads, if that says something about the saved address: not over a direct way, nor at another
-    /// address that the computer is paired under.
-    fn usual_peer(&self, conn: &Connection) -> Option<std::net::SocketAddr> {
+    /// Where `conn` leads, if that says something about the saved address: not over a direct way
+    /// (unless the saved target is a `.local` mDNS name, which still wants its peer IP and unicast
+    /// DNS learned for VPN fallback), nor at another address that the computer is paired under.
+    fn usual_peer(&self, conn: &Connection, target: &str) -> Option<std::net::SocketAddr> {
         let other = |p: &std::net::SocketAddr| self.others.iter().any(|o| crate::find_again::ip_of(o) == Some(crate::peers::canonical(p.ip())));
-        conn.peer().filter(|p| !conn.direct() && !other(p))
+        conn.peer().filter(|p| (!conn.direct() || crate::find_again::is_local_name(target)) && !other(p))
     }
 
     /// `candidates` with the last known place just before the saved address (the last one).
@@ -1638,7 +1668,7 @@ impl PlaceLookup {
             return None;
         }
         let before = Place::of(s);
-        let peer = before.usual_peer(conn);
+        let peer = before.usual_peer(conn, target);
         let found_at = crate::find_again::found_at(target, peer, before.found_at.as_deref());
         // Its own name at once; what DNS said before stays until the lookup is done.
         let mut names = before.names;
