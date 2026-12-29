@@ -9,8 +9,8 @@ import GlideCore
 ///    leave that viewer 0.4 s to hear it. Let go of every key and mouse button sessions hold (at most `inputReleaseTimeout`; from the
 ///    calling thread, before the hop to the main thread, so a caller on an input queue can't wait
 ///    on itself), so nothing stays pressed on this Mac after the host is gone,
-/// 1. remove the control socket (a new copy can start right away), and take passwords that sessions
-///    synced off the clipboard,
+/// 1. stop listening and remove the control socket (a new copy can start right away, and gets the port), and take
+///    passwords that sessions synced off the clipboard,
 /// 2. end the file transfers of every session and Files window, in both directions (at most `filesTimeout`; a
 ///    folder that arrived only in part is called "(incomplete)"), and delete the half files of those that wait for
 ///    their connection, unless in test mode,
@@ -36,6 +36,7 @@ enum HostShutdown {
         var removeSecrets: () -> Void = { ClipboardSync.removeSecrets() }
         var showScreens: () -> Void = {}
         var endFiles: () -> Void = {}
+        var stopListening: () -> Void = {}
     }
 
     static let real = Steps(
@@ -53,7 +54,8 @@ enum HostShutdown {
             }
         },
         showScreens: { PrivacyHost.shared.quit() },
-        endFiles: { endAllFiles() })
+        endFiles: { endAllFiles() },
+        stopListening: { Hosting.shared.server?.stopListeningForGood() })
 
     /// Only for a process that controls other computers and never this one (main.swift).
     static let viewerOnly = Steps(armBackstop: real.armBackstop, unlinkSocket: {}, restoreDisplays: { _ in },
@@ -101,6 +103,7 @@ enum HostShutdown {
         guard Thread.isMainThread else { DispatchQueue.main.sync { prepare(reason: reason) }; return }
         guard !done else { return }
         done = true
+        steps.stopListening()  // first: the next copy listens as soon as the socket is gone
         steps.unlinkSocket()
         steps.removeSecrets()
         guard !testMode else { return }

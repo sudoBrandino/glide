@@ -73,6 +73,20 @@ import Testing
         }
     }
 
+    /// macOS doesn't take the password of an account without administrator rights.
+    @Test func theStepsSayWhosePassword() {
+        let whose = "your Mac or an administrator’s password"
+        for minor in [0, 3] {
+            let v = OperatingSystemVersion(majorVersion: 27, minorVersion: minor, patchVersion: 0)
+            for p in [MacPermission.control(on: v), .screen(on: v)] {
+                #expect(p.steps.filter { $0.text.contains("password") }.count == 1 && p.steps.contains { $0.text.contains(whose) })
+                #expect(p.steps.allSatisfy { !$0.button.isEmpty && !$0.text.contains("  ") && $0.text == $0.text.trimmingCharacters(in: .whitespaces) })
+            }
+        }
+        #expect(MacPermission.control(on: .init(majorVersion: 27, minorVersion: 3, patchVersion: 0)).steps.last?.text
+            == "Enter your Mac or an administrator’s password and click Modify Settings or Unlock")
+    }
+
     @Test func theScreenIsStillASwitch() {
         for major in [14, 26, 27, 28] {
             let p = MacPermission.screen(on: .init(majorVersion: major, minorVersion: 3, patchVersion: 0))

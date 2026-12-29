@@ -150,8 +150,8 @@ import Testing
     }
 
     @Test func aPortThatAnOlderGlideStillHasIsNoErrorAtFirst() {
-        #expect((0..<3).allSatisfy { Server.listenProblem(.posix(.EADDRINUSE), on: "port 7420", failures: $0) == nil })
-        for (error, failures) in [(NWError.posix(.EADDRINUSE), 3), (.posix(.EADDRINUSE), .max), (.posix(.EACCES), 0)] {
+        #expect((0..<10).allSatisfy { Server.listenProblem(.posix(.EADDRINUSE), on: "port 7420", failures: $0) == nil })
+        for (error, failures) in [(NWError.posix(.EADDRINUSE), 10), (.posix(.EADDRINUSE), .max), (.posix(.EACCES), 0)] {
             #expect(Server.listenProblem(error, on: "port 7420", failures: failures)?.hasPrefix("Can't listen on port 7420") == true)
         }
     }
