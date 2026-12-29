@@ -128,7 +128,7 @@ private struct ExtraOverlay: View {
                     KeyboardButton(model: model, isRight: isRight)
                     BarButton(title: model.zoomTitle, symbol: model.zoomSymbol, isRight: isRight) {
                         model.showsBar = false
-                        model.controls.toggleZoom()
+                        model.toggleZoom()
                     }
                 } end: { isRight in
                     BarButton(title: "Close this window", symbol: "xmark", isRight: isRight) { model.close() }

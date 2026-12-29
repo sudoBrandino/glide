@@ -162,6 +162,10 @@ clicks under the finger, and one moving finger moves the pointer. *Use as a trac
   picture fills the height, shows at least three tenths of its width, and starts at the other computer's
   pointer. *Whole picture* in *More* shows all of it, and back. Turning the iPhone
   shows everything. A zoom chosen with the fingers stays until the device is turned.
+- **A landscape iPad fills the height** when fitting a wide desktop would leave bars above and below and at least
+  two thirds of the width can stay in sight. Swipe sideways to see either edge. A vertical swipe still scrolls
+  the remote app. With a mouse, move to the left or right edge. *More → Whole picture* and *Fill height*
+  remember the choice on this iPad. A connected monitor still shows the whole desktop.
 - The keyboard doesn't make the picture smaller: the picture moves so that the pointer stays in sight.
 - **Help:** *Gestures*, in *More* and in the settings, lists them for the chosen way. A test tries every line of it with the
   gesture code.

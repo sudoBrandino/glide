@@ -168,7 +168,12 @@ enum Preferences {
         get { d.bool(forKey: "usLettersSaid") }
         set { d.set(newValue, forKey: "usLettersSaid") }
     }
-    /// Where the session's bar is. An iPad shows the whole picture, and its windows scroll at the right edge.
+    /// Only an explicit menu choice changes the next session's framing.
+    @MainActor static var fillHeight: Bool? {
+        get { UIDevice.current.userInterfaceIdiom == .pad ? (d.object(forKey: "fillHeight") as? Bool ?? true) : nil }
+        set { d.set(newValue, forKey: "fillHeight") }
+    }
+    /// Where the session's bar is.
     @MainActor static var handle: EdgeHandle {
         get { EdgeHandle(isRight: d.object(forKey: "handleRight") as? Bool ?? (UIDevice.current.userInterfaceIdiom != .pad), y: d.object(forKey: "handleY") as? Double ?? 0.7) }
         set { d.set(newValue.isRight, forKey: "handleRight"); d.set(Double(newValue.y), forKey: "handleY") }

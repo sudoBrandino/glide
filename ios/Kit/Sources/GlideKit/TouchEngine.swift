@@ -44,6 +44,9 @@ public struct TouchEngine: Sendable {
     public var mode: TouchMode
     /// One finger moves the picture instead of scrolling (direct touch).
     public var zoomed = false
+    /// With only the sides out of view, a vertical swipe can still scroll the remote app.
+    var scrollVertically = false
+    private var pansPicture = false
 
     /// How far a finger may slip and still tap or hold.
     static let slop: CGFloat = 9
@@ -193,7 +196,9 @@ public struct TouchEngine: Sendable {
                 out += drag(from: start, to: p, dt)
             } else {
                 state = .moving(id: id)
-                if mode == .direct, !zoomed { out.append(.pointTo(start)) }
+                // Decide once for the whole swipe, including its momentum.
+                pansPicture = zoomed && !(scrollVertically && abs(p.y - start.y) > abs(p.x - start.x))
+                if mode == .direct, !pansPicture { out.append(.pointTo(start)) }
                 out += moveOne(from: start, to: p, dt, now)
             }
         case let .moving(id):
@@ -256,7 +261,7 @@ public struct TouchEngine: Sendable {
             state = .idle
             if mode == .direct {
                 let v = speed.velocity(at: now)
-                if v != .zero { out.append(zoomed ? .flingPan(vx: v.x, vy: v.y) : .flingScroll(vx: v.x, vy: v.y)) }
+                if v != .zero { out.append(pansPicture ? .flingPan(vx: v.x, vy: v.y) : .flingScroll(vx: v.x, vy: v.y)) }
             }
         case let .held(one, start) where one == id:
             state = .idle
@@ -318,7 +323,7 @@ public struct TouchEngine: Sendable {
         let dx = b.x - a.x, dy = b.y - a.y
         if mode != .direct { return [.moveBy(dx: dx, dy: dy, seconds: dt)] }
         speed.add(dx, dy, now)
-        return [zoomed ? .pan(dx: dx, dy: dy) : .scroll(dx: dx, dy: dy)]
+        return [pansPicture ? .pan(dx: dx, dy: dy) : .scroll(dx: dx, dy: dy)]
     }
 
     private func drag(from a: CGPoint, to b: CGPoint, _ dt: TimeInterval) -> [TouchAction] {

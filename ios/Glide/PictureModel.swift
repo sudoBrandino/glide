@@ -34,6 +34,7 @@ class PictureModel: ObservableObject {
     var onClose: () -> Void = {}
     private var noticeEnds: DispatchWorkItem?
     private var sentZoom: CGFloat = 1
+    private var pendingZoom: CGFloat?
     private var zoomLater: DispatchWorkItem?
 
     init(_ link: SessionLink, _ controls: SessionControls) {
@@ -85,9 +86,14 @@ class PictureModel: ObservableObject {
         onLayout()
         // A monitor shows the whole picture.
         let z = isOnMonitor ? 1 : controls.viewport.zoom
-        guard abs(z - sentZoom) > 0.01 else { return }
+        // Panning mustn't postpone the sharper stream. Cancel a pending resize on a quick return to fit.
+        if let pendingZoom, abs(z - pendingZoom) <= 0.01 { return }
         zoomLater?.cancel()
+        pendingZoom = nil
+        guard abs(z - sentZoom) > 0.01 else { return }
+        pendingZoom = z
         let w = DispatchWorkItem { [weak self] in
+            self?.pendingZoom = nil
             self?.sentZoom = z
             self?.sendZoom(z)
         }

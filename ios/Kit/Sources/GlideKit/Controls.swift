@@ -37,7 +37,7 @@ public final class HeldModifiers {
 
 /// Touches, keys and the zoom of one picture on the screen. Main thread.
 public final class SessionControls {
-    public private(set) var viewport = Viewport()
+    public private(set) var viewport: Viewport
     public private(set) var pointer = RemotePointer()
     private let modifiers: HeldModifiers
     public private(set) var latch: ModifierLatch { get { modifiers.latch } set { modifiers.latch = newValue } }
@@ -108,7 +108,8 @@ public final class SessionControls {
     /// This device has moved the pointer.
     private var hasPointed = false
 
-    public init(mode: TouchMode, modifiers: HeldModifiers = HeldModifiers()) {
+    public init(mode: TouchMode, modifiers: HeldModifiers = HeldModifiers(), fillHeight: Bool? = nil) {
+        viewport = Viewport(fillHeight: fillHeight)
         (chosen, touch, self.modifiers) = (mode, TouchEngine(mode: mode), modifiers)
         modifiers.add(self)
     }
@@ -124,7 +125,7 @@ public final class SessionControls {
         stay()
         penLeft()
         touch.mode = isRemote ? .trackpad : chosen
-        touch.zoomed = !isRemote && viewport.overflows
+        updateTouchLayout()
         pointerIsUnderFinger = mode == .direct
         isAiming = false
         onLayout()
@@ -167,8 +168,13 @@ public final class SessionControls {
     private func change(_ body: (inout Viewport) -> Void) {
         let old = viewport
         body(&viewport)
-        touch.zoomed = !isRemote && viewport.overflows
+        updateTouchLayout()
         if viewport != old { onLayout() }
+    }
+
+    private func updateTouchLayout() {
+        touch.zoomed = !isRemote && viewport.overflows
+        touch.scrollVertically = viewport.isStart && viewport.canFillHeight && viewport.bounds == viewport.whole
     }
 
     // MARK: Touches
@@ -399,6 +405,17 @@ public final class SessionControls {
 
     public func hover(_ p: CGPoint) {
         pointerIsUnderFinger = false
+        // A hardware pointer stops at the glass. Reveal the hidden sides as it nears either edge,
+        // then map its position against the moved picture, just as a tap would.
+        if !isRemote, viewport.isStart, viewport.canFillHeight, viewport.isZoomed {
+            let b = viewport.bounds, r = viewport.rect
+            let margin = min(64, b.width / 4)
+            let extra = r.width - b.width
+            let left = max(0, p.x - b.minX) / margin * extra
+            let right = max(0, b.maxX - p.x) / margin * extra
+            if b.minX - r.minX > left { change { $0.pan(dx: b.minX - r.minX - left, dy: 0) } }
+            else if r.maxX - b.maxX > right { change { $0.pan(dx: b.maxX - r.maxX + right, dy: 0) } }
+        }
         guard isRemote else { return point(to: spot(p)) }
         // This screen stands for the whole monitor, so the mouse reaches every corner there.
         let b = viewport.bounds

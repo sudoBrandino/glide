@@ -192,6 +192,73 @@ final class TouchTests: XCTestCase {
 }
 
 final class ViewportTests: XCTestCase {
+    func testLandscapePadFillsHeightAndKeepsBothEdgesReachable() {
+        let c = SessionControls(mode: .direct, fillHeight: true)
+        let b = CGRect(x: 12, y: 20, width: 1024, height: 768)
+        c.setBounds(b)
+        c.setContent(CGSize(width: 3840, height: 2160))
+        XCTAssertEqual(c.viewport.zoom, 4.0 / 3, accuracy: 0.001)
+        XCTAssertEqual(c.viewport.rect.minY, b.minY, accuracy: 0.01)
+        XCTAssertEqual(c.viewport.rect.maxY, b.maxY, accuracy: 0.01)
+        XCTAssertEqual(c.viewport.rect.width / c.viewport.rect.height, 16.0 / 9, accuracy: 0.001)
+        let center = c.viewport.rect
+        c.hover(CGPoint(x: b.midX, y: b.midY))
+        XCTAssertEqual(c.viewport.rect, center)
+        for x in [b.minX, b.maxX] {
+            c.hover(CGPoint(x: x, y: b.midY))
+            XCTAssertEqual(c.pointer.position.x, x == b.minX ? 0 : 1, accuracy: 0.001)
+            XCTAssertEqual(c.viewport.point(c.pointer.position).x, x, accuracy: 0.01)
+        }
+
+        c.toggleZoom()
+        XCTAssertEqual(c.viewport.fillHeight, false)
+        XCTAssertFalse(c.viewport.overflows)
+        c.setContent(CGSize(width: 1920, height: 1080))
+        XCTAssertFalse(c.viewport.isZoomed)
+        c.toggleZoom()
+        XCTAssertEqual(c.viewport.fillHeight, true)
+        let resized = CGRect(x: 0, y: 0, width: 1180, height: 800)
+        c.setBounds(resized)
+        XCTAssertEqual(c.viewport.rect.height, 800, accuracy: 0.01)
+        c.setBounds(CGRect(x: 0, y: 0, width: 1180, height: 430), whole: resized)
+        XCTAssertEqual(c.viewport.rect.height, 800, accuracy: 0.01)
+        XCTAssertFalse(c.touch.scrollVertically)
+    }
+
+    func testFillHeightIsLimitedToWideDesktopsOnLandscapePads() {
+        let b = CGRect(x: 0, y: 0, width: 1024, height: 768)
+        var monitor = Viewport()
+        monitor.setBounds(b)
+        XCTAssertFalse(monitor.isZoomed)
+        var pad = Viewport(fillHeight: true)
+        pad.setBounds(CGRect(x: 0, y: 0, width: 768, height: 1024))
+        XCTAssertFalse(pad.isZoomed)
+        pad.setBounds(b)
+        XCTAssertTrue(pad.isZoomed)
+        for size in [CGSize(width: 5120, height: 1440), CGSize(width: 900, height: 1600), b.size] {
+            pad.setContent(size)
+            XCTAssertFalse(pad.isZoomed)
+        }
+        pad.setContent(CGSize(width: 1920, height: 1080))
+        pad.setZoom(2, at: .zero)
+        pad.setContent(CGSize(width: 2560, height: 1440))
+        XCTAssertEqual(pad.zoom, 2, "a manual pinch survives a stream resize")
+    }
+
+    func testFillHeightScrollsVerticallyAndPansHorizontally() {
+        let c = SessionControls(mode: .direct, fillHeight: true)
+        c.setBounds(CGRect(x: 0, y: 0, width: 1024, height: 768))
+        var e = c.touch
+        func t(_ x: CGFloat, _ y: CGFloat) -> [TouchEngine.Touch] { [.init(id: 1, point: CGPoint(x: x, y: y))] }
+        _ = e.began(t(100, 200), 0)
+        XCTAssertEqual(e.moved(t(100, 170), 0.02), [.pointTo(CGPoint(x: 100, y: 200)), .scroll(dx: 0, dy: -30)])
+        XCTAssertEqual(e.moved(t(125, 170), 0.04), [.scroll(dx: 25, dy: 0)])
+        _ = e.ended([1], 0.06)
+        _ = e.began(t(100, 200), 1)
+        XCTAssertEqual(e.moved(t(125, 201), 1.02), [.pan(dx: 25, dy: 1)])
+        XCTAssertEqual(e.moved(t(125, 170), 1.04), [.pan(dx: 0, dy: -31)])
+    }
+
     private func phone() -> Viewport {
         var v = Viewport()
         v.setContent(CGSize(width: 1920, height: 1080))

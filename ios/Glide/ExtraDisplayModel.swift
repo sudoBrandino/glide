@@ -26,7 +26,7 @@ final class ExtraDisplayModel: PictureModel {
 
     init(_ session: SessionModel, display: UInt32) {
         (self.session, self.display) = (session, display)
-        super.init(session.link, SessionControls(mode: session.mode, modifiers: session.modifiers))
+        super.init(session.link, SessionControls(mode: session.mode, modifiers: session.modifiers, fillHeight: Preferences.fillHeight))
         controls.send = { [weak self] i in if let self, let p = self.pane { self.link.send(i, in: p) } }
         session.$state.sink { [weak self] s in self?.apply(s) }.store(in: &changes)
         session.$mode.dropFirst().removeDuplicates().sink { [weak self] m in self?.setMode(m) }.store(in: &changes)
