@@ -21,12 +21,12 @@ import Foundation
 // - One transfer per endpoint on the wire at a time (control, interrupt and bulk alike).
 // - Port reset, suspend, resume, disable and SET_ADDRESS stay here (usbipd-win has no reset path,
 //   PROTOCOL.md §8.4); DeviceCreate assigns the address.
-// - EndpointPause and DevicePause unlink what is on the wire and complete nothing; HostUSBDevices
-//   completes the abort at once and drops any result that still arrives, so nothing is written
-//   after the pause, and the message is submitted again when the endpoint resumes.
+// - A pause normally unlinks what is on the wire. Under cancellation pressure EndpointPause
+//   can keep a bulk or interrupt read for the same ring message. In either case nothing is
+//   written or completed to the kernel while paused.
 //   EndpointSetNextTransfer, EndpointReset and EndpointDestroy drop it.
 // - usbipd-win aborts a whole endpoint, not one transfer (USB_REDIRECTION.md "Open follow-ups"):
-//   pausing one endpoint also unlinks what the other direction of the same endpoint number has on
+//   unlinking on pause also unlinks what the other direction of the same endpoint number has on
 //   the wire, and that transfer is submitted again when it comes back cancelled. A transfer that
 //   comes back cancelled without this side asking completes with an error: the endpoint halts and
 //   the kernel resets it.
@@ -272,8 +272,8 @@ public final class USBVirtualHostController: USBControllerBackend {
 
     struct InFlight {
         var transfer: UInt64
-        /// The ring message it answers.
-        var message: UInt64
+        /// The ring slot and its contents. The kernel can reuse the slot for another buffer.
+        var ring: (id: UInt64, message: USBCIMessage)
         var stage: Stage
         var request: USBTransfer
         /// Its endpoint was paused: HostUSBDevices completed it at once (cancelled), and the
@@ -331,6 +331,7 @@ public final class USBVirtualHostController: USBControllerBackend {
     public func complete(_ device: UInt32, transfer: UInt64, status: Int32, data: Data) {
         guard let ref = transfers.removeValue(forKey: transfer), let e = endpoints[ref], let f = e.inFlight, f.transfer == transfer else { return }
         e.inFlight = nil
+        if e.paused { return }  // including a read kept across EndpointPause: discard, retry on resume
         if f.discard { return pump(e) }
         if f.aborted {
             // Paused: HostUSBDevices completed the abort at once, so this is that cancellation
@@ -340,7 +341,7 @@ public final class USBVirtualHostController: USBControllerBackend {
         }
         var forced: USBCI.Status?
         if USBCI.cancelled(status) {
-            if f.sibling, case let .pending(again) = submit(e, message: f.message, stage: f.stage, f.request) {
+            if f.sibling, case let .pending(again) = submit(e, ring: f.ring, stage: f.stage, f.request) {
                 // Unlinked here for its sibling's pause: send it again.
                 e.inFlight = again
                 return
@@ -350,7 +351,8 @@ public final class USBVirtualHostController: USBControllerBackend {
             if !f.sibling { log("usb: \(ref): transfer cancelled by the other side; failing it") }
             forced = .error
         }
-        guard let cur = driver.currentTransfer(ref), cur.id == f.message else {
+        guard let cur = driver.currentTransfer(ref), cur.id == f.ring.id,
+              !f.request.isIn || f.stage != .normal || cur.message == f.ring.message else {
             log("usb: \(ref): a result for a message that is no longer current, dropped")
             return pump(e)
         }
@@ -481,7 +483,7 @@ public final class USBVirtualHostController: USBControllerBackend {
         case USBCI.deviceStart:
             d.paused = false
             driver.respond(c, status: .success)
-            for e in eps { e.paused = false; pump(e) }
+            for e in eps { resume(e) }
             return
         default: break  // DeviceUpdate: nothing in the controller depends on it
         }
@@ -513,8 +515,9 @@ public final class USBVirtualHostController: USBControllerBackend {
             driver.destroyEndpoint(ref)
             return
         case USBCI.endpointPause:
-            pause(e)
+            pause(e, allowIdleRead: true)
         case USBCI.endpointUpdate:
+            if e.paused { pause(e) }  // a kept read cannot cross an endpoint change
             if let info = Self.endpointInfo(ref.endpoint, driver.descriptor(c)) { e.kind = info.kind; e.interval = info.interval }
         case USBCI.endpointReset, USBCI.endpointSetNextTransfer:
             drop(e)
@@ -549,8 +552,7 @@ public final class USBVirtualHostController: USBControllerBackend {
             guard let e = endpoints[ref] else { log("usb: doorbell for unknown endpoint \(ref)"); continue }
             guard driver.processDoorbell(ref, v) else { continue }
             e.blocked = false
-            e.paused = false
-            pump(e)
+            resume(e)
         }
     }
 
@@ -561,7 +563,7 @@ public final class USBVirtualHostController: USBControllerBackend {
         guard e.inFlight == nil, !e.blocked, !e.paused, endpoints[e.ref] === e, let d = addresses[e.ref.device], !d.paused else { return }
         for _ in 0..<1024 {
             guard let cur = driver.currentTransfer(e.ref) else { return }
-            let mid = cur.id, m = cur.message
+            let m = cur.message
             guard d.glide != nil else {
                 // The device left: fail fast until the kernel tears the endpoint down.
                 _ = completeCurrent(e, status: .offline, length: 0)
@@ -604,7 +606,7 @@ public final class USBVirtualHostController: USBControllerBackend {
                 // presented); the state machine follows links itself.
                 return fault(e, String(format: "message type 0x%02x", m.type))
             }
-            switch submit(e, message: mid, stage: stage, request) {
+            switch submit(e, ring: cur, stage: stage, request) {
             case let .pending(f):
                 e.inFlight = f
                 return
@@ -616,7 +618,7 @@ public final class USBVirtualHostController: USBControllerBackend {
         }
     }
 
-    private func submit(_ e: Endpoint, message: UInt64, stage: Stage, _ t: USBTransfer) -> SubmitOutcome {
+    private func submit(_ e: Endpoint, ring: (id: UInt64, message: USBCIMessage), stage: Stage, _ t: USBTransfer) -> SubmitOutcome {
         guard let devs = devices, let glide = addresses[e.ref.device]?.glide else { return .refused("the device is gone") }
         let id = nextTransfer
         nextTransfer += 1
@@ -624,7 +626,7 @@ public final class USBVirtualHostController: USBControllerBackend {
         case .queued:
             transfers[id] = e.ref
             onWork?()
-            return .pending(InFlight(transfer: id, message: message, stage: stage, request: t))
+            return .pending(InFlight(transfer: id, ring: ring, stage: stage, request: t))
         case .local:
             return .done(0, Data())  // SET_ADDRESS (§8.4)
         case let .refused(why):
@@ -668,14 +670,35 @@ public final class USBVirtualHostController: USBControllerBackend {
         _ = completeCurrent(e, status: .error, length: 0)
     }
 
-    /// EndpointPause / DevicePause: the endpoint waits for its resume; what it has on the wire is
+    /// A kept read belongs only to the original ring message. If it changed, or its reply
+    /// started during the pause, take the usual abort path before pumping the ring.
+    private func resume(_ e: Endpoint) {
+        if e.paused, let f = e.inFlight, !f.aborted, !f.discard {
+            if let cur = driver.currentTransfer(e.ref), cur == f.ring,
+               let glide = addresses[e.ref.device]?.glide,
+               devices?.canKeepRead(glide, transfer: f.transfer, resuming: true) == true {
+                e.paused = false
+                return
+            }
+            pause(e)
+        }
+        e.paused = false
+        pump(e)
+    }
+
+    /// EndpointPause / DevicePause: the endpoint waits for its resume. Normally the transfer is
     /// unlinked and completed at once on this side (cancelled), its message kept for the resume,
     /// and nothing is completed to the kernel. usbipd-win aborts the whole endpoint number, so
     /// the other direction's transfer is unlinked too, but it keeps its real result: an OUT the
     /// device already took completes as done (never written twice), a cancelled one goes again.
-    private func pause(_ e: Endpoint) {
+    private func pause(_ e: Endpoint, allowIdleRead: Bool = false) {
         e.paused = true
         guard var f = e.inFlight, !f.aborted, !f.discard else { return }
+        // A timeout followed by a doorbell for the same idle read can repeat indefinitely.
+        // Keep one real submit at the limit so input can still arrive and confirm the aborts.
+        if allowIdleRead, f.stage == .normal, e.number != 0, e.isIn, !f.sibling,
+           let glide = addresses[e.ref.device]?.glide,
+           devices?.canKeepRead(glide, transfer: f.transfer, resuming: false) == true { return }
         f.aborted = true
         e.inFlight = f
         abort(e, f, now: true)
@@ -692,6 +715,7 @@ public final class USBVirtualHostController: USBControllerBackend {
     /// so the abort's completion can't submit its message again from inside the command: an
     /// endpoint destroyed while still Active would otherwise send it once more and orphan it.
     private func drop(_ e: Endpoint) {
+        if e.paused { pause(e) }  // a kept read now needs a real abort, including its sibling
         e.paused = true
         e.setup = nil
         e.dataDone = false

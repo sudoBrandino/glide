@@ -222,9 +222,10 @@ PROTOCOL.md §8 defines it; the choices, and why:
   128 more): usbipd-win queues every submit without a limit and
   allocates its whole buffer at once (`new byte[urb.len]` in `AttachedEndpoint.HandleSubmitAsync`,
   inference from the source), so a compromised Mac could otherwise make the SYSTEM service allocate
-  gigabytes with IN requests, which carry no payload for the window to count. The Mac keeps within
-  the limits itself, counting from its own replies; a Mac that doesn't is caught by the gate, which
-  holds the next header back (the window does the rest) and detaches the device (reason 6) if the
+  gigabytes with IN requests, which carry no payload for the window to count. The Mac applies
+  the same limits to its own tally. Repeated timeouts on an idle read can reach the limits,
+  and the two tallies can differ (PROTOCOL.md §8.5 rule 7). The gate holds the next submit
+  header back (the window does the rest) and detaches the device (reason 6) if the
   hold lasts 10 s with no reply from usbipd, since anything queued behind it, unlinks included,
   waits too. The Mac checks every
   reply against a pending request, and **every descriptor the device returns while attached**
@@ -764,6 +765,7 @@ Each phase is one or a few small PRs. Estimates are for one developer.
   | | How it was checked |
   |---|---|
   | Command, port, device and endpoint handling, doorbells to submits, completions, SET_ADDRESS and port reset locally, pause → unlink, an abort completed at once with its seqnum kept as a tombstone, a paused endpoint submits nothing until it resumes (the harness delivers completions inside the command, as the session does), usbipd's whole-endpoint abort (collateral unlink of the other direction, which keeps its real result and goes again only if cancelled; a transfer cancelled unasked fails with an error), more aborts than `USB_MAX_PENDING` on one endpoint with a transfer held on another, NoResponse Setup and data stages, a refused completion blocks the endpoint (never a resubmit), a second data stage refused, isochronous endpoints refused, detach → port disconnect, controller failure → offer withdrawn | `glide-selftest` ("usb ci"): a fake driver with the rings in arrays, the real `HostUSBDevices` and the recorded YubiKey (enumeration, SET_CONFIGURATION, report descriptor, CTAPHID `INIT`, stall and reset). Mutating the collateral unlink, the sibling resubmit, completing the sibling at once, the paused flag, the submit's endpoint in rule 7's count (`pending.add` instead of `submit(ep:)`), the tombstone, the reset speed or the data-stage rule makes checks fail |
+  | Idle reads at the cancellation limits (#122) | `USBIdleReadTests.swift` drives 2,200 more pauses of the same read at 64 B, 64 KiB and 1 MiB, then checks the first input. The Rust viewer's `idle_reads` test advances a simulated hour and separately checks the hold timeout for a host that keeps unlinking. |
   | The constants, message layout and capabilities against the SDK | `swift test` (`VirtualUSBControllerTests`) compares them with IOUSBHost's own definitions |
   | No entitlement → no controller, no `UsbCaps` | `swift test`: `start` returns `notEntitled` without trying; the real initializer, tried once by hand on macOS 27.4 unentitled, fails with `0xE00002CD` (§6.1) |
   | Settings, host.json `usb`, `DisableUSBRedirection` | `glide-selftest` |
@@ -791,6 +793,14 @@ Each phase is one or a few small PRs. Estimates are for one developer.
 - THREAT_MODEL.md and this page move from "design" to what was built.
 - Hardware checklist, what only a running controller shows (each was read from headers or
   disassembly, not seen working):
+  - Before enabling transfers, trace idle HID interrupt IN and CryptoTokenKit CCID bulk IN
+    through the first input after a long idle (#122). Record command kinds, transfer sizes and
+    counts only. Check whether macOS leaves the read pending, pauses and resumes the same ring
+    message, or replaces it on each timeout. The controller has no polling timer. It can keep
+    the same read pending under cancellation pressure, but a reset or replacement still
+    requires an unlink. Repeated mandatory aborts can exhaust rule 7's limits. Verify that
+    the first input arrives once, with no stalled read, missing reply or detach. The fake
+    driver cannot establish the actual command sequence or usbipd's abort behaviour.
   - NoResponse messages: `-[IOUSBHostCIEndpointStateMachine
     enqueueTransferCompletionForMessage:status:transferLength:error:]` passes over valid NoResponse
     messages before the one it completes and fails ("does not match the current transfer") for a
@@ -856,10 +866,10 @@ Not part of this design's checks yet; each becomes work in the phase named.
   them in pieces, but the Rust and Swift tests should too, so every implementation shows it holds
   incomplete headers the same way (U1).
 - **usbipd's whole-endpoint abort.** Done in U2: usbipd-win aborts the whole endpoint once it has
-  an unlink for every pending submit on it (`AttachedEndpoint.HandleUnlinkAsync`). Pausing one
-  direction of an endpoint also unlinks the other direction's transfer; that one keeps its real
+  an unlink for every pending submit on it (`AttachedEndpoint.HandleUnlinkAsync`). When a pause
+  unlinks one direction it also unlinks the other direction's transfer. That one keeps its real
   result (an OUT the device took completes, never written twice) and is submitted again only if it
-  comes back cancelled (this side's own unlinks, so they spend no budget). A transfer that comes back cancelled without
+  comes back cancelled. These unlinks also count under rule 7. A transfer that comes back cancelled without
   the Mac asking completes with an error: the endpoint halts and macOS resets it, never an endless
   resubmit.
 - **Which direction usbipd-win aborts.** PROTOCOL.md §8.4 says usbipd-win aborts an endpoint

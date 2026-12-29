@@ -258,6 +258,7 @@ func usbControllerTests(_ rec: USBRecording) {
     usbCIEncodingTests()
     usbCIEnumerationTests(rec)
     usbCIAbortTests(rec)
+    usbIdleReadTests(rec)
     usbCIDetachTests(rec)
 }
 
@@ -544,7 +545,7 @@ private func usbCIAbortTests(_ rec: USBRecording) {
         h.endpointCommand(USBCI.endpointPause, bin)
         check(h.commandsAtViewer == c0 + 3 && h.viewer.outs.count == outs0 + 1 && h.core.inFlight(bout) && !h.core.inFlight(bin),
               "usb ci: pausing bulk IN 2 also unlinks bulk OUT 2, and the OUT is submitted again")
-        // Every pause resubmits the sibling again: this side's own unlinks spend no budget.
+        // Below the cancellation limits, each pause resubmits the cancelled sibling.
         let n0 = d.completions.count
         for k in 1...5 {
             h.doorbell(bin)

@@ -2450,7 +2450,7 @@ Its fields are big-endian; Glide's own fields around them stay little-endian.
   like any control request: usbipd-win acts on them itself.
 - **Viewer → host:** the replies, `USBIP_RET_SUBMIT` (3) and `USBIP_RET_UNLINK` (4), exactly as
   usbipd writes them: a 48-byte header, then a submit's IN data.
-- **Aborting.** When its USB stack aborts a transfer (pausing an endpoint, resetting it), the host
+- **Aborting.** When its USB stack aborts a transfer (for example, on a reset), the host
   completes it at once, as cancelled, and sends `USBIP_CMD_UNLINK` for it. The submit stays pending
   (a tombstone) until its `RET_SUBMIT` or the `RET_UNLINK` that ends it; the host checks that reply
   like any other and drops its data, so nothing is written to a buffer after the abort. Until then
@@ -2461,6 +2461,12 @@ Its fields are big-endian; Glide's own fields around them stay little-endian.
   one that comes back cancelled is submitted again. Its unlink holds the number the same way: no
   submit goes on it while any request there has an unlink unanswered. The paused endpoint submits
   nothing until its stack resumes it.
+- **Idle reads.** The host leaves a bulk or interrupt IN read outstanding while the device
+  is quiet. On an endpoint pause, if cancellations are approaching the limits in §8.5 rule 7,
+  it may keep that one read pending. This sends no unlink in either direction. A reply during
+  the pause is checked and discarded. Only the same transfer, still waiting for its reply,
+  can resume that read. A reset, a replacement transfer, endpoint destruction or a device
+  pause still aborts it. The host never writes to a paused or replaced buffer.
 - **Flow control** is §7.5's, per device and direction, with `USB_DATA_MAX` = **16384**,
   `USB_WINDOW` = **256 KiB** and an ack once nothing more of that device waits or every 64 KiB.
   Consumed means: on the viewer, written to the usbipd connection; on the host, taken into the transfer buffers of its pending requests. Violations
@@ -2541,11 +2547,17 @@ pending, detaches the device with reason **7**.
    the gate counts is at most 16 MiB in 1024 buffers, however often it loses the race.
 
    **The host keeps within both limits itself**, counting its own requests as pending until it
-   receives their replies and counting cancelled submits as above (the viewer sees each reply
-   first, so its count is never higher). The
-   gate's hold-back only catches a host that breaks the rule: a submit that would go over either
-   limit is not refused, its header is held back, unconsumed, until replies bring the device under
-   both, and the window stops the host meanwhile (§8.4). The stream is ordered, so whatever the host
+   receives their replies and counting cancelled submits as above. Even an honest host can hit
+   the limits by repeatedly unlinking and resubmitting an idle IN read. No later transfer
+   completes to confirm the aborts. The viewer sees replies first, so it can infer an abort
+   before the host does. At the unconfirmed cap the two sides can then count different sets
+   of cancellations, and either side can run out of room first. If cancelled buffers alone
+   block the next submit on the host and no reply can arrive, the host fails that transfer
+   locally. No header would reach the viewer to start its timer.
+
+   The viewer holds back the header of a submit that would go over either limit, unconsumed,
+   until replies bring the device under both limits. The window stops the host meanwhile
+   (§8.4). The stream is ordered, so whatever the host
    sent after the held header waits too, unlinks included (an unlink is never held back on its own
    account). A device whose gate has held a submit back for **10 s** (`USB_HOLD_TIMEOUT`) with no
    reply from usbipd meanwhile is detached with reason **6**: usbipd-win aborts a whole endpoint
