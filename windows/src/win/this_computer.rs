@@ -363,7 +363,7 @@ impl ThisComputer {
             let firewall_move = pending_move(&exe, port, reverse);
             let _ = tx.send(Checked { repaired: None, result, port, reverse, firewall_move, note });
             #[cfg(feature = "secure-screens")]
-            if after_switch == Some(true) && done && crate::secure::win::settings::can_auto_setup() {
+            if after_switch == Some(true) && done && super::secure_screens::can_auto_setup() {
                 secure.set_up(owner);
             }
             #[cfg(not(feature = "secure-screens"))]

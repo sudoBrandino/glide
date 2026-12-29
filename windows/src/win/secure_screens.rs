@@ -53,7 +53,7 @@ impl SecureScreens {
     }
 
     fn look(&self) {
-        let new = ask::state();
+        let new = state();
         self.with(|s| {
             if let (Err(e), false) = (&new, matches!(s.state, Some(Err(_)))) {
                 crate::viewer_log!("administrator prompts and lock screen: {e}");
@@ -114,6 +114,34 @@ impl SecureScreens {
             });
         });
     }
+}
+
+/// Install-aware settings state for `Glide.exe`. Kept here rather than in `secure::win::settings`
+/// so `secure-probe.exe` stays decoupled from app/firewall modules and continues testing service
+/// state directly from any folder.
+fn state() -> Result<State, String> {
+    if super::packaged::is_packaged() {
+        return Ok(State::Store);
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if !super::glide_app::msi_installed(&exe) {
+        if super::glide_app::switch::can_guide(&exe) {
+            if !ask::policy_allows() {
+                return Ok(State::Policy);
+            }
+            // An unreadable firewall must not suppress the warning before installation.
+            let narrowed_firewall = super::firewall::narrowed(&exe).unwrap_or(true);
+            let waiting = super::glide_app::switch::is_watching();
+            return Ok(State::PerUser { narrowed_firewall, waiting });
+        }
+        return Ok(State::NotInstalled);
+    }
+    ask::state()
+}
+
+/// True when the machine services are installed, allowed by policy, and set-up is not already open.
+pub fn can_auto_setup() -> bool {
+    matches!(state(), Ok(State::Off | State::On { set_up: false, .. }))
 }
 
 /// Guided switch (Steps 1–3): explains what stays/changes, warns if firewall rules are narrowed
