@@ -777,18 +777,14 @@ impl Drop for Elevated {
     }
 }
 
-/// Starts this exe elevated with `args` (`--usb-setup …`): one UAC prompt, owned by `owner`.
-///
-/// Only for what no Windows component can do for us (usbipd's bind and unbind): in a per-user
-/// install the user's own programs can replace this exe before it starts, and nothing it does then
-/// could tell (docs/THREAT_MODEL.md, #129). Once releases are signed, this is where to check
-/// the file's signature and hold the file open without write or delete sharing until it runs.
-/// That alone doesn't cover libraries planted beside it which Windows loads while it starts.
-pub fn elevate(owner: HWND, args: &str) -> Result<Elevated, &'static str> {
+/// Start the checked, locked MSI copy for USB sharing. Its working directory must be the
+/// protected installation folder too, regardless of where this viewer was started.
+pub(super) fn elevate(owner: HWND, program: &super::usb_setup::SetupProgram, args: &str) -> Result<Elevated, &'static str> {
+    use windows::core::HSTRING;
     use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
-    let exe = std::env::current_exe().map_err(|_| "Cannot read this program's path.")?;
-    let file: Vec<u16> = exe.as_os_str().to_string_lossy().encode_utf16().chain([0]).collect();
+    let file = HSTRING::from(program.path());
+    let folder = HSTRING::from(program.path().parent().ok_or("Cannot find Glide's installation folder.")?);
     let params: Vec<u16> = args.encode_utf16().chain([0]).collect();
     let mut sei = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -796,6 +792,7 @@ pub fn elevate(owner: HWND, args: &str) -> Result<Elevated, &'static str> {
         hwnd: owner,
         lpVerb: w!("runas"),
         lpFile: PCWSTR(file.as_ptr()),
+        lpDirectory: PCWSTR(folder.as_ptr()),
         lpParameters: PCWSTR(params.as_ptr()),
         nShow: SW_HIDE.0,
         ..Default::default()
