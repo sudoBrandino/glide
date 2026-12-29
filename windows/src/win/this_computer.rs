@@ -309,29 +309,47 @@ impl ThisComputer {
         let secure = self.secure.clone();
         std::thread::spawn(move || {
             let owner = HWND(owner as *mut _);
-            let old = app::switch::pending(&exe);
-            let off = app::switch::disabled_msi_rules();
             let mut note = None;
             let mut done = true;
-            if old.is_some() || !off.is_empty() {
-                let old_path = old.as_deref().unwrap_or(Path::new(""));
-                match fw::apply_migration(owner, old_path, &exe, &off, app::switch::save_disabled_msi_rules) {
-                    Ok(fw::Moved::Done(notes)) => {
-                        if let Some(old) = &old {
-                            app::switch::reviewed(old);
+            if !super::packaged::is_packaged() && app::msi_installed(&exe) {
+                match migration_sources(&exe) {
+                    Ok(sources) => {
+                        let mut notes = Vec::new();
+                        let mut moved_any = false;
+                        // Migrate each per-user path found directly in admin-protected Windows Firewall,
+                        // or run a self-check (`""`) to re-disable MSI rules re-enabled by an upgrade.
+                        let targets: Vec<PathBuf> = if sources.is_empty() { vec![PathBuf::new()] } else { sources };
+                        for old_path in targets {
+                            let off = app::switch::disabled_msi_rules();
+                            let had_changes = fw::check_migration(&old_path, &exe, &off).is_ok_and(|(p, _)| p.changes());
+                            match fw::apply_migration(owner, &old_path, &exe, &off, app::switch::save_disabled_msi_rules) {
+                                Ok(fw::Moved::Done(n)) => {
+                                    moved_any |= had_changes;
+                                    notes.extend(n);
+                                }
+                                Ok(fw::Moved::Later) => {
+                                    done = false;
+                                    break;
+                                }
+                                Err(e) => {
+                                    done = false;
+                                    note = Some((e, true));
+                                    break;
+                                }
+                            }
                         }
-                        if !notes.is_empty() {
-                            super::prompt::say(Some(owner), super::prompt::Mark::Info, "Firewall rules left for you", &notes.join("\n\n"));
-                        } else if after_switch.is_none() {
-                            note = Some(("Glide’s firewall rules were moved.".into(), false));
+                        if done {
+                            if !notes.is_empty() {
+                                super::prompt::say(Some(owner), super::prompt::Mark::Info, "Firewall rules left for you", &notes.join("\n\n"));
+                            } else if after_switch.is_none() && moved_any {
+                                note = Some(("Glide’s firewall rules were moved.".into(), false));
+                            }
                         }
-                    }
-                    Ok(fw::Moved::Later) => {
-                        done = false;
                     }
                     Err(e) => {
+                        crate::viewer_log!("firewall move scan: {e}");
                         done = false;
-                        note = Some((e, true));
+                        note = Some(("Glide couldn’t read Windows Firewall. No changes made.".into(), true));
                     }
                 }
             }
@@ -383,36 +401,69 @@ impl ThisComputer {
     }
 }
 
+fn migration_sources(exe: &Path) -> Result<Vec<PathBuf>, String> {
+    let roots = app::switch::user_profile_roots();
+    let mut sources = fw::find_per_user_rules(exe, &roots)?;
+    // HKCU `PreviousFirewallProgram` is only a hint, never authoritative: include it only when
+    // verified as a real per-user candidate and not already discovered from Windows Firewall.
+    if let Some(hint) = app::switch::pending(exe)
+        .filter(|p| app::switch::is_verified_candidate(p, exe))
+        .filter(|p| !sources.iter().any(|s| crate::setup::same_path(s, p)))
+    {
+        sources.push(hint);
+    }
+    Ok(sources)
+}
+
 fn pending_move(exe: &Path) -> Option<String> {
     if super::packaged::is_packaged() || !app::msi_installed(exe) {
         return None;
     }
-    let old = app::switch::pending(exe);
     let off = app::switch::disabled_msi_rules();
-    if old.is_none() && off.is_empty() {
-        return None;
-    }
-    let old_path = old.as_deref().unwrap_or(Path::new(""));
-    match fw::check_migration(old_path, exe, &off) {
-        Ok((plan, _)) if plan.changes() => {
-            if old.is_some() {
-                Some("Your previous Glide left Windows Firewall rules behind. Review the changes and move or remove them.".into())
-            } else {
-                Some("An update turned a previously disabled Windows Firewall rule back on. Review the changes to turn it off again.".into())
+    let sources = match migration_sources(exe) {
+        Ok(s) => s,
+        Err(e) => {
+            crate::viewer_log!("firewall move scan: {e}");
+            return app::switch::pending(exe)
+                .map(|_| "Glide couldn’t check your previous Windows Firewall rules yet. Try moving them again.".into());
+        }
+    };
+    let mut has_notes = false;
+    for old_path in &sources {
+        match fw::check_migration(old_path, exe, &off) {
+            Ok((plan, _)) if plan.changes() => {
+                return Some("Your previous Glide left Windows Firewall rules behind. Review the changes and move or remove them.".into());
+            }
+            Ok((plan, _)) if !plan.notes.is_empty() => {
+                has_notes = true;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                crate::viewer_log!("firewall move check: {e}");
+                return Some("Glide couldn’t check your previous Windows Firewall rules yet. Try moving them again.".into());
             }
         }
-        Ok((plan, _)) if !plan.notes.is_empty() => {
-            Some("Some Windows Firewall rules from your previous Glide need manual review in Windows Firewall.".into())
+    }
+    if has_notes {
+        return Some("Some Windows Firewall rules from your previous Glide need manual review in Windows Firewall.".into());
+    }
+    // Also check `exe` itself for MSI rules re-enabled by an upgrade (derived from admin-protected
+    // Windows Firewall state via `self_narrowed`, plus `off` if present), even when no per-user
+    // rules remain and even if HKCU `DisabledMsiFirewallRules` was cleared.
+    match fw::check_migration(Path::new(""), exe, &off) {
+        Ok((plan, _)) if plan.changes() => {
+            Some("An update turned a previously disabled Windows Firewall rule back on. Review the changes to turn it off again.".into())
         }
         Ok(_) => {
-            if let Some(old) = &old {
-                app::switch::reviewed(old);
-            }
+            // Clear the HKCU reminder only once `INetFwPolicy2` confirms zero pending per-user
+            // rules and zero pending MSI re-disables remain for this user.
+            app::switch::clear_pending();
             None
         }
         Err(e) => {
             crate::viewer_log!("firewall move check: {e}");
-            old.map(|_| "Glide couldn’t check your previous Windows Firewall rules yet. Try moving them again.".into())
+            app::switch::pending(exe)
+                .map(|_| "Glide couldn’t check your previous Windows Firewall rules yet. Try moving them again.".into())
         }
     }
 }

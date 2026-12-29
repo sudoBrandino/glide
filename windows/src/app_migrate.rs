@@ -10,7 +10,7 @@
 //! Glide when I sign in" (config.json `open_at_signin`) starts on when the viewer was set to
 //! (the HKCU Run value "Glide Viewer"). Both are decided once and then saved.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The one sign-in entry (HKCU, and HKLM for an MSI with HOSTAUTOSTART=1).
 pub const RUN_VALUE: &str = "Glide";
@@ -207,6 +207,36 @@ pub fn removable_per_user_files<'a>(names: &[&'a str]) -> Vec<&'a str> {
     names.iter().copied().filter(|n| EXE_NAMES.iter().any(|exe| n.eq_ignore_ascii_case(exe)) || n.eq_ignore_ascii_case(crate::update::swap::FOLDER)).collect()
 }
 
+/// Whether `path` lives strictly inside `profile_dir` (e.g. `%USERPROFILE%` or `%LOCALAPPDATA%`):
+/// case-insensitive, slash-normalized, and never matching a sibling prefix like `C:\Users\me2`.
+pub fn is_under_user_profile(path: &Path, profile_dir: &Path) -> bool {
+    let p = crate::firewall::norm_path(&path.to_string_lossy());
+    let base = crate::firewall::norm_path(&profile_dir.to_string_lossy());
+    if p.is_empty() || base.is_empty() {
+        return false;
+    }
+    p.strip_prefix(&base).is_some_and(|rest| rest.starts_with('\\') && rest.len() > 1)
+}
+
+/// Whether `app` is one of Glide's executables (`Glide.exe`, `glide-client.exe`, `glide-host.exe`)
+/// in a safe per-user folder under this user's `profile_roots` and distinct from `msi_exe`.
+/// Returns that folder's `Glide.exe` path so legacy forwarder rules map to the same install.
+pub fn per_user_firewall_program(app: &Path, msi_exe: &Path, profile_roots: &[PathBuf]) -> Option<PathBuf> {
+    let (dir, name) = split(app)?;
+    if !EXE_NAMES.iter().any(|e| e.eq_ignore_ascii_case(name)) {
+        return None;
+    }
+    let dir_trimmed = dir.trim_end_matches(['\\', '/']);
+    let (msi_dir, _) = split(msi_exe)?;
+    if !is_safe_per_user_dir(Path::new(dir_trimmed), Path::new(msi_dir)) {
+        return None;
+    }
+    if !profile_roots.iter().any(|root| is_under_user_profile(app, root)) {
+        return None;
+    }
+    Some(PathBuf::from(format!("{dir_trimmed}\\Glide.exe")))
+}
+
 /// (folder, file name) of a Windows path, on any OS (`\` and `/` both separate).
 fn split(p: &Path) -> Option<(&str, &str)> {
     let s = p.to_str()?;
@@ -386,6 +416,44 @@ mod tests {
         }
         let names = ["GLIDE.exe", "glide-host.exe", "glide-client.exe", ".update", "host.log", "app.log", "app.log.1", ".update.bak", "notes.txt", r"..\Glide.exe", "config.json"];
         assert_eq!(removable_per_user_files(&names), names[..4]);
+    }
+
+    #[test]
+    fn per_user_firewall_programs_stay_within_current_user_profile() {
+        let msi = Path::new(r"C:\Program Files\Glide\Glide.exe");
+        let roots = [PathBuf::from(r"C:\Users\me"), PathBuf::from(r"D:\LocalAppData\me")];
+
+        assert!(is_under_user_profile(Path::new(r"C:\Users\me\AppData\Local\Glide\Glide.exe"), Path::new(r"C:\Users\me")));
+        assert!(is_under_user_profile(Path::new(r"\\?\c:/users/ME/Glide.exe"), Path::new(r"C:\Users\me\")));
+        assert!(!is_under_user_profile(Path::new(r"C:\Users\me2\AppData\Local\Glide\Glide.exe"), Path::new(r"C:\Users\me")));
+        assert!(!is_under_user_profile(Path::new(r"C:\Users\me"), Path::new(r"C:\Users\me")));
+        assert!(!is_under_user_profile(Path::new(r"C:\Users\me\"), Path::new(r"C:\Users\me")));
+        assert!(!is_under_user_profile(Path::new(""), Path::new(r"C:\Users\me")));
+
+        assert_eq!(
+            per_user_firewall_program(Path::new(r"C:\Users\me\AppData\Local\Glide\Glide.exe"), msi, &roots),
+            Some(PathBuf::from(r"C:\Users\me\AppData\Local\Glide\Glide.exe"))
+        );
+        assert_eq!(
+            per_user_firewall_program(Path::new(r"C:\Users\me\AppData\Local\Glide\glide-host.exe"), msi, &roots),
+            Some(PathBuf::from(r"C:\Users\me\AppData\Local\Glide\Glide.exe"))
+        );
+        assert_eq!(
+            per_user_firewall_program(Path::new(r"D:\LocalAppData\me\Glide\glide-client.exe"), msi, &roots),
+            Some(PathBuf::from(r"D:\LocalAppData\me\Glide\Glide.exe"))
+        );
+        // Never touches another user's profile, system folders, traversal, or non-Glide executables.
+        for bad in [
+            r"C:\Users\other\AppData\Local\Glide\Glide.exe",
+            r"C:\Users\me2\AppData\Local\Glide\Glide.exe",
+            r"C:\Program Files\Glide\Glide.exe",
+            r"C:\Program Files\usbipd-win\usbipd.exe",
+            r"C:\Users\me\..\other\Glide.exe",
+            r"C:\Users\me\AppData\Local\Glide\other.exe",
+            r"D:\Tools\Glide\Glide.exe",
+        ] {
+            assert_eq!(per_user_firewall_program(Path::new(bad), msi, &roots), None, "{bad}");
+        }
     }
 
     #[test]

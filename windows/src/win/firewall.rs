@@ -306,6 +306,69 @@ fn migration_paths(old: &Path, new: &Path) -> Vec<std::path::PathBuf> {
     paths
 }
 
+/// Scans admin-protected Windows Firewall (`INetFwPolicy2` local rules and Group Policy rules)
+/// directly for any Glide executable (`Glide.exe`, `glide-client.exe`, `glide-host.exe`) in a
+/// safe per-user folder under this user's `profile_roots` and distinct from `new_exe`.
+///
+/// Returns deduplicated `<dir>\Glide.exe` paths (preferring `%LOCALAPPDATA%\Glide\Glide.exe`
+/// first). Never touches another user's rules on a shared PC, and never relies on user-writable
+/// HKCU state to find pending per-user rules.
+pub fn find_per_user_rules(new_exe: &Path, profile_roots: &[std::path::PathBuf]) -> Result<Vec<std::path::PathBuf>, String> {
+    if profile_roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let _com = Com::init();
+    // SAFETY: COM is initialised above (`Com::init`).
+    let policy: INetFwPolicy2 = unsafe { CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER) }.map_err(|e| format!("Windows Firewall: {e}"))?;
+    let mut found: Vec<std::path::PathBuf> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut consider = |raw_app: &str| {
+        let expanded = expand(raw_app);
+        if expanded.is_empty() {
+            return;
+        }
+        if let Some(old) = crate::app_migrate::per_user_firewall_program(Path::new(&expanded), new_exe, profile_roots) {
+            let key = logic::norm_path(&old.to_string_lossy());
+            if !seen.contains(&key) {
+                seen.push(key);
+                found.push(old);
+            }
+        }
+    };
+    // SAFETY: COM calls on live objects.
+    unsafe {
+        let list = policy.Rules().map_err(|e| format!("Windows Firewall rules: {e}"))?;
+        let items: IEnumVARIANT = list._NewEnum().and_then(|u| u.cast()).map_err(|e| format!("Windows Firewall rules: {e}"))?;
+        loop {
+            let mut v = [VARIANT::default()];
+            let mut got = 0u32;
+            let next = items.Next(&mut v, &mut got);
+            next.ok().map_err(|e| format!("Windows Firewall enumeration: {e}"))?;
+            if next != S_OK || got == 0 {
+                break;
+            }
+            let inner = &v[0].Anonymous.Anonymous;
+            let rule = if inner.vt == VT_DISPATCH { inner.Anonymous.pdispVal.as_ref().and_then(|d| d.cast::<INetFwRule>().ok()) } else { None };
+            let _ = VariantClear(&mut v[0]);
+            if let Some(app) = rule.and_then(|r| r.ApplicationName().ok()) {
+                consider(&String::from_utf16_lossy(&app));
+            }
+        }
+    }
+    for (_, data) in registry_strings(POLICY_RULES).unwrap_or_default() {
+        if let Some(r) = logic::parse_rule_string(&data, Source::Policy) {
+            consider(&r.app);
+        }
+    }
+    let default_local = super::glide_app::switch::default_local_exe().map(|p| logic::norm_path(&p.to_string_lossy()));
+    found.sort_by(|a, b| {
+        let (ka, kb) = (logic::norm_path(&a.to_string_lossy()), logic::norm_path(&b.to_string_lossy()));
+        let (da, db) = (default_local.as_deref() == Some(ka.as_str()), default_local.as_deref() == Some(kb.as_str()));
+        db.cmp(&da).then_with(|| ka.cmp(&kb))
+    });
+    Ok(found)
+}
+
 /// What moving the rules from `old_exe` to `new_exe` would change (`firewall::migrate_plan`), and the rules
 /// it was decided from. `old_exe` can be empty; `off`: the MSI's rules that were turned off earlier. Reads
 /// only, without administrator rights.
@@ -392,6 +455,15 @@ pub fn apply_migration(owner: HWND, old_exe: &Path, new_exe: &Path, off: &[Strin
     const READ: &str = "Glide couldn’t read Windows Firewall. No changes made.";
     if super::packaged::is_packaged() || !super::glide_app::msi_installed(new_exe) {
         return Err("Open the Glide installed for all users to move firewall rules.".into());
+    }
+    if !old_exe.as_os_str().is_empty() {
+        let roots = super::glide_app::switch::user_profile_roots();
+        let valid = old_exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Glide.exe"))
+            && crate::app_migrate::per_user_firewall_program(old_exe, new_exe, &roots).is_some();
+        if !valid {
+            crate::viewer_log!("firewall move: refused invalid source path {}", old_exe.display());
+            return Err("Glide can only move firewall rules from a previous Glide installation in your user profile.".into());
+        }
     }
     let read = |e: String| {
         crate::viewer_log!("firewall move: {e}");

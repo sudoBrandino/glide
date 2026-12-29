@@ -22,6 +22,39 @@ pub(super) fn installed() -> Option<PathBuf> {
     exe.is_absolute().then_some(exe)
 }
 
+fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    // SAFETY: `id` is a valid KNOWNFOLDERID; the returned wide string is freed with CoTaskMemFree.
+    unsafe {
+        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0.cast()));
+        s.filter(|s| !s.is_empty()).map(PathBuf::from)
+    }
+}
+
+/// This user's profile roots (`%USERPROFILE%` and `%LOCALAPPDATA%`), resolved from Windows Known
+/// Folders first so environment tampering cannot point firewall scans at another user's profile.
+pub(in crate::win) fn user_profile_roots() -> Vec<PathBuf> {
+    use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_Profile};
+    let mut roots = Vec::new();
+    for (id, env) in [(&FOLDERID_Profile, "USERPROFILE"), (&FOLDERID_LocalAppData, "LOCALAPPDATA")] {
+        let dir = known_folder(id).or_else(|| std::env::var_os(env).filter(|s| !s.is_empty()).map(PathBuf::from));
+        if let Some(d) = dir.filter(|d| !roots.iter().any(|r| same_path(r, d))) {
+            roots.push(d);
+        }
+    }
+    roots
+}
+
+pub(in crate::win) fn default_local_exe() -> Option<PathBuf> {
+    use windows::Win32::UI::Shell::FOLDERID_LocalAppData;
+    known_folder(&FOLDERID_LocalAppData)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()).map(PathBuf::from))
+        .map(|p| p.join(r"Glide\Glide.exe"))
+}
+
 fn is_reparse_point(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0)
 }
@@ -286,19 +319,28 @@ pub(super) fn failed(old: &Path, restart: bool, why: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
-/// Inert reminder only. Never use this value for cleanup or to launch a program.
+/// Inert hint only (never authoritative for skipping firewall migration, cleanup, or launching).
 pub(in crate::win) fn pending(new: &Path) -> Option<PathBuf> {
     if !msi_installed(new) || !user_context() {
         return None;
     }
-    registry_string(HKEY_CURRENT_USER, KEY, PENDING).map(PathBuf::from).filter(|old| separate(old, new))
+    let roots = user_profile_roots();
+    registry_string(HKEY_CURRENT_USER, KEY, PENDING)
+        .map(PathBuf::from)
+        .filter(|old| separate(old, new) && migrate::per_user_firewall_program(old, new, &roots).is_some())
 }
 
-pub(in crate::win) fn reviewed(old: &Path) {
-    if pending(&app().exe).is_some_and(|p| same_path(&p, old)) {
-        unsafe {
-            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, KEY, PENDING);
-        }
+/// True when `old` is an existing, ordinary per-user Glide executable inside this user's profile.
+pub(in crate::win) fn is_verified_candidate(old: &Path, new: &Path) -> bool {
+    let roots = user_profile_roots();
+    candidate(old, new) && migrate::per_user_firewall_program(old, new, &roots).is_some()
+}
+
+/// Clears the HKCU `PreviousFirewallProgram` reminder only after admin-protected Windows Firewall
+/// confirms zero pending per-user rules remain for this user.
+pub(in crate::win) fn clear_pending() {
+    unsafe {
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, KEY, PENDING);
     }
 }
 
