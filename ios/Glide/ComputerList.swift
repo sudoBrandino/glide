@@ -80,13 +80,13 @@ struct ComputerList: View {
                 }
                 // One alone is where its session will be.
                 .padding(.top, computers.count == 1 ? max(g.size.height * 0.42 - (rows.first?.height ?? 0) / 2, 0) : 0)
-                .padding(.bottom, 90)
+                .padding(.bottom, 16)
                 .frame(maxWidth: .infinity)
             }
             .scrollBounceBehavior(.basedOnSize)
         }
         .safeAreaInset(edge: .top, spacing: 0) { Color.clear.frame(height: 0).background(Theme.page.opacity(0.9)) }
-        .overlay(alignment: .bottom) {
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             HStack {
                 RoundButton(title: "Settings", symbol: "gearshape") { open(.settings) }.keyboardShortcut(",")
                 Spacer()
@@ -97,6 +97,7 @@ struct ComputerList: View {
                 RoundButton(title: "Add a Computer", symbol: "plus") { open(.add) }.keyboardShortcut("n")
             }
             .padding(.horizontal, 20).padding(.vertical, 12)
+            .background(Theme.page)
         }
     }
 
@@ -277,7 +278,10 @@ private struct ComputerTile<Actions: View>: View {
     @State private var press = PressLength()
     @Environment(\.dynamicTypeSize) private var typeSize
 
-    private var label: String { duplicate ? "\(computer.name), \(computer.address)" : computer.name }
+    // For an unrenamed host on two ports, the address alone already includes the name.
+    private var title: String { duplicate && computer.name == computer.target?.host ? computer.address : computer.name }
+    private var needsAddress: Bool { duplicate && title != computer.address }
+    private var label: String { needsAddress ? "\(title), \(computer.address)" : title }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -308,7 +312,7 @@ private struct ComputerTile<Actions: View>: View {
                     } else {
                         VStack(alignment: .leading, spacing: 1) {
                             name
-                            if duplicate, when != computer.address {
+                            if needsAddress, when != computer.address {
                                 Text(computer.address).font(.subheadline).foregroundStyle(Theme.faint)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
@@ -329,7 +333,7 @@ private struct ComputerTile<Actions: View>: View {
 
     private var name: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text(computer.name).font(alone ? .title2.weight(.bold) : .headline).lineLimit(typeSize.isAccessibilitySize ? 3 : 1).truncationMode(.middle)
+            Text(title).font(alone ? .title2.weight(.bold) : .headline).lineLimit(duplicate ? nil : typeSize.isAccessibilitySize ? 3 : 1).truncationMode(.middle)
             Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Theme.faint)
         }
     }

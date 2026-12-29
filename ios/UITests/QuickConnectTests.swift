@@ -8,6 +8,9 @@ extension WalkThrough {
         let field = app.textFields["computer-search"]
         let back = app.buttons["Back to Computers"]
         let pad = UIDevice.current.userInterfaceIdiom == .pad
+        for port in [10, 11] {
+            XCTAssertTrue(app.buttons["Details of 127.0.0.1:\(port)"].exists, "The tiles must distinguish the two ports")
+        }
         if pad {
             app.buttons["Settings"].tap()
             let close = app.buttons["close"]
