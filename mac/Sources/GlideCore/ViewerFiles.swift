@@ -17,7 +17,7 @@ public final class ViewerFiles: @unchecked Sendable {
         /// What is picked in those folders may come here. A connection for files only never has `gets`.
         public var downloads = false
         public var busy = false
-        /// "Sending 3 files, 45%" while something is on its way.
+        /// "Sending 3 files, 45%" with speed and time left once enough bytes have arrived.
         public var progress: String?
         public init(sends: Bool, gets: Bool, shows: Bool = false, downloads: Bool = false, busy: Bool = false, progress: String? = nil) {
             self.sends = sends; self.gets = gets; self.shows = shows; self.downloads = downloads; self.busy = busy; self.progress = progress
@@ -168,12 +168,33 @@ public final class ViewerFiles: @unchecked Sendable {
     public var who: FilePeer? { lock.withLock { whoValue } }
     private func goOn(_ c: FileClipHost, _ who: FilePeer) { if let keptClips { c.goOn(from: keptClips, as: who) } }
 
-    static func text(_ p: [FileTransferEngine.Progress]) -> String? {
+    static func text(_ p: [FileTransferEngine.Progress], at now: TimeInterval = KeptTransfers.now()) -> String? {
         guard !p.isEmpty else { return nil }
-        return p.map {
-            let percent = $0.total == 0 ? 100 : Int((Double($0.done) / Double($0.total) * 100).rounded(.down))
-            return "\($0.incoming ? "Receiving" : "Sending") \(FileOffers.fileText($0.files)), \(min(percent, 100))%"
+        return p.map { transfer in
+            let percent = transfer.done >= transfer.total ? 100 : Int(Double(transfer.done) / Double(transfer.total) * 100)
+            let progress = "\(transfer.incoming ? "Receiving" : "Sending") \(FileOffers.fileText(transfer.files)), \(percent)%"
+            // Check freshness here too: a stalled transfer may publish no more snapshots.
+            guard percent < 100, let estimate = transfer.estimate, now < estimate.expires else { return progress }
+            let seconds = Double(transfer.total - transfer.done) / estimate.bytesPerSecond
+            return "\(progress) · \(speed(estimate.bytesPerSecond)) · \(timeLeft(seconds))"
         }.joined(separator: " · ")
+    }
+
+    private static func speed(_ bytes: Double) -> String {
+        // Change units before rounding up to 1000.
+        if bytes < 1 { return "<1 B/s" }
+        if bytes < 999.5 { return "\(Int(bytes.rounded())) B/s" }
+        if bytes < 999_950 { return String(format: "%.1f KB/s", bytes / 1_000) }
+        if bytes < 999_950_000 { return String(format: "%.1f MB/s", bytes / 1_000_000) }
+        return String(format: "%.1f GB/s", bytes / 1_000_000_000)
+    }
+
+    private static func timeLeft(_ seconds: Double) -> String {
+        if seconds.rounded() < 60 { return "about \(max(1, Int(seconds.rounded()))) sec left" }
+        let minutes = (seconds / 60).rounded()
+        if minutes < 60 { return "about \(Int(minutes)) min left" }
+        let hours = (seconds / 3600).rounded()
+        return hours > 99 ? "over 99 hr left" : "about \(Int(hours)) hr left"
     }
 
     /// The file window is about to ask for something that goes into `dir`: see `FileTransferEngine.want`.

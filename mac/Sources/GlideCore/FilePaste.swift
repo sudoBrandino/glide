@@ -121,6 +121,7 @@ public final class FilePaste: @unchecked Sendable {
         /// The file at the front of the queue.
         var readIndex: Int
         var received: UInt64 = 0, consumed: UInt64 = 0, acked: UInt64 = 0
+        var speed = FileTransferEngine.Speed()
         /// A `Reader` reads from it. Between two of them the queue is at the start of a file.
         var attached = true
         /// Why nothing more comes; reported once the queue is empty. The other side knows already.
@@ -578,7 +579,8 @@ public final class FilePaste: @unchecked Sendable {
     public var progress: [FileTransferEngine.Progress] {
         locked {
             fetches.filter { $0.failed == nil && Self.now() - $0.active < movesFor }.map { f in
-                .init(incoming: true, files: f.listing.files.count - f.first, done: f.offset + f.consumed, total: f.listing.files[f.first...].reduce(0) { $0 + $1.size })
+                .init(incoming: true, files: f.listing.files.count - f.first, done: f.offset + f.consumed,
+                      total: f.listing.files[f.first...].reduce(0) { $0 + $1.size }, estimate: f.speed.estimate)
             }
         }
     }
@@ -787,6 +789,7 @@ public final class FilePaste: @unchecked Sendable {
                         switch piece {
                         case let .data(d):
                             p.fetches[i].consumed += UInt64(d.count)
+                            if p.end == .viewer { p.fetches[i].speed.confirm(p.fetches[i].consumed) }
                             p.fetches[i].active = FilePaste.now()
                             p.ack(i)
                         case .end: p.fetches[i].readIndex += 1
