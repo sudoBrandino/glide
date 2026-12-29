@@ -54,7 +54,7 @@ final class SessionModel: PictureModel {
         target = setup.target
         let link = SessionLink(setup, store: store, screen: UIScreen.main.nativeBounds.size)
         network = NetworkMonitor(link)
-        super.init(link, SessionControls(mode: Preferences.touchMode, modifiers: modifiers))
+        super.init(link, SessionControls(mode: Preferences.touchMode, modifiers: modifiers, fillHeight: Preferences.fillHeight))
         controls.host = setup.host
         Self.running.setObject(self, forKey: id as NSUUID)
         let layer = picture.picture

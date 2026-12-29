@@ -152,7 +152,11 @@ struct SessionBar: View {
 }
 
 extension PictureModel {
-    var zoomTitle: String { isZoomed ? "Whole picture" : "Zoom in" }
+    var zoomTitle: String { isZoomed ? "Whole picture" : controls.viewport.canFillHeight ? "Fill height" : "Zoom in" }
+    func toggleZoom() {
+        controls.toggleZoom()
+        if controls.viewport.canFillHeight { Preferences.fillHeight = controls.viewport.fillHeight }
+    }
     var zoomSymbol: String { isZoomed ? "arrow.down.right.and.arrow.up.left" : "plus.magnifyingglass" }
 }
 
@@ -314,7 +318,7 @@ private struct MoreMenu: View {
         }
         // With a monitor, what this screen shows beside it.
         if let here: PictureModel = model.isOnMonitor ? model.second : model {
-            picture.append(entry(here.zoomTitle, here.zoomSymbol) { here.controls.toggleZoom() })
+            picture.append(entry(here.zoomTitle, here.zoomSymbol) { here.toggleZoom() })
             let on = model.mode == .trackpad
             picture.append(entry("Use as a trackpad", "rectangle.and.hand.point.up.left", isOn: on) { model.chooseMode(on ? Preferences.ownMode : .trackpad) })
         }

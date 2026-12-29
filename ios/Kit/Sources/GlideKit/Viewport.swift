@@ -17,13 +17,22 @@ public struct Viewport: Equatable, Sendable {
     /// The zoom is still the one it starts with: nobody chose another since the device was turned.
     public private(set) var isStart = true
 
-    public init() {}
+    /// Only an iPad window offers Fill height. A connected monitor always shows the whole desktop.
+    public private(set) var fillHeight: Bool?
+
+    public init(fillHeight: Bool? = nil) { self.fillHeight = fillHeight }
 
     private var fit: CGRect { PointerMath.fitRect(content: content, in: whole) }
 
-    /// On an upright iPhone the whole picture is a strip that nobody can read. There it starts so large that it
-    /// fills the height, but at least three tenths of its width can be seen. Everywhere else it starts whole.
+    /// Keep the menu bar and Dock visible. Don't start with a narrow slice of an ultrawide display.
+    public var canFillHeight: Bool {
+        fillHeight != nil && whole.width > whole.height && whole.height > 0 &&
+            fit.height < whole.height - 1 && fillZoom <= 1.5
+    }
+
+    /// On an upright iPhone the picture fills the height with at least three tenths of its width in sight.
     public var startZoom: CGFloat {
+        if canFillHeight, fillHeight == true { return fillZoom }
         let f = fit
         guard whole.width < 600, f.width > 0, f.height > 0, f.height * 2 < whole.height else { return 1 }
         return min(fillZoom, whole.width / f.width / 0.3, maxZoom)
@@ -93,6 +102,13 @@ public struct Viewport: Equatable, Sendable {
 
     /// Double tap with two fingers, the zoom button: in to a readable size, or back to the whole picture.
     public mutating func toggleZoom(at anchor: CGPoint) {
+        if canFillHeight {
+            fillHeight = !isZoomed
+            setZoom(startZoom, at: anchor)
+            // Follow the window through resizing and changes in the encoded picture's size.
+            isStart = true
+            return
+        }
         setZoom(isZoomed ? 1 : startZoom > 1 ? startZoom : min(max(2.5, fillZoom), maxZoom), at: anchor)
     }
 
