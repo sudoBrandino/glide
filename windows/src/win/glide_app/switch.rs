@@ -1,0 +1,451 @@
+//! Moving from an install for this account to the machine install. All filesystem work and
+//! restarts happen with the user's normal token. Only Windows Firewall needs approval.
+
+use super::*;
+use crate::setup::same_path;
+use crate::win::{packaged, setup};
+use std::fs;
+use std::os::windows::fs::MetadataExt;
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use windows::Win32::System::Registry::{RegGetValueW, REG_MULTI_SZ, RRF_RT_REG_MULTI_SZ};
+use windows::Win32::System::Threading::CreateMutexW;
+
+const KEY: PCWSTR = w!(r"Software\Glide");
+const PENDING: PCWSTR = w!("PreviousFirewallProgram");
+const DISABLED_MSI: PCWSTR = w!("DisabledMsiFirewallRules");
+const BUSY: &str = "A session or a question is open in the older Glide. Finish it and open Glide for all users again.";
+const RETRY: &str = "Quit the older Glide from the notification area when its sessions have finished, then open Glide for all users again.";
+
+pub(super) fn installed() -> Option<PathBuf> {
+    let dir = registry_string(HKEY_LOCAL_MACHINE, w!(r"SOFTWARE\Glide\Installer"), w!("InstallDir"))?;
+    let exe = PathBuf::from(dir).join("Glide.exe");
+    exe.is_absolute().then_some(exe)
+}
+
+fn is_reparse_point(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0)
+}
+
+fn ordinary(path: &Path, directory: bool) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 && if directory { m.is_dir() } else { m.is_file() })
+}
+
+fn unlink_reparse(path: &Path) {
+    // Remove the junction or symlink object itself without ever traversing into its target.
+    if let Err(e) = fs::remove_dir(path).or_else(|_| fs::remove_file(path)) {
+        crate::viewer_log!("switch: couldn't unlink {}: {e}", path.display());
+    }
+}
+
+fn user_context() -> bool {
+    !packaged::is_packaged() && pipe::current_integrity().is_ok_and(|level| level < 0x3000)
+}
+
+fn separate(old: &Path, new: &Path) -> bool {
+    old.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Glide.exe"))
+        && old.parent().zip(new.parent()).is_some_and(|(o, n)| migrate::is_safe_per_user_dir(o, n))
+}
+
+fn candidate(old: &Path, new: &Path) -> bool {
+    if !separate(old, new)
+        || !old.ancestors().skip(1).take_while(|d| d.parent().is_some()).all(|d| ordinary(d, true))
+        || !ordinary(old, false)
+    {
+        return false;
+    }
+    // Also reject short path aliases for the machine install and protected folders.
+    let (Ok(o), Ok(n)) = (old.canonicalize(), new.canonicalize()) else { return false };
+    let Some(o) = o.to_str().and_then(|s| s.strip_prefix(r"\\?\")) else { return false };
+    separate(Path::new(o), &n)
+}
+
+fn run_target() -> Option<PathBuf> {
+    let value = run_get(HKEY_CURRENT_USER, migrate::RUN_VALUE)?;
+    crate::signin::split_run_value(&value).map(|(exe, _)| PathBuf::from(exe))
+}
+
+fn registered() -> impl Iterator<Item = PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join(r"Glide\Glide.exe"));
+    let shortcut = programs_dir().and_then(|p| read_shortcut(p.join(migrate::START_MENU_LINK))).map(|(exe, _)| exe);
+    [local, run_target(), shortcut].into_iter().flatten()
+}
+
+pub(super) fn discover(new: &Path) -> Option<PathBuf> {
+    if !msi_installed(new) || !user_context() {
+        return None;
+    }
+    registered().find(|old| {
+        candidate(old, new)
+            && crate::update::version_of(old).is_none_or(|v| migrate::msi_version_ready(&v, crate::update::running()))
+    })
+}
+
+/// CreateMutex gives even the losing process a handle. It must close that handle before
+/// retrying or the old object would never go away. The winner holds it until process exit.
+pub(super) fn acquire(name: &[u16]) -> bool {
+    unsafe {
+        let Ok(h) = CreateMutexW(None, false, PCWSTR(name.as_ptr())) else { return false };
+        if GetLastError() != ERROR_ALREADY_EXISTS {
+            return true;
+        }
+        let _ = CloseHandle(h);
+        false
+    }
+}
+
+pub(super) fn wait_for_exit(name: &[u16]) -> bool {
+    let end = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < end {
+        if acquire(name) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+/// Some only for an installed Glide talking to a different, unpackaged copy.
+pub(super) fn request(c: &Conn, hello: &Msg, exe: &Path, name: &[u16]) -> Option<Result<PathBuf, &'static str>> {
+    if !msi_installed(exe) || !user_context() || packaged::process_is_packaged(c.peer_pid) != Some(false) {
+        return None;
+    }
+    let old = pipe::process_exe_path(c.peer_pid).ok()?;
+    if !candidate(&old, exe) {
+        return None;
+    }
+    if crate::update::version_of(&old).is_some_and(|v| !migrate::msi_version_ready(&v, crate::update::running())) {
+        return Some(Err("The older installation has a newer Glide. Install the same or a newer version for all users."));
+    }
+    let reply = c.send(hello).and_then(|_| c.send(&Msg::HandOver {})).and_then(|_| c.read_one(5000));
+    Some(match reply {
+        Ok(Msg::HandOverReply { accepted: true, busy: false }) => wait_for_exit(name).then_some(old).ok_or(RETRY),
+        Ok(Msg::HandOverReply { busy: true, .. }) => Err(BUSY),
+        Ok(Msg::HandOverReply { .. }) => Err(RETRY),
+        _ => {
+            // Older versions close the pipe on unknown messages. Never force a window closed
+            // based on a stale or missing session count.
+            c.close();
+            match live_sessions() {
+                Some((ipc::HostSession::None, 0)) | None => Err(RETRY),
+                Some(_) => Err(BUSY),
+            }
+        }
+    })
+}
+
+fn reserve() -> bool {
+    let mut st = state();
+    let use_now = usage(&st);
+    if st.quitting || app().hwnd.load(Ordering::SeqCst) == 0 || use_now.host != ipc::HostSession::None
+        || use_now.windows || use_now.hold || use_now.prompt || st.pending_pair
+        || (((st.allow && st.blocked.is_none()) || st.agent.is_some() || st.agent_conn.is_some()) && st.status.is_none())
+    {
+        return false;
+    }
+    st.quitting = true;
+    true
+}
+
+pub(super) fn answer(c: &Conn) {
+    let authorized = user_context() && installed().is_some_and(|new| {
+        candidate(&app().exe, &new)
+            && pipe::process_exe_path(c.peer_pid).is_ok_and(|path| {
+                ordinary(&path, false)
+                    && (same_path(&path, &new) || path.canonicalize().ok().zip(new.canonicalize().ok()).is_some_and(|(a, b)| a == b))
+            })
+    });
+    if !authorized {
+        crate::viewer_log!("switch: refused handover from process {}", c.peer_pid);
+        let _ = c.send(&Msg::HandOverReply { accepted: false, busy: false });
+        return;
+    }
+    // If this copy is already leaving (e.g. guided switch just started the MSI Glide right before
+    // exiting), accept so the incoming MSI copy waits on the mutex instead of seeing busy.
+    let already_leaving = state().quitting;
+    let accepted = already_leaving || reserve();
+    let sent = c.send(&Msg::HandOverReply { accepted, busy: !accepted });
+    if accepted && !already_leaving {
+        if sent.is_ok() {
+            post(WM_SWITCH);
+        } else {
+            resume();
+        }
+    }
+}
+
+fn resume() {
+    state().quitting = false;
+    ensure_supervisor();
+    post(WM_REFRESH);
+}
+
+#[cfg(any(test, feature = "secure-screens"))]
+pub(crate) fn can_guide(exe: &Path) -> bool {
+    user_context() && !msi_installed(exe) && registered().any(|p| same_path(&p, exe))
+}
+
+#[cfg(any(test, feature = "secure-screens"))]
+pub(crate) fn is_watching() -> bool {
+    APP.get().is_some_and(|_| state().watching)
+}
+
+#[cfg(feature = "secure-screens")]
+pub(crate) fn watch_msi_switch() {
+    if !can_guide(&app().exe) || state().watching {
+        return;
+    }
+    state().watching = true;
+    post(WM_REFRESH);
+    std::thread::spawn(|| {
+        while state().watching {
+            std::thread::sleep(Duration::from_secs(2));
+            let Some(new) = installed().filter(|p| candidate(&app().exe, p)) else { continue };
+            if crate::update::version_of(&new).is_some_and(|v| migrate::msi_version_ready(crate::update::running(), &v)) && reserve() {
+                state().launch_after_switch = Some(new);
+                post(WM_SWITCH);
+                return;
+            }
+        }
+    });
+}
+
+/// Modal windows run inside the main event loop. End from the tray thread like an update,
+/// after the agent has stopped. If the installed program cannot start, resume supervision.
+pub(super) fn leave() {
+    #[cfg(feature = "secure-screens")]
+    let next = state().launch_after_switch.take();
+    stop_agent(Duration::from_secs(13));
+    #[cfg(feature = "secure-screens")]
+    if let Some(new) = next {
+        let launched = installed().is_some_and(|p| same_path(&p, &new))
+            && setup::spawn_args(&new, &[app_args::FROM_SWITCH_FLAG.into()]).is_ok();
+        if !launched {
+            state().watching = false;
+            resume();
+            prompt::say(None, Mark::Attention, "Glide couldn’t switch", "The installed Glide couldn’t start. This copy is still running.");
+            return;
+        }
+    }
+    if let Some(t) = TRAY.take() {
+        t.remove();
+    }
+    std::process::exit(0);
+}
+
+/// Read without Store::open, whose normal first-run migrations can replace damaged settings.
+pub(super) fn settings(old: &Path) -> Result<Found, String> {
+    let path = crate::config::config_dir().ok_or("The settings folder is missing.")?.join(crate::config::CONFIG_FILE);
+    let cfg = match fs::read_to_string(path) {
+        Ok(text) => {
+            let loaded = crate::config::parse(&text);
+            if let Some(e) = loaded.warning {
+                return Err(format!("Glide couldn’t read config.json. {e}"));
+            }
+            loaded.config
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(e) => return Err(format!("Glide couldn’t read config.json. {e}")),
+    };
+    let host = crate::host::trust::HostConfig::load(&host_json().ok_or("The host settings folder is missing.")?)?;
+    Ok(find_with(old, host, cfg))
+}
+
+/// A leftover agent from another install (even at the same version) isn't proof.
+pub(super) fn verify_agent() -> Result<(), String> {
+    let end = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < end {
+        {
+            let st = state();
+            if !st.allow {
+                return Ok(());
+            }
+            if let (Some(agent), Some(c), Some((s, _))) = (&st.agent, &st.agent_conn, &st.status) {
+                if agent.child.id() == c.peer_pid && !c.is_closed() && s.listen_error.is_none() && (!s.lan_allowed || !s.listening.is_empty()) {
+                    return Ok(());
+                }
+            }
+            if st.blocked.is_some() {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err("The installed host agent didn’t become ready. Check host.log and try again.".into())
+}
+
+pub(super) fn failed(old: &Path, restart: bool, why: &str) -> ExitCode {
+    crate::viewer_log!("switch failed: {why}");
+    stop_agent(Duration::from_secs(13));
+    let next = if restart { "Glide will reopen the previous copy." } else { "You can still use the previous copy." };
+    prompt::say(None, Mark::Attention, "Glide couldn’t switch", &format!("{why}\n\nYour programs and shortcuts haven’t been removed. {next}"));
+    if restart && candidate(old, &app().exe) {
+        if let Err(e) = setup::spawn_args(old, &[]) {
+            prompt::say(None, Mark::Attention, "Open the previous Glide again", &e);
+        }
+    }
+    ExitCode::FAILURE
+}
+
+/// Inert reminder only. Never use this value for cleanup or to launch a program.
+pub(in crate::win) fn pending(new: &Path) -> Option<PathBuf> {
+    if !msi_installed(new) || !user_context() {
+        return None;
+    }
+    registry_string(HKEY_CURRENT_USER, KEY, PENDING).map(PathBuf::from).filter(|old| separate(old, new))
+}
+
+pub(in crate::win) fn reviewed(old: &Path) {
+    if pending(&app().exe).is_some_and(|p| same_path(&p, old)) {
+        unsafe {
+            let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, KEY, PENDING);
+        }
+    }
+}
+
+/// MSI firewall rule names turned off during a previous migration, so an MSI upgrade that re-adds
+/// them enabled can turn them off again.
+pub(in crate::win) fn disabled_msi_rules() -> Vec<String> {
+    if !user_context() {
+        return Vec::new();
+    }
+    let mut bytes = 0u32;
+    let ask = |to: Option<*mut core::ffi::c_void>, bytes: &mut u32| unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, KEY, DISABLED_MSI, RRF_RT_REG_MULTI_SZ, None, to, Some(bytes))
+    };
+    if ask(None, &mut bytes) != ERROR_SUCCESS || bytes == 0 {
+        return Vec::new();
+    }
+    let mut text = vec![0u16; bytes as usize / 2 + 2];
+    bytes = (text.len() * 2) as u32;
+    if ask(Some(text.as_mut_ptr().cast()), &mut bytes) != ERROR_SUCCESS {
+        return Vec::new();
+    }
+    text.truncate(bytes as usize / 2);
+    text.split(|c| *c == 0).filter(|s| !s.is_empty()).map(String::from_utf16_lossy).collect()
+}
+
+pub(in crate::win) fn save_disabled_msi_rules(names: &[String]) -> Result<(), String> {
+    if names.is_empty() {
+        clear_disabled_msi_rules();
+        return Ok(());
+    }
+    let text: Vec<u16> = names.iter().flat_map(|s| wide(s)).chain(Some(0)).collect();
+    let result = unsafe {
+        RegSetKeyValueW(HKEY_CURRENT_USER, KEY, DISABLED_MSI, REG_MULTI_SZ.0, Some(text.as_ptr().cast()), (text.len() * 2) as u32)
+    };
+    if result != ERROR_SUCCESS {
+        return Err("Glide couldn’t save which firewall rules stay turned off.".into());
+    }
+    Ok(())
+}
+
+pub(in crate::win) fn clear_disabled_msi_rules() {
+    unsafe {
+        let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, KEY, DISABLED_MSI);
+    }
+}
+
+fn remember(old: &Path) -> Result<(), String> {
+    let value = wide(&old.to_string_lossy());
+    let bytes = (value.len() * 2) as u32;
+    let result = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, KEY, PENDING, REG_SZ.0, Some(value.as_ptr().cast()), bytes) };
+    if result != ERROR_SUCCESS {
+        return Err("Glide couldn’t save the reminder to move firewall rules.".into());
+    }
+    Ok(())
+}
+
+fn remove_program(path: &Path) {
+    if !ordinary(path, false) {
+        return;
+    }
+    // Retry briefly: Windows may still be tearing down the exiting process's image mapping.
+    for attempt in 0..10 {
+        match fs::remove_file(path) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) if attempt < 9 && (e.kind() == std::io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(5 | 32 | 33))) => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => {
+                crate::viewer_log!("switch: couldn't remove {}: {e}", path.display());
+                return;
+            }
+        }
+    }
+}
+
+/// No recursive deletes. Check FILE_ATTRIBUTE_REPARSE_POINT first so a junction/symlink is
+/// unlinked and never traversed; keep unexpected files and logs intact.
+fn clear_update(dir: &Path) {
+    if is_reparse_point(dir) {
+        unlink_reparse(dir);
+        return;
+    }
+    if !ordinary(dir, true) {
+        return;
+    }
+    for name in ["new", "old", "run"] {
+        let folder = dir.join(name);
+        if is_reparse_point(&folder) {
+            unlink_reparse(&folder);
+        } else if ordinary(&folder, true) {
+            for exe in migrate::EXE_NAMES.into_iter().chain(["THIRD_PARTY_NOTICES.txt"]) {
+                remove_program(&folder.join(exe));
+            }
+            let _ = fs::remove_dir(folder);
+        }
+    }
+    for name in ["job.json", "job.tmp", "glide-update.txt"] {
+        remove_program(&dir.join(name));
+    }
+    let _ = fs::remove_dir(dir);
+}
+
+/// Only after proof. Leave an unrelated copy's entries alone even if this one is running.
+pub(super) fn finish(old: &Path, new: &Path, plan: &migrate::Plan) -> Result<(), String> {
+    if !candidate(old, new) || !msi_installed(new) || !user_context() {
+        return Err("The location of Glide changed. Open it again to retry.".into());
+    }
+    remember(old)?;
+    let dir = old.parent().ok_or("Missing previous program folder")?;
+    if let Some(target) = run_target().filter(|t| migrate::is_ours(t, old)) {
+        if !plan.signin_entry || machine_run() {
+            run_delete(migrate::RUN_VALUE)?;
+        } else if migrate::retarget_for_msi(Some(&target), target.is_file(), new, dir) {
+            run_set(migrate::RUN_VALUE, &migrate::run_value(new))?;
+        }
+    }
+    for name in [migrate::OLD_HOST_RUN_VALUE, migrate::OLD_VIEWER_RUN_VALUE] {
+        if run_get(HKEY_CURRENT_USER, name).is_some_and(|v| migrate::run_value_is_ours(&v, old)) {
+            run_delete(name)?;
+        }
+    }
+    if let Some(d) = programs_dir() {
+        for name in migrate::OLD_START_MENU_LINKS.into_iter().chain([migrate::START_MENU_LINK]) {
+            let link = d.join(name);
+            if link_is_ours(&link, old) {
+                remove_shortcut(&link)?;
+            }
+        }
+    }
+    if let Some(d) = startup_dir() {
+        for name in [migrate::OLD_HOST_STARTUP_LINK, crate::setup::SHORTCUT_NAME] {
+            let link = d.join(name);
+            if link_is_ours(&link, old) {
+                remove_shortcut(&link)?;
+            }
+        }
+    }
+    if candidate(old, new) {
+        let names = ["glide-host.exe", "glide-client.exe", crate::update::swap::FOLDER, "Glide.exe"];
+        for name in migrate::removable_per_user_files(&names) {
+            if name == crate::update::swap::FOLDER {
+                clear_update(&dir.join(name));
+            } else {
+                remove_program(&dir.join(name));
+            }
+        }
+    }
+    Ok(())
+}

@@ -73,6 +73,21 @@ unsafe fn token_integrity(token: HANDLE) -> Result<u32, String> {
     Ok(*rid)
 }
 
+/// The image Windows reports for the pipe peer. Never trust a path supplied by a launch.
+pub(crate) fn process_exe_path(pid: u32) -> Result<std::path::PathBuf, String> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
+    let mut buf = vec![0u16; 32768];
+    let mut len = buf.len() as u32;
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map_err(|e| e.to_string())?;
+        let result = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(h);
+        result.map_err(|e| e.to_string())?;
+    }
+    Ok(std::ffi::OsString::from_wide(&buf[..len as usize]).into())
+}
+
 /// Runs `f` on the token of process `pid`.
 fn with_process_token<T>(pid: u32, f: impl FnOnce(HANDLE) -> Result<T, String>) -> Result<T, String> {
     unsafe {

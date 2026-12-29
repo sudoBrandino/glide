@@ -174,6 +174,39 @@ pub fn retarget(current: Option<&Path>, current_exists: bool, glide_exe: &Path) 
     }
 }
 
+/// A version from an installed program's file properties, including release candidates.
+pub fn msi_version_ready(running: &str, installed: &str) -> bool {
+    use crate::update::version::Version;
+    matches!((Version::parse(running), Version::parse(installed)), (Some(a), Some(b)) if a <= b)
+}
+
+/// During takeover the old program deliberately still exists until its entries are safe.
+pub fn retarget_for_msi(current: Option<&Path>, current_exists: bool, msi_exe: &Path, old_dir: &Path) -> bool {
+    retarget(current, current_exists, msi_exe)
+        || current.is_some_and(|t| !crate::setup::same_path(t, msi_exe) && is_ours(t, &old_dir.join("Glide.exe")))
+}
+
+/// Only ordinary absolute paths on a drive. Reject aliases, traversal and system folders
+/// before the Windows side checks the actual directory chain for reparse points.
+pub fn is_safe_per_user_dir(old_dir: &Path, msi_dir: &Path) -> bool {
+    let Some(path) = old_dir.to_str() else { return false };
+    let path = path.replace('/', "\\").to_lowercase();
+    let path = path.trim_end_matches('\\');
+    let Some((drive, rest)) = path.split_once(":\\") else { return false };
+    if drive.len() != 1 || !drive.as_bytes()[0].is_ascii_alphabetic() || rest.contains([':', '\0']) {
+        return false;
+    }
+    if rest.split('\\').any(|part| part.is_empty() || part.ends_with(['.', ' ']) || matches!(part, "windows" | "program files" | "program files (x86)" | "programdata")) {
+        return false;
+    }
+    let msi = crate::firewall::norm_path(&msi_dir.to_string_lossy());
+    !msi.is_empty() && path != msi && !path.starts_with(&format!("{msi}\\")) && !msi.starts_with(&format!("{path}\\"))
+}
+
+pub fn removable_per_user_files<'a>(names: &[&'a str]) -> Vec<&'a str> {
+    names.iter().copied().filter(|n| EXE_NAMES.iter().any(|exe| n.eq_ignore_ascii_case(exe)) || n.eq_ignore_ascii_case(crate::update::swap::FOLDER)).collect()
+}
+
 /// (folder, file name) of a Windows path, on any OS (`\` and `/` both separate).
 fn split(p: &Path) -> Option<(&str, &str)> {
     let s = p.to_str()?;
@@ -318,6 +351,41 @@ mod tests {
         assert!(keep_running(false, true, 0));
         assert!(keep_running(false, false, 1));
         assert!(!keep_running(false, false, 0));
+    }
+
+    #[test]
+    fn switching_keeps_newer_versions_and_other_copies() {
+        assert!(msi_version_ready("0.9.9", "0.10.0"));
+        assert!(msi_version_ready("1.0.0-rc.2", "1.0.0-rc.10"));
+        assert!(msi_version_ready("1.0.0", "1.0.0"));
+        for installed in ["0.9.4", "1.0.0-rc.9", "1.2", "1.0.1.exe", ""] {
+            assert!(!msi_version_ready("1.0.0", installed));
+        }
+        assert!(!msi_version_ready("unknown", "2.0.0"));
+        let msi = Path::new(r"C:\Program Files\Glide\Glide.exe");
+        let old = Path::new(r"C:\Local\Glide");
+        assert!(retarget_for_msi(None, false, msi, old));
+        assert!(retarget_for_msi(Some(Path::new(r"C:\Downloads\Glide.exe")), false, msi, old));
+        assert!(retarget_for_msi(Some(Path::new(r"c:\local\GLIDE\Glide.exe")), true, msi, old));
+        assert!(retarget_for_msi(Some(Path::new(r"C:\Local\Glide\glide-host.exe")), true, msi, old));
+        assert!(retarget_for_msi(Some(Path::new(r"C:\Local\Glide\glide-client.exe")), true, msi, old));
+        for path in [msi, Path::new(r"C:\Downloads\Glide.exe"), Path::new(r"C:\Local\Glide\other.exe")] {
+            assert!(!retarget_for_msi(Some(path), true, msi, old));
+        }
+    }
+
+    #[test]
+    fn switching_only_removes_known_names_in_a_separate_folder() {
+        let msi = Path::new(r"D:\apps\Glide");
+        assert!(is_safe_per_user_dir(Path::new(r"C:\Local\Glide\"), msi));
+        assert!(is_safe_per_user_dir(Path::new(r"C:\Users\me\AppData\Local\Glide"), Path::new(r"C:\Program Files\Glide")));
+        assert!(!is_safe_per_user_dir(Path::new(r"C:\Local\Glide"), Path::new("")));
+        for bad in [r"C:\", r"C:Glide", "Glide", r"\\server\Glide", r"C:\windows\Temp", r"C:\Program Files (x86)\Glide",
+            r"C:/PROGRAM FILES/Glide", r"C:\ProgramData\Glide", r"C:\Local\..\Bad", r"D:\apps", r"D:\Apps\Glide\", r"D:\apps\Glide\other", r"C:\folder.\foo"] {
+            assert!(!is_safe_per_user_dir(Path::new(bad), msi), "{bad}");
+        }
+        let names = ["GLIDE.exe", "glide-host.exe", "glide-client.exe", ".update", "host.log", "app.log", "app.log.1", ".update.bak", "notes.txt", r"..\Glide.exe", "config.json"];
+        assert_eq!(removable_per_user_files(&names), names[..4]);
     }
 
     #[test]

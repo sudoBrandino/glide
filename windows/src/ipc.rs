@@ -399,6 +399,10 @@ pub enum Msg {
     Health {
         standing: crate::update::proof::Standing,
     },
+    /// The installed app asks the running per-user app to yield its mutex when idle.
+    HandOver {},
+    /// Both false means the caller was refused.
+    HandOverReply { accepted: bool, busy: bool },
     /// Launch (`Glide.exe --sessions`) → app: ask whether any host or viewer session is live (#104).
     QuerySessions {},
     /// App → launch: answer to `QuerySessions`.
@@ -522,6 +526,7 @@ impl Msg {
                 }
                 text_ok(text, MAX_TEXT)
             }
+            Msg::HandOverReply { accepted: true, busy: true } => Err("a busy app cannot hand over".into()),
             Msg::Sessions { cloud_session, .. } => {
                 if let Some(t) = cloud_session {
                     line_ok(t, MAX_NAME * 2)?;
@@ -642,6 +647,20 @@ mod tests {
     }
 
     #[test]
+    fn switching_has_no_path_and_no_ambiguous_answers() {
+        assert_eq!(parse(r#"{"type":"hand_over"}"#).unwrap(), Msg::HandOver {});
+        for line in [
+            r#"{"type":"hand_over","path":"other"}"#,
+            r#"{"type":"hand_over_reply","accepted":true}"#,
+            r#"{"type":"hand_over_reply","accepted":true,"busy":true}"#,
+            r#"{"type":"hand_over_reply","accepted":false,"busy":0}"#,
+            r#"{"type":"hand_over_reply","accepted":false,"busy":false,"pid":12}"#,
+        ] {
+            assert!(parse(line).is_err(), "{line}");
+        }
+    }
+
+    #[test]
     fn server_integrity() {
         const LOW: u32 = 0x1000;
         const MEDIUM: u32 = 0x2000;
@@ -738,6 +757,10 @@ mod tests {
             Msg::Settings { live: vec![Live::Hud(true), Live::Mode(None), Live::Mode(Some(Mode::Fast)), Live::StreamResolution(StreamResolution::Max2560), Live::UsbOff] },
             Msg::Follow {},
             Msg::SessionState { state: SessionState::Connecting },
+            Msg::HandOver {},
+            Msg::HandOverReply { accepted: true, busy: false },
+            Msg::HandOverReply { accepted: false, busy: true },
+            Msg::HandOverReply { accepted: false, busy: false },
             Msg::QuerySessions {},
             Msg::Sessions { host: HostSession::Cloud, cloud_session: Some("Ada".into()), viewers: 2 },
             Msg::Sessions { host: HostSession::None, cloud_session: None, viewers: 0 },

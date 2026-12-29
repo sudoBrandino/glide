@@ -45,8 +45,10 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegDeleteKeyValueW, RegSetKeyValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ};
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub(crate) mod switch;
 
 use super::pipe::{self, Conn};
 use super::prompt::{self, Kind, Mark, Middle, Prompt};
@@ -71,6 +73,8 @@ const WM_NOTICE: u32 = WM_APP + 6;
 const WM_UPDATE_NOTICE: u32 = WM_APP + 7;
 /// An update is ready: end this process, so that the helper can replace its files.
 const WM_UPDATE_LEAVE: u32 = WM_APP + 8;
+/// Switching to the machine install: stop the agent and exit (or start the installed Glide first).
+const WM_SWITCH: u32 = WM_APP + 9;
 
 const RELOAD_TIMER: usize = 1;
 
@@ -114,6 +118,16 @@ struct Agent {
     first_asked: Option<Instant>,
 }
 
+/// State from a per-user → MSI switch that just completed during startup, consumed once when
+/// Settings → This computer opens.
+#[derive(Clone, Copy, Default)]
+pub(super) struct AfterSwitch {
+    /// A per-user install was just taken over during this launch.
+    pub switched: bool,
+    /// Started by the guided switch (`--from-switch`): move firewall rules and open Set-up.
+    pub from_switch: bool,
+}
+
 #[derive(Default)]
 struct State {
     /// "Allow this computer to be controlled" (after policy).
@@ -151,6 +165,16 @@ struct State {
     /// Windows open on the UI thread (main, This computer).
     windows: u32,
     quitting: bool,
+    /// Whether the supervisor thread is currently running.
+    supervising: bool,
+    /// Pending post-switch steps for Settings → This computer.
+    after_switch: Option<AfterSwitch>,
+    /// Guided switch: watching for the MSI install to finish.
+    #[cfg(any(test, feature = "secure-screens"))]
+    watching: bool,
+    /// Guided switch: start this installed Glide.exe before exiting.
+    #[cfg(feature = "secure-screens")]
+    launch_after_switch: Option<PathBuf>,
 }
 
 struct App {
@@ -169,6 +193,10 @@ fn app() -> &'static App {
 
 fn state() -> MutexGuard<'static, State> {
     app().state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(super) fn take_after_switch() -> Option<AfterSwitch> {
+    APP.get().and_then(|_| state().after_switch.take())
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -216,16 +244,20 @@ pub fn main(mut l: AppLaunch) -> ExitCode {
         return ExitCode::FAILURE;
     };
     let name = wide(&mutex);
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("Glide.exe"));
     // Held (never closed) for the life of the process.
-    let first = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }.is_ok_and(|_| unsafe { GetLastError() } != ERROR_ALREADY_EXISTS);
-    if !first {
-        return hand_over(l);
-    }
+    let handed_over = if switch::acquire(&name) {
+        None
+    } else {
+        match hand_over(l, &exe, &name) {
+            HandOver::Done(code) => return code,
+            HandOver::Acquired(old) => old,
+        }
+    };
     if !super::update::at_start() {
         crate::viewer_log!("an update is being finished; it starts Glide again");
         return ExitCode::SUCCESS;
     }
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("Glide.exe"));
     if super::packaged::is_packaged() {
         crate::viewer_log!("Glide app {} ({}, packaged{})", crate::version::display(), exe.display(), if launched_by_task { ", started by its startup task" } else { "" });
     } else {
@@ -234,33 +266,83 @@ pub fn main(mut l: AppLaunch) -> ExitCode {
     let org = apply_policy();
     let _ = APP.set(App { exe: exe.clone(), org, state: Mutex::new(State::default()), hwnd: AtomicIsize::new(0) });
 
-    let plan = migrate_now(&exe, launched_by_task);
-    {
-        let mut st = state();
-        st.allow = plan.allow_control;
-        st.forced = plan.forced;
-        st.open_at_signin = plan.open_at_signin;
-        st.machine_run = machine_run();
-    }
-    let act = app_args::activation(l, true, plan.open_at_signin);
-    if l.background && !act.show_main && !act.this_computer && !migrate::keep_running(plan.allow_control || plan.open_at_signin, false, 0) {
-        crate::viewer_log!("started at sign-in with nothing to do: exiting");
-        super::packaged::wait_startup_task(Duration::from_secs(3));
-        return ExitCode::SUCCESS;
-    }
-    if let Err(e) = pipe::serve(on_client) {
-        // Another app owns the pipe (it started between our mutex check and now?): hand over.
-        crate::viewer_log!("pipe: {e}");
-        prompt::say(None, Mark::Attention, "Glide couldn’t start", &format!("Its windows can’t reach each other. {e}"));
-        return ExitCode::FAILURE;
+    let takeover = handed_over.map(|old| (old, true)).or_else(|| switch::discover(&exe).map(|old| (old, l.from_switch)));
+    let (plan, switched) = if let Some((old, restart)) = takeover {
+        crate::viewer_log!("switch: taking over from {}", old.display());
+        let found = match switch::settings(&old) {
+            Ok(f) => f,
+            Err(e) => return switch::failed(&old, restart, &e),
+        };
+        let plan = migrate::plan(&found);
+        {
+            let mut st = state();
+            st.allow = plan.allow_control;
+            st.forced = plan.forced;
+            st.open_at_signin = plan.open_at_signin;
+            st.machine_run = machine_run();
+        }
+        if let Err(e) = pipe::serve(on_client) {
+            return switch::failed(&old, restart, &format!("Its windows can’t reach each other. {e}"));
+        }
+        ensure_supervisor();
+        if let Err(e) = switch::verify_agent() {
+            return switch::failed(&old, restart, &e);
+        }
+        if let Err(e) = switch::finish(&old, &exe, &plan) {
+            return switch::failed(&old, restart, &e);
+        }
+        let plan = apply_migration_plan(&exe, launched_by_task, &found, plan);
+        (plan, true)
+    } else {
+        let plan = migrate_now(&exe, launched_by_task);
+        {
+            let mut st = state();
+            st.allow = plan.allow_control;
+            st.forced = plan.forced;
+            st.open_at_signin = plan.open_at_signin;
+            st.machine_run = machine_run();
+        }
+        let act = app_args::activation(l, true, plan.open_at_signin);
+        if l.background && !act.show_main && !act.this_computer && !migrate::keep_running(plan.allow_control || plan.open_at_signin, false, 0) {
+            crate::viewer_log!("started at sign-in with nothing to do: exiting");
+            super::packaged::wait_startup_task(Duration::from_secs(3));
+            return ExitCode::SUCCESS;
+        }
+        if let Err(e) = pipe::serve(on_client) {
+            // Another app owns the pipe (it started between our mutex check and now?): hand over.
+            crate::viewer_log!("pipe: {e}");
+            prompt::say(None, Mark::Attention, "Glide couldn’t start", &format!("Its windows can’t reach each other. {e}"));
+            return ExitCode::FAILURE;
+        }
+        ensure_supervisor();
+        (plan, false)
+    };
+    let mut act = app_args::activation(l, true, plan.open_at_signin);
+    if switched {
+        if l.background && !act.show_main && !act.this_computer && !migrate::keep_running(plan.allow_control || plan.open_at_signin, false, 0) {
+            crate::viewer_log!("switch finished at sign-in with nothing to keep running: exiting");
+            stop_agent(Duration::from_secs(5));
+            return ExitCode::SUCCESS;
+        }
+        if !l.background {
+            state().after_switch = Some(AfterSwitch { switched: true, from_switch: l.from_switch });
+            act.this_computer = true;
+            act.show_main = false;
+        }
+    } else if l.from_switch && msi_installed(&exe) {
+        state().after_switch = Some(AfterSwitch { switched: false, from_switch: true });
     }
     super::update::start();
-    std::thread::Builder::new().name("glide-supervisor".into()).spawn(supervise).expect("supervisor thread");
     run_ui(act, l.background)
 }
 
-/// A second launch: hand the command line to the running app.
-fn hand_over(l: AppLaunch) -> ExitCode {
+enum HandOver {
+    Done(ExitCode),
+    Acquired(Option<PathBuf>),
+}
+
+/// A second launch: hand the command line to the running app, or take over from a per-user copy.
+fn hand_over(l: AppLaunch, exe: &Path, name: &[u16]) -> HandOver {
     for _ in 0..10 {
         match pipe::connect(2000) {
             Ok(c) => {
@@ -273,29 +355,46 @@ fn hand_over(l: AppLaunch) -> ExitCode {
                     if !l.background {
                         prompt::say(None, Mark::Attention, heading, text);
                     }
-                    return ExitCode::SUCCESS;
+                    return HandOver::Done(ExitCode::SUCCESS);
+                }
+                let hello = Msg::Hello { v: ipc::VERSION, role: Role::Launch, pid: std::process::id(), id: None, version: env!("CARGO_PKG_VERSION").into() };
+                if let Some(outcome) = switch::request(&c, &hello, exe, name) {
+                    return match outcome {
+                        Ok(old) => HandOver::Acquired(Some(old)),
+                        Err(text) => {
+                            crate::viewer_log!("switch handover: {text}");
+                            if !l.background {
+                                prompt::say(None, Mark::Attention, "Finish switching to Glide for all users", text);
+                            }
+                            HandOver::Done(ExitCode::FAILURE)
+                        }
+                    };
                 }
                 // It may take the foreground: this launch came from the user.
                 unsafe {
                     let _ = AllowSetForegroundWindow(c.peer_pid);
                 }
-                let hello = Msg::Hello { v: ipc::VERSION, role: Role::Launch, pid: std::process::id(), id: None, version: env!("CARGO_PKG_VERSION").into() };
                 let act = Msg::Activate { background: l.background, this_computer: l.this_computer, pair: l.pair, settings: false, token: None };
                 if c.send(&hello).and_then(|_| c.send(&act)).is_ok() {
                     // Let it read before the handle closes.
                     std::thread::sleep(Duration::from_millis(200));
-                    return ExitCode::SUCCESS;
+                    return HandOver::Done(ExitCode::SUCCESS);
                 }
             }
-            // Starting up (no pipe yet), or busy: try again.
-            Err(e) => crate::viewer_log!("second launch: {e}"),
+            // Starting up (no pipe yet), busy, or just exited: check whether the mutex is free now.
+            Err(e) => {
+                if switch::acquire(name) {
+                    return HandOver::Acquired(None);
+                }
+                crate::viewer_log!("second launch: {e}");
+            }
         }
         std::thread::sleep(Duration::from_millis(500));
     }
     if !l.background {
         prompt::say(None, Mark::Attention, "Glide is already running, but it doesn’t answer", "Quit it from the notification area, or end Glide.exe in Task Manager, and start it again.");
     }
-    ExitCode::FAILURE
+    HandOver::Done(ExitCode::FAILURE)
 }
 
 /// `Glide.exe --sessions`: asks the running app for live host and viewer sessions over its pipe,
@@ -401,7 +500,7 @@ fn link_is_ours(lnk: &Path, exe: &Path) -> bool {
 }
 
 /// Installed by the MSI (its folder is this exe's): the MSI owns the shortcuts then.
-pub(super) fn msi_installed(exe: &Path) -> bool {
+pub(crate) fn msi_installed(exe: &Path) -> bool {
     registry_string(HKEY_LOCAL_MACHINE, w!(r"SOFTWARE\Glide\Installer"), w!("InstallDir"))
         .is_some_and(|d| exe.parent().is_some_and(|p| crate::setup::same_path(Path::new(&d), p)))
 }
@@ -425,9 +524,13 @@ fn mark_store_initialized() -> Result<(), String> {
 }
 
 fn find(exe: &Path) -> Found {
-    use crate::cloud::managed::registry::RegSource;
     let host = host_json().and_then(|p| crate::host::trust::HostConfig::load(&p).ok()).unwrap_or_default();
     let cfg = config_store().config;
+    find_with(exe, host, cfg)
+}
+
+fn find_with(exe: &Path, host: crate::host::trust::HostConfig, cfg: crate::config::Config) -> Found {
+    use crate::cloud::managed::registry::RegSource;
     let startup = startup_dir();
     let viewer_link = startup.as_ref().map(|d| d.join(crate::setup::SHORTCUT_NAME)).is_some_and(|l| link_is_ours(&l, exe));
     let found = Found {
@@ -457,8 +560,12 @@ fn find(exe: &Path) -> Found {
 /// stops Glide from starting. `launched_by_task`: the package's startup task started Glide.
 fn migrate_now(exe: &Path, launched_by_task: bool) -> migrate::Plan {
     let found = find(exe);
-    let mut plan = migrate::plan(&found);
-    if found != Found::default() {
+    let plan = migrate::plan(&found);
+    apply_migration_plan(exe, launched_by_task, &found, plan)
+}
+
+fn apply_migration_plan(exe: &Path, launched_by_task: bool, found: &Found, mut plan: migrate::Plan) -> migrate::Plan {
+    if *found != Found::default() {
         crate::viewer_log!("migration: found {found:?}");
     }
     let log_err = |what: &str, r: Result<(), String>| {
@@ -892,6 +999,10 @@ pub(super) struct InUse {
 
 pub(super) fn in_use() -> InUse {
     let st = state();
+    usage(&st)
+}
+
+fn usage(st: &State) -> InUse {
     let s = st.agent_conn.as_ref().and(st.status.as_ref()).map(|(s, _)| s);
     InUse {
         host: match s {
@@ -1116,6 +1227,7 @@ fn on_client(c: Arc<Conn>) {
             (Some(Role::Launch), Msg::QueryHealth {}) => {
                 let _ = c.send(&Msg::Health { standing: standing() });
             }
+            (Some(Role::Launch), Msg::HandOver {}) => switch::answer(&c),
             (Some(Role::Launch), Msg::QueryAgentStatus {}) => {
                 let status = {
                     let st = state();
@@ -1317,11 +1429,25 @@ fn start_agent(st: &mut State) {
     }
 }
 
+fn ensure_supervisor() {
+    let mut st = state();
+    if st.supervising || st.quitting {
+        return;
+    }
+    st.supervising = true;
+    drop(st);
+    if let Err(e) = std::thread::Builder::new().name("glide-supervisor".into()).spawn(supervise) {
+        state().supervising = false;
+        crate::viewer_log!("supervisor thread: {e}");
+    }
+}
+
 fn supervise() {
     loop {
         std::thread::sleep(Duration::from_millis(500));
         let mut st = state();
         if st.quitting {
+            st.supervising = false;
             return;
         }
         let now = Instant::now();
@@ -1851,6 +1977,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 t.remove();
             }
             std::process::exit(0);
+        }
+        WM_SWITCH => {
+            switch::leave();
+            LRESULT(0)
         }
         WM_REFRESH => {
             update_tray();
