@@ -7,6 +7,7 @@ use super::icons::{self, Icon};
 use super::theme::{Palette, Type, H_CONTROL, R_CARD};
 use super::widgets::{self as w, Ask, Button, Field as TextField, Kind};
 use super::System;
+use crate::hotkeys::{self, Action as Hotkey};
 use crate::settings::{mode_help, ADDON_HELP, mode_label, stream_resolution_help, Draft, Field, PairedRow, MODES};
 use crate::update::shown::{Card as UpdateCard, Do, DAILY, FROM_VIEWERS};
 use crate::view_size::StreamResolution;
@@ -278,6 +279,7 @@ pub struct Settings {
     pub facts: Facts,
     pub draft: Draft,
     place: Place,
+    shortcuts_open: bool,
     error: Option<(Field, String)>,
     /// What just happened, at the bottom, until `ui`'s time.
     toast: Option<(String, bool, f64)>,
@@ -301,7 +303,7 @@ fn id(s: &'static str) -> Id {
 
 impl Settings {
     pub fn new(facts: Facts, draft: Draft, place: Place) -> Settings {
-        Settings { facts, typed: draft.clone(), draft, place, error: None, toast: None, fresh_toast: false, ask: None, copied: None, sent: None, link: Default::default() }
+        Settings { facts, typed: draft.clone(), draft, place, shortcuts_open: false, error: None, toast: None, fresh_toast: false, ask: None, copied: None, sent: None, link: Default::default() }
     }
 
     pub fn places(&self) -> Vec<Place> {
@@ -807,7 +809,7 @@ impl Settings {
         let mut card = Card::new(p);
         card.switch("pin", "Keep the connection bar in sight", "Otherwise it slides in when you move the pointer to the top.", &mut self.draft.values.bar_pinned, true);
         card.line();
-        card.switch("stats", "Show connection details", "Speed and delay, in a corner. Ctrl+Alt+Shift+H does the same.", &mut self.draft.values.hud, true);
+        card.switch("stats", "Show connection details", &format!("Speed and delay, in a corner. {} does the same.", Hotkey::ToggleHud.accelerator()), &mut self.draft.values.hud, true);
         card.end();
         p.title("About Glide");
         let mut card = Card::new(p);
@@ -873,7 +875,7 @@ impl Settings {
         let mut card = Card::new(p);
         card.switch("audio", "Play the other computer’s sound here", &self.facts.audio_note, &mut v.audio, true);
         card.line();
-        card.switch("muted", "Start muted", "Ctrl+Alt+Shift+A turns the sound on and off while you are connected.", &mut v.audio_muted, v.audio);
+        card.switch("muted", "Start muted", &format!("{} turns the sound on and off while you are connected.", Hotkey::ToggleMute.accelerator()), &mut v.audio_muted, v.audio);
         card.end();
         if before != self.draft.values {
             out.push(Action::Save);
@@ -894,9 +896,74 @@ impl Settings {
         card.line();
         card.switch("controllers", "Use game controllers on the other computer", "While the window is in front, a controller connected here works in games there.", &mut v.controllers, true);
         card.end();
+        self.shortcuts(p);
         if before != self.draft.values {
             out.push(Action::Save);
         }
+    }
+
+    fn shortcuts(&mut self, p: &mut Page) {
+        let c = p.colors();
+        let mut card = Card::new(p);
+        let me = id("shortcuts");
+        card.row(H_CONTROL, |ui, r| {
+            let icon = if self.shortcuts_open { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT };
+            let button = Button::new("Session shortcuts", Kind::Quiet).icon(icon).show(ui, me, r);
+            if button.clicked() {
+                self.shortcuts_open = !self.shortcuts_open;
+                if self.shortcuts_open {
+                    ui.scroll_to_rect(r.expand(12.0), Some(egui::Align::TOP));
+                }
+            }
+            ui.ctx().accesskit_node_builder(me, |n| n.set_expanded(self.shortcuts_open));
+            // The reference has no tab stops of its own. Let the keyboard page through it.
+            if self.shortcuts_open && button.has_focus() {
+                let page = (ui.clip_rect().height() - 48.0).max(1.0);
+                for (key, delta) in [(Key::PageDown, -page), (Key::PageUp, page)] {
+                    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
+                        ui.scroll_with_delta(vec2(0.0, delta));
+                    }
+                }
+            }
+            r.height()
+        });
+        if self.shortcuts_open {
+            card.row(0.0, |ui, r| {
+                let about = "Glide handles these shortcuts here, even when Ctrl works as Command on a Mac.";
+                8.0 + w::paragraph(ui, me.with("about"), r.min + vec2(0.0, 8.0), about, Type::Caption, c.muted, r.width())
+            });
+            for &(usage, action, about) in hotkeys::TABLE {
+                // The Linux viewer recognizes these chords but has no action for them yet.
+                if self.facts.system == System::Linux && matches!(action, Hotkey::CycleMode | Hotkey::LatencyTest | Hotkey::ToggleRelativeMouse) {
+                    continue;
+                }
+                if action == Hotkey::CycleMode && !self.facts.has444 {
+                    continue;
+                }
+                card.row(0.0, |ui, r| {
+                    let keys = hotkeys::accelerator(usage);
+                    let key = w::wrapped_rows(ui.painter(), &keys, Type::Mono, c.accent_ink, r.width(), usize::MAX);
+                    let top = r.min + vec2(0.0, 12.0);
+                    let offset = if r.width() >= 400.0 && key.size().x <= 160.0 {
+                        vec2(172.0, 0.0)
+                    } else {
+                        vec2(0.0, key.size().y + 2.0)
+                    };
+                    let text = w::wrapped_rows(ui.painter(), about, Type::Body, c.text, r.width() - offset.x, usize::MAX);
+                    let height = key.size().y.max(offset.y + text.size().y);
+                    ui.painter().galley(top, key, c.accent_ink);
+                    ui.painter().galley(top + offset, text, c.text);
+                    // Read the keys and their purpose together, including the arrow names.
+                    let row = Rect::from_min_size(top, vec2(r.width(), height));
+                    ui.interact(row, me.with(usage), Sense::hover()).widget_info(|| {
+                        let spoken = keys.replace('←', "Left arrow").replace('→', "Right arrow");
+                        WidgetInfo::labeled(Role::Label, true, format!("{spoken} — {about}"))
+                    });
+                    height + 12.0
+                });
+            }
+        }
+        card.end();
     }
 
     fn sharing(&mut self, p: &mut Page, out: &mut Vec<Action>) {
@@ -1531,6 +1598,80 @@ pub(crate) mod tests {
         w.frame(0.05, vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }], |ui| out.extend(v.ui(ui)));
         w.settle(|ui| out.extend(v.ui(ui)));
         out
+    }
+
+    #[test]
+    fn session_shortcuts_are_read_only_and_specific_to_this_viewer() {
+        for (system, has444, count) in [(System::Windows, true, 14), (System::Windows, false, 13), (System::Linux, true, 11)] {
+            let mut w = Window::new(LIGHT, (880.0, 680.0), 1.0);
+            let mut v = view(Place::Input);
+            v.facts.system = system;
+            v.facts.has444 = has444;
+            v.facts.usb_disabled = true;
+            v.draft.values.usb_redirection = true;
+            let draft = v.draft.clone();
+            let me = id("shortcuts");
+            for step in 0..3 {
+                let expanded = step == 1;
+                if expanded {
+                    assert!(invoke(&mut w, &mut v, me).is_empty());
+                } else if step == 2 {
+                    let at = w.place(me).center();
+                    assert!(click(&mut w, &mut v, at).is_empty());
+                }
+                let nodes = w.described(|ui| assert!(v.ui(ui).is_empty()));
+                let button = nodes.iter().find(|n| n.label() == Some("Session shortcuts")).unwrap();
+                assert_eq!(button.role(), Role::Button);
+                assert_eq!(button.is_expanded(), Some(expanded));
+                let rows: Vec<_> = nodes.iter().filter_map(|n| n.value()).filter(|s| s.starts_with("Ctrl+Alt+Shift+")).collect();
+                assert_eq!(rows.len(), if expanded { count } else { 0 }, "{rows:?}");
+                if expanded {
+                    let has = |s: &str| rows.iter().any(|r| r.contains(s));
+                    assert!(has("+Space — Open the Glide menu") && has("+F — Enter or leave full screen (also F11 or Alt+Enter)"));
+                    assert!(has("+Left arrow — Show the previous display") && has("+Right arrow — Show the next display"));
+                    assert_eq!(has("+M —"), system == System::Windows && has444);
+                    assert_eq!(has("+L —"), system == System::Windows);
+                    assert_eq!(has("+G —"), system == System::Windows);
+                    w.save(&format!("session-shortcuts-{system:?}-{has444}"));
+                }
+                assert_eq!(v.draft, draft);
+            }
+        }
+    }
+
+    #[test]
+    fn session_shortcuts_page_from_the_keyboard_in_a_narrow_window() {
+        let mut w = Window::new(DARK, (360.0, 360.0), 1.5);
+        let mut v = view(Place::Input);
+        let me = id("shortcuts");
+        w.settle(|ui| _ = v.ui(ui));
+        w.surface.ctx.memory_mut(|m| m.request_focus(id("controllers")));
+        assert!(press(&mut w, &mut v, Key::Tab, Modifiers::NONE).is_empty());
+        assert!(w.surface.ctx.memory(|m| m.has_focus(me)));
+        assert!(press(&mut w, &mut v, Key::Space, Modifiers::NONE).is_empty());
+        assert!(v.shortcuts_open);
+        let mut bottom = w.place(me.with("about")).bottom();
+        for &(usage, ..) in hotkeys::TABLE {
+            let row = w.place(me.with(usage));
+            assert!(row.top() >= bottom && row.right() <= w.size.0, "{row:?}");
+            bottom = row.bottom();
+        }
+        assert!(bottom > w.size.1);
+        w.save("session-shortcuts-narrow");
+        for _ in 0..6 {
+            assert!(press(&mut w, &mut v, Key::PageDown, Modifiers::NONE).is_empty());
+        }
+        let last = w.place(me.with(hotkeys::TABLE.last().unwrap().0));
+        assert!(last.top() >= 84.0 && last.bottom() <= w.size.1, "{last:?}");
+        assert!(w.surface.ctx.memory(|m| m.has_focus(me)));
+        assert!(press(&mut w, &mut v, Key::PageUp, Modifiers::NONE).is_empty());
+        assert!(w.place(me.with(hotkeys::TABLE.last().unwrap().0)).bottom() > w.size.1);
+        assert!(press(&mut w, &mut v, Key::Enter, Modifiers::NONE).is_empty());
+        assert!(!v.shortcuts_open);
+        assert!(w.surface.ctx.memory(|m| m.has_focus(me)));
+        assert!(w.place(me).top() >= 84.0 && w.place(me).bottom() <= w.size.1);
+        assert!(press(&mut w, &mut v, Key::PageDown, Modifiers::CTRL).is_empty());
+        assert_eq!(v.place, Place::Sharing);
     }
 
     #[test]
