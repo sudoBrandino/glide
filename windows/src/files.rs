@@ -24,10 +24,12 @@ use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub mod kept;
+mod progress;
 pub mod staging;
 #[cfg(test)]
 mod kept_tests;
 use kept::{Kept, KeptIn, KeptOut, Who};
+pub use progress::{progress_line, Progress};
 
 /// Status / reason codes of FileAnswer, FileCancel and FilePullResult (§6).
 pub mod status {
@@ -1623,28 +1625,6 @@ pub enum Notice {
     GoesOn { incoming: bool, files: u32, bytes: u64 },
 }
 
-/// Live progress of an active transfer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Progress {
-    pub incoming: bool,
-    pub files: u32,
-    /// Bytes confirmed (outgoing: acknowledged by the peer; incoming: written).
-    pub done: u64,
-    pub total: u64,
-}
-
-/// One status line for the running transfers, e.g.
-/// "Receiving 3 files from the Mac — 45% · 12 MB of 27 MB · Ctrl+Alt+Shift+X cancels". `host`: "the Mac".
-pub fn progress_line(p: &[Progress], host: &str) -> Option<String> {
-    let line = |p: &Progress| {
-        let pct = p.done.saturating_mul(100).checked_div(p.total).unwrap_or(100).min(100);
-        let (what, way) = if p.incoming { ("Receiving", "from") } else { ("Sending", "to") };
-        format!("{what} {} {way} {host} — {pct}% · {} of {}", count_files(p.files), human_bytes(p.done), human_bytes(p.total))
-    };
-    let parts: Vec<String> = p.iter().map(line).collect();
-    (!parts.is_empty()).then(|| format!("{} · Ctrl+Alt+Shift+X cancels", parts.join(" | ")))
-}
-
 #[derive(Debug, Clone, PartialEq)]
 enum Phase {
     /// Waits for `ResumeAt`.
@@ -1663,8 +1643,10 @@ enum Phase {
 
 struct Out {
     id: u32,
-    files: u32,
     total: u64,
+    gen: u64,
+    progress: Progress,
+    /// Flow control can start ahead of the confirmed position when asking to resume.
     acked: u64,
     phase: Phase,
 }
@@ -2207,7 +2189,9 @@ impl Service {
         let st = self.sh.st.lock().unwrap();
         let mut v = Vec::new();
         if let Some(o) = &st.out {
-            v.push(Progress { incoming: false, files: o.files, done: o.acked, total: o.total });
+            if o.gen == st.gen && !st.out_cancel && matches!(o.phase, Phase::Offered | Phase::Sending | Phase::WaitDone) {
+                v.push(o.progress);
+            }
         }
         if let Some(i) = st.inc {
             v.push(i);
@@ -2286,6 +2270,9 @@ impl Service {
             FileMsg::Ack { id, bytes } => {
                 if let Some(o) = st.out.as_mut().filter(|o| o.id == id) {
                     o.acked = o.acked.max(bytes.min(o.total));
+                    if matches!(o.phase, Phase::Sending | Phase::WaitDone) {
+                        o.progress.confirm(bytes, Instant::now());
+                    }
                 }
                 None
             }
@@ -2505,7 +2492,8 @@ fn run(sh: &Arc<Shared>, line: Line, mut og: Outgoing, copied: bool, locked: Opt
             Begin::Ask => Phase::Asked,
             Begin::GoOn { .. } => Phase::Sending,
         };
-        st.out = Some(Out { id: og.id, files, total, acked: og.sent, phase });
+        let progress = Progress::new(false, files, og.sent, total);
+        st.out = Some(Out { id: og.id, total, gen: line.gen, progress, acked: og.sent, phase });
     }
     let offered = matches!(begin, Begin::Offer);
     let result = run_outgoing(sh, &line, &mut og, locked.as_ref(), begin);
@@ -2625,6 +2613,8 @@ fn run_outgoing(sh: &Shared, line: &Line, og: &mut Outgoing, locked: Option<&Loc
             if let Some(o) = st.out.as_mut() {
                 o.acked = o.acked.max(og.sent);
                 if matches!(o.phase, Phase::GoesOn(..)) {
+                    // The receiver may have less than we sent before the connection was lost.
+                    o.progress = Progress::new(false, og.file_count(), og.sent, og.total);
                     o.phase = Phase::Sending;
                 }
             }
@@ -2798,7 +2788,7 @@ fn in_worker(sh: &Arc<Shared>, rx: mpsc::Receiver<(IncJob, u64)>) {
                         inc.target = target;
                         answer(status::OK, String::new());
                         (session, who) = (peer_session(), from);
-                        set_progress(Some(Progress { incoming: true, files: n, done: 0, total }), id);
+                        set_progress(Some(Progress::new(true, n, 0, total)), id);
                         (sh.notify)(Notice::Started { incoming: true, files: n, bytes: total });
                         cur = Some((gen, inc));
                     }
@@ -2926,7 +2916,7 @@ fn in_worker(sh: &Arc<Shared>, rx: mpsc::Receiver<(IncJob, u64)>) {
 /// An incoming transfer goes on after a lost connection.
 fn go_on(sh: &Shared, inc: &Incoming, set_progress: &dyn Fn(Option<Progress>, u32)) {
     eprintln!("files: transfer {:#x} goes on", inc.id);
-    set_progress(Some(Progress { incoming: true, files: inc.file_count(), done: inc.received(), total: inc.total() }), inc.id);
+    set_progress(Some(Progress::new(true, inc.file_count(), inc.received(), inc.total())), inc.id);
     (sh.notify)(Notice::GoesOn { incoming: true, files: inc.file_count(), bytes: inc.total() });
 }
 
@@ -2961,6 +2951,15 @@ fn after_step(
     let inc = &cur.as_ref().unwrap().1;
     match r {
         Ok(saved) => {
+            // Use the write time, even if sending the acknowledgement blocks.
+            if peer.is_some() {
+                let mut st = sh.st.lock().unwrap();
+                if st.gen == gen && st.inc_id == id {
+                    if let Some(p) = &mut st.inc {
+                        p.confirm(inc.received(), Instant::now());
+                    }
+                }
+            }
             send(FileMsg::Ack { id, bytes: inc.received() });
             if saved.is_some() {
                 eprintln!("files: saved a file");
@@ -2975,8 +2974,6 @@ fn after_step(
                 set_progress(None, 0);
                 let (dir, items) = inc.shown();
                 (sh.notify)(Notice::Received { files: inc.file_count(), bytes: inc.total(), dir, items });
-            } else if peer.is_some() {
-                set_progress(Some(Progress { incoming: true, files: inc.file_count(), done: inc.received(), total: inc.total() }), id);
             }
         }
         Err((s, why)) => {
@@ -4120,6 +4117,7 @@ pub(crate) mod tests {
             a.send_paths(paths);
             let full = 3000 + if all { 0 } else { FILE_SEND_WINDOW - FILE_CHUNK_MAX as u64 };
             eventually("what the window allows is sent", || sent.load(Ordering::SeqCst) >= full);
+            assert_eq!(a.progress()[0].done, 0, "unacknowledged chunks don't advance viewer progress");
             let whole = Transferred { files: 2, bytes: 3000, names: vec!["Set".into()], partial: false };
             let audit = |what| Notice::Audit { session: Some("ses_1".into()), sent: true, what, dir: None };
             if all {

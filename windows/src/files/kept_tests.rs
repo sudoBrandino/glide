@@ -240,6 +240,28 @@ fn a_transfer_goes_on_where_it_was() {
 }
 
 #[test]
+fn resumed_progress_uses_what_the_receiver_has() {
+    let r = Rig::new("resume-progress");
+    let s = r.connect(Break::After(0)); // the first chunk was sent but never reached the receiver
+    r.send(&s, true);
+    r.lose(s);
+    assert!(r.viewer.progress().is_empty());
+
+    let (tx, rx) = mpsc::channel();
+    r.viewer.connected_to(Arc::new(move |m, _| tx.send(m.clone()).map_err(|_| io::ErrorKind::BrokenPipe.into())), None, Some(HOST));
+    r.viewer.on_message(FileMsg::Caps { flags: CAPS, max_total_bytes: 8 << 30, max_files: 10_000 });
+    let next = || rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let FileMsg::Resume { id, .. } = next() else { panic!("expected resume") };
+    assert!(r.viewer.progress().is_empty(), "still waiting for the confirmed position");
+    r.viewer.on_message(FileMsg::ResumeAt { id, status: status::OK, detail: String::new(), index: 0, offset: 0 });
+    assert!(matches!(next(), FileMsg::Chunk { offset: 0, .. }));
+    assert_eq!(r.viewer.progress()[0].done, 0);
+    r.viewer.on_message(FileMsg::Ack { id, bytes: 100 });
+    assert_eq!(r.viewer.progress()[0].done, 100);
+    assert!(!progress_line(&r.viewer.progress(), "the Mac").unwrap().contains("/s"));
+}
+
+#[test]
 fn it_can_be_lost_again_and_again() {
     for to_host in [true, false] {
         let r = Rig::new(&format!("again-{to_host}"));

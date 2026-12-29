@@ -351,6 +351,9 @@ impl List {
 struct Fetch {
     out: Outgoing,
     acked: u64,
+    /// Already present before this fetch. Acknowledgements count only new bytes.
+    offset: u64,
+    progress: Progress,
     /// Every file was sent; only the other side's last word is left.
     all_sent: bool,
 }
@@ -493,10 +496,9 @@ impl Worker {
 
     /// For `Copied::progress`.
     fn show(&self) {
-        let now = self.fetches.iter().map(|f| Progress { incoming: false, files: f.out.wanted(), done: f.acked, total: f.out.total });
         let mut p = self.progress.lock().unwrap();
         p.clear();
-        p.extend(now);
+        p.extend(self.fetches.iter().map(|f| f.progress));
     }
 
     fn say(&self, m: &FileMsg) {
@@ -541,6 +543,7 @@ impl Worker {
                 for (id, bytes) in std::mem::take(&mut *self.inbox.acks.lock().unwrap()) {
                     if let Some(f) = self.fetches.iter_mut().find(|f| f.out.id == id) {
                         f.acked = f.acked.max(bytes.min(f.out.sent));
+                        f.progress.confirm(f.offset + f.acked, Instant::now());
                     }
                 }
             }
@@ -704,11 +707,13 @@ impl Worker {
                 (self.notify)(Event::Started { files, bytes });
             }
         }
-        self.fetches.push(Fetch { out, acked: 0, all_sent: false });
+        let progress = Progress::new(false, out.wanted(), offset, offset + out.total);
+        self.fetches.push(Fetch { out, acked: 0, offset, progress, all_sent: false });
     }
 
     /// Sends one message of every fetch that may.
     fn pump(&mut self) {
+        let before = self.fetches.len();
         for mut f in std::mem::take(&mut self.fetches) {
             if f.ready() {
                 // A file on its way may finish. The next one isn't started on a locked computer. What another
@@ -757,6 +762,10 @@ impl Worker {
                 }
             }
             self.fetches.push(f);
+        }
+        // A local failure ends a fetch without another job to refresh its progress.
+        if self.fetches.len() != before {
+            self.show();
         }
     }
 
@@ -1312,6 +1321,9 @@ mod tests {
         let at = FILE_CHUNK_MAX as u64 + 7;
         r.fetch(ID + 1, clip, 0, at);
         assert_eq!(r.file(ID + 1, at, data.len()), (data[at as usize..].to_vec(), sha(&data)), "the hash is of the whole file");
+        crate::files::tests::eventually("progress includes the resumed prefix and the acknowledged suffix", || {
+            r.c.progress().first().is_some_and(|p| p.done == data.len() as u64 && p.total == p.done + 5)
+        });
         r.file_after(ID + 1, b"small");
         r.c.on_message(FileMsg::Done { id: ID + 1, files: 2 });
         // Everything but the hash had arrived.
@@ -1368,6 +1380,7 @@ mod tests {
             let id = ID + first as u32;
             r.fetch(id, clip, first as u32, 4);
             assert_eq!(r.next(), FileMsg::Cancel { id, reason: status::SOURCE_CHANGED, detail: name.into() });
+            crate::files::tests::eventually("the failed paste leaves the progress note", || r.c.progress().is_empty());
         }
         // Only which file it is gave the first one away: from its start it is sent.
         r.fetch(ID + 3, clip, 0, 0);
