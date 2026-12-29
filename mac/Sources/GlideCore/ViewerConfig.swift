@@ -350,7 +350,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
     /// Keeps where the computer pinned for `t` can be found (`FindAgain`). Only for `key`. `dns`: what the
     /// network calls it; nil: not known (yet), what was known stays.
     public mutating func rememberPlace(_ t: ViewerTarget, key: Data, hostName: String, dns: String?, peer: String?) {
-        guard var p = pinnedHosts[t.pinKey], p.keyData == key, FindAgain.applies(t.host) else { return }
+        guard var p = pinnedHosts[t.pinKey], p.keyData == key, FindAgain.applies(t.host) || FindAgain.isLocalName(t.host) else { return }
         let known = dns ?? p.networkNames?.first { !$0.hasSuffix(".local") }
         let names = FindAgain.names(hostName: hostName, dns: known)
         if !names.isEmpty { p.networkNames = names }

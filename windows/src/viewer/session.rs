@@ -1550,7 +1550,16 @@ fn dial(
                 handshake(s)
             });
             match saved {
-                Err(e) if worth_looking(&e) && !turn.is_over() => try_names(target, &place.names, &place.others, auth.pinned, timeout.min(NAME_TIMEOUT), &mut handshake).unwrap_or(Err(e)),
+                Err(e) if worth_looking(&e) && !turn.is_over() => {
+                    let fallbacks;
+                    let (names, others): (&[String], &[String]) = if crate::find_again::is_local_name(target) {
+                        fallbacks = crate::find_again::local_fallbacks(target, &place.names, place.found_at.as_deref(), &place.wake_ips, &place.others);
+                        (&[], &fallbacks)
+                    } else {
+                        (&place.names, &place.others)
+                    };
+                    try_names(target, names, others, auth.pinned, timeout.min(NAME_TIMEOUT), &mut handshake).unwrap_or(Err(e))
+                }
                 other => other,
             }
         }
@@ -1563,7 +1572,7 @@ fn dial(
     elsewhere.dial(s.platform.store(), s.platform.elsewhere_allowed(), shared.pin_fallback.as_deref(), auth, hello, given_up, home)
 }
 
-/// What the pin of the computer dialed says about where it may be (config `network_names`, `found_at`).
+/// What the pin of the computer dialed says about where it may be (config `network_names`, `found_at`, `wake`).
 #[derive(Default)]
 struct Place {
     names: Vec<String>,
@@ -1571,6 +1580,8 @@ struct Place {
     port: Option<u16>,
     /// The other addresses it is paired under.
     others: Vec<String>,
+    /// Usable LAN card IPv4 addresses reported by the host (`PowerCaps`).
+    wake_ips: Vec<std::net::IpAddr>,
 }
 
 impl Place {
@@ -1578,7 +1589,18 @@ impl Place {
         let st = s.platform.store().lock().unwrap();
         let pin = st.config.pinned_hosts.get(&s.shared.pin_target);
         let others = st.config.other_addresses(&s.shared.pin_target, s.shared.pin_fallback.as_deref());
-        pin.map(|p| Place { names: p.network_names.clone(), found_at: p.found_at.clone(), port: p.port, others }).unwrap_or_default()
+        let wake_ips = st
+            .config
+            .wake
+            .get(&s.shared.pin_target)
+            .or_else(|| s.shared.pin_fallback.as_deref().and_then(|f| st.config.wake.get(f)))
+            .into_iter()
+            .flatten()
+            .filter_map(crate::power::Card::from_json)
+            .filter(crate::power::Card::usable)
+            .map(|c| std::net::IpAddr::V4(c.ip))
+            .collect();
+        pin.map(|p| Place { names: p.network_names.clone(), found_at: p.found_at.clone(), port: p.port, others, wake_ips }).unwrap_or_default()
     }
 
     /// Where `conn` leads, if that says something about the saved address: not over a direct way, nor at another
@@ -1612,7 +1634,7 @@ struct PlaceLookup {
 impl PlaceLookup {
     fn start(s: &Session, conn: &Connection) -> Option<PlaceLookup> {
         let target = &s.shared.pin_target;
-        if !crate::find_again::applies(target) {
+        if !crate::find_again::applies(target) && !crate::find_again::is_local_name(target) {
             return None;
         }
         let before = Place::of(s);
