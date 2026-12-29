@@ -2110,9 +2110,8 @@ all this; which pastes really go on, its answers say.
 8. **Programs aren't left hanging.** A read waits for at most **60 seconds** without a connection, then it fails. It
    fails at once if the new connection's `FileCaps` lacks the bit, or the list isn't given back.
 
-**Status:** pastes on a Mac go on, whichever computer controls the other and whether the files were copied on a Mac, a
-Windows or a Linux computer: all three keep the lists of what was copied on them. Windows and Linux don't go on yet as the
-side that pastes: a viewer there doesn't ask about the host's files, and a host answers 11 for the viewer's.
+**Status:** pastes on a Mac, a Windows and a Linux computer go on, whichever of the three the files were copied on and
+whichever computer controls the other. In 1.0.0 only pastes on a Mac do, of files copied on a Windows or Linux computer.
 
 ## 7. Security keys (v1.8)
 

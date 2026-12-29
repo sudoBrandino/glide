@@ -651,3 +651,74 @@ fn lists_of_copied_files_are_kept_for_a_few_and_not_for_long() {
     eventually("nothing is kept for it", || left(&k) == 0);
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// What pastes the files of another computer here, from one session with it to the next.
+#[test]
+fn the_next_session_has_what_pastes() {
+    let who = |n| Who { key: [n; 32], user: None };
+    let ended = Arc::new(AtomicU64::new(0));
+    let over = || ended.load(Ordering::SeqCst);
+    let have = |k: &Kept, n: u8| {
+        let e = ended.clone();
+        let end = move || {
+            e.fetch_add(1, Ordering::SeqCst);
+        };
+        k.have_pasting(who(n), Arc::new(n), Box::new(end))
+    };
+    let take = |k: &Kept, n: u8| k.take_pasting::<u8>(&who(n));
+    let long = Duration::from_secs(60);
+
+    let k = Kept::for_at_most(long);
+    let a = have(&k, 1);
+    assert!(take(&k, 2).is_none() && k.take_pasting::<u8>(&Who { user: Some("u".into()), ..who(1) }).is_none());
+    // Back before the one before has ended, which has nothing to end any more.
+    let (what, b) = take(&k, 1).unwrap();
+    assert_eq!(*what, 1);
+    assert!(!k.leave_pasting(a, false, k.forgotten()) && over() == 0);
+    assert!(k.leave_pasting(b, true, k.forgotten()) && over() == 0);
+    let (_, c) = take(&k, 1).unwrap();
+    assert!(k.leave_pasting(c, false, k.forgotten()) && over() == 1);
+    assert!(take(&k, 1).is_none());
+    // Somebody forgets while a session runs: the next session doesn't take it, and it ends when the session does.
+    let d = have(&k, 1);
+    k.forget(None);
+    assert_eq!(over(), 1, "a session has it");
+    assert!(take(&k, 1).is_none());
+    assert!(k.leave_pasting(d, true, k.forgotten()) && over() == 2);
+    // And while nobody is connected.
+    let e = have(&k, 1);
+    k.leave_pasting(e, true, k.forgotten());
+    k.forget(Some(&who(2)));
+    assert_eq!(over(), 2);
+    k.forget(Some(&who(1)));
+    assert_eq!(over(), 3);
+    // The next session may not have it.
+    let f = have(&k, 1);
+    k.forget_pasting(&who(1), true);
+    assert_eq!(over(), 3, "a session has it");
+    k.forget_pasting(&who(1), false);
+    assert!(over() == 4 && !k.leave_pasting(f, true, k.forgotten()));
+    // For a few.
+    for n in 0..5 {
+        k.leave_pasting(have(&k, n), true, k.forgotten());
+    }
+    assert!(over() == 5 && take(&k, 0).is_none() && take(&k, 1).is_some(), "the oldest goes");
+
+    // Not for long.
+    let k = Kept::for_at_most(Duration::from_millis(50));
+    k.leave_pasting(have(&k, 1), true, k.forgotten());
+    let g = have(&k, 2);
+    eventually("its time runs out", || over() == 6);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(k.leave_pasting(g, false, k.forgotten()) && over() == 7, "not while a session has it");
+    // The pairing is gone while nobody is connected.
+    let k = Kept::for_at_most(long);
+    let paired = Arc::new(AtomicBool::new(true));
+    let p = paired.clone();
+    k.only_for(move |_| p.load(Ordering::SeqCst));
+    k.leave_pasting(have(&k, 1), true, k.forgotten());
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(over(), 7);
+    paired.store(false, Ordering::SeqCst);
+    eventually("nothing is kept for it", || over() == 8);
+}

@@ -1,9 +1,10 @@
 //! Transfers that a lost connection cut short, until the other computer is back (docs/PROTOCOL.md §6.9).
 //! In memory only: at most one in each direction for each other side, for at most `KEEP_FOR`. And the lists of
-//! copied files that a program there may still be pasting, for at most `PASTES_FOR`.
+//! copied files that a program there may still be pasting, for at most `PASTES_FOR`, and what pastes theirs here.
 
 use super::{Incoming, Notice, Outgoing, Shared};
 use crate::copied::Rest;
+use std::any::Any;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -64,6 +65,27 @@ pub(super) struct KeptPastes {
     until: Instant,
 }
 
+/// Ends what a session left. Called without a lock.
+type EndFn = Box<dyn Fn() + Send + Sync>;
+
+/// What lets programs of this computer paste files of `who`'s. One session after the other has it.
+pub(super) struct KeptPasting {
+    who: Who,
+    /// The number that the session got which has it. None: it waits for the next one, until then.
+    by: Option<u64>,
+    until: Instant,
+    /// Forgotten while a session had it: nothing of it may go on after that session.
+    last: bool,
+    what: Arc<dyn Any + Send + Sync>,
+    end: EndFn,
+}
+
+impl KeptPasting {
+    fn waits(&self) -> bool {
+        self.by.is_none()
+    }
+}
+
 /// Most finished transfers remembered.
 const FINISHED_MAX: usize = 16;
 
@@ -76,6 +98,10 @@ pub(super) struct Store {
     inc: Vec<KeptIn>,
     finished: Vec<Finished>,
     pub(super) pastes: Vec<KeptPastes>,
+    /// The one that waits longest first.
+    pub(super) pastings: Vec<KeptPasting>,
+    /// The last number given to a session that has one of them.
+    last_by: u64,
     /// How often something was forgotten on purpose.
     forgotten: u64,
     /// The last number given to a transfer that the host sends.
@@ -202,6 +228,59 @@ impl Kept {
         i.map(|i| s.pastes.remove(i).rest).unwrap_or_default()
     }
 
+    /// A new session with `who` has `what`, which `end` ends. Returns its number, for `leave_pasting`.
+    pub(crate) fn have_pasting(&self, who: Who, what: Arc<dyn Any + Send + Sync>, end: EndFn) -> u64 {
+        let mut s = self.inner.0.lock().unwrap();
+        s.last_by += 1;
+        let by = s.last_by;
+        s.pastings.push(KeptPasting { who, by: Some(by), until: Instant::now(), last: false, what, end });
+        by
+    }
+
+    /// The next session with `who` has it, also if the one before hasn't left it yet.
+    pub(crate) fn take_pasting<T: Any + Send + Sync>(&self, who: &Who) -> Option<(Arc<T>, u64)> {
+        let mut s = self.inner.0.lock().unwrap();
+        s.last_by += 1;
+        let by = s.last_by;
+        let p = s.pastings.iter_mut().find(|p| p.who == *who && !p.last)?;
+        let what = p.what.clone().downcast::<T>().ok()?;
+        p.by = Some(by);
+        Some((what, by))
+    }
+
+    /// Session `by` is over. `keep`: it waits for the next one, unless something was forgotten `since` (as in
+    /// `put_pastes`) or while this session ran. Else it ends now. False: another session has it, or it ended already.
+    pub(crate) fn leave_pasting(&self, by: u64, keep: bool, since: u64) -> bool {
+        let mut s = self.inner.0.lock().unwrap();
+        let Some(i) = s.pastings.iter().position(|p| p.by == Some(by)) else { return false };
+        let mut p = s.pastings.remove(i);
+        let over = if keep && !p.last && s.forgotten == since {
+            (p.by, p.until) = (None, Instant::now() + self.pastes_for());
+            s.pastings.push(p);
+            let many = s.pastings.iter().filter(|p| p.waits()).count() > PASTES_MAX;
+            let oldest = s.pastings.iter().position(KeptPasting::waits).filter(|_| many);
+            let over = oldest.map(|i| s.pastings.remove(i));
+            self.watch(s);
+            over
+        } else {
+            drop(s);
+            Some(p)
+        };
+        if let Some(p) = over {
+            (p.end)();
+        }
+        true
+    }
+
+    /// The next session with `who` can't have it: it ends. `beside`: that session replaces none, so what another one
+    /// has stays.
+    pub(crate) fn forget_pasting(&self, who: &Who, beside: bool) {
+        let mut s = self.inner.0.lock().unwrap();
+        let over: Vec<_> = s.pastings.extract_if(.., |p| p.who == *who && (p.waits() || !beside)).collect();
+        drop(s);
+        over.iter().for_each(|p| (p.end)());
+    }
+
     /// How long a list lost now is kept.
     pub(crate) fn pastes_for(&self) -> Duration {
         PASTES_FOR.min(self.keep_for)
@@ -246,9 +325,12 @@ fn forget(inner: &(Mutex<Store>, Condvar), who: Option<&Who>) -> Vec<u32> {
     let out: Vec<_> = s.out.extract_if(.., |o| of(&o.who)).collect();
     let inc: Vec<_> = s.inc.extract_if(.., |o| of(&o.who)).collect();
     s.pastes.retain(|p| !of(&p.who));
+    s.pastings.iter_mut().filter(|p| of(&p.who)).for_each(|p| p.last = true);
+    let pastings: Vec<_> = s.pastings.extract_if(.., |p| p.waits() && of(&p.who)).collect();
     s.forgotten += 1;
     inner.1.notify_all();
     drop(s); // deleting can take a moment
+    pastings.iter().for_each(|p| (p.end)());
     out.iter().map(|o| o.og.id).chain(inc.iter().map(|i| i.inc.id)).collect()
 }
 
@@ -260,14 +342,17 @@ fn run_out(inner: &(Mutex<Store>, Condvar)) {
         let out: Vec<_> = s.out.extract_if(.., |o| o.until <= now).collect();
         let inc: Vec<_> = s.inc.extract_if(.., |o| o.until <= now).collect();
         s.pastes.retain(|p| p.until > now);
-        if !out.is_empty() || !inc.is_empty() {
+        let pastings: Vec<_> = s.pastings.extract_if(.., |p| p.waits() && p.until <= now).collect();
+        if !out.is_empty() || !inc.is_empty() || !pastings.is_empty() {
             drop(s);
+            pastings.iter().for_each(|p| (p.end)());
             out.into_iter().for_each(over_out);
             inc.into_iter().for_each(over_in);
             s = inner.0.lock().unwrap();
             continue;
         }
-        let Some(next) = s.out.iter().map(|o| o.until).chain(s.inc.iter().map(|i| i.until)).chain(s.pastes.iter().map(|p| p.until)).min() else {
+        let pastings = s.pastings.iter().filter(|p| p.waits()).map(|p| p.until);
+        let Some(next) = s.out.iter().map(|o| o.until).chain(s.inc.iter().map(|i| i.until)).chain(s.pastes.iter().map(|p| p.until)).chain(pastings).min() else {
             s.waiting = false;
             return;
         };
@@ -275,7 +360,8 @@ fn run_out(inner: &(Mutex<Store>, Condvar)) {
             s = inner.1.wait_timeout(s, next - now).unwrap().0;
             continue;
         };
-        let whose: Vec<Who> = s.out.iter().map(|o| o.who.clone()).chain(s.inc.iter().map(|i| i.who.clone())).chain(s.pastes.iter().map(|p| p.who.clone())).collect();
+        let pastings = s.pastings.iter().filter(|p| p.waits()).map(|p| p.who.clone());
+        let whose: Vec<Who> = s.out.iter().map(|o| o.who.clone()).chain(s.inc.iter().map(|i| i.who.clone())).chain(s.pastes.iter().map(|p| p.who.clone())).chain(pastings).collect();
         drop(s); // the answer can take a moment
         for w in whose.iter().filter(|w| !allowed(w)) {
             for id in forget(inner, Some(w)) {

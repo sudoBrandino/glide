@@ -85,6 +85,7 @@ impl Files {
         let who = Who { key: host_key, user: None };
         self.copied.connected(send.clone(), None, true, who.clone());
         self.paste.connected(send.clone(), None);
+        self.paste.identify(who.clone());
         self.service.connected_to(send, None, Some(who));
     }
 
@@ -102,16 +103,17 @@ impl Files {
         self.service.on_message(m);
     }
 
-    /// The connection is gone. Transfers go on when it is back, if the host can (§6.9).
+    /// The connection is gone. Transfers and pastes go on when it is back, if the host can (§6.9).
     pub fn lost(&self) {
         self.copied.lost();
-        self.paste.disconnected();
+        self.paste.lost();
         self.service.lost();
     }
 
-    /// The user disconnected or quits: transfers end, also those that wait for the connection.
+    /// The user disconnected or quits: transfers and pastes end, also those that wait for the connection.
     pub fn left(&self) {
         self.copied.disconnected();
+        self.paste.disconnected();
         self.service.disconnected();
     }
 

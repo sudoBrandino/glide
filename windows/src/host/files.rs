@@ -101,6 +101,8 @@ pub trait FileDesk: Send + Sync {
     fn promise(&self, _paste: Paste) -> Option<Result<Box<dyn Promise>, String>> {
         None
     }
+    /// A promise that an earlier session's desk made goes on in this session (§6.9).
+    fn take_over(&self) {}
     /// The folders that a viewer may look through (§15). None: this platform has no file window yet.
     fn places(&self) -> Option<Places> {
         None
@@ -127,17 +129,31 @@ pub struct SessionInfo {
     pub files_only: bool,
 }
 
-/// Files copied on the viewer's computer, for programs here.
+/// Adds to a session's audit record. True: this computer sent them.
+type Record = Arc<dyn Fn(bool, &Transferred) + Send + Sync>;
+
+/// Files copied on the viewer's computer, for programs here. After a lost connection the next session with that
+/// viewer has it, so that what they are pasting goes on (§6.9).
 struct Pasting {
     paste: Paste,
     promise: Arc<OnceLock<Box<dyn Promise>>>,
+    /// The session that has it, and its record. None: it waits for the next one.
+    session: Arc<Mutex<Option<(u64, Record)>>>,
+}
+
+/// A session's part of it.
+struct HasPasting {
+    shared: Arc<Pasting>,
+    /// For `Paste::ended` and `Kept::leave_pasting`.
+    gen: u64,
+    by: u64,
 }
 
 pub struct SessionFiles {
     service: Service,
     /// None = the viewer doesn't announce its copied files, this desktop can't promise them, or the
     /// session doesn't allow it.
-    pasting: Option<Pasting>,
+    pasting: Option<HasPasting>,
     /// None = the viewer can't paste them, or the session doesn't allow it.
     copied: Option<Copied>,
     /// None = the session doesn't allow it, or it is turned off here.
@@ -193,6 +209,7 @@ impl SessionFiles {
         if s.caps & CAP_FILES == 0 || !o.enabled || flags == 0 {
             // Nor does anything go on that was allowed before.
             kept.forget(Some(&s.who));
+            kept.forget_pasting(&s.who, s.files_only);
             return None;
         }
         let tx = tx.clone();
@@ -236,9 +253,14 @@ impl SessionFiles {
         });
         let copied = copied.and_then(|c| c.map_err(|e| log(&format!("session {id}: files: no thread for copied files: {e}"))).ok());
 
-        let announced = s.caps & CAP_VIEWER_FILE_CLIP != 0 && syncs && clip.enabled;
+        let announced = s.caps & CAP_VIEWER_FILE_CLIP != 0 && syncs && clip.enabled && !s.files_only;
         let allowed = receive && perms.is_none_or(|p| p.control && p.clipboard.to_host());
-        let pasting = (announced && allowed).then(|| Pasting::start(id, desk.as_ref(), o.limits, send.clone(), record.clone())).flatten();
+        let pasting = if announced && allowed {
+            HasPasting::start(id, desk.as_ref(), o.limits, send.clone(), record.clone(), &kept, &who)
+        } else {
+            kept.forget_pasting(&who, s.files_only);
+            None
+        };
 
         let cfg = ServiceConfig { download_dir: desk.download_dir(o.download_dir.as_deref()), limits: o.limits, receive, mark: desk.mark(), host_role: true };
         let d = desk.clone();
@@ -295,7 +317,7 @@ impl SessionFiles {
             FileWindow::start(visitor, !s.files_only, p, ways, service.clone(), locked, person, tell)
         });
         let flags = if window.is_some() { flags } else { flags & !FILE_CAPS_FOLDERS };
-        let flags = flags | FILE_CAPS_RESUME | if copied.is_some() { FILE_CAPS_CLIP | FILE_CAPS_PASTE_RESUME } else { 0 } | if pasting.is_some() { FILE_CAPS_PASTE } else { 0 };
+        let flags = flags | FILE_CAPS_RESUME | if copied.is_some() { FILE_CAPS_CLIP | FILE_CAPS_PASTE_RESUME } else { 0 } | if pasting.is_some() { FILE_CAPS_PASTE | FILE_CAPS_PASTE_RESUME } else { 0 };
         Some(Arc::new(SessionFiles { service, pasting, copied, window, desk, send, flags: Mutex::new(Some(flags)), limits: o.limits, to_viewer, sync_concealed: clip.sync_concealed, kept, who, pulling: AtomicBool::new(false), id }))
     }
 
@@ -313,7 +335,7 @@ impl SessionFiles {
             c.forget();
         }
         if let Some(p) = &self.pasting {
-            p.paste.set_caps(flags);
+            p.shared.paste.set_caps(flags);
         }
         let _ = (self.send)(&FileMsg::Caps { flags, max_total_bytes: self.limits.max_total_bytes, max_files: self.limits.max_files }, false);
     }
@@ -325,7 +347,7 @@ impl SessionFiles {
             c.switch(on);
         }
         if let Some(p) = &self.pasting {
-            p.paste.switch(on);
+            p.shared.paste.switch(on);
         }
     }
 
@@ -337,9 +359,9 @@ impl SessionFiles {
             FileMsg::Caps { .. } | FileMsg::PullResult { .. } => {}
             m => match (&self.copied, &self.pasting) {
                 (Some(c), _) if c.wants(&m) => c.on_message(m),
-                (_, Some(p)) if p.paste.wants(&m) => p.paste.on_message(m),
-                // About pastes (§6.9): what was copied here can't be pasted in this session, and what was copied
-                // there doesn't go on here yet. A list that isn't kept gets the same answer.
+                (_, Some(p)) if p.shared.paste.wants(&m) => p.shared.paste.on_message(m),
+                // About pastes (§6.9): files that can't be pasted in this session, in that direction. A list that
+                // isn't kept gets the same answer.
                 _ if matches!(m, FileMsg::Resume { id, .. } if End::Viewer.is_fetch(id) || End::Host.is_fetch(id)) => {
                     let FileMsg::Resume { id, .. } = m else { return };
                     let _ = (self.send)(&FileMsg::ResumeAt { id, status: status::NOTHING, detail: String::new(), index: 0, offset: 0 }, false);
@@ -375,9 +397,9 @@ impl SessionFiles {
     pub fn cancel(&self) {
         self.service.cancel_all();
         if let Some(p) = &self.pasting {
-            p.paste.cancel_all();
+            p.shared.paste.cancel_all();
             // Nor is anything promised to the programs here any more.
-            p.paste.on_message(FileMsg::Clip { clip: 0, items: 0 });
+            p.shared.paste.on_message(FileMsg::Clip { clip: 0, items: 0 });
         }
     }
 
@@ -453,11 +475,8 @@ impl SessionFiles {
             self.service.disconnected();
         }
         if let Some(p) = &self.pasting {
-            // First, so that no program is left waiting for the viewer.
-            p.paste.disconnected();
-            if let Some(promise) = p.promise.get() {
-                promise.stop();
-            }
+            // First, so that no program waits for a viewer that doesn't come back.
+            p.stop(&self.kept, self.id, lost);
         }
         match &self.copied {
             Some(c) if lost => {
@@ -474,35 +493,92 @@ impl SessionFiles {
     }
 }
 
+impl HasPasting {
+    /// What the session before left, or a new one. None: nothing can be pasted.
+    fn start(id: u64, desk: &dyn FileDesk, limits: Limits, send: SendFn, record: Record, kept: &Kept, who: &Who) -> Option<HasPasting> {
+        let (shared, by) = match kept.take_pasting::<Pasting>(who) {
+            Some(left) => {
+                desk.take_over();
+                left
+            }
+            None => {
+                let new = Arc::new(Pasting::new(id, desk, limits)?);
+                let p = new.clone();
+                let by = kept.have_pasting(who.clone(), new.clone(), Box::new(move || p.end()));
+                (new, by)
+            }
+        };
+        let paste = &shared.paste;
+        // The session before may not have noticed yet that its connection is gone. What was pasted in it is its own.
+        paste.lost();
+        *shared.session.lock().unwrap() = Some((id, record));
+        paste.set_limits(limits);
+        let gen = paste.connected(send, None);
+        paste.identify(who.clone());
+        Some(HasPasting { shared, gen, by })
+    }
+
+    fn stop(&self, kept: &Kept, id: u64, lost: bool) {
+        let since = kept.forgotten();
+        let paste = &self.shared.paste;
+        if !paste.ended(self.gen, lost) && !lost {
+            // The next session has it already, but this one ended on purpose, and what waited was its.
+            paste.cancel_all();
+        }
+        kept.leave_pasting(self.by, lost && paste.waits(), since);
+        let mut session = self.shared.session.lock().unwrap();
+        if session.as_ref().is_some_and(|s| s.0 == id) {
+            *session = None;
+        }
+    }
+}
+
 impl Pasting {
-    fn start(id: u64, desk: &dyn FileDesk, limits: Limits, send: SendFn, record: Arc<dyn Fn(bool, &Transferred) + Send + Sync>) -> Option<Pasting> {
+    fn new(id: u64, desk: &dyn FileDesk, limits: Limits) -> Option<Pasting> {
         let promise = Arc::<OnceLock<Box<dyn Promise>>>::default();
-        let p = promise.clone();
-        let paste = Paste::new(End::Host, limits, true, move |e| match e {
-            paste::Event::Changed => {
-                if let Some(p) = p.get() {
-                    p.changed();
+        let session = Arc::<Mutex<Option<(u64, Record)>>>::default();
+        let (p, s) = (promise.clone(), session.clone());
+        let paste = Paste::new(End::Host, limits, true, move |e| {
+            let session = s.lock().unwrap().clone();
+            let say = |line: std::fmt::Arguments| match &session {
+                Some((id, _)) => log(&format!("session {id}: files: {line}")),
+                None => log(&format!("files: {line}")),
+            };
+            match e {
+                paste::Event::Changed => {
+                    if let Some(p) = p.get() {
+                        p.changed();
+                    }
                 }
+                paste::Event::Pasted { files, bytes, names, .. } => {
+                    say(format_args!("pasted {} ({}) copied on the viewer", count_files(files), human_bytes(bytes)));
+                    if let Some((_, record)) = &session {
+                        record(false, &Transferred { files, bytes, names, partial: false });
+                    }
+                }
+                // The program that pastes says so itself. The text can name a file, which no log may.
+                paste::Event::Failed(_) => say(format_args!("a paste of files copied on the viewer failed")),
+                paste::Event::Info(_) => say(format_args!("the viewer left out some of the copied files")),
+                paste::Event::Quiet => say(format_args!("still waiting for the viewer to send copied files")),
             }
-            paste::Event::Pasted { files, bytes, names, .. } => {
-                log(&format!("session {id}: files: pasted {} ({}) copied on the viewer", count_files(files), human_bytes(bytes)));
-                record(false, &Transferred { files, bytes, names, partial: false });
-            }
-            // The program that pastes says so itself. The text can name a file, which no log may.
-            paste::Event::Failed(_) => log(&format!("session {id}: files: a paste of files copied on the viewer failed")),
-            paste::Event::Info(_) => log(&format!("session {id}: files: the viewer left out some of the copied files")),
-            paste::Event::Quiet => log(&format!("session {id}: files: still waiting for the viewer to send copied files")),
         });
         match desk.promise(paste.clone())? {
             Ok(started) => {
                 let _ = promise.set(started);
-                paste.connected(send, None);
-                Some(Pasting { paste, promise })
+                Some(Pasting { paste, promise, session })
             }
             Err(e) => {
                 log(&format!("session {id}: files: files copied on the viewer can't be pasted: {e}"));
                 None
             }
+        }
+    }
+
+    /// Nothing goes on, and the promise leaves the clipboard.
+    fn end(&self) {
+        self.paste.disconnected();
+        if let Some(p) = self.promise.get() {
+            p.stop();
         }
     }
 }
@@ -526,6 +602,10 @@ impl Drop for Ending {
 mod tests {
     use super::*;
     use crate::host::trust::HostConfig;
+    use crate::paste::{PasteError, ThreadWaiter};
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::AtomicUsize;
+    use std::thread::JoinHandle;
 
     #[test]
     fn options_from_host_json() {
@@ -541,7 +621,31 @@ mod tests {
         );
     }
 
-    struct Desk(PathBuf, AtomicBool);
+    /// Its folder, whether it is locked, and what it promises, if it can.
+    struct Desk(PathBuf, AtomicBool, Option<Promised>);
+
+    /// Every `Paste` that was promised, and how many of the promises were taken back.
+    #[derive(Clone, Default)]
+    struct Promised(Arc<(Mutex<Vec<Paste>>, AtomicUsize)>);
+
+    impl Promised {
+        fn made(&self) -> usize {
+            self.0 .0.lock().unwrap().len()
+        }
+        fn stopped(&self) -> usize {
+            self.0 .1.load(Ordering::SeqCst)
+        }
+        fn last(&self) -> Paste {
+            self.0 .0.lock().unwrap().last().unwrap().clone()
+        }
+    }
+
+    impl Promise for Promised {
+        fn changed(&self) {}
+        fn stop(&self) {
+            self.0 .1.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 
     impl FileDesk for Desk {
         fn download_dir(&self, _: Option<&str>) -> PathBuf {
@@ -553,11 +657,17 @@ mod tests {
         fn locked(&self) -> bool {
             self.1.load(Ordering::SeqCst)
         }
+        fn promise(&self, paste: Paste) -> Option<Result<Box<dyn Promise>, String>> {
+            let p = self.2.clone()?;
+            p.0 .0.lock().unwrap().push(paste);
+            Some(Ok(Box::new(p)))
+        }
     }
 
     /// A session that a viewer with every ability asks for.
     #[derive(Clone)]
     struct As {
+        id: u64,
         key: u8,
         user: Option<&'static str>,
         perms: Option<Permissions>,
@@ -568,7 +678,7 @@ mod tests {
         enabled: bool,
     }
 
-    const PLAIN: As = As { key: 1, user: None, perms: None, clip: true, begins: true, files_only: false, enabled: true };
+    const PLAIN: As = As { id: 1, key: 1, user: None, perms: None, clip: true, begins: true, files_only: false, enabled: true };
 
     struct Session {
         files: Option<Arc<SessionFiles>>,
@@ -581,7 +691,7 @@ mod tests {
             let (tx, peer) = crate::host::clipboard::tests::Peer::link();
             let caps = CAP_CLIPBOARD | CAP_FILES | CAP_FILE_CLIP | CAP_VIEWER_FILE_CLIP;
             let who = Who { key: [a.key; 32], user: a.user.map(String::from) };
-            let info = SessionInfo { id: 1, viewer: "test".into(), caps, perms: a.perms, audit: None, who, files_only: a.files_only };
+            let info = SessionInfo { id: a.id, viewer: "test".into(), caps, perms: a.perms, audit: None, who, files_only: a.files_only };
             let (o, clip) = (FileOptions { enabled: a.enabled, ..Default::default() }, ClipOptions { enabled: a.clip, ..Default::default() });
             let files = SessionFiles::start(desk.clone(), &o, clip, &tx, info, kept.clone(), Arc::new(crate::host::person::Nobody));
             files.iter().for_each(|f| f.begin(a.begins));
@@ -608,6 +718,47 @@ mod tests {
         fn end(self, lost: bool) {
             self.files.iter().for_each(|f| f.stop(lost));
         }
+
+        /// The viewer copied "hello", and a program here has read two bytes of it. The hash of the list, and what the
+        /// program gets.
+        fn pastes(&mut self, paste: &Paste) -> ([u8; 32], JoinHandle<Result<Vec<u8>, PasteError>>) {
+            self.asks(FileMsg::Clip { clip: 1, items: 1 });
+            let (gen, clip) = paste.current().unwrap();
+            let p = paste.clone();
+            let program = std::thread::spawn(move || {
+                let l = p.listing(gen, clip, &ThreadWaiter::new())?;
+                let mut buf = vec![0; 9];
+                let n = p.reader(&l, 0).unwrap().read(&mut buf, &ThreadWaiter::new())?;
+                buf.truncate(n);
+                Ok(buf)
+            });
+            self.wait(|m| matches!(m, FileMsg::ClipList { clip: 1 }).then_some(()));
+            let files = vec![crate::protocol::FileEntry { path: "a.txt".into(), size: 5, mtime_ms: 1 }];
+            let list = FileMsg::ClipListing { clip: 1, status: 0, detail: String::new(), total_bytes: 5, files };
+            let sha256 = list.fingerprint();
+            self.asks(list);
+            let (id, offset) = self.fetched();
+            assert_eq!(offset, 0);
+            self.asks(FileMsg::Chunk { id, index: 0, offset: 0, data: b"he".to_vec() });
+            // Taken, so that it goes on from there.
+            for _ in 0..1000 {
+                if paste.progress().iter().any(|p| p.done == 2) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            (sha256, program)
+        }
+        fn fetched(&mut self) -> (u32, u64) {
+            self.wait(|m| if let FileMsg::ClipFetch { id, clip: 1, first: 0, offset } = m { Some((*id, *offset)) } else { None })
+        }
+        /// The rest of it, for the fetch that comes.
+        fn gives_the_rest(&mut self) {
+            let (id, offset) = self.fetched();
+            assert_eq!(offset, 2);
+            self.asks(FileMsg::Chunk { id, index: 0, offset, data: b"llo".to_vec() });
+            self.asks(FileMsg::End { id, index: 0, sha256: Sha256::digest(b"hello").into() });
+        }
     }
 
     #[test]
@@ -616,7 +767,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("glide-host-pastes-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), b"hello").unwrap();
-        let desk = Arc::new(Desk(dir.clone(), AtomicBool::new(false)));
+        let desk = Arc::new(Desk(dir.clone(), AtomicBool::new(false), None));
         let all = Permissions { control: true, clipboard: Both, files: Both, ..Default::default() };
         let managed = As { user: Some("u"), perms: Some(all), ..PLAIN };
         let id = 0xC000_0001;
@@ -648,7 +799,7 @@ mod tests {
             if s.files.is_some() {
                 let can = s.wait(|m| if let FileMsg::Caps { flags, .. } = m { Some(flags & FILE_CAPS_PASTE_RESUME != 0) } else { None });
                 assert!(can || !goes_on, "{name}");
-                assert_eq!(s.goes_on(0x4000_0001, list), status::NOTHING, "{name}: files of the viewer don't go on here yet");
+                assert_eq!(s.goes_on(0x4000_0001, list), status::NOTHING, "{name}: this computer can't paste");
                 assert_eq!(s.goes_on(id, list), if goes_on { 0 } else { status::NOTHING }, "{name}");
                 // The answer alone lets nobody read.
                 s.asks(FileMsg::ClipFetch { id: id + 1, clip: 1, first: 0, offset: 2 });
@@ -674,7 +825,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("glide-host-back-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), b"hello").unwrap();
-        let desk = Arc::new(Desk(dir.clone(), AtomicBool::new(false)));
+        let desk = Arc::new(Desk(dir.clone(), AtomicBool::new(false), None));
         let slot = Arc::new(crate::host::stream::SessionSlot::default());
         let long = Duration::from_secs(10);
         let stop = slot.enter(1, long).unwrap();
@@ -704,5 +855,111 @@ mod tests {
         s.end(false);
         old.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The other way (§6.8): a program here pastes files of the viewer's.
+    #[test]
+    fn a_paste_here_goes_on_only_where_it_would_have() {
+        use crate::cloud::Direction::{Both, ToViewer};
+        let all = Permissions { control: true, clipboard: Both, files: Both, ..Default::default() };
+        let managed = As { user: Some("u"), perms: Some(all), ..PLAIN };
+        let id = 0x4000_0001;
+        let cases: [(&str, As, bool, As, bool); 13] = [
+            ("lost", PLAIN, true, PLAIN, true),
+            ("ended here", PLAIN, false, PLAIN, false),
+            ("another computer", PLAIN, true, As { key: 2, ..PLAIN }, false),
+            ("the same user", managed.clone(), true, managed.clone(), true),
+            ("another user", managed.clone(), true, As { user: Some("v"), ..managed.clone() }, false),
+            ("only to watch now", managed.clone(), true, As { perms: Some(Permissions { control: false, ..all }), ..managed.clone() }, false),
+            ("no files to here any more", managed.clone(), true, As { perms: Some(Permissions { files: ToViewer, ..all }), ..managed.clone() }, false),
+            ("no clipboard to here any more", managed.clone(), true, As { perms: Some(Permissions { clipboard: ToViewer, ..all }), ..managed.clone() }, false),
+            ("clipboard sync is off here", PLAIN, true, As { clip: false, begins: false, ..PLAIN }, false),
+            ("clipboard sync doesn't run", PLAIN, true, As { begins: false, ..PLAIN }, false),
+            ("files are off here", PLAIN, true, As { enabled: false, ..PLAIN }, false),
+            ("a connection for files", PLAIN, true, As { files_only: true, begins: false, ..PLAIN }, false),
+            ("a direct connection", managed.clone(), true, As { user: None, ..managed.clone() }, false),
+        ];
+        for (name, first, lost, next, goes_on) in cases {
+            let (kept, promised) = (Kept::default(), Promised::default());
+            let desk = Arc::new(Desk(std::env::temp_dir().join("glide-host-pastes-here"), AtomicBool::new(false), Some(promised.clone())));
+            let mut s = Session::start(&desk, &kept, first.clone());
+            assert!(s.wait(|m| if let FileMsg::Caps { flags, .. } = m { Some(flags & FILE_CAPS_PASTE_RESUME != 0) } else { None }), "{name}");
+            let (list, program) = s.pastes(&promised.last());
+            s.end(lost);
+            assert_eq!(promised.stopped(), usize::from(!lost), "{name}");
+            // Whose it isn't neither gets it nor ends it.
+            let others = next.key != first.key || next.user != first.user;
+
+            let mut s = Session::start(&desk, &kept, next);
+            if s.files.is_some() {
+                assert_eq!(s.goes_on(id, list), if goes_on { status::OK } else { status::NOTHING }, "{name}");
+            }
+            let program = if goes_on {
+                s.gives_the_rest();
+                assert_eq!(program.join().unwrap().unwrap(), b"hello", "{name}");
+                assert_eq!((promised.made(), promised.stopped()), (1, 0), "{name}: the same promise");
+                None
+            } else if others {
+                assert!(!program.is_finished(), "{name}");
+                Some(program)
+            } else {
+                assert_eq!(program.join().unwrap(), Err(PasteError::Lost), "{name}");
+                None
+            };
+            s.end(true);
+            let mut s = Session::start(&desk, &kept, first);
+            assert_eq!(s.goes_on(id, list) == status::OK, goes_on || others, "{name}: later");
+            if let Some(program) = program {
+                s.gives_the_rest();
+                assert_eq!(program.join().unwrap().unwrap(), b"hello", "{name}: later");
+            }
+            s.end(false);
+            assert_eq!(promised.made(), promised.stopped(), "{name}: no promise is left");
+        }
+    }
+
+    /// The next session has it, though the one before hasn't ended.
+    #[test]
+    fn a_session_that_was_replaced_ends_no_paste_of_the_next() {
+        for lost in [true, false] {
+            let (kept, promised) = (Kept::default(), Promised::default());
+            let desk = Arc::new(Desk(std::env::temp_dir().join("glide-host-pastes-here"), AtomicBool::new(false), Some(promised.clone())));
+            let mut old = Session::start(&desk, &kept, PLAIN);
+            let (list, program) = old.pastes(&promised.last());
+            let mut new = Session::start(&desk, &kept, As { id: 2, ..PLAIN });
+            assert_eq!(new.goes_on(0x4000_0001, list), status::OK);
+            new.fetched();
+            old.end(lost);
+            assert_eq!((promised.made(), promised.stopped()), (1, 0));
+            if lost {
+                new.gives_the_rest();
+                assert_eq!(program.join().unwrap().unwrap(), b"hello");
+            } else {
+                assert_eq!(program.join().unwrap(), Err(PasteError::Cancelled), "it was ended on purpose");
+            }
+            let hears = new.files.as_ref().unwrap().pasting.as_ref().unwrap().shared.session.lock().unwrap().as_ref().map(|s| s.0);
+            assert_eq!(hears, Some(2));
+            new.end(false);
+            assert_eq!(promised.stopped(), 1);
+        }
+    }
+
+    /// A connection for files leaves the session with the screen alone, whether files are on or not.
+    #[test]
+    fn a_connection_for_files_ends_no_paste_of_a_session() {
+        let (kept, promised) = (Kept::default(), Promised::default());
+        let desk = Arc::new(Desk(std::env::temp_dir().join("glide-host-pastes-here"), AtomicBool::new(false), Some(promised.clone())));
+        let mut s = Session::start(&desk, &kept, PLAIN);
+        let (_, program) = s.pastes(&promised.last());
+        for enabled in [true, false] {
+            Session::start(&desk, &kept, As { id: 2, files_only: true, begins: false, enabled, ..PLAIN }).end(false);
+        }
+        assert_eq!(promised.stopped(), 0);
+        let id = 0x4000_0001; // its first fetch
+        s.asks(FileMsg::Chunk { id, index: 0, offset: 2, data: b"llo".to_vec() });
+        s.asks(FileMsg::End { id, index: 0, sha256: Sha256::digest(b"hello").into() });
+        assert_eq!(program.join().unwrap().unwrap(), b"hello");
+        s.end(false);
+        assert_eq!(promised.stopped(), 1);
     }
 }

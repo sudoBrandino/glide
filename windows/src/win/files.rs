@@ -274,21 +274,26 @@ pub fn connected(sender: Sender, host_key: [u8; 32]) {
     // connection's. Without a user the session's own id: that matches nothing.
     let who = Who { key: host_key, user: session.as_ref().map(|s| super::managed::user_id().unwrap_or_else(|| s.clone())) };
     c.copied.connected(send.clone(), session.clone(), allowed, who.clone());
+    // Where the host's files can't be pasted, nothing that waited goes on.
+    if super::managed::active().is_none_or(|a| a.permissions.allows_copied_files_to_viewer()) {
+        c.paste.identify(who.clone());
+    }
     c.service.connected_to(send, session, Some(who));
 }
 
-/// The connection is gone. Transfers go on when it is back, if the host can (§6.9).
+/// The connection is gone. Transfers and pastes go on when it is back, if the host can (§6.9).
 pub fn lost() {
     if let Some(c) = ctx() {
-        c.paste.disconnected();
+        c.paste.lost();
         c.copied.lost();
         c.service.lost();
     }
 }
 
-/// The user disconnected or quits: transfers end, also those that wait for the connection.
+/// The user disconnected or quits: transfers and pastes end, also those that wait for the connection.
 pub fn left() {
     if let Some(c) = ctx() {
+        c.paste.disconnected();
         c.copied.disconnected();
         c.service.disconnected();
     }
@@ -298,6 +303,7 @@ pub fn left() {
 /// transferred is in the audit queue.
 pub(super) fn settle(wait: std::time::Duration) {
     if let Some(c) = ctx() {
+        c.paste.disconnected();
         c.copied.disconnected();
         c.service.disconnected();
         c.service.settle(wait);

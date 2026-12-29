@@ -956,6 +956,66 @@ mod tests {
         assert_eq!(events.try_iter().count(), 0, "reported once");
     }
 
+    /// The same after a lost connection (§6.9), whichever side has the files. Only the viewer asks.
+    #[test]
+    fn a_paste_goes_on_with_the_next_connection() {
+        const SIZE: usize = 3 << 20;
+        let d = Dir::new("next-connection");
+        let (file, data) = (d.file("a.bin", &contents(1, SIZE)), contents(1, SIZE));
+        for pasting in [End::Viewer, End::Host] {
+            let paste = Paste::new(pasting, Limits::default(), true, |_| {});
+            let offsets = Arc::<Mutex<Vec<u64>>>::default();
+            // `most`: what lies further on in the file is lost on the way.
+            let connect = |rest: Rest, most: u64| {
+                let there = Arc::new(OnceLock::<Copied>::new());
+                let (t, o) = (there.clone(), offsets.clone());
+                let send: SendFn = Arc::new(move |m: &FileMsg, _| {
+                    if let FileMsg::ClipFetch { offset, .. } = m {
+                        o.lock().unwrap().push(*offset);
+                    }
+                    let c = t.wait();
+                    assert!(c.wants(m), "{m:?}");
+                    c.on_message(m.clone());
+                    Ok(())
+                });
+                paste.connected(send, None);
+                paste.identify(crate::files::kept::Who { key: [1; 32], user: None });
+                paste.set_caps(FILE_CAPS_CLIP | crate::protocol::FILE_CAPS_PASTE | crate::protocol::FILE_CAPS_PASTE_RESUME);
+                let p = paste.clone();
+                let send: SendFn = Arc::new(move |m: &FileMsg, _| {
+                    let lost = match m {
+                        FileMsg::Chunk { offset, data, .. } => offset + data.len() as u64 > most,
+                        FileMsg::End { .. } => most < SIZE as u64,
+                        _ => false,
+                    };
+                    if !lost {
+                        p.on_message(m.clone());
+                    }
+                    Ok(())
+                });
+                let c = Copied::start_with(pasting, Limits::default(), send, || false, || true, |_| {}, rest).unwrap();
+                assert!(there.set(c.clone()).is_ok());
+                c
+            };
+            let first = connect(Rest::default(), 1 << 20);
+            first.announce(vec![file.clone()]);
+            let (gen, clip) = paste.current().unwrap();
+            let l = paste.listing(gen, clip, &ThreadWaiter::new()).unwrap();
+            let mut r = paste.reader(&l, 0).unwrap();
+            let (mut start, mut rest) = (vec![0; 500_000], vec![0; SIZE]);
+            assert_eq!(r.read(&mut start, &ThreadWaiter::new()), Ok(500_000));
+            let left = first.lost(Duration::from_secs(10), Duration::from_secs(60)).unwrap();
+            paste.lost();
+            let second = connect(left, u64::MAX);
+            assert_eq!(r.read(&mut rest, &ThreadWaiter::new()), Ok(SIZE - 500_000), "{pasting:?}");
+            assert!(start == data[..500_000] && rest[..SIZE - 500_000] == data[500_000..], "{pasting:?}");
+            let offsets = offsets.lock().unwrap().clone();
+            assert!(matches!(offsets[..], [0, 500_000..=u64::MAX]), "{pasting:?}: {offsets:?}");
+            paste.disconnected();
+            second.stop(Duration::from_secs(10));
+        }
+    }
+
     #[test]
     fn a_file_changed_since_the_list_fails_the_paste() {
         let d = Dir::new("changed");

@@ -76,6 +76,11 @@ impl Permissions {
         self.effective().file_clip(Flow::FromViewer)
     }
 
+    /// May files copied on the host be pasted on the viewer's computer (§6.7)?
+    pub fn allows_copied_files_to_viewer(self) -> bool {
+        self.effective().file_clip(Flow::FromHost)
+    }
+
     /// May the viewer look through the host's files (§15)?
     pub fn folders(self) -> bool {
         let p = self.effective();

@@ -313,7 +313,7 @@ Files and folders go both ways over the session's encrypted connection ([PROTOCO
   the Mac menu's *Cancel File Transfer*) cancels.
 - **If the connection is lost,** a transfer waits up to 30 minutes and goes on where it was once Glide is
   connected again. Disconnecting, quitting Glide, cancelling, or changing the file that is being sent ends it.
-  A paste into a folder of a Mac goes on too, if the connection is back within a minute.
+  A paste into a folder goes on too, if the connection is back within a minute.
   Files that were copied on the other computer go on once that computer is unlocked. Needs this on both
   computers; with an older version there, send the files again.
 - Safety: received names are sanitized (no `..`, absolute paths, drive letters, device names,
