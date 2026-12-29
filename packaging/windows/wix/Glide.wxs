@@ -52,7 +52,9 @@
            Language="1033">
     <SummaryInformation Description="Glide remote desktop for Windows" />
 
-    <MajorUpgrade AllowSameVersionUpgrades="yes"
+    <!-- Remove the old product inside the new install's transaction so a failed or cancelled
+         upgrade rolls back and restores the previous Glide instead of leaving nothing installed. -->
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
                   DowngradeErrorMessage="A newer version of Glide is already installed." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
