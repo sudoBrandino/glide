@@ -102,7 +102,9 @@ fn discovered_candidates(msi_exe: Option<&Path>) -> Vec<PathBuf> {
     let run = run_target();
     let shortcut = programs_dir().and_then(|p| read_shortcut(p.join(migrate::START_MENU_LINK))).map(|(exe, _)| exe);
     let roots = user_profile_roots();
-    migrate::discover_candidates(local.as_deref(), run.as_deref(), shortcut.as_deref(), &roots, msi_exe)
+    migrate::discover_candidates(local.as_deref(), run.as_deref(), shortcut.as_deref(), &roots, msi_exe, |exe| {
+        crate::firewall::OLD_EXES.into_iter().all(|name| ordinary(&exe.with_file_name(name), false))
+    })
 }
 
 pub(super) fn discover(new: &Path) -> Option<PathBuf> {
@@ -185,6 +187,7 @@ fn reserve() -> bool {
     let use_now = usage(&st);
     if st.quitting || app().hwnd.load(Ordering::SeqCst) == 0 || use_now.host != ipc::HostSession::None
         || use_now.windows || use_now.hold || use_now.prompt || st.pending_pair
+        || st.status.as_ref().is_some_and(|(s, _)| !s.files_open.is_empty())
         || (((st.allow && st.blocked.is_none()) || st.agent.is_some() || st.agent_conn.is_some()) && st.status.is_none())
     {
         return false;
@@ -572,8 +575,10 @@ pub(super) fn finish(old: &Path, new: &Path, plan: &migrate::Plan) -> Result<(),
     if !candidate(old, new) || !msi_installed(new) || !user_context() {
         return Err("The location of Glide changed. Open it again to retry.".into());
     }
-    remember(old)?;
     let dir = old.parent().ok_or("Missing previous program folder")?;
+    // Pin the old install folder as well as .update while working below it.
+    let _root = open_ordinary_dir(dir).ok_or("Glide couldn’t open the previous program folder safely.")?;
+    remember(old)?;
     if let Some(target) = run_target().filter(|t| migrate::is_ours(t, old)) {
         if !plan.signin_entry || machine_run() {
             run_delete(migrate::RUN_VALUE)?;

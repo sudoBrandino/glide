@@ -237,43 +237,32 @@ pub fn per_user_firewall_program(app: &Path, msi_exe: &Path, profile_roots: &[Pa
     Some(PathBuf::from(format!("{dir_trimmed}\\Glide.exe")))
 }
 
-/// Ordered candidate paths for discovering a dormant per-user `Glide.exe`:
-/// 1. `%LOCALAPPDATA%\Glide\Glide.exe` (`default_local`) is preferred whenever valid.
-/// 2. Any other path from HKCU Run / Start Menu is accepted ONLY when it lives inside this user's
-///    profile (`profile_roots`), passes per-user safety checks, AND is corroborated by appearing in
-///    both Run and the Start Menu shortcut.
-///
-/// When `msi_exe` is `Some`, candidates must also be distinct from the MSI install folder.
+/// Prefer LocalAppData. An entry on its own is also enough for a complete install
+/// (both forwarders beside Glide.exe). A lone portable copy needs matching entries.
 pub fn discover_candidates(
     default_local: Option<&Path>,
     run_target: Option<&Path>,
     shortcut_target: Option<&Path>,
     profile_roots: &[PathBuf],
     msi_exe: Option<&Path>,
+    has_forwarders: impl Fn(&Path) -> bool,
 ) -> Vec<PathBuf> {
+    let msi_dir = msi_exe.and_then(split).map_or(r"C:\Program Files\Glide", |(dir, _)| dir);
     let valid = |p: &Path| {
         let Some((dir, name)) = split(p) else { return false };
-        if !name.eq_ignore_ascii_case("Glide.exe") {
-            return false;
-        }
-        let dir_trimmed = dir.trim_end_matches(['\\', '/']);
-        let safe = match msi_exe.and_then(split) {
-            Some((msi_dir, _)) => is_safe_per_user_dir(Path::new(dir_trimmed), Path::new(msi_dir)),
-            None => is_safe_per_user_dir(Path::new(dir_trimmed), Path::new(r"C:\Program Files\Glide")),
-        };
-        safe && profile_roots.iter().any(|root| is_under_user_profile(p, root))
+        name.eq_ignore_ascii_case("Glide.exe")
+            && is_safe_per_user_dir(Path::new(dir), Path::new(msi_dir))
+            && profile_roots.iter().any(|root| is_under_user_profile(p, root))
     };
     let mut out = Vec::new();
     if let Some(local) = default_local.filter(|p| valid(p)) {
         out.push(local.to_path_buf());
     }
-    if let Some(corroborated) = run_target
-        .zip(shortcut_target)
-        .filter(|(r, s)| crate::setup::same_path(r, s))
-        .map(|(r, _)| r)
-        .filter(|p| valid(p) && !out.iter().any(|o| crate::setup::same_path(o, p)))
-    {
-        out.push(corroborated.to_path_buf());
+    let both = run_target.zip(shortcut_target).is_some_and(|(a, b)| crate::setup::same_path(a, b));
+    for p in [run_target, shortcut_target].into_iter().flatten() {
+        if valid(p) && !out.iter().any(|o| crate::setup::same_path(o, p)) && (both || has_forwarders(p)) {
+            out.push(p.to_path_buf());
+        }
     }
     out
 }
@@ -506,29 +495,35 @@ mod tests {
         let outside = Path::new(r"D:\Tools\Glide\Glide.exe");
 
         // %LOCALAPPDATA%\Glide\Glide.exe is accepted without Run/Start Menu corroboration.
-        assert_eq!(discover_candidates(Some(local), None, None, &roots, Some(msi)), vec![local.to_path_buf()]);
+        assert_eq!(discover_candidates(Some(local), None, None, &roots, Some(msi), |_| false), vec![local.to_path_buf()]);
 
         // Uncorroborated Run-only or Start-Menu-only custom path is rejected.
-        assert_eq!(discover_candidates(Some(local), Some(custom), None, &roots, Some(msi)), vec![local.to_path_buf()]);
-        assert_eq!(discover_candidates(Some(local), None, Some(custom), &roots, Some(msi)), vec![local.to_path_buf()]);
-        assert!(discover_candidates(None, Some(custom), None, &roots, Some(msi)).is_empty());
+        assert_eq!(discover_candidates(Some(local), Some(custom), None, &roots, Some(msi), |_| false), vec![local.to_path_buf()]);
+        assert_eq!(discover_candidates(Some(local), None, Some(custom), &roots, Some(msi), |_| false), vec![local.to_path_buf()]);
+        assert!(discover_candidates(None, Some(custom), None, &roots, Some(msi), |_| false).is_empty());
+
+        // A complete install can have either entry alone. Sign-in is optional.
+        for (run, link) in [(Some(custom), None), (None, Some(custom))] {
+            assert_eq!(discover_candidates(None, run, link, &roots, Some(msi), |p| p == custom), [custom.to_path_buf()]);
+        }
+        assert!(discover_candidates(None, Some(outside), None, &roots, Some(msi), |_| true).is_empty());
 
         // Corroborated Run + Start Menu inside USERPROFILE is accepted, after LOCALAPPDATA.
         assert_eq!(
-            discover_candidates(Some(local), Some(custom), Some(Path::new(r"c:\users\ME\tools\glide\glide.exe")), &roots, Some(msi)),
+            discover_candidates(Some(local), Some(custom), Some(Path::new(r"c:\users\ME\tools\glide\glide.exe")), &roots, Some(msi), |_| false),
             vec![local.to_path_buf(), custom.to_path_buf()]
         );
 
         // Corroborated path matching LOCALAPPDATA is not duplicated.
-        assert_eq!(discover_candidates(Some(local), Some(local), Some(local), &roots, Some(msi)), vec![local.to_path_buf()]);
+        assert_eq!(discover_candidates(Some(local), Some(local), Some(local), &roots, Some(msi), |_| false), vec![local.to_path_buf()]);
 
         // Even corroborated Run + Start Menu outside USERPROFILE (or in another user's profile) is rejected.
-        assert!(discover_candidates(None, Some(outside), Some(outside), &roots, Some(msi)).is_empty());
+        assert!(discover_candidates(None, Some(outside), Some(outside), &roots, Some(msi), |_| false).is_empty());
         let other = Path::new(r"C:\Users\other\AppData\Local\Glide\Glide.exe");
-        assert!(discover_candidates(None, Some(other), Some(other), &roots, Some(msi)).is_empty());
-        assert!(discover_candidates(None, Some(msi), Some(msi), &roots, Some(msi)).is_empty());
+        assert!(discover_candidates(None, Some(other), Some(other), &roots, Some(msi), |_| false).is_empty());
+        assert!(discover_candidates(None, Some(msi), Some(msi), &roots, Some(msi), |_| false).is_empty());
         // Pre-MSI guidance (`msi_exe: None`) still accepts valid per-user paths.
-        assert_eq!(discover_candidates(Some(local), Some(custom), Some(custom), &roots, None), vec![local.to_path_buf(), custom.to_path_buf()]);
+        assert_eq!(discover_candidates(Some(local), Some(custom), Some(custom), &roots, None, |_| false), vec![local.to_path_buf(), custom.to_path_buf()]);
     }
 
     #[test]
