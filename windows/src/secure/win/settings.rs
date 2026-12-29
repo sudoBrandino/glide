@@ -19,7 +19,8 @@ pub fn state() -> Result<State> {
             if !wts::policy().allows() {
                 return Ok(State::Policy);
             }
-            let narrowed_firewall = crate::win::firewall::narrowed(&exe).unwrap_or(false);
+            // An unreadable firewall must not suppress the warning before installation.
+            let narrowed_firewall = crate::win::firewall::narrowed(&exe).unwrap_or(true);
             let waiting = crate::win::glide_app::switch::is_watching();
             return Ok(State::PerUser { narrowed_firewall, waiting });
         }

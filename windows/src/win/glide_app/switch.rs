@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::setup::same_path;
-use crate::win::{packaged, setup};
+use crate::win::{console, packaged};
 use std::fs;
 use std::os::windows::fs::MetadataExt;
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
@@ -115,9 +115,19 @@ pub(super) fn discover(new: &Path) -> Option<PathBuf> {
     })
 }
 
+/// A restart after a failed verification must wait for the failing MSI process to go
+/// away instead of activating its window. This flag supplies no path or permission.
+const ROLLBACK: &str = "GLIDE_SWITCH_ROLLBACK";
+
+pub(super) fn first(name: &[u16]) -> bool {
+    let rollback = std::env::var_os(ROLLBACK).is_some();
+    std::env::remove_var(ROLLBACK);
+    acquire(name) || (rollback && wait_for_exit(name))
+}
+
 /// CreateMutex gives even the losing process a handle. It must close that handle before
 /// retrying or the old object would never go away. The winner holds it until process exit.
-pub(super) fn acquire(name: &[u16]) -> bool {
+fn acquire(name: &[u16]) -> bool {
     unsafe {
         let Ok(h) = CreateMutexW(None, false, PCWSTR(name.as_ptr())) else { return false };
         if GetLastError() != ERROR_ALREADY_EXISTS {
@@ -128,7 +138,7 @@ pub(super) fn acquire(name: &[u16]) -> bool {
     }
 }
 
-pub(super) fn wait_for_exit(name: &[u16]) -> bool {
+fn wait_for_exit(name: &[u16]) -> bool {
     let end = Instant::now() + Duration::from_secs(25);
     while Instant::now() < end {
         if acquire(name) {
@@ -199,21 +209,45 @@ pub(super) fn answer(c: &Conn) {
         let _ = c.send(&Msg::HandOverReply { accepted: false, busy: false });
         return;
     }
-    // If this copy is already leaving (e.g. guided switch just started the MSI Glide right before
-    // exiting), accept so the incoming MSI copy waits on the mutex instead of seeing busy.
-    let already_leaving = state().quitting;
-    let accepted = already_leaving || reserve();
-    let sent = c.send(&Msg::HandOverReply { accepted, busy: !accepted });
-    if accepted && !already_leaving {
-        if sent.is_ok() {
-            post(WM_SWITCH);
+    // The guide has already stopped its own agent. Keep the old process and its mutex
+    // alive until the child has learned the old path from the pipe peer. A bare CLI flag
+    // or window message is never authority to stop a running app or restart an old copy.
+    #[cfg(feature = "secure-screens")]
+    let guided = {
+        let mut st = state();
+        if st.guided_pid == Some(c.peer_pid) {
+            st.guided_pid = None;
+            true
         } else {
-            resume();
+            false
         }
+    };
+    #[cfg(not(feature = "secure-screens"))]
+    let guided = false;
+    let accepted = guided || reserve();
+    let sent = c.send(&Msg::HandOverReply { accepted, busy: !accepted });
+    if !accepted {
+        return;
     }
+    if sent.is_err() {
+        resume();
+        return;
+    }
+    // Already on the pipe's worker thread. Never stop an agent in the UI message loop.
+    if !guided {
+        stop_agent(Duration::from_secs(13));
+    }
+    state().switch_complete = true;
+    post(WM_SWITCH_EXIT);
+    std::thread::sleep(Duration::from_secs(1));
+    std::process::exit(0);
 }
 
 fn resume() {
+    #[cfg(feature = "secure-screens")]
+    {
+        state().watching = false;
+    }
     state().quitting = false;
     ensure_supervisor();
     post(WM_REFRESH);
@@ -231,70 +265,60 @@ pub(crate) fn is_watching() -> bool {
 
 #[cfg(feature = "secure-screens")]
 pub(crate) fn watch_msi_switch() {
-    if !can_guide(&app().exe) || state().watching {
+    if !can_guide(&app().exe) || std::mem::replace(&mut state().watching, true) {
         return;
     }
-    state().watching = true;
     post(WM_REFRESH);
     std::thread::spawn(|| {
         while state().watching {
             std::thread::sleep(Duration::from_secs(2));
             let Some(new) = installed().filter(|p| candidate(&app().exe, p)) else { continue };
-            if crate::update::version_of(&new).is_some_and(|v| migrate::msi_version_ready(crate::update::running(), &v)) && reserve() {
-                state().launch_after_switch = Some(new);
-                post(WM_SWITCH);
-                return;
+            if !crate::update::version_of(&new).is_some_and(|v| migrate::msi_version_ready(crate::update::running(), &v)) || !reserve() {
+                continue;
             }
+            stop_agent(Duration::from_secs(13));
+            if !start_installed(&new) {
+                resume();
+                prompt::say(None, Mark::Attention, "Glide couldn’t switch", "The installed Glide didn’t take over. This copy is still running.");
+            }
+            return;
         }
     });
 }
 
-/// Ends this process for a switch to the machine install without blocking the UI thread while
-/// stopping the host agent (up to 13 s). Guarded by an `AtomicBool` so repeated `WM_SWITCH`
-/// messages never spawn concurrent shutdown workers. Once the agent has stopped (and the
-/// installed Glide has launched in the guided path), posts `WM_SWITCH_EXIT` so the UI thread
-/// removes its thread-local tray icon and exits cleanly.
-pub(super) fn leave() {
-    static LEAVING: AtomicBool = AtomicBool::new(false);
-    if LEAVING.swap(true, Ordering::SeqCst) {
-        return;
+/// Hold the state lock across spawn and recording the PID so even a fast child sees its
+/// reservation. If it never asks, release the reservation and resume the previous copy.
+#[cfg(feature = "secure-screens")]
+fn start_installed(new: &Path) -> bool {
+    if !installed().is_some_and(|p| same_path(&p, new)) || !candidate(&app().exe, new)
+        || !crate::update::version_of(new).is_some_and(|v| migrate::msi_version_ready(crate::update::running(), &v))
+    {
+        return false;
     }
-    let spawned = std::thread::Builder::new().name("glide-switch-leave".into()).spawn(|| {
-        #[cfg(feature = "secure-screens")]
-        let next = state().launch_after_switch.take();
-        stop_agent(Duration::from_secs(13));
-        #[cfg(feature = "secure-screens")]
-        if let Some(new) = next {
-            let launched = installed().is_some_and(|p| same_path(&p, &new))
-                && setup::spawn_args(&new, &[app_args::FROM_SWITCH_FLAG.into()]).is_ok();
-            if !launched {
-                state().watching = false;
-                LEAVING.store(false, Ordering::SeqCst);
-                resume();
-                prompt::say(None, Mark::Attention, "Glide couldn’t switch", "The installed Glide couldn’t start. This copy is still running.");
-                return;
-            }
+    let mut child = {
+        let mut st = state();
+        let Ok(child) = launch(new).arg(app_args::FROM_SWITCH_FLAG).spawn() else { return false };
+        st.guided_pid = Some(child.id());
+        child
+    };
+    let end = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < end && matches!(child.try_wait(), Ok(None)) {
+        if state().guided_pid.is_none() {
+            return true;
         }
-        post(WM_SWITCH_EXIT);
-        // Safety net if the UI thread is already gone or doesn't pump `WM_SWITCH_EXIT`.
-        std::thread::sleep(Duration::from_secs(1));
-        std::process::exit(0);
-    });
-    if let Err(e) = spawned {
-        crate::viewer_log!("switch: couldn't start shutdown thread: {e}");
-        LEAVING.store(false, Ordering::SeqCst);
-        #[cfg(feature = "secure-screens")]
-        if state().launch_after_switch.take().is_some() {
-            state().watching = false;
-            resume();
-            prompt::say(None, Mark::Attention, "Glide couldn’t switch", "The installed Glide couldn’t start. This copy is still running.");
-            return;
-        }
-        if let Some(t) = TRAY.take() {
-            t.remove();
-        }
-        std::process::exit(0);
+        std::thread::sleep(Duration::from_millis(100));
     }
+    state().guided_pid.take().is_none()
+}
+
+fn launch(exe: &Path) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    console::no_parent_console(&mut cmd);
+    if let Some(dir) = exe.parent() {
+        cmd.current_dir(dir);
+    }
+    cmd
 }
 
 /// Read without Store::open, whose normal first-run migrations can replace damaged settings.
@@ -341,11 +365,12 @@ pub(super) fn verify_agent() -> Result<(), String> {
 pub(super) fn failed(old: &Path, handed_over: bool, why: &str) -> ExitCode {
     crate::viewer_log!("switch failed: {why}");
     stop_agent(Duration::from_secs(13));
-    let next = if handed_over { "Glide will reopen the previous copy." } else { "You can still use the previous copy." };
-    prompt::say(None, Mark::Attention, "Glide couldn’t switch", &format!("{why}\n\nYour programs and shortcuts haven’t been removed. {next}"));
-    if handed_over && candidate(old, &app().exe) {
-        if let Err(e) = setup::spawn_args(old, &[]) {
-            prompt::say(None, Mark::Attention, "Open the previous Glide again", &e);
+    let restart = handed_over && candidate(old, &app().exe);
+    let next = if restart { "Glide will reopen the previous copy." } else { "Open the previous copy to keep using it." };
+    prompt::say(None, Mark::Attention, "Glide couldn’t switch", &format!("{why}\n\nGlide left the previous programs in place. {next}"));
+    if restart && candidate(old, &app().exe) {
+        if let Err(e) = launch(old).env(ROLLBACK, "1").spawn() {
+            prompt::say(None, Mark::Attention, "Open the previous Glide again", &e.to_string());
         }
     }
     ExitCode::FAILURE

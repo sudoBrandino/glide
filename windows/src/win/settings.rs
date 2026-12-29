@@ -190,14 +190,12 @@ impl Page for Window {
         // Stop sharing (checked on a thread of its own; a dialog only if needed).
         super::usb::check_shared(h, false);
         if let Some(host) = &self.host {
-            if let Some(after) = super::glide_app::take_after_switch() {
-                if after.switched {
-                    self.view.borrow_mut().say(
-                        "Switched to Glide for all users. If Glide was pinned to the taskbar, unpin the old icon and pin Glide again.".into(),
-                        false,
-                    );
-                }
-                host.move_firewall(h, Some(after.from_switch));
+            if let Some(guided) = super::glide_app::take_after_switch() {
+                self.view.borrow_mut().say(
+                    "Switched to Glide for all users. If Glide was pinned to the taskbar, unpin the old icon and pin Glide again.".into(),
+                    false,
+                );
+                host.move_firewall(h, Some(guided));
             } else {
                 host.check_firewall(h, false);
             }

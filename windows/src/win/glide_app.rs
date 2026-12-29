@@ -73,10 +73,7 @@ const WM_NOTICE: u32 = WM_APP + 6;
 const WM_UPDATE_NOTICE: u32 = WM_APP + 7;
 /// An update is ready: end this process, so that the helper can replace its files.
 const WM_UPDATE_LEAVE: u32 = WM_APP + 8;
-/// Switching to the machine install: stop the agent off the UI thread and exit (or start the installed Glide first).
-const WM_SWITCH: u32 = WM_APP + 9;
-/// Posted back to the UI thread once `switch::leave`'s worker has stopped the agent: remove the
-/// thread-local tray icon and exit.
+/// A worker completed an authenticated handover. The UI thread owns the tray icon.
 const WM_SWITCH_EXIT: u32 = WM_APP + 10;
 
 const RELOAD_TIMER: usize = 1;
@@ -121,16 +118,6 @@ struct Agent {
     first_asked: Option<Instant>,
 }
 
-/// State from a per-user → MSI switch that just completed during startup, consumed once when
-/// Settings → This computer opens.
-#[derive(Clone, Copy, Default)]
-pub(super) struct AfterSwitch {
-    /// A per-user install was just taken over during this launch.
-    pub switched: bool,
-    /// Started by the guided switch (`--from-switch`): move firewall rules and open Set-up.
-    pub from_switch: bool,
-}
-
 #[derive(Default)]
 struct State {
     /// "Allow this computer to be controlled" (after policy).
@@ -170,14 +157,15 @@ struct State {
     quitting: bool,
     /// Whether the supervisor thread is currently running.
     supervising: bool,
-    /// Pending post-switch steps for Settings → This computer.
-    after_switch: Option<AfterSwitch>,
+    /// A verified takeover. The value says whether to resume the guide when Settings opens.
+    after_switch: Option<bool>,
     /// Guided switch: watching for the MSI install to finish.
     #[cfg(any(test, feature = "secure-screens"))]
     watching: bool,
-    /// Guided switch: start this installed Glide.exe before exiting.
+    /// Only this child can complete the guided handover.
     #[cfg(feature = "secure-screens")]
-    launch_after_switch: Option<PathBuf>,
+    guided_pid: Option<u32>,
+    switch_complete: bool,
 }
 
 struct App {
@@ -198,7 +186,7 @@ fn state() -> MutexGuard<'static, State> {
     app().state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub(super) fn take_after_switch() -> Option<AfterSwitch> {
+pub(super) fn take_after_switch() -> Option<bool> {
     APP.get().and_then(|_| state().after_switch.take())
 }
 
@@ -249,7 +237,7 @@ pub fn main(mut l: AppLaunch) -> ExitCode {
     let name = wide(&mutex);
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("Glide.exe"));
     // Held (never closed) for the life of the process.
-    let handed_over = if switch::acquire(&name) {
+    let handed_over = if switch::first(&name) {
         None
     } else {
         match hand_over(l, &exe, &name) {
@@ -351,12 +339,10 @@ pub fn main(mut l: AppLaunch) -> ExitCode {
             return ExitCode::SUCCESS;
         }
         if !l.background {
-            state().after_switch = Some(AfterSwitch { switched: true, from_switch: l.from_switch });
+            state().after_switch = Some(l.from_switch);
             act.this_computer = true;
             act.show_main = false;
         }
-    } else if l.from_switch && msi_installed(&exe) {
-        state().after_switch = Some(AfterSwitch { switched: false, from_switch: true });
     }
     super::update::start();
     run_ui(act, l.background)
@@ -527,8 +513,7 @@ fn link_is_ours(lnk: &Path, exe: &Path) -> bool {
 
 /// Installed by the MSI (its folder is this exe's): the MSI owns the shortcuts then.
 pub(crate) fn msi_installed(exe: &Path) -> bool {
-    registry_string(HKEY_LOCAL_MACHINE, w!(r"SOFTWARE\Glide\Installer"), w!("InstallDir"))
-        .is_some_and(|d| exe.parent().is_some_and(|p| crate::setup::same_path(Path::new(&d), p)))
+    switch::installed().is_some_and(|installed| crate::setup::same_path(&installed, exe))
 }
 
 /// Per-package marker under `%LOCALAPPDATA%\Glide` (redirected to the package's `LocalCache`):
@@ -615,11 +600,11 @@ fn apply_migration_plan(exe: &Path, launched_by_task: bool, found: &Found, mut p
         log_err("store marker", mark_store_initialized());
     }
     if plan.remove_host_startup_link {
-        if let Some(d) = startup_dir() {
-            log_err("Startup shortcut", remove_shortcut(&d.join(migrate::OLD_HOST_STARTUP_LINK)));
+        if let Some(link) = startup_dir().map(|d| d.join(migrate::OLD_HOST_STARTUP_LINK)).filter(|l| link_is_ours(l, exe)) {
+            log_err("Startup shortcut", remove_shortcut(&link));
         }
     }
-    if plan.remove_host_run_user {
+    if plan.remove_host_run_user && run_get(HKEY_CURRENT_USER, migrate::OLD_HOST_RUN_VALUE).is_some_and(|v| migrate::run_value_is_ours(&v, exe)) {
         log_err("Run value", run_delete(migrate::OLD_HOST_RUN_VALUE));
     }
     if plan.remove_viewer_run_user {
@@ -1143,7 +1128,7 @@ fn open_session(id: &str) {
         }
     }
     let mut st = state();
-    if st.launching.get(id).is_some_and(|t| t.elapsed() < LAUNCH_GRACE) {
+    if st.quitting || st.launching.get(id).is_some_and(|t| t.elapsed() < LAUNCH_GRACE) {
         return;
     }
     // Cancelled a moment ago and its window is still on its way: let it come after all.
@@ -1341,6 +1326,11 @@ fn from_agent(c: &Arc<Conn>, m: Msg) {
         Msg::AgentStatus { status } => {
             let pair = {
                 let mut st = state();
+                // A replaced agent may still have messages queued. Its status cannot
+                // prove the new agent healthy or make the current session look idle.
+                if !st.agent_conn.as_ref().is_some_and(|current| Arc::ptr_eq(current, c)) {
+                    return;
+                }
                 st.status = Some((status, Instant::now()));
                 std::mem::take(&mut st.pending_pair) && st.allow
             };
@@ -1670,7 +1660,10 @@ fn exit_if_idle() {
     let (keep, quitting) = {
         let st = state();
         let launching = st.launching.values().filter(|t| t.elapsed() < LAUNCH_GRACE).count();
-        (migrate::keep_running(st.allow || st.open_at_signin, st.windows > 0, st.sessions.len() + launching), st.quitting)
+        let keep = migrate::keep_running(st.allow || st.open_at_signin, st.windows > 0, st.sessions.len() + launching);
+        #[cfg(feature = "secure-screens")]
+        let keep = keep || st.watching;
+        (keep, st.quitting)
     };
     if !keep && !quitting {
         crate::viewer_log!("nothing open and this computer can't be controlled: exiting");
@@ -2004,11 +1997,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             std::process::exit(0);
         }
-        WM_SWITCH => {
-            switch::leave();
-            LRESULT(0)
-        }
-        WM_SWITCH_EXIT => {
+        WM_SWITCH_EXIT if state().switch_complete => {
             if let Some(t) = TRAY.take() {
                 t.remove();
             }

@@ -126,8 +126,10 @@ fn guide_switch(owner: HWND, narrowed: bool) {
     }
     let url = HSTRING::from(RELEASES_URL);
     // SAFETY: `url` is a valid null-terminated UTF-16 string that outlives the call.
-    unsafe {
-        ShellExecuteW(Some(owner), w!("open"), &url, None, None, SW_SHOWNORMAL);
+    let opened = unsafe { ShellExecuteW(Some(owner), w!("open"), &url, None, None, SW_SHOWNORMAL) };
+    if opened.0 as isize <= 32 {
+        prompt::say(Some(owner), Mark::Attention, "Glide couldn’t open the releases page", "Check your default browser and try again.");
+        return;
     }
     super::glide_app::switch::watch_msi_switch();
 }

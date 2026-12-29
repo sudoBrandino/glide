@@ -652,6 +652,7 @@ impl Settings {
             self.anywhere(p, a, out);
         }
 
+        #[cfg(any(test, feature = "secure-screens"))]
         if let Some(s) = &h.secure {
             p.title("Administrator prompts and lock screen");
             let mut card = Card::new(p);
