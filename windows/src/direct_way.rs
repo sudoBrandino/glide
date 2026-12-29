@@ -237,6 +237,46 @@ mod tests {
         assert_eq!(to(super::ways(&c, open, None, &["100.64.0.5:7422".into(), "studio.example:7422".into()], &[home])), ["192.168.1.20:7422 from 192.168.1.9"]);
     }
 
+    #[test]
+    fn local_name_uses_the_new_dhcp_address_back_home_with_the_vpn_still_on() {
+        use crate::find_again::{found_at, local_fallbacks, names};
+
+        let target = "studio.local:17443";
+        let mut c = Config::default();
+        c.pinned_hosts.insert(target.into(), PinnedHost { key: "ab".repeat(32), name: "Studio".into(), ..Default::default() });
+        let home = net("192.168.1.9", 24, false);
+        let away = net("172.16.0.9", 24, false);
+        // The tunnel covers both the old and the new address, even when Wi-Fi doesn't.
+        let tunnel = net("192.168.0.2", 16, true);
+
+        let check = |c: &Config, networks: &[Network], direct: &[Way], race: bool| {
+            let routes = ways(c, target, None, &[target.into()], networks);
+            assert_eq!(routes, direct);
+            assert_eq!(should_race_local_fallbacks(target, networks, !routes.is_empty()), race);
+        };
+        let fallbacks = |c: &Config| {
+            let pin = &c.pinned_hosts[target];
+            local_fallbacks(target, &pin.network_names, pin.found_at.as_deref(), &[], &[])
+        };
+
+        // No wake cards or unicast DNS record. Only the short name can help until a peer is known.
+        assert_eq!(fallbacks(&c), ["studio:17443"]);
+        check(&c, &[tunnel, home], &[], true);
+
+        let pin = c.pinned_hosts.get_mut(target).unwrap();
+        pin.network_names = names("Studio", None);
+        pin.found_at = found_at(target, Some("192.168.1.20:17443".parse().unwrap()), None);
+        check(&c, &[home], &[Way { to: "192.168.1.20:17443".parse().unwrap(), from: home.ip }], false);
+        check(&c, &[tunnel, away], &[], true);
+        assert_eq!(fallbacks(&c), ["192.168.1.20:17443", "studio:17443"]);
+
+        // A fallback reached the new DHCP address. Only Wi-Fi is direct even with the tunnel listed first.
+        let pin = c.pinned_hosts.get_mut(target).unwrap();
+        pin.found_at = found_at(target, Some("[::ffff:192.168.1.35]:17443".parse().unwrap()), pin.found_at.as_deref());
+        assert_eq!(fallbacks(&c), ["192.168.1.35:17443", "studio:17443"]);
+        check(&c, &[tunnel, home], &[Way { to: "192.168.1.35:17443".parse().unwrap(), from: home.ip }], false);
+    }
+
     fn lanes(n: u8) -> Vec<Way> {
         (1..=n).map(|i| Way { to: ([192, 0, 2, i], 7420).into(), from: [192, 0, 2, 9].into() }).collect()
     }
