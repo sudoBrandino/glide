@@ -674,36 +674,45 @@ Administrator prompts and lock screen → Switch to Glide for all users…*
    MSI, with the way to check the file. Glide doesn't download or start it, for the reason above.
 2. **The user opens the MSI** and Windows asks for an administrator. Someone has to be at the PC; if it
    is being controlled, Glide says so first, as in step 1 of this work.
-3. **The rest is automatic.** The running per-user Glide sees the finished install, with the same or a
-   newer version. It waits until no session is running, stops its agent, starts the installed Glide
-   and quits.
-4. **The installed Glide takes over.** It checks that it can read the settings and that its agent runs.
-   Only then does it change the sign-in entry and Start menu entry, and remove the old programs.
-5. **Set-up opens** (one more administrator prompt): it allows the Mac and moves the firewall rules.
+3. **Glide waits for the installed version.** Once the MSI has installed the same or a newer
+   version and sessions and prompts have ended, the guide stops its agent and starts the installed
+   Glide with `--from-switch`. The old app holds its mutex until that child requests the handover.
+4. **The installed Glide takes over.** It checks the shared settings and, if control is enabled,
+   waits up to 15 seconds for its own host agent to report ready. Only then does it change the
+   sign-in and Start menu entries and remove the old programs.
+5. **Glide offers firewall review.** After review and any approved changes, the guide opens
+   *Set up…* if the services and policy allow it. Windows asks separately for administrator
+   approval to change its firewall and to set up access.
 
-If step 4 fails, nothing has been removed: the old Glide starts again and says why. If somebody just
-installs the MSI without the guide, the installed Glide finds the old copy at its first start and does
-steps 3 to 5.
+If verification fails, the installed Glide reports the problem and leaves the old programs and
+shortcuts in place. It restarts the previous Glide only if that copy was running and yielded.
+A direct MSI launch also requests a handover or looks for an inactive install. In the foreground
+it opens *This computer* for review. A background launch leaves review for the next visit there.
 
 | | What happens | Today |
 |---|---|---|
-| Settings, pairings, saved computers, keys, Cloud enrollment (`%APPDATA%\Glide`) | stay where they are; both installs use the same folder and account | works; verified read-only before takeover (`win/glide_app/switch.rs`) |
-| The switch "Allow this computer to be controlled", "Open Glide when I sign in" | kept as saved | `app_migrate.rs` (`plan`) |
-| 0.7's shortcuts and sign-in entries | removed if they belong to the same folder | `app_migrate.rs` (`plan`, `is_ours`), `win/glide_app/switch.rs` (`finish`) |
-| Sign-in entry `HKCU\…\Run\Glide`, Start menu entry | must point to the installed Glide, or go if the MSI has its own | `app_migrate.rs` (`retarget_for_msi`), `win/glide_app/switch.rs` (`finish`) |
-| Two Glides running | never. The installed Glide detects a running per-user copy, asks it to hand over when idle, and starts cleanly once it exits | `ipc.rs` (`Msg::HandOver` / `HandOverReply`), `win/glide_app/switch.rs` (`request`, `answer`, `watch_msi_switch`); older copies (<= 0.9.4) fall back to `QuerySessions` and ask the user to quit when idle |
-| Old programs in `%LOCALAPPDATA%\Glide` | only Glide's own files are deleted. The logs are in the same folder and stay | `app_migrate.rs` (`is_safe_per_user_dir`, `removable_per_user_files`), `win/glide_app/switch.rs` (`finish`, `clear_update`; reparse points unlinked without traversal) |
-| Firewall rules | see below | `firewall.rs` (`migrate_plan`, `describe_migration`, `has_narrowed_rules`, `turned_off`), `win/firewall.rs` (`check_migration`, `apply_migration` via `elevated_policy`), surfaced in *This computer* and after `--from-switch` |
-| USB sharing | the shared devices stay; `usbipd.exe`'s firewall rule stays untouched on its own path | `config.json` stays; `firewall.rs` leaves `usbipd.exe` rules untouched |
-| Pinned to the taskbar | Windows offers no way to change that; Glide says to pin it again | noted in the switch guide and after takeover (`secure/settings.rs`, `win/settings.rs`) |
+| Settings, pairings, saved computers, keys, Cloud enrollment (`%APPDATA%\Glide`) | Both installs use the same folder and account | `win/glide_app/switch.rs` reads `config.json` and `host.json` before cleanup |
+| "Allow this computer to be controlled", "Open Glide when I sign in" | Kept as saved | `app_migrate.rs` plans the switch and `verify_agent` checks the child PID and status |
+| 0.7 shortcuts and sign-in entries | Removed only when they belong to the previous folder | `is_ours` and `finish` check the targets |
+| Sign-in entry `HKCU\…\Run\Glide`, Start menu entry | Retarget sign-in if needed and remove the old shortcut in favor of the machine shortcut | `retarget_for_msi` and `finish` respect the machine Run entry and unrelated copies |
+| Two Glides running | The installed copy waits for the mutex before starting its agent | `HandOver` checks the launcher's process path against the HKLM install. Older copies get a session query and a request to quit when idle |
+| Old programs | Keep logs and unknown files | `finish` and `clear_update` remove known files only. They check for reparse points and never recursively delete the directory |
+| Firewall rules | Review in *This computer* | `firewall.rs` plans the changes. `win/firewall.rs` compares the approved snapshot again and elevates only the Windows Firewall COM object |
+| USB sharing | Shared devices and the rule for `usbipd.exe` stay in place | A migration test checks that the USB rule is untouched |
+| Taskbar | Pin the installed copy again | The guide and foreground takeover both show a reminder |
 
-**Firewall.** Rules belong to a program's path, so the old ones don't cover the installed Glide. The MSI
-adds its own for Private and Domain networks. A rule that the user narrowed, for example to certain
-addresses, must not become wider, and one widened by hand must not quietly get lost. So the set-up
-window compares: standard rules are replaced by the MSI's; changed ones are carried over to the new path
-with their limits, and the MSI's wider rule is turned off. The old rules are deleted, because their path
-is writable by the user's programs. The window lists the changes before it makes them. Until step 5 is
-done, the MSI's standard rules apply, so for a narrowed rule the guide says so before step 2.
+Glide looks first in `%LOCALAPPDATA%\Glide`. For another inactive install inside the user's
+profile it checks the sign-in and Start menu targets. One of those entries is enough when both
+Glide forwarders are present. Otherwise the two entries must agree.
+
+**Firewall.** The guide warns before installation when the MSI's Private and Domain rules could
+allow more traffic. Those defaults apply until the user approves the move. Glide checks each
+port across both profiles, disables wider MSI rules first, then copies Blocks before Allows.
+It reads back each copy's limits before enabling it and removes old rules only after all copies
+succeed. Rules using an MSI-owned name get a ` (kept)` suffix so an upgrade can distinguish them.
+*This computer* offers another review if an upgrade restores a wider rule. Group Policy rules and
+limits Glide cannot reproduce stay in place for manual review, along with any Allow that depends
+on a Block it cannot copy.
 
 If other people use the same PC with their own per-user Glide, each switches at their next start of
 Glide.
