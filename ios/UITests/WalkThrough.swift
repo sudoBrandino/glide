@@ -592,6 +592,7 @@ final class WalkThrough: XCTestCase {
             shot("list-five-dark")
             audit("list in the dark")
         }
+        step("quick connect") { verifyQuickConnect(in: app, shot: shot) }
     }
 
     /// The smallest iPhone with the largest text (ios/walk.sh sets it): everything can be read and reached.

@@ -1,56 +1,47 @@
-#if targetEnvironment(simulator)
 import XCTest
 
-/// Run on a fresh simulator. Two closed loopback ports give us identical names and different addresses.
-final class QuickConnectTests: XCTestCase {
+extension WalkThrough {
+    /// At the end of the walk, two saved computers have the same name and different loopback ports.
     @MainActor
-    func testQuickConnect() throws {
-        continueAfterFailure = false
-        let app = XCUIApplication()
-        app.launch()
-        let first = app.buttons["Type its address"]
-        try XCTSkipUnless(first.waitForExistence(timeout: 10), "Requires an empty saved list")
+    func verifyQuickConnect(in app: XCUIApplication, shot: (String) -> Void) {
         let find = app.buttons["Find a Computer"]
         let field = app.textFields["computer-search"]
         let back = app.buttons["Back to Computers"]
         let pad = UIDevice.current.userInterfaceIdiom == .pad
-
-        for port in [9, 10] {
-            (port == 9 ? first : app.buttons["Add a Computer"]).tap()
-            let address = app.textFields["address"]
-            XCTAssertTrue(address.waitForExistence(timeout: 5))
-            if pad { app.typeKey("f", modifierFlags: .command) }
-            address.tap()
-            address.typeText("127.0.0.1:\(port)")
-            app.navigationBars.buttons["Connect"].tap()
-            XCTAssertTrue(back.waitForExistence(timeout: 15))
-            if pad { app.typeKey("f", modifierFlags: .command) }
-            back.tap()
-            XCTAssertTrue(find.waitForExistence(timeout: 10))
-            XCTAssertFalse(field.exists, "Find must not open behind the sheet or session")
-        }
-
-        if pad { app.typeKey("f", modifierFlags: .command) } else { find.tap() }
-        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        if pad {
+            app.buttons["Settings"].tap()
+            let close = app.buttons["close"]
+            guard close.waitForExistence(timeout: 5) else { return XCTFail("Settings did not open") }
+            app.typeKey("f", modifierFlags: .command)
+            close.tap()
+            XCTAssertTrue(find.waitForExistence(timeout: 5))
+            XCTAssertFalse(field.exists, "Find must not open behind Settings")
+            app.typeKey("f", modifierFlags: .command)
+        } else { find.tap() }
+        guard field.waitForExistence(timeout: 5) else { return XCTFail("Search did not open") }
         let results = app.buttons.matching(identifier: "computer-result")
-        field.typeText("127.0.0.1\n")
+        field.typeText("127.0.0.1:1")
+        guard results.count == 2 else { return XCTFail("Expected both loopback entries") }
+        XCTAssertTrue(results.element(boundBy: 0).label.contains(":10"))
+        XCTAssertTrue(results.element(boundBy: 1).label.contains(":11"))
+        shot("quick-connect")
+        field.typeText("\n")
         XCTAssertEqual(results.count, 2, "Return must leave ambiguous matches alone")
-        XCTAssertTrue(results.element(boundBy: 0).label.contains(":9"))
-        XCTAssertTrue(results.element(boundBy: 1).label.contains(":10"))
+
         app.buttons["Clear search"].tap()
         app.buttons["Favorites only"].tap()
         XCTAssertTrue(app.staticTexts["No matching favorites"].waitForExistence(timeout: 5))
         app.buttons["Show all computers"].tap()
-        XCTAssertEqual(results.count, 2)
+        XCTAssertTrue(results.firstMatch.waitForExistence(timeout: 5))
         field.tap()
-        field.typeText(":10")
+        field.typeText("127.0.0.1:11")
         XCTAssertEqual(results.count, 1)
         XCTAssertFalse(back.exists, "Typing alone must not connect")
         field.typeText("\n")
-        XCTAssertTrue(back.waitForExistence(timeout: 15))
+        guard back.waitForExistence(timeout: 15) else { return XCTFail("Return did not connect") }
+        if pad { app.typeKey("f", modifierFlags: .command) }
         back.tap()
         XCTAssertTrue(find.waitForExistence(timeout: 10))
-        XCTAssertFalse(field.exists)
+        XCTAssertFalse(field.exists, "Find must not open behind the session")
     }
 }
-#endif
