@@ -99,7 +99,11 @@ fn registry_strings(key: PCWSTR) -> Option<Vec<(String, String)>> {
                 let mut data_len = (data.len() * 2) as u32;
                 let mut ty = 0u32;
                 let r = RegEnumValueW(k, i, Some(windows::core::PWSTR(name.as_mut_ptr())), &mut name_len, None, Some(&mut ty), Some(data.as_mut_ptr().cast()), Some(&mut data_len));
-                if r != ERROR_SUCCESS || ty != REG_SZ.0 {
+                if r != ERROR_SUCCESS {
+                    let _ = RegCloseKey(k);
+                    return None;
+                }
+                if ty != REG_SZ.0 {
                     continue;
                 }
                 let d = &data[..(data_len as usize / 2).min(data.len())];
@@ -530,7 +534,7 @@ pub fn apply_migration(owner: HWND, old_exe: &Path, new_exe: &Path, port: u16, r
     let off = switch::disabled_msi_rules();
     let plan = logic::migrate_with_history(&s.rules, &old_exe.to_string_lossy(), &new_exe.to_string_lossy(), port, reverse, &off);
     let now = logic::describe_migration(&plan, &s.rules);
-    if !logic::same_changes(&agreed, &now) {
+    if !logic::same_snapshot(&rules, &s.rules) || !logic::same_changes(&agreed, &now) {
         crate::viewer_log!("firewall move: not what was agreed to: {now:?}");
         return Err("The firewall rules changed in the meantime. No changes made. Look at them again.");
     }

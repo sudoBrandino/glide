@@ -596,11 +596,13 @@ fn narrowed(rules: &[Rule], old: &str, port: u16, name: &str) -> u32 {
 /// MSI's wide Private+Domain Allow rules. Derived directly from admin-protected Windows Firewall
 /// state so MSI upgrades cannot silently re-open narrowed rules even if HKCU state is cleared.
 ///
-/// Limited Block exceptions (e.g. blocking one IP beside a wide Allow) and non-` (kept)` disabled
-/// Block rules are ignored here because they can legitimately sit beside enabled standard MSI rules
-/// (Block beats Allow in Windows Firewall).
+/// A scoped Block can coexist with the MSI defaults. Once an Allow has been carried across,
+/// preserve its exceptions as part of that move, including after an upgrade.
 fn self_narrowed(rules: &[Rule], exe: &str, port: u16, name: &str) -> u32 {
     let (mut seen, mut open, mut blocked) = (false, 0, 0);
+    let carried = rules.iter().any(|r| {
+        r.for_exe(exe) && r.inbound && r.allow && r.name.ends_with(KEPT) && r.admits_tcp(port)
+    });
     for r in rules.iter().filter(|r| r.for_exe(exe) && r.inbound && r.prompt != Some(true) && !msi_name(&r.name)) {
         if !r.admits_tcp(port) {
             seen |= is_own_name(&r.name, name);
@@ -615,7 +617,7 @@ fn self_narrowed(rules: &[Rule], exe: &str, port: u16, name: &str) -> u32 {
             if r.enabled && !limited(r) {
                 open |= r.profiles;
             }
-        } else if (stuck_block(r) || (r.enabled && !limited(r))) && r.profiles & LAN != 0 {
+        } else if r.enabled && (carried || r.source == Source::Policy || !limited(r) || !r.special.is_empty()) && r.profiles & LAN != 0 {
             seen = true;
             blocked |= r.profiles;
         } else if kept && r.profiles & LAN != 0 {
@@ -886,6 +888,20 @@ pub fn describe_migration(plan: &FirewallMigration, rules: &[Rule]) -> Vec<Strin
     }
     lines.extend(plan.policy_notes.iter().cloned());
     lines
+}
+
+/// Compare the underlying properties too. Two distinct rules can have identical
+/// descriptions, and a retained rule can affect which changes are safe.
+pub fn same_snapshot(before: &[Rule], after: &[Rule]) -> bool {
+    if before.len() != after.len() {
+        return false;
+    }
+    let mut remaining: Vec<_> = before.iter().collect();
+    for rule in after {
+        let Some(i) = remaining.iter().position(|&r| r == rule) else { return false };
+        remaining.swap_remove(i);
+    }
+    true
 }
 
 /// The same changes, in whatever order Windows listed the rules: what the user agreed to is what
@@ -1335,7 +1351,9 @@ mod tests {
         let p = plan_move(&r);
         assert_eq!(p.disable, [0, 1]);
         assert_eq!(p.carry, [3, 2]);
-        assert_eq!(open(&moved(&r, &p), 7421), LAN);
+        let after = moved(&r, &p);
+        assert_eq!(open(&after, 7421), LAN);
+        assert!(!migrate_plan(&after, "", GLIDE, 7421, None).changes());
         // One that is off changes nothing for the others.
         let r = with(Rule { enabled: false, ..rule("maybe", false, PROTO_TCP, "7421", LAN, USER) });
         let p = plan_move(&r);
@@ -1715,11 +1733,16 @@ mod tests {
         r.push(Rule { remote_addresses: "10.0.0.1".into(), ..rule(APP_RULE, true, PROTO_TCP, "7421", LAN, USER) });
         let lines = |r: &[Rule]| describe_migration(&migrate_plan(r, USER, GLIDE, 7421, Some(7420)), r);
         let agreed = lines(&r);
+        let before = r.clone();
         r.reverse();
+        assert!(same_snapshot(&before, &r));
         assert_ne!(lines(&r), agreed);
         assert!(same_changes(&lines(&r), &agreed));
         // Another address, or one rule more, is something else.
         let old = r.iter().position(|x| x.for_exe(USER)).unwrap();
+        r[old].remote_ports = "*".into();
+        assert!(same_changes(&lines(&r), &agreed));
+        assert!(!same_snapshot(&before, &r));
         r[old].remote_addresses = "*".into();
         assert!(!same_changes(&lines(&r), &agreed));
         assert!(!same_changes(&agreed[1..], &agreed));
