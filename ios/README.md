@@ -16,11 +16,25 @@ Controls a Mac, a Windows PC or a Linux computer that runs Glide. How it works a
    Computer**) and turn on **Allow this computer to be controlled**. A Mac asks for two permissions, and Windows or Linux
    may ask about the firewall.
 2. On the same page choose **Pair a computer** (on a Mac: **Pair New Viewer…**).
-3. In the app, allow it to find devices in your network. The computer shows up; tap **Pair**, or enter its address.
-4. The app shows six digits. A Mac shows them, too: compare. Windows and Linux ask for them: type them there.
+3. On your iPhone or iPad, allow Glide to find nearby devices. Tap **Pair** beside the computer, or choose
+   **Type its address** and tap **Connect** after entering it.
+4. The app shows six digits. On a Mac, compare them and confirm on both devices only if they match.
+   On Windows or Linux, type the digits on the computer. If it accepts them, tap **Yes, accepted** in the app.
 
-Both must be in the same network, or connected with a VPN such as Tailscale. Once paired, a computer can also be reached
-through a [meeting point](../meet/README.md), a small server of your own: **Settings → From anywhere**. There is no public one.
+Pair on the same network or over a VPN. For a computer saved with a `.local` name, connect once at home.
+Away from home, turn on a [VPN that reaches the computer](../docs/USER_GUIDE.md#find-a-computer-and-reconnect-over-a-vpn)
+and tap its picture again. You can also use your own [meeting point](../meet/README.md) under **Settings → From anywhere**
+after pairing. There is no public one.
+
+## In a session
+
+Tap the thin handle at the screen edge, then **More → Whole picture** to see the entire desktop without
+swiping. This works with older hosts. In 1.1, **More → Match iPad** also lets you
+[fit a supported Mac display to the iPad window](../docs/USER_GUIDE.md#match-a-mac-to-the-ipad-window-11).
+Choose **Resize this Mac display…** for your existing windows. An extra virtual display is a separate desktop.
+
+The [iPhone and iPad guide](../docs/USER_GUIDE.md#iphone-and-ipad) covers finding saved computers, limiting
+frame rate and pinning shortcuts in 1.1. See also [file transfers and folder search](../docs/USER_GUIDE.md#files-on-iphone-and-ipad).
 
 ## Build
 
