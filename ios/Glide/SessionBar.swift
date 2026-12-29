@@ -331,7 +331,7 @@ private struct MoreMenu: View {
             let extra = UIAction(title: "Fit virtual display", attributes: .disabled) { _ in }
             extra.subtitle = s.otherDisplays.contains(where: { $0.isGlideVirtual })
                 ? "The virtual display is unavailable here."
-                : "Enable an extra display on the Mac and reconnect for a separate desktop."
+                : "Enable an extra display on the Mac and reconnect."
             options.append(extra)
         }
         let local = entry("Fit whole desktop", "arrow.down.right.and.arrow.up.left", isOn: s.ipadDisplay == .whole || s.matchResult == .unavailable) {
