@@ -134,8 +134,19 @@ pub struct Computers {
     reveal: bool,
     /// Give the list the keyboard.
     focus_list: bool,
+    search_keys: SearchKeys,
     /// What was typed on the list just now, to find a name by it.
     typed: (String, f64),
+}
+
+#[derive(Default)]
+struct SearchKeys {
+    /// Both windows handle Filter after the whole batch of input, possibly several egui passes.
+    filtering: bool,
+    /// Return came with the edit, before set_rows.
+    submit: bool,
+    /// An arrow key chose this computer. An automatic selection isn't a choice.
+    chosen: Option<String>,
 }
 
 const SIDE: f32 = 224.0;
@@ -187,6 +198,12 @@ impl Computers {
         let moved = prefer.is_some();
         self.selected = prefer.filter(has).or_else(|| before.clone().filter(has)).or_else(|| rows.iter().find(|r| r.active).or(rows.first()).map(|r| r.id.clone()));
         self.reveal |= moved || self.selected != before;
+        // A later refresh mustn't turn an unanswered or ambiguous search into a connection,
+        // or substitute another computer before the next frame.
+        if self.search_keys.submit && (rows.len() != 1 || (!self.search_keys.filtering && rows != self.rows)) {
+            self.search_keys.submit = false;
+        }
+        self.search_keys.filtering = false;
         self.rows = rows;
     }
 
@@ -246,6 +263,7 @@ impl Computers {
     pub fn clear_filters(&mut self) {
         self.search.clear();
         self.favorites = false;
+        self.search_keys = SearchKeys::default();
     }
 
     /// Draws the window and returns what the user chose.
@@ -256,14 +274,13 @@ impl Computers {
         let win = ctx.content_rect();
         ui.painter().rect_filled(win, 0.0, c.bg);
         self.menus(&ctx, &mut out);
-        if self.menu.is_none() && self.sheet.is_none() {
-            self.keys(&ctx, &mut out);
-        }
+        let search_key = if self.menu.is_none() && self.sheet.is_none() { self.keys(&ctx, &mut out) } else { None };
         let side = if self.facts.app && win.width() >= 700.0 { SIDE } else { 0.0 };
         if side > 0.0 {
             self.sidebar(ui, Rect::from_min_size(win.min, vec2(side, win.height())), &mut out);
         }
         self.content(ui, Rect::from_min_max(pos2(win.left() + side, win.top()), win.max), side == 0.0, &mut out);
+        self.finish_search(&ctx, search_key, &mut out);
         self.sheets(&ctx, &mut out);
         out
     }
@@ -271,20 +288,68 @@ impl Computers {
     // -----------------------------------------------------------------------------------------
     // Keyboard
 
-    fn keys(&mut self, ctx: &Context, out: &mut Vec<Action>) {
-        if w::field_menu_open(ctx) {
+    fn finish_search(&mut self, ctx: &Context, key: Option<Key>, out: &mut Vec<Action>) {
+        if key == Some(Key::Escape) {
+            if self.search.is_empty() {
+                out.push(Action::Close);
+            } else {
+                self.search.clear();
+                if !out.contains(&Action::Filter) {
+                    out.push(Action::Filter);
+                }
+            }
+        }
+        if out.contains(&Action::Filter) {
+            self.search_keys = SearchKeys { filtering: true, ..Default::default() };
+        }
+        if self.search_keys.filtering {
+            // A click or a shortcut in the same batch still refers to the previous list.
+            out.retain(|a| !matches!(a, Action::Connect { .. }));
+        }
+        if self.sheet.is_some() || self.menu.is_some() || !ctx.memory(|m| m.has_focus(id("search"))) || !ctx.input(|i| i.focused) || w::field_menu_open(ctx) {
+            self.search_keys.submit = false;
+            self.search_keys.chosen = None;
             return;
+        }
+        let submit = std::mem::take(&mut self.search_keys.submit) || key == Some(Key::Enter);
+        if !submit || out.iter().any(|a| *a != Action::Filter) {
+            return;
+        }
+        if self.search_keys.filtering {
+            self.search_keys.submit = true;
+            return;
+        }
+        let Some(r) = self.current() else { return };
+        let intended = match &self.search_keys.chosen {
+            Some(chosen) => r.id == *chosen,
+            None => !self.search.trim().is_empty() && self.rows.len() == 1,
+        };
+        if intended {
+            self.connect(r, false, out);
+        }
+    }
+
+    /// Take Return and Escape before the field can lose focus, but apply them after it has
+    /// processed any text that arrived with the key.
+    fn keys(&mut self, ctx: &Context, out: &mut Vec<Action>) -> Option<Key> {
+        if w::field_menu_open(ctx) {
+            return None;
         }
         let typing = ctx.memory(|m| m.focused()) == Some(id("search"));
         let on_list = self.current().is_some_and(|r| ctx.memory(|m| m.focused()) == Some(row_id(&r.id)));
         let hit = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
         let alt = |k: Key| hit(Modifiers::ALT, k);
         if hit(Modifiers::COMMAND, Key::F) || alt(Key::S) {
+            self.focus_list = false;
+            self.search_keys.chosen = None;
+            self.search_keys.submit = false;
             ctx.memory_mut(|m| m.request_focus(id("search")));
+            select_all(ctx, id("search"), &self.search);
+            return None;
         }
         if hit(Modifiers::COMMAND, Key::N) || alt(Key::A) {
             self.edit(None, Draft::new_default());
-            return;
+            return None;
         }
         if hit(Modifiers::NONE, Key::F5) || alt(Key::R) {
             out.push(Action::Refresh);
@@ -304,14 +369,17 @@ impl Computers {
             out.push(Action::Organization);
         }
         if hit(Modifiers::NONE, Key::Escape) {
-            if typing && !self.search.is_empty() {
-                self.search.clear();
-                out.push(Action::Filter);
-            } else {
-                out.push(Action::Close);
+            // egui can drop focus on Escape before the field's first focus lock takes effect.
+            if typing || ctx.memory(|m| m.had_focus_last_frame(id("search"))) {
+                ctx.memory_mut(|m| m.request_focus(id("search")));
+                return Some(Key::Escape);
             }
+            out.push(Action::Close);
         }
-        let connect = alt(Key::C) || alt(Key::W) || ((on_list || typing) && hit(Modifiers::NONE, Key::Enter));
+        if typing && hit(Modifiers::NONE, Key::Enter) {
+            return Some(Key::Enter);
+        }
+        let connect = alt(Key::C) || alt(Key::W) || (on_list && hit(Modifiers::NONE, Key::Enter));
         let view_only = alt(Key::V);
         if let Some(r) = self.current().cloned() {
             if connect {
@@ -339,8 +407,8 @@ impl Computers {
                 }
             }
         }
-        if !(on_list || typing) || self.rows.is_empty() {
-            return;
+        if !(on_list || typing) || self.rows.is_empty() || self.search_keys.filtering {
+            return None;
         }
         let now = self.rows.iter().position(|r| Some(&r.id) == self.selected.as_ref()).unwrap_or(0);
         let last = self.rows.len() - 1;
@@ -375,8 +443,11 @@ impl Computers {
             self.reveal = true;
             if on_list {
                 ctx.memory_mut(|m| m.request_focus(row_id(&self.rows[to].id)));
+            } else {
+                self.search_keys.chosen = self.selected.clone();
             }
         }
+        None
     }
 
     fn connect(&self, r: &Row, view_only: bool, out: &mut Vec<Action>) {
@@ -1503,7 +1574,7 @@ mod tests {
         press(&mut w, &mut v, vec![key(Key::End, Modifiers::NONE)]);
         // One that can't be used doesn't connect, however it is asked.
         assert_eq!(press(&mut w, &mut v, vec![key(Key::Enter, Modifiers::NONE)]), vec![]);
-        // Searching, then Enter for what is selected; Escape clears the search first.
+        // Searching, then Enter for the only match. Escape clears the search first.
         press(&mut w, &mut v, vec![key(Key::F, Modifiers::COMMAND)]);
         assert_eq!(press(&mut w, &mut v, vec![Event::Text("st".into())]), vec![Action::Filter]);
         assert_eq!(v.search, "st");
@@ -1598,6 +1669,120 @@ mod tests {
         press(&mut w, &mut v, vec![]);
         let got = press(&mut w, &mut v, vec![key(Key::ArrowDown, Modifiers::NONE), key(Key::Enter, Modifiers::NONE)]);
         assert_eq!(got, vec![Action::Connect { id: "b".into(), view_only: false }], "not the one that was selected before");
+    }
+
+    #[test]
+    fn quick_connect_waits_for_the_last_edit() {
+        let (mut w, mut v) = (Window::new(DARK, (960.0, 640.0), 1.0), view());
+        let enter = key(Key::Enter, Modifiers::NONE);
+        // The window handles Filter after the whole batch, even when egui sees several passes.
+        let find = vec![key(Key::F, Modifiers::COMMAND), Event::Text("MacBook".into()), enter.clone()];
+        assert_eq!(press(&mut w, &mut v, find), [Action::Filter]);
+        assert_eq!(v.search, "MacBook");
+        assert!(w.surface.ctx.memory(|m| m.has_focus(id("search"))));
+        assert_eq!(v.selected.as_deref(), Some("a"), "the list didn't take the text as a shortcut");
+        v.set_rows(vec![rows().remove(1)], None);
+        assert_eq!(press(&mut w, &mut v, vec![]), [Action::Connect { id: "b".into(), view_only: false }]);
+
+        // Replace an old single match. The text and Return can also arrive in the very same pass.
+        press(&mut w, &mut v, vec![key(Key::S, Modifiers::ALT)]);
+        assert_eq!(press(&mut w, &mut v, vec![Event::Text("Office 10.0".into()), enter]), [Action::Filter]);
+        assert_eq!(v.search, "Office 10.0");
+        v.set_rows(vec![rows().remove(3)], None);
+        assert_eq!(press(&mut w, &mut v, vec![]), [Action::Connect { id: "d".into(), view_only: false }]);
+    }
+
+    #[test]
+    fn search_return_needs_one_match_or_an_explicit_choice() {
+        let (mut w, mut v) = (Window::new(DARK, (960.0, 640.0), 1.0), view());
+        let enter = key(Key::Enter, Modifiers::NONE);
+        let local = row("a", "Studio", "studio.local");
+        let org = row("org:b", "Studio", "PC · Glide Cloud");
+        v.set_rows(vec![local.clone()], None);
+        press(&mut w, &mut v, vec![]);
+        assert!(press(&mut w, &mut v, vec![key(Key::S, Modifiers::ALT), enter.clone()]).is_empty());
+        assert_eq!(press(&mut w, &mut v, vec![Event::Text("  ".into())]), [Action::Filter]);
+        v.set_rows(vec![local.clone()], None);
+        assert!(press(&mut w, &mut v, vec![enter.clone()]).is_empty());
+        assert_eq!(press(&mut w, &mut v, vec![Event::Text("Studio".into())]), [Action::Filter]);
+        v.set_rows(vec![local.clone(), org.clone()], None);
+        assert!(press(&mut w, &mut v, vec![enter.clone()]).is_empty());
+        let choose = vec![key(Key::ArrowDown, Modifiers::NONE), enter.clone()];
+        assert_eq!(press(&mut w, &mut v, choose), [Action::Connect { id: org.id.clone(), view_only: false }]);
+        assert_eq!(press(&mut w, &mut v, vec![key(Key::V, Modifiers::ALT)]), [Action::Connect { id: org.id.clone(), view_only: true }]);
+        assert!(press(&mut w, &mut v, vec![key(Key::T, Modifiers::ALT)]).is_empty());
+        v.set_rows(vec![local], None);
+        assert!(press(&mut w, &mut v, vec![enter]).is_empty(), "the fallback isn't the computer chosen with Down");
+        assert_eq!(press(&mut w, &mut v, vec![key(Key::Escape, Modifiers::NONE)]), [Action::Filter]);
+        assert!(v.search.is_empty());
+        assert_eq!(press(&mut w, &mut v, vec![key(Key::Escape, Modifiers::NONE)]), [Action::Close]);
+    }
+
+    #[test]
+    fn a_pending_return_cannot_survive_a_new_filter_or_an_ambiguous_answer() {
+        let (mut w, mut v) = (Window::new(DARK, (960.0, 640.0), 1.0), view());
+        press(&mut w, &mut v, vec![]);
+        let find = || vec![key(Key::F, Modifiers::COMMAND), Event::Text("Mac".into()), key(Key::Enter, Modifiers::NONE)];
+        assert_eq!(press(&mut w, &mut v, find()), [Action::Filter]);
+        v.set_rows(vec![rows().remove(0), rows().pop().unwrap()], None);
+        v.set_rows(vec![rows().remove(0)], None);
+        assert!(press(&mut w, &mut v, vec![]).is_empty(), "a refresh can't revive Return");
+        assert_eq!(press(&mut w, &mut v, find()), [Action::Filter]);
+        assert_eq!(press(&mut w, &mut v, vec![key(Key::F, Modifiers::ALT)]), [Action::Filter]);
+        v.set_rows(vec![rows().remove(0)], None);
+        assert!(press(&mut w, &mut v, vec![]).is_empty());
+        assert_eq!(press(&mut w, &mut v, vec![key(Key::Escape, Modifiers::NONE)]), [Action::Filter]);
+        assert!(v.search.is_empty() && v.favorites);
+    }
+
+    #[test]
+    fn search_return_uses_filtered_rows_and_connection_rules() {
+        let (mut w, mut v) = (Window::new(DARK, (960.0, 640.0), 1.0), view());
+        let enter = key(Key::Enter, Modifiers::NONE);
+        let peer = rows().remove(6);
+        let offline = rows().pop().unwrap();
+        // The window also matches tags and tailnet names which aren't in the displayed Row.
+        assert_eq!(press(&mut w, &mut v, vec![key(Key::F, Modifiers::COMMAND), Event::Text("tag:studio".into())]), [Action::Filter]);
+        v.set_rows(vec![], None);
+        assert!(press(&mut w, &mut v, vec![enter.clone()]).is_empty());
+        v.set_rows(vec![peer.clone(), offline.clone()], None);
+        assert!(press(&mut w, &mut v, vec![enter.clone()]).is_empty(), "both matches count");
+        v.set_rows(vec![offline], None);
+        assert!(press(&mut w, &mut v, vec![enter.clone()]).is_empty());
+        v.set_rows(vec![peer.clone()], None);
+        v.facts.opening.push(peer.id.clone());
+        assert!(press(&mut w, &mut v, vec![enter.clone()]).is_empty());
+        v.facts.opening.clear();
+        assert_eq!(press(&mut w, &mut v, vec![enter]), [Action::Connect { id: peer.id.clone(), view_only: false }]);
+        assert!(press(&mut w, &mut v, vec![key(Key::V, Modifiers::ALT)]).is_empty());
+    }
+
+    #[test]
+    fn quick_connect_cannot_follow_a_replaced_result_or_open_behind_a_sheet() {
+        let (mut w, mut v) = (Window::new(DARK, (960.0, 640.0), 1.0), view());
+        let find = || vec![key(Key::F, Modifiers::COMMAND), Event::Text("Studio".into()), key(Key::Enter, Modifiers::NONE)];
+        assert_eq!(press(&mut w, &mut v, find()), [Action::Filter]);
+        let studio = row("a", "Studio", "studio.local");
+        v.set_rows(vec![studio.clone()], None);
+        v.set_rows(vec![row("a", "Studio", "studio2.local")], None);
+        assert!(press(&mut w, &mut v, vec![]).is_empty());
+        assert_eq!(press(&mut w, &mut v, find()), [Action::Filter]);
+        v.set_rows(vec![studio], None);
+        v.edit(None, Draft::new_default());
+        assert!(press(&mut w, &mut v, vec![]).is_empty());
+        assert!(press(&mut w, &mut v, vec![key(Key::Escape, Modifiers::NONE)]).is_empty());
+    }
+
+    #[test]
+    fn escape_cancels_quick_connect_even_in_the_first_batch() {
+        let (mut w, mut v) = (Window::new(DARK, (960.0, 640.0), 1.0), view());
+        let keys = vec![key(Key::F, Modifiers::COMMAND), Event::Text("Studio".into()), key(Key::Enter, Modifiers::NONE), key(Key::Escape, Modifiers::NONE)];
+        assert_eq!(press(&mut w, &mut v, keys), [Action::Filter, Action::Filter]);
+        assert!(v.search.is_empty() && w.surface.ctx.memory(|m| m.has_focus(id("search"))));
+        v.set_rows(vec![rows().remove(0)], None);
+        assert!(press(&mut w, &mut v, vec![]).is_empty());
+        assert_eq!(press(&mut w, &mut v, vec![Event::Text("Mac".into()), key(Key::Escape, Modifiers::NONE)]), [Action::Filter]);
+        assert!(v.search.is_empty());
     }
 
     /// A button held for long still works when it is released, as everywhere on Windows, and how
