@@ -22,6 +22,12 @@ public enum FindAgain {
         return withUnsafeBytes(of: &a) { $0[0] & 0xFE == 0xFC }
     }
 
+    /// An mDNS name (`studio.local`) that only resolves on the local subnet, not across VLANs or an L3 VPN.
+    public static func isLocalName(_ host: String) -> Bool {
+        let h = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        return h.count > 6 && !h.contains(where: \.isWhitespace) && h.hasSuffix(".local")
+    }
+
     /// `::ffff:192.168.1.20` → `192.168.1.20`; no brackets, no zone.
     static func unmapped(_ ip: String) -> String {
         let s = Tailscale.bareIP(ip)
@@ -68,25 +74,49 @@ public enum FindAgain {
     }
 
     /// The addresses to dial, in order. `before`: Tailscale's, if any (`Tailscale.resolveDial`), then
-    /// where the computer was found the last time. `saved`: the index of the saved address; only its
-    /// own failure is reported. After it: its names on the network, and the `others` that the computer is
-    /// paired under.
-    public static func candidates(_ resolved: [ViewerTarget], target: ViewerTarget, pin: PinnedHostEntry?, others: [ViewerTarget] = [], skipBefore: Bool) -> (all: [ViewerTarget], saved: Int) {
+    /// where the computer was found the last time (for saved private IPs). `saved`: the index of the
+    /// saved address; only its own failure is reported. After it: its names on the network (and, for
+    /// `.local` mDNS names that don't cross an L3 VPN, its unicast DNS name, last private IP, and
+    /// reported LAN card IPs), plus the `others` that the computer is paired under.
+    public static func candidates(_ resolved: [ViewerTarget], target: ViewerTarget, pin: PinnedHostEntry?, others: [ViewerTarget] = [], wakeCards: [PowerCard] = [], skipBefore: Bool) -> (all: [ViewerTarget], saved: Int) {
         var before = skipBefore ? [] : resolved.filter { $0 != target }
         guard let pin, pin.keyData != nil else { return (before + [target], before.count) }
         // It is paired, so its port is known.
         let target = target.dialed(pin.port)
         before = before.map { $0.dialed(pin.port) }
-        guard applies(target.host) else { return (before + [target] + others, before.count) }
-        if !skipBefore, let f = pin.foundAt.flatMap({ ViewerTarget.parse($0) }), f != target, applies(f.host) { before.append(f) }
-        let names = (pin.networkNames ?? []).map { ViewerTarget(host: $0, port: target.port) }
-        return (before + [target] + names + others.filter { !names.contains($0) }, before.count)
+        if applies(target.host) {
+            if !skipBefore, let f = pin.foundAt.flatMap({ ViewerTarget.parse($0) }), f != target, applies(f.host) { before.append(f) }
+            let names = (pin.networkNames ?? []).map { ViewerTarget(host: $0, port: target.port) }
+            return (before + [target] + names + others.filter { !names.contains($0) }, before.count)
+        }
+        if isLocalName(target.host) {
+            let savedHost = target.host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            var after: [ViewerTarget] = []
+            func add(_ cand: ViewerTarget) {
+                let h = cand.host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                guard h != savedHost, !before.contains(cand), !after.contains(cand) else { return }
+                after.append(cand)
+            }
+            for n in pin.networkNames ?? [] where !isLocalName(n) { add(ViewerTarget(host: n, port: target.port)) }
+            if let f = pin.foundAt.flatMap({ ViewerTarget.parse($0) }), applies(f.host) { add(f.dialed(target.port)) }
+            var cards = 0
+            for c in wakeCards where c.isUsable && applies(c.ip.description) {
+                add(ViewerTarget(host: c.ip.description, port: target.port))
+                cards += 1
+                if cards >= 4 { break }
+            }
+            for n in pin.networkNames ?? [] where isLocalName(n) { add(ViewerTarget(host: n, port: target.port)) }
+            for o in others { add(o) }
+            return (before + [target] + after, before.count)
+        }
+        return (before + [target] + others, before.count)
     }
 
-    /// The address to try first next time: where the computer was found, or nil when it still has the
-    /// saved one. `peer`: where this session is connected to; `before`: what was kept until now.
+    /// The address to try first next time (for private IPs), or as a VPN fallback (for `.local` names):
+    /// where the computer was found, or nil when it still has the saved IP. `peer`: where this session
+    /// is connected to; `before`: what was kept until now.
     public static func foundAt(target: ViewerTarget, peer: String?, before: String?) -> String? {
-        guard let peer, applies(peer), applies(target.host) else { return before }  // Tailscale: says nothing
+        guard let peer, applies(peer), applies(target.host) || isLocalName(target.host) else { return before }  // Tailscale: says nothing
         let p = unmapped(peer)
         return p == unmapped(target.host) ? nil : ViewerTarget(host: p, port: target.port).display
     }

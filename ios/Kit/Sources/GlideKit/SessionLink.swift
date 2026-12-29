@@ -1058,9 +1058,10 @@ public final class SessionLink: @unchecked Sendable {
         DirectWay.ways(to: setup.target, first: carrier == nil ? nil : ViewerTarget(host: "from anywhere", port: 1), in: c, networks: setup.networks()).filter { !noWay.contains($0.target.pinKey) }
     }
 
-    /// Its names in the local network, for when the router gave it a new address (`FindAgain`).
+    /// Its names in the local network (and, for `.local` addresses over a VPN, its unicast DNS name and
+    /// remembered private IPs) (`FindAgain`).
     private func names(_ c: ViewerConfig) -> [ViewerTarget] {
-        let f = FindAgain.candidates([], target: setup.target, pin: c.pinnedHosts[setup.target.pinKey], skipBefore: true)
+        let f = FindAgain.candidates([], target: setup.target, pin: c.pinnedHosts[setup.target.pinKey], wakeCards: c.wakeCards(for: setup.target), skipBefore: true)
         return Array(f.all.dropFirst(f.saved + 1))
     }
 
@@ -1607,14 +1608,25 @@ public final class SessionLink: @unchecked Sendable {
         let target = setup.target, id = setup.connectionID, hostName = state.hostName
         // Another way than the address says nothing about where that one leads.
         let peer = way == nil && carrier == nil ? channel?.connection.currentPath?.remoteEndpoint.flatMap(Self.address) : nil
+        var pinnedKey: Data?
         if let e = store.update({ c in
             c.markConnected(id: id, target: target, at: Date())
             c.nameByHost(hostName, id: id, target: target)
             if let key = c.pinnedKey(for: target) {
+                pinnedKey = key
                 c.renamePin(target, key: key, name: hostName)
                 c.rememberPlace(target, key: key, hostName: hostName, dns: nil, peer: peer)
             }
         }) { log("\(e)") }
+        if let peer, let key = pinnedKey, FindAgain.applies(peer), FindAgain.applies(target.host) || FindAgain.isLocalName(target.host) {
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                guard let dns = FindAgain.reverseLookup(peer) else { return }
+                self?.queue.async {
+                    guard let self else { return }
+                    if let e = self.store.update({ $0.rememberPlace(target, key: key, hostName: hostName, dns: dns, peer: peer) }) { self.log("\(e)") }
+                }
+            }
+        }
         before?.close()  // the host has ended it by now
         before = nil
         if let knownAs {

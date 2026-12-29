@@ -111,4 +111,49 @@ import Testing
         c.rememberPlace(target, key: Data(repeating: 1, count: 32), hostName: "X", dns: nil, peer: "192.168.1.99")
         #expect(c.pinnedHosts[target.pinKey] == p)
     }
+
+    @Test func localMdnsNamesFallBackToUnicastDNSLastIPAndWakeCards() throws {
+        for ok in ["studio.local", "Studio-Mac.LOCAL.", "a.local"] { #expect(FindAgain.isLocalName(ok), "\(ok)") }
+        for no in [".local", "local", "studio.lan", "10.0.1.4", "a b.local", ""] { #expect(!FindAgain.isLocalName(no), "\(no)") }
+
+        let local = ViewerTarget(host: "studio.local", port: 7420)
+        var c = ViewerConfig()
+        c.pin(local, key: key, name: "Studio", at: Date(timeIntervalSince1970: 0), port: 7420)
+        c.rememberPlace(local, key: key, hostName: "Studio", dns: "studio.example.lan", peer: "10.0.1.4")
+        let p = try #require(c.pinnedHosts[local.pinKey])
+        #expect(p.foundAt == "10.0.1.4:7420")
+        #expect(p.networkNames == ["studio.example.lan", "studio.local"])
+        // Tailscale peer never overwrites remembered LAN IP.
+        c.rememberPlace(local, key: key, hostName: "Studio", dns: nil, peer: "100.100.1.2")
+        #expect(c.pinnedHosts[local.pinKey]?.foundAt == "10.0.1.4:7420")
+
+        let cards = [
+            PowerCard(mac: [2, 0, 0, 0, 0, 1], ip: IPv4("10.0.1.4")!),
+            PowerCard(mac: [2, 0, 0, 0, 0, 2], ip: IPv4("10.0.1.5")!),
+            PowerCard(mac: [2, 0, 0, 0, 0, 3], ip: IPv4("100.100.1.2")!), // Tailscale: ignored
+            PowerCard(mac: [2, 0, 0, 0, 0, 4], ip: IPv4("8.8.8.8")!),     // public: ignored
+        ]
+        var pin = p
+        pin.networkNames = ["studio.example.lan", "studio.local", "renamed.local"]
+        let other = ViewerTarget(host: "10.8.0.2", port: 7420)
+        // `.local` stays first (`saved == 0`) so LAN mDNS is unaffected; fallbacks follow in priority order.
+        let res = FindAgain.candidates([], target: local, pin: pin, others: [other], wakeCards: cards, skipBefore: false)
+        #expect(res.saved == 0)
+        #expect(res.all.map(\.display) == [
+            "studio.local:7420",
+            "studio.example.lan:7420",
+            "10.0.1.4:7420",
+            "10.0.1.5:7420",
+            "renamed.local:7420",
+            "10.8.0.2:7420",
+        ])
+
+        // Existing `.local` pairing with only PowerCaps wake cards (no foundAt / DNS yet) still gets the LAN IP.
+        let legacyPin = PinnedHostEntry(key: key.hex, name: "Studio", paired: "")
+        let legacy = FindAgain.candidates([], target: local, pin: legacyPin, wakeCards: [cards[0]], skipBefore: true)
+        #expect(legacy.all.map(\.display) == ["studio.local:7420", "10.0.1.4:7420"])
+
+        // Unpaired `.local` never dials fallback IPs.
+        #expect(FindAgain.candidates([], target: local, pin: nil, wakeCards: cards, skipBefore: false).all == [local])
+    }
 }

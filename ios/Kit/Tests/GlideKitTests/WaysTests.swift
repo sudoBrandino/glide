@@ -122,6 +122,34 @@ final class WaysTests: XCTestCase {
         XCTAssertFalse(c.phases.contains(.idle), "\(c.phases)")
     }
 
+    /// A computer paired via Bonjour (`.local`) falls back cleanly when mDNS can't resolve (e.g. over an L3 VPN).
+    func testLocalMdnsFallbackAndRememberPlace() throws {
+        let (host, store) = try paired()
+        let key = try XCTUnwrap(store.load().pinnedKey(for: ViewerTarget(host: "127.0.0.1", port: host.port)))
+        let local = ViewerTarget(host: "no-such-glide-host.local", port: host.port)
+        store.update { c in
+            c.recognize(local, key: key)
+            c.rememberPlace(local, key: key, hostName: "Studio", dns: "studio.example.lan", peer: "10.0.1.4")
+        }
+        let saved = try store.load()
+        let pin = try XCTUnwrap(saved.pinnedHosts[local.pinKey])
+        XCTAssertEqual(pin.foundAt, "10.0.1.4:\(host.port)")
+        XCTAssertEqual(pin.networkNames, ["studio.example.lan", "studio.local"])
+        let cands = FindAgain.candidates([], target: local, pin: pin, wakeCards: [PowerCard(mac: [2, 0, 0, 0, 0, 1], ip: IPv4("10.0.1.5")!)], skipBefore: true)
+        XCTAssertEqual(cands.saved, 0)
+        XCTAssertEqual(cands.all.map(\.display), [
+            "no-such-glide-host.local:\(host.port)",
+            "studio.example.lan:\(host.port)",
+            "10.0.1.4:\(host.port)",
+            "10.0.1.5:\(host.port)",
+            "studio.local:\(host.port)",
+        ])
+        // End-to-end: dialing the unresolvable `.local` target hurries the fallback race and connects via the paired address.
+        let c = Client(host, identity: me, store: store, at: "no-such-glide-host.local")
+        streams(c, host)
+        XCTAssertFalse(c.phases.contains(.idle), "\(c.phases)")
+    }
+
     private final class Place: @unchecked Sendable {
         private let lock = NSLock()
         private var now: [WakeNetwork]

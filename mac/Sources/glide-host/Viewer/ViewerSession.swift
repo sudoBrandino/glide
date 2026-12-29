@@ -1102,7 +1102,7 @@ final class ViewerSession: NSObject, KeySink {
         }
         let saved = try? ViewerStore.load()
         (dialCandidates, savedIndex) = FindAgain.candidates(candidatesProvider?() ?? [], target: target, pin: saved?.pinnedHosts[target.pinKey],
-                                                            others: saved?.otherAddresses(of: target) ?? [], skipBefore: skipSubstitutes)
+                                                            others: saved?.otherAddresses(of: target) ?? [], wakeCards: saved?.wakeCards(for: target) ?? [], skipBefore: skipSubstitutes)
         savedFailure = nil
         prepareAway()
         guard let saved, startRace(saved) else { return connectCandidate(index: 0, gen: gen) }
@@ -1622,7 +1622,7 @@ final class ViewerSession: NSObject, KeySink {
     /// Keeps where this computer is now and what it is called on the network (`FindAgain`). The lookup of
     /// the name can be slow: in the background.
     private func rememberPlace(key: Data, hostName: String) {
-        guard FindAgain.applies(target.host) else { return }
+        guard FindAgain.applies(target.host) || FindAgain.isLocalName(target.host) else { return }
         // Another way than the address says nothing about where that one leads.
         let t = target, peer = way == nil ? channel?.connection.currentPath?.remoteEndpoint.flatMap(Session.hostString) : nil
         ViewerStore.update { $0.rememberPlace(t, key: key, hostName: hostName, dns: nil, peer: peer) }

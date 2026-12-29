@@ -584,12 +584,15 @@ ordinary keys, and media keys stay with the Mac.
 
 ## When a computer's address changes
 
-Routers now and then give a computer a new address. Every viewer (Mac, Windows, Linux) finds a paired
-computer again by itself. After a session it keeps, with the pin, the names that computer has on your
-network: its own name (`studio.local`) and what your router's DNS calls its address (`studio.lan`). If the
-saved address doesn't answer, or another computer has it now, the viewer tries those names. Only the
-pinned key decides that it is the same computer; if none of them leads to it, you see what the saved
-address said, as before. The new address is tried first the next time.
+Routers now and then give a computer a new address, and `.local` Bonjour names don't resolve across
+VLANs or L3 VPNs. Every viewer (iPhone, iPad, Mac, Windows, Linux) handles both automatically for
+paired computers. After a session it keeps, with the pin, the names that computer has on your
+network — its own name (`studio.local`) and what your router's DNS calls its address (`studio.lan`)
+— along with its last private IP. If a saved private IP stops answering, the viewer tries those
+names and tries the new IP first next time. If a saved `.local` name doesn't resolve (for example
+over a WireGuard VPN), the viewer falls back to the computer's unicast DNS name, its last private
+IP, and the LAN addresses it reported. Only the pinned key decides that it is the same computer; if
+none of them leads to it, you see what the saved address said, as before.
 
 Only for a saved private address (such as `192.168.1.20`) of a computer you have paired with. Tailscale
 addresses don't change, and a name you saved is looked up each time anyway. It can't work when the network

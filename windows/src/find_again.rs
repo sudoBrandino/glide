@@ -23,6 +23,53 @@ pub fn applies(target: &str) -> bool {
     ip_of(target).is_some_and(can_change)
 }
 
+/// An mDNS name (`studio.local`) that only resolves on the local subnet, not across VLANs or an L3 VPN.
+pub fn is_local_name(target: &str) -> bool {
+    let parsed = crate::net::parse_addr(target);
+    let host = parsed.rsplit_once(':').map_or(parsed.as_str(), |(h, _)| h);
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    host.len() > ".local".len() && !host.bytes().any(|b| b.is_ascii_whitespace()) && host.ends_with(".local")
+}
+
+/// Ordered fallback `HOST:PORT` candidates for a paired `.local` target when mDNS doesn't reach it
+/// (such as across VLANs or over an L3 VPN): unicast DNS names, last private peer IP (`found_at`),
+/// up to four usable private LAN card IPs (`wake_ips`), other `.local` names, then `others`.
+pub fn local_fallbacks(target: &str, names: &[String], found_at: Option<&str>, wake_ips: &[IpAddr], others: &[String]) -> Vec<String> {
+    if !is_local_name(target) {
+        return Vec::new();
+    }
+    let parsed = crate::net::parse_addr(target);
+    let Some((raw_host, port_str)) = parsed.rsplit_once(':') else { return Vec::new() };
+    let Ok(port) = port_str.parse::<u16>() else { return Vec::new() };
+    let saved_host = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |addr: String| {
+        let p = crate::net::parse_addr(&addr);
+        let h = p.rsplit_once(':').map_or(p.as_str(), |(h, _)| h).trim().trim_end_matches('.').to_ascii_lowercase();
+        if h != saved_host && !out.iter().any(|o| o.eq_ignore_ascii_case(&p)) {
+            out.push(p);
+        }
+    };
+    for n in names.iter().filter(|n| !is_local_name(n)) {
+        push(format_host_port(n, port));
+    }
+    if let Some(at) = found_at.filter(|at| applies(at)) {
+        if let Some(ip) = ip_of(at) {
+            push(format_host_port(&ip.to_string(), port));
+        }
+    }
+    for ip in wake_ips.iter().copied().filter(|ip| can_change(crate::peers::canonical(*ip))).take(4) {
+        push(format_host_port(&crate::peers::canonical(ip).to_string(), port));
+    }
+    for n in names.iter().filter(|n| is_local_name(n)) {
+        push(format_host_port(n, port));
+    }
+    for o in others {
+        push(o.clone());
+    }
+    out
+}
+
 pub fn ip_of(target: &str) -> Option<IpAddr> {
     crate::net::parse_addr(target).parse::<SocketAddr>().ok().map(|a| crate::peers::canonical(a.ip()))
 }
@@ -105,13 +152,14 @@ pub fn try_names<T>(target: &str, names: &[String], others: &[String], pinned: O
     None
 }
 
-/// The address to try first next time: where the computer was found, or None when it still has the
-/// saved one. `peer`: where this session is connected to; `before`: what was kept until now.
+/// The address to try first next time (for private IPs), or as a VPN fallback (for `.local` names):
+/// where the computer was found, or None when it still has the saved IP. `peer`: where this session
+/// is connected to; `before`: what was kept until now.
 pub fn found_at(target: &str, peer: Option<SocketAddr>, before: Option<&str>) -> Option<String> {
     let peer = peer.map(|p| SocketAddr::new(crate::peers::canonical(p.ip()), p.port()));
     match peer {
         // Through Tailscale: says nothing about the local network.
-        Some(p) if can_change(p.ip()) && applies(target) => (ip_of(target) != Some(p.ip())).then(|| p.to_string()),
+        Some(p) if can_change(p.ip()) && (applies(target) || is_local_name(target)) => (ip_of(target) != Some(p.ip())).then(|| p.to_string()),
         _ => before.map(str::to_string),
     }
 }
@@ -189,6 +237,35 @@ mod tests {
         assert_eq!(found_at("192.168.1.20:7420", peer("100.100.1.2:7420"), Some("192.168.1.35:7420")).as_deref(), Some("192.168.1.35:7420"));
         assert_eq!(found_at("192.168.1.20:7420", None, None), None);
         assert_eq!(found_at("studio.lan:7420", peer("192.168.1.35:7420"), None), None);
+        // A `.local` mDNS name keeps its last private peer IP as a VPN fallback, never Tailscale/public.
+        assert_eq!(found_at("studio.local:7420", peer("10.0.1.4:7420"), None).as_deref(), Some("10.0.1.4:7420"));
+        assert_eq!(found_at("studio.local:7420", peer("100.100.1.2:7420"), Some("10.0.1.4:7420")).as_deref(), Some("10.0.1.4:7420"));
+    }
+
+    #[test]
+    fn local_mdns_names_fall_back_to_dns_last_ip_and_wake_cards() {
+        for ok in ["studio.local", "Studio-Mac.LOCAL.:7420", "a.local:7421"] {
+            assert!(is_local_name(ok), "{ok}");
+        }
+        for no in [".local", "local", "studio.lan:7420", "10.0.1.4:7420", "[fd12::1]:7420", "a b.local:7420", ""] {
+            assert!(!is_local_name(no), "{no}");
+        }
+        let wake = vec![
+            "10.0.1.4".parse().unwrap(),
+            "10.0.1.5".parse().unwrap(),
+            "100.100.1.2".parse().unwrap(), // Tailscale: ignored
+            "8.8.8.8".parse().unwrap(),     // public: ignored
+        ];
+        let names = vec!["studio.example.lan".into(), "studio.local".into(), "renamed.local".into()];
+        let others = vec!["10.8.0.2:7420".into()];
+        assert_eq!(
+            local_fallbacks("studio.local:7420", &names, Some("10.0.1.4:7420"), &wake, &others),
+            ["studio.example.lan:7420", "10.0.1.4:7420", "10.0.1.5:7420", "renamed.local:7420", "10.8.0.2:7420"]
+        );
+        // Existing `.local` pairing with only wake cards (no found_at or DNS yet) still gets the LAN IP.
+        assert_eq!(local_fallbacks("studio.local:7420", &[], None, &["10.0.1.4".parse().unwrap()], &[]), ["10.0.1.4:7420"]);
+        // Unicast DNS names aren't treated as `.local`.
+        assert!(local_fallbacks("studio.example.lan:7420", &names, Some("10.0.1.4:7420"), &wake, &others).is_empty());
     }
 
     /// The pinned key decides; without a pin, or for an address that can't change, nothing is dialed.
