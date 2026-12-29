@@ -1189,6 +1189,11 @@ mod tests {
         assert_eq!(p.disable.iter().map(|&i| after[i].name.as_str()).collect::<Vec<_>>(), [APP_DOMAIN_RULE]);
         assert!(p.carry.is_empty() && p.remove.is_empty() && p.notes.is_empty());
         assert_eq!(turned_off(&p, &after, &off), off);
+        // Case-insensitive match and deduplication of previously disabled MSI rule names.
+        let lower = vec![APP_DOMAIN_RULE.to_lowercase()];
+        let p_ci = migrate_plan(&after, "", GLIDE, &lower);
+        assert_eq!(p_ci.disable, p.disable);
+        assert_eq!(turned_off(&p_ci, &after, &lower), lower);
         assert!(!migrate_plan(&moved(&after, &p), "", GLIDE, &off).changes());
         assert!(!migrate_plan(&after, "", GLIDE, &[]).changes());
     }

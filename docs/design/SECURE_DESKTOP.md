@@ -687,15 +687,15 @@ steps 3 to 5.
 
 | | What happens | Today |
 |---|---|---|
-| Settings, pairings, saved computers, keys, Cloud enrollment (`%APPDATA%\Glide`) | stay where they are; both installs use the same folder and account | works |
+| Settings, pairings, saved computers, keys, Cloud enrollment (`%APPDATA%\Glide`) | stay where they are; both installs use the same folder and account | works; verified read-only before takeover (`win/glide_app/switch.rs`) |
 | The switch "Allow this computer to be controlled", "Open Glide when I sign in" | kept as saved | `app_migrate.rs` (`plan`) |
-| 0.7's shortcuts and sign-in entries | removed if they belong to the same folder | `app_migrate.rs` (`plan`, `is_ours`) |
-| Sign-in entry `HKCU\…\Run\Glide`, Start menu entry | must point to the installed Glide, or go if the MSI has its own | **missing.** `retarget` leaves them with a copy in another folder that still exists. Right for a copy in Downloads, wrong here |
-| Two Glides running | never. Today the second start hands over to the first, whichever folder it is in, so the old one would stay in charge | **missing:** compare the folder of the running Glide, and ask it to quit. The app has no such command yet; versions up to 0.9.4 need the way `install.ps1` stops Glide |
-| Old programs in `%LOCALAPPDATA%\Glide` | only Glide's own files are deleted. The logs are in the same folder and stay | `install.ps1` does this when uninstalling; the app can't yet |
-| Firewall rules | see below | `firewall.rs` finds the old ones; moving them is **missing** |
-| USB sharing | the shared devices stay; its firewall rule moves with the others | **missing** |
-| Pinned to the taskbar | Windows offers no way to change that; Glide says to pin it again | |
+| 0.7's shortcuts and sign-in entries | removed if they belong to the same folder | `app_migrate.rs` (`plan`, `is_ours`), `win/glide_app/switch.rs` (`finish`) |
+| Sign-in entry `HKCU\…\Run\Glide`, Start menu entry | must point to the installed Glide, or go if the MSI has its own | `app_migrate.rs` (`retarget_for_msi`), `win/glide_app/switch.rs` (`finish`) |
+| Two Glides running | never. The installed Glide detects a running per-user copy, asks it to hand over when idle, and starts cleanly once it exits | `ipc.rs` (`Msg::HandOver` / `HandOverReply`), `win/glide_app/switch.rs` (`request`, `answer`, `watch_msi_switch`); older copies (<= 0.9.4) fall back to `QuerySessions` and ask the user to quit when idle |
+| Old programs in `%LOCALAPPDATA%\Glide` | only Glide's own files are deleted. The logs are in the same folder and stay | `app_migrate.rs` (`is_safe_per_user_dir`, `removable_per_user_files`), `win/glide_app/switch.rs` (`finish`, `clear_update`; reparse points unlinked without traversal) |
+| Firewall rules | see below | `firewall.rs` (`migrate_plan`, `describe_migration`, `has_narrowed_rules`, `turned_off`), `win/firewall.rs` (`check_migration`, `apply_migration` via `elevated_policy`), surfaced in *This computer* and after `--from-switch` |
+| USB sharing | the shared devices stay; `usbipd.exe`'s firewall rule stays untouched on its own path | `config.json` stays; `firewall.rs` leaves `usbipd.exe` rules untouched |
+| Pinned to the taskbar | Windows offers no way to change that; Glide says to pin it again | noted in the switch guide and after takeover (`secure/settings.rs`, `win/settings.rs`) |
 
 **Firewall.** Rules belong to a program's path, so the old ones don't cover the installed Glide. The MSI
 adds its own for Private and Domain networks. A rule that the user narrowed, for example to certain
