@@ -578,6 +578,42 @@ import Testing
         #expect(status == FileStatus.nothing)
     }
 
+    /// A protected screen in one session holds every other session's clipboard too, even when it comes and
+    /// goes between polls (PROTOCOL.md §10.5).
+    @Test @MainActor func aProtectedScreenInOneSessionHoldsEverySessionsClipboard() async throws {
+        final class Token {}
+        let owner = Token()
+        let token = ObjectIdentifier(owner)
+        let host = End(.viewer(id: 1), switches: true, secrets: true)
+        let viewer = End(.host(formats: Self.withSwitch, maxBytes: 100), secrets: true)
+        defer { _ = owner; SessionTurns.shared.forget(id: token); host.close(); viewer.close() }
+        for e in [host, viewer] {
+            e.sync.isLocked = { SessionTurns.isAnyProtected ? true : false }
+            e.sync.isLockedMeanwhile = { SessionTurns.isAnyProtected ? true : false }
+        }
+        try await Self.settle()
+
+        // Copied right before a protected screen appears, before the next 4 Hz poll: `lookAll` runs once
+        // `isAnyProtected` is already true, so it stays here.
+        for e in [host, viewer] { e.copy("just before") }
+        SessionTurns.shared.set(id: token, shown: true, holds: true, keys: true)
+        #expect(SessionTurns.isAnyProtected)
+        #expect(ClipboardSync.lockAnswer() == true)
+
+        // Copied while protected, and the protected screen ends right away before the next poll:
+        // `lookAll` runs before `isAnyProtected` clears, so nothing leaks afterwards either.
+        for e in [host, viewer] { e.copy("while protected") }
+        SessionTurns.shared.forget(id: token)
+        #expect(!SessionTurns.isAnyProtected)
+        try await Self.settle()
+        #expect(host.sent.isEmpty && viewer.sent.isEmpty)
+
+        // Copies after the protected screen is gone sync normally again.
+        for e in [host, viewer] { e.copy("after") }
+        #expect(try await Self.wait { host.sent.count == 1 && viewer.sent.count == 1 })
+        #expect(host.sent.last?.text == "after" && viewer.sent.last?.text == "after")
+    }
+
     final class Messages: @unchecked Sendable {
         private let lock = NSLock()
         private var list: [FileMessage] = []
