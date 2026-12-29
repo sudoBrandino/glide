@@ -117,7 +117,7 @@ fn registry_strings(key: PCWSTR) -> Option<Vec<(String, String)>> {
 }
 
 /// Read each limit once. A failed getter must never turn into a wildcard on a copy.
-fn read_rule(r: &INetFwRule) -> Rule {
+fn read_rule(r: &INetFwRule) -> windows::core::Result<Rule> {
     let failed = std::cell::Cell::new(false);
     let text = |v: windows::core::Result<BSTR>| match v {
         Ok(b) => String::from_utf16_lossy(&b),
@@ -128,13 +128,14 @@ fn read_rule(r: &INetFwRule) -> Rule {
     };
     // SAFETY: COM properties on the live rule returned by the enumerator.
     unsafe {
+        let app = r.ApplicationName()?;
         let protocol = r.Protocol();
         let ports = matches!(protocol, Ok(logic::PROTO_TCP | 17));
         let (enabled, direction, action, profiles) = (r.Enabled(), r.Direction(), r.Action(), r.Profiles());
         let complete = protocol.is_ok() && enabled.is_ok() && direction.is_ok() && action.is_ok() && profiles.is_ok();
-        Rule {
+        Ok(Rule {
             name: text(r.Name()),
-            app: expand(&text(r.ApplicationName())),
+            app: expand(&String::from_utf16_lossy(&app)),
             enabled: enabled.is_ok_and(|b| b.as_bool()),
             inbound: direction.is_ok_and(|d| d == NET_FW_RULE_DIR_IN),
             allow: action.is_ok_and(|a| a == NET_FW_ACTION_ALLOW),
@@ -150,7 +151,7 @@ fn read_rule(r: &INetFwRule) -> Rule {
             profiles: profiles.map(|p| p as u32 & logic::PROFILE_ALL).unwrap_or(logic::PROFILE_ALL),
             source: Source::Local,
             prompt: None,
-        }
+        })
     }
 }
 
@@ -275,8 +276,15 @@ fn snapshot_of(policy: INetFwPolicy2, exe: &Path, name: &str, also: &[std::path:
             let inner = &v[0].Anonymous.Anonymous;
             let rule = if inner.vt == VT_DISPATCH { inner.Anonymous.pdispVal.as_ref().and_then(|d| d.cast::<INetFwRule>().ok()) } else { None };
             let _ = VariantClear(&mut v[0]);
+            if name.is_empty() && rule.is_none() {
+                return Err("Windows Firewall returned an unreadable rule.".into());
+            }
             if let Some(r) = rule {
-                let mut data = read_rule(&r);
+                let mut data = match read_rule(&r) {
+                    Ok(data) => data,
+                    Err(e) if name.is_empty() => return Err(format!("Windows Firewall program path: {e}")),
+                    Err(_) => continue,
+                };
                 if keep(&data) {
                     if name.is_empty() && !data.special.is_empty() {
                         return Err("Windows Firewall couldn’t read all the limits of a Glide rule.".into());
@@ -343,7 +351,7 @@ fn migration_paths(old: &Path, new: &Path) -> Vec<std::path::PathBuf> {
 /// HKCU state to find pending per-user rules.
 pub fn find_per_user_rules(new_exe: &Path, profile_roots: &[std::path::PathBuf]) -> Result<Vec<std::path::PathBuf>, String> {
     if profile_roots.is_empty() {
-        return Ok(Vec::new());
+        return Err("Glide couldn’t identify this user’s profile folders.".into());
     }
     let _com = Com::init();
     // SAFETY: COM is initialised above (`Com::init`).
@@ -378,9 +386,9 @@ pub fn find_per_user_rules(new_exe: &Path, profile_roots: &[std::path::PathBuf])
             let inner = &v[0].Anonymous.Anonymous;
             let rule = if inner.vt == VT_DISPATCH { inner.Anonymous.pdispVal.as_ref().and_then(|d| d.cast::<INetFwRule>().ok()) } else { None };
             let _ = VariantClear(&mut v[0]);
-            if let Some(app) = rule.and_then(|r| r.ApplicationName().ok()) {
-                consider(&String::from_utf16_lossy(&app));
-            }
+            let rule = rule.ok_or("Windows Firewall returned an unreadable rule.")?;
+            let app = rule.ApplicationName().map_err(|e| format!("Windows Firewall program path: {e}"))?;
+            consider(&String::from_utf16_lossy(&app));
         }
     }
     for (_, data) in registry_strings(POLICY_RULES).ok_or("Windows Firewall couldn’t read the managed rule store.")? {
@@ -455,7 +463,7 @@ fn copy_rule(list: &INetFwRules, from: &INetFwRule, source: &Rule, exe: &Path, t
         list.Add(&r)?;
         let finish = || -> windows::core::Result<()> {
             let stored = list.Item(temp)?;
-            let mut found = read_rule(&stored);
+            let mut found = read_rule(&stored)?;
             read_limits(&stored, &mut found);
             found.app = logic::norm_path(&found.app);
             let wanted = Rule { enabled: false, name: String::from_utf16_lossy(temp), app: logic::norm_path(&exe.to_string_lossy()), prompt: None, ..source.clone() };
@@ -848,7 +856,7 @@ mod tests {
                 while items.Next(&mut v, &mut got) == S_OK && got == 1 {
                     let rule = v[0].Anonymous.Anonymous.Anonymous.pdispVal.as_ref().and_then(|d| d.cast::<INetFwRule>().ok());
                     let _ = VariantClear(&mut v[0]);
-                    if let Some(x) = rule.filter(|x| read_rule(x).app == r.app) {
+                    if let Some(x) = rule.filter(|x| read_rule(x).is_ok_and(|data| data.app == r.app)) {
                         x.SetName(&name).unwrap();
                         list.Remove(&name).unwrap();
                         break;

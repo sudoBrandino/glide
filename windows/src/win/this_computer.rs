@@ -419,12 +419,13 @@ fn pending_move(exe: &Path, port: u16, reverse: Option<u16>) -> Option<String> {
     if super::packaged::is_packaged() || !app::msi_installed(exe) {
         return None;
     }
+    // A missing HKCU reminder cannot prove that adding wide defaults is safe.
+    const RETRY: &str = "Glide couldn’t check for previous Windows Firewall rules. Check again before repairing the firewall.";
     let sources = match migration_sources(exe) {
         Ok(s) => s,
         Err(e) => {
             crate::viewer_log!("firewall move scan: {e}");
-            return app::switch::pending(exe)
-                .map(|_| "Glide couldn’t check your previous Windows Firewall rules yet. Try moving them again.".into());
+            return Some(RETRY.into());
         }
     };
     let mut has_notes = false;
@@ -439,7 +440,7 @@ fn pending_move(exe: &Path, port: u16, reverse: Option<u16>) -> Option<String> {
             Ok(_) => {}
             Err(e) => {
                 crate::viewer_log!("firewall move check: {e}");
-                return Some("Glide couldn’t check your previous Windows Firewall rules yet. Try moving them again.".into());
+                return Some(RETRY.into());
             }
         }
     }
@@ -461,8 +462,7 @@ fn pending_move(exe: &Path, port: u16, reverse: Option<u16>) -> Option<String> {
         }
         Err(e) => {
             crate::viewer_log!("firewall move check: {e}");
-            app::switch::pending(exe)
-                .map(|_| "Glide couldn’t check your previous Windows Firewall rules yet. Try moving them again.".into())
+            Some(RETRY.into())
         }
     }
 }
