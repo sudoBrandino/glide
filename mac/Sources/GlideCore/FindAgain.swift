@@ -28,6 +28,18 @@ public enum FindAgain {
         return h.count > 6 && !h.contains(where: \.isWhitespace) && h.hasSuffix(".local")
     }
 
+    /// Strips `.local` from a single-label mDNS name (`studio.local` → `studio`) so the system resolver
+    /// can try VPN or LAN DNS search domains when mDNS doesn't reach the host.
+    public static func bareLocalName(_ host: String) -> String? {
+        let h = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard h.hasSuffix(".local") else { return nil }
+        let label = String(h.dropLast(6))
+        guard !label.isEmpty, label.utf8.count <= 63, !label.hasPrefix("-"), !label.hasSuffix("-"),
+              label.utf8.allSatisfy({ (0x61...0x7A).contains($0) || (0x30...0x39).contains($0) || $0 == 0x2D }),
+              label.utf8.contains(where: { (0x61...0x7A).contains($0) }) else { return nil }
+        return label
+    }
+
     /// `::ffff:192.168.1.20` → `192.168.1.20`; no brackets, no zone.
     static func unmapped(_ ip: String) -> String {
         let s = Tailscale.bareIP(ip)
@@ -105,6 +117,7 @@ public enum FindAgain {
                 cards += 1
                 if cards >= 4 { break }
             }
+            if let bare = bareLocalName(target.host) { add(ViewerTarget(host: bare, port: target.port)) }
             for n in pin.networkNames ?? [] where isLocalName(n) { add(ViewerTarget(host: n, port: target.port)) }
             for o in others { add(o) }
             return (before + [target] + after, before.count)

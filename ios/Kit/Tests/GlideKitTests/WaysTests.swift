@@ -142,11 +142,16 @@ final class WaysTests: XCTestCase {
             "studio.example.lan:\(host.port)",
             "10.0.1.4:\(host.port)",
             "10.0.1.5:\(host.port)",
+            "no-such-glide-host:\(host.port)",
             "studio.local:\(host.port)",
         ])
-        // End-to-end: dialing the unresolvable `.local` target hurries the fallback race and connects via the paired address.
-        let c = Client(host, identity: me, store: store, at: "no-such-glide-host.local")
+        // End-to-end over a VPN tunnel (no same-subnet direct way): fallback races immediately without the 1.5 s wait.
+        let vpnOnly = [WakeNetwork(ip: IPv4("10.9.0.2")!, prefix: 32, name: "utun0", isTunnel: true)]
+        XCTAssertEqual(DirectWay.othersDelay(for: local, networks: vpnOnly, hasDirect: false), 0)
+        let start = Date()
+        let c = Client(host, identity: me, store: store, at: "no-such-glide-host.local", networks: { vpnOnly })
         streams(c, host)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2.5)
         XCTAssertFalse(c.phases.contains(.idle), "\(c.phases)")
     }
 

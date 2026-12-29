@@ -14,6 +14,14 @@ public enum DirectWay {
     /// The computer's other addresses follow when the usual way has taken this long.
     public static let othersAfter: TimeInterval = 1.5
 
+    /// Delay before racing fallback addresses alongside the saved address. When dialing a `.local` mDNS
+    /// name while a VPN tunnel is active and no same-subnet direct way exists, mDNS will not cross the
+    /// L3 VPN — start pinned-key fallbacks immediately instead of waiting `othersAfter`.
+    public static func othersDelay(for target: ViewerTarget, networks: [WakeNetwork], hasDirect: Bool) -> TimeInterval {
+        if !hasDirect && FindAgain.isLocalName(target.host) && networks.contains(where: \.isTunnel) { return 0 }
+        return othersAfter
+    }
+
     public struct Way: Equatable, Sendable {
         public var target: ViewerTarget
         /// The interface to use for it, around any VPN. nil: as the system routes.

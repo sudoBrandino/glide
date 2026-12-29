@@ -589,10 +589,12 @@ VLANs or L3 VPNs. Every viewer (iPhone, iPad, Mac, Windows, Linux) handles both 
 paired computers. After a session it keeps, with the pin, the names that computer has on your
 network — its own name (`studio.local`) and what your router's DNS calls its address (`studio.lan`)
 — along with its last private IP. If a saved private IP stops answering, the viewer tries those
-names and tries the new IP first next time. If a saved `.local` name doesn't resolve (for example
-over a WireGuard VPN), the viewer falls back to the computer's unicast DNS name, its last private
-IP, and the LAN addresses it reported. Only the pinned key decides that it is the same computer; if
-none of them leads to it, you see what the saved address said, as before.
+names and tries the new IP first next time. If a saved `.local` name doesn't resolve (for example over a WireGuard VPN), the viewer falls back to
+the computer's unicast DNS name, its last private IP, the LAN addresses it reported, and its short
+hostname (so the VPN's DNS search domain can resolve it). When a VPN tunnel is active and no direct
+LAN path exists, those pinned-key fallbacks race immediately alongside `.local` instead of waiting for
+mDNS to time out. Only the pinned key decides that it is the same computer; if none of them leads to
+it, you see what the saved address said, as before.
 
 Only for a saved private address (such as `192.168.1.20`) of a computer you have paired with. Tailscale
 addresses don't change, and a name you saved is looked up each time anyway. It can't work when the network

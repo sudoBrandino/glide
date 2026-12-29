@@ -963,11 +963,13 @@ public final class SessionLink: @unchecked Sendable {
         let known = pairAgain || addressOnly ? nil : saved
         // Paired before, an address without a port has the one it was found on.
         let place = saved?.pinnedHosts[target.pinKey].map { target.dialed($0.port) } ?? target
-        let direct = known.map { directWays($0) } ?? []
+        let nets = setup.networks()
+        let direct = known.map { directWays($0, networks: nets) } ?? []
         let others = (known?.otherAddresses(of: target) ?? []) + (known.map(names) ?? [])
+        let othersDelay = DirectWay.othersDelay(for: target, networks: nets, hasDirect: !direct.isEmpty)
         way = nil
         addressFailure = nil
-        let lanes = direct.map { WayRace.Lane($0) } + others.filter { o in !direct.contains { $0.target == o } }.map { WayRace.Lane(.init($0), after: DirectWay.othersAfter) }
+        let lanes = direct.map { WayRace.Lane($0) } + others.filter { o in !direct.contains { $0.target == o } }.map { WayRace.Lane(.init($0), after: othersDelay) }
         prepareAway(saved)
         if !lanes.isEmpty, let pin = known?.pinnedKey(for: target) { startRace(lanes, pin) }
         guard direct.isEmpty else {
@@ -1053,9 +1055,9 @@ public final class SessionLink: @unchecked Sendable {
 
     // MARK: Other ways to the same computer (`DirectWay`)
 
-    private func directWays(_ c: ViewerConfig) -> [DirectWay.Way] {
+    private func directWays(_ c: ViewerConfig, networks: [WakeNetwork]? = nil) -> [DirectWay.Way] {
         // What a session from anywhere uses is no address in any network: then its own address is one of the ways, too.
-        DirectWay.ways(to: setup.target, first: carrier == nil ? nil : ViewerTarget(host: "from anywhere", port: 1), in: c, networks: setup.networks()).filter { !noWay.contains($0.target.pinKey) }
+        DirectWay.ways(to: setup.target, first: carrier == nil ? nil : ViewerTarget(host: "from anywhere", port: 1), in: c, networks: networks ?? setup.networks()).filter { !noWay.contains($0.target.pinKey) }
     }
 
     /// Its names in the local network (and, for `.local` addresses over a VPN, its unicast DNS name and
@@ -1606,8 +1608,8 @@ public final class SessionLink: @unchecked Sendable {
         gotPicture = false
         silence.start(now)
         let target = setup.target, id = setup.connectionID, hostName = state.hostName
-        // Another way than the address says nothing about where that one leads.
-        let peer = way == nil && carrier == nil ? channel?.connection.currentPath?.remoteEndpoint.flatMap(Self.address) : nil
+        // Another way than the address says nothing about where a saved IP leads; for `.local`, keep learning the peer IP and unicast DNS name even over a fallback or direct way.
+        let peer = carrier == nil && (way == nil || FindAgain.isLocalName(target.host)) ? channel?.connection.currentPath?.remoteEndpoint.flatMap(Self.address) : nil
         var pinnedKey: Data?
         if let e = store.update({ c in
             c.markConnected(id: id, target: target, at: Date())

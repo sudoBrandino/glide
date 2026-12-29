@@ -1112,17 +1112,27 @@ final class ViewerSession: NSObject, KeySink {
 
     // MARK: The direct way (`DirectWay`)
 
-    /// False if no direct way is known from here.
+    /// Starts racing same-subnet direct ways and, for `.local` targets, pinned-key unicast fallbacks.
+    /// Returns true only when same-subnet direct ways were started (which get `DirectWay.headStart`
+    /// before `dialUsual`).
     private func startRace(_ saved: ViewerConfig) -> Bool {
         endRace()
         way = nil
         guard !forcePair, !repair, !usualOnly, let pin = saved.pinnedKey(for: target) else { return false }
-        let ways = DirectWay.ways(to: target, first: dialCandidates.first, in: saved, networks: Wake.networks()).filter { !noWay.contains($0.target.pinKey) }
-        guard !ways.isEmpty else { return false }
-        let r = WayRace(ways.map { WayRace.Lane($0) }, queue: net, identity: identity, name: Host.current().localizedName ?? "Mac", pin: pin, log: { viewerLog($0) })
+        let nets = Wake.networks()
+        let direct = DirectWay.ways(to: target, first: dialCandidates.first, in: saved, networks: nets).filter { !noWay.contains($0.target.pinKey) }
+        var lanes = direct.map { WayRace.Lane($0) }
+        if FindAgain.isLocalName(target.host), savedIndex + 1 < dialCandidates.count {
+            let delay = DirectWay.othersDelay(for: target, networks: nets, hasDirect: !direct.isEmpty)
+            let fallbacks = dialCandidates[(savedIndex + 1)...].filter { o in !noWay.contains(o.pinKey) && !direct.contains { $0.target == o } }
+            lanes.append(contentsOf: fallbacks.map { WayRace.Lane(.init($0), after: delay) })
+        }
+        guard !lanes.isEmpty else { return false }
+        let r = WayRace(lanes, queue: net, identity: identity, name: Host.current().localizedName ?? "Mac", pin: pin, log: { viewerLog($0) })
         race = r
         r.onFailed = { [weak self] w in DispatchQueue.main.async { _ = self?.noWay.insert(w.target.pinKey) } }
         let gen = generation
+        let waitDirect = !direct.isEmpty
         net.async { [weak self] in
             r.start(won: { w in
                 DispatchQueue.main.async {
@@ -1133,14 +1143,17 @@ final class ViewerSession: NSObject, KeySink {
                 DispatchQueue.main.async {
                     guard let self, self.race === r else { return }
                     self.race = nil
-                    guard let report = self.usualFailure else { return self.dialUsual(gen) }
+                    guard let report = self.usualFailure else {
+                        if waitDirect { self.dialUsual(gen) }
+                        return
+                    }
                     self.usualFailure = nil
                     self.noWay = []  // nothing answers at all: the next attempt tries everything again
                     report()
                 }
             })
         }
-        return true
+        return waitDirect
     }
 
     private func endRace() {
@@ -1170,12 +1183,13 @@ final class ViewerSession: NSObject, KeySink {
         net.async { [weak self] in w.finish { res in DispatchQueue.main.async { self?.handshakeDone(gen, res) } } }
     }
 
-    /// The usual way didn't work. True while a direct one still may; `report` says why if that fails, too.
+    /// The usual way didn't work. True while a direct or fallback race still may; `report` says why if that fails, too.
     private func waitsForDirect(_ why: String, orElse report: @escaping () -> Void) -> Bool {
-        guard race != nil, phase == .connecting || phase == .handshaking else { return false }
+        guard let race, phase == .connecting || phase == .handshaking else { return false }
         drop(why, keepOthers: true)
         phase = .connecting
         usualFailure = report
+        net.async { race.hurry() }
         return true
     }
 
@@ -1338,7 +1352,7 @@ final class ViewerSession: NSObject, KeySink {
     /// the computer: dial its next name on the network (`FindAgain`). `orElse`: reports `target`'s failure,
     /// once no name is left. Returns false when there is nothing to try.
     private func lookElsewhere(_ gen: Int, _ why: String, orElse report: @escaping () -> Void) -> Bool {
-        guard gen == generation, cloud == nil, candidateIndex >= savedIndex, savedIndex + 1 < dialCandidates.count else { return false }
+        guard gen == generation, cloud == nil, race == nil || !FindAgain.isLocalName(target.host), candidateIndex >= savedIndex, savedIndex + 1 < dialCandidates.count else { return false }
         if candidateIndex == savedIndex { savedFailure = report }
         let next = candidateIndex + 1
         guard next < dialCandidates.count else {
@@ -1623,8 +1637,8 @@ final class ViewerSession: NSObject, KeySink {
     /// the name can be slow: in the background.
     private func rememberPlace(key: Data, hostName: String) {
         guard FindAgain.applies(target.host) || FindAgain.isLocalName(target.host) else { return }
-        // Another way than the address says nothing about where that one leads.
-        let t = target, peer = way == nil ? channel?.connection.currentPath?.remoteEndpoint.flatMap(Session.hostString) : nil
+        // Another way than the address says nothing about where a saved IP leads; for `.local`, keep learning the peer IP and unicast DNS name even over a fallback or direct way.
+        let t = target, peer = carrier == nil && (way == nil || FindAgain.isLocalName(t.host)) ? channel?.connection.currentPath?.remoteEndpoint.flatMap(Session.hostString) : nil
         ViewerStore.update { $0.rememberPlace(t, key: key, hostName: hostName, dns: nil, peer: peer) }
         guard let peer, FindAgain.applies(peer) else { return }
         DispatchQueue.global(qos: .utility).async {
