@@ -105,10 +105,21 @@ pub struct Linux {
 
 impl Linux {
     pub fn new() -> Linux {
+        Linux::init(true)
+    }
+
+    /// For a connection that is only for files: still knows whether the desktop is locked, without
+    /// keeping GNOME from locking on idle.
+    pub fn for_files() -> Linux {
+        Linux::init(false)
+    }
+
+    fn init(stay_awake: bool) -> Linux {
         let way = desktop::way();
         Linux {
             lock: match way {
-                Ok(Way::Gnome) => lock::Lock::new(lock::GNOME),
+                Ok(Way::Gnome) if stay_awake => lock::Lock::new(lock::GNOME),
+                Ok(Way::Gnome) => lock::Lock::watching(lock::GNOME),
                 Ok(Way::Kde) => lock::Lock::new(lock::KDE),
                 Ok(Way::Portal) => lock::Lock::of_any(),
                 _ => lock::Lock::default(),

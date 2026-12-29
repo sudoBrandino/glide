@@ -91,9 +91,16 @@ pub struct Lock {
 
 impl Lock {
     pub fn new(saver: Saver) -> Lock {
+        let mut lock = Lock::watching(saver);
+        lock._awake = (saver == GNOME).then(stay_awake).and_then(|r| r.inspect_err(|e| crate::host::log(&format!("GNOME may lock by itself: {e}"))).ok());
+        lock
+    }
+
+    /// Watches the lock without keeping GNOME from becoming idle (used for connections that are only
+    /// for files and do not stream the screen).
+    pub fn watching(saver: Saver) -> Lock {
         HERE.store(true, Ordering::Relaxed);
-        let awake = (saver == GNOME).then(stay_awake).and_then(|r| r.inspect_err(|e| crate::host::log(&format!("GNOME may lock by itself: {e}"))).ok());
-        Lock { saver: Some(saver), _awake: awake, ..Lock::default() }
+        Lock { saver: Some(saver), ..Lock::default() }
     }
 
     /// For the portal, with whatever desktop is behind it.
@@ -334,5 +341,17 @@ mod tests {
         assert_eq!(Lock::default().locked(), None);
         assert!(!Lock::default().can_tell());
         Lock::default().wake();
+    }
+
+    #[test]
+    fn watching_tracks_lock_without_inhibiting_gnome_idle() {
+        let g = Lock::watching(GNOME);
+        assert!(g.can_tell());
+        assert!(g.hides());
+        assert!(g._awake.is_none());
+        let k = Lock::watching(KDE);
+        assert!(k.can_tell());
+        assert!(!k.hides());
+        assert!(k._awake.is_none());
     }
 }
