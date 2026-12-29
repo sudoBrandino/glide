@@ -313,8 +313,8 @@ impl ViewerDevices {
     /// The timers: the attach timeout (§8.3; devices the host hasn't answered within
     /// `USB_ATTACH_TIMEOUT` are detached with reason 3), and the hold timeout (§8.5 rule 7; a
     /// device whose gate has held a submit back for `USB_HOLD_TIMEOUT` with no reply from usbipd
-    /// meanwhile is detached with reason 6: the host broke the limits, and whatever it queued
-    /// behind the held submit, unlinks included, would never get through).
+    /// meanwhile is detached with reason 6). Even a timeout loop can hit the limits. Anything
+    /// queued behind the held submit, unlinks included, would otherwise wait indefinitely.
     pub fn tick(&mut self, now: Instant) {
         let late: Vec<u32> = self.open.iter().filter(|(_, d)| !d.answered && now.saturating_duration_since(d.attached_at) >= USB_ATTACH_TIMEOUT).map(|(&id, _)| id).collect();
         for device in late {
@@ -322,7 +322,7 @@ impl ViewerDevices {
         }
         let stuck: Vec<u32> = self.open.iter().filter(|(_, d)| d.blocked_since.is_some_and(|t| now.saturating_duration_since(t) >= USB_HOLD_TIMEOUT)).map(|(&id, _)| id).collect();
         for device in stuck {
-            self.detach_with_event(device, USB_PROTOCOL, "the Mac kept more USB requests pending than allowed");
+            self.detach_with_event(device, USB_PROTOCOL, "USB requests stayed at the limit for 10 seconds without a reply");
         }
     }
 
@@ -384,6 +384,8 @@ impl ViewerDevices {
 
 #[cfg(test)]
 mod tests {
+    mod idle_reads;
+
     use super::super::usbip::{build, USBIP_HEADER};
     use super::*;
     use std::time::Duration;

@@ -31,7 +31,7 @@ pub const USB_UNCONFIRMED: usize = 1024;
 /// The viewer detaches a device the host hasn't answered within this long (`USB_ATTACH_TIMEOUT`).
 pub const USB_ATTACH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The viewer detaches a device (reason 6) whose gate has held a submit back this long with no
-/// reply from usbipd meanwhile (§8.5 rule 7): a host within the limits is never held.
+/// reply from usbipd meanwhile (§8.5 rule 7). A pending idle read alone starts no timer.
 pub const USB_HOLD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// USB/IP speeds (Linux `enum usb_device_speed`); `UsbCaps.speeds` bit n = speed n.

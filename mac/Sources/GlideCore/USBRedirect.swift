@@ -169,6 +169,13 @@ public struct USBPending: Sendable {
 
     /// Requests counted against `USB.maxPending`: pending submits and unlinks, and cancelled submits.
     public var count: Int { submits.count + unlinks.count + cancelled.count }
+
+    /// Either cancellations already count against pending, or cancelling the outstanding
+    /// submits could fill an unconfirmed limit. Never use this estimate to free anything.
+    fileprivate var cancellationPressure: Bool {
+        !cancelled.isEmpty || unconfirmed.count + submits.count >= USB.unconfirmed
+            || unconfirmed.reduce(bytes) { $0 + UInt64($1.length) } >= USB.unconfirmedBytes
+    }
 }
 
 // MARK: - The reply check (§8.5 "The host, on the viewer's replies")
@@ -888,7 +895,7 @@ public struct USBTransfer: Equatable, Sendable {
 /// - Replies (§8.5): every reply matched to a pending request (`USBReplyCheck`), reason 9 otherwise.
 /// - Limits (§8.5 rule 7): a submit goes out only while fewer than `USB.maxPending` requests are
 ///   pending and the pending submits' buffers, its own included, stay within `USB.maxPendingBytes`;
-///   the rest wait here, in order, so the viewer's gate never has to hold one back. A submit this
+///   the rest wait here, in order. The viewer enforces its own tally. A submit this
 ///   side unlinked still counts, as cancelled, after the unlink's reply ended it, until usbipd
 ///   frees it (`USBPending`): an unlink that wins once every submit counted on its endpoint has
 ///   had one (never endpoint 0), or a later transfer's reply on that endpoint.
@@ -1146,6 +1153,15 @@ public final class HostUSBDevices {
 
     // MARK: the controller's transfers
 
+    /// An endpoint pause may keep an idle read under cancellation pressure (§8.4). Recheck
+    /// on resume, too. Even a partial header could be its reply, and once the full header
+    /// arrives the submit leaves the pending set even if its data is still arriving.
+    func canKeepRead(_ device: UInt32, transfer: UInt64, resuming: Bool) -> Bool {
+        guard let d = devices[device], let seq = d.seqOfTransfer[transfer], d.replies.held == 0,
+              d.replies.pending.submits[seq]?.isIn == true, !d.replies.pending.unlinks.values.contains(seq) else { return false }
+        return resuming || d.replies.pending.cancellationPressure
+    }
+
     /// A transfer the controller queued on a presented device (`transfer`: its own id, unique
     /// among its pending transfers on the device).
     public func submit(_ device: UInt32, transfer: UInt64, _ t: USBTransfer) -> SubmitResult {
@@ -1158,6 +1174,9 @@ public final class HostUSBDevices {
         guard t.length <= USB.urbMax else { return .refused("over \(USB.urbMax) bytes") }
         if t.kind == .control && t.setup.count == 8 && t.setup[0] == 0x00 && t.setup[1] == 0x05 { return .local }  // SET_ADDRESS (§8.4)
         guard d.outbox.count + d.waitingBytes <= Self.outboxMax else { return .refused("too much queued") }
+        if !canReceiveReply(d), !fits(d, t) {
+            return .refused("cancelled USB transfers still occupy the pending limit")
+        }
         send(device, d, t, owner: .transfer(transfer))
         return .queued
     }
@@ -1214,12 +1233,25 @@ public final class HostUSBDevices {
         return !d.requests.contains { seq, r in r.endpoint == n && (r.owner == .tombstone || unlinking.contains(seq)) }
     }
 
-    /// Sends what waits, in order, while it fits.
+    /// A real abort (reset, replacement, etc.) must still unlink. If only cancelled buffers
+    /// remain, no reply can make room and the viewer cannot time out a header we never sent.
+    private func canReceiveReply(_ d: Device) -> Bool {
+        !d.requests.isEmpty || !d.replies.pending.unlinks.isEmpty
+    }
+
+    /// Sends what waits, in order, while it fits. A final unlink reply can leave an already
+    /// queued transfer permanently blocked. Fail it locally without releasing any buffers.
     private func flushWaiting(_ d: Device) {
-        while let w = d.waiting.first, fits(d, w.transfer) {
+        while let w = d.waiting.first {
+            let ready = fits(d, w.transfer)
+            if !ready && canReceiveReply(d) { break }
             d.waiting.removeFirst()
             if !w.transfer.isIn { d.waitingBytes -= w.transfer.data.count }
-            wire(d, w.transfer, owner: w.owner)
+            if ready {
+                wire(d, w.transfer, owner: w.owner)
+            } else if case let .transfer(x) = w.owner {
+                events.append(.complete(device: d.attach.device, transfer: x, status: -5, data: Data()))  // -EIO
+            }
         }
     }
 
