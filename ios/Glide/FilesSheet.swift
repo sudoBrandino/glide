@@ -101,17 +101,20 @@ private struct FoldersSheet: View {
     /// The folder that is open when the person starts to pick, for as long as they do.
     @State private var into: ((UInt32) -> Void)?
     @State private var selects = false
-    @State private var selected: Set<UInt32> = []
     @State private var namesFolder = false
     @State private var name = ""
 
     private var browser: FileBrowser { folders.browser }
-    private var downloads: Bool { model.state.files?.downloads == true }
+    private var listing: FolderListing { folders.listing }
+    private var downloads: Bool { model.state.files?.downloads == true && browser.problem == nil && !browser.loading }
+    private var canSelect: Bool { downloads && listing.canSelect && !selects }
     private var sends: Bool { model.state.files?.sends == true && browser.folder != nil }
 
     var body: some View {
         NavigationStack {
             list
+                .searchable(text: $folders.listing.query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search this folder")
+                .autocorrectionDisabled().textInputAutocapitalization(.never)
                 .navigationTitle(browser.path.last?.name ?? model.state.name).navigationBarTitleDisplayMode(.inline)
                 .toolbarTitleMenu { way }
                 .toolbar { bar }
@@ -127,8 +130,8 @@ private struct FoldersSheet: View {
         .alert(folders.note ?? "", isPresented: Binding(get: { folders.note != nil }, set: { if !$0 { folders.note = nil } })) { Button("OK") {} }
         .onAppear { model.link.browse(browser) }
         .onDisappear { model.link.stopBrowsing() }
-        // Numbers of another folder.
         .onChange(of: browser.path) { _, _ in endSelecting() }
+        .onChange(of: downloads) { _, allowed in if !allowed { endSelecting() } }
     }
 
     @ViewBuilder private var list: some View {
@@ -143,20 +146,30 @@ private struct FoldersSheet: View {
         } else {
             List {
                 Section {
-                    ForEach(browser.entries, id: \.id) { row($0) }
+                    if listing.matches.isEmpty {
+                        if browser.loading { ProgressView() } else { ContentUnavailableView.search }
+                    }
+                    ForEach(listing.matches, id: \.id) { row($0) }
+                } header: {
+                    // The search field can take the place of the toolbar on iPhone.
+                    if canSelect, !listing.query.isEmpty {
+                        Button { selects = true } label: { Text("Select").frame(minHeight: 44) }.textCase(nil)
+                    }
                 } footer: { if browser.cutShort { Text("There is more in this folder than can be listed.") } }
             }
             .listStyle(.plain)
+            .scrollDismissesKeyboard(.immediately)
             .refreshable { browser.reload() }
         }
     }
 
     private func row(_ e: FolderEntry) -> some View {
         let opens = FileBrowser.canOpen(e), gets = FileBrowser.canGet(e) && downloads
+        let picked = listing.selected.contains(e.id)
         return HStack(spacing: 12) {
-            Button { tap(e) } label: {
+            Button { [selects] in tap(e, selecting: selects) } label: {
                 HStack(spacing: 12) {
-                    if selects { Image(systemName: selected.contains(e.id) ? "checkmark.circle.fill" : "circle").foregroundStyle(selected.contains(e.id) ? Theme.accent : Theme.faint) }
+                    if selects { Image(systemName: picked ? "checkmark.circle.fill" : "circle").foregroundStyle(picked ? Theme.accent : Theme.faint).accessibilityHidden(true) }
                     Image(systemName: opens ? "folder.fill" : "doc").foregroundStyle(opens ? Theme.accent : Theme.faint).frame(width: 28).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(e.name).foregroundStyle(Theme.ink).lineLimit(2).truncationMode(.middle)
@@ -168,10 +181,10 @@ private struct FoldersSheet: View {
             }
             .buttonStyle(.plain)
             .disabled(selects ? !gets : !opens && !gets)
-            .accessibilityHint(selects ? "" : opens ? "Opens the folder" : gets ? "Downloads the file" : "")
-            .accessibilityAddTraits(selects && selected.contains(e.id) ? .isSelected : [])
+            .accessibilityHint(selects ? (opens ? "Toggles the folder and its contents" : "Toggles selection") : opens ? "Opens the folder" : gets ? "Downloads the file" : "")
+            .accessibilityAddTraits(selects && picked ? .isSelected : [])
             if gets, !selects {
-                Button { get([e.id]) } label: { Image(systemName: "arrow.down.circle").font(.title3).frame(width: 44, height: 44).contentShape(Rectangle()) }
+                Button { tap(e, selecting: false, download: true) } label: { Image(systemName: "arrow.down.circle").font(.title3).frame(width: 44, height: 44).contentShape(Rectangle()) }
                     .buttonStyle(.plain).foregroundStyle(Theme.accent)
                     .accessibilityLabel("Download \(e.name)")
             }
@@ -185,20 +198,23 @@ private struct FoldersSheet: View {
         return all.isEmpty ? nil : all.joined(separator: " · ")
     }
 
-    private func tap(_ e: FolderEntry) {
-        if selects {
-            if selected.remove(e.id) == nil { selected.insert(e.id) }
-        } else if FileBrowser.canOpen(e) { browser.open(e) } else { get([e.id]) }
+    private func tap(_ e: FolderEntry, selecting: Bool, download: Bool = false) {
+        // A tap on a checkmark must never become a download as the listing changes.
+        guard selecting == selects, listing.matches.contains(e) else { return }
+        if selecting {
+            if downloads { folders.listing.toggle(e.id) }
+        } else if !download, FileBrowser.canOpen(e) { browser.open(e) } else { get([e.id]) }
     }
 
     private func get(_ ids: [UInt32]) {
+        guard downloads, !ids.isEmpty, ids.count <= FolderListing.downloadLimit else { return }
         browser.get(ids, into: AppModel.shared.received.folder)
         endSelecting()
     }
 
     private func endSelecting() {
         selects = false
-        selected = []
+        folders.listing.clear()
     }
 
     /// The folders that this one is in, then the places to start from.
@@ -224,7 +240,7 @@ private struct FoldersSheet: View {
                         Button("New folder…", systemImage: "folder.badge.plus") { name = ""; namesFolder = true }
                     }
                 }
-                if downloads, !browser.entries.isEmpty { Button("Select", systemImage: "checkmark.circle") { selects = true } }
+                if canSelect { Button("Select", systemImage: "checkmark.circle") { selects = true } }
                 Section("Sort by") {
                     order("Name", .name, up: true)
                     order("Date", .date, up: false)
@@ -264,17 +280,36 @@ private struct FoldersSheet: View {
             } else if let n = model.notice {
                 Text(n).font(.subheadline).foregroundStyle(Theme.faint).multilineTextAlignment(.center)
             }
-            if selects {
-                HStack {
-                    Button("Cancel") { endSelecting() }
-                    Spacer()
-                    Button(selected.isEmpty ? "Download" : "Download \(selected.count)") { get(Array(selected)) }.buttonStyle(.borderedProminent).disabled(selected.isEmpty)
+            if selects, downloads {
+                if listing.tooMany {
+                    Text("Select at most \(FolderListing.downloadLimit) items at a time.").font(.footnote)
+                } else if !listing.query.isEmpty, listing.matches.first.map(FileBrowser.canOpen) == true {
+                    Text("Selected folders include their contents.").font(.footnote)
+                }
+                ViewThatFits(in: .horizontal) {
+                    HStack { selectionButtons }
+                    VStack { selectionButtons }
                 }
             }
         }
         .padding(.horizontal, 16).padding(.vertical, model.transfer == nil && model.received.isEmpty && model.notice == nil && !selects ? 0 : 8)
         .frame(maxWidth: .infinity)
         .background(.bar)
+    }
+
+    @ViewBuilder private var selectionButtons: some View {
+        Button { endSelecting() } label: { Text("Cancel").frame(maxWidth: .infinity, minHeight: 44) }
+            .accessibilityLabel("Cancel selection")
+        Button {
+            if selects, downloads { folders.listing.toggleAll() }
+        } label: {
+            Text(listing.allSelected ? "Deselect All" : "Select All").frame(maxWidth: .infinity, minHeight: 44)
+        }
+        .disabled(!listing.canSelect)
+        .accessibilityHint("Only matching files and folders that can be downloaded")
+        Button("Download \(listing.selected.count)") { get(Array(listing.selected)) }
+            .buttonStyle(.borderedProminent)
+            .disabled(listing.selected.isEmpty || listing.tooMany)
     }
 }
 
@@ -285,6 +320,7 @@ struct ReceivedSheet: View {
     var received: ReceivedFiles
     @Environment(\.dismiss) private var dismiss
     @State private var items: [ReceivedFiles.Item]?
+    @State private var query = ""
     @State private var shown: URL?
     @State private var asks = false
     @State private var problem: String?
@@ -293,19 +329,23 @@ struct ReceivedSheet: View {
         NavigationStack {
             Group {
                 if let items, !items.isEmpty {
+                    let matches = FileSearch.matching(items, by: \.name, query: query)
                     List {
                         Section {
-                            ForEach(items) { row($0) }.onDelete { at in delete(at.map { items[$0] }) }
+                            if matches.isEmpty { ContentUnavailableView.search }
+                            ForEach(matches) { row($0) }.onDelete { at in delete(at.map { matches[$0] }) }
                         } footer: { Text("Only on this \(AppModel.shared.words.device), and not in a backup. They stay until you delete them.") }
                     }
                 } else if items != nil {
                     ContentUnavailableView("No files yet", systemImage: "tray", description: Text("What you download from your computers, or what they send, shows up here."))
                 } else { ProgressView() }
             }
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search received files")
+            .autocorrectionDisabled().textInputAutocapitalization(.never)
             .navigationTitle("Received files").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    if items?.isEmpty == false { Button("Delete all", role: .destructive) { asks = true } }
+                    if query.isEmpty, items?.isEmpty == false { Button("Delete all", role: .destructive) { asks = true } }
                 }
                 ToolbarItem(placement: .topBarTrailing) { CloseButton { dismiss() }.keyboardShortcut(.cancelAction) }
             }
@@ -313,7 +353,7 @@ struct ReceivedSheet: View {
         .tint(Theme.accent)
         .quickLookPreview($shown)
         .confirmationDialog("Delete all received files from this \(AppModel.shared.words.device)?", isPresented: $asks, titleVisibility: .visible) {
-            Button("Delete all", role: .destructive) { delete(items ?? []) }
+            Button("Delete all", role: .destructive) { if query.isEmpty { delete(items ?? []) } }
         }
         .alert(problem ?? "", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) { Button("OK") {} }
         .task { await look() }
