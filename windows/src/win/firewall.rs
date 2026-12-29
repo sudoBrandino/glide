@@ -379,13 +379,19 @@ pub fn check_migration(old_exe: &Path, new_exe: &Path, off: &[String]) -> Result
     Ok((plan, s.rules))
 }
 
-/// Would the MSI's standard rules let more in than those for `exe` do (`firewall::has_narrowed_rules`)?
-/// Asked before the MSI is there, which opens only the host's port unless it is told otherwise.
+/// Would the MSI's standard rules (host TCP 7421, and reverse-connect TCP 7420 when installed with
+/// REVERSECONNECT=1) let more in than those for `exe` do (`firewall::has_narrowed_rules`)?
+/// Asked before the MSI is there.
 #[cfg(any(test, feature = "secure-screens"))]
 pub fn narrowed(exe: &Path) -> Result<bool, String> {
     let _com = Com::init();
     let s = snapshot_with(exe, "", &[])?;
-    Ok(logic::has_narrowed_rules(&s.rules, &exe.to_string_lossy(), crate::packaged::MANIFEST_HOST_PORT, None))
+    Ok(logic::has_narrowed_rules(
+        &s.rules,
+        &exe.to_string_lossy(),
+        crate::packaged::MANIFEST_HOST_PORT,
+        Some(crate::protocol::DEFAULT_PORT),
+    ))
 }
 
 /// Adds a copy of `source` (`from` in Windows) for `exe`, with every limit. It is on only once it is

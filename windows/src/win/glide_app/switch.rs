@@ -97,19 +97,21 @@ fn run_target() -> Option<PathBuf> {
     crate::signin::split_run_value(&value).map(|(exe, _)| PathBuf::from(exe))
 }
 
-fn registered() -> impl Iterator<Item = PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join(r"Glide\Glide.exe"));
+fn discovered_candidates(msi_exe: Option<&Path>) -> Vec<PathBuf> {
+    let local = default_local_exe();
+    let run = run_target();
     let shortcut = programs_dir().and_then(|p| read_shortcut(p.join(migrate::START_MENU_LINK))).map(|(exe, _)| exe);
-    [local, run_target(), shortcut].into_iter().flatten()
+    let roots = user_profile_roots();
+    migrate::discover_candidates(local.as_deref(), run.as_deref(), shortcut.as_deref(), &roots, msi_exe)
 }
 
 pub(super) fn discover(new: &Path) -> Option<PathBuf> {
     if !msi_installed(new) || !user_context() {
         return None;
     }
-    registered().find(|old| {
+    discovered_candidates(Some(new)).into_iter().find(|old| {
         candidate(old, new)
-            && crate::update::version_of(old).is_none_or(|v| migrate::msi_version_ready(&v, crate::update::running()))
+            && crate::update::version_of(old).is_some_and(|v| migrate::msi_version_ready(&v, crate::update::running()))
     })
 }
 
@@ -146,8 +148,10 @@ pub(super) fn request(c: &Conn, hello: &Msg, exe: &Path, name: &[u16]) -> Option
     if !candidate(&old, exe) {
         return None;
     }
-    if crate::update::version_of(&old).is_some_and(|v| !migrate::msi_version_ready(&v, crate::update::running())) {
-        return Some(Err("The older installation has a newer Glide. Install the same or a newer version for all users."));
+    match crate::update::version_of(&old) {
+        Some(v) if migrate::msi_version_ready(&v, crate::update::running()) => {}
+        Some(_) => return Some(Err("The older installation has a newer Glide. Install the same or a newer version for all users.")),
+        None => return Some(Err("Glide couldn’t read the older installation’s version. Quit the older Glide and open Glide for all users again.")),
     }
     let reply = c.send(hello).and_then(|_| c.send(&Msg::HandOver {})).and_then(|_| c.read_one(5000));
     Some(match reply {
@@ -180,13 +184,16 @@ fn reserve() -> bool {
 }
 
 pub(super) fn answer(c: &Conn) {
-    let authorized = user_context() && installed().is_some_and(|new| {
-        candidate(&app().exe, &new)
-            && pipe::process_exe_path(c.peer_pid).is_ok_and(|path| {
-                ordinary(&path, false)
-                    && (same_path(&path, &new) || path.canonicalize().ok().zip(new.canonicalize().ok()).is_some_and(|(a, b)| a == b))
-            })
-    });
+    let authorized = user_context()
+        && packaged::process_is_packaged(c.peer_pid) == Some(false)
+        && pipe::process_integrity(c.peer_pid).is_ok_and(|level| level < 0x3000)
+        && installed().is_some_and(|new| {
+            candidate(&app().exe, &new)
+                && pipe::process_exe_path(c.peer_pid).is_ok_and(|path| {
+                    ordinary(&path, false)
+                        && (same_path(&path, &new) || path.canonicalize().ok().zip(new.canonicalize().ok()).is_some_and(|(a, b)| a == b))
+                })
+        });
     if !authorized {
         crate::viewer_log!("switch: refused handover from process {}", c.peer_pid);
         let _ = c.send(&Msg::HandOverReply { accepted: false, busy: false });
@@ -214,7 +221,7 @@ fn resume() {
 
 #[cfg(any(test, feature = "secure-screens"))]
 pub(crate) fn can_guide(exe: &Path) -> bool {
-    user_context() && !msi_installed(exe) && registered().any(|p| same_path(&p, exe))
+    user_context() && !msi_installed(exe) && discovered_candidates(None).iter().any(|p| same_path(p, exe))
 }
 
 #[cfg(any(test, feature = "secure-screens"))]
@@ -306,12 +313,12 @@ pub(super) fn verify_agent() -> Result<(), String> {
     Err("The installed host agent didn’t become ready. Check host.log and try again.".into())
 }
 
-pub(super) fn failed(old: &Path, restart: bool, why: &str) -> ExitCode {
+pub(super) fn failed(old: &Path, handed_over: bool, why: &str) -> ExitCode {
     crate::viewer_log!("switch failed: {why}");
     stop_agent(Duration::from_secs(13));
-    let next = if restart { "Glide will reopen the previous copy." } else { "You can still use the previous copy." };
+    let next = if handed_over { "Glide will reopen the previous copy." } else { "You can still use the previous copy." };
     prompt::say(None, Mark::Attention, "Glide couldn’t switch", &format!("{why}\n\nYour programs and shortcuts haven’t been removed. {next}"));
-    if restart && candidate(old, &app().exe) {
+    if handed_over && candidate(old, &app().exe) {
         if let Err(e) = setup::spawn_args(old, &[]) {
             prompt::say(None, Mark::Attention, "Open the previous Glide again", &e);
         }

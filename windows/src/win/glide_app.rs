@@ -266,7 +266,9 @@ pub fn main(mut l: AppLaunch) -> ExitCode {
     let org = apply_policy();
     let _ = APP.set(App { exe: exe.clone(), org, state: Mutex::new(State::default()), hwnd: AtomicIsize::new(0) });
 
-    let takeover = handed_over.map(|old| (old, true)).or_else(|| switch::discover(&exe).map(|old| (old, l.from_switch)));
+    // Only relaunch the previous copy on rollback if it was actually running and handed over
+    // (never blindly launch a dormant path discovered from Run/Start Menu).
+    let takeover = handed_over.map(|old| (old, true)).or_else(|| switch::discover(&exe).map(|old| (old, false)));
     let (plan, switched) = if let Some((old, restart)) = takeover {
         crate::viewer_log!("switch: taking over from {}", old.display());
         let found = match switch::settings(&old) {
