@@ -160,7 +160,7 @@ struct State {
     /// A verified takeover. The value says whether to resume the guide when Settings opens.
     after_switch: Option<bool>,
     /// Guided switch: watching for the MSI install to finish.
-    #[cfg(any(test, feature = "secure-screens"))]
+    #[cfg(feature = "secure-screens")]
     watching: bool,
     /// Only this child can complete the guided handover.
     #[cfg(feature = "secure-screens")]

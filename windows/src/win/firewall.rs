@@ -418,7 +418,7 @@ pub fn check_migration(old_exe: &Path, new_exe: &Path, port: u16, reverse: Optio
 /// Would the MSI's standard rules (host TCP 7421, and reverse-connect TCP 7420 when installed with
 /// REVERSECONNECT=1) let more in than those for `exe` do (`firewall::has_narrowed_rules`)?
 /// Asked before the MSI is there.
-#[cfg(any(test, feature = "secure-screens"))]
+#[cfg(feature = "secure-screens")]
 pub fn narrowed(exe: &Path) -> Result<bool, String> {
     let _com = Com::init();
     let s = snapshot_with(exe, "", &[])?;

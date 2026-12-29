@@ -256,12 +256,12 @@ fn resume() {
     post(WM_REFRESH);
 }
 
-#[cfg(any(test, feature = "secure-screens"))]
+#[cfg(feature = "secure-screens")]
 pub(crate) fn can_guide(exe: &Path) -> bool {
     user_context() && !msi_installed(exe) && discovered_candidates(None).iter().any(|p| same_path(p, exe))
 }
 
-#[cfg(any(test, feature = "secure-screens"))]
+#[cfg(feature = "secure-screens")]
 pub(crate) fn is_watching() -> bool {
     APP.get().is_some_and(|_| state().watching)
 }
