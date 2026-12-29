@@ -1401,7 +1401,7 @@ pub(crate) fn session_thread(mut s: Session) {
         *last_refused.borrow_mut() = None;
         let sk = SkSetup { usable: sk_usable(s, &connector.hello, None), usb: usb_usable(s, &hello, None), host_label: sk_host_label(s) };
         let place = if inbound { None } else { PlaceLookup::start(s, &conn) };
-        if let Some(peer) = Place::of(s).usual_peer(&conn).filter(|_| !inbound && conn.away().is_none()) {
+        if let Some(peer) = Place::of(s).usual_peer(&conn, &shared.pin_target).filter(|_| !inbound && conn.away().is_none()) {
             s.platform.store().lock().unwrap().remember_host(&shared.pin_target, &conn.host_key, Some(peer.port()), None);
         }
         let reason = run_connection(s, conn, sk);
