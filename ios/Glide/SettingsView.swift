@@ -7,6 +7,7 @@ struct SettingsView: View {
     @AppStorage(Preferences.nameKey) private var name = ""
     @AppStorage(Preferences.swapKey) private var swap = true
     @AppStorage(Preferences.keepKey) private var keeps = true
+    @AppStorage(Preferences.frameRateKey) private var frameRate = FrameRateLimit.display
     @AppStorage(Preferences.controllersKey) private var controllers = true
     @State private var showsGestures = false
     @State private var showsReceived = false
@@ -24,6 +25,16 @@ struct SettingsView: View {
                 Section {
                     Toggle("Keep the last picture", isOn: $keeps).accessibilityIdentifier("keep-picture")
                 } footer: { Text(AppModel.shared.words.keepsPicture) }
+                Section {
+                    Picker("Frame rate", selection: $frameRate) {
+                        Text("Automatic").tag(FrameRateLimit.display)
+                        Text("Up to 60 fps").tag(FrameRateLimit.fps60)
+                        Text("Up to 30 fps").tag(FrameRateLimit.fps30)
+                    }
+                    .accessibilityIdentifier("frame-rate")
+                } footer: {
+                    Text("Automatic uses this \(device)’s maximum frame rate. A lower limit can save battery and help on slower connections. Applies to new connections.")
+                }
                 Section {
                     Toggle("Swap ⌘ and ⌃ for PCs", isOn: $swap)
                 } footer: { Text("For a hardware keyboard: ⌘C then copies on a PC, too.") }
