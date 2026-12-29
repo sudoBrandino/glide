@@ -67,6 +67,11 @@ pub struct Rule {
     /// Local ports as `INetFwRule::LocalPorts` gives them: "*", "7421", "7000-7100,7421", or a
     /// keyword such as "RPC" ("" = any).
     pub local_ports: String,
+    /// Empty or "*" means unrestricted. Windows also returns "All" for interface types.
+    pub remote_addresses: String,
+    pub local_addresses: String,
+    pub remote_ports: String,
+    pub interface_types: String,
     /// `PROFILE_*` bits.
     pub profiles: u32,
     pub source: Source,
@@ -141,11 +146,21 @@ pub fn parse_rule_string(data: &str, source: Source) -> Option<Rule> {
         allow: false,
         protocol: PROTO_ANY,
         local_ports: String::new(),
+        remote_addresses: String::new(),
+        local_addresses: String::new(),
+        remote_ports: String::new(),
+        interface_types: String::new(),
         profiles: 0,
         source,
         prompt: Some(false),
     };
-    let (mut action, mut ports) = (None, Vec::new());
+    fn append(list: &mut String, v: &str) {
+        if !list.is_empty() {
+            list.push(',');
+        }
+        list.push_str(v);
+    }
+    let mut action = None;
     for field in data.split('|') {
         let Some((k, v)) = field.split_once('=') else { continue };
         match k.to_ascii_lowercase().as_str() {
@@ -159,7 +174,11 @@ pub fn parse_rule_string(data: &str, source: Source) -> Option<Rule> {
             "profile" if v.eq_ignore_ascii_case("private") => r.profiles |= PROFILE_PRIVATE,
             "profile" if v.eq_ignore_ascii_case("public") => r.profiles |= PROFILE_PUBLIC,
             // LPort2_10, LPort2_20…: keywords (RPC, IPHTTPS, …) in later grammar versions.
-            k if k == "lport" || k.starts_with("lport2_") => ports.push(v.to_string()),
+            k if k == "lport" || k.starts_with("lport2_") => append(&mut r.local_ports, v),
+            k if k == "rport" || k.starts_with("rport2_") => append(&mut r.remote_ports, v),
+            "ra4" | "ra6" => append(&mut r.remote_addresses, v),
+            "la4" | "la6" => append(&mut r.local_addresses, v),
+            "iftype" => append(&mut r.interface_types, v),
             "app" => r.app = v.to_string(),
             "name" => r.name = v.to_string(),
             _ => {}
@@ -169,7 +188,6 @@ pub fn parse_rule_string(data: &str, source: Source) -> Option<Rule> {
     if r.profiles == 0 {
         r.profiles = PROFILE_ALL;
     }
-    r.local_ports = ports.join(",");
     Some(r)
 }
 
@@ -388,6 +406,14 @@ pub fn describe_rule(r: &Rule) -> String {
         .map(|(_, n)| *n)
         .collect();
     let mut extra = String::new();
+    if !r.inbound {
+        extra.push_str(", outbound");
+    }
+    for (label, value) in limits(r) {
+        if !unrestricted(value) {
+            extra.push_str(&format!(", {label} {value}"));
+        }
+    }
     if !r.enabled {
         extra.push_str(", off");
     }
@@ -404,6 +430,131 @@ pub fn describe_rule(r: &Rule) -> String {
         profiles.join("+"),
         if r.app.is_empty() { "any program" } else { &r.app }
     )
+}
+
+fn limits(r: &Rule) -> [(&'static str, &str); 4] {
+    [
+        ("remote addresses", &r.remote_addresses),
+        ("local addresses", &r.local_addresses),
+        ("remote ports", &r.remote_ports),
+        ("interfaces", &r.interface_types),
+    ]
+}
+
+fn unrestricted(value: &str) -> bool {
+    matches!(value.trim(), "" | "*") || value.eq_ignore_ascii_case("all")
+}
+
+fn limited(r: &Rule) -> bool {
+    limits(r).iter().any(|(_, v)| !unrestricted(v))
+}
+
+const LAN: u32 = PROFILE_PRIVATE | PROFILE_DOMAIN;
+
+fn standard(r: &Rule, port: u16) -> bool {
+    r.enabled && r.inbound && r.allow && r.protocol == PROTO_TCP && r.local_ports.trim().parse::<u16>() == Ok(port)
+        && r.profiles != 0 && r.profiles & !LAN == 0 && !limited(r) && r.prompt != Some(true)
+        && [APP_RULE, APP_DOMAIN_RULE, REVERSE_RULE, REVERSE_DOMAIN_RULE, HOST_RULE, VIEWER_RULE].iter().any(|name| r.name.eq_ignore_ascii_case(name))
+}
+
+/// Which of the two defaults would open the port more widely? Look across both halves of
+/// a split rule. A scoped exception or block takes precedence even alongside a broad allow.
+fn narrowed(rules: &[Rule], old: &str, port: u16, name: &str) -> u32 {
+    let (mut seen, mut allowed, mut restricted) = (false, 0, 0);
+    for r in rules.iter().filter(|r| r.for_exe(old) && r.inbound && r.prompt != Some(true)) {
+        // A changed port on Glide's rule also leaves the original port closed.
+        if !r.admits_tcp(port) {
+            seen |= is_own_name(&r.name, name);
+            continue;
+        }
+        seen = true;
+        if !r.enabled || !r.allow || limited(r) {
+            restricted |= r.profiles;
+        } else {
+            allowed |= r.profiles;
+        }
+    }
+    if seen { LAN & (!allowed | restricted) } else { 0 }
+}
+
+pub fn has_narrowed_rules(rules: &[Rule], old_exe: &str, port: u16, reverse: Option<u16>) -> bool {
+    narrowed(rules, old_exe, port, APP_RULE) != 0 || reverse.is_some_and(|p| narrowed(rules, old_exe, p, REVERSE_RULE) != 0)
+}
+
+/// Indices refer to one snapshot. Carry contains old rules to copy before any removal.
+#[derive(Debug, Default, PartialEq)]
+pub struct FirewallMigration {
+    pub disable: Vec<usize>,
+    pub carry: Vec<usize>,
+    pub remove: Vec<usize>,
+    pub policy_notes: Vec<String>,
+    pub destination: String,
+}
+
+pub fn migrate_plan(rules: &[Rule], old_exe: &str, new_exe: &str, port: u16, reverse: Option<u16>) -> FirewallMigration {
+    let mut plan = FirewallMigration { destination: new_exe.into(), ..Default::default() };
+    if norm_path(old_exe) == norm_path(new_exe) || old_exe.is_empty() || new_exe.is_empty() {
+        return plan;
+    }
+    let legacy = old_rules(rules, old_exe);
+    for (p, name) in std::iter::once((port, APP_RULE)).chain(reverse.map(|p| (p, REVERSE_RULE))) {
+        let off = narrowed(rules, old_exe, p, name);
+        for (i, r) in rules.iter().enumerate() {
+            if r.source == Source::Local && r.for_exe(new_exe) && standard(r, p) && is_own_name(&r.name, name)
+                && r.profiles & off != 0 && !plan.disable.contains(&i)
+            {
+                plan.disable.push(i);
+            }
+        }
+    }
+    let mut copies = Vec::new();
+    for (i, r) in rules.iter().enumerate() {
+        if !(r.for_exe(old_exe) || legacy.contains(&i)) {
+            continue;
+        }
+        if r.source == Source::Policy {
+            plan.policy_notes.push(format!("Group Policy still points to the old program. Ask your administrator to update {}.", describe_rule(r)));
+            continue;
+        }
+        plan.remove.push(i);
+        if legacy.contains(&i) || r.prompt == Some(true) || standard(r, port) || reverse.is_some_and(|p| standard(r, p)) {
+            continue;
+        }
+        let mut copy = r.clone();
+        copy.app = norm_path(new_exe);
+        copy.prompt = Some(false);
+        let present = rules.iter().any(|existing| {
+            if !existing.for_exe(new_exe) || existing.prompt == Some(true) {
+                return false;
+            }
+            let mut candidate = existing.clone();
+            candidate.app = norm_path(&candidate.app);
+            candidate.prompt = Some(false);
+            candidate == copy
+        });
+        if !present && !copies.contains(&copy) {
+            copies.push(copy);
+            plan.carry.push(i);
+        }
+    }
+    // Install blocks before allows, including on a retry after an interrupted migration.
+    plan.carry.sort_by_key(|&i| rules[i].allow);
+    plan
+}
+
+pub fn describe_migration(plan: &FirewallMigration, rules: &[Rule]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for &i in &plan.disable {
+        lines.push(format!("Turn off {}", describe_rule(&rules[i])));
+    }
+    for &i in &plan.carry {
+        lines.push(format!("Copy {} to {}", describe_rule(&rules[i]), plan.destination));
+    }
+    for &i in &plan.remove {
+        lines.push(format!("Remove {}", describe_rule(&rules[i])));
+    }
+    lines.extend(plan.policy_notes.iter().cloned());
+    lines
 }
 
 /// How Repair ended (`win::firewall::repair`).
@@ -617,6 +768,10 @@ mod tests {
             allow,
             protocol,
             local_ports: ports.into(),
+            remote_addresses: String::new(),
+            local_addresses: String::new(),
+            remote_ports: String::new(),
+            interface_types: String::new(),
             profiles,
             source: Source::Local,
             prompt: Some(false),
@@ -625,6 +780,86 @@ mod tests {
 
     fn prompt(r: Rule) -> Rule {
         Rule { prompt: Some(true), ..r }
+    }
+
+    const USER: &str = r"C:\Local\Glide\Glide.exe";
+
+    fn msi_rules() -> Vec<Rule> {
+        vec![
+            rule(APP_RULE, true, PROTO_TCP, "7421", PROFILE_PRIVATE, GLIDE),
+            rule(APP_DOMAIN_RULE, true, PROTO_TCP, "7421", PROFILE_DOMAIN, GLIDE),
+            rule(REVERSE_RULE, true, PROTO_TCP, "7420", PROFILE_PRIVATE, GLIDE),
+            rule(REVERSE_DOMAIN_RULE, true, PROTO_TCP, "7420", PROFILE_DOMAIN, GLIDE),
+        ]
+    }
+
+    #[test]
+    fn migration_profiles_are_a_union_per_port() {
+        let mut r = msi_rules();
+        r.push(rule(APP_RULE, true, PROTO_TCP, "7421", PROFILE_PRIVATE, USER));
+        r.push(rule(REVERSE_DOMAIN_RULE, true, PROTO_TCP, "7420", PROFILE_DOMAIN, USER));
+        assert!(has_narrowed_rules(&r, USER, 7421, None));
+        let p = migrate_plan(&r, USER, GLIDE, 7421, Some(7420));
+        assert_eq!(p.disable, [1, 2]);
+        assert!(p.carry.is_empty());
+        assert_eq!(p.remove, [4, 5]);
+        r.push(rule(APP_DOMAIN_RULE, true, PROTO_TCP, "7421", PROFILE_DOMAIN, USER));
+        assert!(!has_narrowed_rules(&r, USER, 7421, None));
+        assert_eq!(migrate_plan(&r, USER, GLIDE, 7421, None).carry, [5]);
+        r[6].enabled = false;
+        let p = migrate_plan(&r, USER, GLIDE, 7421, Some(7420));
+        assert_eq!(p.disable, [1, 2]);
+        assert_eq!(p.carry, [6]);
+    }
+
+    #[test]
+    fn migration_carries_every_limit_and_never_repeats_a_copy() {
+        let mut r = msi_rules();
+        let mut scoped = parse_rule_string(
+            "v2.30|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Private|Profile=Domain|LPort=7421|RA4=10.0.0.1|RA6=::1|LA4=10.0.0.2|LA6=::2|RPort=10|RPort=20|IFType=Lan|IFType=Wireless|",
+            Source::Local,
+        ).unwrap();
+        scoped.app = USER.into();
+        scoped.name = APP_RULE.into();
+        r.push(scoped.clone());
+        let p = migrate_plan(&r, USER, GLIDE, 7421, Some(7420));
+        assert_eq!(p.disable, [0, 1]);
+        assert_eq!(p.carry, [4]);
+        let lines = describe_migration(&p, &r);
+        assert_eq!(lines.len(), 4);
+        for limit in ["10.0.0.1,::1", "10.0.0.2,::2", "10,20", "Lan,Wireless"] {
+            assert!(lines[2].contains(limit), "{lines:?}");
+        }
+        scoped.app = GLIDE.to_lowercase();
+        r.push(scoped);
+        let retry = migrate_plan(&r, USER, GLIDE, 7421, None);
+        assert!(retry.carry.is_empty());
+        assert_eq!(retry.remove, [4]);
+        assert_eq!(retry.disable, [0, 1]);
+    }
+
+    #[test]
+    fn migration_preserves_widening_blocks_and_unrelated_paths() {
+        let mut r = msi_rules();
+        r.extend([
+            rule(APP_RULE, true, PROTO_ANY, "*", PROFILE_ALL, USER),
+            rule("other port", true, PROTO_TCP, "80", LAN, USER),
+            rule("deny", false, PROTO_TCP, "7400-7500", PROFILE_PRIVATE, USER),
+            Rule { inbound: false, ..rule("out", false, 17, "*", LAN, USER) },
+            prompt(rule(APP_RULE, false, PROTO_TCP, "*", LAN, USER)),
+            rule(HOST_RULE, true, PROTO_TCP, "7421", LAN, r"C:\Local\Glide\glide-host.exe"),
+            rule(VIEWER_RULE, true, PROTO_TCP, "7420", LAN, r"C:\Other\glide-client.exe"),
+            rule(crate::usb::fwrule::RULE_NAME, false, PROTO_ANY, "*", PROFILE_ALL, r"C:\Program Files\usbipd-win\usbipd.exe"),
+            Rule { source: Source::Policy, ..rule("managed", true, PROTO_TCP, "7421", LAN, USER) },
+        ]);
+        let p = migrate_plan(&r, USER, GLIDE, 7421, Some(7420));
+        assert_eq!(p.disable, [0, 2]);
+        assert_eq!(p.remove, [4, 5, 6, 7, 8, 9]);
+        assert_eq!(p.carry, [6, 7, 4, 5]);
+        assert_eq!(p.policy_notes.len(), 1);
+        assert!(p.policy_notes[0].contains("managed"));
+        assert!(describe_migration(&migrate_plan(&r, USER, USER, 7421, None), &r).is_empty());
+        assert!(!has_narrowed_rules(&r[..6], USER, 7421, None));
     }
 
     #[test]
