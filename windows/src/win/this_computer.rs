@@ -273,6 +273,14 @@ impl ThisComputer {
                 }
                 checked.ok().map(|(c, _)| c)
             };
+            if repair {
+                if let Some(move_note) = pending_move(&exe, port, reverse) {
+                    crate::viewer_log!("firewall repair: refused while previous rules or scan remain pending");
+                    let result = fw::app_check(&exe, port, reverse).ok();
+                    let _ = tx.send(Checked { repaired: None, result, port, reverse, firewall_move: Some(move_note), note: None });
+                    return;
+                }
+            }
             let repaired = repair.then(|| {
                 log("before Repair");
                 // This window owns the UAC prompt (closed meanwhile, the prompt just has no owner).

@@ -535,7 +535,7 @@ const LAN: u32 = PROFILE_PRIVATE | PROFILE_DOMAIN;
 fn standard(r: &Rule) -> Option<u16> {
     let ours = msi_name(&r.name) || [HOST_RULE, VIEWER_RULE].iter().any(|name| r.name.eq_ignore_ascii_case(name));
     let same = r.source == Source::Local && r.enabled && r.inbound && r.allow && r.protocol == PROTO_TCP && r.prompt != Some(true) && !limited(r);
-    if !ours || !same || r.edge_traversal != 0 || r.profiles & LAN == 0 || r.profiles & !LAN != 0 {
+    if !ours || !same || r.profiles & LAN == 0 || r.profiles & !LAN != 0 {
         return None;
     }
     r.local_ports.trim().parse().ok()
@@ -631,7 +631,7 @@ fn self_narrowed(rules: &[Rule], exe: &str, port: u16, name: &str) -> u32 {
 /// A merely missing companion (such as an older MSI that never added `Glide (Domain)`) is not matched.
 fn disabled_msi_standard(r: &Rule, exe: &str) -> Option<(u16, &'static str)> {
     let same = r.source == Source::Local && !r.enabled && r.inbound && r.allow && r.for_exe(exe) && r.protocol == PROTO_TCP && r.prompt != Some(true) && !limited(r);
-    if !same || r.edge_traversal != 0 || !msi_name(&r.name) || r.profiles & LAN == 0 || r.profiles & !LAN != 0 {
+    if !same || !msi_name(&r.name) || r.profiles & LAN == 0 || r.profiles & !LAN != 0 {
         return None;
     }
     let port = r.local_ports.trim().parse().ok()?;
@@ -760,7 +760,7 @@ pub fn migrate_with_history(rules: &[Rule], old_exe: &str, new_exe: &str, host_p
             plan.policy_notes.push(format!("Group Policy still names the old program. Ask your administrator to change {}.", describe_rule(r)));
             continue;
         }
-        let std_covered = standard(r).filter(|&port| (port == host_port || reverse == Some(port)) && covered(r, port));
+        let std_covered = standard(r).filter(|&port| r.edge_traversal == 0 && (port == host_port || reverse == Some(port)) && covered(r, port));
         let goes = legacy.contains(&i) || r.prompt == Some(true) || std_covered.is_some();
         if !goes && !r.special.is_empty() {
             plan.policy_notes.push(format!(
@@ -1330,6 +1330,34 @@ mod tests {
         let p = plan_move(&r);
         assert_eq!(p.carry, [4]);
         assert!(describe_migration(&p, &r)[0].contains("edge traversal mode 1"));
+    }
+
+    #[test]
+    fn msi_rules_with_edge_traversal_still_disable_and_heal() {
+        // An administrator-edited MSI rule with edge traversal enabled must still be disabled
+        // during a narrowed migration.
+        let mut r = msi_rules();
+        r[0].edge_traversal = 1;
+        r[1].edge_traversal = 1;
+        r.push(Rule { remote_addresses: "10.0.0.1".into(), ..rule(APP_RULE, true, PROTO_TCP, "7421", LAN, USER) });
+        let p = plan_move(&r);
+        assert_eq!(p.disable, [0, 1]);
+        assert_eq!(p.carry, [4]);
+
+        // `off` naming an edge-traversal-enabled MSI rule still disables and heals the port.
+        let mut r = msi_rules();
+        r[1].edge_traversal = 1;
+        let p = migrate_with_history(&r, "", GLIDE, 7421, Some(7420), &[APP_DOMAIN_RULE.into()]);
+        assert_eq!(p.disable, [0, 1]);
+        assert_eq!(p.carry, [0]);
+
+        // A disabled MSI companion with edge traversal enabled still heals on the empty-path check.
+        let mut r = msi_rules();
+        r[1].enabled = false;
+        r[1].edge_traversal = 1;
+        let p = migrate_plan(&r, "", GLIDE, 7421, Some(7420));
+        assert_eq!(p.disable, [0]);
+        assert_eq!(p.carry, [0]);
     }
 
     #[test]
