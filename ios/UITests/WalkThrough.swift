@@ -354,6 +354,7 @@ final class WalkThrough: XCTestCase {
                 shot("keyboard-arrows")
                 try tap(app.buttons["Back to the other keys"], "Back to the other keys")
             }
+            try checkKeyboardFavorites(in: app, shot: shot)
             try tap(app.buttons["hide-keys"], "Hide keyboard")
         }
 
