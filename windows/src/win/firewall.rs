@@ -112,24 +112,38 @@ fn registry_strings(key: PCWSTR) -> Option<Vec<(String, String)>> {
     }
 }
 
+/// Read each limit once. A failed getter must never turn into a wildcard on a copy.
 fn read_rule(r: &INetFwRule) -> Rule {
+    let failed = std::cell::Cell::new(false);
+    let text = |v: windows::core::Result<BSTR>| match v {
+        Ok(b) => String::from_utf16_lossy(&b),
+        Err(_) => {
+            failed.set(true);
+            String::new()
+        }
+    };
+    // SAFETY: COM properties on the live rule returned by the enumerator.
     unsafe {
-        let s = |v: windows::core::Result<BSTR>| v.map(|b| String::from_utf16_lossy(&b)).unwrap_or_default();
+        let protocol = r.Protocol();
+        let ports = matches!(protocol, Ok(logic::PROTO_TCP | 17));
+        let (enabled, direction, action, profiles) = (r.Enabled(), r.Direction(), r.Action(), r.Profiles());
+        let complete = protocol.is_ok() && enabled.is_ok() && direction.is_ok() && action.is_ok() && profiles.is_ok();
         Rule {
-            name: s(r.Name()),
-            app: expand(&s(r.ApplicationName())),
-            enabled: r.Enabled().is_ok_and(|b| b.as_bool()),
-            inbound: r.Direction().is_ok_and(|d| d == NET_FW_RULE_DIR_IN),
-            allow: r.Action().is_ok_and(|a| a == NET_FW_ACTION_ALLOW),
-            protocol: r.Protocol().unwrap_or(logic::PROTO_ANY),
-            local_ports: s(r.LocalPorts()),
-            remote_ports: s(r.RemotePorts()),
-            local_addresses: s(r.LocalAddresses()),
-            remote_addresses: s(r.RemoteAddresses()),
-            interface_types: s(r.InterfaceTypes()),
-            interfaces: String::new(), // `read_limits`
-            special: String::new(),
-            profiles: r.Profiles().map(|p| p as u32 & logic::PROFILE_ALL).unwrap_or(logic::PROFILE_ALL),
+            name: text(r.Name()),
+            app: expand(&text(r.ApplicationName())),
+            enabled: enabled.is_ok_and(|b| b.as_bool()),
+            inbound: direction.is_ok_and(|d| d == NET_FW_RULE_DIR_IN),
+            allow: action.is_ok_and(|a| a == NET_FW_ACTION_ALLOW),
+            protocol: protocol.unwrap_or(logic::PROTO_ANY),
+            local_ports: if ports { text(r.LocalPorts()) } else { String::new() },
+            remote_ports: if ports { text(r.RemotePorts()) } else { String::new() },
+            local_addresses: text(r.LocalAddresses()),
+            remote_addresses: text(r.RemoteAddresses()),
+            interface_types: text(r.InterfaceTypes()),
+            interfaces: String::new(),
+            edge_traversal: 0,
+            special: if complete && !failed.get() { String::new() } else { "a property Windows couldn’t read".into() },
+            profiles: profiles.map(|p| p as u32 & logic::PROFILE_ALL).unwrap_or(logic::PROFILE_ALL),
             source: Source::Local,
             prompt: None,
         }
@@ -185,10 +199,12 @@ fn read_limits(r: &INetFwRule, rule: &mut Rule) {
             Some(names) if names.iter().all(|n| !n.trim().is_empty()) => rule.interfaces = names.join(", "),
             _ => special.push("network adapters Windows couldn’t name"),
         }
-        let ports = !matches!(rule.protocol, logic::PROTO_TCP | 17) || (r.LocalPorts().is_ok() && r.RemotePorts().is_ok());
-        let plain = r.Enabled().is_ok() && r.Direction().is_ok() && r.Action().is_ok() && r.Protocol().is_ok() && r.Profiles().is_ok();
-        if !ports || !plain || r.RemoteAddresses().is_err() || r.LocalAddresses().is_err() || r.InterfaceTypes().is_err() {
-            special.push("something Windows couldn’t tell");
+        match r.cast::<INetFwRule2>().and_then(|v| v.EdgeTraversalOptions()) {
+            Ok(mode) => rule.edge_traversal = mode,
+            Err(_) => special.push("edge traversal Windows couldn’t read"),
+        }
+        if !rule.special.is_empty() {
+            special.push("a property Windows couldn’t read");
         }
         let set = |v: windows::core::Result<BSTR>| v.map_or(true, |s| !s.is_empty());
         if set(r.ServiceName()) {
@@ -258,16 +274,24 @@ fn snapshot_of(policy: INetFwPolicy2, exe: &Path, name: &str, also: &[std::path:
             if let Some(r) = rule {
                 let mut data = read_rule(&r);
                 if keep(&data) {
+                    if name.is_empty() && !data.special.is_empty() {
+                        return Err("Windows Firewall couldn’t read all the limits of a Glide rule.".into());
+                    }
                     read_limits(&r, &mut data);
                     rules.push(data);
                     com.push(r);
                 }
             }
         }
-        if let Some(stored) = registry_strings(LOCAL_RULES) {
+        let local = registry_strings(LOCAL_RULES);
+        let policy_rules = registry_strings(POLICY_RULES);
+        if name.is_empty() && (local.is_none() || policy_rules.is_none()) {
+            return Err("Windows Firewall couldn’t read the local and managed rule stores.".into());
+        }
+        if let Some(stored) = local {
             logic::mark_prompt_rules(&mut rules, &stored);
         }
-        for (_, data) in registry_strings(POLICY_RULES).unwrap_or_default() {
+        for (_, data) in policy_rules.unwrap_or_default() {
             if let Some(mut r) = logic::parse_rule_string(&data, Source::Policy) {
                 r.app = expand(&r.app);
                 if keep(&r) {
@@ -355,7 +379,7 @@ pub fn find_per_user_rules(new_exe: &Path, profile_roots: &[std::path::PathBuf])
             }
         }
     }
-    for (_, data) in registry_strings(POLICY_RULES).unwrap_or_default() {
+    for (_, data) in registry_strings(POLICY_RULES).ok_or("Windows Firewall couldn’t read the managed rule store.")? {
         if let Some(r) = logic::parse_rule_string(&data, Source::Policy) {
             consider(&r.app);
         }
@@ -370,12 +394,12 @@ pub fn find_per_user_rules(new_exe: &Path, profile_roots: &[std::path::PathBuf])
 }
 
 /// What moving the rules from `old_exe` to `new_exe` would change (`firewall::migrate_plan`), and the rules
-/// it was decided from. `old_exe` can be empty; `off`: the MSI's rules that were turned off earlier. Reads
-/// only, without administrator rights.
-pub fn check_migration(old_exe: &Path, new_exe: &Path, off: &[String]) -> Result<(FirewallMigration, Vec<Rule>), String> {
+/// it was decided from. With an empty source, check just the MSI rules after an upgrade.
+pub fn check_migration(old_exe: &Path, new_exe: &Path, port: u16, reverse: Option<u16>) -> Result<(FirewallMigration, Vec<Rule>), String> {
+    let off = super::glide_app::switch::disabled_msi_rules();
     let _com = Com::init();
     let s = snapshot_with(old_exe, "", &migration_paths(old_exe, new_exe))?;
-    let plan = logic::migrate_plan(&s.rules, &old_exe.to_string_lossy(), &new_exe.to_string_lossy(), off);
+    let plan = logic::migrate_with_history(&s.rules, &old_exe.to_string_lossy(), &new_exe.to_string_lossy(), port, reverse, &off);
     Ok((plan, s.rules))
 }
 
@@ -418,22 +442,27 @@ fn copy_rule(list: &INetFwRules, from: &INetFwRule, source: &Rule, exe: &Path, t
             r.SetInterfaces(&from.Interfaces()?)?;
         }
         // Connections through a NAT (edge traversal), as far as the rule lets them in.
-        let edge = from.cast::<INetFwRule2>()?.EdgeTraversalOptions()?;
-        if edge != 0 {
-            r.cast::<INetFwRule2>()?.SetEdgeTraversalOptions(edge)?;
+        if source.edge_traversal != 0 {
+            r.cast::<INetFwRule2>()?.SetEdgeTraversalOptions(source.edge_traversal)?;
         }
         r.SetProfiles(source.profiles as i32)?;
-        r.SetEnabled(if source.enabled { VARIANT_TRUE } else { VARIANT_FALSE })?;
+        // Read the persisted limits back before the rule can allow any traffic.
+        r.SetEnabled(VARIANT_FALSE)?;
         list.Add(&r)?;
         let finish = || -> windows::core::Result<()> {
             let stored = list.Item(temp)?;
             let mut found = read_rule(&stored);
             read_limits(&stored, &mut found);
             found.app = logic::norm_path(&found.app);
-            let wanted = Rule { name: String::from_utf16_lossy(temp), app: logic::norm_path(&exe.to_string_lossy()), prompt: None, ..source.clone() };
-            let stored_edge = stored.cast::<INetFwRule2>()?.EdgeTraversalOptions()?;
-            if found != wanted || stored_edge != edge {
+            let wanted = Rule { enabled: false, name: String::from_utf16_lossy(temp), app: logic::norm_path(&exe.to_string_lossy()), prompt: None, ..source.clone() };
+            if found != wanted {
                 return Err(windows::core::Error::from(E_FAIL));
+            }
+            if source.enabled {
+                stored.SetEnabled(VARIANT_TRUE)?;
+                if !stored.Enabled()?.as_bool() {
+                    return Err(windows::core::Error::from(E_FAIL));
+                }
             }
             stored.SetName(&BSTR::from(logic::carried_name(source)))
         };
@@ -444,9 +473,9 @@ fn copy_rule(list: &INetFwRules, from: &INetFwRule, source: &Rule, exe: &Path, t
 }
 
 /// How moving the rules ended.
-pub enum Moved {
-    /// Done. What Glide leaves for somebody else to change (`FirewallMigration::notes`).
-    Done(Vec<String>),
+pub enum MigrationApplied {
+    /// Done. What Glide leaves for somebody else to change (`FirewallMigration::policy_notes`).
+    Done { changed: bool, notes: Vec<String> },
     /// The user wants to do it later.
     Later,
 }
@@ -455,13 +484,13 @@ pub enum Moved {
 /// first; then Windows asks for an administrator for its own firewall object (`elevated_policy`), so
 /// nothing of Glide's runs elevated. Fails closed: the MSI's wider rules go off first, then the copies are
 /// made, and the old rules go only once all copies are there. After an error, what is left can be done
-/// by calling this again. `keep` remembers the names of the MSI's rules that go off, before anything is
-/// changed: an upgrade turns them on again. Err: what to tell the user.
-pub fn apply_migration(owner: HWND, old_exe: &Path, new_exe: &Path, off: &[String], keep: impl FnOnce(&[String]) -> Result<(), String>) -> Result<Moved, String> {
+/// by calling this again. Remember which rules went off in case an upgrade restores them.
+pub fn apply_migration(owner: HWND, old_exe: &Path, new_exe: &Path, port: u16, reverse: Option<u16>) -> Result<MigrationApplied, &'static str> {
+    use super::glide_app::switch;
     use super::prompt::{self, Kind, Mark};
     const READ: &str = "Glide couldn’t read Windows Firewall. No changes made.";
     if super::packaged::is_packaged() || !super::glide_app::msi_installed(new_exe) {
-        return Err("Open the Glide installed for all users to move firewall rules.".into());
+        return Err("Open the Glide installed for all users to move firewall rules.");
     }
     if !old_exe.as_os_str().is_empty() {
         let roots = super::glide_app::switch::user_profile_roots();
@@ -469,16 +498,16 @@ pub fn apply_migration(owner: HWND, old_exe: &Path, new_exe: &Path, off: &[Strin
             && crate::app_migrate::per_user_firewall_program(old_exe, new_exe, &roots).is_some();
         if !valid {
             crate::viewer_log!("firewall move: refused invalid source path {}", old_exe.display());
-            return Err("Glide can only move firewall rules from a previous Glide installation in your user profile.".into());
+            return Err("Glide can only move firewall rules from a previous Glide installation in your user profile.");
         }
     }
     let read = |e: String| {
         crate::viewer_log!("firewall move: {e}");
-        READ.to_string()
+        READ
     };
-    let (plan, rules) = check_migration(old_exe, new_exe, off).map_err(read)?;
+    let (plan, rules) = check_migration(old_exe, new_exe, port, reverse).map_err(read)?;
     if !plan.changes() {
-        return Ok(Moved::Done(plan.notes));
+        return Ok(MigrationApplied::Done { changed: false, notes: plan.policy_notes });
     }
     let agreed = logic::describe_migration(&plan, &rules);
     // A few at a time, so they can be read on a small screen. Nothing changes before the last page.
@@ -491,25 +520,30 @@ pub fn apply_migration(owner: HWND, old_exe: &Path, new_exe: &Path, off: &[Strin
             text = super::approval::with_note(&format!("{text}\n\nWindows asks for an administrator to change its firewall."));
         }
         if !prompt::confirm(Some(owner), Mark::Attention, &title, &text, (if last { "Move rules" } else { "Next" }, Kind::Primary), "Later") {
-            return Ok(Moved::Later);
+            return Ok(MigrationApplied::Later);
         }
     }
     let _com = Com::init();
     let policy = elevated_policy(owner)?;
     let s = snapshot_of(policy, old_exe, "", &migration_paths(old_exe, new_exe)).map_err(read)?;
     // Decided again from what Windows has now. The order it lists them in may differ, the changes may not.
-    let plan = logic::migrate_plan(&s.rules, &old_exe.to_string_lossy(), &new_exe.to_string_lossy(), off);
+    let off = switch::disabled_msi_rules();
+    let plan = logic::migrate_with_history(&s.rules, &old_exe.to_string_lossy(), &new_exe.to_string_lossy(), port, reverse, &off);
     let now = logic::describe_migration(&plan, &s.rules);
     if !logic::same_changes(&agreed, &now) {
         crate::viewer_log!("firewall move: not what was agreed to: {now:?}");
-        return Err("The firewall rules changed in the meantime. No changes made. Look at them again.".into());
+        return Err("The firewall rules changed in the meantime. No changes made. Look at them again.");
     }
-    keep(&logic::turned_off(&plan, &s.rules, off))?;
+    switch::save_disabled_msi_rules(&logic::turned_off(&plan, &s.rules, &off)).map_err(|e| {
+        crate::viewer_log!("firewall move: {e}");
+        "Glide couldn’t save which firewall rules must stay off. No changes made."
+    })?;
     move_rules(&s, &plan, new_exe).map_err(|what| {
-        format!("Windows Firewall couldn’t finish moving Glide’s rules. It stopped at this: {what}\n\nThe old rules that are left stay as they are. Try again, or change them in Windows Firewall.")
+        crate::viewer_log!("firewall move stopped at {what}");
+        "Windows Firewall couldn’t finish moving the rules. Check app.log for the failed change and review the remaining rules again."
     })?;
     crate::viewer_log!("firewall move: done ({} turned off, {} copied, {} removed)", plan.disable.len(), plan.carry.len(), plan.remove.len());
-    Ok(Moved::Done(plan.notes))
+    Ok(MigrationApplied::Done { changed: true, notes: plan.policy_notes })
 }
 
 /// Does what `plan` says, in the order that never leaves more open than before. Err: the change that
@@ -536,7 +570,14 @@ fn move_rules(s: &Snapshot, plan: &FirewallMigration, new_exe: &Path) -> Result<
     unsafe {
         let list = s.policy.Rules().map_err(|e| format!("reading the rules ({e})"))?;
         for &i in &plan.disable {
-            step("turn off", i, com(i).and_then(|r| r.SetEnabled(VARIANT_FALSE)))?;
+            let disabled = com(i).and_then(|r| {
+                r.SetEnabled(VARIANT_FALSE)?;
+                if r.Enabled()?.as_bool() {
+                    return Err(windows::core::Error::from(E_FAIL));
+                }
+                Ok(())
+            });
+            step("turn off", i, disabled)?;
         }
         for &i in &plan.carry {
             step("copy", i, com(i).and_then(|r| copy_rule(&list, r, &s.rules[i], new_exe, &temp("copy", i))))?;

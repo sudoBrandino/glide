@@ -280,12 +280,12 @@ impl ThisComputer {
             });
             if let Some(Err(e)) = repaired {
                 crate::viewer_log!("firewall repair: {e}");
-                let firewall_move = pending_move(&exe);
+                let firewall_move = pending_move(&exe, port, reverse);
                 let _ = tx.send(Checked { repaired, result: None, port, reverse, firewall_move, note: None });
                 return;
             }
             let result = if repaired.is_some() { log("after Repair") } else { fw::app_check(&exe, port, reverse).ok() };
-            let firewall_move = pending_move(&exe);
+            let firewall_move = pending_move(&exe, port, reverse);
             let _ = tx.send(Checked { repaired, result, port, reverse, firewall_move, note: None });
         });
     }
@@ -320,20 +320,18 @@ impl ThisComputer {
                         // or run a self-check (`""`) to re-disable MSI rules re-enabled by an upgrade.
                         let targets: Vec<PathBuf> = if sources.is_empty() { vec![PathBuf::new()] } else { sources };
                         for old_path in targets {
-                            let off = app::switch::disabled_msi_rules();
-                            let had_changes = fw::check_migration(&old_path, &exe, &off).is_ok_and(|(p, _)| p.changes());
-                            match fw::apply_migration(owner, &old_path, &exe, &off, app::switch::save_disabled_msi_rules) {
-                                Ok(fw::Moved::Done(n)) => {
-                                    moved_any |= had_changes;
-                                    notes.extend(n);
+                            match fw::apply_migration(owner, &old_path, &exe, port, reverse) {
+                                Ok(fw::MigrationApplied::Done { changed, notes: remaining }) => {
+                                    moved_any |= changed;
+                                    notes.extend(remaining);
                                 }
-                                Ok(fw::Moved::Later) => {
+                                Ok(fw::MigrationApplied::Later) => {
                                     done = false;
                                     break;
                                 }
                                 Err(e) => {
                                     done = false;
-                                    note = Some((e, true));
+                                    note = Some((e.to_string(), true));
                                     break;
                                 }
                             }
@@ -354,7 +352,7 @@ impl ThisComputer {
                 }
             }
             let result = fw::app_check(&exe, port, reverse).ok();
-            let firewall_move = pending_move(&exe);
+            let firewall_move = pending_move(&exe, port, reverse);
             let _ = tx.send(Checked { repaired: None, result, port, reverse, firewall_move, note });
             #[cfg(feature = "secure-screens")]
             if after_switch == Some(true) && done && crate::secure::win::settings::can_auto_setup() {
@@ -374,11 +372,13 @@ impl ThisComputer {
         })?;
         self.pending.take();
         let Checked { repaired, result, port, reverse, firewall_move, note } = checked;
+        // Repair installs broad defaults. Resolve the previous restrictions first.
+        let moving = firewall_move.is_some();
         self.firewall_move.replace(firewall_move);
         if let Some(Err(e)) = repaired {
             // Windows didn't allow it (UAC cancelled): nothing changed, Repair stays.
             self.firewall.replace((e.into(), Tone::Attention));
-            self.repairable.set(true);
+            self.repairable.set(!moving);
             return note;
         }
         let repaired = repaired.and_then(Result::ok);
@@ -388,7 +388,7 @@ impl ThisComputer {
         }
         let reverse_port = reverse.unwrap_or(crate::protocol::DEFAULT_PORT);
         let refused = repaired == Some(Repaired::Refused);
-        self.repairable.set(!refused && result.is_some_and(AppCheck::can_repair));
+        self.repairable.set(!moving && !refused && result.is_some_and(AppCheck::can_repair));
         let text = match result {
             None => "Glide couldn’t check Windows Firewall. Check again or ask your administrator.".into(),
             Some(r) if refused && !r.ok() => "A custom or managed firewall rule may block Glide, so Repair couldn't fix it. Ask your administrator to review it.".into(),
@@ -415,11 +415,10 @@ fn migration_sources(exe: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(sources)
 }
 
-fn pending_move(exe: &Path) -> Option<String> {
+fn pending_move(exe: &Path, port: u16, reverse: Option<u16>) -> Option<String> {
     if super::packaged::is_packaged() || !app::msi_installed(exe) {
         return None;
     }
-    let off = app::switch::disabled_msi_rules();
     let sources = match migration_sources(exe) {
         Ok(s) => s,
         Err(e) => {
@@ -430,11 +429,11 @@ fn pending_move(exe: &Path) -> Option<String> {
     };
     let mut has_notes = false;
     for old_path in &sources {
-        match fw::check_migration(old_path, exe, &off) {
+        match fw::check_migration(old_path, exe, port, reverse) {
             Ok((plan, _)) if plan.changes() => {
                 return Some("Your previous Glide left Windows Firewall rules behind. Review the changes and move or remove them.".into());
             }
-            Ok((plan, _)) if !plan.notes.is_empty() => {
+            Ok((plan, _)) if !plan.policy_notes.is_empty() => {
                 has_notes = true;
             }
             Ok(_) => {}
@@ -450,7 +449,7 @@ fn pending_move(exe: &Path) -> Option<String> {
     // Also check `exe` itself for MSI rules re-enabled by an upgrade (derived from admin-protected
     // Windows Firewall state via `self_narrowed`, plus `off` if present), even when no per-user
     // rules remain and even if HKCU `DisabledMsiFirewallRules` was cleared.
-    match fw::check_migration(Path::new(""), exe, &off) {
+    match fw::check_migration(Path::new(""), exe, port, reverse) {
         Ok((plan, _)) if plan.changes() => {
             Some("An update turned a previously disabled Windows Firewall rule back on. Review the changes to turn it off again.".into())
         }

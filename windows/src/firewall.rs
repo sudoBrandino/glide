@@ -74,6 +74,8 @@ pub struct Rule {
     pub interface_types: String,
     /// The network adapters it is tied to, by name ("" = all of them).
     pub interfaces: String,
+    /// INetFwRule2 edge traversal mode (zero is the standard rule).
+    pub edge_traversal: i32,
     /// Limits that Glide can't show in full or copy (a service, certain users, IPsec, …), or that Windows
     /// couldn't tell: what they are, in words. A rule with one counts as limited and never moves by itself.
     pub special: String,
@@ -156,6 +158,7 @@ pub fn parse_rule_string(data: &str, source: Source) -> Option<Rule> {
         remote_ports: String::new(),
         interface_types: String::new(),
         interfaces: String::new(),
+        edge_traversal: 0,
         special: String::new(),
         profiles: 0,
         source,
@@ -478,6 +481,9 @@ pub fn describe_rule(r: &Rule) -> String {
         .map(|(_, n)| *n)
         .collect();
     let mut extra = String::new();
+    if r.edge_traversal != 0 {
+        extra.push_str(&format!(", edge traversal mode {}", r.edge_traversal));
+    }
     if !r.inbound {
         extra.push_str(", outbound");
     }
@@ -529,7 +535,7 @@ const LAN: u32 = PROFILE_PRIVATE | PROFILE_DOMAIN;
 fn standard(r: &Rule) -> Option<u16> {
     let ours = msi_name(&r.name) || [HOST_RULE, VIEWER_RULE].iter().any(|name| r.name.eq_ignore_ascii_case(name));
     let same = r.source == Source::Local && r.enabled && r.inbound && r.allow && r.protocol == PROTO_TCP && r.prompt != Some(true) && !limited(r);
-    if !ours || !same || r.profiles & LAN == 0 || r.profiles & !LAN != 0 {
+    if !ours || !same || r.edge_traversal != 0 || r.profiles & LAN == 0 || r.profiles & !LAN != 0 {
         return None;
     }
     r.local_ports.trim().parse().ok()
@@ -565,8 +571,8 @@ fn overlap(allow: &Rule, block: &Rule) -> bool {
 
 /// The LAN profiles where the rules for `old` let fewer in on `port` than a plain Allow rule would:
 /// nobody, only some, or everything is blocked there. Looks at all of its rules together (Private and
-/// Domain may be two). An exception beside a plain Allow rule doesn't count if it is carried over itself;
-/// one that can't be (`stuck_block`) counts as if it blocked everything.
+/// Domain may be two). A block beside a plain Allow counts too. Until that block has
+/// been copied the MSI would admit the very addresses it excludes.
 /// 0 if there are no rules to compare with (Windows' prompt rules say nothing about what is wanted).
 fn narrowed(rules: &[Rule], old: &str, port: u16, name: &str) -> u32 {
     let (mut seen, mut open, mut blocked) = (false, 0, 0);
@@ -577,7 +583,7 @@ fn narrowed(rules: &[Rule], old: &str, port: u16, name: &str) -> u32 {
             continue;
         }
         seen = true;
-        if stuck_block(r) || (r.enabled && !r.allow && !limited(r)) {
+        if r.enabled && !r.allow {
             blocked |= r.profiles;
         } else if r.enabled && r.allow && !limited(r) {
             open |= r.profiles;
@@ -623,7 +629,7 @@ fn self_narrowed(rules: &[Rule], exe: &str, port: u16, name: &str) -> u32 {
 /// A merely missing companion (such as an older MSI that never added `Glide (Domain)`) is not matched.
 fn disabled_msi_standard(r: &Rule, exe: &str) -> Option<(u16, &'static str)> {
     let same = r.source == Source::Local && !r.enabled && r.inbound && r.allow && r.for_exe(exe) && r.protocol == PROTO_TCP && r.prompt != Some(true) && !limited(r);
-    if !same || !msi_name(&r.name) || r.profiles & LAN == 0 || r.profiles & !LAN != 0 {
+    if !same || r.edge_traversal != 0 || !msi_name(&r.name) || r.profiles & LAN == 0 || r.profiles & !LAN != 0 {
         return None;
     }
     let port = r.local_ports.trim().parse().ok()?;
@@ -649,7 +655,7 @@ pub struct FirewallMigration {
     pub remove: Vec<usize>,
     /// What Glide leaves for somebody else to change: Group Policy's rules, and those with limits it
     /// can't copy.
-    pub notes: Vec<String>,
+    pub policy_notes: Vec<String>,
     /// The installed Glide.exe.
     pub destination: String,
 }
@@ -659,6 +665,12 @@ impl FirewallMigration {
     pub fn changes(&self) -> bool {
         !(self.disable.is_empty() && self.carry.is_empty() && self.remove.is_empty())
     }
+}
+
+/// A first move. A custom port remains a custom rule even when another rule on the
+/// destination would also let traffic through it.
+pub fn migrate_plan(rules: &[Rule], old_exe: &str, new_exe: &str, port: u16, reverse: Option<u16>) -> FirewallMigration {
+    migrate_with_history(rules, old_exe, new_exe, port, reverse, &[])
 }
 
 /// How the rules move from `old_exe` (a user's own copy) to `new_exe` (the MSI's):
@@ -677,7 +689,7 @@ impl FirewallMigration {
 ///
 /// Planning again after some of it was done plans the rest, and nothing once all of it was. `old_exe`
 /// can be empty: then `new_exe`'s own carried/custom rules (`self_narrowed`) and `off` still apply.
-pub fn migrate_plan(rules: &[Rule], old_exe: &str, new_exe: &str, off: &[String]) -> FirewallMigration {
+pub fn migrate_with_history(rules: &[Rule], old_exe: &str, new_exe: &str, host_port: u16, reverse: Option<u16>, off: &[String]) -> FirewallMigration {
     let mut plan = FirewallMigration { destination: new_exe.into(), ..Default::default() };
     if norm_path(old_exe) == norm_path(new_exe) || new_exe.is_empty() {
         return plan;
@@ -743,20 +755,20 @@ pub fn migrate_plan(rules: &[Rule], old_exe: &str, new_exe: &str, off: &[String]
             continue;
         }
         if r.source == Source::Policy {
-            plan.notes.push(format!("Group Policy still names the old program. Ask your administrator to change {}.", describe_rule(r)));
+            plan.policy_notes.push(format!("Group Policy still names the old program. Ask your administrator to change {}.", describe_rule(r)));
             continue;
         }
-        let std_covered = standard(r).filter(|&port| covered(r, port));
+        let std_covered = standard(r).filter(|&port| (port == host_port || reverse == Some(port)) && covered(r, port));
         let goes = legacy.contains(&i) || r.prompt == Some(true) || std_covered.is_some();
         if !goes && !r.special.is_empty() {
-            plan.notes.push(format!(
+            plan.policy_notes.push(format!(
                 "Glide can’t copy {}. If you still need it, add the same rule for {new_exe} in Windows Firewall, then delete the old one.",
                 describe_rule(r)
             ));
             continue;
         }
         if !goes && r.enabled && r.inbound && r.allow && rules.iter().any(|b| b.for_exe(old_exe) && stuck_block(b) && overlap(r, b)) {
-            plan.notes.push(format!(
+            plan.policy_notes.push(format!(
                 "Glide leaves {} as it is, because a rule that blocks some of it can’t be copied. If you still need it, add both for {new_exe} in Windows Firewall, then delete the old ones.",
                 describe_rule(r)
             ));
@@ -872,7 +884,7 @@ pub fn describe_migration(plan: &FirewallMigration, rules: &[Rule]) -> Vec<Strin
     for &i in &plan.remove {
         lines.push(format!("Remove {}", describe_rule(&rules[i])));
     }
-    lines.extend(plan.notes.iter().cloned());
+    lines.extend(plan.policy_notes.iter().cloned());
     lines
 }
 
@@ -1151,6 +1163,7 @@ mod tests {
             remote_ports: String::new(),
             interface_types: String::new(),
             interfaces: String::new(),
+            edge_traversal: 0,
             special: String::new(),
             profiles,
             source: Source::Local,
@@ -1192,11 +1205,11 @@ mod tests {
 
     /// Plans the move, and that nothing is left to do after it, nor anything else after a stop halfway.
     fn plan_move(rules: &[Rule]) -> FirewallMigration {
-        let plan = migrate_plan(rules, USER, GLIDE, &[]);
-        assert!(!migrate_plan(&moved(rules, &plan), USER, GLIDE, &[]).changes(), "{plan:?}");
+        let plan = migrate_plan(rules, USER, GLIDE, 7421, Some(7420));
+        assert!(!migrate_plan(&moved(rules, &plan), USER, GLIDE, 7421, Some(7420)).changes(), "{plan:?}");
         // Stopped before anything was removed: the copies aren't made twice.
-        let halfway = moved(rules, &FirewallMigration { remove: Vec::new(), ..migrate_plan(rules, USER, GLIDE, &[]) });
-        let rest = migrate_plan(&halfway, USER, GLIDE, &[]);
+        let halfway = moved(rules, &FirewallMigration { remove: Vec::new(), ..migrate_plan(rules, USER, GLIDE, 7421, Some(7420)) });
+        let rest = migrate_plan(&halfway, USER, GLIDE, 7421, Some(7420));
         assert!(rest.carry.is_empty() && rest.disable.is_empty(), "{rest:?}");
         assert_eq!(rest.remove, plan.remove);
         plan
@@ -1217,9 +1230,9 @@ mod tests {
         let p = plan_move(&r);
         assert_eq!((p.disable.len(), p.carry.len()), (0, 0));
         assert_eq!(p.remove, [4, 5]);
-        assert!(p.changes() && p.notes.is_empty());
+        assert!(p.changes() && p.policy_notes.is_empty());
         // Nothing to compare with: the MSI's rules stay as they are.
-        assert!(!migrate_plan(&msi_rules(), USER, GLIDE, &[]).changes());
+        assert!(!migrate_plan(&msi_rules(), USER, GLIDE, 7421, Some(7420)).changes());
         assert!(!has_narrowed_rules(&msi_rules(), USER, 7421, Some(7420)));
     }
 
@@ -1283,6 +1296,27 @@ mod tests {
     }
 
     #[test]
+    fn migration_does_not_discard_custom_ports_covered_by_another_rule() {
+        let r = [
+            rule("other", true, PROTO_TCP, "7000-8000", LAN, GLIDE),
+            rule(APP_RULE, true, PROTO_TCP, "7500", LAN, USER),
+            rule(REVERSE_RULE, true, PROTO_TCP, "7420", LAN, USER),
+        ];
+        assert_eq!(migrate_plan(&r, USER, GLIDE, 7421, None).carry, [1, 2]);
+        assert!(migrate_plan(&r, USER, GLIDE, 7500, Some(7420)).carry.is_empty());
+    }
+
+    #[test]
+    fn edge_traversal_is_part_of_the_review_and_of_equivalence() {
+        let mut r = msi_rules();
+        r.push(Rule { edge_traversal: 1, ..rule(APP_RULE, true, PROTO_TCP, "7421", LAN, USER) });
+        r.push(rule(&kept_name(APP_RULE), true, PROTO_TCP, "7421", LAN, GLIDE));
+        let p = plan_move(&r);
+        assert_eq!(p.carry, [4]);
+        assert!(describe_migration(&p, &r)[0].contains("edge traversal mode 1"));
+    }
+
+    #[test]
     fn migration_blocks_and_exceptions() {
         let standard = rule(APP_RULE, true, PROTO_TCP, "7421", LAN, USER);
         let with = |extra: Rule| {
@@ -1297,10 +1331,10 @@ mod tests {
         assert_eq!(open(&moved(&r, &p), 7421), PROFILE_DOMAIN);
         // An exception beside a plain Allow rule: everybody else still gets in.
         let r = with(Rule { remote_addresses: "10.0.0.9".into(), ..rule("not him", false, PROTO_TCP, "7421", LAN, USER) });
-        assert!(!has_narrowed_rules(&r, USER, 7421, None));
+        assert!(has_narrowed_rules(&r, USER, 7421, None));
         let p = plan_move(&r);
-        assert!(p.disable.is_empty());
-        assert_eq!(p.carry, [3]);
+        assert_eq!(p.disable, [0, 1]);
+        assert_eq!(p.carry, [3, 2]);
         assert_eq!(open(&moved(&r, &p), 7421), LAN);
         // One that is off changes nothing for the others.
         let r = with(Rule { enabled: false, ..rule("maybe", false, PROTO_TCP, "7421", LAN, USER) });
@@ -1368,14 +1402,14 @@ mod tests {
         assert_eq!(p.disable, [0, 1, 2, 3]);
         assert_eq!(p.remove, [4, 5, 6, 7, 8, 9]);
         assert_eq!(p.carry, [6, 7, 4, 5]);
-        assert_eq!(p.notes.len(), 1);
-        assert!(p.notes[0].contains("managed"));
-        assert!(describe_migration(&migrate_plan(&r, USER, USER, &[]), &r).is_empty());
-        assert!(describe_migration(&migrate_plan(&r, "", GLIDE, &[]), &r).is_empty());
+        assert_eq!(p.policy_notes.len(), 1);
+        assert!(p.policy_notes[0].contains("managed"));
+        assert!(describe_migration(&migrate_plan(&r, USER, USER, 7421, Some(7420)), &r).is_empty());
+        assert!(describe_migration(&migrate_plan(&r, "", GLIDE, 7421, Some(7420)), &r).is_empty());
         assert!(!has_narrowed_rules(&r[..6], USER, 7421, None));
         // Only Group Policy's rule is left: something to say, nothing to do.
-        let p = migrate_plan(&moved(&r, &p), USER, GLIDE, &[]);
-        assert!(!p.changes() && p.notes.len() == 1);
+        let p = migrate_plan(&moved(&r, &p), USER, GLIDE, 7421, Some(7420));
+        assert!(!p.changes() && p.policy_notes.len() == 1);
     }
 
     #[test]
@@ -1387,11 +1421,11 @@ mod tests {
         let p = plan_move(&r);
         assert_eq!(p.disable, [0, 1]);
         assert!(p.carry.is_empty() && p.remove.is_empty());
-        assert!(p.notes[0].contains("certain users") && p.notes[0].contains(GLIDE), "{:?}", p.notes);
+        assert!(p.policy_notes[0].contains("certain users") && p.policy_notes[0].contains(GLIDE), "{:?}", p.policy_notes);
         // One that just goes has nothing to copy.
         r[2].prompt = Some(true);
         let p = plan_move(&r);
-        assert!(p.notes.is_empty() && p.disable.is_empty());
+        assert!(p.policy_notes.is_empty() && p.disable.is_empty());
         assert_eq!(p.remove, [2]);
     }
 
@@ -1412,7 +1446,7 @@ mod tests {
             // Neither the MSI's rules nor a copy opens what was blocked, and the old rules wait for the user.
             assert_eq!(open(&moved(&r, &p), 7421), 0);
             assert!(!p.remove.contains(&2) && !p.remove.contains(&3) && !p.carry.contains(&2), "{p:?}");
-            assert!(p.notes.iter().any(|n| n.contains("add both") && n.contains("“Glide”")), "{:?}", p.notes);
+            assert!(p.policy_notes.iter().any(|n| n.contains("add both") && n.contains("“Glide”")), "{:?}", p.policy_notes);
             // What the block doesn't touch still moves.
             assert_eq!(p.carry.contains(&4), r[3].local_ports != "*", "{p:?}");
         }
@@ -1428,18 +1462,18 @@ mod tests {
         let off = turned_off(&p, &r, &[]);
         assert_eq!(off, [APP_RULE, APP_DOMAIN_RULE]);
         let mut after = moved(&r, &p);
-        assert!(!migrate_plan(&after, "", GLIDE, &off).changes());
-        assert!(!migrate_plan(&after, "", GLIDE, &[]).changes());
+        assert!(!migrate_with_history(&after, "", GLIDE, 7421, Some(7420), &off).changes());
+        assert!(!migrate_plan(&after, "", GLIDE, 7421, Some(7420)).changes());
         // The upgrade adds its rules anew: even with empty `off` (wiped HKCU), `Glide (kept)` on
         // `GLIDE` itself makes `migrate_plan` turn both MSI rules off again.
         after.retain(|r| !msi_name(&r.name));
         after.extend(msi_rules());
-        let p_no_hkcu = migrate_plan(&after, "", GLIDE, &[]);
+        let p_no_hkcu = migrate_plan(&after, "", GLIDE, 7421, Some(7420));
         assert_eq!(p_no_hkcu.disable.iter().map(|&i| after[i].name.as_str()).collect::<Vec<_>>(), [APP_RULE, APP_DOMAIN_RULE]);
-        assert!(p_no_hkcu.carry.is_empty() && p_no_hkcu.remove.is_empty() && p_no_hkcu.notes.is_empty());
-        assert!(!migrate_plan(&moved(&after, &p_no_hkcu), "", GLIDE, &[]).changes());
+        assert!(p_no_hkcu.carry.is_empty() && p_no_hkcu.remove.is_empty() && p_no_hkcu.policy_notes.is_empty());
+        assert!(!migrate_plan(&moved(&after, &p_no_hkcu), "", GLIDE, 7421, Some(7420)).changes());
 
-        let p = migrate_plan(&after, "", GLIDE, &off);
+        let p = migrate_with_history(&after, "", GLIDE, 7421, Some(7420), &off);
         assert_eq!(p.disable, p_no_hkcu.disable);
         assert_eq!(turned_off(&p, &after, &off), off);
         // Case-insensitive match of previously disabled MSI rule names when no ` (kept)` rule is
@@ -1447,14 +1481,14 @@ mod tests {
         // for that port so later upgrades stay closed even without HKCU.
         let plain = msi_rules();
         let lower = vec![APP_DOMAIN_RULE.to_lowercase()];
-        let p_ci = migrate_plan(&plain, "", GLIDE, &lower);
+        let p_ci = migrate_with_history(&plain, "", GLIDE, 7421, Some(7420), &lower);
         assert_eq!(p_ci.disable.iter().map(|&i| plain[i].name.as_str()).collect::<Vec<_>>(), [APP_RULE, APP_DOMAIN_RULE]);
         assert_eq!(p_ci.carry.iter().map(|&i| plain[i].name.as_str()).collect::<Vec<_>>(), [APP_RULE]);
         let healed_ci = moved(&plain, &p_ci);
         assert_eq!((open(&healed_ci, 7421), open(&healed_ci, 7420)), (PROFILE_PRIVATE, LAN));
-        assert!(!migrate_plan(&healed_ci, "", GLIDE, &lower).changes());
-        assert!(!migrate_plan(&healed_ci, "", GLIDE, &[]).changes());
-        assert!(!migrate_plan(&plain, "", GLIDE, &[]).changes());
+        assert!(!migrate_with_history(&healed_ci, "", GLIDE, 7421, Some(7420), &lower).changes());
+        assert!(!migrate_plan(&healed_ci, "", GLIDE, 7421, Some(7420)).changes());
+        assert!(!migrate_plan(&plain, "", GLIDE, 7421, Some(7420)).changes());
     }
 
     #[test]
@@ -1463,53 +1497,53 @@ mod tests {
         // ` (kept)` copy, and HKCU `DisabledMsiFirewallRules` wiped (`off = []`).
         let mut legacy = msi_rules();
         legacy[1].enabled = false;
-        let heal = migrate_plan(&legacy, "", GLIDE, &[]);
+        let heal = migrate_plan(&legacy, "", GLIDE, 7421, Some(7420));
         assert_eq!(heal.disable, [0]);
         assert_eq!(heal.carry, [0]);
         assert!(heal.remove.is_empty());
         let healed = moved(&legacy, &heal);
         assert_eq!((open(&healed, 7421), open(&healed, 7420)), (PROFILE_PRIVATE, LAN));
         assert!(healed.iter().any(|x| x.for_exe(GLIDE) && x.name == "Glide (kept)" && x.profiles == PROFILE_PRIVATE && x.enabled));
-        assert!(!migrate_plan(&healed, "", GLIDE, &[]).changes());
+        assert!(!migrate_plan(&healed, "", GLIDE, 7421, Some(7420)).changes());
 
         // Subsequent MSI upgrade re-enables all 4 MSI rules with empty HKCU: Domain stays closed.
         let mut upgraded = healed;
         upgraded.retain(|x| !msi_name(&x.name));
         upgraded.extend(msi_rules());
-        let p2 = migrate_plan(&upgraded, "", GLIDE, &[]);
+        let p2 = migrate_plan(&upgraded, "", GLIDE, 7421, Some(7420));
         assert_eq!(p2.disable.iter().map(|&i| upgraded[i].name.as_str()).collect::<Vec<_>>(), [APP_RULE, APP_DOMAIN_RULE]);
         assert_eq!((open(&moved(&upgraded, &p2), 7421), open(&moved(&upgraded, &p2), 7420)), (PROFILE_PRIVATE, LAN));
 
         // 2. Reverse-only disabled Domain companion heals only 7420, leaving 7421 wide.
         let mut rev = msi_rules();
         rev[3].enabled = false;
-        let heal_rev = migrate_plan(&rev, "", GLIDE, &[]);
+        let heal_rev = migrate_plan(&rev, "", GLIDE, 7421, Some(7420));
         assert_eq!((heal_rev.disable.clone(), heal_rev.carry.clone()), (vec![2], vec![2]));
         let healed_rev = moved(&rev, &heal_rev);
         assert_eq!((open(&healed_rev, 7421), open(&healed_rev, 7420)), (LAN, PROFILE_PRIVATE));
-        assert!(!migrate_plan(&healed_rev, "", GLIDE, &[]).changes());
+        assert!(!migrate_plan(&healed_rev, "", GLIDE, 7421, Some(7420)).changes());
 
         // 3. Both MSI rules for 7421 disabled with no ` (kept)` copy: stamps a disabled kept marker.
         let mut both_off = msi_rules();
         both_off[0].enabled = false;
         both_off[1].enabled = false;
-        let heal_off = migrate_plan(&both_off, "", GLIDE, &[]);
+        let heal_off = migrate_plan(&both_off, "", GLIDE, 7421, Some(7420));
         assert!(heal_off.disable.is_empty());
         assert_eq!(heal_off.carry, [0]);
         let healed_off = moved(&both_off, &heal_off);
         assert_eq!(open(&healed_off, 7421), 0);
-        assert!(!migrate_plan(&healed_off, "", GLIDE, &[]).changes());
+        assert!(!migrate_plan(&healed_off, "", GLIDE, 7421, Some(7420)).changes());
         let mut upgraded_off = healed_off;
         upgraded_off.retain(|x| !msi_name(&x.name));
         upgraded_off.extend(msi_rules());
-        let p3 = migrate_plan(&upgraded_off, "", GLIDE, &[]);
+        let p3 = migrate_plan(&upgraded_off, "", GLIDE, 7421, Some(7420));
         assert_eq!(p3.disable.iter().map(|&i| upgraded_off[i].name.as_str()).collect::<Vec<_>>(), [APP_RULE, APP_DOMAIN_RULE]);
         assert_eq!(open(&moved(&upgraded_off, &p3), 7421), 0);
 
         // 4. Negative control: an older MSI with only enabled Private `Glide` and a merely MISSING
         // Domain companion is NOT treated as narrowing, and Repair can still restore Private+Domain.
         let older_msi = vec![msi_rules()[0].clone()];
-        assert!(!migrate_plan(&older_msi, "", GLIDE, &[]).changes());
+        assert!(!migrate_plan(&older_msi, "", GLIDE, 7421, Some(7420)).changes());
         let check = super::app_check(&older_msi, GLIDE, 7421, None, false, false);
         assert!(!check.own && !check.host_narrowed && check.can_repair(), "{check:?}");
         assert_eq!(app_repair(&older_msi, GLIDE, 7421, None, false).add, [(APP_RULE, 7421)]);
@@ -1546,7 +1580,7 @@ mod tests {
         let mut upgraded = after;
         upgraded.retain(|x| !msi_name(&x.name));
         upgraded.extend(msi_rules());
-        let p2 = migrate_plan(&upgraded, "", GLIDE, &[]);
+        let p2 = migrate_plan(&upgraded, "", GLIDE, 7421, Some(7420));
         assert_eq!(p2.disable.iter().map(|&i| upgraded[i].name.as_str()).collect::<Vec<_>>(), [APP_RULE, APP_DOMAIN_RULE]);
         assert_eq!(open(&moved(&upgraded, &p2), 7421), PROFILE_PRIVATE);
     }
@@ -1575,7 +1609,7 @@ mod tests {
         let mut upgraded = after;
         upgraded.retain(|x| !msi_name(&x.name));
         upgraded.extend(msi_rules());
-        let p2 = migrate_plan(&upgraded, "", GLIDE, &[]);
+        let p2 = migrate_plan(&upgraded, "", GLIDE, 7421, Some(7420));
         assert_eq!(p2.disable.iter().map(|&i| upgraded[i].name.as_str()).collect::<Vec<_>>(), [APP_RULE, APP_DOMAIN_RULE]);
         assert_eq!((open(&moved(&upgraded, &p2), 7500), open(&moved(&upgraded, &p2), 7421)), (LAN, 0));
     }
@@ -1599,7 +1633,7 @@ mod tests {
             let mut upgraded = after;
             upgraded.retain(|x| !msi_name(&x.name));
             upgraded.extend(msi_rules());
-            let p2 = migrate_plan(&upgraded, "", GLIDE, &[]);
+            let p2 = migrate_plan(&upgraded, "", GLIDE, 7421, Some(7420));
             assert_eq!(p2.disable.iter().map(|&i| upgraded[i].name.as_str()).collect::<Vec<_>>(), [APP_RULE, APP_DOMAIN_RULE]);
         }
     }
@@ -1624,7 +1658,7 @@ mod tests {
         let mut upgraded = after;
         upgraded.retain(|x| !msi_name(&x.name));
         upgraded.extend(msi_rules());
-        let p2 = migrate_plan(&upgraded, "", GLIDE, &[]);
+        let p2 = migrate_plan(&upgraded, "", GLIDE, 7421, Some(7420));
         assert_eq!(p2.disable.iter().map(|&i| upgraded[i].name.as_str()).collect::<Vec<_>>(), [REVERSE_RULE, REVERSE_DOMAIN_RULE]);
     }
 
@@ -1643,7 +1677,7 @@ mod tests {
         let mut upgraded = after;
         upgraded.retain(|x| !msi_name(&x.name));
         upgraded.extend(msi_rules());
-        let p2 = migrate_plan(&upgraded, "", GLIDE, &[]);
+        let p2 = migrate_plan(&upgraded, "", GLIDE, 7421, Some(7420));
         assert_eq!(p2.disable.iter().map(|&i| upgraded[i].name.as_str()).collect::<Vec<_>>(), [APP_RULE, APP_DOMAIN_RULE]);
 
         // 2. Unrestricted Block rule on Private alongside LAN Allow.
@@ -1659,7 +1693,7 @@ mod tests {
         let mut upgraded = after;
         upgraded.retain(|x| !msi_name(&x.name));
         upgraded.extend(msi_rules()[..2].iter().cloned());
-        let p2 = migrate_plan(&upgraded, "", GLIDE, &[]);
+        let p2 = migrate_plan(&upgraded, "", GLIDE, 7421, Some(7420));
         assert_eq!(p2.disable.iter().map(|&i| upgraded[i].name.as_str()).collect::<Vec<_>>(), [APP_RULE, APP_DOMAIN_RULE]);
     }
 
@@ -1672,14 +1706,14 @@ mod tests {
         assert!(p.disable.is_empty(), "{p:?}");
         let after = moved(&r, &p);
         assert_eq!((open(&after, 7421), open(&after, 7500)), (LAN, LAN));
-        assert!(!migrate_plan(&after, "", GLIDE, &[]).changes());
+        assert!(!migrate_plan(&after, "", GLIDE, 7421, Some(7420)).changes());
     }
 
     #[test]
     fn migration_agreed_to_in_any_order() {
         let mut r = msi_rules();
         r.push(Rule { remote_addresses: "10.0.0.1".into(), ..rule(APP_RULE, true, PROTO_TCP, "7421", LAN, USER) });
-        let lines = |r: &[Rule]| describe_migration(&migrate_plan(r, USER, GLIDE, &[]), r);
+        let lines = |r: &[Rule]| describe_migration(&migrate_plan(r, USER, GLIDE, 7421, Some(7420)), r);
         let agreed = lines(&r);
         r.reverse();
         assert_ne!(lines(&r), agreed);
