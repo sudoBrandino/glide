@@ -23,11 +23,14 @@ pub mod start;
 mod window;
 mod wts;
 
+use crate::secure::service::UntilItWorks;
 use windows::core::{Error, PCWSTR};
 use windows::Win32::Foundation::{ERROR_SUCCESS, WIN32_ERROR};
 
 pub const SERVICE: &str = "GlideSecure";
 pub const BROKER: &str = "GlideSecureBroker";
+/// The service's own event log.
+const LOG: &str = "Glide Secure";
 /// The accounts of the two sides as SIDs. Windows makes a service's from its name (`sc showsid`, checked
 /// in CI).
 pub const SYSTEM_SID: &str = "S-1-5-18";
@@ -72,7 +75,7 @@ fn tick() -> crate::secure::pipe_b::Tick {
 
 /// A line in Windows' event log, under the service's name: something went wrong. Never a code, a key or what someone
 /// typed. Which log it is stands in the registry: for the broker the common one (Application), for the service one of
-/// its own, where Windows lets nobody else write. Without that entry it is the common one too.
+/// its own, where Windows lets nobody else write or read, but administrators.
 pub fn log(service: &str, text: &str) {
     write_log(service, text, windows::Win32::System::EventLog::EVENTLOG_WARNING_TYPE);
 }
@@ -82,15 +85,59 @@ fn record(service: &str, text: &str) {
     write_log(service, text, windows::Win32::System::EventLog::EVENTLOG_INFORMATION_TYPE);
 }
 
-fn write_log(service: &str, text: &str, kind: windows::Win32::System::EventLog::REPORT_EVENT_TYPE) {
+/// Who may use the service's own log: SYSTEM, and administrators read and clear it. It says who was there and when.
+const LOG_ACCESS: &str = "O:BAG:SYD:P(A;;0xf0007;;;SY)(A;;0x5;;;BA)";
+/// In bytes. With Windows' own 512 KB or 1 MB, somebody could push old lines out by connecting again and again.
+const LOG_SIZE: u64 = 16 << 20;
+
+/// Whether the service's own log is closed to everybody else. Set once: the installer writes the same into the registry, but
+/// Windows doesn't look at it any more once it has noticed the log. If it doesn't work, because Windows' own service for it isn't
+/// ready, for example, the lines after that try again.
+fn log_is_closed() -> bool {
+    use std::sync::{Mutex, PoisonError};
+    // And whether the common log says that it didn't work.
+    static STATE: Mutex<(UntilItWorks, bool)> = Mutex::new((UntilItWorks::new(), false));
+    let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+    let (closed, said) = &mut *state;
+    closed.done(std::time::Instant::now, || {
+        let done = close_log();
+        if let (Err(e), false) = (&done, *said) {
+            let text = format!("The event log of {SERVICE} couldn't be closed to other users, so nothing is written there until it can be: {e}");
+            *said = write_log(BROKER, &text, windows::Win32::System::EventLog::EVENTLOG_WARNING_TYPE);
+        }
+        done.is_ok()
+    })
+}
+
+fn close_log() -> windows::core::Result<()> {
+    use windows::Win32::System::EventLog::*;
+    let (name, access) = (wide(LOG), wide(LOG_ACCESS));
+    let access = EVT_VARIANT { Anonymous: EVT_VARIANT_0 { StringVal: PCWSTR(access.as_ptr()) }, Count: 0, Type: EvtVarTypeString.0 as u32 };
+    let size = EVT_VARIANT { Anonymous: EVT_VARIANT_0 { UInt64Val: LOG_SIZE }, Count: 0, Type: EvtVarTypeUInt64.0 as u32 };
+    // SAFETY: the name and both values outlive the calls; the handle is closed after its use.
+    unsafe {
+        let log = EvtOpenChannelConfig(None, PCWSTR(name.as_ptr()), 0)?;
+        let done = EvtSetChannelConfigProperty(log, EvtChannelConfigAccess, 0, &access)
+            .and_then(|()| EvtSetChannelConfigProperty(log, EvtChannelLoggingConfigMaxSize, 0, &size))
+            .and_then(|()| EvtSaveChannelConfig(log, 0));
+        let _ = EvtClose(log);
+        done
+    }
+}
+
+/// Whether it is there now.
+fn write_log(service: &str, text: &str, kind: windows::Win32::System::EventLog::REPORT_EVENT_TYPE) -> bool {
+    if service == SERVICE && !log_is_closed() {
+        return false;
+    }
     use windows::Win32::System::EventLog::{DeregisterEventSource, RegisterEventSourceW, ReportEventW};
     let (name, text) = (wide(service), wide(text));
     // SAFETY: both strings end with 0 and outlive the calls; the handle is closed after its use.
     unsafe {
-        if let Ok(h) = RegisterEventSourceW(PCWSTR::null(), PCWSTR(name.as_ptr())) {
-            let _ = ReportEventW(h, kind, 0, 1, None, 0, Some(&[PCWSTR(text.as_ptr())]), None);
-            let _ = DeregisterEventSource(h);
-        }
+        let Ok(h) = RegisterEventSourceW(PCWSTR::null(), PCWSTR(name.as_ptr())) else { return false };
+        let done = ReportEventW(h, kind, 0, 1, None, 0, Some(&[PCWSTR(text.as_ptr())]), None);
+        let _ = DeregisterEventSource(h);
+        done.is_ok()
     }
 }
 

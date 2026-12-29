@@ -8,6 +8,7 @@ use crate::secure::broker::Session;
 use crate::secure::front::{Act, Front, Pipe};
 use crate::secure::pipe_a::{PER_SESSION, PLACES};
 use crate::secure::pipe_b::{FromService, Tick, ToService, SIZE, VERSION};
+use crate::secure::rights;
 use crate::secure::store::{decode_key, List, KEY_FILE_LEN, MAX_LIST};
 use std::collections::HashMap;
 use std::path::Path;
@@ -184,7 +185,35 @@ impl Door {
     }
 }
 
+/// So long the service has to limit this one's rights again, and to have Windows start it again. It can take a while when the PC
+/// starts.
+const LIMITED: Duration = Duration::from_secs(30);
+/// How often this one looks whether that is done.
+const LOOK: Duration = Duration::from_millis(250);
+
 pub fn run() -> Result<()> {
+    // Whether this process can write only where the broker may, and has no privilege that it shouldn't. The installer sets that,
+    // and the service again if it was lost.
+    if let Err(e) = super::io::own_token().and_then(|t| rights::broker().limits(BROKER_SID, &t)) {
+        // Nothing is open yet, and nothing is while it waits. If it ended any earlier, Windows might not start it again.
+        let (until, mut said) = (Instant::now() + LIMITED, false);
+        while Instant::now() < until {
+            match scm::broker_is_set() {
+                Ok(true) => break,
+                Ok(false) => {}
+                // It can work at the next look. Once is enough.
+                Err(e) if !said => {
+                    log(BROKER, &format!("Whether its rights are limited again couldn't be checked: {e}"));
+                    said = true;
+                }
+                Err(_) => {}
+            }
+            if scm::wait(Some(Instant::now() + LOOK), || false).stop {
+                return Ok(());
+            }
+        }
+        return Err(format!("{e}. It starts again without that"));
+    }
     let folder = files::folder()?;
     // First of all, before other programs can take the names. Nobody gets in yet.
     let mut places = Place::all()?;

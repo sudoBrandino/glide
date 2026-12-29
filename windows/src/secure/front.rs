@@ -11,7 +11,7 @@
 
 use super::broker::{Broker, Conn, End, Out, Session};
 use super::outer::MAX_DATA;
-use super::pipe_a::{Answer, Ask, Budget, Reader, FIRST_MESSAGE, OTHER_VERSION, PER_SESSION};
+use super::pipe_a::{Answer, Ask, Budget, Reader, FIRST_MESSAGE, OTHER_VERSION, PER_SESSION, VERSION};
 use super::pipe_b::{FromService, Tick, ToService, Was};
 use super::store::List;
 use super::wire::{Kind, Screen, Why};
@@ -129,7 +129,7 @@ impl Front {
             match p.reader.ask() {
                 Ok(None) => break,
                 Ok(Some(ask)) => self.ask(pipe, ask, now, &mut acts),
-                Err(e) if e == OTHER_VERSION => self.end(pipe, Answer::Refused, &mut acts),
+                Err(e) if e == OTHER_VERSION => self.end(pipe, Answer::OtherVersion(VERSION), &mut acts),
                 Err(_) => self.end(pipe, Answer::Closed(End::Protocol), &mut acts),
             }
         }

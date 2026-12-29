@@ -5,6 +5,9 @@ import GlideCore
 /// on when a connection ends. Main thread only.
 final class SessionTurns {
     static let shared = SessionTurns()
+    private static let screens = ProtectedScreens()
+    /// A protected screen is up in one of the sessions. Any thread.
+    static var isAnyProtected: Bool { screens.isAny }
 
     private let turns = KeyboardTurns<ObjectIdentifier>()
     private var timer: Timer?
@@ -16,17 +19,26 @@ final class SessionTurns {
     func ask(_ s: ViewerSession, _ what: String, _ work: @escaping () -> Void) { turns.ask(ObjectIdentifier(s), what, work) }
 
     func set(_ s: ViewerSession, shown: Bool, holds: Bool, keys: Bool?) {
-        turns.set(ObjectIdentifier(s), shown: shown, holds: holds, keys: keys, now: SecureSession.now)
+        set(id: ObjectIdentifier(s), shown: shown, holds: holds, keys: keys)
+    }
+
+    func set(id: ObjectIdentifier, shown: Bool, holds: Bool, keys: Bool?) {
+        turns.set(id, shown: shown, holds: holds, keys: keys, now: SecureSession.now)
         watch()
     }
 
     func forget(_ s: ViewerSession) {
-        turns.forget(ObjectIdentifier(s), now: SecureSession.now)
+        forget(id: ObjectIdentifier(s))
+    }
+
+    func forget(id: ObjectIdentifier) {
+        turns.forget(id, now: SecureSession.now)
         watch()
     }
 
     /// Only while somebody may still be typing.
     private func watch() {
+        Self.screens.follow({ turns.isAnyProtected }, look: ClipboardSync.lookAll)
         guard turns.isPausing != (timer != nil) else { return }
         guard turns.isPausing else {
             timer?.invalidate()

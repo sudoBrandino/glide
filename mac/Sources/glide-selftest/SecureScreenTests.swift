@@ -514,7 +514,66 @@ private func secureShownTests() {
     let other = { (m: ClientMessage) in ClientMessage.stream(.data(stream: 1, inner: m.encoded)) }
     check(other(.mouseMove(x: 0, y: 0)).isInput && !other(.requestKeyframe).isInput && !ClientMessage.stream(.focus(stream: 1)).isInput, "secure shown: input for another display is input")
     keyboardTurnTests()
+    protectedClipboardTests()
     secureUnseenTests()
+}
+
+/// What is copied while a protected screen is up in one session goes to no computer, however short it was up.
+private func protectedClipboardTests() {
+    let screens = ProtectedScreens()
+    var any = false, copies = 0
+    /// Another session's sync, which looks by itself only now and then.
+    var gate = ClipboardLockGate(), seen = 0, sent: [Int] = []
+    func look() {
+        let changed = copies != seen
+        seen = copies
+        if gate.poll(locked: screens.isAny, changed: changed) == .look, changed { sent.append(copies) }
+    }
+    func follow(_ now: Bool) { any = now; screens.follow({ any }, look: look) }
+    look()
+    copies = 1
+    look()
+    check(sent == [1], "protected clipboard: a copy goes out while no protected screen is up")
+
+    // Up and gone between two looks.
+    follow(true)
+    check(screens.isAny, "protected clipboard: up")
+    copies = 2
+    follow(false)
+    check(!screens.isAny, "protected clipboard: gone")
+    look(); look()
+    check(sent == [1], "protected clipboard: copied in between, it stays here")
+    copies = 3
+    look()
+    check(sent == [1, 3], "protected clipboard: what is copied after that goes")
+
+    // Copied right before it came, and not looked at yet: it could be the password for it.
+    copies = 4
+    follow(true)
+    follow(false)
+    look()
+    check(sent == [1, 3], "protected clipboard: copied just before, it stays here too")
+
+    // Nothing to look at while nothing changes.
+    var looks = 0
+    for now in [false, false, true, true, false, false] {
+        any = now
+        screens.follow({ any }) { looks += 1 }
+    }
+    check(looks == 2, "protected clipboard: once when it comes, once when it goes")
+
+    // To look can end the session that shows it, or bring the next one.
+    any = true
+    screens.follow({ any }) { any = false; screens.follow({ any }) { looks += 100 } }
+    check(!screens.isAny && looks == 2, "protected clipboard: it was over while they looked")
+    any = true
+    screens.follow({ any }) {}
+    any = false
+    screens.follow({ any }) { any = true }
+    check(screens.isAny, "protected clipboard: the next one came while they looked")
+    any = false
+    screens.follow({ any }) {}
+    check(!screens.isAny, "protected clipboard: at rest")
 }
 
 /// Nothing that another computer causes takes the keyboard from somebody who types on a protected screen.
@@ -530,7 +589,9 @@ private func keyboardTurnTests() {
 
     ask(1, "question")
     check(take() == ["1 question"], "keyboard: at once without a protected screen")
+    check(!t.isAnyProtected, "keyboard: no session shows a protected screen")
     set(1, true, keys: true)
+    check(t.isAnyProtected, "keyboard: one session does")
     ask(1, "question"); ask(1, "alert"); ask(2, "pairing")
     pass(5)
     check(take() == [] && !t.isFree(for: 1) && !t.isFree(for: 2) && !t.isPausing, "keyboard: nothing comes up, in no session")
@@ -749,6 +810,7 @@ private func secureSessionTests() {
     r.type(4)
     r.say(.inputDropped(drop: 1, why: .tooOld))
     check(r.s.inputLost && !r.s.isTooSlow, "secure: says that input was lost")
+    check(SecureScreensText.notice(r.s, pc: "PC") == "Something you sent didn't arrive. If you were typing, clear the field and try again.", "secure: also right for a prompt without a field")
     _ = r.broker!.take()
     r.type(5)
     r.pass(0.9)
@@ -765,7 +827,7 @@ private func secureSessionTests() {
     r.type(4)
     r.say(.inputDropped(drop: 1, why: .wait(120)))
     _ = r.broker!.take()
-    check(SecureScreensText.notice(r.s, pc: "PC") == "Too many tries. You can type here again in 2 minutes, and at PC right away.", "secure: says how long to wait")
+    check(SecureScreensText.notice(r.s, pc: "PC") == "Too many tries. You can use this screen again in 2 minutes, and at PC right away.", "secure: says how long to wait")
     r.pass(60)
     check(r.s.waitLeft == 60 && SecureScreensText.notice(r.s, pc: "PC")!.contains("in 60 seconds"), "secure: counts down")
     _ = r.broker!.take()
@@ -773,7 +835,7 @@ private func secureSessionTests() {
     r.pass(1)
     check(r.arrived().isEmpty, "secure: no key goes out while the PC doesn't take any")
     r.pass(60)
-    check(r.s.waitLeft == nil && SecureScreensText.notice(r.s, pc: "PC")!.contains("type it again"), "secure: then type it again")
+    check(r.s.waitLeft == nil && SecureScreensText.notice(r.s, pc: "PC")!.contains("try again"), "secure: then try again")
     r.type(6)
     check(r.arrived() == [.keyPress(usage: 6, modifiers: [])] && SecureScreensText.notice(r.s, pc: "PC") == nil, "secure: and it goes on")
 
@@ -783,7 +845,7 @@ private func secureSessionTests() {
     r.broker!.raw(Data([0x24, 1, 0, 0, 0, 200, 9, 9, 9]))
     r.pump()
     _ = r.broker!.take()
-    check(r.s.waitLeft == nil && SecureScreensText.notice(r.s, pc: "PC")!.contains("type it again"), "secure: an unknown reason only says that input was lost")
+    check(r.s.waitLeft == nil && SecureScreensText.notice(r.s, pc: "PC")!.contains("try again"), "secure: an unknown reason only says that input was lost")
     r.pass(1.1)
     r.type(6)
     check(r.arrived() == [.keyPress(usage: 6, modifiers: [])], "secure: and the connection stays")
@@ -980,7 +1042,7 @@ private func secureUnseenTests() {
     check(r.arrived().count == 1, "secure unseen: after a second they have seen it")
 
     // The protected connection ends in the middle of a password, and the same screen comes back with an empty field.
-    func lost(_ r: Rig) -> Bool { SecureScreensText.notice(r.s, pc: "PC")?.contains("type it again") == true }
+    func lost(_ r: Rig) -> Bool { SecureScreensText.notice(r.s, pc: "PC")?.contains("try again") == true }
     func again(_ r: Rig, _ meanwhile: () -> Void = {}) {
         r.s.closed(r.conn, now: r.now)
         r.broker = nil

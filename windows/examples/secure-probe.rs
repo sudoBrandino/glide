@@ -40,13 +40,14 @@ mod probe {
     use glide::secure::store::List;
     use glide::secure::win::agent;
     use glide::secure::win::io::{who, Access, Conn, Handle, Stop};
+    use glide::secure::pages::Watch;
     use glide::secure::watch::PastClock;
     use glide::secure::settings::State;
     use glide::secure::win::line::measured;
     use glide::secure::win::settings;
     use glide::secure::win::start::past_the_clock;
     use glide::secure::win::{no_reports, BROKER_SID, PIPE_A, PIPE_C, PIPE_CLIENT, SYSTEM_SID};
-    use glide::secure::wire::{Access as May, Input, ToBroker, ToViewer, MOD_SHIFT};
+    use glide::secure::wire::{Access as May, Button, Input, ToBroker, ToViewer, MOD_SHIFT};
     use glide::secure::SECURE;
     use std::io::Write;
     use std::sync::mpsc::{channel, Receiver};
@@ -97,7 +98,8 @@ mod probe {
             ["list", file] => say(format!("{:?}", List::decode(&std::fs::read(file).unwrap()))),
             ["viewer", n, seconds] => viewer(n, seconds.parse().unwrap(), None, false),
             // Writes the pictures to FOLDER, asks for the sign-in field when a file `ask` is there, and types what is
-            // in a file `type`, where ^ is Ctrl+Alt+Del. `type-wrong`: for a window that isn't there. While there is a file
+            // in a file `type`, where ^ is Ctrl+Alt+Del, _ is Space, and <X,Y> a click there, in 65535ths of the screen.
+            // `type-wrong`: for a window that isn't there. While there is a file
             // `wait`, it doesn't connect. After typing, it removes the one in FOLDER\next: another viewer comes right then.
             ["viewer", n, seconds, folder] => viewer(n, seconds.parse().unwrap(), Some(folder), false),
             // A viewer that asks to be allowed. It says its code, and waits for a file `yes` or `no`: what the person says there.
@@ -168,6 +170,8 @@ mod probe {
                 std::thread::sleep(Duration::from_secs(seconds.parse().unwrap()));
             }
             ["flood", end] => flood(std::path::Path::new(end)),
+            // How often the set-up window would stop on this PC because a look came late, and how late they are.
+            ["looks", seconds] => looks(Duration::from_secs(seconds.parse().unwrap())),
             ["again", seconds] => again(Duration::from_secs(seconds.parse().unwrap())),
             // Another instance of a pipe, or the pipe before the service has it. Holds it.
             ["serve", pipe, seconds] => serve(pipe, seconds.parse().unwrap(), "D:(A;;GA;;;WD)"),
@@ -244,6 +248,35 @@ mod probe {
         say("flooding");
         let all: Vec<_> = (0..4).map(|_| std::thread::spawn(connect.clone())).collect();
         say(format!("got in: {}", all.into_iter().map(|t| t.join().unwrap()).sum::<u32>()));
+    }
+
+    /// The same looks as the set-up window's, on a thread like its own. After each stop it begins again.
+    fn looks(time: Duration) {
+        let (begin, mut stops, mut gaps) = (Instant::now(), vec![], vec![]);
+        // SAFETY: this thread and its desktop, and a buffer of the size that is passed.
+        let desktop = unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL).unwrap();
+            GetThreadDesktop(GetCurrentThreadId()).unwrap()
+        };
+        let mut last = begin;
+        let mut watch = Watch::new(begin);
+        while begin.elapsed() < time {
+            let (before, mut yes, mut n) = (Instant::now(), 0u32, 0);
+            let mine = unsafe { GetUserObjectInformationW(HANDLE(desktop.0), UOI_IO, Some((&raw mut yes).cast()), 4, Some(&mut n)) }.is_ok() && yes != 0;
+            let after = Instant::now();
+            watch.look(mine, before, after);
+            gaps.push(after.duration_since(last).as_millis());
+            last = before;
+            if watch.take().missed() {
+                stops.push(format!("{} s after {} ms", begin.elapsed().as_secs(), gaps[gaps.len() - 1]));
+                watch = Watch::new(before);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        gaps.sort_unstable();
+        let over = |ms| gaps.iter().filter(|g| **g > ms).count();
+        say(format!("{} looks, half of them within {} ms, 99 % within {}, the longest {}; over 35 ms: {}, over 60: {}, over 100: {}", gaps.len(), gaps[gaps.len() / 2], gaps[gaps.len() * 99 / 100], gaps[gaps.len() - 1], over(35), over(60), over(100)));
+        say(format!("it would have stopped {} times: {}", stops.len(), stops.join(", ")));
     }
 
     /// A program that needs the broker now, one time after the other.
@@ -381,9 +414,20 @@ mod probe {
                     continue; // still being written
                 }
                 // This one is no key.
-                for c in text.chars().filter(|c| *c != '\0') {
-                    let (usage, modifiers) = usage(c);
-                    let input = if c == '^' { Input::SecureAttention } else { Input::KeyPress { usage, modifiers } };
+                let mut chars = text.chars().filter(|c| *c != '\0');
+                while let Some(c) = chars.next() {
+                    let input = match c {
+                        '^' => Input::SecureAttention,
+                        '<' => {
+                            let place: String = chars.by_ref().take_while(|c| *c != '>').collect();
+                            let (x, y) = place.split_once(',').unwrap();
+                            Input::Click { x: x.parse().unwrap(), y: y.parse().unwrap(), button: Button::Left }
+                        }
+                        _ => {
+                            let (usage, modifiers) = usage(c);
+                            Input::KeyPress { usage, modifiers }
+                        }
+                    };
                     send(&sealer.seal(&ToBroker::Input { challenge, prompt: open ^ other, input }.encode()));
                     std::thread::sleep(Duration::from_millis(30));
                 }
@@ -605,7 +649,7 @@ mod probe {
             '0' => (0x62, 0),
             '\n' => (0x28, 0),
             '\t' => (0x2B, 0),
-            '^' => (0, 0), // not a key: see above
+            '_' => (0x2C, 0),
             _ => panic!("no key for {c:?}"),
         }
     }
@@ -1031,8 +1075,15 @@ mod probe {
     /// Leaves no window in front, as it can be when another desktop was on the screen, and says when this one is there again.
     fn behind(window: windows::Win32::Foundation::HWND) {
         use windows::core::w;
-        use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetLastInputInfo, LASTINPUTINFO};
         use windows::Win32::UI::WindowsAndMessaging::*;
+        let state = || unsafe {
+            let (mut last, mut place) = (LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 }, windows::Win32::Foundation::RECT::default());
+            GetLastInputInfo(&mut last).unwrap();
+            GetWindowRect(window, &mut place).unwrap();
+            (last.dwTime, place)
+        };
+        let before = state();
         unsafe {
             let own = CreateWindowExW(WS_EX_TOOLWINDOW, w!("Static"), None, WS_POPUP | WS_VISIBLE, 0, 0, 1, 1, None, None, None, None).unwrap();
             let took = SetForegroundWindow(own).as_bool();
@@ -1054,6 +1105,8 @@ mod probe {
             }
             say(format!("after {} ms", start.elapsed().as_millis()));
             keys(window);
+            let now = state();
+            say(format!("input meanwhile: {}, the same place: {}", now.0 != before.0, now.1 == before.1));
         }
     }
 

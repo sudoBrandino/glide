@@ -181,7 +181,7 @@ jobs:
           pwsh -NoProfile -File windows/tests/install-address.ps1  # how install.ps1 reads an address
           # WiX source, MSIX manifest template & PRI config, ADMX/ADML, pkg distribution template, LaunchAgent and profiles
           python3 -c 'import sys, xml.dom.minidom as m; [m.parse(f) for f in sys.argv[1:]]' \
-            packaging/windows/wix/Glide.wxs packaging/windows/msix/AppxManifest.xml.in \
+            packaging/windows/wix/Glide.wxs packaging/windows/wix/SecureScreens.wxs packaging/windows/msix/AppxManifest.xml.in \
             packaging/windows/msix/priconfig.xml packaging/windows/admx/Glide.admx \
             packaging/windows/admx/en-US/Glide.adml packaging/macos/distribution.xml.in \
             packaging/macos/*.plist packaging/macos/*.entitlements packaging/mdm/*.mobileconfig \
@@ -565,9 +565,9 @@ jobs:
           done
           mkdir secure && mv glide-secure.exe examples/secure-probe.exe secure
           # What runs as SYSTEM has no network, graphics, sound or shell code. (oleaut32: the `windows` crate
-          # fetches the text of Windows' errors with it.)
+          # fetches the text of Windows' errors with it. wevtapi: the service closes its event log to other users.)
           x86_64-w64-mingw32-objdump -p secure/glide-secure.exe | sed -n 's/.*DLL Name: //p' | tr '[:upper:]' '[:lower:]' | sort | tee needs.txt
-          if grep -vxE 'kernel32.dll|ntdll.dll|advapi32.dll|oleaut32.dll|bcryptprimitives.dll|msvcrt.dll|api-ms-win-(core|crt)-[a-z0-9-]+.dll' needs.txt; then
+          if grep -vxE 'kernel32.dll|ntdll.dll|advapi32.dll|oleaut32.dll|wevtapi.dll|bcryptprimitives.dll|msvcrt.dll|api-ms-win-(core|crt)-[a-z0-9-]+.dll' needs.txt; then
             echo "::error::glide-secure.exe is linked to more than it needs (above)"; exit 1
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

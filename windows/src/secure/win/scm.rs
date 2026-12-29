@@ -10,6 +10,7 @@ use windows::Win32::System::Services::*;
 use windows::Win32::UI::WindowsAndMessaging::WTS_SESSION_LOCK;
 
 use crate::secure::broker::Session;
+use crate::secure::rights::{self, Rights};
 use crate::secure::watch::Notice;
 
 /// What Windows told the service since the last look.
@@ -72,7 +73,7 @@ fn report(state: SERVICE_STATUS_CURRENT_STATE, failure: u32) {
         dwWin32ExitCode: if failure == 0 { NO_ERROR.0 } else { ERROR_SERVICE_SPECIFIC_ERROR.0 },
         dwServiceSpecificExitCode: failure,
         dwCheckPoint: 0,
-        dwWaitHint: if state == SERVICE_STOP_PENDING { 5000 } else { 0 },
+        dwWaitHint: if state == SERVICE_STOP_PENDING { 8000 } else { 0 },
     };
     // SAFETY: the handle is the one Windows gave for this service.
     let _ = unsafe { SetServiceStatus(SERVICE_STATUS_HANDLE(*h as *mut _), &status) };
@@ -122,7 +123,7 @@ pub fn wait(until: Option<Instant>, mut ready: impl FnMut() -> bool) -> Told {
 
 // ---- on and off ----
 
-/// Both services together have this long to stop. The helper needs up to 1.5 s of it.
+/// Both services together have this long to stop. The helper needs up to 1.5 s of it, and locking up to 4 s.
 const STOPS: Duration = Duration::from_secs(10);
 
 /// Closed when dropped.
@@ -150,6 +151,108 @@ fn open(manager: &Open, name: &str, rights: u32) -> Result<Open> {
     let wname = wide(name);
     // SAFETY: the name ends with 0 and outlives the call.
     unsafe { OpenServiceW(manager.0, PCWSTR(wname.as_ptr()), rights) }.map(Open).map_err(|e| format!("{name}: {e}"))
+}
+
+/// How long Windows waits before it starts a service again that crashed or ended with an error, each time in a row. The last one
+/// goes on. In ms.
+const AGAIN: [u32; 6] = [1000, 1000, 1000, 1000, 1000, 30_000];
+/// After so long without an error it counts from the start. In seconds.
+const CALM: u32 = 60;
+
+/// Windows starts both again when they crash or end with an error: after a second, and from the sixth time in a row on
+/// after half a minute. Otherwise a list that can't be read, for example, would fill Windows' log for ever. A minute without
+/// an error, and it counts from the start. Looked at by the service whenever it starts: the installer can't set it. It is set
+/// only if it differs, so that a start can't make Windows count from the start.
+pub fn start_again() -> Result<()> {
+    let m = manager()?;
+    each([MAIN, BROKER], |name| {
+        // Without the right to start it, Windows refuses this.
+        let s = open(&m, name, SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_START)?;
+        let why = |e| format!("{name}: {e}");
+        if starts_again(&s).map_err(why)? {
+            return Ok(());
+        }
+        let mut again = AGAIN.map(|ms| SC_ACTION { Type: SC_ACTION_RESTART, Delay: ms });
+        let how = SERVICE_FAILURE_ACTIONSW { dwResetPeriod: CALM, cActions: again.len() as u32, lpsaActions: again.as_mut_ptr(), ..Default::default() };
+        // SAFETY: a valid handle; the structure and what it points to outlive the call.
+        unsafe { ChangeServiceConfig2W(s.0, SERVICE_CONFIG_FAILURE_ACTIONS, Some((&raw const how).cast())) }.map_err(why)?;
+        // Not only after a crash.
+        let errors = SERVICE_FAILURE_ACTIONS_FLAG { fFailureActionsOnNonCrashFailures: true.into() };
+        // SAFETY: the same.
+        unsafe { ChangeServiceConfig2W(s.0, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, Some((&raw const errors).cast())) }.map_err(why)
+    })
+}
+
+/// Whether Windows starts it again as `start_again` wants it.
+fn starts_again(s: &Open) -> windows::core::Result<bool> {
+    let (actions, errors) = (ask(s, SERVICE_CONFIG_FAILURE_ACTIONS)?, ask(s, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG)?);
+    // SAFETY: each buffer begins with its structure. The list is in the same buffer and as long as the structure says, or null.
+    unsafe {
+        let how = &*actions.as_ptr().cast::<SERVICE_FAILURE_ACTIONSW>();
+        let list = if how.lpsaActions.is_null() { &[] } else { std::slice::from_raw_parts(how.lpsaActions, how.cActions as usize) };
+        let same = how.dwResetPeriod == CALM && list.len() == AGAIN.len() && list.iter().zip(AGAIN).all(|(a, ms)| a.Type == SC_ACTION_RESTART && a.Delay == ms);
+        Ok(same && (*errors.as_ptr().cast::<SERVICE_FAILURE_ACTIONS_FLAG>()).fFailureActionsOnNonCrashFailures.as_bool())
+    }
+}
+
+/// For all of them, also after one has failed. All that went wrong.
+fn each<T>(all: impl IntoIterator<Item = T>, what: impl FnMut(T) -> Result<()>) -> Result<()> {
+    let wrong: Vec<String> = all.into_iter().map(what).filter_map(Result::err).collect();
+    if wrong.is_empty() { Ok(()) } else { Err(wrong.join("; ")) }
+}
+
+/// Gives both services the limits back that they have from the installer, if they lost them (`secure::rights`). For the next
+/// process of each: Windows gives a process its rights when it starts.
+pub fn limit() -> Result<()> {
+    let m = manager()?;
+    each([(MAIN, rights::service()), (BROKER, rights::broker())], |(name, want)| {
+        let s = open(&m, name, SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG)?;
+        let why = |e| format!("{name}: {e}");
+        if limits(&s).map_err(why)?.same(&want) {
+            return Ok(());
+        }
+        let sid = SERVICE_SID_INFO { dwServiceSidType: want.sid };
+        let mut list = want.list();
+        let privileges = SERVICE_REQUIRED_PRIVILEGES_INFOW { pmszRequiredPrivileges: PWSTR(list.as_mut_ptr()) };
+        // SAFETY: a valid handle; the structures and the list outlive the calls.
+        unsafe {
+            ChangeServiceConfig2W(s.0, SERVICE_CONFIG_SERVICE_SID_INFO, Some((&raw const sid).cast())).map_err(why)?;
+            ChangeServiceConfig2W(s.0, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO, Some((&raw const privileges).cast())).map_err(why)
+        }
+    })
+}
+
+/// For the broker, which can only look: whether the service has done both for it, so that its next process is limited and there
+/// will be one.
+pub fn broker_is_set() -> Result<bool> {
+    let s = open(&manager()?, BROKER, SERVICE_QUERY_CONFIG)?;
+    let why = |e| format!("{BROKER}: {e}");
+    Ok(limits(&s).map_err(why)?.same(&rights::broker()) && starts_again(&s).map_err(why)?)
+}
+
+/// One part of a service's entry. It begins with the structure for `what`.
+fn ask(s: &Open, what: SERVICE_CONFIG) -> windows::core::Result<Vec<u64>> {
+    // Windows' own limit for the answer. u64 for the alignment.
+    let (mut buf, mut len) = (vec![0u64; 1024], 0);
+    // SAFETY: the bytes of the buffer, which has no other user meanwhile.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), 8192) };
+    // SAFETY: a valid handle, and a buffer that knows its size.
+    unsafe { QueryServiceConfig2W(s.0, what, Some(bytes), &mut len) }.map(|_| buf)
+}
+
+fn limits(s: &Open) -> windows::core::Result<Rights> {
+    let (sid, privileges) = (ask(s, SERVICE_CONFIG_SERVICE_SID_INFO)?, ask(s, SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO)?);
+    let mut names = vec![];
+    // SAFETY: each buffer begins with its structure. The list is in the same buffer, or null; each name in it ends with 0,
+    // and the list with an empty one.
+    unsafe {
+        let mut at = (*privileges.as_ptr().cast::<SERVICE_REQUIRED_PRIVILEGES_INFOW>()).pmszRequiredPrivileges;
+        while !at.is_null() && *at.0 != 0 {
+            names.push(String::from_utf16_lossy(at.as_wide()));
+            at = PWSTR(at.0.add(at.as_wide().len() + 1));
+        }
+        Ok(Rights { sid: (*sid.as_ptr().cast::<SERVICE_SID_INFO>()).dwServiceSidType, privileges: names })
+    }
 }
 
 /// Both services, the one that the broker needs first.

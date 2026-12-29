@@ -18,6 +18,8 @@ public struct SecureScreensStore: Codable, Equatable, Sendable, ConfigKeys {
         public var since: String
         /// What it was called then. For the lock frame: the ordinary Glide there can say another name at any time.
         public var name: String?
+        /// For the lock frame too: `SecureWords`. Only this Mac knows them.
+        public var words: String?
 
         var brokerKey: Data? { Data(hex: broker).flatMap { $0.count == 32 ? $0 : nil } }
     }
@@ -55,11 +57,16 @@ public struct SecureScreensStore: Codable, Equatable, Sendable, ConfigKeys {
     /// What the PC with this broker was called at its set-up.
     public func name(broker: Data) -> String? { pcs.first { $0.broker == broker.hex }?.name }
 
+    /// The two words that this Mac chose for it.
+    public func words(broker: Data) -> String? { pcs.first { $0.broker == broker.hex }?.words }
+
     /// A pairing was confirmed here.
     public mutating func setUp(_ broker: Data, pcKey: Data, address: String, name: String, at date: Date) {
         var pc = PC(broker: broker.hex, pcKeys: [], addresses: [], since: ViewerConfig.timestamp(date))
         if let i = index(pcKey, address), pcs[i].broker == broker.hex { pc = pcs.remove(at: i) }
         pc.name = SecureScreensText.short(name)
+        // The same ones again for the same PC: the person knows them.
+        pc.words = pc.words ?? SecureWords.pick()
         remove(pcKey, address)
         pcs.append(pc)
         seen(broker, pcKey: pcKey, address: address)

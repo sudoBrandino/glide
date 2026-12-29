@@ -50,9 +50,12 @@ final class ClipboardSync: @unchecked Sendable {
     var mayAnnounceFiles: () -> Bool = { true }
     /// Whether this Mac is locked: then nothing that is copied on it is sent, now or later. nil: macOS
     /// doesn't say.
-    var isLocked: () -> Bool? = { ScreenLock.answer }
+    var isLocked: () -> Bool? = ClipboardSync.lockAnswer
     /// The same, for any thread (`ClipboardLockWatch`).
-    var isLockedMeanwhile: () -> Bool? = { ScreenLock.answer }
+    var isLockedMeanwhile: () -> Bool? = ClipboardSync.lockAnswer
+    /// A protected screen in any session counts like the lock (docs/PROTOCOL.md §10.5): what somebody copies then can be the
+    /// password for it, and is for no computer.
+    static let lockAnswer: () -> Bool? = { SessionTurns.isAnyProtected ? true : ScreenLock.answer }
 
     /// Whether sync is on (`turn`). Every change gets a number, odd while it is on: what was read before
     /// a change never goes out after it, however soon sync is on again. `switchLock` is held while
@@ -134,6 +137,7 @@ final class ClipboardSync: @unchecked Sendable {
             t.tolerance = 0.05
             RunLoop.main.add(t, forMode: .common)
             timer = t
+            Self.watching.add(self)
             log((Self.isOn(follows) ? "sync on" : "sync off in the viewer, which can turn it on") + (syncConcealed ? " (syncing concealed items too)" : "") + accessNote())
         }
     }
@@ -165,6 +169,7 @@ final class ClipboardSync: @unchecked Sendable {
         stopped = true
         timer?.invalidate()
         timer = nil
+        Self.watching.remove(self)
         removeSecret()
         takeBack()
     }
@@ -246,6 +251,11 @@ final class ClipboardSync: @unchecked Sendable {
 
     /// Look at the pasteboard now rather than at the next poll. Main thread.
     func look() { if timer != nil { poll() } }
+
+    /// The same in every session, as viewer and as host. Main thread.
+    static func lookAll() { for s in watching.allObjects { s.look() } }
+    /// Those that have started.
+    private static let watching = NSHashTable<ClipboardSync>.weakObjects()
 
     private func step(_ s: CopiedFilesGate.Step) {
         switch s {
@@ -340,7 +350,7 @@ final class ClipboardSync: @unchecked Sendable {
     /// What was copied isn't sent, because this Mac is locked. The other computer still loses a secret or
     /// files that it replaced.
     private func staysHere() {
-        if !saidLocked { log("this Mac is locked, so what is copied on it isn't sent") }
+        if !saidLocked { log("this Mac is locked or shows a protected screen, so what is copied on it isn't sent") }
         saidLocked = true
         emptyMarker = nil
         step(copiedFiles.replaced())

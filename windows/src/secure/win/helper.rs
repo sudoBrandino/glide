@@ -9,7 +9,7 @@ use super::line::{Line, Says};
 use super::program::{identify, Found};
 use super::{tick, Result};
 use crate::secure::hands::{Do, Hands as Rules, Now};
-use crate::secure::helper::{is_winlogon, picture_size, Display, Helper, Look, Program, View, Window};
+use crate::secure::helper::{picture_size, Display, Helper, Look, Program, View, Window};
 use crate::secure::pipe_b::{Tick, SIZE};
 use crate::secure::pipe_h::{Before, FromHelper, Text, ToHelper};
 use crate::secure::picture::MEMORY;
@@ -91,9 +91,9 @@ unsafe extern "system" fn collect(w: HWND, to: LPARAM) -> BOOL {
 
 impl Eyes {
     fn look(&mut self) -> Look {
-        let winlogon = self.input_is_here();
-        if winlogon != Some(true) {
-            return Look { winlogon, ..Look::default() };
+        let at = self.desktop_with_input().map_or_else(Look::default, |d| Look::at(&d));
+        if at.winlogon != Some(true) {
+            return at;
         }
         // SAFETY: no arguments, and any window handle may be passed, also one that is gone.
         let front = unsafe { (self.user.GetForegroundWindow)() };
@@ -112,11 +112,10 @@ impl Eyes {
         }
         self.programs = named;
         let front = windows.iter().find(|(w, _)| w.id == front.0 as u64).and_then(|(w, _)| Some((*w, self.display(front)?)));
-        Look { winlogon, windows, front }
+        Look { windows, front, ..at }
     }
 
-    /// Whether the desktop that this program was started on has the input. Its name is asked for, not assumed.
-    fn input_is_here(&self) -> Option<bool> {
+    fn desktop_with_input(&self) -> Option<String> {
         let (mut name, mut n) = ([0u16; 64], 0);
         // SAFETY: the buffer has the size that is passed, and the desktop is closed after its use.
         unsafe {
@@ -129,7 +128,7 @@ impl Eyes {
             known.ok().ok()?;
         }
         let len = name.iter().position(|c| *c == 0)?;
-        is_winlogon(&String::from_utf16_lossy(&name[..len]))
+        Some(String::from_utf16_lossy(&name[..len]))
     }
 
     /// Whether the program behind this window takes messages now. The message has no contents and does nothing.
@@ -356,7 +355,7 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
                     Need::Answer => {
                         let yes = eyes.answers(front);
                         let look = eyes.look();
-                        helper.look(&look, tick());
+                        let view = helper.look(&look, tick());
                         if hands.at_the_pc(look.may_be_here()) {
                             rules.pressed_here(tick(), helper.process());
                         }
@@ -364,7 +363,7 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
                             clearing = false;
                             rules.empty();
                             // Before the first picture.
-                            say(FromHelper::Clean { n: asked, clean: true, seen: hands.watched() })?;
+                            say(FromHelper::Clean { n: asked, clean: true, seen: hands.watched(), prompt_pid: view.prompt_pid() })?;
                             if let Some(s) = waits.over(tick()) {
                                 say(FromHelper::Slow(s))?;
                             }
@@ -457,12 +456,12 @@ fn watch(conn: Arc<Conn>, memory: Handle) -> Result<()> {
                 }
                 // Without waiting until the field was drawn again: the next helper does that before its first picture.
                 ToHelper::End(n) => {
-                    let (stays, seen) = clear(&mut eyes, &mut helper, &mut hands, &mut rules);
+                    let (stays, seen, prompt_pid) = clear(&mut eyes, &mut helper, &mut hands, &mut rules);
                     hands.release();
                     if let Some(why) = rules.left(tick(), true).filter(|_| stays) {
                         say(FromHelper::Left(why))?;
                     }
-                    return say(FromHelper::Clean { n, clean: !stays, seen });
+                    return say(FromHelper::Clean { n, clean: !stays, seen, prompt_pid });
                 }
                 ToHelper::Input { prompt, at, input } => {
                     // The viewer can have changed since the line was drawn, and another window can have come above it.
@@ -506,8 +505,8 @@ fn give<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut 
 }
 
 /// Takes back what a viewer typed and didn't send, if its window is still in front on this desktop. Something can be open
-/// above it for a moment, so this tries for a while. Gives `Hands::last_word`.
-fn clear<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut Hands, rules: &mut Rules) -> (bool, Tick) {
+/// above it for a moment, so this tries for a while. Gives `Hands::last_word`, and the prompt whose field is clean now.
+fn clear<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut Hands, rules: &mut Rules) -> (bool, Tick, Option<u32>) {
     let began = Instant::now();
     loop {
         let at = tick();
@@ -525,7 +524,8 @@ fn clear<R: FnMut() -> u64>(eyes: &mut Eyes, helper: &mut Helper<R>, hands: &mut
             clear_once(helper, view, hands, rules);
         }
         if !rules.more_to_clear() || look.winlogon == Some(false) || began.elapsed() > CLEARING {
-            return rules.last_word(hands.watched());
+            let (stays, seen) = rules.last_word(hands.watched());
+            return (stays, seen, view.prompt_pid().filter(|_| here && !stays));
         }
         std::thread::sleep(ESCAPED);
     }

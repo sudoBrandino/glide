@@ -128,6 +128,8 @@ counts for one second. How it is put together:
 | `consent.exe` | the normal desktop, for a second | the desktop. Windows can be set to show prompts there, and then they belong to the ordinary Glide |
 | locked | the sign-in screen | the lock screen, with a picture |
 | locked | the normal desktop | the lock screen with its clock, no picture |
+| locked | a screen saver's desktop | the same. A key ends the saver |
+| nothing | a screen saver's desktop, and Windows asks for a password after it | the same: Windows locks the PC as soon as the saver ends. Also closed for a Mac that may not use the lock screen, and where a policy turns locking off |
 | locked or `consent.exe` | a program that isn't expected there, or the service can't confirm it | closed, without a picture |
 | nothing, but the policy forbids the feature | mustn't run | the desktop, on the service's look alone |
 
@@ -140,7 +142,7 @@ Where the policy forbids the feature, no helper may run, and "unknown" would blo
 Only an administrator can set it.
 *(CI in stage 2.)*
 
-**A locked session never counts as the desktop**, whatever the helper sees: Windows draws the lock screen's
+**A locked session never counts as the desktop**, whatever the helper sees: Windows can draw the lock screen's
 clock on the normal desktop. If the broker reported the desktop then, the first keys of a password typed at
 the clock would go through the ordinary Glide.
 
@@ -240,9 +242,9 @@ and pass them on later: signs of life to keep the PC unlocked, or a password wit
 - It sees when each sealed message passes and how large it is. From that it can estimate how long a password
   is and the rhythm in which it was typed.
 - On the real desktop it can always draw a false lock screen, as it can for someone sitting at the PC. The lock frame
-  helps to tell them apart, and set-up says to type a password only inside it. But a frame can be drawn as well, so
-  nothing here relies on a missing one. Before the feature is offered, the real frame also gets a sign that is chosen
-  at set-up and that only the viewer knows.
+  helps to tell them apart, and set-up says to type a password only inside it. A frame can be drawn as well, but not the
+  two words in the real one: the viewer chose them at set-up, and no other computer gets to know them. That helps only
+  someone who looks for them, so nothing here relies on it.
 
 ## Who checks what
 
@@ -334,6 +336,10 @@ waiting times make that hard to use, but don't exclude it.
 - **The set-up window** talks to the service over a third pipe that accepts elevated administrators only. In the
   token of an administrator's ordinary programs that group only forbids, and the pipe has the label for high
   integrity as well. It takes one window at a time.
+  - A service that starts right after another one has stopped can find the name still taken: Windows hears that a service has
+    stopped before its process is gone. So it tries for ten seconds. Each try creates the first instance or fails, and the
+    service never joins a pipe that is there already. If the name stays taken, the event log says so, and set-up doesn't work
+    until the next start.
   - The window hears the Mac's name and which step comes next, never the code. It sends the code that the person
     typed, once for each attempt, and the permissions they chose.
   - The service takes the account from Windows. It opens set-up only for the session at the PC's screen, unlocked,
@@ -396,7 +402,7 @@ What else the lock screen offers:
 | Network | use it only if `LogonUI.exe` draws it |
 | Accessibility: Magnifier, Narrator, on-screen keyboard | open the menu with a click, but nothing in it. They are programs of their own: picture and input stop while one has a window there. Someone who needs them at the PC keeps them, and the Mac waits |
 | "I forgot my PIN" | the link itself, but nothing in the window it opens, if that is another program |
-| Lock picture (clock) before the password field | seen in a VM with Windows Server 2025: it is on the *normal* desktop, and `LockApp.exe` runs. The user's programs can open that desktop, so the ordinary Glide takes it for the desktop. `Winlogon` is up for up to a second while Windows locks, and again from the password field on. The broker must not report the desktop then: a locked session never counts as one. The Mac gets past it with `ShowSignIn` ([Getting past the clock](#stage-2-in-parts)). *(Windows 11: real PC; only `LogonUI.exe` on `Winlogon` gets access)* |
+| Lock picture (clock) before the password field | seen in a VM with Windows Server 2025: it is on the *normal* desktop, and `LockApp.exe` runs. The user's programs can open that desktop, so the ordinary Glide takes it for the desktop. `Winlogon` is up for up to a second while Windows locks, and again from the password field on. The broker must not report the desktop then: a locked session never counts as one. The Mac gets past it with `ShowSignIn` ([Getting past the clock](#stage-2-in-parts)). On a machine with Windows 11 in CI, `LogonUI.exe` drew it on `Winlogon`: there it is shown like the password field, and any key gets past it. *(Windows 11: real PC; only `LogonUI.exe` on `Winlogon` gets access)* |
 
 Rule for all of them: a window that isn't `LogonUI.exe`'s gets neither picture nor input.
 
@@ -432,9 +438,15 @@ it says so instead of showing an empty one. While they are off it says only that
   - A thread of the window does nothing but look, about every 10 ms, and what it has seen counts before the next key or click.
     Any program can keep all processors busy with threads of the highest ordinary priority, and show its copy just then. A
     thread with that same priority then waits up to 200 ms each time, and one with a normal priority for seconds. So the thread
-    has a real-time priority, which only administrators can give: at most 26 ms between two looks, whatever ran beside it
-    *(measured on Server 2022 and 2025)*. More than 100 ms count like something else on the screen. While the codes are
+    has a real-time priority, which only administrators can give (without it, the window itself keeps a normal one): at most 26 ms between two looks with the programs that ran beside it
+    *(measured on Server 2022 and 2025)*. More than 60 ms count like something else on the screen, and so do several times
+    of more than 35 ms if they come to more than 200 ms within ten seconds. While the codes are
     compared, the attempt goes on then, but no other one may follow it.
+  - After something else was on the screen, Windows can leave no window in front, and refuse the front to this one *(Server
+    2022)*. Then it goes to the taskbar and comes back, without Windows' animations and at most once a second, and covers all
+    displays again. It never makes input to get there, not even a
+    pointer that moves by nothing: Windows doesn't say who the last input came from, so for a minute the PC would count as
+    used by somebody there, for the helper and for the ordinary Glide.
   - **While the codes are compared,** the helper has to see `Winlogon` before the window is back. If it saw anything else
     before that, or for more than a second after it, or nobody could tell for ten seconds, set-up is over. If the window can
     open the other desktop itself, it is over at once. Once the window was off the screen, an attempt that
@@ -456,6 +468,8 @@ it says so instead of showing an empty one. While they are off it says only that
   allowed: a set-up that is interrupted, for example by a power cut, leaves nothing on after the next start. If nobody was
   allowed or only one of them started, it turns them off again as soon as set-up is over, before anything that a program can
   make last. Services that are on but have stopped are started too, and *Cancel* changes nothing about them.
+  The broker can come too early for the service and then tries again after a second. So the service waits up to five seconds
+  for it before it turns the window away.
   Set-up ends when both have stopped: the broker needs the service, so Windows doesn't stop the
   service before the broker has gone. After ten seconds it gives up and tries no more, so that it can't stop the services of
   the next set-up. Glide's settings then name the service that still runs and say to restart the PC. Neither of them starts with Windows then. If a policy forbids the feature, they stay off.
@@ -547,7 +561,8 @@ empty room. No setting. The privileged side does this, not the ordinary Glide:
   that lock screen appeared. Every such input passes through the service, so it knows. It can't know who typed the
   password: Windows doesn't tell a service whether input came from the keyboard. Someone at the PC who unlocks just
   after a Mac typed there therefore finds the PC locked again once that Mac leaves. Moving the pointer and the wheel
-  can't unlock anything and don't count.
+  can't unlock anything and don't count. Neither does anything at an administrator prompt: whoever answers one and goes
+  leaves the PC as it was.
 - **The exception:** if no Mac was connected for the 30 seconds before the unlock, someone at the PC did it, and there
   is no note. Letters in the field unlock nothing by themselves. But Windows can take minutes over a right password,
   for example when it asks a server. So after Enter, Space, a digit (the last one of a PIN sends it off), a click or
@@ -555,7 +570,9 @@ empty room. No setting. The privileged side does this, not the ordinary Glide:
   isn't, the PC is locked again at once. That can hit somebody at the PC too: once when a Mac just went, but **again and
   again** if an allowed Mac does it on purpose. It connects after each lock, clicks and goes. The person at the PC then
   has half a minute at a time at most: if the Mac has been gone for that long, the PC locks at once. That is enough to
-  take the Mac off the list (*Forget*), and that ends it.
+  take the Mac off the list (*Forget*), and that ends it. If it happens twice in a row within 15 minutes, no Mac can
+  use that lock screen for 15 minutes, and the event log says why. That covers only a Mac that has gone before the
+  unlock. One that stays until then looks just like somebody with a bad connection, who must not be refused.
 - The note survives a restart of the service, but not of the PC. It is cleared when the session is locked.
 - **Only input that really goes out counts:** the service has seen this session's lock screen open for this Mac, and
   passes the input on to the helper. What the broker asks for otherwise leaves no mark, whatever session it names.
@@ -566,13 +583,18 @@ empty room. No setting. The privileged side does this, not the ordinary Glide:
 - *Idea for later:* leave out the lock when somebody at the PC has clearly unlocked it themselves: the Mac's last key,
   click or wish for the sign-in field is some minutes old, none of its letters are in the field, and the helper has
   seen several separate key presses at the PC since.
-- The note is a value under the service's own registry entry, in a key that Windows forgets when the PC restarts.
-  Only administrators and SYSTEM can write there. Beside it the service keeps where letters that a Mac typed can
+- The note is a value in `HKLM\SOFTWARE\Glide Secure\Again`, a key that Windows forgets when the PC restarts.
+  Only administrators and SYSTEM can write or read there. It isn't under the service's own registry entry, because an update
+  removes that and makes it anew. Beside it the service keeps where letters that a Mac typed can
   still be in a field ([Special cases](#special-cases)), before the helper gets the first one. If saving fails, it
   tries again every second.
 - It counts as ended when there was no sign of life for 30 seconds, whatever the reason: the Mac
   disconnected, or Glide was closed, ended or crashed. Only an answer to a recent challenge counts, so a
   program on the PC can neither fake signs of life nor save them up.
+- **When the service stops**, it locks at once what a Mac had unlocked, also if that Mac is still connected: after a
+  removal nobody would do it any more. If Windows doesn't say whether a session is locked, it counts as open. It tries for up to
+  4 seconds, from the second try on also with disconnecting the session, each session for itself. The event log says that it locked or disconnected it. If the Mac had sent something off that Windows hasn't answered yet, it waits that long too. A stop doesn't
+  wait longer: a server that takes minutes to check a password can still unlock the PC after a removal.
 - The service starts `LockWorkStation` in that session with the user's own rights, so nothing of ours
   runs as SYSTEM on the normal desktop. Then it asks Windows whether the session is locked. A program
   of the user could have interfered. If three tries fail, see
@@ -592,17 +614,35 @@ file is ours or was swapped a moment before. For a firewall rule that is a known
 SYSTEM service it is too much. Someone who downloads the MSI themselves can check it first
 ([CODE_SIGNING.md](../CODE_SIGNING.md)). Once releases are signed, a one-click setup can come back.
 
-- The MSI uses Windows Installer's own service tables and no custom actions for this part. An update
-  keeps the services enabled if they were, the way the MSI already keeps its other choices.
+- The MSI uses Windows Installer's own service tables and no custom actions for this part
+  (`packaging/windows/wix/SecureScreens.wxs`, only with `build-msi.ps1 -SecureScreens`). An update
+  keeps the services enabled if they were, and starts them. How a service starts can't depend on a property there, so two
+  components hold the same program, and which one is installed depends on how the services started before.
+- An update doesn't wait until the services run: a damaged list, for example, must not keep Glide from being updated.
+- **An update that fails halfway** brings the old version back, with its services as they were. For that, the old version is
+  removed inside the new one's transaction (`afterInstallInitialize`). Removed any earlier, it would stay gone. Windows Installer
+  doesn't bring back everything: the services' own names in their processes, the short list of privileges and the restart
+  after an error are lost. The service would then have every privilege of SYSTEM, and the broker could write wherever its
+  account may. So the service checks these limits at each start and sets them again. What counts is what the running process
+  has, by its own token: Windows gives it that once. If the service has more than it should, or can't find out, it ends before
+  anything is open, and Windows starts it again. The broker does the same, but only once the service has set its limits and the
+  restart, or after 30 seconds: any earlier, Windows might not start it again (`secure::rights`).
+- The service sets how Windows starts both again only if that differs. Whether setting it makes Windows count the failures
+  from the start isn't known.
+- `GlideSecure` starts after Windows' event log (`EventLog`): the first lines after a start of the PC would be lost otherwise.
 - **Updates** come only with a new MSI. The services never download or replace anything. The MSI
   already refuses to go back to an older version.
-- Agent and service compare versions. If they don't fit, the feature is off and *This computer* says
-  why (R6).
+- **Two versions.** Glide in the user's own folder can update itself, the services only come with the MSI. So one can be
+  older than the other. What counts is the version of the language that agent and broker speak (`pipe_a::VERSION`), not
+  Glide's release number: most updates don't change it. If the two don't fit, the broker names its own version and passes
+  nothing on. The feature is off then, and *This computer* says which of the two is the old one and what to do; computers
+  that are allowed stay allowed. The Mac says it too. The head of a message, the version at its start and this one answer
+  stay the same in every version.
 - **Fixed folder.** `glide-secure.exe` always goes to `%ProgramFiles%\Glide Secure`, also if the
   administrator chose another folder for Glide (`INSTALLFOLDER`). A folder of their choice could be one
   that users can write to.
 - **Removal and upgrade only.** Once Glide is installed, the MSI allows only removing it and upgrading to
-  another version. Tested as a standard user.
+  another version. Repairing it and changing its features are refused, for administrators too.
 - **Key and list** are two files in `%ProgramFiles%\Glide Secure\Data`. The service creates both, with
   SYSTEM as owner: an owner can always change who has access, so it must never be the user who ran
   set-up. The folder has its own access list and inherits nothing: SYSTEM and administrators full
@@ -614,6 +654,10 @@ SYSTEM service it is too much. Someone who downloads the MSI themselves can chec
   property that stays empty during an upgrade. The *old* version does the removing, so the very first
   release has to contain this. The contents never become an MSI property and, being files instead of
   registry values, don't end up in its log. *(CI in stage 2.)*
+- **What stays after a removal:** the event log with its access rule, so that administrators can still read who was there and
+  nobody else can. Until the PC restarts also the empty key with the notes about what to lock.
+- Windows starts the services again when they crash. Windows Installer has a table for that too, but it fails (error 1939),
+  so the service sets it itself: after a second, and after five times in a row every half a minute.
 - If a list is there already, for example from an uninstall that failed, set-up shows it.
 - Libraries come from System32 only, with the checks CI already runs for `Glide.exe`.
 - **Not signed** also means that Windows and antivirus programs may warn about an unknown program that
@@ -712,42 +756,94 @@ Glide.
 - **Guessing.** Windows' own limit on wrong passwords locks the account for everybody, also at the PC, and many PCs
   have none. So the service slows down the Mac: three tries are free, then it takes no keys or clicks from there for 5
   seconds, then for 10 and 15, and from the sixth try on for 15 minutes each time. Each pause is in the event log, but
-  not when Windows just takes long to unlock: it is written at the next input or after 30 seconds. The person at the PC
-  never waits. A try is Enter, a click, or Space on a button after something was typed: what Windows makes of it, a
-  service can't see. Enter with an empty field is one too, because the lock screen sends it off and Windows counts a
+  not when Windows just takes long to unlock: it is written at the next input or after 30 seconds. One that an unlock
+  doesn't end is written at once. The person at the PC never waits. A try is Enter, a click, or Space on a button after
+  something was typed: what Windows makes of it, a service can't see. Enter with an empty field is one too, because the lock screen sends it off and Windows counts a
   wrong password *(VM)*. Only the Enter right after a try is free: it closes the message. It counts again after 20
-  seconds, after Ctrl+Alt+Del and for a new viewer, because the message can be gone then. A click without a letter
-  before it isn't counted, because it can be anywhere (see the points before a release). The count belongs to the
+  seconds, after Ctrl+Alt+Del and for a new viewer, because the message can be gone then. A letter,
+  Tab or Escape doesn't close it *(VM)*.
+
+  **A click without a letter before it** can be on the arrow of an empty field, and Windows counts that as a wrong
+  password too, also for Space after such a click *(VM)*. But it can be anywhere else as well, and the service doesn't
+  see what was hit. So these are counted apart: they bring no short pause, but the seventh in a row, tries included,
+  brings the pause of 15 minutes. Only every second one counts, because after a wrong password the next one can do no
+  more than close the message. So ten clicks and then the password cost nothing. An unlock ends this pause and takes
+  something off again, but not everything: it can be the unlock of another account.
+  - Up to two that count, so four clicks, go with it. If there were more, two go together with the try before the unlock.
+    After two clicks that count and a password, all three go: a connection that drops costs that each time. The next pause
+    then comes one click that counts sooner, at the sixth.
+  - Once two tries came without an unlock between them, one was wrong for certain. From then on in this row an unlock takes
+    no click off and doesn't end the pause for clicks. The one for a password stays from the eighth on, clicks included.
+
+  So with one unlock Windows counts nine at most, for example after five clicks on the arrow, a wrong password, somebody's
+  PIN, and three more. *Known limit:* on the lock screen alone it can count ten after two unlocks or more, with everything
+  less than ten minutes apart and no password that was wrong for certain: six clicks on the arrow, a PIN, two more, a
+  PIN, and two more.
+  A connection that drops all the time looks the same from here. The service
+  doesn't ask Windows for its own count. For Microsoft and domain accounts that may not be there to read, and this way
+  works the same for all.
+
+  The count belongs to the
   Windows session and is in the service, so connecting again doesn't help, and neither does another broker or helper. It
   ends with the service itself, which only an administrator can restart. An unlock ends the pause and takes its own try
   off the count, and once in 15 minutes two slips before it as well. Not all: it can be the unlock of another account
   than the one that was tried, again and again. One more is forgotten every 15 minutes. A PIN is sent off without Enter,
-  so it isn't counted; the PC's security chip limits those tries itself. A prompt that asks for a password counts as
-  well, but nothing there says that it was right (2.7).
+  so it isn't counted; the PC's security chip limits those tries itself.
+
+  **At an administrator prompt** the same count goes on: whoever has to wait at one has to wait at the other. The
+  service can't see whether a prompt asks for a password or only for yes or no. After something was typed, an Enter, a
+  click, Space on a button, or Alt with a letter is a try. The menu of the field counts as typing, by the right mouse
+  button or Shift+F10: its *Paste* writes there. What was typed at one prompt doesn't count for the next. Nothing says
+  that a password was right there: a prompt also goes away when somebody says no, and by itself after a while. So right
+  ones count too, until they are forgotten or the PC is unlocked, and somebody who types an administrator's password
+  for one prompt after the other has to wait from the third on. An allowance for prompts that go away would give
+  everybody free tries, because they can start the next one themselves. The pause is in the event log at once.
+
+  **An answer without a password** can be a plain yes or no. But a prompt that asks for a password sends the empty field off, and
+  Windows counts that as a wrong one, each time, by Enter, Alt+Y or a click, without a message in between *(Server 2025: ten
+  Enters locked the administrator's account in 31 seconds)*. So there are only so many of them:
+  - They bring no short pause, and seven in a row cost nothing. The eighth brings the pause of 15 minutes, together with all tries
+    and clicks less than ten minutes apart. A new prompt for each doesn't help.
+  - A second one by a key at the same prompt is a try, with the short pauses as well. One that asks only for yes or no has gone after
+    the first.
+  - No unlock ends this pause or takes anything off the row: it says nothing about the administrator's account. The same goes for
+    every row with a password at a prompt in it.
+  - Escape sends nothing off and never counts. After a click or an answer, Space can press a button or be in the password. It counts
+    for the row then, but not as a try. Space with Alt, Ctrl or AltGr can lead away from the
+    field, as Tab does.
+
+  So once a prompt is part of a row, Windows counts eight at most, or one more than the lock screen alone had before it.
+  AltGr goes to the PC together with Ctrl: on a keyboard without AltGr that key would be Alt, and press a button.
 
   **Why the jump to 15 minutes:** new Windows 11 PCs lock an account for ten minutes after ten wrong
   passwords, and count from the start again ten minutes after the last one
   ([Microsoft](https://learn.microsoft.com/windows/security/identity-protection/account-lockout-policy)). A Mac that
-  only has wrong passwords and doesn't click gets no further than six in a row. But an unlock says nothing about the
+  only has wrong passwords gets no further than six in a row. But an unlock says nothing about the
   account that was tried: it can be somebody at the PC with their own password. So the service also counts as Windows
   does, all tries less than ten minutes apart, and an unlock takes nothing off that count. From the eighth on, the pause
   is always 15 minutes. The unlock that follows ends it only if every try before was followed by one too. That is
-  somebody whose connection drops all the time, and who knows the password. So Windows counts eight at most, apart from
-  clicks and as long as not every try is followed by an unlock. It could count ten only if the PC was unlocked after
+  somebody whose connection drops all the time, and who knows the password. So Windows counts eight at most, as
+  long as not every try is followed by an unlock. It could count ten only if the PC was unlocked after
   each of the first nine, every time within ten minutes. The Mac can do the first seven of these unlocks itself, with a
   PIN or another account's password. After the eighth and the ninth it has to be somebody at the PC.
 - **Half a password.** When the Mac goes, or another one takes its place, the helper takes back what was typed since
   the last Enter: End, Shift+Home and Backspace, only while the program that got the keys is in front on the secure
-  desktop. If a Tab or a click came after the letters, something else may have the focus. Then the helper also sends
-  Escape, which says no to a prompt but leaves the lock screen's field as it is. After a new look it goes round all
-  buttons with Shift+Tab and does the same at each: 16 stops in one go, however many there are, and the same way
-  back. So the focus is in the field again if somebody typed there, or if only the viewer's own Tabs led away from
-  it: otherwise the next Enter would press another button. None of these keys presses a button. A prompt gets Escape
-  again until it has gone, and never the round. While something else is open above the field, it waits, and the next
-  viewer gets no picture and no input until this is done. Otherwise the next person at the PC could finish the
-  password, or look at it with the eye beside the field. In a list of accounts these keys only move the focus: the
-  chosen account stays. *(Seen on Server 2025; on Windows 11 in stage 3.)* Caps Lock comes back at the same time.
-  The service gives the helper half a second for this before it ends it.
+  desktop. If a Tab or a click came after the letters, something else may have the focus. Only plain Enter in the field
+  lets the helper assume the letters are gone. AltGr+Enter can submit a password on Server 2025 and counts as a try even
+  with an empty field. For clearing, the helper assumes the letters may still be there after any modified Enter. With
+  AltGr, Ctrl or Alt it also assumes the focus may have moved. The helper then sends Escape, which says no to a prompt
+  but leaves the lock screen's field as it is. After a new look it goes round all buttons with Shift+Tab and does the
+  same at each, 16 stops in one go, however many there are, and the same way back.
+  So the focus is in the field again if somebody typed there, or if only the viewer's own Tabs led away from it:
+  otherwise the next Enter would press another button. None of these keys presses a button. A prompt gets Escape again
+  until it has gone, and never the round. It gets none if nobody typed there. If somebody at the PC did and then left
+  it for a minute, the prompt is refused: they can have gone on from the password to the name or to the eye, and nobody
+  knows where their letters are. The menu of the field, by the right mouse button or Shift+F10, counts as typing and as
+  moving the focus. While something else is open above the field, it waits, and the next viewer gets no picture and no
+  input until this is done. Otherwise the next person at the PC could finish the password, or look at it with the eye
+  beside the field. In a list of accounts these keys only move the focus: the chosen account stays. *(Seen on Server
+  2025; on Windows 11 in stage 3.)* Caps Lock comes back at the same time. The service gives the helper half a second
+  for this before it ends it.
 
   Windows takes the keys at once and draws the empty field some time later. Until then a picture would still show the
   letters. That is so after an Enter as well, which leaves nothing to clear. So the helper says "clean" only when all of
@@ -795,7 +891,7 @@ Glide.
 
   Somebody at the PC may be typing at the same time, and nothing tells their letters from the viewer's in the field.
   So the helper clears nothing until nobody has pressed a key or a mouse button there for a minute, unless the
-  viewer's Enter has sent all of it off since. It asks Windows when the last input was, at every look and right
+  viewer's Enter has come since. It asks Windows when the last input was, at every look and right
   before it clears, and leaves out its own. It never reads which key it was. A mouse that only moves doesn't count.
   A busy PC can set that time late. The helper waits up to 0.1 seconds for the time of its own keys. What comes more
   than 0.04 seconds after the call that sent them counts as somebody's at the PC, although it can still be Glide's:
@@ -804,20 +900,22 @@ Glide.
   as somebody goes on typing. That doesn't depend on whether a viewer had typed anything itself.
 
   A new helper hasn't seen what was pressed before it started. The one before says until when it has watched, and the
-  service passes that on. If Windows' last input is later than that, or if there was no helper, it can be somebody
-  who is typing: the minute counts from it, and then the field is cleared as well. A prompt doesn't get Escape for
-  that. Nobody waits for input from the first three seconds of a lock screen or a prompt: the keys of Windows+L come up
-  again, and the viewer's mouse still moves on the desktop. Otherwise nearly everyone who locks the PC and goes to the
-  Mac would wait for a minute. But it can be letters, so the helper clears the field once before the first picture, on
-  the lock screen with the round and without Escape, which can bring back its clock *(Windows 11: stage 3)*. It does
-  that when nothing has been pressed for 2 seconds. If another key comes by then, somebody is typing a password there,
-  and the minute counts. Input from before a prompt came up can't be in its field. On the lock screen that is cleared
-  too: Windows says when the program began by the PC's clock, and after that was set back, the lock screen looks newer
-  than it is. *Known limit:* a prompt looks newer then as well, and there it isn't cleared. The helper asks for that once
-  for each program: if the clock is put right during those 2 seconds, nobody waits a minute because of it.
+  service passes that on. If Windows' last input is later than that, or if there was no helper, it can be somebody who
+  is typing: the minute counts from it, and then the field is cleared as well, and a prompt refused. Nobody waits for
+  input from the first three seconds of a lock screen or a prompt: the keys of Windows+L come up again, and the
+  viewer's mouse still moves on the desktop. Otherwise nearly everyone who locks the PC and goes to the Mac would wait
+  for a minute. But it can be letters, so the helper clears the field once before the first picture, without Escape:
+  that would refuse a prompt, and can bring back the lock screen's clock *(Windows 11: stage 3)*. On the lock screen it
+  makes the round as well. It does that when nothing has been pressed for 2 seconds. If another key comes by then,
+  somebody is typing a password there, and the minute counts. Input from before a prompt came up can't be in its field.
+  On the lock screen that is cleared too: Windows says when the program began by the PC's clock, and after that was set
+  back, the lock screen looks newer than it is. *Known limit:* a prompt looks newer then as well, and there it isn't
+  cleared. The helper asks for that once for each program: if the clock is put right during those 2 seconds, nobody
+  waits a minute because of it.
 
   A viewer's Enter doesn't say that letters typed at the PC are gone: whoever typed them can have moved on to the eye,
-  and Enter then only shows them. So the next viewer doesn't wait, but the field is cleared for it. If Windows doesn't
+  and Enter then only shows them. So the next viewer doesn't wait, but the field is cleared for it, with the round on the
+  lock screen, and a prompt that is still there is refused. If Windows doesn't
   say which desktop is on the screen, what is pressed counts as well.
 
   If no other viewer comes, there is no helper that could clear the field later, and the
@@ -825,6 +923,15 @@ Glide.
   the event log says so.
 
   The service keeps what it remembers with its notes for locking again, so a restart doesn't lose it.
+
+  **A prompt behind the lock screen.** The helper remembers one field, and when the PC is locked, that is the lock
+  screen's. A prompt can be behind it and come back with half a password. So the service remembers by itself that a
+  viewer has typed at a prompt, and in which process. The helper says which prompt's field is clean, and only that one
+  is forgotten. What it says about the lock screen or the clock doesn't change anything, also if they come before
+  Windows tells the service that the PC is locked. When the prompt is in front again, the helper is told that something
+  was left there: it waits until nobody at the PC has pressed anything for a minute, clears the field and says no,
+  before anybody gets a picture, also whoever typed it. The service forgets it when that process has ended, when
+  another prompt is in front, or when the user signs out.
 
   *Known limit:* while the viewer keeps moving the pointer, Windows' time of the last input is nearly always the
   viewer's own, so single keys that somebody presses at the PC can be missed. The next key without that counts. Clearing
@@ -934,7 +1041,8 @@ Each belongs to the stage that builds what it tests; nothing goes to the next st
   right account is allowed.
 - **The installer:** as a standard user, only removal and upgrade are allowed. An upgrade keeps key and
   list, a removal deletes them, and neither is in a verbose log. An empty folder property removes
-  nothing. Another folder for Glide.
+  nothing. Another folder for Glide. An update that fails halfway leaves everything as it was, the limits of both
+  services too.
 - **Between processes:** a fake process ID on the pipe, a client that hides its token, a pipe with the
   same name created earlier, and writing to the shared memory from the broker's account. Owner and access
   of pipe B, of the key and of the list, also when a standard user started set-up.
@@ -1087,36 +1195,35 @@ stays behind the build switch that keeps the feature out of releases.
 Left for the later parts by the security review of 2.3:
 - **2.5:** a Mac that gets no picture because somebody may be typing at the PC, or because the field isn't clean yet,
   has to say so. Now it only looks as if nothing happened.
-- **2.6:** an upgrade that deletes the service's registry entry deletes the notes under it: a PC that was unlocked from
-  away would stay open, and letters in a field would be forgotten. Either the notes go to a key of their own that
-  only administrators and SYSTEM can write, or the old version locks before it is removed.
-- **2.6:** the installer gives the event log a larger maximum size. With Windows' own, somebody with an allowed Mac can
-  push old lines out by connecting again and again.
-- **2.6:** who may read the event log must not depend on the order in which the installer writes the registry. If Windows
+- **2.6 (done):** an upgrade that deletes the service's registry entry deletes the notes under it: a PC that was unlocked
+  from away would stay open, and letters in a field would be forgotten. Now the notes have a key of their own, and the
+  service also locks before it stops.
+- **2.6 (done):** the event log holds 16 MB. With Windows' own maximum, somebody with an allowed Mac can push old lines out
+  by connecting again and again.
+- **2.6 (done):** who may read the event log must not depend on the order in which the installer writes the registry. If Windows
   notices a new log before the rule (`CustomSD`) is there, it never uses the rule, and every user can read who was there
   and when (measured on Server 2022: 0.3 s too late was enough every time). So the service sets the rule of the log
-  directly each time it starts, as `wevtutil sl` does (this worked 80 times out of 80), and writes nothing there if that
-  fails. It doesn't rely on what Windows says the rule is: that may be the one in the registry, not the one in use. The
+  directly each time it starts, as `wevtutil sl` does (this worked 80 times out of 80), and writes nothing there until that
+  has worked. If it fails, the common log says so, and the lines after that try again, at most every five seconds. It doesn't rely on what Windows says the rule is: that may be the one in the registry, not the one in use. The
   test reads the log as a user who isn't an administrator.
-- **2.7:** the helper remembers letters in one program only. Half a password at a prompt is forgotten when the PC is
-  locked in between, and the clock of that lock screen must not count as "the field has gone" for it.
-- **Before a release:** an allowed Mac that has the PC locked again and again on purpose ([Consent](#consent)).
-  Refusing it for 15 minutes after two such locks in a row covers only a Mac that has gone when the PC is unlocked. One
-  that stays until then looks just like somebody with a bad connection, who must not be refused.
-- **Before a release:** clicks on the arrow of an empty field. Windows counts each as a wrong password, as
-  it does with Enter *(VM with Windows Server 2025)*, and the service can't tell them from a click anywhere else. The same goes for Space on the arrow
-  right after a try. So a Mac that is allowed to unlock can still lock the account for ten minutes on purpose. To see
-  that, the service has to ask Windows for its own count. For Microsoft and domain accounts that may not be there to
-  read, so there has to be another way as well, such as only a few such clicks in ten minutes.
-- **Before a release:** a Mac that connects while a screen saver with a password runs. The screen is unknown then, so
-  the Mac sees and does nothing until somebody at the PC ends it.
+- **2.7 (done):** the helper remembers letters in one program only. Half a password at a prompt was forgotten when the PC
+  was locked in between, and the clock of that lock screen counted as "the field has gone" for it. Now the service
+  remembers it (see *Half a password*).
+- **A screen saver** has a desktop of its own, where the helper isn't. If the PC is locked, or Windows asks for a
+  password after the saver, the Mac gets the lock screen's clock (`reason` 5), and `ShowSignIn` ends the saver: the same
+  small program presses the same key, on the saver's desktop. If the clock comes after it, a second key press brings up
+  the field, as at the PC. A saver that asks for no password changes nothing. Whether it asks is read from the user's
+  settings and the policy; if that can't be read, it counts as asking. If the Mac may not use the lock screen, or a policy
+  turns locking off, it gets the closed lock screen with that reason (1 or 2). Windows calls the session open for up to a
+  second after the saver has ended, so the key counts as input at the lock screen only once it is locked. What is pressed while the saver has the input
+  can't be in the password field, so it makes no viewer wait. *(VM with Windows Server 2025.)*
 - **Stage 3, on a real PC:** how fast Windows 11 draws the empty field, and how late its time for Glide's keys can be.
   Whether it counts Ctrl+Alt+Del from a service as input: the two servers don't, and if it does, the next viewer waits a
   minute for nothing.
   And whether the moving face of Windows Hello ever lets two pictures be equal: if not, the next viewer gets none.
 
 **Getting past the clock** belongs to 2.2. The password field appears after any key press, and that press
-holds no secret. The clock is on the normal desktop, so the helper doesn't serve it. The Mac asks with
+holds no secret. Where the clock is on the normal desktop, the helper doesn't serve it. The Mac asks with
 `ShowSignIn` ([PROTOCOL.md §10.4](../PROTOCOL.md)), which has no content. The service then runs a small program
 with the user's own rights that presses one fixed key, only while the session is locked. That is how it already
 locks.

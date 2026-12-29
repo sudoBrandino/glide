@@ -22,7 +22,7 @@ $pipeC = '\\.\pipe\GlideSecureSetup'
 $begin = Get-Date
 $problems = [Collections.Generic.List[string]]::new()
 # So many checks run at least, also those that say SKIP. Whoever adds one counts it here. The first one is in both parts.
-$least = @{ 0 = 336; 1 = 257; 2 = 80 }[$Part]
+$least = @{ 0 = 351; 1 = 270; 2 = 82 }[$Part]
 $checks = [Collections.Generic.List[string]]::new()
 # The programs that the test has started.
 $probes = [Collections.Generic.List[object]]::new()
@@ -82,14 +82,11 @@ $userSid = (Get-LocalUser glidetest).SID.Value
 # The service's own event log: only SYSTEM writes there, only administrators may read it and clear it.
 $log = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Glide Secure'
 New-Item $log -Force | Out-Null
-$rule = 'O:BAG:SYD:P(A;;0xf0007;;;SY)(A;;0x5;;;BA)'
-Set-ItemProperty $log CustomSD $rule
 New-Item "$log\GlideSecure" -Force | Out-Null
-# If Windows notices the log before the rule is there, it never uses the rule, and every user can read the log. So it is
-# told the rule itself too.
-wevtutil.exe sl 'Glide Secure' "/ca:$rule"
-if ($LASTEXITCODE) { throw "the rule of the event log: $LASTEXITCODE" }
-sc.exe create GlideSecure binPath= "`"$program\glide-secure.exe`" --service" start= demand | Out-Null
+# On purpose too late: Windows has noticed the log by now, and never uses this rule. The service has to set it itself.
+Start-Sleep 2
+Set-ItemProperty $log CustomSD 'O:BAG:SYD:P(A;;0xf0007;;;SY)(A;;0x5;;;BA)'
+sc.exe create GlideSecure binPath= "`"$program\glide-secure.exe`" --service" start= demand depend= EventLog | Out-Null
 sc.exe sidtype GlideSecure unrestricted | Out-Null
 # The last two are for the programs that it starts in the user's session.
 sc.exe privs GlideSecure SeTcbPrivilege/SeChangeNotifyPrivilege/SeAssignPrimaryTokenPrivilege/SeIncreaseQuotaPrivilege | Out-Null
@@ -113,7 +110,8 @@ function Start-Session([string]$Name = 'glidetest') {
     Set-ItemProperty 'HKCU:\Software\Microsoft\Terminal Server Client' AuthenticationLevelOverride 0 -Type DWord
     cmdkey.exe /generic:TERMSRV/127.0.0.2 /user:"$env:COMPUTERNAME\$Name" /pass:$secret | Out-Null
     Start-Process mstsc.exe -ArgumentList '/v:127.0.0.2', '/w:800', '/h:600'
-    if (-not (Wait-For { (Get-UserSessions $Name).Count -gt $had } 90)) { query.exe session; throw "no session for $Name" }
+    # The first time Windows also makes the user's folders. On a busy PC that alone took more than 90 seconds.
+    if (-not (Wait-For { (Get-UserSessions $Name).Count -gt $had } 180)) { query.exe session; throw "no session for $Name" }
     cmdkey.exe /delete:TERMSRV/127.0.0.2 | Out-Null
 }
 function Get-UserSessions([string]$Name = 'glidetest') { , @([regex]::Matches((query.exe session) -join "`n", "$Name\s+(\d+)\s+Active") | ForEach-Object { [int]$_.Groups[1].Value }) }
@@ -299,6 +297,8 @@ try {
     Check 'rights of the broker' ($r[0] -eq "account $brokerSid" -and $r[1] -eq 'privileges SeChangeNotifyPrivilege' -and $r[2] -match '^restricting SIDs [1-9]') $r
     $r = Probe admin 'token', (Get-ServicePid GlideSecure)
     Check 'rights of the service' ($r[0] -eq 'account S-1-5-18' -and (($r[1] -split ' ' | Select-Object -Skip 1 | Sort-Object) -join ' ') -eq 'SeAssignPrimaryTokenPrivilege SeChangeNotifyPrivilege SeIncreaseQuotaPrivilege SeTcbPrivilege') $r
+    $have = (Get-Acl 'HKLM:\SOFTWARE\Glide Secure\Again').Sddl
+    Check 'only SYSTEM and administrators read what the service has to lock again' ($have -match 'D:P(AI)?\(A;;KA;;;SY\)\(A;;KA;;;BA\)$') $have
     foreach ($s in 'GlideSecure', 'GlideSecureBroker') {
         $r = Probe user 'process', (Get-ServicePid $s)
         Check "a user and the process of $s" ($r.Count -eq 6 -and -not ($r -match 'allowed')) $r
@@ -435,7 +435,7 @@ try {
         $v = Start-Probe admin 'viewer', '1', '300'
         Check 'desktop before the prompt' (Wait-For { (Peek-Probe $v) -match 'Desktop' })
         $asker = Start-Process powershell.exe -ArgumentList '-NoProfile', '-Command', 'Start-Process cmd.exe -ArgumentList /c,exit -Verb RunAs' -Credential $user -WorkingDirectory $work -PassThru
-        Check "a prompt is noticed (protected desktop: $secure)" (Wait-For { (Peek-Probe $v) -match 'screen Prompt None None' }) (Peek-Probe $v)
+        Check "a prompt is noticed (protected desktop: $secure)" (Wait-For { (Peek-Probe $v) -match 'screen Prompt (None|Control) None' }) (Peek-Probe $v)
         if ($secure) {
             New-Item 'HKLM:\SOFTWARE\Policies\Glide' -Force | Out-Null
             Set-ItemProperty 'HKLM:\SOFTWARE\Policies\Glide' SecureScreens 0
@@ -447,7 +447,7 @@ try {
             Start-Sleep 3
             $h = Get-Helper
             Check 'one helper, in the session at the screen' ($h.Count -eq 1 -and $h[0].SessionId -eq (Get-Process -Id $PID).SessionId) @($h | ForEach-Object { "$($_.Id) in $($_.SessionId)" })
-            Check 'the prompt stays closed: no picture, no input' ((Peek-Probe $v)[-1] -match 'screen Prompt None' -and -not ((Peek-Probe $v) -match 'frame')) (Peek-Probe $v)
+            Check 'the prompt opens for an allowed viewer, with picture' (Wait-For { ((Peek-Probe $v) -match ' screen ' | Select-Object -Last 1) -match 'screen Prompt Control None' -and (Peek-Probe $v)[-1] -match ' frame ' }) (Peek-Probe $v)
         } else {
             Check 'a prompt on the normal desktop is part of the desktop' ((Wait-For { (Peek-Probe $v)[-1] -match 'screen Desktop' }) -and (Get-Process consent -ErrorAction SilentlyContinue)) (Peek-Probe $v)
         }
@@ -468,7 +468,8 @@ try {
     Start-Sleep 1
     Check 'nor while the prompt is there' ((Get-Process consent -ErrorAction SilentlyContinue) -and (Peek-Probe $v)[-1] -match 'screen Other None None') (Peek-Probe $v)
     Resume-It $h
-    Check 'it goes on, and names the prompt' (Wait-For { (Peek-Probe $v)[-1] -match 'screen Prompt' }) (Peek-Probe $v)
+    # Not the last line: on the normal desktop the prompt is part of the desktop a moment later.
+    Check 'it goes on, and names the prompt' (Wait-For { (Peek-Probe $v) -match 'screen Prompt' }) (Peek-Probe $v)
     taskkill.exe /f /im consent.exe | Out-Null
     Check 'and the desktop after it' (Wait-For { (Peek-Probe $v)[-1] -match 'screen Desktop' }) (Peek-Probe $v)
     $v.Process.Kill(); if (-not $asker.HasExited) { $asker.Kill() }
@@ -589,6 +590,69 @@ try {
     Check "all are taken: the broker doesn't share them" (Wait-For { (Get-Log) -match 'GlideSecureBroker: Stopped: other programs have the names' })
     $s.Process.Kill()
     Check 'and serves them when they are free' (Wait-For { Test-Up })
+    # Set-up's: the service never shares it, but it tries for ten seconds, as the one before can take a moment to end.
+    Stop-Both
+    $s = Start-Probe user 'serve', $pipeC, '200'
+    Wait-Until { (Peek-Probe $s) -contains 'created' }
+    $said = @((Get-Log) -match 'No computer can be allowed').Count
+    # The service alone: waiting for the broker as well could take longer than it tries.
+    Start-Service GlideSecure
+    Start-Sleep 1
+    $s.Process.Kill()
+    Check 'pipe C was taken for a moment: the service gets it then' (Wait-For { (Probe admin 'open', $pipeC)[0] -eq 'client: allowed' } 8) (Probe admin 'open', $pipeC)
+    Check 'and the log says nothing of it' (@((Get-Log) -match 'No computer can be allowed').Count -eq $said) (Get-Log)
+    Start-Both
+
+    # ---- what limits the services' rights is gone, as after an update that failed and was undone ----
+
+    $pair = 'GlideSecure', 'GlideSecureBroker'
+    $limits = { ($pair | ForEach-Object { "$_ $((sc.exe qsidtype $_) -match 'SERVICE_SID_TYPE:' -replace '.*:\s*') $(((sc.exe qprivs $_) -match 'Se\w+Privilege' -replace '.*:\s*' | ForEach-Object Trim) -join '+') $((sc.exe qfailureflag $_) -match 'FAILURE_ACTIONS_ON' -replace '.*:\s*') $(@((sc.exe qfailure $_) -match 'RESTART -- ').Count)" }) -join '; ' }
+    $want = & $limits
+    Stop-Both
+    foreach ($s in $pair) {
+        sc.exe sidtype $s none | Out-Null
+        sc.exe failureflag $s 0 | Out-Null
+        sc.exe failure $s reset= 0 actions= '' | Out-Null
+        # Not in the registry: Windows wouldn't start it any more.
+        sc.exe privs $s '' | Out-Null
+    }
+    $lost = & $limits
+    Check 'the limits of the rights are gone' ($lost -match 'GlideSecure NONE  FALSE 0; GlideSecureBroker NONE  FALSE 0') $lost
+    # The first process of each ends again, so this can fail.
+    Start-Service GlideSecureBroker -ErrorAction SilentlyContinue
+    Check 'the service sets them again, and both work' (Wait-For { (& $limits) -eq $want -and (Test-Up) }) (& $limits)
+    $now = $pair | ForEach-Object { Get-ServicePid $_ }
+    Start-Sleep 4
+    Check 'the processes that have them stay' (-not (Compare-Object $now ($pair | ForEach-Object { Get-ServicePid $_ })) -and (Test-Up)) $now
+    $r = Probe admin 'token', (Get-ServicePid GlideSecureBroker)
+    Check 'and the broker has no others' ($r[1] -eq 'privileges SeChangeNotifyPrivilege' -and $r[2] -match '^restricting SIDs [1-9]') $r
+    Check 'and the log says why they started again' ((Get-Log) -match 'GlideSecure: Stopped: Windows had lost what limits its rights') (Get-Log)
+
+    # ---- set-up opens before the broker has found the service ----
+
+    foreach ($comes in $true, $false) {
+        Stop-Both
+        Start-Service GlideSecure
+        Wait-Until { [IO.Directory]::GetFiles('\\.\pipe\') -contains $pipeC }
+        $s = Start-Probe admin 'window', '20', $work
+        Start-Sleep 2
+        if ($comes) {
+            Start-Service GlideSecureBroker
+            Check 'the broker comes after the set-up window: that waits, and is open then' (Wait-For { (Peek-Probe $s) -match '^ready for' } 10) (Peek-Probe $s)
+            $s.Process.Kill()
+        } else { Check 'no broker comes: it says so' (Wait-For { (Peek-Probe $s) -match '^Closed\(NoBroker\)' } 10) (Peek-Probe $s) }
+    }
+    Start-Both
+    Stop-Both
+    $s = Start-Probe user 'serve', $pipeC, '200'
+    Wait-Until { (Peek-Probe $s) -contains 'created' }
+    Start-Both
+    Check 'it stays taken: the log says so' (Wait-For { @((Get-Log) -match 'No computer can be allowed .*GlideSecureSetup: .*Another program has this name').Count -gt $said } 30) (Get-Log)
+    $s.Process.Kill()
+    # An instance of the service's own would keep the name.
+    Check 'and the service has no part in it' (Wait-For { [IO.Directory]::GetFiles('\\.\pipe\') -notcontains $pipeC } 5)
+    Stop-Both
+    Start-Both
     Check 'the key is still the same' ((Get-FileHash "$data\broker.key").Hash -eq $key)
 
     # ---- signing out ----
@@ -1036,6 +1100,8 @@ try {
     # Then Windows sometimes leaves no window in front, and typed keys would go nowhere.
     $r = Probe admin 'set-up-behind'
     Check 'with no window in front, the window takes the front again' ($r -contains 'the keys: Close' -and $r -contains 'in front: true') $r
+    # Otherwise it would look like somebody at the PC, and a viewer would wait for a minute.
+    Check 'without any input, and it is where it was' ($r -contains 'input meanwhile: false, the same place: true') $r
     $n = Close-Window $w
     Check 'then it goes' ($n -is [int] -and $w.ExitCode -eq 5) "$($w.ExitCode), Enter pressed: $n"
 
@@ -1328,8 +1394,10 @@ try {
     if (-not $v.Process.HasExited) { $v.Process.Kill() }
     $left = Get-Date
     Start-Sleep 3
-    Stop-Both
-    Start-Both
+    # As after a crash. One that is told to stop locks the PC at once, see below.
+    $before = Get-ServicePid GlideSecure
+    taskkill.exe /f /pid $before | Out-Null
+    Wait-Until { (Get-ServicePid GlideSecure) -notin 0, $before -and (Test-Up) }
     $good = Wait-For $isLocked 45
     $after = ((Get-Date) - $left).TotalSeconds
     Check 'half a minute after the viewer went, the PC locks again' ($good -and $after -gt 25) "$([int]$after) s"
@@ -1412,6 +1480,13 @@ try {
     Start-Sleep 3
     [IO.File]::WriteAllText("$work\pics\next\type", "$secret`n")
     Check 'and then the right password unlocks the PC' (Wait-For { ((Peek-Probe $v) -match ' screen ' | Select-Object -Last 1) -match 'screen Desktop Control None' }) ((Peek-Probe $v) -notmatch ' frame ')
+
+    # ---- a service that stops locks what a viewer has unlocked, also while that is still there ----
+
+    Stop-Both
+    Check 'a service that stops locks the PC at once' (Wait-For $isLocked 5)
+    Check 'and the event log says that it did' ((Get-Log) -match 'was locked because this service is stopping') (Get-Log)
+    Start-Both
 
     # ---- somebody at the PC types their own password when the viewer's connection ends ----
 

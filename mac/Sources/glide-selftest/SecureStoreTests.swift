@@ -40,6 +40,20 @@ func secureStoreTests() {
     let old = try! JSONDecoder().decode(SecureScreensStore.self, from: Data(#"{"pcs":[{"broker":"\#(broker.hex)","pcKeys":[],"addresses":["a"],"since":""}]}"#.utf8))
     check(old.broker(pcKey: pc, address: "a") == broker && old.name(broker: broker) == nil, "secure store: one without a name")
 
+    // The two words in the lock frame.
+    let words = t.words(broker: key(5))
+    check(words?.split(separator: " ").count == 2 && s.words(broker: broker) != nil && old.words(broker: broker) == nil && s.words(broker: key(8)) == nil, "secure store: two words of its own for each PC")
+    t.setUp(key(5), pcKey: key(4), address: home, name: "desk", at: date)
+    check(t.words(broker: key(5)) == words, "secure store: the same words when it is set up again")
+    let many = (0 ..< 300).map { _ in SecureWords.pick() }
+    check(Set(SecureWords.all).count == 256 && Set(many).count > 280 && many.allSatisfy { Set($0.split(separator: " ")).count == 2 }, "secure store: any two of 256 words")
+    let later = (0 ..< 5).map { _ in
+        t.forget(pcKey: key(4), address: home)
+        t.setUp(key(5), pcKey: key(4), address: home, name: "desk", at: date)
+        return t.words(broker: key(5))
+    }
+    check(!later.contains(nil) && Set(later + [words]).count > 1, "secure store: new words after Forget")
+
     // Failed attempts belong to the PC's ordinary key and stay after Forget.
     var l = SecurePairingLimit()
     for _ in 0 ..< 3 { l.attempt(date) }
@@ -87,5 +101,10 @@ func secureTextTests() {
         check(!t.title.contains("can now") && !t.detail.contains("lock frame"), "secure text: \(p) doesn't say done")
     }
     check(T.pairing(.done, pc: "desk").detail.contains("lock frame"), "secure text: the end names the lock frame")
+    check(T.pairing(.done, pc: "desk", words: "maple lantern").detail.contains("“maple lantern”") && T.start(pc: "desk", again: true, words: "maple lantern").detail.contains("“maple lantern”"), "secure text: the two words, at the end of the set-up and later")
+    for p in [SecureScreens.Pairing.connecting, .typing(1), .comparing(1), .saving, .failed(.dropped)] {
+        let t = T.pairing(p, pc: "desk", words: "maple lantern")
+        check(!(t.title + t.detail).contains("maple"), "secure text: \(p) doesn't say the words")
+    }
     check(T.pairing(.refused(600), pc: "desk").detail.contains("10 minutes") && T.pairing(.refused(5), pc: "desk").detail.contains("1 minute."), "secure text: the pause")
 }

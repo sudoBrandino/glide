@@ -8,6 +8,8 @@ Runs on Windows (the release workflow's windows job); WiX does not build MSIs el
             like tools/release.sh)
   -ExeDir   folder with Glide.exe, glide-client.exe and glide-host.exe (default: <OutDir>\windows, where
             tools/release.sh viewer-build puts them). Sign them first: the MSI embeds them.
+  -SecureScreens  with the services for the lock screen (wix/SecureScreens.wxs). Not for a release yet. Then
+            glide-secure.exe has to be in ExeDir too, and all exes built with the feature secure-screens.
   -StrictIce  fail the build (and delete the MSI) when ICE validation reports errors. Off by
             default: validation needs the Windows Installer service, which a build machine may
             not have, and its findings are advice (the package installs either way).
@@ -26,6 +28,7 @@ SHA-512 with nuget.org's catalog entry (packageHash, base64), and update package
 param(
     [string]$OutDir,
     [string]$ExeDir,
+    [switch]$SecureScreens,
     [switch]$StrictIce
 )
 $ErrorActionPreference = 'Stop'
@@ -47,7 +50,14 @@ if (-not $OutDir) {
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $OutDir = (Resolve-Path $OutDir).Path
 if (-not $ExeDir) { $ExeDir = Join-Path $OutDir 'windows' }
-foreach ($exe in 'Glide.exe', 'glide-client.exe', 'glide-host.exe') {
+$Exes = @('Glide.exe', 'glide-client.exe', 'glide-host.exe')
+$Sources, $Secure = @($Wxs), @()
+if ($SecureScreens) {
+    $Exes += 'glide-secure.exe'
+    $Sources += Join-Path $PSScriptRoot 'wix\SecureScreens.wxs'
+    $Secure = '-d', 'Secure=1'
+}
+foreach ($exe in $Exes) {
     if (-not (Test-Path (Join-Path $ExeDir $exe))) { throw "no $exe in $ExeDir (run: tools/release.sh viewer-build)" }
 }
 $ExeDir = (Resolve-Path $ExeDir).Path
@@ -109,8 +119,8 @@ try {
     Write-Host "==> MSI $MsiVersion from $ExeDir"
     & $Wix build -arch x64 -pdbtype none `
         -ext $FirewallExt `
-        -d "Version=$MsiVersion" -d "ExeDir=$ExeDir" -d "Notices=$(Join-Path $Root 'THIRD_PARTY_NOTICES.txt')" `
-        -o $Msi $Wxs
+        -d "Version=$MsiVersion" -d "ExeDir=$ExeDir" -d "Notices=$(Join-Path $Root 'THIRD_PARTY_NOTICES.txt')" @Secure `
+        -o $Msi @Sources
     if ($LASTEXITCODE -ne 0) { throw 'wix build failed' }
 
     # ICE validation (needs the Windows Installer service). Advice by default; -StrictIce makes

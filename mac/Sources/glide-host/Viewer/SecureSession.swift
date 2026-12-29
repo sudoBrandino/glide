@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import CryptoKit
 import Foundation
 import GlideCore
@@ -68,6 +69,8 @@ final class SecureSession: NSObject, VideoViewInput {
         var pc = ""
         /// What the PC was called at its set-up: in the lock frame only this counts.
         var atSetUp: String?
+        /// `SecureWords`
+        var words: String?
     }
     private let names: Names
     private var pc: String { names.pc }
@@ -86,6 +89,8 @@ final class SecureSession: NSObject, VideoViewInput {
     private var point = SecureInputGate.Point(x: 0, y: 0, viewX: 0, viewY: 0)
     private var scroll = ScrollAccumulator()
     private var sheet: SecureSetupSheet?
+    private let onlyHere = SecureKeyboard()
+    private var hasKeyboard = false
 
     /// The clock of `NSEvent.timestamp`.
     static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
@@ -99,14 +104,19 @@ final class SecureSession: NSObject, VideoViewInput {
         let names = Names()
         self.names = names
         screens = SecureScreens(identity: identity, name: name, storedKey: store.broker(pcKey: pcKey, address: address), limit: store.limit(pcKey: pcKey), now: Self.now) { key in
-            guard let e = SecureStore.update({ $0.setUp(key, pcKey: pcKey, address: address, name: names.pc, at: Date()) }) else {
-                names.atSetUp = SecureScreensText.short(names.pc)
+            var words: String?
+            guard let e = SecureStore.update({
+                $0.setUp(key, pcKey: pcKey, address: address, name: names.pc, at: Date())
+                words = $0.words(broker: key)
+            }) else {
+                (names.atSetUp, names.words) = (SecureScreensText.short(names.pc), words)
                 return true
             }
             viewerLog("secure screens: the PC's key couldn't be saved (\(e))")
             return false
         }
         names.atSetUp = screens.storedKey.flatMap { store.name(broker: $0) }
+        names.words = screens.storedKey.flatMap { store.words(broker: $0) }
         super.init()
         view.picture.input = self
         view.onClick = { [weak self] in self?.showSignIn() }
@@ -164,6 +174,7 @@ final class SecureSession: NSObject, VideoViewInput {
         decoder = nil
         sheet?.close()
         sheet = nil
+        onlyHere.set(false)
         view.removeFromSuperview()
         NotificationCenter.default.removeObserver(self)
     }
@@ -315,7 +326,7 @@ final class SecureSession: NSObject, VideoViewInput {
 
     private func show(_ pb: CVPixelBuffer, prompt: UInt64, id: UInt32) {
         guard !ended, let s = screens.screen, s.prompt == prompt, s.kind != .desktop, s.access != .none else { return }
-        view.setPicture(s, of: names.atSetUp ?? "")
+        view.setPicture(s, of: names.atSetUp ?? "", words: names.words ?? "")
         guard view.picture.show(pb) else { return }
         view.picture.active = s.access == .control
         let now = Self.now
@@ -338,6 +349,7 @@ final class SecureSession: NSObject, VideoViewInput {
 
     private func refresh(force: Bool = false) {
         guard !ended else { return }
+        onlyHere.set(hasKeyboard && view.showsPicture && !screens.isNormalOpen)
         let new = screens.shows(Self.now)
         // Covers the ordinary picture completely for as long as it isn't allowed.
         view.isHidden = screens.isNormalOpen
@@ -363,7 +375,7 @@ final class SecureSession: NSObject, VideoViewInput {
     /// The set-up, on a sheet of the session's window. Keys stay on this Mac meanwhile.
     func setUp(in window: NSWindow) {
         guard sheet == nil, window.attachedSheet == nil, screens.isOffered else { return }
-        let s = SecureSetupSheet(pc: pc, again: screens.storedKey != nil)
+        let s = SecureSetupSheet(pc: pc, again: screens.storedKey != nil) { [names] in names.words }
         sheet = s
         s.onStart = { [weak self] in
             guard let self else { return }
@@ -394,7 +406,11 @@ final class SecureSession: NSObject, VideoViewInput {
     }
 
     /// A window of the session got the keyboard, or none has it any more.
-    func keyboard(here: Bool) { screens.keyboard(here: here, now: Self.now) }
+    func keyboard(here: Bool) {
+        hasKeyboard = here
+        screens.keyboard(here: here, now: Self.now)
+        refresh()
+    }
 
     func forgetHeld() {
         screens.forgetHeld(now: Self.now)
@@ -458,12 +474,28 @@ final class SecureSession: NSObject, VideoViewInput {
     private func inOrdinary(_ p: NSPoint) -> NSPoint { ordinary.map { view.picture.convert(p, to: $0) } ?? p }
 }
 
+/// While a protected screen takes the keys, no other program on this Mac may read them: macOS' "secure input", as for its own
+/// password fields. Glide's own event tap gets none then either, and `KeyCapture`'s monitor takes them.
+private final class SecureKeyboard {
+    private var on = false
+
+    /// macOS counts the calls of a program, so each one is undone once.
+    func set(_ new: Bool) {
+        guard new != on, (new ? EnableSecureEventInput() : DisableSecureEventInput()) == noErr else { return }
+        on = new
+    }
+
+    deinit { set(false) }
+}
+
 /// Lies over the ordinary picture while that isn't allowed: black, or a secure screen in the lock frame. The
 /// frame is outside the picture, and only a picture from the inner connection gets it.
 final class SecureView: NSView {
     let picture = VideoView(frame: .zero)
     private let rim = NSView()
     private let lock = NSImageView()
+    /// What only this Mac knows (`SecureWords`): never cut off, so before everything else.
+    private let words = NSTextField(labelWithString: "")
     private let title = NSTextField(labelWithString: "")
     /// Beside what Glide says, so that it can't push that out.
     private let name = NSTextField(labelWithString: "")
@@ -488,6 +520,8 @@ final class SecureView: NSView {
         lock.image = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: "Protected")
         lock.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
         lock.contentTintColor = Self.color
+        words.font = NSFont.systemFont(ofSize: 13, weight: .bold)
+        words.textColor = Self.color
         title.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
         title.textColor = .white
         title.lineBreakMode = .byTruncatingTail
@@ -502,17 +536,17 @@ final class SecureView: NSView {
         notice.textColor = .white
         notice.lineBreakMode = .byTruncatingTail
         noticeBox.addSubview(notice)
-        for v in [rim, picture, lock, title, name, noticeBox] as [NSView] { addSubview(v) }
+        for v in [rim, picture, lock, words, title, name, noticeBox] as [NSView] { addSubview(v) }
         setPicture(nil)
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
     /// nil: no picture, and no frame either.
-    func setPicture(_ s: SecureScreen?, of pc: String = "") {
+    func setPicture(_ s: SecureScreen?, of pc: String = "", words own: String = "") {
         showsPicture = s != nil
-        if let s { (title.stringValue, name.stringValue) = (SecureScreensText.frame(s), pc) }
-        for v in [rim, picture, lock, title, name] as [NSView] { v.isHidden = s == nil }
+        (words.stringValue, title.stringValue, name.stringValue) = s.map { (own, SecureScreensText.frame($0), pc) } ?? ("", "", "")
+        for v in [rim, picture, lock, words, title, name] as [NSView] { v.isHidden = s == nil }
         if s == nil { setNotice(nil) }
         needsLayout = true
     }
@@ -533,14 +567,22 @@ final class SecureView: NSView {
         let r = PointerMath.fitRect(content: picture.videoSize, in: room)
         picture.frame = r.isEmpty ? room : r
         rim.frame = picture.frame.insetBy(dx: -Self.line, dy: -Self.line)
-        // The name gets what is left.
-        let t = title.fittingSize, w = min(t.width, bounds.width - 60)
-        let own = name.stringValue.isEmpty ? 0 : max(min(name.fittingSize.width, bounds.width - w - 80), 0)
-        let gap: CGFloat = own > 0 ? 12 : 0
-        let x = (bounds.width - w - 20 - gap - own) / 2, y = picture.frame.minY - Self.line - (Self.bar - Self.line) / 2
+        // From left to right. Each one gets what those before it leave, so nothing pushes the words out.
+        let gap: CGFloat = 12
+        var left = bounds.width - 60, width: CGFloat = 20
+        let labels = [words, title, name].map { l -> (NSTextField, NSSize) in
+            let f = l.fittingSize, w = l.stringValue.isEmpty || left < 20 ? 0 : min(f.width, left)
+            if w > 0 { left -= w + gap; width += w + gap }
+            return (l, NSSize(width: w, height: f.height))
+        }
+        var x = (bounds.width - width + gap) / 2
+        let y = picture.frame.minY - Self.line - (Self.bar - Self.line) / 2
         lock.frame = NSRect(x: x, y: y - 9, width: 16, height: 18)
-        title.frame = NSRect(x: x + 20, y: y - t.height / 2, width: w, height: t.height)
-        name.frame = NSRect(x: x + 20 + w + gap, y: y - t.height / 2, width: own, height: t.height)
+        x += 20
+        for (l, s) in labels {
+            l.frame = NSRect(x: x, y: y - s.height / 2, width: s.width, height: s.height)
+            if s.width > 0 { x += s.width + gap }
+        }
         let n = notice.fittingSize, nw = min(n.width, max(picture.frame.width - 44, 40))
         noticeBox.frame = NSRect(x: picture.frame.midX - nw / 2 - 12, y: picture.frame.minY + 10, width: nw + 24, height: n.height + 12)
         notice.frame = NSRect(x: 12, y: 6, width: nw, height: n.height)
@@ -559,6 +601,7 @@ final class SecureSetupSheet: NSObject {
 
     private let pc: String
     private let again: Bool
+    private let words: () -> String?
     private let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 240), styleMask: [.titled], backing: .buffered, defer: false)
     private let title = NSTextField(wrappingLabelWithString: "")
     private let detail = NSTextField(wrappingLabelWithString: "")
@@ -570,9 +613,10 @@ final class SecureSetupSheet: NSObject {
     /// Counts the steps, so that a button of an earlier one isn't enabled late.
     private var step = 0
 
-    init(pc: String, again: Bool) {
+    init(pc: String, again: Bool, words: @escaping () -> String?) {
         self.pc = pc
         self.again = again
+        self.words = words
         super.init()
         title.alignment = .center
         detail.alignment = .center
@@ -621,7 +665,7 @@ final class SecureSetupSheet: NSObject {
         if case let .some(old) = shown, old == p { return }
         shown = .some(p)
         step += 1
-        let t = p.map { SecureScreensText.pairing($0, pc: pc) } ?? SecureScreensText.start(pc: pc, again: again)
+        let t = p.map { SecureScreensText.pairing($0, pc: pc, words: words()) } ?? SecureScreensText.start(pc: pc, again: again, words: words())
         title.stringValue = t.title
         detail.stringValue = t.detail
         detail.isHidden = t.detail.isEmpty

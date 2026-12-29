@@ -14,6 +14,8 @@ pub enum State {
     /// The services are off. Nobody can use anything then, but the list can have old entries, which only administrators can
     /// read.
     Off,
+    /// The services come from another version, and this Glide doesn't understand them. `older`: they are the older ones.
+    OtherVersion { older: bool },
     /// Who is allowed for this account, and whether a set-up window is open now.
     On { set_up: bool, viewers: Vec<Entry> },
 }
@@ -39,6 +41,8 @@ pub fn shown(state: &Result<State, String>, open: bool) -> Option<Secure> {
         Ok(State::Policy) => (&[][..], false, "Turned off", "Your organization has turned this off.", false),
         Ok(State::Off) => (&[][..], false, "Turned off", ABOUT, true),
         Ok(State::On { set_up, viewers }) => (&viewers[..], *set_up, if viewers.is_empty() { "No computer is allowed yet" } else { "Allow another computer" }, ABOUT, true),
+        // Set-up would open, but nothing could be used after it.
+        Ok(State::OtherVersion { older }) => (&[][..], false, "Turned off until Glide is updated", if *older { OLD_SERVICES } else { OLD_GLIDE }, false),
         // Set-up starts services that have stopped, and then it can be right again.
         Err(_) => (&[][..], false, "Not available right now", "Glide can\u{2019}t see at the moment who is allowed. Restart this PC if that doesn\u{2019}t change.", true),
     };
@@ -52,6 +56,9 @@ pub fn shown(state: &Result<State, String>, open: bool) -> Option<Secure> {
 }
 
 const ABOUT: &str = "It can then use this PC\u{2019}s lock screen or answer its administrator prompts. You allow it here at the PC, and Windows asks for an administrator.";
+
+const OLD_SERVICES: &str = "This Glide is newer than its Windows services, which only the installer can replace. Install the newest .msi from getglide.dev. Computers that are allowed stay allowed.";
+const OLD_GLIDE: &str = "Glide\u{2019}s Windows services are newer than this Glide. Close Glide and open it again. If that doesn\u{2019}t change anything, update it.";
 
 fn may(p: Permissions) -> &'static str {
     match (p.lock, p.prompts) {
@@ -94,6 +101,10 @@ mod tests {
         assert_eq!(shown(&Ok(State::On { set_up: false, viewers: vec![] }), false).unwrap().head, "No computer is allowed yet");
         let p = shown(&Err("no".into()), false).unwrap();
         assert!(p.head == "Not available right now" && p.can_set_up && p.allowed.is_empty());
+        // Restarting the PC doesn't help here, and it says which side is the old one.
+        let [old, new] = [true, false].map(|older| shown(&Ok(State::OtherVersion { older }), false).unwrap());
+        assert!(!old.can_set_up && !new.can_set_up && old.head == new.head && old.allowed.is_empty());
+        assert!(old.note.contains(".msi") && new.note.contains("open it again"));
         let on = |set_up| Ok(State::On { set_up, viewers: vec![Entry { name: "Studio Mac".into(), ..entry(3, KIM) }] });
         let p = shown(&on(false), false).unwrap();
         assert_eq!((p.allowed[0].name.as_str(), key(&p.allowed[0].key)), ("Studio Mac", Some(entry(3, KIM).viewer)));

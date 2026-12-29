@@ -184,7 +184,7 @@ public final class SecureScreens {
     private var tooOld = 0
     /// Two "too old" in a row: the connection is too slow for this screen.
     public var isTooSlow: Bool { tooOld >= 2 }
-    /// Some input didn't arrive: clear the field and type it again.
+    /// Some input didn't arrive: clear the field and try again.
     public private(set) var inputLost = false
     /// Something was typed for this screen, and no Enter has sent it off.
     private var unfinished = false

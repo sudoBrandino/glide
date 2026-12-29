@@ -27,6 +27,7 @@ pub mod pipe_c;
 pub mod pipe_h;
 pub mod picture;
 pub mod redraw;
+pub mod rights;
 pub mod service;
 pub mod settings;
 pub mod setup;

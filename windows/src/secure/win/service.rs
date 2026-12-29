@@ -3,19 +3,21 @@
 
 use super::io::{Access, Conn, Name, Stop, INSTANCES};
 use super::start::{lock, past_the_clock, Helper};
-use super::{files, log, record, scm, tick, wts, Result, BROKER_SID, PIPE_B, PIPE_C, SERVICE};
+use super::{files, log, record, scm, tick, wts, Result, BROKER_SID, PIPE_B, PIPE_C, SERVICE, SERVICE_SID};
 use crate::secure::again::Do;
 use crate::secure::helper::View;
 use crate::secure::pipe_b::{FromService, ToService, SIZE, VERSION};
 use crate::secure::hands::Left;
 use crate::secure::redraw::Slow;
+use crate::secure::rights;
 use crate::secure::pipe_c::{self, FromWindow, ToWindow};
 use crate::secure::pipe_h::{FromHelper, ToHelper};
-use crate::secure::service::{Kept, Restart, Service, LOOK_EVERY};
+use crate::secure::service::{patiently, Kept, Restart, Service, LOOK_EVERY};
 use crate::secure::wire::Input;
 use crate::secure::store::{decode_key, encode_key, List, KEY_FILE_LEN, MAX_LIST};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -25,6 +27,9 @@ use zeroize::{Zeroize, Zeroizing};
 const PATIENCE: Duration = Duration::from_secs(2);
 /// Messages that wait for the service. The broker waits when there are more.
 const WAITING: usize = 16;
+/// So often it tries to get the name of the set-up window's pipe, and how long it waits before each try. A service that has just
+/// stopped says so to Windows before its process is gone, and until then that has the name. The set-up window waits longer.
+const NAME_TRIES: (u32, Duration) = (100, Duration::from_millis(100));
 /// How soon it tries again to write the list: each time after twice as long, up to the second.
 const SAVE_AGAIN: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(10));
 /// At least so long between two looks, whatever the broker says.
@@ -35,10 +40,18 @@ const ASK_WHO: Duration = Duration::from_secs(5);
 const ASK_AGAIN: Duration = Duration::from_secs(1);
 /// When the service stops, the helper has so long to clear up and end.
 const LAST_WORDS: Duration = Duration::from_millis(1500);
+/// So long it tries to lock what a computer has unlocked, when it stops. `scm::report` tells Windows that it can take this
+/// long, and `scm::STOPS` has room for it.
+const LAST_LOCK: Duration = Duration::from_secs(4);
+/// The first try alone usually takes 0.2 s.
+const LOCK_AGAIN: Duration = Duration::from_secs(1);
 /// A helper that hasn't ended after so long is stuck in Windows. Then the event log says why no other one starts.
 const STUCK: Duration = Duration::from_secs(10);
 /// So many different reasons why the helper stopped go to the event log, each of them once.
 const REASONS: usize = 16;
+/// So often it looks for the broker before it turns a set-up window away, and how long it waits before each look. The window has
+/// often just started both, and a broker that came too early tries again after a second.
+const BROKER_TRIES: (u32, Duration) = (100, Duration::from_millis(50));
 /// The set-up window has this long to read the last message.
 const GRACE: Duration = Duration::from_secs(1);
 
@@ -87,8 +100,8 @@ enum Event {
     Gone,
     /// The list was written, or couldn't be.
     Written(bool),
-    /// A session that couldn't be locked was disconnected.
-    Disconnected,
+    /// This session couldn't be locked, and was disconnected.
+    Disconnected(u32),
     /// From the helper with this number. None: it is gone.
     Helper(u32, Option<FromHelper>),
     /// An administrator's set-up window connected: its session, and whose it is.
@@ -102,6 +115,8 @@ enum Event {
 struct Inbox {
     events: Mutex<VecDeque<Event>>,
     taken: Condvar,
+    /// The broker is connected, and `Connected` is on its way or was taken.
+    broker: AtomicBool,
 }
 
 impl Inbox {
@@ -153,6 +168,21 @@ fn prepare(folder: &Path) -> Result<List> {
 }
 
 pub fn run() -> Result<()> {
+    // Before anything that can take its time: a broker without its limits waits for this.
+    let again = scm::start_again();
+    let limited = scm::limit().map_err(|e| format!("Whether the rights of Glide's services are limited couldn't be checked: {e}"));
+    // For the next process that is set now. This one has what Windows gave it when it started.
+    let limited = limited.and_then(|()| {
+        let own = super::io::own_token().and_then(|t| rights::service().limits(SERVICE_SID, &t));
+        own.map_err(|e| format!("Windows had lost what limits its rights, for example after an update that failed: {e}. It starts again with them"))
+    });
+    // Also if there is nothing to say yet: older lines are in it.
+    super::log_is_closed();
+    if let Err(e) = again {
+        log(SERVICE, &format!("Windows won't start Glide's services again if they crash: {e}"));
+    }
+    // Nothing is open yet, and nothing is while this one, or the next broker, has more rights than it should.
+    limited?;
     let folder = files::folder()?;
     let list = prepare(&folder)?;
     let kept = wts::kept_notes().unwrap_or_else(|e| {
@@ -181,10 +211,16 @@ pub fn run() -> Result<()> {
         // Elevated administrators only: in the token of an administrator's ordinary programs, that group only forbids.
         let access = Access::new(&format!("O:SYG:SYD:P(D;;GA;;;NU)(A;;GA;;;SY)(A;;{:#x};;;BA)S:(ML;;NRNWNX;;;HI)", super::PIPE_CLIENT))?;
         // The name can't be taken while the service runs. If another program has it already, everything but set-up works.
-        match Name::take(PIPE_C, &access) {
-            Ok(name) => drop(std::thread::Builder::new().name("setup".into()).spawn(move || serve_windows(&name, &access, &inbox)).map_err(|e| format!("thread: {e}"))?),
-            Err(e) => log(SERVICE, &format!("No computer can be allowed until this service starts again: {e}")),
-        }
+        let mut first = Some(Name::take(PIPE_C, &access));
+        let run = move || {
+            // Each try is as strict as the first one: the pipe is this service's own from its first instance on, or there is none.
+            let once = || first.take().unwrap_or_else(|| Name::take(PIPE_C, &access));
+            match patiently(NAME_TRIES.0, || std::thread::sleep(NAME_TRIES.1), once) {
+                Ok(name) => serve_windows(&name, &access, &inbox),
+                Err(e) => log(SERVICE, &format!("No computer can be allowed until this service starts again: {e}")),
+            }
+        };
+        std::thread::Builder::new().name("setup".into()).spawn(run).map_err(|e| format!("thread: {e}"))?;
     }
     // Aside: a disk that hangs mustn't keep the service from looking at the screen.
     let (to_disk, lists) = sync_channel::<List>(1);
@@ -227,17 +263,47 @@ pub fn run() -> Result<()> {
                 let_go(helper.take(), Some(last));
                 ending = Some(Ending::new(helpers));
             }
-            let until = Instant::now() + LAST_WORDS;
-            while ending.is_some() && Instant::now() < until {
+            // What a computer has unlocked doesn't stay open: after a removal nobody would lock it any more. A password that was
+            // sent off just now can still unlock it.
+            let began = Instant::now();
+            let (mut tries, mut disconnected) = (BTreeMap::<u32, (u32, Instant)>::new(), BTreeSet::new());
+            let open = loop {
                 for e in inbox.take() {
                     match e {
                         Event::Helper(_, Some(FromHelper::Left(why))) => still_there(why),
-                        Event::Helper(m, Some(FromHelper::Clean { n, clean, seen })) if ending.as_ref().is_some_and(|e| e.n == m) => service.last_word(n, clean, seen),
+                        Event::Helper(m, Some(FromHelper::Clean { n, clean, seen, prompt_pid })) if ending.as_ref().is_some_and(|e| e.n == m) => service.last_word(n, clean, seen, prompt_pid),
                         Event::Helper(n, None) if ending.as_ref().is_some_and(|e| e.n == n) => ending = None,
+                        Event::Disconnected(session) => {
+                            if disconnected.insert(session) {
+                                log(SERVICE, "A session that a computer had unlocked through Glide couldn't be locked, so it was disconnected before this service stopped. Whoever wants it back has to sign in.");
+                            }
+                        }
                         _ => {}
                     }
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                let screen = wts::at_the_screen();
+                for session in service.to_lock(screen) {
+                    if let Some(seen) = wts::lock_state(session) {
+                        service.lock_state(session, seen, tick());
+                    }
+                }
+                let open = service.stopping(&disconnected, screen);
+                for session in &open {
+                    let (n, last) = tries.entry(*session).or_insert((0, Instant::now()));
+                    if *n == 0 || last.elapsed() >= LOCK_AGAIN {
+                        (*n, *last) = (*n + 1, Instant::now());
+                        let (session, inbox, what) = (*session, inbox.clone(), if *n == 1 { Do::Lock } else { Do::LockOrDisconnect });
+                        let _ = std::thread::Builder::new().name("lock".into()).spawn(move || lock_again(session, what, &inbox));
+                    }
+                }
+                let locks = !open.is_empty() || service.on_its_way(tick());
+                if (ending.is_none() || began.elapsed() >= LAST_WORDS) && (!locks || began.elapsed() >= LAST_LOCK) {
+                    break open;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            for session in open {
+                log(SERVICE, &format!("Session {session} couldn't be locked before this service stopped. When it starts again, it locks it."));
             }
             keep(&mut kept, &service);
             service.last_log().iter().for_each(|l| record(SERVICE, l));
@@ -278,7 +344,7 @@ pub fn run() -> Result<()> {
                 Event::Helper(_, Some(FromHelper::Left(why))) => still_there(why),
                 Event::Helper(_, Some(FromHelper::Slow(s))) => slow(s),
                 Event::Helper(n, m) if ending.as_ref().is_some_and(|e| e.n == n) => match m {
-                    Some(FromHelper::Clean { n, clean, seen }) => service.last_word(n, clean, seen),
+                    Some(FromHelper::Clean { n, clean, seen, prompt_pid }) => service.last_word(n, clean, seen, prompt_pid),
                     Some(_) => {}
                     None => ending = None,
                 },
@@ -299,7 +365,7 @@ pub fn run() -> Result<()> {
                     let same = before == now || matches!((before, now), (Some(View::Elsewhere { .. }), Some(View::Elsewhere { .. })));
                     soon |= !same;
                 }
-                Event::Disconnected => service.disconnected(tick()),
+                Event::Disconnected(_) => service.disconnected(tick()),
                 Event::WindowOpened(conn, session, by) => {
                     let name = wts::name(session).unwrap_or_default();
                     say.extend(service.window_opens(session, &by, &name, &wts::facts(session, None), wts::policy(), broker, tick()));
@@ -460,7 +526,7 @@ fn let_go(helper: Option<Helper>, last: Option<ToHelper>) {
 fn lock_again(session: u32, what: Do, inbox: &Inbox) {
     if what == Do::LockOrDisconnect && !wts::automatic_sign_in() {
         match wts::disconnect(session) {
-            Ok(()) => return inbox.push(Event::Disconnected),
+            Ok(()) => return inbox.push(Event::Disconnected(session)),
             Err(e) => log(SERVICE, &format!("Session {session} couldn't be disconnected: {e}")),
         }
     }
@@ -511,11 +577,16 @@ fn serve_windows(_name: &Name, access: &Access, inbox: &Inbox) {
             (Ok((by, session)), Some(FromWindow::Hello { version: pipe_c::VERSION })) => {
                 let hello = ToWindow::Hello { version: pipe_c::VERSION };
                 if conn.write(&hello.encode(), PATIENCE).is_ok() {
-                    inbox.push(Event::WindowOpened(conn.clone(), session, by));
-                    while let Some(m) = read(None) {
-                        inbox.push(Event::Window(m));
+                    // Without one it hears that all the same. Not for a window that has gone: the next one waits for this thread.
+                    let over = || inbox.broker.load(Ordering::SeqCst) || conn.is_gone();
+                    let _ = patiently(BROKER_TRIES.0, || std::thread::sleep(BROKER_TRIES.1), || over().then_some(()).ok_or(()));
+                    if !conn.is_gone() {
+                        inbox.push(Event::WindowOpened(conn.clone(), session, by));
+                        while let Some(m) = read(None) {
+                            inbox.push(Event::Window(m));
+                        }
+                        inbox.push(Event::WindowGone);
                     }
-                    inbox.push(Event::WindowGone);
                 }
             }
             // It learns ours.
@@ -545,6 +616,7 @@ fn serve(pipe: &Conn, inbox: &Inbox) {
                 if let Err(e) = messages(pipe, inbox) {
                     log(SERVICE, &format!("The connection to the broker ended: {e}"));
                 }
+                inbox.broker.store(false, Ordering::SeqCst);
                 inbox.push(Event::Gone);
                 // What was meant for this broker must not reach the next one.
                 while !inbox.is_empty() {
@@ -578,6 +650,7 @@ fn messages(pipe: &Conn, inbox: &Inbox) -> Result<()> {
         Err(e) => return Err(e.to_string()),
     }
     inbox.push(Event::Connected);
+    inbox.broker.store(true, Ordering::SeqCst);
     loop {
         match read(None) {
             Ok(Ok(ToService::Hello { .. })) => return Err("a second hello".into()),

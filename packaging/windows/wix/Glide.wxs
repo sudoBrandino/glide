@@ -53,7 +53,9 @@
     <SummaryInformation Description="Glide remote desktop for Windows" />
 
     <!-- Remove the old product inside the new install's transaction so a failed or cancelled
-         upgrade rolls back and restores the previous Glide instead of leaving nothing installed. -->
+         upgrade rolls back and restores the previous Glide (and its services, when present) instead
+         of leaving nothing installed. What Windows Installer doesn't bring back for the services,
+         the limits of their rights, the service sets itself (secure::rights). -->
     <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
                   DowngradeErrorMessage="A newer version of Glide is already installed." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
@@ -189,6 +191,12 @@
       <ComponentRef Id="SignIn" />
       <ComponentRef Id="HostAutostartMarker" />
     </Feature>
+    <?ifdef Secure?>
+    <!-- wix/SecureScreens.wxs. In no release yet. -->
+    <Feature Id="SecureScreens" Title="Lock screen and administrator prompts" Level="1" AllowAbsent="no" Display="hidden">
+      <ComponentGroupRef Id="SecureScreens" />
+    </Feature>
+    <?endif?>
   </Package>
 
   <Fragment>

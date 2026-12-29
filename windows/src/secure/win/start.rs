@@ -270,19 +270,20 @@ pub fn past_the_clock(session: Session, how: PastClock) -> Result<()> {
             unsafe { (sas.SendSAS)(false.into()) };
             Ok(())
         }
-        PastClock::AnyKey => as_user(session, "--key"),
+        PastClock::AnyKey => as_user(session, "--key", "default"),
+        PastClock::Saver => as_user(session, "--key", "Screen-saver"),
     }
 }
 
 /// Locks the session with the rights of whoever is signed in to it, as Windows+L does. Nothing of Glide runs as
 /// SYSTEM on their desktop. Whether it worked, the next look shows.
 pub fn lock(session: Session) -> Result<()> {
-    as_user(session, "--lock")
+    as_user(session, "--lock", "default")
 }
 
-/// Starts this program for a moment on the desktop of the user, with their ordinary rights.
-fn as_user(session: Session, what: &str) -> Result<()> {
-    let (process, _job) = run(Some(&user_token(session)?), what, r"winsta0\default", &[])?;
+/// Starts this program for a moment on one of the user's desktops, with their ordinary rights.
+fn as_user(session: Session, what: &str, desktop: &str) -> Result<()> {
+    let (process, _job) = run(Some(&user_token(session)?), what, &format!(r"winsta0\{desktop}"), &[])?;
     let mut code = 0;
     // SAFETY: a valid handle and out pointer. Afterwards the job ends it, if it is still there.
     let ended = unsafe { WaitForSingleObject(process.0, PRESS) == WAIT_OBJECT_0 && GetExitCodeProcess(process.0, &mut code).is_ok() };

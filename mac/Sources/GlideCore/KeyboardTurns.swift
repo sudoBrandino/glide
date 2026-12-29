@@ -33,6 +33,9 @@ public final class KeyboardTurns<Session: Hashable> {
 
     private var held: Bool { last.map { protected[$0] == true } ?? false }
 
+    /// A session shows a protected screen that the others wait for.
+    public var isAnyProtected: Bool { protected.values.contains(true) }
+
     /// The person may still be typing: `look` has to be called, about ten times a second.
     public var isPausing: Bool { pause != nil }
 
@@ -83,5 +86,36 @@ public final class KeyboardTurns<Session: Hashable> {
         running = true
         defer { running = false }
         while let i = waiting.firstIndex(where: { isFree(for: $0.session) }) { waiting.remove(at: i).work() }
+    }
+}
+
+/// Whether a protected screen is up in any session, for the clipboard of all of them (docs/PROTOCOL.md §10.5). Each looks at
+/// the clipboard only a few times a second, so one that comes and goes in between could be missed, and what was copied
+/// meanwhile would be sent. So all of them look when it comes and when it goes, both times while it counts as there.
+public final class ProtectedScreens: @unchecked Sendable {
+    private let lock = NSLock()
+    private var shown = false
+    private var changing = false
+
+    public init() {}
+
+    /// Any thread.
+    public var isAny: Bool { lock.withLock { shown } }
+
+    /// Main thread, whenever `now` can have changed. `look`: every session looks at the clipboard.
+    public func follow(_ now: () -> Bool, look: () -> Void) {
+        // To look can end a session, which calls this again. The loop below sees what came of it.
+        guard !changing else { return }
+        changing = true
+        defer { changing = false }
+        while now() != isAny {
+            if isAny {
+                look()
+                if !now() { lock.withLock { shown = false } }
+            } else {
+                lock.withLock { shown = true }
+                look()
+            }
+        }
     }
 }

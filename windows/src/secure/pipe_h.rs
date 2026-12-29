@@ -26,8 +26,9 @@ pub enum FromHelper {
     /// To the last `Clear` or `End`, which had this number: whether the field has nothing any more that a viewer typed
     /// before it. Again when it becomes true later.
     ///
-    /// `seen`: until then it has watched for somebody at the PC.
-    Clean { n: u32, clean: bool, seen: Tick },
+    /// `seen`: until then it has watched for somebody at the PC. `prompt_pid`: the prompt whose field that is. None: the lock
+    /// screen's, or none is there any more. That says nothing about a prompt that comes back.
+    Clean { n: u32, clean: bool, seen: Tick, prompt_pid: Option<u32> },
     /// The next viewer waits long for the field to be drawn again. For the event log.
     Slow(Slow),
 }
@@ -94,6 +95,7 @@ impl FromHelper {
                 match view {
                     View::Unknown => m.bytes(&[0]),
                     View::Other => m.bytes(&[4]),
+                    View::Saver => m.bytes(&[5]),
                     View::Elsewhere { for_ms } => m.bytes(&[1]).u32(for_ms),
                     View::Blocked(why) => m.bytes(&[2, why as u8]),
                     View::Open { program, pid, prompt } => m.bytes(&[3, program as u8]).u32(pid).u64(prompt),
@@ -104,7 +106,7 @@ impl FromHelper {
             FromHelper::Dropped => Put::new(4),
             FromHelper::KeyHeld(usage) => Put::new(5).u16(usage),
             FromHelper::Left(why) => Put::new(6).bytes(&[why as u8]),
-            FromHelper::Clean { n, clean, seen } => Put::new(7).u32(n).bytes(&[clean as u8]).u64(seen),
+            FromHelper::Clean { n, clean, seen, prompt_pid } => Put::new(7).u32(n).bytes(&[clean as u8]).u64(seen).bytes(&[prompt_pid.is_some() as u8]).u32(prompt_pid.unwrap_or_default()),
             FromHelper::Slow(Slow::Waiting(s)) => Put::new(8).u32(s),
             FromHelper::Slow(Slow::Took(s)) => Put::new(9).u32(s),
         }
@@ -119,6 +121,7 @@ impl FromHelper {
                 let view = match t.u8() {
                     0 => View::Unknown,
                     4 => View::Other,
+                    5 => View::Saver,
                     1 => View::Elsewhere { for_ms: t.u32() },
                     2 => View::Blocked(match t.u8() {
                         3 => Why::OtherWindow,
@@ -164,6 +167,11 @@ impl FromHelper {
                     _ => return Err(Malformed("answer")),
                 },
                 seen: t.u64(),
+                prompt_pid: match (t.flag()?, t.u32()) {
+                    (true, pid) => Some(pid),
+                    (false, 0) => None,
+                    _ => return Err(Malformed("process")),
+                },
             },
             _ => return Err(Malformed("unknown type")),
         };
@@ -234,13 +242,14 @@ mod tests {
         let views = [
             View::Unknown,
             View::Other,
+            View::Saver,
             View::Elsewhere { for_ms: 1234 },
             View::Blocked(Why::OtherWindow),
             View::Blocked(Why::AccessibilityMenu),
             View::Open { program: Program::Lock, pid: 99, prompt: u64::MAX },
             View::Open { program: Program::Prompt, pid: 99, prompt: 1 },
         ];
-        for m in views.map(|view| FromHelper::Saw { at: 7, view }).into_iter().chain([FromHelper::Picture { prompt: 5, width: 1366, height: 768 }, FromHelper::Stopped(Text::new("no room")), FromHelper::Dropped, FromHelper::KeyHeld(0x28), FromHelper::Left(Left::SomebodyIsThere), FromHelper::Left(Left::DidntWork), FromHelper::Clean { n: 7, clean: true, seen: 9 }, FromHelper::Clean { n: u32::MAX, clean: false, seen: Tick::MAX }, FromHelper::Slow(Slow::Waiting(10)), FromHelper::Slow(Slow::Took(u32::MAX))]) {
+        for m in views.map(|view| FromHelper::Saw { at: 7, view }).into_iter().chain([FromHelper::Picture { prompt: 5, width: 1366, height: 768 }, FromHelper::Stopped(Text::new("no room")), FromHelper::Dropped, FromHelper::KeyHeld(0x28), FromHelper::Left(Left::SomebodyIsThere), FromHelper::Left(Left::DidntWork), FromHelper::Clean { n: 7, clean: true, seen: 9, prompt_pid: Some(6) }, FromHelper::Clean { n: 8, clean: true, seen: 9, prompt_pid: None }, FromHelper::Clean { n: u32::MAX, clean: false, seen: Tick::MAX, prompt_pid: Some(u32::MAX) }, FromHelper::Slow(Slow::Waiting(10)), FromHelper::Slow(Slow::Took(u32::MAX))]) {
             assert_eq!(FromHelper::decode(&m.encode()), Ok(m));
         }
         assert_eq!(Text::new("no room").to_string(), "no room");
@@ -253,6 +262,12 @@ mod tests {
             FromHelper::Saw { at: 7, view: View::Open { program: Program::AccessibilityMenu, pid: 1, prompt: 1 } }.encode(),
             FromHelper::Saw { at: 7, view: View::Blocked(Why::Policy) }.encode(),
             FromHelper::Picture { prompt: 5, width: 1365, height: 768 }.encode(),
+            // A process, and the word that there is none.
+            {
+                let mut m = FromHelper::Clean { n: 7, clean: true, seen: 9, prompt_pid: Some(6) }.encode();
+                m[14] = 0;
+                m
+            },
             FromHelper::Picture { prompt: 5, width: 3842, height: 768 }.encode(),
             [0; SIZE],
             [2; SIZE],

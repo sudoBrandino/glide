@@ -78,7 +78,7 @@ public struct SecureScreensText: Equatable, Sendable {
         case .policy: return "The settings of your organization don't allow this. Someone at the PC has to answer it."
         case .otherWindow: return "Another program has a window on that screen, so Glide doesn't send it. Someone at the PC has to answer it."
         case .accessibilityMenu: return "The accessibility menu is open there. Someone has to close it at the PC."
-        case .clock: return "Press any key to go on. If the PC then asks for a password, type it only while Glide shows the lock frame around the picture."
+        case .clock: return "Press any key to go on. If the PC then asks for a password, type it only while Glide shows the lock frame with your two words above the picture."
         case .clockNeedsPC: return "It wants Ctrl+Alt+Del first, and its settings don't let Glide send that. Someone has to press it at the PC. The Windows policy for it is “Disable or enable software Secure Attention Sequence”."
         }
     }
@@ -87,7 +87,7 @@ public struct SecureScreensText: Equatable, Sendable {
         switch m {
         case .reconnecting: return "Glide is connecting again. Until then this Mac sends nothing that you type."
         case .notOffered: return "Glide on \(pc) doesn't offer it any more. If someone turned it off on purpose, \(howToForget)."
-        case .versions: return "Glide on this Mac and on \(pc) don't fit together. Update both."
+        case .versions: return versions(pc)
         case .otherKey: return "The protected part of Glide on \(pc) isn't the one that you set up. This happens after Glide was installed again there. If you don't know of that, be careful. To set it up again, \(howToForget)."
         case .unknownHere: return "\(pc) doesn't know this Mac any more. Set it up again."
         case .refused: return "\(pc) refused it."
@@ -95,9 +95,9 @@ public struct SecureScreensText: Equatable, Sendable {
     }
 
     /// Before the set-up starts. `again`: this Mac was set up with that PC already.
-    public static func start(pc: String, again: Bool) -> SecureScreensText {
+    public static func start(pc: String, again: Bool, words: String? = nil) -> SecureScreensText {
         SecureScreensText(title: again ? "Set up \(pc) again?" : "Use \(pc)'s administrator prompts and lock screen here?",
-                          detail: (again ? "This Mac is already set up for them. " : "Then you can answer administrator prompts and unlock \(pc) from this Mac. ")
+                          detail: (again ? "This Mac is already set up for them\(words.map { ", and your two words are “\($0)”" } ?? ""). " : "Then you can answer administrator prompts and unlock \(pc) from this Mac. ")
                               + "For the set-up someone has to be at \(pc) and know an administrator's password. There, open Glide, This Computer, then the button for administrator prompts. When its window is open, choose Start here.")
     }
 
@@ -117,7 +117,7 @@ public struct SecureScreensText: Equatable, Sendable {
     }
 
     /// The set-up on the Mac.
-    public static func pairing(_ p: SecureScreens.Pairing, pc: String) -> SecureScreensText {
+    public static func pairing(_ p: SecureScreens.Pairing, pc: String, words: String? = nil) -> SecureScreensText {
         switch p {
         case .connecting: return SecureScreensText(title: "Connecting to \(pc)…", detail: "")
         case let .typing(c): return SecureScreensText(title: GlideHandshake.sasText(c), detail: "Type this code in Glide's window on \(pc).")
@@ -125,7 +125,8 @@ public struct SecureScreensText: Equatable, Sendable {
             return SecureScreensText(title: GlideHandshake.sasText(c), detail: "Now press Ctrl+Alt+Del on \(pc)'s own keyboard. The code has to appear there by itself, next to “Glide”, right after you press them. Is it the same one? If it's another one or none, if Windows' menu stays without a code, if a clock comes first, or if you have to press Esc before it appears, choose Doesn't Match.")
         case .saving: return SecureScreensText(title: "Finishing…", detail: "")
         case .done:
-            return SecureScreensText(title: "This Mac can now use \(pc)'s prompts and lock screen", detail: "Type a password for them only while Glide shows the lock frame around the picture.")
+            return SecureScreensText(title: "This Mac can now use \(pc)'s prompts and lock screen", detail: words.map { "Your two words: “\($0)”. Glide shows them in the lock frame above the picture. A program on \(pc) can copy the frame, but it doesn't know the words. Type a password for them only while you see both." }
+                                         ?? "Type a password for them only while Glide shows the lock frame around the picture.")
         case let .failed(end): return SecureScreensText(title: "The set-up didn't work", detail: failed(end, pc))
         case let .refused(left):
             let min = max(1, Int((left / 60).rounded(.up)))
@@ -133,11 +134,16 @@ public struct SecureScreensText: Equatable, Sendable {
         }
     }
 
+    /// Only the installer replaces the protected part. An update from within Glide doesn't.
+    private static func versions(_ pc: String) -> String {
+        "Glide on this Mac and on \(pc) don't fit together. Update this Mac, and install the newest .msi from getglide.dev on \(pc)."
+    }
+
     static func failed(_ end: SecureLink.End, _ pc: String) -> String {
         switch end {
         case .dropped: return "The connection was lost or it took too long. Start again."
         case .broken: return "\(pc) sent something that doesn't belong there. Start again."
-        case .versions: return "Glide on this Mac and on \(pc) don't fit together. Update both."
+        case .versions: return versions(pc)
         case .otherKey: return "The protected part of Glide on \(pc) isn't the one that you set up before. If you know why, \(howToForget). Then set it up again."
         case .windowClosed, .refused(2): return "On \(pc), open Glide's window for this first: This Computer, then the button for administrator prompts."
         case .refused(3): return "The code was wrong, or it was turned down at \(pc). Start again."
@@ -154,9 +160,9 @@ public struct SecureScreensText: Equatable, Sendable {
         if s.isTooSlow { return "The connection is too slow for this screen. Answer it at \(pc)." }
         if let left = s.waitLeft {
             let time = left > 90 ? "\((left + 59) / 60) minutes" : left == 1 ? "1 second" : "\(left) seconds"
-            return "Too many tries. You can type here again in \(time), and at \(pc) right away."
+            return "Too many tries. You can use this screen again in \(time), and at \(pc) right away."
         }
-        if s.inputLost { return "Something you typed didn't arrive. Clear the field and type it again." }
+        if s.inputLost { return "Something you sent didn't arrive. If you were typing, clear the field and try again." }
         if s.gate.heldBack { return "Wait a second, then type." }
         if s.couldNotLock { return "\(pc) couldn't be locked again." }
         return nil

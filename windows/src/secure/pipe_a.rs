@@ -12,8 +12,12 @@ use super::store::{Entry, MAX_VIEWERS};
 use super::wire::Malformed;
 use std::time::{Duration, Instant};
 
-/// Both sides must have the same. Agent and broker come from the same installer, except between an
-/// update and the next start.
+/// Of what is said here, not of Glide: it only changes when a message does, so most updates leave it alone. Both sides
+/// must have the same. They can differ: an update from within Glide replaces the ordinary Glide in the user's folder and
+/// never the broker, and after a new installer the old Glide runs until it is closed.
+///
+/// In every version: a message begins with its type and length, the first one of a program then with its version, and
+/// the answer to another version is `OtherVersion`.
 pub const VERSION: u16 = 1;
 const HEAD: usize = 5;
 const NAME: usize = 128;
@@ -31,6 +35,7 @@ const CLOSED: u8 = 0x83;
 const LIST: u8 = 0x90;
 const REMOVED: u8 = 0x91;
 const REFUSED: u8 = 0x92;
+const VERSIONS: u8 = 0x93;
 
 /// The first message says what the connection is for, and which version asks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,8 +60,10 @@ pub enum Answer {
     List { window: bool, viewers: Vec<Entry> },
     /// The service took it off the list, or it wasn't on it.
     Removed(bool),
-    /// Another version, or the broker can't answer now.
+    /// The broker can't answer now.
     Refused,
+    /// The program has another version than the broker, whose version this is.
+    OtherVersion(u16),
 }
 
 fn frame(kind: u8, body: &[u8]) -> Vec<u8> {
@@ -106,7 +113,7 @@ impl Ask {
     }
 }
 
-/// The only error that gets an answer (`Refused`).
+/// The only error that gets an answer (`OtherVersion`).
 pub const OTHER_VERSION: Malformed = Malformed("another version");
 
 impl Answer {
@@ -117,6 +124,7 @@ impl Answer {
             Answer::Closed(end) => frame(CLOSED, &[*end as u8]),
             Answer::Removed(yes) => frame(REMOVED, &[*yes as u8]),
             Answer::Refused => frame(REFUSED, &[]),
+            Answer::OtherVersion(v) => frame(VERSIONS, &v.to_le_bytes()),
             Answer::List { window, viewers } => {
                 let mut b = vec![*window as u8];
                 b.extend((viewers.len() as u16).to_le_bytes());
@@ -139,6 +147,7 @@ impl Answer {
             0x82 => Some(MAX_DATA),
             LIST => Some(MAX_ANSWER),
             CLOSED | REMOVED => Some(1),
+            VERSIONS => Some(2),
             REFUSED | CARRYING => Some(0),
             _ => None,
         }
@@ -160,6 +169,7 @@ impl Answer {
             })),
             (REMOVED, [b]) => Ok(Answer::Removed(flag(*b)?)),
             (REFUSED, []) => Ok(Answer::Refused),
+            (VERSIONS, [a, b]) => Ok(Answer::OtherVersion(u16::from_le_bytes([*a, *b]))),
             (CARRYING, []) => Ok(Answer::Carrying),
             (LIST, [w, a, b, rest @ ..]) => {
                 let n = u16::from_le_bytes([*a, *b]) as usize;
@@ -315,6 +325,7 @@ mod tests {
             (Answer::Closed(End::Busy), None),
             (Answer::Removed(true), None),
             (Answer::Refused, None),
+            (Answer::OtherVersion(0x0102), None),
             (Answer::Carrying, None),
             (Answer::List { window: true, viewers: vec![entry(1, KIM), entry(2, KIM)] }, None),
             (Answer::List { window: false, viewers: vec![long] }, Some(Answer::List { window: false, viewers: vec![cut] })),
@@ -324,6 +335,16 @@ mod tests {
             r.push(&say.encode());
             assert_eq!(r.answer(KIM).unwrap(), Some(hear.unwrap_or(say)));
         }
+    }
+
+    /// A Glide and a broker of any two versions have to understand this much.
+    #[test]
+    fn what_every_version_has() {
+        assert_eq!(Ask::Status.encode(), [&[0x10, 2, 0, 0, 0][..], &VERSION.to_le_bytes()].concat());
+        assert_eq!(Ask::Carry.encode(), [&[0x01, 2, 0, 0, 0][..], &VERSION.to_le_bytes()].concat());
+        assert_eq!(Answer::OtherVersion(0x0102).encode(), [0x93, 2, 0, 0, 0, 2, 1]);
+        // A later one can say more behind it.
+        assert_eq!(read(&frame(REMOVE, &[&(VERSION + 1).to_le_bytes()[..], &[7; 32]].concat())), Err(OTHER_VERSION));
     }
 
     #[test]
