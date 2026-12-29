@@ -209,7 +209,7 @@ fn read_limits(r: &INetFwRule, rule: &mut Rule) {
                 if set(r.RemoteUserAuthorizedList()) || set(r.RemoteMachineAuthorizedList()) {
                     special.push("certain users or computers");
                 }
-                if r.SecureFlags().map_or(true, |f| f != 0) {
+                if r.SecureFlags() != Ok(0) {
                     special.push("secure connections");
                 }
             }
