@@ -482,6 +482,8 @@ a Mac.
   files until you copy something again.
 - While the Mac is locked, the PC can't start to paste its files. A paste that runs when the Mac locks goes on
   until all its files are there.
+- If the connection is lost, a paste waits for up to a minute and goes on where it was, unless the Mac is locked by
+  then. If Glide isn't connected again in time, the program that pastes says that it couldn't copy the file.
 - It needs clipboard sync and file exchange on both computers. In a session managed by Glide Cloud, it needs
   control, and both the clipboard and files allowed toward the PC.
 - The PC's limits (`maxTotalBytes`, `maxFiles`) and the Mac's own hold for one copy. A pasted file is marked as
@@ -520,8 +522,8 @@ It works the same for a Linux computer, and the other way round when that comput
 or later and macOS 15 or later on the Mac. With macOS 14, or without that permission, the files go to its download folder:
 press ⌃⌥⇧V in the session, or on a PC that controls the Mac choose **Files → Send files to the Mac…** (on Linux: **Send
 files copied here to the Mac**).
-A paste on a Mac goes on after a lost connection only with 1.0 or later on both. A paste on a Windows or Linux computer
-ends with an error then; paste again once Glide is connected.
+A paste goes on after a lost connection only with 1.0 or later on both. With 1.0.0 that is only a paste on a Mac, of files
+copied on a Windows or Linux computer. For every other one both computers need a newer version; else it ends with an error.
 
 ### Relative mouse
 

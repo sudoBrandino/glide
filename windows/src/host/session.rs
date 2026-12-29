@@ -4320,14 +4320,14 @@ pub(crate) mod tests {
     fn files_copied_on_the_viewer_are_pasted_here() {
         use crate::copied::Copied;
         use crate::paste::{End, PasteError, ThreadWaiter};
-        use crate::protocol::{FileMsg, CAP_FILES, CAP_VIEWER_FILE_CLIP, FILE_CAPS_PASTE, FILE_CAPS_RECEIVE, FILE_CAPS_RESUME, FILE_CAPS_SEND, FILE_HOST_FETCH_ID_BIT};
+        use crate::protocol::{FileMsg, CAP_FILES, CAP_VIEWER_FILE_CLIP, FILE_CAPS_PASTE, FILE_CAPS_PASTE_RESUME, FILE_CAPS_RECEIVE, FILE_CAPS_RESUME, FILE_CAPS_SEND, FILE_HOST_FETCH_ID_BIT};
         let queue = Arc::new(AuditQueue::default());
         let all = crate::cloud::Permissions { control: true, clipboard: crate::cloud::Direction::Both, files: crate::cloud::Direction::Both, ..Default::default() };
         let mut f = Files::with("paste-here", CAP_CLIPBOARD | CAP_FILES | CAP_VIEWER_FILE_CLIP, Some(all), Some(queue.clone()), true);
         let copied = Copied::start(End::Host, crate::files::Limits::default(), f.send.clone(), || false, |_| {}).unwrap();
         let _ = f.copied.set(copied.clone());
         f.begin();
-        assert_eq!(f.flags, Some(FILE_CAPS_RECEIVE | FILE_CAPS_SEND | FILE_CAPS_PASTE | FILE_CAPS_RESUME));
+        assert_eq!(f.flags, Some(FILE_CAPS_RECEIVE | FILE_CAPS_SEND | FILE_CAPS_PASTE | FILE_CAPS_RESUME | FILE_CAPS_PASTE_RESUME));
         let paste = f.desk.desk().promised.clone().unwrap();
 
         // Copying moves nothing, and nobody asks for the names.

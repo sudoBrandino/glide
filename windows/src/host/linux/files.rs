@@ -10,7 +10,7 @@ use crate::paste::Paste;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 pub struct Desk;
 
@@ -66,6 +66,9 @@ impl FileDesk for Desk {
 /// On GNOME: promises files through Mutter's clipboard session while screen sharing is allowed.
 pub struct Gnome(pub Arc<gnome::Link>);
 
+/// The running session's. A promise outlives its session (`FileDesk::take_over`), and must not hold on to its link.
+static LINK: Mutex<Weak<gnome::Link>> = Mutex::new(Weak::new());
+
 impl FileDesk for Gnome {
     fn download_dir(&self, configured: Option<&str>) -> PathBuf {
         Desk.download_dir(configured)
@@ -80,14 +83,19 @@ impl FileDesk for Gnome {
     }
 
     fn promise(&self, paste: Paste) -> Option<Result<Box<dyn Promise>, String>> {
-        let link = self.0.clone();
-        let open = move || {
+        self.take_over();
+        let open = || {
             clipboard::open().or_else(|_| {
+                let link = LINK.lock().unwrap().upgrade().ok_or("the session is over")?;
                 link.guarded()?;
                 Ok(Box::new(gnome_clipboard::Shell::new()?) as _)
             })
         };
         Some(Placer::start_on(paste, Box::new(open), true).map(|p| Box::new(p) as Box<dyn Promise>))
+    }
+
+    fn take_over(&self) {
+        *LINK.lock().unwrap() = Arc::downgrade(&self.0);
     }
 
     fn locked(&self) -> bool {

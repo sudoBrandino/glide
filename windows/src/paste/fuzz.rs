@@ -1,5 +1,5 @@
 //! Fuzz target for pasting the other computer's files (PROTOCOL.md §6.8): its announcements, its list
-//! and its data in any order, while a program here reads.
+//! and its data in any order, while a program here reads. The connection may be lost, and what waits goes on or not (§6.9).
 use super::*;
 use crate::fuzz_feed::Feed;
 use std::cell::RefCell;
@@ -17,6 +17,17 @@ struct Peer<'a> {
     files: Vec<FileEntry>,
     /// The fetch it serves, its file and the place in it.
     at: Option<(u32, u32, u64)>,
+    /// The list that the viewer asked about last.
+    resume: u32,
+}
+
+/// A connection. What is sent on it arrives there.
+fn connect(p: &Paste, caps: u32) -> mpsc::Receiver<FileMsg> {
+    let (tx, asked) = mpsc::channel();
+    p.sh.st.lock().unwrap().outbox = Some(tx);
+    p.identify(Who { key: [1; 32], user: None });
+    p.set_caps(caps);
+    asked
 }
 
 impl Peer<'_> {
@@ -31,8 +42,10 @@ impl Peer<'_> {
 
     fn say(&mut self) {
         while let Ok(m) = self.asked.try_recv() {
-            if let FileMsg::ClipFetch { id, first, .. } = m {
-                self.at = Some((id, first, 0));
+            match m {
+                FileMsg::ClipFetch { id, first, offset, .. } => self.at = Some((id, first, offset)),
+                FileMsg::Resume { id, .. } => self.resume = id,
+                _ => {}
             }
         }
         if !self.f.more() {
@@ -49,6 +62,13 @@ impl Peer<'_> {
             3 => FileMsg::Cancel { id, reason: self.f.u8(), detail: "x".into() },
             4 => FileMsg::Chunk { id, index: self.f.number() as u32, offset: self.f.number(), data: self.f.piece().to_vec() },
             5 => FileMsg::End { id, index: self.f.number() as u32, sha256: [0; 32] },
+            6 => {
+                self.p.lost();
+                self.asked = connect(&self.p, if self.f.u8() < 200 { u32::MAX } else { FILE_CAPS_CLIP });
+                return;
+            }
+            7 => FileMsg::ResumeAt { id: self.resume, status: [status::OK, status::OK, status::LATER, status::NOTHING][usize::from(self.f.u8() % 4)], detail: String::new(), index: 0, offset: 0 },
+            8 => FileMsg::Resume { id: self.f.number() as u32, offer: [0; 32], index: 0, offset: 0 },
             _ => {
                 // What an honest one sends next.
                 let size = self.files.get(index as usize).map_or(0, |f| f.size).min(1 << 16);
@@ -84,11 +104,9 @@ pub(crate) fn paste(data: &[u8]) {
     let mut f = Feed(data);
     let limits = Limits { max_files: if f.u8() < 200 { 100 } else { 3 }, ..Limits::default() };
     let p = Paste::new(End::Viewer, limits, true, |_| {});
-    let (tx, asked) = mpsc::channel();
-    p.sh.st.lock().unwrap().outbox = Some(tx);
-    p.set_caps(u32::MAX);
+    let asked = connect(&p, u32::MAX);
     p.on_message(FileMsg::Clip { clip: 1, items: 1 });
-    let peer = Turn(RefCell::new(Peer { f, p: p.clone(), asked, files: Vec::new(), at: None }), false);
+    let peer = Turn(RefCell::new(Peer { f, p: p.clone(), asked, files: Vec::new(), at: None, resume: 0 }), false);
     let mut readers: Vec<Reader> = Vec::new();
     while peer.0.borrow().f.more() {
         let Some((gen, clip)) = p.current() else {

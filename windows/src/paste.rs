@@ -15,14 +15,18 @@
 //! The last piece of every file is held back until its SHA-256 matches. A broken connection, a
 //! cancel or a changed file therefore ends in a read error, never in a file that looks complete.
 //!
+//! If the connection is lost, the lists that programs have are kept for a while (§6.9). Their reads wait, and go
+//! on with the next byte once the other computer has said that it still has the list.
+//!
 //! No call here waits for the network while it holds the lock or writes to the connection itself:
 //! messages go through a small sender thread (`outbox`).
 
+use crate::files::kept::Who;
 use crate::files::{self, count_files, human_bytes, status, Fail, Limits, Progress, SendFn, RECEIVE_QUEUE_MAX};
-use crate::protocol::{FileEntry, FileMsg, FILE_CAPS_CLIP, FILE_CAPS_PASTE, FILE_CHUNK_MAX, FILE_FETCH_ID_BITS, FILE_HOST_FETCH_ID_BIT, FILE_HOST_ID_BIT};
+use crate::protocol::{FileEntry, FileMsg, FILE_CAPS_CLIP, FILE_CAPS_PASTE, FILE_CAPS_PASTE_RESUME, FILE_CHUNK_MAX, FILE_FETCH_ID_BITS, FILE_HOST_FETCH_ID_BIT, FILE_HOST_ID_BIT};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{mpsc, Arc, Mutex, Weak};
+use std::sync::{mpsc, Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 /// Received data that may wait for the pasting program: it keeps a fast link busy between two
@@ -53,6 +57,15 @@ pub const MARK: &[u8] = b"[ZoneTransfer]\r\nZoneId=3\r\n";
 const PATH_UNITS_MAX: usize = NAME_UNITS_MAX - MARK_STREAM.len();
 /// Clips whose listing is remembered (a paste of an older one may still be starting).
 const CLIPS_KEPT: usize = 4;
+/// The numbers of clips that can go on after a lost connection. The upper bits say whose they are.
+const CLIP_MASK: u32 = 0x3FFF_FFFF;
+/// Most files in all lists that wait for the connection.
+const FILES_KEPT: usize = 50_000;
+/// A list is kept this long without a connection, and a read waits this long for one.
+const KEPT_FOR: Duration = Duration::from_secs(120);
+const AWAY_TIMEOUT: Duration = Duration::from_secs(60);
+/// How much of a file the other computer surely reads in a second (a slow disk), to find where to go on.
+const REREAD_RATE: u64 = 20_000_000;
 
 /// The end of the session that pastes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -466,6 +479,8 @@ struct Fetch {
     id: u32,
     listing: Arc<Listing>,
     first: u32,
+    /// Where in the first file it starts.
+    offset: u64,
     /// Where the next message from the Mac must continue.
     rx_index: u32,
     rx_offset: u64,
@@ -482,6 +497,8 @@ struct Fetch {
     /// Last time data arrived or was read, or a reader left.
     active: Instant,
     last_rx: Instant,
+    /// How long the next data may take. The other computer reads everything before `offset` again.
+    patience: Duration,
     used: u32,
     used_bytes: u64,
     names: Vec<String>,
@@ -495,6 +512,51 @@ impl Fetch {
     }
 }
 
+/// What is known of a list that somebody here may still have, also of a clip that is no longer in `clips`.
+struct ListEntry {
+    list: Weak<Listing>,
+    clip: u32,
+    /// The connection it is good for.
+    gen: u64,
+    /// What names it after a lost connection: the SHA-256 of its message. None: it doesn't go on.
+    offer: Option<[u8; 32]>,
+    /// Why nothing more can be fetched for it, though it was kept or the connection is still there.
+    over: Option<PasteError>,
+}
+
+/// A list whose connection was lost.
+struct KeptListing {
+    listing: Arc<Listing>,
+    offer: [u8; 32],
+    until: Instant,
+    /// The other computer was asked on this connection.
+    asked: bool,
+    /// It couldn't say yet: when to ask again.
+    ask_at: Option<Instant>,
+}
+
+/// Where a list that a program has stands.
+enum Standing {
+    Good,
+    /// For the connection, or for the other computer's word that it still has the list.
+    Waits,
+    Over(PasteError),
+}
+
+/// Fields, so that tests needn't wait.
+struct Bounds {
+    quiet_after: Duration,
+    kept_for: Duration,
+    away_timeout: Duration,
+    files_kept: usize,
+}
+
+impl Default for Bounds {
+    fn default() -> Self {
+        Bounds { quiet_after: QUIET_AFTER, kept_for: KEPT_FOR, away_timeout: AWAY_TIMEOUT, files_kept: FILES_KEPT }
+    }
+}
+
 #[derive(Default)]
 struct State {
     end: End,
@@ -503,12 +565,22 @@ struct State {
     outbox: Option<mpsc::Sender<FileMsg>>,
     /// The managed session this connection is.
     session: Option<String>,
+    /// The other side of this connection, once it is known.
+    who: Option<Who>,
     /// The Mac's FileCaps had bit 2.
     negotiated: bool,
+    /// They also had bit 6: pastes go on after a lost connection (§6.9).
+    goes_on: bool,
     /// Clipboard sync is off: announcements count for nothing.
     off: bool,
     current: Option<u32>,
     clips: VecDeque<(u32, ListingState)>,
+    lists: Vec<ListEntry>,
+    /// The oldest first. All of them are `kept_who`'s.
+    kept: Vec<KeptListing>,
+    kept_who: Option<Who>,
+    /// The thread of `Paste::watch` runs.
+    watching: bool,
     /// Cancelled in Glide: the rest of that paste fails too, until the clip is pasted again.
     cancelled: HashSet<u32>,
     fetches: Vec<Fetch>,
@@ -517,20 +589,11 @@ struct State {
     last_waker: u64,
     last_failure: Option<(u32, Instant)>,
     quiet_told: HashSet<u32>,
-    #[cfg(test)]
-    quiet_after: Option<Duration>,
+    bounds: Bounds,
     events: Vec<Event>,
 }
 
 impl State {
-    fn quiet_after(&self) -> Duration {
-        #[cfg(test)]
-        if let Some(d) = self.quiet_after {
-            return d;
-        }
-        QUIET_AFTER
-    }
-
     fn quiet(&mut self, clip: u32) {
         if self.quiet_told.insert(clip) {
             self.end.log(format_args!("clip {clip}: still waiting for {}", self.end.source()));
@@ -553,16 +616,156 @@ impl State {
         self.clips.iter_mut().find(|c| c.0 == clip).map(|c| &mut c.1)
     }
 
-    /// Its clip was announced again since.
-    fn is_replaced(&self, l: &Arc<Listing>) -> bool {
-        l.gen == self.gen && self.clips.iter().any(|(c, s)| *c == l.clip && !matches!(s, ListingState::Ready(now) if Arc::ptr_eq(now, l)))
+    fn entry(&self, l: &Arc<Listing>) -> Option<&ListEntry> {
+        self.lists.iter().find(|e| std::ptr::eq(e.list.as_ptr(), Arc::as_ptr(l)))
     }
 
-    /// Ends the fetches of lists that were replaced, once nobody reads from them.
+    fn entry_mut(&mut self, l: &Arc<Listing>) -> Option<&mut ListEntry> {
+        self.lists.iter_mut().find(|e| std::ptr::eq(e.list.as_ptr(), Arc::as_ptr(l)))
+    }
+
+    fn standing(&self, l: &Arc<Listing>) -> Standing {
+        let Some(e) = self.entry(l) else { return Standing::Over(PasteError::Lost) };
+        match &e.over {
+            Some(why) => Standing::Over(why.clone()),
+            None if e.gen == self.gen && self.outbox.is_some() => Standing::Good,
+            None if self.kept.iter().any(|k| Arc::ptr_eq(&k.listing, l)) => Standing::Waits,
+            None => Standing::Over(PasteError::Lost),
+        }
+    }
+
+    /// `clip` is the number of another copy now. A fetch names only the number, so nothing more may be
+    /// fetched for a list that had it before: that would be files of the new one.
+    fn replace(&mut self, clip: u32) {
+        let gen = self.gen;
+        for e in self.lists.iter_mut().filter(|e| e.clip == clip && e.gen == gen && e.over.is_none()) {
+            e.over = Some(PasteError::Failed(status::SOURCE_CHANGED, String::new()));
+        }
+    }
+
+    /// Ends the fetches of lists that are over, once nobody reads from them.
     fn end_replaced(&mut self) {
-        while let Some(i) = self.fetches.iter().position(|f| !f.attached && self.is_replaced(&f.listing)) {
+        while let Some(i) = self.fetches.iter().position(|f| !f.attached && self.entry(&f.listing).is_some_and(|e| e.over.is_some())) {
             self.close_done(i);
         }
+    }
+
+    /// The connection is over. `lost`: the lists that programs have wait for the next one (§6.9).
+    fn leave(&mut self, lost: bool) {
+        if lost {
+            self.keep();
+        } else {
+            self.forget(PasteError::Lost);
+        }
+        self.gen += 1;
+        self.outbox = None;
+        self.session = None;
+        self.who = None;
+        self.negotiated = false;
+        self.goes_on = false;
+        self.clips.clear();
+        self.cancelled.clear();
+        self.quiet_told.clear();
+        for i in (0..self.fetches.len()).rev() {
+            // Now, while the session is there whose audit it belongs to. So nothing of it may be complete later
+            // either: what no program has read yet is fetched again.
+            self.tell_used(i);
+            self.fetches[i].queue.clear();
+            self.fail(i, PasteError::Lost, None);
+        }
+        self.wake();
+        if self.current.take().is_some() {
+            self.events.push(Event::Changed);
+        }
+    }
+
+    fn keep(&mut self) {
+        if self.goes_on && self.who.is_some() {
+            let until = Instant::now() + self.bounds.kept_for;
+            let lists = self.clips.iter().filter(|(clip, _)| *clip <= CLIP_MASK && !self.cancelled.contains(clip));
+            let ready: Vec<KeptListing> = lists
+                .filter_map(|(_, s)| {
+                    let ListingState::Ready(l) = s else { return None };
+                    let offer = self.entry(l)?.offer?;
+                    Some(KeptListing { listing: l.clone(), offer, until, asked: false, ask_at: None })
+                })
+                .collect();
+            if !ready.is_empty() {
+                self.kept_who = self.who.clone();
+                self.kept.extend(ready);
+            }
+        }
+        for k in &mut self.kept {
+            k.asked = false;
+            k.ask_at = None;
+        }
+        while self.kept.len() > CLIPS_KEPT || self.kept.iter().map(|k| k.listing.files.len()).sum::<usize>() > self.bounds.files_kept {
+            self.drop_kept(0);
+        }
+    }
+
+    /// Nothing that was kept goes on.
+    fn forget(&mut self, why: PasteError) {
+        for k in std::mem::take(&mut self.kept) {
+            if let Some(e) = self.entry_mut(&k.listing) {
+                e.over = Some(why.clone());
+            }
+        }
+        self.kept_who = None;
+        self.wake();
+    }
+
+    fn drop_kept(&mut self, i: usize) {
+        let k = self.kept.remove(i);
+        if let Some(e) = self.entry_mut(&k.listing) {
+            e.over = Some(PasteError::Lost);
+        }
+        self.wake();
+    }
+
+    /// Asks the host about every list that waits. Only the viewer asks.
+    fn ask(&mut self) {
+        if self.end != End::Viewer || !self.goes_on {
+            return;
+        }
+        let mut asks = Vec::new();
+        for k in self.kept.iter_mut().filter(|k| !k.asked) {
+            k.asked = true;
+            asks.push(FileMsg::Resume { id: End::Viewer.list_id(k.listing.clip), offer: k.offer, index: 0, offset: 0 });
+        }
+        asks.into_iter().for_each(|m| self.send(m));
+    }
+
+    /// Both sides have the list again, as if the connection had never been away.
+    fn go_on(&mut self, i: usize) {
+        let l = self.kept.remove(i).listing;
+        let (gen, clip) = (self.gen, l.clip);
+        if let Some(e) = self.entry_mut(&l) {
+            e.gen = gen;
+        }
+        let at = self.clips.iter().position(|c| c.0 > clip).unwrap_or(self.clips.len());
+        self.clips.insert(at, (clip, ListingState::Ready(l)));
+        while self.clips.len() > CLIPS_KEPT {
+            self.clips.pop_front();
+        }
+        self.end.log(format_args!("clip {clip} goes on"));
+        self.wake();
+    }
+
+    /// Ends what has waited too long, and asks again where it is time. When to look again; None: nothing waits.
+    fn due(&mut self) -> Option<Instant> {
+        let now = Instant::now();
+        while let Some(i) = self.kept.iter().position(|k| k.until <= now) {
+            self.drop_kept(i);
+        }
+        for k in self.kept.iter_mut().filter(|k| k.ask_at.is_some_and(|t| t <= now)) {
+            k.ask_at = None;
+            k.asked = false;
+        }
+        self.ask();
+        let next = self.kept.iter().map(|k| k.ask_at.map_or(k.until, |t| t.min(k.until))).min();
+        self.watching = next.is_some();
+        next
     }
 
     fn report(&mut self, clip: u32, e: &PasteError) {
@@ -575,14 +778,21 @@ impl State {
 
     /// Forget a fetch, telling the Mac with `last` unless it knows.
     fn close(&mut self, i: usize, last: impl FnOnce(&Fetch) -> FileMsg) {
-        let f = self.fetches.remove(i);
-        if f.failed.is_none() {
-            self.send(last(&f));
+        if self.fetches[i].failed.is_none() {
+            self.send(last(&self.fetches[i]));
         }
-        if f.used > 0 {
-            self.events.push(Event::Pasted { files: f.used, bytes: f.used_bytes, names: f.names, session: f.session });
-        }
+        self.tell_used(i);
+        self.fetches.remove(i);
         self.wake(); // a reader may wait for a free slot
+    }
+
+    /// The files of it that programs have, once.
+    fn tell_used(&mut self, i: usize) {
+        let f = &mut self.fetches[i];
+        if f.used > 0 {
+            let (files, bytes) = (std::mem::take(&mut f.used), std::mem::take(&mut f.used_bytes));
+            self.events.push(Event::Pasted { files, bytes, names: std::mem::take(&mut f.names), session: f.session.clone() });
+        }
     }
 
     fn close_done(&mut self, i: usize) {
@@ -591,21 +801,17 @@ impl State {
 
     /// Nothing more comes for a fetch: `e`, once what arrived is read.
     fn fail(&mut self, i: usize, e: PasteError, tell: Option<u8>) {
-        let f = &mut self.fetches[i];
-        if f.failed.is_some() {
-            return;
+        if self.fetches[i].failed.is_none() {
+            if let Some(reason) = tell {
+                let detail = match &e {
+                    PasteError::Failed(_, d) => d.clone(),
+                    _ => String::new(),
+                };
+                self.send(FileMsg::Cancel { id: self.fetches[i].id, reason, detail });
+            }
+            self.fetches[i].failed = Some(e);
         }
-        if let Some(reason) = tell {
-            let id = f.id;
-            let detail = match &e {
-                PasteError::Failed(_, d) => d.clone(),
-                _ => String::new(),
-            };
-            self.send(FileMsg::Cancel { id, reason, detail });
-        }
-        let f = &mut self.fetches[i];
-        f.failed = Some(e);
-        if !f.attached && f.queue.is_empty() {
+        if !self.fetches[i].attached && self.fetches[i].queue.is_empty() {
             self.close(i, |_| unreachable!("failed"));
         }
         self.wake();
@@ -638,7 +844,20 @@ struct Shared {
     end: End,
     st: Mutex<State>,
     cfg: Mutex<Config>,
+    /// Rung when something waits that the thread of `Paste::watch` doesn't know, or when all of this goes.
+    bell: Arc<(Mutex<bool>, Condvar)>,
     notify: Box<dyn Fn(Event) + Send + Sync>,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        ring(&self.bell);
+    }
+}
+
+fn ring(bell: &(Mutex<bool>, Condvar)) {
+    *bell.0.lock().unwrap() = true;
+    bell.1.notify_all();
 }
 
 impl Shared {
@@ -697,44 +916,110 @@ pub struct Paste {
 
 impl Paste {
     pub fn new(end: End, limits: Limits, receive: bool, notify: impl Fn(Event) + Send + Sync + 'static) -> Paste {
-        Paste { sh: Arc::new(Shared { end, st: Mutex::new(State { end, ..State::default() }), cfg: Mutex::new(Config { limits, receive }), notify: Box::new(notify) }) }
+        Paste { sh: Arc::new(Shared { end, st: Mutex::new(State { end, ..State::default() }), cfg: Mutex::new(Config { limits, receive }), bell: Arc::default(), notify: Box::new(notify) }) }
     }
 
     pub fn end(&self) -> End {
         self.sh.end
     }
 
-    pub fn connected(&self, send: SendFn, session: Option<String>) {
-        self.disconnected();
+    /// The number of this connection, for `ended`.
+    pub fn connected(&self, send: SendFn, session: Option<String>) -> u64 {
         let (tx, rx) = mpsc::channel();
-        {
-            let mut st = self.sh.st.lock().unwrap();
+        let gen = self.sh.with(|st| {
+            if st.outbox.is_some() {
+                st.leave(false);
+            }
             st.outbox = Some(tx);
             st.session = session;
-        }
+            st.who = None;
+            st.gen
+        });
         let (end, sh) = (self.sh.end, Arc::downgrade(&self.sh));
         if let Err(e) = std::thread::Builder::new().name("glide-paste-tx".into()).spawn(move || outbox(end, rx, send, sh)) {
             end.log(format_args!("no sender thread: {e}"));
         }
+        gen
     }
 
-    /// The connection ended: running reads fail once they used what had arrived.
-    pub fn disconnected(&self) {
-        self.sh.with(|st| {
-            st.gen += 1;
-            st.outbox = None;
-            st.negotiated = false;
-            st.clips.clear();
-            st.cancelled.clear();
-            st.quiet_told.clear();
-            for i in (0..st.fetches.len()).rev() {
-                st.fail(i, PasteError::Lost, None);
+    /// Connection `gen` ended. False: another one took its place, or it had ended already, and nothing happens.
+    pub fn ended(&self, gen: u64, lost: bool) -> bool {
+        let ended = self.sh.with(|st| {
+            let its = st.gen == gen && st.outbox.is_some();
+            if its {
+                st.leave(lost);
             }
-            st.wake();
-            if st.current.take().is_some() {
-                st.events.push(Event::Changed);
+            its
+        });
+        self.watch();
+        ended
+    }
+
+    /// Who is at the other end, before `set_caps`. What another one left is over.
+    pub fn identify(&self, who: Who) {
+        self.sh.with(|st| {
+            if st.kept_who.as_ref() != Some(&who) {
+                st.forget(PasteError::Lost);
+            }
+            st.who = Some(who);
+        });
+    }
+
+    /// The connection ended on purpose: every read fails, and nothing goes on.
+    pub fn disconnected(&self) {
+        self.sh.with(|st| st.leave(false));
+    }
+
+    /// The connection was lost. Reads wait for the next one, if the host goes on with pastes.
+    pub fn lost(&self) {
+        self.sh.with(|st| st.leave(true));
+        self.watch();
+    }
+
+    /// Something waits for the connection.
+    pub fn waits(&self) -> bool {
+        !self.sh.st.lock().unwrap().kept.is_empty()
+    }
+
+    /// The limits of this connection. A list that is over them doesn't go on.
+    pub fn set_limits(&self, limits: Limits) {
+        self.sh.cfg.lock().unwrap().limits = limits;
+        self.sh.with(|st| {
+            let over = |l: &Listing| l.files.len() > limits.max_files as usize || l.total_from(0) > limits.max_total_bytes;
+            while let Some(i) = st.kept.iter().position(|k| over(&k.listing)) {
+                st.drop_kept(i);
             }
         });
+    }
+
+    /// While something waits, a thread ends it in time and asks about it again.
+    fn watch(&self) {
+        {
+            let mut st = self.sh.st.lock().unwrap();
+            if st.kept.is_empty() {
+                return;
+            }
+            if std::mem::replace(&mut st.watching, true) {
+                drop(st);
+                return ring(&self.sh.bell);
+            }
+        }
+        let (sh, bell) = (Arc::downgrade(&self.sh), self.sh.bell.clone());
+        let run = move || {
+            // It holds on to nothing while it waits.
+            while let Some(next) = sh.upgrade().and_then(|sh| sh.with(|st| st.due())) {
+                let g = bell.0.lock().unwrap();
+                let left = next.saturating_duration_since(Instant::now());
+                *bell.1.wait_timeout_while(g, left, |rung| !*rung).unwrap().0 = false;
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("glide-paste-wait".into()).spawn(run) {
+            self.sh.end.log(format_args!("no thread for what waits: {e}"));
+            self.sh.with(|st| {
+                st.watching = false;
+                st.forget(PasteError::Lost);
+            });
+        }
     }
 
     /// What the Mac announced last, as (connection, clip) for `listing`.
@@ -752,6 +1037,7 @@ impl Paste {
             }
             // A program that already has the list gets no further file of it.
             st.cancelled.extend(st.clips.drain(..).map(|c| c.0));
+            st.forget(PasteError::Cancelled);
             st.quiet_told.clear();
             for i in (0..st.fetches.len()).rev() {
                 st.fetches[i].queue.clear();
@@ -769,28 +1055,62 @@ impl Paste {
         match m {
             FileMsg::Clip { .. } | FileMsg::ClipListing { .. } => true,
             FileMsg::Chunk { id, .. } | FileMsg::End { id, .. } | FileMsg::Cancel { id, .. } => self.sh.end.is_fetch(*id),
+            FileMsg::Resume { id, .. } => self.sh.end == End::Host && End::Host.is_fetch(*id),
+            FileMsg::ResumeAt { id, .. } => self.sh.end == End::Viewer && End::Viewer.is_fetch(*id),
             _ => false,
         }
     }
 
     /// The host's FileCaps on this connection.
     pub fn set_caps(&self, flags: u32) {
-        self.sh.st.lock().unwrap().negotiated = flags & self.sh.end.caps_bit() != 0;
+        self.sh.with(|st| {
+            st.negotiated = flags & st.end.caps_bit() != 0;
+            st.goes_on = st.negotiated && flags & FILE_CAPS_PASTE_RESUME != 0;
+            if st.goes_on && st.who.is_some() && st.who == st.kept_who {
+                st.ask();
+            } else {
+                // A program that waits is told at once.
+                st.forget(PasteError::Lost);
+            }
+        });
     }
 
     /// A message from the Mac (receive thread; returns quickly).
     pub fn on_message(&self, m: FileMsg) {
         let receive = self.sh.cfg.lock().unwrap().receive;
+        let answer = matches!(m, FileMsg::ResumeAt { .. });
         self.sh.with(|st| match m {
+            FileMsg::Resume { id, offer, .. } => {
+                // One answer to everything that isn't here, so nobody learns what is.
+                let now = Instant::now();
+                let found = st.kept.iter().position(|k| st.goes_on && k.until > now && st.end.list_id(k.listing.clip) == id && k.offer == offer);
+                let status = if found.is_some() { status::OK } else { status::NOTHING };
+                st.send(FileMsg::ResumeAt { id, status, detail: String::new(), index: 0, offset: 0 });
+                if let Some(i) = found {
+                    st.go_on(i);
+                }
+            }
             _ if !st.negotiated => {}
+            FileMsg::ResumeAt { id, status: said, .. } => {
+                let Some(i) = st.kept.iter().position(|k| k.asked && st.end.list_id(k.listing.clip) == id) else { return };
+                match said {
+                    status::OK => st.go_on(i),
+                    status::LATER => st.kept[i].ask_at = Some(Instant::now() + files::ASK_AGAIN),
+                    _ => st.drop_kept(i),
+                }
+            }
             FileMsg::Clip { .. } if st.off => {}
             FileMsg::Clip { clip, items } => {
+                if let Some(i) = st.kept.iter().position(|k| k.listing.clip == clip) {
+                    st.drop_kept(i);
+                }
                 let new = (items > 0 && receive).then_some(clip);
                 if let Some(c) = new {
+                    st.replace(c);
                     st.clips.retain(|k| k.0 != c);
                     st.quiet_told.remove(&c);
                     st.clips.push_back((c, ListingState::New));
-                    if st.clips.len() > CLIPS_KEPT {
+                    while st.clips.len() > CLIPS_KEPT {
                         st.clips.pop_front();
                     }
                     st.end_replaced();
@@ -820,6 +1140,7 @@ impl Paste {
                 f.received += n;
                 f.active = Instant::now();
                 f.last_rx = f.active;
+                f.patience = READ_TIMEOUT;
                 match f.queue.back_mut() {
                     // Together, so tiny chunks don't cost more memory than their data.
                     Some(Piece::Data(last)) if last.len() + data.len() <= FILE_CHUNK_MAX => last.extend_from_slice(&data),
@@ -837,6 +1158,7 @@ impl Paste {
                 f.rx_index += 1;
                 f.rx_offset = 0;
                 f.last_rx = Instant::now();
+                f.patience = READ_TIMEOUT;
                 f.queue.push_back(Piece::End(sha256));
                 st.wake();
             }
@@ -847,6 +1169,9 @@ impl Paste {
             }
             _ => {}
         });
+        if answer {
+            self.watch();
+        }
     }
 
     fn waking(&self, w: Waker) -> Waking<'_> {
@@ -865,7 +1190,7 @@ impl Paste {
         loop {
             enum Next {
                 Wait,
-                Build(u8, String, u64, Vec<FileEntry>),
+                Build(u8, String, u64, Vec<FileEntry>, bool),
                 Done(Result<Arc<Listing>, PasteError>),
             }
             let next = self.sh.with(|st| {
@@ -885,11 +1210,11 @@ impl Paste {
                     }
                     ListingState::Raw { .. } => {
                         let ListingState::Raw { status, detail, total, files } = std::mem::replace(s, ListingState::Building) else { unreachable!() };
-                        Next::Build(status, detail, total, files)
+                        Next::Build(status, detail, total, files, st.goes_on)
                     }
                     ListingState::Requested(at) => {
                         let elapsed = at.elapsed();
-                        if elapsed >= st.quiet_after() {
+                        if elapsed >= st.bounds.quiet_after {
                             st.quiet(clip);
                         }
                         Next::Wait
@@ -906,16 +1231,19 @@ impl Paste {
                 Next::Done(r) => return r,
                 Next::Wait if started.elapsed() > LISTING_TIMEOUT * 2 => return Err(PasteError::TimedOut),
                 Next::Wait => w.wait(Duration::from_millis(500).min(self.quiet_after())),
-                Next::Build(s, detail, total, files) => {
+                Next::Build(s, detail, total, files, goes_on) => {
                     let limits = self.sh.cfg.lock().unwrap().limits;
                     let r = if s == status::OK { build_listing(self.sh.end, gen, clip, total, &files, &limits) } else { Err((s, detail.clone())) };
+                    let count = files.len() as u32;
+                    // Of the message as it came. A long one takes a while: without the lock.
+                    let offer = (goes_on && r.is_ok()).then(|| FileMsg::ClipListing { clip, status: s, detail: detail.clone(), total_bytes: total, files }.fingerprint());
                     self.sh.with(|st| {
                         if st.gen != gen {
                             return;
                         }
                         let new = match r {
                             Ok(l) => {
-                                self.sh.end.log(format_args!("{} listed {} ({})", self.sh.end.source(), count_files(files.len() as u32), human_bytes(total)));
+                                self.sh.end.log(format_args!("{} listed {} ({})", self.sh.end.source(), count_files(count), human_bytes(total)));
                                 if !detail.is_empty() {
                                     st.events.push(Event::Info(short(&detail)));
                                 }
@@ -930,7 +1258,10 @@ impl Paste {
                         };
                         // If it was announced again meanwhile, this is the list of before.
                         if let Some(slot @ ListingState::Building) = st.clip(clip) {
+                            let list = if let ListingState::Ready(l) = &new { Some(l.clone()) } else { None };
                             *slot = new;
+                            st.lists.retain(|e| e.list.strong_count() > 0);
+                            st.lists.extend(list.map(|l| ListEntry { list: Arc::downgrade(&l), clip, gen: l.gen, offer, over: None }));
                         }
                         st.wake();
                     });
@@ -962,7 +1293,8 @@ impl Paste {
     /// Cancel every paste that is running (Ctrl+Alt+Shift+X). Returns whether there was one.
     pub fn cancel_all(&self) -> bool {
         self.sh.with(|st| {
-            let any = !st.fetches.is_empty();
+            let any = !st.fetches.is_empty() || !st.kept.is_empty();
+            st.forget(PasteError::Cancelled);
             for i in (0..st.fetches.len()).rev() {
                 let clip = st.fetches[i].listing.clip;
                 st.cancelled.insert(clip);
@@ -982,7 +1314,7 @@ impl Paste {
             .map(|f| Progress {
                 incoming: true,
                 files: f.listing.files.len() as u32 - f.first,
-                done: f.consumed,
+                done: f.offset + f.consumed,
                 total: f.listing.total_from(f.first),
             })
             .collect()
@@ -993,7 +1325,7 @@ impl Paste {
     }
 
     fn quiet_after(&self) -> Duration {
-        self.sh.st.lock().unwrap().quiet_after()
+        self.sh.st.lock().unwrap().bounds.quiet_after
     }
 }
 
@@ -1020,9 +1352,14 @@ pub struct Reader {
 }
 
 enum Step {
-    Got(Piece),
-    /// Nothing yet; when something last arrived.
-    Wait(Option<Instant>),
+    /// More of the file.
+    Got(Vec<u8>),
+    /// That was all of it, and it is what was copied.
+    Done,
+    /// Nothing yet; when something last arrived, and how long the next may take.
+    Wait(Option<Instant>, Duration),
+    /// The connection was lost, and the list waits for the next one.
+    Away,
     Failed(PasteError),
 }
 
@@ -1049,9 +1386,14 @@ impl Reader {
         let p = self.p.clone();
         let _waking = p.waking(w.waker());
         let mut since = Instant::now();
+        let mut away = None;
         loop {
-            match self.step() {
-                Step::Got(Piece::Data(d)) => {
+            let step = self.step();
+            if !matches!(step, Step::Away) {
+                away = None;
+            }
+            match step {
+                Step::Got(d) => {
                     since = Instant::now();
                     self.hash.update(&d);
                     self.taken += d.len() as u64;
@@ -1061,20 +1403,25 @@ impl Reader {
                     }
                     (self.piece, self.at) = (d, 0);
                 }
-                Step::Got(Piece::End(sha)) => {
-                    if self.taken != self.size || self.hash.finalize_reset()[..] != sha {
-                        return Err(self.fail(PasteError::Verify, Some(status::VERIFY)));
+                Step::Done => (self.piece, self.at) = (std::mem::take(&mut self.held), 0),
+                Step::Away => {
+                    if w.given_up() {
+                        return Err(self.fail(PasteError::Cancelled, None));
                     }
-                    self.verified = true;
-                    self.finished();
-                    (self.piece, self.at) = (std::mem::take(&mut self.held), 0);
+                    let limit = self.p.sh.st.lock().unwrap().bounds.away_timeout;
+                    since = Instant::now();
+                    if since.duration_since(*away.get_or_insert(since)) >= limit {
+                        return Err(self.fail(PasteError::Lost, None));
+                    }
+                    w.wait(Duration::from_millis(500).min(limit));
+                    continue;
                 }
-                Step::Wait(last_rx) => {
+                Step::Wait(last_rx, patience) => {
                     if w.given_up() {
                         return Err(self.fail(PasteError::Cancelled, Some(status::CANCELLED)));
                     }
                     let waited = last_rx.unwrap_or(since).max(since).elapsed();
-                    if waited >= READ_TIMEOUT {
+                    if waited >= patience {
                         return Err(self.fail(PasteError::TimedOut, Some(status::CANCELLED)));
                     }
                     let quiet_after = self.p.quiet_after();
@@ -1084,7 +1431,10 @@ impl Reader {
                     w.wait(Duration::from_millis(500).min(quiet_after));
                     continue;
                 }
-                Step::Failed(e) => return Err(self.fail(e, None)),
+                Step::Failed(e) => {
+                    let tell = (e == PasteError::Verify).then_some(status::VERIFY);
+                    return Err(self.fail(e, tell));
+                }
             }
             n += self.take_ready(&mut buf[n..]);
             if n == buf.len() || self.verified {
@@ -1110,74 +1460,84 @@ impl Reader {
         }
     }
 
-    /// The next piece of this file.
+    /// The next piece of this file. Whether it is complete is decided here, with the state locked: so the end of
+    /// the connection comes before that or after it.
     fn step(&mut self) -> Step {
         let sh = self.p.sh.clone();
-        sh.with(|st| {
-            let i = match self.fetch {
-                Some(id) => match st.fetches.iter().position(|f| f.id == id) {
-                    Some(i) => i,
-                    None => return Step::Failed(PasteError::Lost),
-                },
-                None => match self.attach(st) {
-                    Ok(Some(i)) => i,
-                    Ok(None) => return Step::Wait(None),
-                    Err(e) => return Step::Failed(e),
-                },
-            };
+        sh.with(|st| -> Step {
             loop {
-                let f = &mut st.fetches[i];
-                let wanted = f.read_index == self.index;
-                match f.queue.pop_front() {
-                    Some(Piece::Data(d)) => {
-                        f.consumed += d.len() as u64;
-                        f.active = Instant::now();
-                        st.ack(i);
-                        if wanted {
-                            return Step::Got(Piece::Data(d));
+                let i = match self.fetch {
+                    Some(id) => match st.fetches.iter().position(|f| f.id == id) {
+                        Some(i) => i,
+                        None => return Step::Failed(PasteError::Lost),
+                    },
+                    None => match st.standing(&self.listing) {
+                        Standing::Good => match self.attach(st) {
+                            Ok(Some(i)) => i,
+                            Ok(None) => return Step::Wait(None, READ_TIMEOUT),
+                            Err(e) => return Step::Failed(e),
+                        },
+                        Standing::Waits => return Step::Away,
+                        Standing::Over(e) => return Step::Failed(e),
+                    },
+                };
+                loop {
+                    let f = &mut st.fetches[i];
+                    let wanted = f.read_index == self.index;
+                    match f.queue.pop_front() {
+                        Some(Piece::Data(d)) => {
+                            f.consumed += d.len() as u64;
+                            f.active = Instant::now();
+                            st.ack(i);
+                            if wanted {
+                                return Step::Got(d);
+                            }
                         }
-                    }
-                    Some(end) => {
-                        f.read_index += 1;
-                        if wanted {
-                            return Step::Got(end);
+                        Some(Piece::End(sha)) => {
+                            f.read_index += 1;
+                            if !wanted {
+                                continue;
+                            }
+                            if self.taken != self.size || self.hash.finalize_reset()[..] != sha {
+                                return Step::Failed(PasteError::Verify);
+                            }
+                            self.verified = true;
+                            self.finished(st);
+                            return Step::Done;
                         }
-                    }
-                    None => {
-                        return match &f.failed {
-                            Some(e) => Step::Failed(e.clone()),
-                            None => Step::Wait(Some(f.last_rx)),
-                        }
+                        None => match f.failed.clone() {
+                            Some(PasteError::Lost) => break,
+                            Some(e) => return Step::Failed(e),
+                            None => return Step::Wait(Some(f.last_rx), f.patience),
+                        },
                     }
                 }
+                // Its connection is gone. The file goes on with a new one, or it doesn't.
+                st.close(i, |_| unreachable!("failed"));
+                self.fetch = None;
             }
         })
     }
 
-    /// Take over the fetch that comes to this file next, or start one. None: too many are open.
+    /// Take over the fetch that comes to this file next, or start one, from the byte that is missing. None: too
+    /// many are open.
     fn attach(&mut self, st: &mut State) -> Result<Option<usize>, PasteError> {
         let l = &self.listing;
         let skipped = |f: &Fetch| l.files[f.read_index as usize..self.index as usize].iter().map(|e| e.0).sum::<u64>();
-        let usable = |f: &Fetch| !f.attached && f.is_of(l) && f.read_index <= self.index && skipped(f) <= SKIP_MAX;
+        let usable = |f: &Fetch| self.taken == 0 && !f.attached && f.is_of(l) && f.read_index <= self.index && skipped(f) <= SKIP_MAX;
         let found = (0..st.fetches.len()).filter(|&i| usable(&st.fetches[i])).max_by_key(|&i| st.fetches[i].read_index);
         let i = match found {
             Some(i) => i,
             None => {
-                if st.gen != l.gen || st.outbox.is_none() {
-                    return Err(PasteError::Lost);
-                }
                 if st.cancelled.contains(&l.clip) {
                     return Err(PasteError::Cancelled);
-                }
-                // A fetch names only the number, and that means other files now.
-                if st.is_replaced(l) {
-                    return Err(PasteError::Failed(status::SOURCE_CHANGED, String::new()));
                 }
                 // The files another fetch of this paste would bring next were skipped.
                 while let Some(i) = st.fetches.iter().position(|f| !f.attached && f.is_of(l) && f.read_index < self.index) {
                     st.close_done(i);
                 }
-                if st.fetches.len() >= MAX_FETCHES {
+                // (One that a lost connection left, whose program doesn't read just now, holds nothing.)
+                if st.fetches.iter().filter(|f| f.failed.is_none() || !f.queue.is_empty()).count() >= MAX_FETCHES {
                     let Some(i) = (0..st.fetches.len()).filter(|&i| !st.fetches[i].attached).min_by_key(|&i| st.fetches[i].active) else {
                         return Ok(None);
                     };
@@ -1186,14 +1546,15 @@ impl Reader {
                 let next = st.last_fetch.wrapping_add(1);
                 st.last_fetch = if st.end.is_fetch(next) { next } else { st.end.id_bits() | 1 };
                 let id = st.last_fetch;
-                st.send(FileMsg::ClipFetch { id, clip: l.clip, first: self.index, offset: 0 });
+                st.send(FileMsg::ClipFetch { id, clip: l.clip, first: self.index, offset: self.taken });
                 let now = Instant::now();
                 st.fetches.push(Fetch {
                     id,
                     listing: l.clone(),
                     first: self.index,
+                    offset: self.taken,
                     rx_index: self.index,
-                    rx_offset: 0,
+                    rx_offset: self.taken,
                     queue: VecDeque::new(),
                     read_index: self.index,
                     received: 0,
@@ -1203,6 +1564,7 @@ impl Reader {
                     failed: None,
                     active: now,
                     last_rx: now,
+                    patience: READ_TIMEOUT + Duration::from_secs(self.taken / REREAD_RATE),
                     used: 0,
                     used_bytes: 0,
                     names: Vec::new(),
@@ -1217,25 +1579,23 @@ impl Reader {
     }
 
     /// The file is complete: leave the fetch to the next file, or end it after the last one.
-    fn finished(&mut self) {
+    fn finished(&mut self, st: &mut State) {
         let Some(id) = self.fetch.take() else { return };
         let item = &self.listing.items[self.listing.files[self.index as usize].1 as usize];
         let top = item.name.split('\\').next().unwrap_or_default();
-        self.p.sh.with(|st| {
-            let Some(i) = st.fetches.iter().position(|f| f.id == id) else { return };
-            let f = &mut st.fetches[i];
-            f.used += 1;
-            f.used_bytes += self.size;
-            if f.names.last().map(String::as_str) != Some(top) {
-                f.names.push(top.into());
-            }
-            f.attached = false;
-            f.active = Instant::now();
-            if f.read_index as usize == f.listing.files.len() || (f.failed.is_some() && f.queue.is_empty()) {
-                st.close_done(i);
-            }
-            st.end_replaced();
-        });
+        let Some(i) = st.fetches.iter().position(|f| f.id == id) else { return };
+        let f = &mut st.fetches[i];
+        f.used += 1;
+        f.used_bytes += self.size;
+        if f.names.last().map(String::as_str) != Some(top) {
+            f.names.push(top.into());
+        }
+        f.attached = false;
+        f.active = Instant::now();
+        if f.read_index as usize == f.listing.files.len() || (f.failed.is_some() && f.queue.is_empty()) {
+            st.close_done(i);
+        }
+        st.end_replaced();
     }
 
     fn fail(&mut self, e: PasteError, tell: Option<u8>) -> PasteError {
@@ -1268,7 +1628,7 @@ impl Drop for Reader {
 
 /// A `Waiter` for ordinary threads.
 #[derive(Default)]
-pub struct ThreadWaiter(Arc<(Mutex<bool>, std::sync::Condvar)>);
+pub struct ThreadWaiter(Arc<(Mutex<bool>, Condvar)>);
 
 impl ThreadWaiter {
     pub fn new() -> Self {
@@ -1984,6 +2344,11 @@ pub(crate) mod tests {
         assert!(viewer.wants(&chunk(0xC000_0001)) && !viewer.wants(&chunk(0x8000_0001)) && !viewer.wants(&chunk(0x4000_0001)));
         assert!(host.wants(&chunk(0x4000_0001)) && !host.wants(&chunk(1)) && !host.wants(&chunk(0xC000_0001)));
         assert!(viewer.wants(&FileMsg::Clip { clip: 1, items: 0 }) && !viewer.wants(&FileMsg::Pull));
+        // Only a viewer asks what goes on, only a host answers.
+        let ask = |id| FileMsg::Resume { id, offer: [0; 32], index: 0, offset: 0 };
+        let answer = |id| FileMsg::ResumeAt { id, status: 0, detail: String::new(), index: 0, offset: 0 };
+        assert!(host.wants(&ask(0x4000_0001)) && !host.wants(&ask(0xC000_0001)) && !host.wants(&answer(0x4000_0001)));
+        assert!(viewer.wants(&answer(0xC000_0001)) && !viewer.wants(&answer(0x4000_0001)) && !viewer.wants(&ask(0xC000_0001)));
         // An ordinary offer can't take a fetch id.
         assert!(files::validate_offer(0xC000_0001, 1, &[entry("a", 1)], &Limits::default(), true).is_err());
     }
@@ -2041,7 +2406,7 @@ pub(crate) mod tests {
         // One that is being read from goes on to the end of its file, and isn't left to anybody.
         let mut a = p.reader(&second, 0).unwrap();
         let _ = sent.try_iter().count();
-        assert!(matches!(a.step(), Step::Wait(_)));
+        assert!(matches!(a.step(), Step::Wait(..)));
         p.on_message(FileMsg::Clip { clip: 1, items: 2 });
         assert_eq!((fetches(), a.read(&mut buf, &then(vec![end(id + 2, 0, &[])]))), (1, Ok(0)));
         assert_eq!(fetches(), 0);
@@ -2061,7 +2426,7 @@ pub(crate) mod tests {
         {
             let mut st = p.sh.st.lock().unwrap();
             st.outbox = Some(tx);
-            st.quiet_after = Some(Duration::from_millis(20));
+            st.bounds.quiet_after = Duration::from_millis(20);
         }
         p.set_caps(u32::MAX);
         // 1. Slow listing fires Event::Quiet once; a subsequent slow read on the same clip does not repeat it.
@@ -2112,5 +2477,455 @@ pub(crate) mod tests {
         assert_eq!(r2.read(&mut buf, &ThreadWaiter::new()), Ok(4));
         data2.join().unwrap();
         assert_eq!(events.lock().unwrap().iter().filter(|e| matches!(e, Event::Quiet)).count(), 2);
+    }
+
+    // -------------------------------------------------------------- going on after a lost connection (§6.9)
+
+    const ME: Who = Who { key: [1; 32], user: None };
+    const GO_ON: u32 = FILE_CAPS_CLIP | FILE_CAPS_PASTE | FILE_CAPS_PASTE_RESUME;
+
+    /// The other computer, which can go on. It answers on the thread that sends.
+    struct There {
+        files: Vec<Vec<u8>>,
+        /// What it answers to a `Resume`. None: nothing.
+        says: Option<u8>,
+        /// Sends only so many bytes of the contents on a connection.
+        stops_after: usize,
+        left: usize,
+        /// Sends the hash of a file. Wrong: of another one.
+        ends: bool,
+        wrong: bool,
+        /// The connection, and whether it is there.
+        line: (u32, bool),
+        runs: Vec<Out>,
+        asked: Vec<FileMsg>,
+    }
+
+    impl There {
+        fn listing(&self, clip: u32) -> FileMsg {
+            let files: Vec<FileEntry> = self.files.iter().enumerate().map(|(i, f)| entry(&format!("f{i}"), f.len())).collect();
+            FileMsg::ClipListing { clip, status: 0, detail: String::new(), total_bytes: files.iter().map(|f| f.size).sum(), files }
+        }
+
+        fn hears(&mut self, m: &FileMsg) -> Vec<FileMsg> {
+            self.asked.push(m.clone());
+            match *m {
+                FileMsg::ClipList { clip } => return vec![self.listing(clip)],
+                FileMsg::Resume { id, .. } => return self.says.iter().map(|&status| FileMsg::ResumeAt { id, status, detail: String::new(), index: 0, offset: 0 }).collect(),
+                FileMsg::ClipFetch { id, first, offset, .. } => self.runs.push(Out { id, index: first as usize, offset: offset as usize, sent: 0, acked: 0 }),
+                FileMsg::Ack { id, bytes } => self.runs.iter_mut().filter(|o| o.id == id).for_each(|o| o.acked = bytes),
+                FileMsg::Cancel { id, .. } | FileMsg::Done { id, .. } => self.runs.retain(|o| o.id != id),
+                _ => {}
+            }
+            let mut out = Vec::new();
+            for o in &mut self.runs {
+                while o.index < self.files.len() && o.sent - o.acked < FILE_SEND_WINDOW / 2 {
+                    let (f, id, index) = (&self.files[o.index], o.id, o.index as u32);
+                    if o.offset == f.len() {
+                        if !self.ends {
+                            break;
+                        }
+                        let mut sha256: [u8; 32] = Sha256::digest(f).into();
+                        sha256[0] ^= u8::from(self.wrong);
+                        out.push(FileMsg::End { id, index, sha256 });
+                        (o.index, o.offset) = (o.index + 1, 0);
+                        continue;
+                    }
+                    let n = (f.len() - o.offset).min(100_000).min(self.left);
+                    if n == 0 {
+                        break;
+                    }
+                    out.push(FileMsg::Chunk { id, index, offset: o.offset as u64, data: f[o.offset..o.offset + n].to_vec() });
+                    self.left -= n;
+                    o.offset += n;
+                    o.sent += n as u64;
+                }
+            }
+            out
+        }
+    }
+
+    struct Both {
+        paste: Paste,
+        there: Arc<Mutex<There>>,
+        events: Arc<Mutex<Vec<Event>>>,
+    }
+
+    impl Drop for Both {
+        fn drop(&mut self) {
+            self.paste.disconnected();
+        }
+    }
+
+    fn until(what: &str, f: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !f() {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    impl Both {
+        fn new(end: End, sizes: &[usize]) -> Both {
+            let events: Arc<Mutex<Vec<Event>>> = Arc::default();
+            let ev = events.clone();
+            let paste = Paste::new(end, Limits::default(), true, move |e| ev.lock().unwrap().push(e));
+            let files = sizes.iter().enumerate().map(|(i, n)| contents(i, *n)).collect();
+            let there = There { files, says: Some(status::OK), stops_after: usize::MAX, left: 0, ends: true, wrong: false, line: (0, false), runs: vec![], asked: vec![] };
+            Both { paste, there: Arc::new(Mutex::new(there)), events }
+        }
+        /// Connected, and in the middle of file 0: `n` bytes of it were taken.
+        fn broken_off(end: End, sizes: &[usize], n: usize) -> (Both, Arc<Listing>, std::thread::JoinHandle<Read>) {
+            let b = Both::new(end, sizes);
+            b.there().stops_after = n;
+            b.connect();
+            let l = b.list(1);
+            let got = b.in_background(&l, 0);
+            b.arrived(n);
+            b.there().stops_after = usize::MAX;
+            (b, l, got)
+        }
+        fn there(&self) -> std::sync::MutexGuard<'_, There> {
+            self.there.lock().unwrap()
+        }
+        fn state(&self) -> std::sync::MutexGuard<'_, State> {
+            self.paste.sh.st.lock().unwrap()
+        }
+        fn connect(&self) -> u64 {
+            self.connect_as(ME, GO_ON)
+        }
+        fn connect_as(&self, who: Who, caps: u32) -> u64 {
+            let line = {
+                let mut t = self.there();
+                t.line = (t.line.0 + 1, true);
+                t.left = t.stops_after;
+                t.runs.clear();
+                t.asked.clear();
+                t.line
+            };
+            let (there, paste) = (self.there.clone(), self.paste.clone());
+            let send: SendFn = Arc::new(move |m: &FileMsg, _| {
+                let said = {
+                    let mut t = there.lock().unwrap();
+                    if t.line == line { t.hears(m) } else { vec![] }
+                };
+                said.into_iter().for_each(|m| paste.on_message(m));
+                Ok(())
+            });
+            let gen = self.paste.connected(send, Some(format!("ses_{}", line.0)));
+            self.paste.identify(who);
+            self.paste.set_caps(caps);
+            gen
+        }
+        fn lose(&self) {
+            self.there().line.1 = false;
+            self.paste.lost();
+        }
+        fn list(&self, clip: u32) -> Arc<Listing> {
+            self.paste.on_message(FileMsg::Clip { clip, items: 1 });
+            let (gen, now) = self.paste.current().unwrap();
+            assert_eq!(now, clip);
+            self.paste.listing(gen, clip, &ThreadWaiter::new()).unwrap()
+        }
+        fn read(&self, l: &Arc<Listing>, i: usize) -> Read {
+            read_all(&mut self.paste.reader(l, i).unwrap(), 100_000)
+        }
+        fn in_background(&self, l: &Arc<Listing>, i: usize) -> std::thread::JoinHandle<Read> {
+            let mut r = self.paste.reader(l, i).unwrap();
+            std::thread::spawn(move || read_all(&mut r, 100_000))
+        }
+        fn whole(&self, i: usize) -> Read {
+            (self.there().files[i].clone(), Ok(()))
+        }
+        /// Waits until so much of a file was taken.
+        fn arrived(&self, n: usize) {
+            until("a part of it is there", || self.state().fetches.iter().any(|f| f.offset + f.consumed == n as u64));
+        }
+        /// What it was asked on this connection, all of it.
+        fn asked(&self) -> Vec<FileMsg> {
+            let pulls = || self.there().asked.iter().filter(|m| **m == FileMsg::Pull).count();
+            let before = pulls();
+            let connected = {
+                let st = self.state();
+                st.send(FileMsg::Pull);
+                st.outbox.is_some()
+            };
+            if connected {
+                until("it hears everything", || pulls() > before);
+            }
+            self.there().asked.clone()
+        }
+        fn resumes(&self) -> usize {
+            self.asked().iter().filter(|m| matches!(m, FileMsg::Resume { .. })).count()
+        }
+        fn fetches(&self) -> Vec<(u32, u64)> {
+            self.asked().iter().filter_map(|m| if let FileMsg::ClipFetch { first, offset, .. } = m { Some((*first, *offset)) } else { None }).collect()
+        }
+        /// The viewer asks about a list, and this host answers.
+        fn host_says(&self, id: u32, offer: [u8; 32]) -> Vec<u8> {
+            let m = FileMsg::Resume { id, offer, index: 0, offset: 0 };
+            assert!(self.paste.wants(&m));
+            self.paste.on_message(m);
+            let answer = |m: &FileMsg| if let FileMsg::ResumeAt { status, index: 0, offset: 0, .. } = m { Some(*status) } else { None };
+            self.asked().iter().filter_map(answer).collect()
+        }
+        fn told(&self, f: impl Fn(&Event) -> bool) -> Vec<Event> {
+            self.events.lock().unwrap().iter().filter(|e| f(e)).cloned().collect()
+        }
+        fn pasted(&self) -> Vec<Event> {
+            self.told(|e| matches!(e, Event::Pasted { .. }))
+        }
+    }
+
+    type Read = (Vec<u8>, Result<(), PasteError>);
+
+    fn pasted(files: u32, bytes: u64, names: &[&str], session: &str) -> Event {
+        Event::Pasted { files, bytes, names: names.iter().map(|n| n.to_string()).collect(), session: Some(session.into()) }
+    }
+
+    #[test]
+    fn it_goes_on_in_the_middle_of_a_file() {
+        for end in [End::Viewer, End::Host] {
+            let (b, l, got) = Both::broken_off(end, &[3_000_000, 50], 1_000_000);
+            b.lose();
+            assert!(b.paste.current().is_none() && b.paste.waits(), "nothing new can be pasted meanwhile");
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!got.is_finished(), "it waits");
+            b.connect();
+            if end == End::Host {
+                let offer = b.there().listing(1).fingerprint();
+                assert_eq!(b.host_says(end.list_id(1), offer), [status::OK]);
+            }
+            assert!(got.join().unwrap() == b.whole(0));
+            assert_eq!(b.fetches(), [(0, 1_000_000)], "from the next byte on");
+            assert_eq!(b.resumes(), usize::from(end == End::Viewer), "a host never asks");
+            // Another program, with the list of before: the next file.
+            assert!(b.read(&l, 1) == b.whole(1));
+            assert!(!b.paste.waits());
+            assert_eq!(b.told(|e| matches!(e, Event::Failed(_) | Event::Quiet)), [], "nobody hears of an error");
+            assert_eq!(b.pasted(), [pasted(2, 3_000_050, &["f0", "f1"], "ses_2")]);
+        }
+    }
+
+    /// Everything arrived but the last message, which says that the file is right.
+    #[test]
+    fn it_goes_on_at_the_end_of_a_file() {
+        let b = Both::new(End::Viewer, &[200_000]);
+        b.there().ends = false;
+        b.connect();
+        let got = b.in_background(&b.list(1), 0);
+        b.arrived(200_000);
+        b.lose();
+        assert!(!got.is_finished());
+        b.there().ends = true;
+        b.connect();
+        assert!(got.join().unwrap() == b.whole(0));
+        assert_eq!(b.fetches(), [(0, 200_000)]);
+    }
+
+    /// The file is another one now, and the sender didn't notice.
+    #[test]
+    fn a_file_made_of_two_is_never_complete() {
+        let (b, _, got) = Both::broken_off(End::Viewer, &[1_000_000], 300_000);
+        b.lose();
+        b.there().wrong = true;
+        b.connect();
+        let (data, end) = got.join().unwrap();
+        assert_eq!(end, Err(PasteError::Verify));
+        assert!(data.len() < 1_000_000);
+        assert!(b.asked().iter().any(|m| matches!(m, FileMsg::Cancel { reason: status::VERIFY, .. })));
+    }
+
+    /// The read ends at once, not when a time is over.
+    #[test]
+    fn where_it_doesnt_go_on() {
+        type Case = (&'static str, fn(&Both), PasteError);
+        let cases: [Case; 10] = [
+            ("the host can't go on", |b| { b.connect_as(ME, FILE_CAPS_CLIP); }, PasteError::Lost),
+            ("the list is gone", |b| { b.there().says = Some(status::NOTHING); b.connect(); }, PasteError::Lost),
+            ("another computer", |b| { b.connect_as(Who { key: [2; 32], user: None }, GO_ON); }, PasteError::Lost),
+            ("another user", |b| { b.connect_as(Who { user: Some("u".into()), ..ME }, GO_ON); }, PasteError::Lost),
+            ("cancelled", |b| assert!(b.paste.cancel_all()), PasteError::Cancelled),
+            ("switched off", |b| b.paste.switch(false), PasteError::Cancelled),
+            ("on purpose", |b| b.paste.disconnected(), PasteError::Lost),
+            ("no pastes", |b| { b.connect_as(ME, FILE_CAPS_PASTE_RESUME); }, PasteError::Lost),
+            ("smaller limits", |b| b.paste.set_limits(Limits { max_total_bytes: 999_999, ..Limits::default() }), PasteError::Lost),
+            ("a new clip with that number", |b| { b.there().says = None; b.connect(); b.paste.on_message(FileMsg::Clip { clip: 1, items: 1 }); }, PasteError::Lost),
+        ];
+        for (name, how, why) in cases {
+            let (b, l, got) = Both::broken_off(End::Viewer, &[1_000_000], 300_000);
+            b.lose();
+            assert!(b.paste.waits(), "{name}");
+            let t = Instant::now();
+            how(&b);
+            assert_eq!(got.join().unwrap().1, Err(why), "{name}");
+            assert!(t.elapsed() < Duration::from_secs(5), "{name}");
+            assert!(!b.paste.waits(), "{name}");
+            assert!(b.fetches().iter().all(|f| f.1 == 0), "{name}");
+            // Nor later.
+            b.paste.lost();
+            b.there().says = Some(status::OK);
+            b.connect();
+            assert_eq!(b.resumes(), 0, "{name}");
+            assert!(b.read(&l, 0).1.is_err(), "{name}");
+        }
+    }
+
+    /// An older host: as before, at once.
+    #[test]
+    fn without_the_bit_nothing_waits() {
+        let b = Both::new(End::Viewer, &[1_000_000]);
+        b.there().stops_after = 300_000;
+        b.connect_as(ME, FILE_CAPS_CLIP);
+        let got = b.in_background(&b.list(1), 0);
+        b.arrived(300_000);
+        b.lose();
+        assert_eq!(got.join().unwrap().1, Err(PasteError::Lost));
+        assert!(!b.paste.waits());
+        b.connect();
+        assert_eq!(b.resumes(), 0);
+    }
+
+    #[test]
+    fn no_program_waits_for_ever() {
+        let b = Both::new(End::Viewer, &[1_000_000]);
+        b.state().bounds.away_timeout = Duration::from_millis(300);
+        b.connect();
+        let l = b.list(1);
+        b.lose();
+        let t = Instant::now();
+        assert_eq!(b.read(&l, 0).1, Err(PasteError::Lost));
+        assert!(t.elapsed() >= Duration::from_millis(300) && t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        assert!(b.paste.waits(), "the next connection may still have it");
+        // Nor longer than it wants to.
+        let gives_up = Then(b.paste.clone(), Default::default());
+        assert_eq!(b.paste.reader(&l, 0).unwrap().read(&mut [0; 9], &gives_up), Err(PasteError::Cancelled));
+    }
+
+    #[test]
+    fn a_list_is_dropped_in_time() {
+        let b = Both::new(End::Viewer, &[10]);
+        b.state().bounds.kept_for = Duration::from_millis(300);
+        b.connect();
+        let l = b.list(1);
+        b.lose();
+        assert_eq!(b.read(&l, 0).1, Err(PasteError::Lost));
+        assert!(!b.paste.waits());
+        until("its thread ends", || !b.state().watching);
+        // A connection on which nobody answers gives no more time.
+        b.state().bounds.kept_for = Duration::from_secs(60);
+        b.connect();
+        b.list(2);
+        b.lose();
+        let over = b.state().kept[0].until;
+        b.there().says = None;
+        for _ in 0..3 {
+            b.connect();
+            b.lose();
+        }
+        assert_eq!(b.state().kept.iter().map(|k| k.until).collect::<Vec<_>>(), [over]);
+        // Everything goes, and so does the thread that would have ended it.
+        let (gone, bell) = (Arc::downgrade(&b.paste.sh), b.paste.sh.bell.clone());
+        drop(b);
+        until("nothing holds on to it", || gone.upgrade().is_none() && Arc::strong_count(&bell) == 1);
+    }
+
+    #[test]
+    fn it_asks_again_when_the_host_cant_say_yet() {
+        let b = Both::new(End::Viewer, &[10]);
+        b.connect();
+        let l = b.list(1);
+        b.lose();
+        b.there().says = Some(status::LATER);
+        b.connect();
+        until("it asks again", || b.there().asked.iter().filter(|m| matches!(m, FileMsg::Resume { .. })).count() >= 2);
+        b.there().says = Some(status::OK);
+        assert!(b.read(&l, 0) == b.whole(0));
+    }
+
+    /// Only lists that a program has asked for, and only a few.
+    #[test]
+    fn what_is_kept() {
+        let b = Both::new(End::Viewer, &[1, 1, 1]);
+        b.connect();
+        b.paste.on_message(FileMsg::Clip { clip: 9, items: 3 });
+        b.lose();
+        assert!(!b.paste.waits(), "nobody has asked which files those are");
+        b.connect();
+        b.list(CLIP_MASK + 1);
+        b.lose();
+        assert!(!b.paste.waits(), "that number leaves no room for whose it is");
+        b.state().bounds.files_kept = 6;
+        b.connect();
+        let l: Vec<_> = (1..=3).map(|c| b.list(c)).collect();
+        b.lose();
+        b.connect();
+        assert_eq!(b.resumes(), 2);
+        assert_eq!(b.read(&l[0], 0).1, Err(PasteError::Lost));
+        assert!(b.read(&l[1], 0) == b.whole(0) && b.read(&l[2], 2) == b.whole(2));
+    }
+
+    /// The host answers 11 to everything that it doesn't have, whatever is wrong.
+    #[test]
+    fn the_host_gives_nothing_away() {
+        let b = Both::new(End::Host, &[10]);
+        b.connect();
+        b.list(1);
+        let (id, right) = (End::Host.list_id(1), b.there().listing(1).fingerprint());
+        b.lose();
+        b.connect();
+        assert_eq!(b.host_says(id + 1, right), [11]);
+        assert_eq!(b.host_says(id, [0; 32]), [11, 11]);
+        assert!(!b.paste.wants(&FileMsg::Resume { id: 0xC000_0001, offer: right, index: 0, offset: 0 }), "not its own");
+        assert_eq!(b.host_says(id, right), [11, 11, 0]);
+        assert_eq!(b.host_says(id, right), [11, 11, 0, 11], "once");
+        // Where nothing can be pasted, or doesn't go on.
+        for caps in [0, FILE_CAPS_PASTE] {
+            b.connect();
+            b.list(1);
+            b.lose();
+            b.connect_as(ME, caps);
+            assert_eq!(b.host_says(id, right), [11], "{caps}");
+        }
+    }
+
+    /// The audit of a session gets everything before the session is over.
+    #[test]
+    fn what_was_pasted_is_told_at_once() {
+        for lost in [true, false] {
+            let b = Both::new(End::Host, &[10, 3_000_000]);
+            b.connect();
+            let l = b.list(1);
+            assert_eq!(b.read(&l, 0).1, Ok(()));
+            let mut next = b.paste.reader(&l, 1).unwrap();
+            next.read(&mut [0; 10], &ThreadWaiter::new()).unwrap();
+            assert_eq!(b.pasted(), []);
+            let n = b.connect(); // another connection took over
+            let first = [pasted(1, 10, &["f0"], "ses_1")];
+            assert_eq!(b.pasted(), first);
+            assert!(!b.paste.ended(n - 1, lost), "the earlier one ends nothing any more");
+            assert!(b.paste.ended(n, lost) && !b.paste.ended(n, lost));
+            drop(next);
+            assert_eq!(b.pasted(), first, "once");
+        }
+    }
+
+    /// Programs that don't read just now keep their files open. That mustn't hold up the others.
+    #[test]
+    fn a_lost_fetch_takes_no_place() {
+        let b = Both::new(End::Viewer, &[1_000_000; MAX_FETCHES + 1]);
+        b.connect();
+        let l = b.list(1);
+        let mut open: Vec<Reader> = (0..MAX_FETCHES).map(|i| b.paste.reader(&l, i).unwrap()).collect();
+        for r in &mut open {
+            r.read(&mut [0; 10], &ThreadWaiter::new()).unwrap();
+        }
+        b.lose();
+        b.connect();
+        assert!(b.read(&l, MAX_FETCHES) == b.whole(MAX_FETCHES));
+        for (i, r) in open.iter_mut().enumerate() {
+            let (rest, end) = read_all(r, 100_000);
+            assert!(end == Ok(()) && rest == b.whole(i).0[10..], "{i}");
+        }
     }
 }

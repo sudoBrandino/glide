@@ -17,7 +17,7 @@ use crate::clipboard::PRIVACY_FORMATS;
 use crate::paste::{file_group_descriptor, Caller, Entry, Listing, Paste, PasteError, Pastes, Reader, Waiter, Waker, MARK};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{implement, Error, Ref, Result, BOOL, HRESULT, PCWSTR, PWSTR};
@@ -36,13 +36,13 @@ const URLZONE_INTERNET: u32 = 3;
 const TYMED_CONTENTS: u32 = TYMED_ISTREAM.0 as u32;
 const TYMED_MEMORY: u32 = TYMED_HGLOBAL.0 as u32;
 
-/// The clipboard thread, 0 when it isn't running.
-static THREAD: AtomicU32 = AtomicU32::new(0);
+/// The clipboard threads that run. A host has one for each viewer that may come back (PROTOCOL.md §6.9).
+static THREADS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 /// Is `owner` (of the clipboard) this module?
 pub fn owns(owner: HWND) -> bool {
-    let thread = THREAD.load(Ordering::Relaxed);
-    thread != 0 && unsafe { GetWindowThreadProcessId(owner, None) } == thread
+    let thread = unsafe { GetWindowThreadProcessId(owner, None) };
+    THREADS.lock().unwrap().contains(&thread)
 }
 
 // ------------------------------------------------------------------ waiting
@@ -523,7 +523,7 @@ fn run(paste: &Paste, event: &Event, quit: &AtomicBool) {
     // Opens the clipboard to take our files off it: then the owner is a window of this thread.
     let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("Static"), None, WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None) }.ok();
     let thread = unsafe { GetCurrentThreadId() };
-    THREAD.store(thread, Ordering::Relaxed);
+    THREADS.lock().unwrap().push(thread);
     let mut placed: Option<(u64, u32)> = None;
     let (mut tries, mut retry) = (0, false);
     loop {
@@ -561,8 +561,7 @@ fn run(paste: &Paste, event: &Event, quit: &AtomicBool) {
             break;
         }
     }
-    // In a host the next session's thread may run already.
-    let _ = THREAD.compare_exchange(thread, 0, Ordering::Relaxed, Ordering::Relaxed);
+    THREADS.lock().unwrap().retain(|t| *t != thread);
     unsafe {
         if let Some(h) = hwnd {
             let _ = DestroyWindow(h);
@@ -583,13 +582,13 @@ fn place(paste: &Paste, gen: u64, clip: u32) -> bool {
     }
 }
 
-/// Empties the clipboard if our files are still on it (and nothing copied since).
+/// Empties the clipboard if this thread's files are still on it (and nothing copied since).
 fn take_off(hwnd: Option<HWND>) -> bool {
     unsafe {
         if OpenClipboard(hwnd).is_err() {
             return false;
         }
-        if GetClipboardOwner().is_ok_and(owns) {
+        if GetClipboardOwner().is_ok_and(|o| GetWindowThreadProcessId(o, None) == GetCurrentThreadId()) {
             let _ = EmptyClipboard();
         }
         let _ = CloseClipboard();
@@ -721,7 +720,7 @@ mod tests {
         fn finish(self) {
             self.rig.paste.disconnected();
             self.placer.stop();
-            assert_eq!(THREAD.load(Ordering::Relaxed), 0, "the clipboard thread ended");
+            assert!(THREADS.lock().unwrap().is_empty(), "the clipboard thread ended");
             let left = unsafe { OleGetClipboard() }.is_ok_and(|d| unsafe { d.QueryGetData(&format(formats().descriptor, -1, TYMED_MEMORY)) } == S_OK);
             assert!(!left, "the files left the clipboard with the connection");
             std::fs::remove_dir_all(&self.dir).unwrap();
