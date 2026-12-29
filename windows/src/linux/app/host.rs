@@ -308,6 +308,7 @@ impl ThisComputer {
             files_open: status.map(|s| s.files_open.iter().map(|f| (f.id, f.name.clone())).collect()).unwrap_or_default(),
             // While nothing listens there is nothing to let in.
             firewall: status.filter(|s| s.lan_allowed && !s.listening.is_empty()).and_then(|s| self.firewall(s, service::can_allow(s.port))),
+            firewall_move: None,
         }
     }
 

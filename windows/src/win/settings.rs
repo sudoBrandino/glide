@@ -190,7 +190,17 @@ impl Page for Window {
         // Stop sharing (checked on a thread of its own; a dialog only if needed).
         super::usb::check_shared(h, false);
         if let Some(host) = &self.host {
-            host.check_firewall(h, false);
+            if let Some(after) = super::glide_app::take_after_switch() {
+                if after.switched {
+                    self.view.borrow_mut().say(
+                        "Switched to Glide for all users. If Glide was pinned to the taskbar, unpin the old icon and pin Glide again.".into(),
+                        false,
+                    );
+                }
+                host.move_firewall(h, Some(after.from_switch));
+            } else {
+                host.check_firewall(h, false);
+            }
             unsafe { SetTimer(Some(h), 0x6c, 500, Some(tick)) };
         }
         if crate::util::test_hook("GLIDE_SETTINGS_DUMP").is_some() {
@@ -243,7 +253,11 @@ impl Window {
     /// Show what the app knows now.
     fn follow(&self) {
         let (Some(host), false) = (&self.host, self.window.get().is_invalid()) else { return };
-        host.poll();
+        if let Some((text, problem)) = host.poll() {
+            if let Ok(mut v) = self.view.try_borrow_mut() {
+                v.say(text, problem);
+            }
+        }
         #[cfg(feature = "secure-screens")]
         if let Some((text, problem)) = host.secure.poll() {
             if let Ok(mut v) = self.view.try_borrow_mut() {
@@ -364,6 +378,10 @@ impl Window {
             Action::AllowSecure | Action::RemoveSecure(_) => {}
             Action::RepairNow => self.host(|x| {
                 x.check_firewall(h, true);
+                Ok(())
+            }),
+            Action::MoveFirewall => self.host(|x| {
+                x.move_firewall(h, None);
                 Ok(())
             }),
         }
@@ -545,7 +563,7 @@ mod tests {
             Action::Save | Action::CopyViewerKey | Action::CopyAddress | Action::CopyKey | Action::CopyFirewall | Action::Close => false,
             Action::Allow(_) | Action::ShowFiles(_) | Action::AllowPower(_) | Action::AllowPrivacy(_) | Action::Remove(_) => false,
             Action::Anywhere(_) | Action::AnywhereOff | Action::AnywhereSeen => false,
-            Action::CheckFirewall | Action::RepairFirewall | Action::RepairNow | Action::AllowSecure | Action::RemoveSecure(_) => false,
+            Action::CheckFirewall | Action::RepairFirewall | Action::RepairNow | Action::MoveFirewall | Action::AllowSecure | Action::RemoveSecure(_) => false,
         }
     }
 

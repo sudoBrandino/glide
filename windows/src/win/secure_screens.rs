@@ -1,7 +1,7 @@
 //! Administrator prompts and the lock screen in Settings → This computer. **Unreleased**, as `crate::secure`.
 //! It asks on threads of its own, because the answers can take seconds, and the window looks at what is there.
 
-use crate::secure::settings::{key, said, shown, End, State};
+use crate::secure::settings::{key, said, shown, switch_guide_text, End, State, RELEASES_URL};
 use crate::secure::win::settings as ask;
 use crate::ui::settings::Secure;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, HWND};
 use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
-use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+use windows::Win32::UI::Shell::{ShellExecuteExW, ShellExecuteW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 const EVERY: Duration = Duration::from_secs(2);
@@ -75,13 +75,35 @@ impl SecureScreens {
     }
 
     /// Windows asks for an administrator, and then the set-up window opens on a desktop of its own.
+    /// On a per-user install, opens the guided switch to the machine installer instead.
     pub fn set_up(&self, owner: HWND) {
-        if self.with(|s| std::mem::replace(&mut s.open, true)) {
-            return;
-        }
+        let per_user = self.with(|s| {
+            if s.open {
+                return Err(());
+            }
+            match &s.state {
+                Some(Ok(State::PerUser { waiting: true, .. })) => Err(()),
+                Some(Ok(State::PerUser { narrowed_firewall, waiting: false })) => {
+                    s.open = true;
+                    Ok(Some(*narrowed_firewall))
+                }
+                _ => {
+                    s.open = true;
+                    Ok(None)
+                }
+            }
+        });
+        let Ok(per_user) = per_user else { return };
         let (me, owner) = (self.clone(), owner.0 as isize);
         std::thread::spawn(move || {
-            let end = run(HWND(owner as *mut _)).unwrap_or_else(|e| {
+            let owner = HWND(owner as *mut _);
+            if let Some(narrowed) = per_user {
+                guide_switch(owner, narrowed);
+                me.look();
+                me.with(|s| s.open = false);
+                return;
+            }
+            let end = run(owner).unwrap_or_else(|e| {
                 crate::viewer_log!("administrator prompts and lock screen: set-up: {e}");
                 End::Failed
             });
@@ -92,6 +114,22 @@ impl SecureScreens {
             });
         });
     }
+}
+
+/// Guided switch (Steps 1–3): explains what stays/changes, warns if firewall rules are narrowed
+/// or the PC is currently controlled, opens GitHub Releases, and starts watching for the MSI.
+fn guide_switch(owner: HWND, narrowed: bool) {
+    use super::prompt::{self, Kind, Mark};
+    let text = super::approval::with_note(&switch_guide_text(narrowed));
+    if !prompt::confirm(Some(owner), Mark::Info, "Switch to Glide for all users?", &text, ("Open Releases page", Kind::Primary), "Cancel") {
+        return;
+    }
+    let url = HSTRING::from(RELEASES_URL);
+    // SAFETY: `url` is a valid null-terminated UTF-16 string that outlives the call.
+    unsafe {
+        ShellExecuteW(Some(owner), w!("open"), &url, None, None, SW_SHOWNORMAL);
+    }
+    super::glide_app::switch::watch_msi_switch();
 }
 
 /// Until that window is closed.

@@ -318,7 +318,7 @@ pub fn check_migration(old_exe: &Path, new_exe: &Path, off: &[String]) -> Result
 
 /// Would the MSI's standard rules let more in than those for `exe` do (`firewall::has_narrowed_rules`)?
 /// Asked before the MSI is there, which opens only the host's port unless it is told otherwise.
-#[cfg(feature = "secure-screens")]
+#[cfg(any(test, feature = "secure-screens"))]
 pub fn narrowed(exe: &Path) -> Result<bool, String> {
     let _com = Com::init();
     let s = snapshot_with(exe, "", &[])?;
