@@ -797,6 +797,7 @@ extension DisplayModeController {
         }
         let options = matchOptions(id: id)
         guard served == displayID, served == trackedDisplay, ActiveDisplay.isOnline(served),
+              CGDisplayIsInMirrorSet(served) == 0,
               ActiveDisplay.isVirtual(served) == (request.kind == .virtual),
               request.kind == .virtual ? options.virtual : options.physical else {
             matching.end(.refused)
@@ -817,7 +818,7 @@ extension DisplayModeController {
             return
         }
 
-        guard CGDisplayIsInMirrorSet(served) == 0, !fromMirror, let cur = currentMode(of: served),
+        guard !fromMirror, let cur = currentMode(of: served),
               settings.restore == nil || restoreTargetID() == served else { matching.end(.refused); return }
         let all = modes(of: served)
         guard let target = size.choose(from: all.map(\.info), current: cur) else { matching.end(.unavailable); return }

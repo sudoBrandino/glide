@@ -1018,9 +1018,10 @@ public enum HostMessage {
     case file(FileMessage)
     /// §3.4, only after the viewer's LatencyEnable.
     case frameTiming(FrameTiming)
+    /// Outcome of a session-only window resize or release (§3.3).
+    case displayMatchResult(token: UInt32, result: DisplayMatch.Result)
     /// Current display preference (`DisplayModePreference.wireValue`) and mode: "looks like" size in
     /// points, `hidpi` = Retina backing (§3.3). Sent after ServerHello and whenever it changes.
-    case displayMatchResult(token: UInt32, result: DisplayMatch.Result)
     case displayInfo(preference: UInt8, modeW: UInt16, modeH: UInt16, hidpi: Bool)
     /// §3.5 (caps bit 13 only): the Mac's displays in list order; `selected` 0 = following the default.
     case displayList(streamed: UInt32, selected: UInt32, displays: [DisplayDescriptor])
@@ -1202,7 +1203,7 @@ public enum HostMessage {
         case 0x81: return .frameTiming(try FrameTiming.read(&r))
         case 0x4B:
             let token = try r.u32()
-            guard let result = DisplayMatch.Result(rawValue: try r.u8()) else { throw WireError.malformed("DisplayMatchResult") }
+            guard let result = DisplayMatch.Result(rawValue: try r.u8()), r.remaining == 0 else { throw WireError.malformed("DisplayMatchResult") }
             return .displayMatchResult(token: token, result: result)
         case 0x05: return .displayInfo(preference: try r.u8(), modeW: try r.u16(), modeH: try r.u16(), hidpi: try r.u8() != 0)
         case 0x06:

@@ -296,6 +296,7 @@ public final class SessionLink: @unchecked Sendable {
     private var windowSettling: DispatchWorkItem?
     private var matchToken: UInt32 = 0
     private var matchRequest: DisplayMatch?
+    private var releaseToken: UInt32?
     private var matchTimeout: DispatchWorkItem?
     private var previousDisplay: UInt32?
     private var sentSize: (w: Int, h: Int)?
@@ -487,9 +488,13 @@ public final class SessionLink: @unchecked Sendable {
                     say("That display isn’t available. Choose a display again.")
                     return
                 }
+                // Selecting the checked item again should only reset local zoom.
+                // Releasing and rematching would flash the same physical screen twice.
+                if state.ipadDisplay == choice, restoring == current.id ||
+                    (matchRequest?.display == current.id && state.matchResult != .unavailable) { return }
                 chooseFit(choice)
                 if current.id != state.displays?.streamed {
-                    previousDisplay = state.displays?.streamed
+                    previousDisplay = state.displays?.selected
                     restoring = current.id
                     write(.selectDisplay(id: current.id))
                     return
@@ -515,7 +520,12 @@ public final class SessionLink: @unchecked Sendable {
             self.windowLeft()
             if self.state.phase == .streaming, let v = self.state.video { self.video?.reset(codec: v.codec) }
             // Others are still looked at: only this picture stops.
-            if self.streams.areShown { self.streams.showMain(false) }
+            if self.streams.areShown {
+                // Closing the main stream also releases its mode on the Mac. Preserve
+                // the choice for when it comes back beside the other windows.
+                self.stopMatching()
+                self.streams.showMain(false)
+            }
         }
     }
 
@@ -1514,6 +1524,7 @@ public final class SessionLink: @unchecked Sendable {
         case let .hostType(t):
             state.host = t
             pads.host = t
+            followWindow()
             if let e = store.update({ $0.markSystem(t, id: self.setup.connectionID, target: self.setup.target) }) { log("\(e)") }
             publish()
         case let .awayServer(m): heardAwayServer(m)
@@ -1782,6 +1793,7 @@ public final class SessionLink: @unchecked Sendable {
         matchTimeout = nil
         if let old = matchRequest, state.matchResult == .matched || state.matchResult == nil {
             matchToken &+= 1
+            releaseToken = matchToken
             write(.matchDisplay(DisplayMatch(token: matchToken, display: old.display, virtual: false, size: nil)))
         }
         matchRequest = nil
@@ -1794,6 +1806,7 @@ public final class SessionLink: @unchecked Sendable {
               let shown = state.shownDisplay, state.ipadDisplay?.applies(to: shown) == true else { return }
         guard matchRequest?.display != shown.id || matchRequest?.size != target else { return }
         matchToken &+= 1
+        releaseToken = nil
         let request = DisplayMatch(token: matchToken, display: shown.id, virtual: shown.isGlideVirtual, size: target)
         matchRequest = request
         state.matchResult = nil
@@ -1807,6 +1820,13 @@ public final class SessionLink: @unchecked Sendable {
     }
 
     private func matched(_ token: UInt32, _ result: DisplayMatch.Result) {
+        if token == releaseToken {
+            releaseToken = nil
+            if result == .refused {
+                say("The Mac couldn’t restore its previous resolution. Check Displays on the Mac.", seconds: 8)
+            }
+            return
+        }
         guard token == matchRequest?.token else { return }
         matchTimeout?.cancel()
         matchTimeout = nil
@@ -1820,7 +1840,9 @@ public final class SessionLink: @unchecked Sendable {
             say(state.fittedWorkspace == nil
                 ? "No matching mode. Showing the whole desktop. For a separate workspace, enable an extra virtual display on the Mac and reconnect."
                 : "No matching mode. Showing the whole desktop. Choose Match iPad for a separate workspace.", seconds: 8)
-        case .overridden, .released: failedMatch("The display changed on the Mac.")
+        case .overridden, .released:
+            previousDisplay = nil  // Never undo a change made on the Mac.
+            failedMatch("The display changed on the Mac.")
         case .refused: failedMatch("The Mac couldn’t match this window.")
         }
         publish()
@@ -1829,7 +1851,7 @@ public final class SessionLink: @unchecked Sendable {
     private func failedMatch(_ reason: String) {
         let back = previousDisplay
         chooseFit(.whole)
-        if let back, back != state.displays?.streamed { write(.selectDisplay(id: back)) }
+        if let back, back != state.displays?.selected { write(.selectDisplay(id: back)) }
         say(reason + " Showing the whole desktop.", seconds: 6)
     }
 
@@ -2047,6 +2069,7 @@ public final class SessionLink: @unchecked Sendable {
         matchTimeout?.cancel()
         matchTimeout = nil
         matchRequest = nil
+        releaseToken = nil
         previousDisplay = nil
         state.ipadDisplay = nil
         state.matchResult = nil

@@ -71,6 +71,8 @@ final class MatchIPadTests: XCTestCase {
         let answer = HostMessage.displayMatchResult(token: 2, result: .matched).encoded
         XCTAssertEqual(answer.hex, v["matched"])
         XCTAssertEqual(try HostMessage.decode(answer).encoded, answer)
+        XCTAssertThrowsError(try HostMessage.decode(answer + Data([0])))
+        XCTAssertThrowsError(try HostMessage.decode(answer.dropLast() + Data([255])))
         for index in [6, 10, 12, 14] {
             var bytes = ClientMessage.matchDisplay(physical).encoded
             bytes[index] = 0
@@ -163,5 +165,64 @@ final class MatchIPadTests: XCTestCase {
             XCTAssertEqual(c.state.ipadDisplay, pad ? .whole : nil)
             XCTAssertFalse(host.log.contains("MatchWindow"))
         }
+    }
+
+    func testRepeatedChoicesAndFailedRelease() throws {
+        let (host, c) = try session(["--display-match-failure", "restore"])
+        let d = try XCTUnwrap(c.state.shownDisplay)
+        let choice = IPadDisplayChoice.physical(d.identity)
+        c.link.chooseIPadDisplay(choice, on: d)
+        XCTAssertTrue(until(5) { c.state.matchResult == .matched }, host.log)
+        c.link.chooseIPadDisplay(choice, on: d)
+        c.link.queue.sync {}
+        XCTAssertEqual(c.state.matchResult, .matched)
+
+        // Make a new size request while the mock cannot send its reply.
+        host.freeze(true)
+        defer { host.freeze(false) }
+        c.link.setIPadWindow(CGSize(width: 1200, height: 900))
+        XCTAssertTrue(until(5) { c.state.matchResult == nil }, host.log)
+        c.link.chooseIPadDisplay(choice, on: d)
+        c.link.queue.sync {}
+        host.freeze(false)
+        XCTAssertTrue(until(5) { c.state.matchResult == .matched && c.state.shownDisplay?.width == 1200 }, host.log)
+        c.link.chooseIPadDisplay(.whole)
+        XCTAssertTrue(until(5) { c.notices.contains { $0.contains("restore its previous resolution") } }, host.log)
+        XCTAssertEqual(c.notices.filter { $0.contains("couldn’t") }.count, 1)
+        XCTAssertEqual(c.state.ipadDisplay, .whole)
+        XCTAssertNil(c.state.matchResult)
+        XCTAssertEqual(host.log.components(separatedBy: "MatchWindow").count - 1, 3, host.log)
+    }
+
+    func testLateReleaseRepliesCannotUndoANewerChoice() throws {
+        let (host, c) = try session(["--display-match-failure", "late-restore"])
+        let d = try XCTUnwrap(c.state.shownDisplay)
+        c.link.chooseIPadDisplay(.physical(d.identity), on: d)
+        XCTAssertTrue(until(5) { c.state.matchResult == .matched }, host.log)
+        let workspace = try XCTUnwrap(c.state.fittedWorkspace)
+        c.link.chooseIPadDisplay(.virtual, on: workspace)
+        XCTAssertTrue(until(5) { c.state.matchResult == .matched && c.state.shownDisplay?.id == workspace.id }, host.log)
+        // The reply to this selection follows both stale failures on the same channel.
+        let shown = { c.notices.filter { $0.hasPrefix("Showing ") }.count }
+        let before = shown()
+        c.link.selectDisplay(workspace.id)
+        XCTAssertTrue(until(5) { shown() > before }, host.log)
+        XCTAssertEqual(c.state.ipadDisplay, .virtual)
+        XCTAssertEqual(c.state.matchResult, .matched)
+        XCTAssertFalse(c.notices.contains { $0.contains("couldn’t") })
+        XCTAssertEqual(host.log.components(separatedBy: "MatchWindow").count - 1, 3, host.log)
+    }
+
+    func testFailedVirtualResizeRollsBackSelectionAndAllowsRetry() throws {
+        let (host, c) = try session(["--display-match-failure", "virtual"])
+        let original = try XCTUnwrap(c.state.shownDisplay)
+        let workspace = try XCTUnwrap(c.state.fittedWorkspace)
+        c.link.chooseIPadDisplay(.virtual, on: workspace)
+        XCTAssertTrue(until(5) { c.state.ipadDisplay == .whole && c.state.shownDisplay == original }, host.log)
+        XCTAssertEqual(c.state.displays?.selected, 0)
+        XCTAssertTrue(host.log.contains("SelectDisplay automatic"), host.log)
+        c.link.chooseIPadDisplay(.virtual, on: workspace)
+        XCTAssertTrue(until(5) { c.state.matchResult == .matched && c.state.shownDisplay?.id == workspace.id }, host.log)
+        XCTAssertEqual(c.state.ipadDisplay, .virtual)
     }
 }

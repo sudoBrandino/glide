@@ -156,7 +156,8 @@ final class SessionModel: PictureModel {
 
     func chooseDisplayFit(_ choice: IPadDisplayChoice?, on display: DisplayDescriptor? = nil) {
         showsBar = false
-        controls.fitDesktop(choice != nil)
+        // A new choice takes effect in follow once the link validates the display.
+        if state.ipadDisplay == choice { controls.fitDesktop(choice != nil) }
         link.chooseIPadDisplay(choice, on: display)
     }
 

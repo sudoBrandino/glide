@@ -1591,7 +1591,9 @@ final class Session: @unchecked Sendable {
             for i in ds.indices {
                 let virtual = ActiveDisplay.isVirtual(ds[i].id)
                 if virtual { ds[i].flags |= DisplayDescriptor.flagVirtual }
-                if virtual ? offers.virtual : offers.physical { ds[i].flags |= DisplayDescriptor.flagMatch }
+                if (virtual ? offers.virtual : offers.physical), CGDisplayIsInMirrorSet(ds[i].id) == 0 {
+                    ds[i].flags |= DisplayDescriptor.flagMatch
+                }
             }
         }
         let streamed = mainClosed ? 0 : displayLock.withLock { announcedDisplay } ?? ActiveDisplay.current()
