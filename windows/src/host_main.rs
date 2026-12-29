@@ -1191,7 +1191,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
                 #[cfg(windows)]
                 crate::host::win::session::run_files(a, &opts, stop);
                 #[cfg(all(target_os = "linux", feature = "linux-desktop"))]
-                crate::host::session::run_files(&crate::host::linux::Linux::new(), a, &opts, stop);
+                crate::host::session::run_files(&crate::host::linux::Linux::for_files(), a, &opts, stop);
                 #[cfg(not(any(windows, all(target_os = "linux", feature = "linux-desktop"))))]
                 log("this build has no files to show");
             } else {
