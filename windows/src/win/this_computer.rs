@@ -19,21 +19,27 @@ use crate::ui::computers::Tone;
 use crate::ui::settings::{Anywhere, Firewall, Host, Paired};
 use crate::win::firewall as fw;
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use windows::Win32::Foundation::HWND;
 
-/// How the repair ended (Err: Windows didn't allow it, and what to say), the check, the agent's
-/// port and reverse connect's (when used).
-type Checked = (Option<Result<Repaired, &'static str>>, Option<AppCheck>, u16, Option<u16>);
+/// Result of a background firewall check, repair, or per-user rule move.
+struct Checked {
+    repaired: Option<Result<Repaired, &'static str>>,
+    result: Option<AppCheck>,
+    port: u16,
+    reverse: Option<u16>,
+    firewall_move: Option<String>,
+    note: Option<(String, bool)>,
+}
 
 pub struct ThisComputer {
     exe: PathBuf,
-    /// The repair's exit code (None: no repair, or it didn't finish), the check after it, and the
-    /// ports it checked.
+    /// In-flight firewall check, repair, or migration.
     pending: RefCell<Option<mpsc::Receiver<Checked>>>,
     repairable: Cell<bool>,
     firewall: RefCell<(String, Tone)>,
+    firewall_move: RefCell<Option<String>>,
     #[cfg(feature = "secure-screens")]
     pub secure: super::secure_screens::SecureScreens,
 }
@@ -143,6 +149,7 @@ impl ThisComputer {
             pending: RefCell::default(),
             repairable: Cell::new(false),
             firewall: RefCell::default(),
+            firewall_move: RefCell::default(),
             #[cfg(feature = "secure-screens")]
             secure: Default::default(),
         })
@@ -156,6 +163,7 @@ impl ThisComputer {
         let open = v.status.as_ref().and_then(|s| s.pairing_left).filter(|_| v.allow);
         let busy = self.pending.borrow().is_some();
         let (text, tone) = self.firewall.borrow().clone();
+        let firewall_move = self.firewall_move.borrow().clone();
         Host {
             allow: v.allow,
             forced: v.forced,
@@ -186,6 +194,7 @@ impl ThisComputer {
             files: trust().is_none_or(|t| crate::host::files::folders_on(&t.current())),
             files_open: v.status.as_ref().map(|s| s.files_open.iter().map(|f| (f.id, f.name.clone())).collect()).unwrap_or_default(),
             firewall: (v.allow || app::firewall_ports().1.is_some()).then(|| Firewall { text, tone, busy, can_repair: self.repairable.get(), can_check: true, command: None }),
+            firewall_move,
         }
     }
 
@@ -264,6 +273,14 @@ impl ThisComputer {
                 }
                 checked.ok().map(|(c, _)| c)
             };
+            if repair {
+                if let Some(move_note) = pending_move(&exe, port, reverse) {
+                    crate::viewer_log!("firewall repair: refused while previous rules or scan remain pending");
+                    let result = fw::app_check(&exe, port, reverse).ok();
+                    let _ = tx.send(Checked { repaired: None, result, port, reverse, firewall_move: Some(move_note), note: None });
+                    return;
+                }
+            }
             let repaired = repair.then(|| {
                 log("before Repair");
                 // This window owns the UAC prompt (closed meanwhile, the prompt just has no owner).
@@ -271,28 +288,106 @@ impl ThisComputer {
             });
             if let Some(Err(e)) = repaired {
                 crate::viewer_log!("firewall repair: {e}");
-                let _ = tx.send((repaired, None, port, reverse));
+                let firewall_move = pending_move(&exe, port, reverse);
+                let _ = tx.send(Checked { repaired, result: None, port, reverse, firewall_move, note: None });
                 return;
             }
             let result = if repaired.is_some() { log("after Repair") } else { fw::app_check(&exe, port, reverse).ok() };
-            let _ = tx.send((repaired, result, port, reverse));
+            let firewall_move = pending_move(&exe, port, reverse);
+            let _ = tx.send(Checked { repaired, result, port, reverse, firewall_move, note: None });
         });
     }
 
-    /// Take what a check found.
-    pub fn poll(&self) {
-        let result = self.pending.borrow().as_ref().and_then(|rx| match rx.try_recv() {
+    /// Review and move firewall rules from a previous per-user install (or re-disable MSI rules
+    /// that an upgrade turned back on). `after_switch`: `Some(from_switch)` when triggered right
+    /// after takeover (`true` opens Secure Screens set-up once firewall rules are settled); `None`
+    /// when requested from the button in This computer.
+    pub fn move_firewall(&self, h: HWND, after_switch: Option<bool>) {
+        if self.pending.borrow().is_some() {
+            return;
+        }
+        let (port, reverse) = app::firewall_ports();
+        let exe = self.exe.clone();
+        let (tx, rx) = mpsc::channel();
+        self.pending.replace(Some(rx));
+        self.repairable.set(false);
+        self.firewall.replace(("Checking Windows Firewall…".into(), Tone::Idle));
+        let owner = h.0 as isize;
+        #[cfg(feature = "secure-screens")]
+        let secure = self.secure.clone();
+        std::thread::spawn(move || {
+            let owner = HWND(owner as *mut _);
+            let mut note = None;
+            let mut done = true;
+            if !super::packaged::is_packaged() && app::msi_installed(&exe) {
+                match migration_sources(&exe) {
+                    Ok(sources) => {
+                        let mut notes = Vec::new();
+                        let mut moved_any = false;
+                        // Migrate each per-user path found directly in admin-protected Windows Firewall,
+                        // or run a self-check (`""`) to re-disable MSI rules re-enabled by an upgrade.
+                        let targets: Vec<PathBuf> = if sources.is_empty() { vec![PathBuf::new()] } else { sources };
+                        for old_path in targets {
+                            match fw::apply_migration(owner, &old_path, &exe, port, reverse) {
+                                Ok(fw::MigrationApplied::Done { changed, notes: remaining }) => {
+                                    moved_any |= changed;
+                                    notes.extend(remaining);
+                                }
+                                Ok(fw::MigrationApplied::Later) => {
+                                    done = false;
+                                    break;
+                                }
+                                Err(e) => {
+                                    done = false;
+                                    note = Some((e.to_string(), true));
+                                    break;
+                                }
+                            }
+                        }
+                        if done {
+                            if !notes.is_empty() {
+                                super::prompt::say(Some(owner), super::prompt::Mark::Info, "Firewall rules left for you", &notes.join("\n\n"));
+                            } else if after_switch.is_none() && moved_any {
+                                note = Some(("Glide’s firewall rules were moved.".into(), false));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        crate::viewer_log!("firewall move scan: {e}");
+                        done = false;
+                        note = Some(("Glide couldn’t read Windows Firewall. No changes made.".into(), true));
+                    }
+                }
+            }
+            let result = fw::app_check(&exe, port, reverse).ok();
+            let firewall_move = pending_move(&exe, port, reverse);
+            let _ = tx.send(Checked { repaired: None, result, port, reverse, firewall_move, note });
+            #[cfg(feature = "secure-screens")]
+            if after_switch == Some(true) && done && super::secure_screens::can_auto_setup() {
+                secure.set_up(owner);
+            }
+            #[cfg(not(feature = "secure-screens"))]
+            let _ = done;
+        });
+    }
+
+    /// Take what a check or rule move found. Returns an optional toast `(text, problem)`.
+    pub fn poll(&self) -> Option<(String, bool)> {
+        let checked = self.pending.borrow().as_ref().and_then(|rx| match rx.try_recv() {
             Ok(value) => Some(value),
             Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => Some((None, None, 0, None)),
-        });
-        let Some((repaired, result, port, reverse)) = result else { return };
+            Err(mpsc::TryRecvError::Disconnected) => Some(Checked { repaired: None, result: None, port: 0, reverse: None, firewall_move: self.firewall_move.borrow().clone(), note: None }),
+        })?;
         self.pending.take();
+        let Checked { repaired, result, port, reverse, firewall_move, note } = checked;
+        // Repair installs broad defaults. Resolve the previous restrictions first.
+        let moving = firewall_move.is_some();
+        self.firewall_move.replace(firewall_move);
         if let Some(Err(e)) = repaired {
             // Windows didn't allow it (UAC cancelled): nothing changed, Repair stays.
             self.firewall.replace((e.into(), Tone::Attention));
-            self.repairable.set(true);
-            return;
+            self.repairable.set(!moving);
+            return note;
         }
         let repaired = repaired.and_then(Result::ok);
         // The app's note (status line, tray) follows what this window found.
@@ -301,7 +396,7 @@ impl ThisComputer {
         }
         let reverse_port = reverse.unwrap_or(crate::protocol::DEFAULT_PORT);
         let refused = repaired == Some(Repaired::Refused);
-        self.repairable.set(!refused && result.is_some_and(AppCheck::can_repair));
+        self.repairable.set(!moving && !refused && result.is_some_and(AppCheck::can_repair));
         let text = match result {
             None => "Glide couldn’t check Windows Firewall. Check again or ask your administrator.".into(),
             Some(r) if refused && !r.ok() => "A custom or managed firewall rule may block Glide, so Repair couldn't fix it. Ask your administrator to review it.".into(),
@@ -310,6 +405,73 @@ impl ThisComputer {
         };
         let good = result.is_some_and(|r| r.ok() && !r.can_repair()) && !matches!(repaired, Some(Repaired::Refused | Repaired::Failed));
         self.firewall.replace((text, if good { Tone::Good } else { Tone::Attention }));
+        note
+    }
+}
+
+fn migration_sources(exe: &Path) -> Result<Vec<PathBuf>, String> {
+    let roots = app::switch::user_profile_roots();
+    let mut sources = fw::find_per_user_rules(exe, &roots)?;
+    // HKCU `PreviousFirewallProgram` is only a hint, never authoritative: include it only when
+    // verified as a real per-user candidate and not already discovered from Windows Firewall.
+    if let Some(hint) = app::switch::pending(exe)
+        .filter(|p| app::switch::is_verified_candidate(p, exe))
+        .filter(|p| !sources.iter().any(|s| crate::setup::same_path(s, p)))
+    {
+        sources.push(hint);
+    }
+    Ok(sources)
+}
+
+fn pending_move(exe: &Path, port: u16, reverse: Option<u16>) -> Option<String> {
+    if super::packaged::is_packaged() || !app::msi_installed(exe) {
+        return None;
+    }
+    // A missing HKCU reminder cannot prove that adding wide defaults is safe.
+    const RETRY: &str = "Glide couldn’t check for previous Windows Firewall rules. Check again before repairing the firewall.";
+    let sources = match migration_sources(exe) {
+        Ok(s) => s,
+        Err(e) => {
+            crate::viewer_log!("firewall move scan: {e}");
+            return Some(RETRY.into());
+        }
+    };
+    let mut has_notes = false;
+    for old_path in &sources {
+        match fw::check_migration(old_path, exe, port, reverse) {
+            Ok((plan, _)) if plan.changes() => {
+                return Some("Your previous Glide left Windows Firewall rules behind. Review the changes and move or remove them.".into());
+            }
+            Ok((plan, _)) if !plan.policy_notes.is_empty() => {
+                has_notes = true;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                crate::viewer_log!("firewall move check: {e}");
+                return Some(RETRY.into());
+            }
+        }
+    }
+    if has_notes {
+        return Some("Some Windows Firewall rules from your previous Glide need manual review in Windows Firewall.".into());
+    }
+    // Also check `exe` itself for MSI rules re-enabled by an upgrade (derived from admin-protected
+    // Windows Firewall state via `self_narrowed`, plus `off` if present), even when no per-user
+    // rules remain and even if HKCU `DisabledMsiFirewallRules` was cleared.
+    match fw::check_migration(Path::new(""), exe, port, reverse) {
+        Ok((plan, _)) if plan.changes() => {
+            Some("An update turned a previously disabled Windows Firewall rule back on. Review the changes to turn it off again.".into())
+        }
+        Ok(_) => {
+            // Clear the HKCU reminder only once `INetFwPolicy2` confirms zero pending per-user
+            // rules and zero pending MSI re-disables remain for this user.
+            app::switch::clear_pending();
+            None
+        }
+        Err(e) => {
+            crate::viewer_log!("firewall move check: {e}");
+            Some(RETRY.into())
+        }
     }
 }
 

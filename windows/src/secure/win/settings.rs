@@ -26,6 +26,11 @@ pub fn state() -> Result<State> {
     }
 }
 
+/// Whether group policy allows administrator prompts and the lock screen.
+pub fn policy_allows() -> bool {
+    wts::policy().allows()
+}
+
 /// Ends what this computer may do for this account.
 pub fn remove(viewer: Key) -> Result<()> {
     match ask(&Ask::Remove(viewer))? {

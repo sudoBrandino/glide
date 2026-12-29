@@ -30,12 +30,18 @@ pub const PAIR_FLAG: &str = "--pair";
 pub const SETTINGS_FLAG: &str = "--settings";
 /// Ask the running Glide app for live sessions (`install.ps1`, #104).
 pub const SESSIONS_FLAG: &str = "--sessions";
+/// Resume the guided switch to the machine install (boolean only; never carries a path).
+#[cfg(windows)]
+pub const FROM_SWITCH_FLAG: &str = "--from-switch";
 
 /// What a launch of the app asks for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AppLaunch {
     /// Started at sign-in (`--background`, or the old `--startup`).
     pub background: bool,
+    /// Resume the guide. The old path is never taken from the command line.
+    #[cfg(windows)]
+    pub from_switch: bool,
     /// Open Settings → This computer.
     pub this_computer: bool,
     /// Open the pairing window too.
@@ -147,6 +153,10 @@ pub fn role(argv: &[String]) -> Result<Role, String> {
         }
         #[cfg(windows)]
         crate::win::update::FINISH_FLAG if argv.len() == 1 => return Ok(Role::FinishUpdate),
+        #[cfg(windows)]
+        FROM_SWITCH_FLAG if argv.len() == 1 => return Ok(Role::App(AppLaunch { from_switch: true, this_computer: true, ..Default::default() })),
+        #[cfg(windows)]
+        FROM_SWITCH_FLAG => return Err(format!("{FROM_SWITCH_FLAG} takes no other options")),
         SESSIONS_FLAG if argv.len() == 1 => return Ok(Role::Sessions),
         SESSIONS_FLAG => return Err(format!("{SESSIONS_FLAG} takes no other options")),
         _ => {}
@@ -274,6 +284,14 @@ mod tests {
 
     fn v(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn switch_has_no_path_or_other_arguments() {
+        assert!(matches!(role(&v(&["--from-switch"])), Ok(Role::App(AppLaunch { from_switch: true, .. }))));
+        assert!(role(&v(&["--from-switch", r"C:\Local"])).is_err());
+        assert!(role(&v(&["--background", "--from-switch"])).is_err());
     }
 
     #[test]

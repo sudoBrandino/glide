@@ -42,8 +42,8 @@ pub struct Side {
     pub exe: PathBuf,
     /// Ids of the session windows open or starting.
     pub open: fn() -> Vec<String>,
-    /// A session process for this id was started (`true`), or it ended (`false`).
-    pub launched: fn(&str, bool),
+    /// Reserve a session before spawn (true), or release it (false). Refuse during a switch.
+    pub launched: fn(&str, bool) -> bool,
     pub quitting: fn() -> bool,
     /// Listening on a port the app's start-up firewall check didn't cover (reverse connect was
     /// turned on, or the port changed, while Glide ran): check Windows Firewall again.
@@ -101,7 +101,12 @@ fn run(side: Side) {
     let mut first = true;
     loop {
         if (side.quitting)() {
-            return;
+            // A failed handover resumes the same app. Release the port now and
+            // keep the worker available until either it resumes or the app exits.
+            bound = None;
+            first = true;
+            std::thread::sleep(POLL);
+            continue;
         }
         if first || checked.elapsed() >= RECHECK {
             first = false;
@@ -198,9 +203,11 @@ fn answer(side: &Side, cfg: &crate::config::Config, backoff: &Arc<Mutex<Backoff>
         }
     }
     crate::viewer_log!("reverse connect: {ip} connected; opening a window for {} ({}), as set for it", caller.name, caller.id);
+    if !(side.launched)(&caller.id, true) {
+        return false;
+    }
     match hand_over(&side.exe, &caller, &stream) {
         Ok(mut child) => {
-            (side.launched)(&caller.id, true);
             let (launched, backoff, id) = (side.launched, backoff.clone(), caller.id.clone());
             let waiter = std::thread::Builder::new().name("glide-reverse-session".into()).spawn(move || {
                 // Keep our descriptor until the session has its own (it says so on stdout, or
@@ -232,6 +239,7 @@ fn answer(side: &Side, cfg: &crate::config::Config, backoff: &Arc<Mutex<Backoff>
             true
         }
         Err(e) => {
+            (side.launched)(&caller.id, false);
             crate::viewer_log!("reverse connect: can't open a window for {}: {e}", caller.name);
             false
         }

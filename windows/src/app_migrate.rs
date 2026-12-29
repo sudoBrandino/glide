@@ -10,7 +10,7 @@
 //! Glide when I sign in" (config.json `open_at_signin`) starts on when the viewer was set to
 //! (the HKCU Run value "Glide Viewer"). Both are decided once and then saved.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The one sign-in entry (HKCU, and HKLM for an MSI with HOSTAUTOSTART=1).
 pub const RUN_VALUE: &str = "Glide";
@@ -174,6 +174,99 @@ pub fn retarget(current: Option<&Path>, current_exists: bool, glide_exe: &Path) 
     }
 }
 
+/// A version from an installed program's file properties, including release candidates.
+pub fn msi_version_ready(running: &str, installed: &str) -> bool {
+    use crate::update::version::Version;
+    matches!((Version::parse(running), Version::parse(installed)), (Some(a), Some(b)) if a <= b)
+}
+
+/// During takeover the old program deliberately still exists until its entries are safe.
+pub fn retarget_for_msi(current: Option<&Path>, current_exists: bool, msi_exe: &Path, old_dir: &Path) -> bool {
+    retarget(current, current_exists, msi_exe)
+        || current.is_some_and(|t| !crate::setup::same_path(t, msi_exe) && is_ours(t, &old_dir.join("Glide.exe")))
+}
+
+/// Only ordinary absolute paths on a drive. Reject aliases, traversal and system folders
+/// before the Windows side checks the actual directory chain for reparse points.
+pub fn is_safe_per_user_dir(old_dir: &Path, msi_dir: &Path) -> bool {
+    let Some(path) = old_dir.to_str() else { return false };
+    let path = path.replace('/', "\\").to_lowercase();
+    let path = path.trim_end_matches('\\');
+    let Some((drive, rest)) = path.split_once(":\\") else { return false };
+    if drive.len() != 1 || !drive.as_bytes()[0].is_ascii_alphabetic() || rest.contains([':', '\0']) {
+        return false;
+    }
+    if rest.split('\\').any(|part| part.is_empty() || part.ends_with(['.', ' ']) || matches!(part, "windows" | "program files" | "program files (x86)" | "programdata")) {
+        return false;
+    }
+    let msi = crate::firewall::norm_path(&msi_dir.to_string_lossy());
+    !msi.is_empty() && path != msi && !path.starts_with(&format!("{msi}\\")) && !msi.starts_with(&format!("{path}\\"))
+}
+
+pub fn removable_per_user_files<'a>(names: &[&'a str]) -> Vec<&'a str> {
+    names.iter().copied().filter(|n| EXE_NAMES.iter().any(|exe| n.eq_ignore_ascii_case(exe)) || n.eq_ignore_ascii_case(crate::update::swap::FOLDER)).collect()
+}
+
+/// Whether `path` lives strictly inside `profile_dir` (e.g. `%USERPROFILE%` or `%LOCALAPPDATA%`):
+/// case-insensitive, slash-normalized, and never matching a sibling prefix like `C:\Users\me2`.
+pub fn is_under_user_profile(path: &Path, profile_dir: &Path) -> bool {
+    let p = crate::firewall::norm_path(&path.to_string_lossy());
+    let base = crate::firewall::norm_path(&profile_dir.to_string_lossy());
+    if p.is_empty() || base.is_empty() {
+        return false;
+    }
+    p.strip_prefix(&base).is_some_and(|rest| rest.starts_with('\\') && rest.len() > 1)
+}
+
+/// Whether `app` is one of Glide's executables (`Glide.exe`, `glide-client.exe`, `glide-host.exe`)
+/// in a safe per-user folder under this user's `profile_roots` and distinct from `msi_exe`.
+/// Returns that folder's `Glide.exe` path so legacy forwarder rules map to the same install.
+pub fn per_user_firewall_program(app: &Path, msi_exe: &Path, profile_roots: &[PathBuf]) -> Option<PathBuf> {
+    let (dir, name) = split(app)?;
+    if !EXE_NAMES.iter().any(|e| e.eq_ignore_ascii_case(name)) {
+        return None;
+    }
+    let dir_trimmed = dir.trim_end_matches(['\\', '/']);
+    let (msi_dir, _) = split(msi_exe)?;
+    if !is_safe_per_user_dir(Path::new(dir_trimmed), Path::new(msi_dir)) {
+        return None;
+    }
+    if !profile_roots.iter().any(|root| is_under_user_profile(app, root)) {
+        return None;
+    }
+    Some(PathBuf::from(format!("{dir_trimmed}\\Glide.exe")))
+}
+
+/// Prefer LocalAppData. An entry on its own is also enough for a complete install
+/// (both forwarders beside Glide.exe). A lone portable copy needs matching entries.
+pub fn discover_candidates(
+    default_local: Option<&Path>,
+    run_target: Option<&Path>,
+    shortcut_target: Option<&Path>,
+    profile_roots: &[PathBuf],
+    msi_exe: Option<&Path>,
+    has_forwarders: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let msi_dir = msi_exe.and_then(split).map_or(r"C:\Program Files\Glide", |(dir, _)| dir);
+    let valid = |p: &Path| {
+        let Some((dir, name)) = split(p) else { return false };
+        name.eq_ignore_ascii_case("Glide.exe")
+            && is_safe_per_user_dir(Path::new(dir), Path::new(msi_dir))
+            && profile_roots.iter().any(|root| is_under_user_profile(p, root))
+    };
+    let mut out = Vec::new();
+    if let Some(local) = default_local.filter(|p| valid(p)) {
+        out.push(local.to_path_buf());
+    }
+    let both = run_target.zip(shortcut_target).is_some_and(|(a, b)| crate::setup::same_path(a, b));
+    for p in [run_target, shortcut_target].into_iter().flatten() {
+        if valid(p) && !out.iter().any(|o| crate::setup::same_path(o, p)) && (both || has_forwarders(p)) {
+            out.push(p.to_path_buf());
+        }
+    }
+    out
+}
+
 /// (folder, file name) of a Windows path, on any OS (`\` and `/` both separate).
 fn split(p: &Path) -> Option<(&str, &str)> {
     let s = p.to_str()?;
@@ -318,6 +411,119 @@ mod tests {
         assert!(keep_running(false, true, 0));
         assert!(keep_running(false, false, 1));
         assert!(!keep_running(false, false, 0));
+    }
+
+    #[test]
+    fn switching_keeps_newer_versions_and_other_copies() {
+        assert!(msi_version_ready("0.9.9", "0.10.0"));
+        assert!(msi_version_ready("1.0.0-rc.2", "1.0.0-rc.10"));
+        assert!(msi_version_ready("1.0.0", "1.0.0"));
+        for installed in ["0.9.4", "1.0.0-rc.9", "1.2", "1.0.1.exe", ""] {
+            assert!(!msi_version_ready("1.0.0", installed));
+        }
+        assert!(!msi_version_ready("unknown", "2.0.0"));
+        let msi = Path::new(r"C:\Program Files\Glide\Glide.exe");
+        let old = Path::new(r"C:\Local\Glide");
+        assert!(retarget_for_msi(None, false, msi, old));
+        assert!(retarget_for_msi(Some(Path::new(r"C:\Downloads\Glide.exe")), false, msi, old));
+        assert!(retarget_for_msi(Some(Path::new(r"c:\local\GLIDE\Glide.exe")), true, msi, old));
+        assert!(retarget_for_msi(Some(Path::new(r"C:\Local\Glide\glide-host.exe")), true, msi, old));
+        assert!(retarget_for_msi(Some(Path::new(r"C:\Local\Glide\glide-client.exe")), true, msi, old));
+        for path in [msi, Path::new(r"C:\Downloads\Glide.exe"), Path::new(r"C:\Local\Glide\other.exe")] {
+            assert!(!retarget_for_msi(Some(path), true, msi, old));
+        }
+    }
+
+    #[test]
+    fn switching_only_removes_known_names_in_a_separate_folder() {
+        let msi = Path::new(r"D:\apps\Glide");
+        assert!(is_safe_per_user_dir(Path::new(r"C:\Local\Glide\"), msi));
+        assert!(is_safe_per_user_dir(Path::new(r"C:\Users\me\AppData\Local\Glide"), Path::new(r"C:\Program Files\Glide")));
+        assert!(!is_safe_per_user_dir(Path::new(r"C:\Local\Glide"), Path::new("")));
+        for bad in [r"C:\", r"C:Glide", "Glide", r"\\server\Glide", r"C:\windows\Temp", r"C:\Program Files (x86)\Glide",
+            r"C:/PROGRAM FILES/Glide", r"C:\ProgramData\Glide", r"C:\Local\..\Bad", r"D:\apps", r"D:\Apps\Glide\", r"D:\apps\Glide\other", r"C:\folder.\foo"] {
+            assert!(!is_safe_per_user_dir(Path::new(bad), msi), "{bad}");
+        }
+        let names = ["GLIDE.exe", "glide-host.exe", "glide-client.exe", ".update", "host.log", "app.log", "app.log.1", ".update.bak", "notes.txt", r"..\Glide.exe", "config.json"];
+        assert_eq!(removable_per_user_files(&names), names[..4]);
+    }
+
+    #[test]
+    fn per_user_firewall_programs_stay_within_current_user_profile() {
+        let msi = Path::new(r"C:\Program Files\Glide\Glide.exe");
+        let roots = [PathBuf::from(r"C:\Users\me"), PathBuf::from(r"D:\LocalAppData\me")];
+
+        assert!(is_under_user_profile(Path::new(r"C:\Users\me\AppData\Local\Glide\Glide.exe"), Path::new(r"C:\Users\me")));
+        assert!(is_under_user_profile(Path::new(r"\\?\c:/users/ME/Glide.exe"), Path::new(r"C:\Users\me\")));
+        assert!(!is_under_user_profile(Path::new(r"C:\Users\me2\AppData\Local\Glide\Glide.exe"), Path::new(r"C:\Users\me")));
+        assert!(!is_under_user_profile(Path::new(r"C:\Users\me"), Path::new(r"C:\Users\me")));
+        assert!(!is_under_user_profile(Path::new(r"C:\Users\me\"), Path::new(r"C:\Users\me")));
+        assert!(!is_under_user_profile(Path::new(""), Path::new(r"C:\Users\me")));
+
+        assert_eq!(
+            per_user_firewall_program(Path::new(r"C:\Users\me\AppData\Local\Glide\Glide.exe"), msi, &roots),
+            Some(PathBuf::from(r"C:\Users\me\AppData\Local\Glide\Glide.exe"))
+        );
+        assert_eq!(
+            per_user_firewall_program(Path::new(r"C:\Users\me\AppData\Local\Glide\glide-host.exe"), msi, &roots),
+            Some(PathBuf::from(r"C:\Users\me\AppData\Local\Glide\Glide.exe"))
+        );
+        assert_eq!(
+            per_user_firewall_program(Path::new(r"D:\LocalAppData\me\Glide\glide-client.exe"), msi, &roots),
+            Some(PathBuf::from(r"D:\LocalAppData\me\Glide\Glide.exe"))
+        );
+        // Never touches another user's profile, system folders, traversal, or non-Glide executables.
+        for bad in [
+            r"C:\Users\you\AppData\Local\Glide\Glide.exe",
+            r"C:\Users\me2\AppData\Local\Glide\Glide.exe",
+            r"C:\Program Files\Glide\Glide.exe",
+            r"C:\Program Files\usbipd-win\usbipd.exe",
+            r"C:\Users\me\..\other\Glide.exe",
+            r"C:\Users\me\AppData\Local\Glide\other.exe",
+            r"D:\Tools\Glide\Glide.exe",
+        ] {
+            assert_eq!(per_user_firewall_program(Path::new(bad), msi, &roots), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn discover_candidates_prefers_localappdata_and_requires_corroboration_for_other_paths() {
+        let msi = Path::new(r"C:\Program Files\Glide\Glide.exe");
+        let roots = [PathBuf::from(r"C:\Users\me"), PathBuf::from(r"C:\Users\me\AppData\Local")];
+        let local = Path::new(r"C:\Users\me\AppData\Local\Glide\Glide.exe");
+        let custom = Path::new(r"C:\Users\me\Tools\Glide\Glide.exe");
+        let outside = Path::new(r"D:\Tools\Glide\Glide.exe");
+
+        // %LOCALAPPDATA%\Glide\Glide.exe is accepted without Run/Start Menu corroboration.
+        assert_eq!(discover_candidates(Some(local), None, None, &roots, Some(msi), |_| false), vec![local.to_path_buf()]);
+
+        // Uncorroborated Run-only or Start-Menu-only custom path is rejected.
+        assert_eq!(discover_candidates(Some(local), Some(custom), None, &roots, Some(msi), |_| false), vec![local.to_path_buf()]);
+        assert_eq!(discover_candidates(Some(local), None, Some(custom), &roots, Some(msi), |_| false), vec![local.to_path_buf()]);
+        assert!(discover_candidates(None, Some(custom), None, &roots, Some(msi), |_| false).is_empty());
+
+        // A complete install can have either entry alone. Sign-in is optional.
+        for (run, link) in [(Some(custom), None), (None, Some(custom))] {
+            assert_eq!(discover_candidates(None, run, link, &roots, Some(msi), |p| p == custom), [custom.to_path_buf()]);
+        }
+        assert!(discover_candidates(None, Some(outside), None, &roots, Some(msi), |_| true).is_empty());
+
+        // Corroborated Run + Start Menu inside USERPROFILE is accepted, after LOCALAPPDATA.
+        assert_eq!(
+            discover_candidates(Some(local), Some(custom), Some(Path::new(r"c:\users\ME\tools\glide\glide.exe")), &roots, Some(msi), |_| false),
+            vec![local.to_path_buf(), custom.to_path_buf()]
+        );
+
+        // Corroborated path matching LOCALAPPDATA is not duplicated.
+        assert_eq!(discover_candidates(Some(local), Some(local), Some(local), &roots, Some(msi), |_| false), vec![local.to_path_buf()]);
+
+        // Even corroborated Run + Start Menu outside USERPROFILE (or in another user's profile) is rejected.
+        assert!(discover_candidates(None, Some(outside), Some(outside), &roots, Some(msi), |_| false).is_empty());
+        let other = Path::new(r"C:\Users\you\AppData\Local\Glide\Glide.exe");
+        assert!(discover_candidates(None, Some(other), Some(other), &roots, Some(msi), |_| false).is_empty());
+        assert!(discover_candidates(None, Some(msi), Some(msi), &roots, Some(msi), |_| false).is_empty());
+        // Pre-MSI guidance (`msi_exe: None`) still accepts valid per-user paths.
+        assert_eq!(discover_candidates(Some(local), Some(custom), Some(custom), &roots, None, |_| false), vec![local.to_path_buf(), custom.to_path_buf()]);
     }
 
     #[test]

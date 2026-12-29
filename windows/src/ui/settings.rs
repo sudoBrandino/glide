@@ -93,6 +93,8 @@ pub enum Action {
     RepairFirewall,
     CopyFirewall,
     RepairNow,
+    /// Review and move Windows Firewall rules from a previous per-user install (Windows only).
+    MoveFirewall,
     /// Open the set-up window for administrator prompts and the lock screen. Windows asks for an administrator.
     AllowSecure,
     /// End that for a computer (after asking): its key.
@@ -197,6 +199,8 @@ pub struct Secure {
     pub head: String,
     /// What it is, or what is wrong.
     pub note: String,
+    /// The button's label (empty = "Set up…").
+    pub button: String,
     pub can_set_up: bool,
 }
 
@@ -233,6 +237,8 @@ pub struct Host {
     pub files_open: Vec<(u64, String)>,
     /// None: not shown (nothing listens).
     pub firewall: Option<Firewall>,
+    /// Pending Windows Firewall rule move from a previous per-user install (Windows only).
+    pub firewall_move: Option<String>,
     /// Paired computers may update Glide here. None: Glide doesn't update itself.
     pub updates: Option<bool>,
 }
@@ -646,6 +652,7 @@ impl Settings {
             self.anywhere(p, a, out);
         }
 
+        #[cfg(any(test, feature = "secure-screens"))]
         if let Some(s) = &h.secure {
             p.title("Administrator prompts and lock screen");
             let mut card = Card::new(p);
@@ -674,7 +681,9 @@ impl Settings {
                 });
                 card.line();
             }
-            if card.button("set-up-secure", &s.head, &s.note, "Set up…", "Set up administrator prompts and lock screen", s.can_set_up) {
+            let label = if s.button.is_empty() { "Set up…" } else { &s.button };
+            let spoken = if s.button.is_empty() { "Set up administrator prompts and lock screen" } else { &s.button };
+            if card.button("set-up-secure", &s.head, &s.note, label, spoken, s.can_set_up) {
                 out.push(Action::AllowSecure);
             }
             card.end();
@@ -703,52 +712,63 @@ impl Settings {
             card.end();
         }
 
-        if let Some(f) = &h.firewall {
+        if h.firewall.is_some() || h.firewall_move.is_some() {
             let linux = self.facts.system == System::Linux;
             p.title(if linux { "Firewall" } else { "Windows Firewall" });
             let mut card = Card::new(p);
-            card.row(H_CONTROL, |ui, r| {
-                let ink = if f.busy { c.faint } else { tone(&c, f.tone) };
-                let mid = pos2(r.left() + 10.0, r.top() + 18.0);
-                match (f.busy, f.tone) {
-                    (true, _) => w::spinner(ui, mid, 7.0, c.muted),
-                    (_, Tone::Good) => icons::CHECK.draw(ui.painter(), mid, 19.0, ink),
-                    _ => icons::INFO.draw(ui.painter(), mid, 19.0, ink),
+            if let Some(note) = &h.firewall_move {
+                let busy = h.firewall.as_ref().is_some_and(|f| f.busy);
+                if card.button("move-firewall", "Firewall rules from your previous Glide", note, "Move rules…", "Move firewall rules from your previous Glide", !busy) {
+                    out.push(Action::MoveFirewall);
                 }
-                let mut x = r.right();
-                if f.can_repair {
-                    let b = Button::new(if linux { "Allow Glide…" } else { "Repair" }, if repair { Kind::Primary } else { Kind::Secondary }).icon(icons::SHIELD).enabled(!f.busy);
-                    let bw = b.width(ui.painter());
-                    if b.show(ui, id("repair"), Rect::from_min_size(pos2(x - bw, r.top()), vec2(bw, H_CONTROL))).clicked() {
-                        out.push(Action::RepairFirewall);
+                if h.firewall.is_some() {
+                    card.line();
+                }
+            }
+            if let Some(f) = &h.firewall {
+                card.row(H_CONTROL, |ui, r| {
+                    let ink = if f.busy { c.faint } else { tone(&c, f.tone) };
+                    let mid = pos2(r.left() + 10.0, r.top() + 18.0);
+                    match (f.busy, f.tone) {
+                        (true, _) => w::spinner(ui, mid, 7.0, c.muted),
+                        (_, Tone::Good) => icons::CHECK.draw(ui.painter(), mid, 19.0, ink),
+                        _ => icons::INFO.draw(ui.painter(), mid, 19.0, ink),
                     }
-                    w::spoken(ui, id("repair"), if linux { "Allow Glide through the firewall" } else { "Repair Windows Firewall" });
-                    x -= bw + 4.0;
-                }
-                if f.can_check {
-                    if w::icon_button(ui, id("check-firewall"), Rect::from_min_size(pos2(x - H_CONTROL, r.top()), vec2(H_CONTROL, H_CONTROL)), Some(icons::REFRESH), "Check again", !f.busy, false).clicked() {
-                        out.push(Action::CheckFirewall);
+                    let mut x = r.right();
+                    if f.can_repair {
+                        let b = Button::new(if linux { "Allow Glide…" } else { "Repair" }, if repair { Kind::Primary } else { Kind::Secondary }).icon(icons::SHIELD).enabled(!f.busy);
+                        let bw = b.width(ui.painter());
+                        if b.show(ui, id("repair"), Rect::from_min_size(pos2(x - bw, r.top()), vec2(bw, H_CONTROL))).clicked() {
+                            out.push(Action::RepairFirewall);
+                        }
+                        w::spoken(ui, id("repair"), if linux { "Allow Glide through the firewall" } else { "Repair Windows Firewall" });
+                        x -= bw + 4.0;
                     }
-                    w::spoken(ui, id("check-firewall"), "Check the firewall again");
-                    x -= H_CONTROL;
-                }
-                if f.command.is_some() {
-                    let copied = self.copied.as_ref().is_some_and(|x| x.0 == Action::CopyFirewall);
-                    let b = Button::new(if copied { "Copied" } else { "Copy command" }, Kind::Secondary).icon(if copied { icons::CHECK } else { icons::COPY });
-                    let bw = b.width(ui.painter());
-                    if b.show(ui, id("copy-firewall"), Rect::from_min_size(pos2(x - bw, r.top()), vec2(bw, H_CONTROL))).clicked() {
-                        out.push(Action::CopyFirewall);
+                    if f.can_check {
+                        if w::icon_button(ui, id("check-firewall"), Rect::from_min_size(pos2(x - H_CONTROL, r.top()), vec2(H_CONTROL, H_CONTROL)), Some(icons::REFRESH), "Check again", !f.busy, false).clicked() {
+                            out.push(Action::CheckFirewall);
+                        }
+                        w::spoken(ui, id("check-firewall"), "Check the firewall again");
+                        x -= H_CONTROL;
                     }
-                    w::spoken(ui, id("copy-firewall"), if copied { "Copied" } else { "Copy command for the firewall" });
-                    x -= bw + 4.0;
-                }
-                let mut used = 8.0 + w::paragraph(ui, id("firewall"), pos2(r.left() + 32.0, r.top() + 8.0), &f.text, Type::Body, c.text, x - 12.0 - r.left() - 32.0);
-                if let Some(command) = &f.command {
-                    used = used.max(H_CONTROL) + 8.0;
-                    used += w::paragraph(ui, id("firewall-command"), pos2(r.left() + 32.0, r.top() + used), command, Type::Mono, c.muted, r.width() - 32.0);
-                }
-                used + 6.0
-            });
+                    if f.command.is_some() {
+                        let copied = self.copied.as_ref().is_some_and(|x| x.0 == Action::CopyFirewall);
+                        let b = Button::new(if copied { "Copied" } else { "Copy command" }, Kind::Secondary).icon(if copied { icons::CHECK } else { icons::COPY });
+                        let bw = b.width(ui.painter());
+                        if b.show(ui, id("copy-firewall"), Rect::from_min_size(pos2(x - bw, r.top()), vec2(bw, H_CONTROL))).clicked() {
+                            out.push(Action::CopyFirewall);
+                        }
+                        w::spoken(ui, id("copy-firewall"), if copied { "Copied" } else { "Copy command for the firewall" });
+                        x -= bw + 4.0;
+                    }
+                    let mut used = 8.0 + w::paragraph(ui, id("firewall"), pos2(r.left() + 32.0, r.top() + 8.0), &f.text, Type::Body, c.text, x - 12.0 - r.left() - 32.0);
+                    if let Some(command) = &f.command {
+                        used = used.max(H_CONTROL) + 8.0;
+                        used += w::paragraph(ui, id("firewall-command"), pos2(r.left() + 32.0, r.top() + used), command, Type::Mono, c.muted, r.width() - 32.0);
+                    }
+                    used + 6.0
+                });
+            }
             card.end();
         }
     }
@@ -1363,7 +1383,8 @@ pub(crate) mod tests {
         let h = f.host.as_mut().unwrap();
         h.pairing_left = Some(95);
         h.firewall.as_mut().unwrap().can_repair = true;
-        h.secure = Some(Secure { allowed: vec![Allowed { key: "a".into(), name: "MacBook Pro".into(), may: "Lock screen".into() }], head: "Allow another computer".into(), note: "It can then use this PC’s lock screen.".into(), can_set_up: true });
+        h.firewall_move = Some("Your previous Glide left Windows Firewall rules behind.".into());
+        h.secure = Some(Secure { allowed: vec![Allowed { key: "a".into(), name: "MacBook Pro".into(), may: "Lock screen".into() }], head: "Allow another computer".into(), note: "It can then use this PC’s lock screen.".into(), can_set_up: true, ..Default::default() });
         f.addon_missing = true;
         let mut names = Vec::new();
         for place in [Place::ThisComputer, Place::General, Place::Picture, Place::Input, Place::Sharing, Place::Advanced] {
@@ -1388,7 +1409,7 @@ pub(crate) mod tests {
                 assert_eq!(port.description(), Some("The other computer has to use the same one. Normally 7420."));
             }
         }
-        for seen in ["Forget", "Reset…", "Open…", "Browse…", "Licenses…", "Set up…", "Turn off", "Get it", "Remove", "Repair", "Unpair", "Check again"] {
+        for seen in ["Forget", "Reset…", "Open…", "Browse…", "Licenses…", "Set up…", "Turn off", "Get it", "Remove", "Repair", "Move rules…", "Unpair", "Check again"] {
             assert!(names.iter().all(|n| n.0 != seen), "{seen} of what?");
         }
         for (name, about) in [
@@ -1396,6 +1417,7 @@ pub(crate) mod tests {
             ("Reset all settings", "Computers, pairings, allowed addresses and opening at sign-in stay as they are."),
             ("Open the settings file", r"C:\Users\me\AppData\Roaming\Glide\config.json"),
             ("Browse for the folder for received files", ""),
+            ("Move firewall rules from your previous Glide", "Your previous Glide left Windows Firewall rules behind."),
             ("Remove MacBook Pro", ""),
         ] {
             assert!(names.iter().any(|n| n.0 == name && n.1 == about), "{name}: {names:?}");
@@ -1427,6 +1449,7 @@ pub(crate) mod tests {
         let h = full.host.as_mut().unwrap();
         (h.pairing_left, h.updates, h.files_open) = (Some(95), Some(true), vec![(7, "MacBook Pro".into())]);
         h.firewall.as_mut().unwrap().can_repair = true;
+        h.firewall_move = Some("Your previous Glide left Windows Firewall rules behind.".into());
         h.secure = Some(Secure { allowed: vec![Allowed { key: "a".into(), name: "MacBook Pro".into(), may: "Lock screen".into() }], can_set_up: true, ..Default::default() });
         full.addon_missing = true;
         full.updates = crate::update::shown::tests::moments().into_iter().find(|(n, ..)| *n == "new").map(|(_, card, _)| card);
@@ -1472,6 +1495,7 @@ pub(crate) mod tests {
             Action::AnywhereOff,
             Action::CheckFirewall,
             Action::RepairFirewall,
+            Action::MoveFirewall,
             Action::AllowSecure,
             Action::RemoveSecure("a".into()),
             Action::Unpair("studio.example.ts.net:7420".into()),
@@ -1602,7 +1626,7 @@ pub(crate) mod tests {
                     v.say("Saved. Computers you connect to from now on use it.".into(), false);
                     show("pairing", size, v);
                     for (what, secure) in [
-                        ("secure", Secure { allowed: vec![Allowed { key: "a".into(), name: "MacBook Pro".into(), may: "Lock screen and administrator prompts".into() }], head: "Allow another computer".into(), note: "It can then use this PC’s lock screen or answer its administrator prompts. You allow it here at the PC, and Windows asks for an administrator.".into(), can_set_up: true }),
+                        ("secure", Secure { allowed: vec![Allowed { key: "a".into(), name: "MacBook Pro".into(), may: "Lock screen and administrator prompts".into() }], head: "Allow another computer".into(), note: "It can then use this PC’s lock screen or answer its administrator prompts. You allow it here at the PC, and Windows asks for an administrator.".into(), can_set_up: true, ..Default::default() }),
                         ("secure-open", Secure { head: "No computer is allowed yet".into(), note: "The set-up window is open.".into(), ..Default::default() }),
                     ] {
                         let mut v = view(Place::ThisComputer);
@@ -1739,5 +1763,28 @@ pub(crate) mod tests {
         let at = w.place(id("usb"));
         assert_eq!(click(&mut w, &mut v, at.center()), vec![]);
         assert!(v.draft.values.usb_redirection, "kept for when it is allowed again");
+    }
+
+    #[test]
+    fn firewall_move_shows_even_when_sharing_is_off_and_switch_button_uses_its_label() {
+        let mut f = facts();
+        let h = f.host.as_mut().unwrap();
+        h.allow = false;
+        h.firewall = None;
+        h.firewall_move = Some("Your previous Glide left Windows Firewall rules behind.".into());
+        h.secure = Some(Secure {
+            head: "Needs Glide for all users".into(),
+            note: "This needs the installer for all users.".into(),
+            button: "Switch to Glide for all users…".into(),
+            can_set_up: true,
+            ..Default::default()
+        });
+        let mut w = Window::new(DARK, (880.0, 2000.0), 1.0);
+        let mut v = Settings::new(f, view(Place::ThisComputer).draft, Place::ThisComputer);
+        let all = w.described(|ui| _ = v.ui(ui));
+        assert!(all.iter().any(|n| n.role() == Role::Button && n.label() == Some("Switch to Glide for all users…")));
+        assert!(all.iter().any(|n| n.role() == Role::Button && n.label() == Some("Move firewall rules from your previous Glide")));
+        assert_eq!(invoke(&mut w, &mut v, id("move-firewall")), vec![Action::MoveFirewall]);
+        assert_eq!(invoke(&mut w, &mut v, id("set-up-secure")), vec![Action::AllowSecure]);
     }
 }

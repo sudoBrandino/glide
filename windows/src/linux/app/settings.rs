@@ -174,7 +174,7 @@ impl Page {
             Action::RepairFirewall => self.view.ask("Let Glide through the firewall?".into(), this.firewall_question(port), "Continue", Action::RepairNow),
             Action::RepairNow => this.allow_in_firewall(port),
             // None of them is offered here.
-            Action::Browse | Action::CheckFirewall | Action::GetAddon | Action::AllowSecure | Action::RemoveSecure(_) | Action::Update(_) => {}
+            Action::Browse | Action::CheckFirewall | Action::MoveFirewall | Action::GetAddon | Action::AllowSecure | Action::RemoveSecure(_) | Action::Update(_) => {}
         }
         None
     }

@@ -67,6 +67,18 @@ pub struct Rule {
     /// Local ports as `INetFwRule::LocalPorts` gives them: "*", "7421", "7000-7100,7421", or a
     /// keyword such as "RPC" ("" = any).
     pub local_ports: String,
+    /// Empty or "*" means unrestricted. Windows also returns "All" for interface types.
+    pub remote_addresses: String,
+    pub local_addresses: String,
+    pub remote_ports: String,
+    pub interface_types: String,
+    /// The network adapters it is tied to, by name ("" = all of them).
+    pub interfaces: String,
+    /// INetFwRule2 edge traversal mode (zero is the standard rule).
+    pub edge_traversal: i32,
+    /// Limits that Glide can't show in full or copy (a service, certain users, IPsec, …), or that Windows
+    /// couldn't tell: what they are, in words. A rule with one counts as limited and never moves by itself.
+    pub special: String,
     /// `PROFILE_*` bits.
     pub profiles: u32,
     pub source: Source,
@@ -141,11 +153,24 @@ pub fn parse_rule_string(data: &str, source: Source) -> Option<Rule> {
         allow: false,
         protocol: PROTO_ANY,
         local_ports: String::new(),
+        remote_addresses: String::new(),
+        local_addresses: String::new(),
+        remote_ports: String::new(),
+        interface_types: String::new(),
+        interfaces: String::new(),
+        edge_traversal: 0,
+        special: String::new(),
         profiles: 0,
         source,
         prompt: Some(false),
     };
-    let (mut action, mut ports) = (None, Vec::new());
+    fn append(list: &mut String, v: &str) {
+        if !list.is_empty() {
+            list.push(',');
+        }
+        list.push_str(v);
+    }
+    let mut action = None;
     for field in data.split('|') {
         let Some((k, v)) = field.split_once('=') else { continue };
         match k.to_ascii_lowercase().as_str() {
@@ -159,7 +184,19 @@ pub fn parse_rule_string(data: &str, source: Source) -> Option<Rule> {
             "profile" if v.eq_ignore_ascii_case("private") => r.profiles |= PROFILE_PRIVATE,
             "profile" if v.eq_ignore_ascii_case("public") => r.profiles |= PROFILE_PUBLIC,
             // LPort2_10, LPort2_20…: keywords (RPC, IPHTTPS, …) in later grammar versions.
-            k if k == "lport" || k.starts_with("lport2_") => ports.push(v.to_string()),
+            k if k == "lport" || k.starts_with("lport2_") => append(&mut r.local_ports, v),
+            k if k == "rport" || k.starts_with("rport2_") => append(&mut r.remote_ports, v),
+            // RA42, LA62…: keywords (LocalSubnet, Intranet, …).
+            k if k.starts_with("ra4") || k.starts_with("ra6") => append(&mut r.remote_addresses, v),
+            k if k.starts_with("la4") || k.starts_with("la6") => append(&mut r.local_addresses, v),
+            "iftype" => append(&mut r.interface_types, v),
+            "if" => append(&mut r.interfaces, v),
+            "svc" => append(&mut r.special, "a service"),
+            "luauth" | "luown" => append(&mut r.special, "certain users"),
+            "ruauth" | "rmauth" => append(&mut r.special, "certain users or computers"),
+            "security" | "security2" => append(&mut r.special, "secure connections"),
+            "apppkgid" | "pfn" => append(&mut r.special, "an app package"),
+            k if k.starts_with("icmp") => append(&mut r.special, "ICMP types"),
             "app" => r.app = v.to_string(),
             "name" => r.name = v.to_string(),
             _ => {}
@@ -169,7 +206,6 @@ pub fn parse_rule_string(data: &str, source: Source) -> Option<Rule> {
     if r.profiles == 0 {
         r.profiles = PROFILE_ALL;
     }
-    r.local_ports = ports.join(",");
     Some(r)
 }
 
@@ -283,7 +319,24 @@ pub fn host_repair(rules: &[Rule], exe: &str, port: u16) -> HostRepair {
     HostRepair::Apply { add_allow: check.rules.allow == 0, disable }
 }
 
+/// The rules that the MSI adds and removes.
+const MSI_RULES: [&str; 4] = [APP_RULE, APP_DOMAIN_RULE, REVERSE_RULE, REVERSE_DOMAIN_RULE];
+
+fn msi_name(name: &str) -> bool {
+    MSI_RULES.iter().any(|n| name.eq_ignore_ascii_case(n))
+}
+
+/// What the copy of a rule with one of the MSI's names gets added to it (`kept_name`).
+const KEPT: &str = " (kept)";
+
+/// The name of `name`'s copy for the installed Glide. Windows Installer finds its rules by name: an
+/// upgrade would open a rule the user narrowed, and an uninstall would remove it.
+fn kept_name(name: &str) -> String {
+    if msi_name(name) { format!("{name}{KEPT}") } else { name.into() }
+}
+
 fn is_own_name(rule_name: &str, name: &str) -> bool {
+    let rule_name = rule_name.strip_suffix(KEPT).unwrap_or(rule_name);
     rule_name.eq_ignore_ascii_case(name)
         || match name {
             APP_RULE => rule_name.eq_ignore_ascii_case(APP_DOMAIN_RULE),
@@ -305,11 +358,51 @@ fn own_rule_profiles(r: &Rule, exe: &str, port: u16, name: &str) -> u32 {
 }
 
 /// `exe` has Glide's own rule(s) `name` for TCP `port` covering both Private and Domain networks —
-/// either one combined rule (`install.ps1` / Repair) or the MSI's Private + Domain pair.
+/// either one combined rule (`install.ps1` / Repair) or the MSI's Private + Domain pair — OR an
+/// intentionally narrowed/migrated rule set for this role (`has_kept_or_narrowed`), which Repair
+/// must never widen.
 pub fn has_own_rule(rules: &[Rule], exe: &str, port: u16, name: &str) -> bool {
+    if has_kept_or_narrowed(rules, exe, port, name) {
+        return true;
+    }
     const BOTH: u32 = PROFILE_PRIVATE | PROFILE_DOMAIN;
     let covered = rules.iter().fold(0, |acc, r| acc | own_rule_profiles(r, exe, port, name));
     covered & BOTH == BOTH
+}
+
+/// `exe` has an intentionally narrowed or migrated rule set for role `(port, name)` — carried
+/// ` (kept)` rules, a custom/limited LAN Allow rule, a custom-port own rule, or a single-profile
+/// MSI rule that was explicitly disabled. Repair must not add a wide Allow rule or remove disabled
+/// MSI companions for such a role.
+fn has_kept_or_narrowed(rules: &[Rule], exe: &str, port: u16, name: &str) -> bool {
+    if self_narrowed(rules, exe, port, name) != 0
+        // A standalone custom Block rule on a non-migrated install (with no kept/custom Allow and
+        // no disabled MSI companion) is handled by `host_repair` returning Refuse while still
+        // allowing `app_repair` to add Glide's own Allow rule for when the block is lifted.
+        && rules.iter().any(|r| {
+            r.for_exe(exe)
+                && r.inbound
+                && r.prompt != Some(true)
+                && ((r.allow && !msi_name(&r.name) && (r.admits_tcp(port) || is_own_name(&r.name, name)))
+                    || (is_own_name(&r.name, name) && r.name.ends_with(KEPT))
+                    || (is_own_name(&r.name, name)
+                        && msi_name(&r.name)
+                        && r.allow
+                        && !r.enabled
+                        && matches!(r.profiles, PROFILE_PRIVATE | PROFILE_DOMAIN)))
+        })
+    {
+        return true;
+    }
+    rules.iter().any(|r| {
+        r.for_exe(exe)
+            && r.inbound
+            && r.prompt != Some(true)
+            && is_own_name(&r.name, name)
+            && (r.name.ends_with(KEPT)
+                || (r.allow && r.admits_tcp(port) && limited(r))
+                || (msi_name(&r.name) && r.allow && !r.enabled && r.admits_tcp(port) && matches!(r.profiles, PROFILE_PRIVATE | PROFILE_DOMAIN)))
+    })
 }
 
 /// What Glide.exe's repair changes. Indices are into the rules it was decided from.
@@ -388,6 +481,17 @@ pub fn describe_rule(r: &Rule) -> String {
         .map(|(_, n)| *n)
         .collect();
     let mut extra = String::new();
+    if r.edge_traversal != 0 {
+        extra.push_str(&format!(", edge traversal mode {}", r.edge_traversal));
+    }
+    if !r.inbound {
+        extra.push_str(", outbound");
+    }
+    for (label, value) in limits(r) {
+        if !unrestricted(value) {
+            extra.push_str(&format!(", {label} {value}"));
+        }
+    }
     if !r.enabled {
         extra.push_str(", off");
     }
@@ -404,6 +508,411 @@ pub fn describe_rule(r: &Rule) -> String {
         profiles.join("+"),
         if r.app.is_empty() { "any program" } else { &r.app }
     )
+}
+
+fn limits(r: &Rule) -> [(&'static str, &str); 6] {
+    [
+        ("remote addresses", &r.remote_addresses),
+        ("local addresses", &r.local_addresses),
+        ("remote ports", &r.remote_ports),
+        ("interfaces", &r.interface_types),
+        ("network adapters", &r.interfaces),
+        ("only for", &r.special),
+    ]
+}
+
+fn unrestricted(value: &str) -> bool {
+    matches!(value.trim(), "" | "*") || value.trim().eq_ignore_ascii_case("all")
+}
+
+fn limited(r: &Rule) -> bool {
+    !r.interfaces.is_empty() || !r.special.is_empty() || limits(r).iter().any(|(_, v)| !unrestricted(v))
+}
+
+const LAN: u32 = PROFILE_PRIVATE | PROFILE_DOMAIN;
+
+/// The port of a rule as Glide, its MSI and install.ps1 add them. None if anything about it is different.
+fn standard(r: &Rule) -> Option<u16> {
+    let ours = msi_name(&r.name) || [HOST_RULE, VIEWER_RULE].iter().any(|name| r.name.eq_ignore_ascii_case(name));
+    let same = r.source == Source::Local && r.enabled && r.inbound && r.allow && r.protocol == PROTO_TCP && r.prompt != Some(true) && !limited(r);
+    if !ours || !same || r.profiles & LAN == 0 || r.profiles & !LAN != 0 {
+        return None;
+    }
+    r.local_ports.trim().parse().ok()
+}
+
+/// Two local-ports lists have a port in common. What can't be told (a keyword) counts as one.
+fn ports_overlap(a: &str, b: &str) -> bool {
+    let ranges = |list: &str| -> Option<Vec<(u16, u16)>> {
+        list.split(',')
+            .map(|p| {
+                let (from, to) = p.split_once('-').unwrap_or((p, p));
+                Some((from.trim().parse().ok()?, to.trim().parse().ok()?))
+            })
+            .collect()
+    };
+    match (ranges(a), ranges(b)) {
+        (Some(a), Some(b)) => a.iter().any(|x| b.iter().any(|y| x.0 <= y.1 && y.0 <= x.1)),
+        _ => true,
+    }
+}
+
+/// A block that is in force for the old copy and that Glide can't take along: it has limits that can't be
+/// copied, or it is Group Policy's. The installed Glide would do without it.
+fn stuck_block(r: &Rule) -> bool {
+    r.enabled && r.inbound && !r.allow && r.prompt != Some(true) && (!r.special.is_empty() || r.source == Source::Policy)
+}
+
+/// Some of what `allow` lets in, `block` keeps out.
+fn overlap(allow: &Rule, block: &Rule) -> bool {
+    let protocol = allow.protocol == block.protocol || allow.protocol == PROTO_ANY || block.protocol == PROTO_ANY;
+    protocol && allow.profiles & block.profiles != 0 && ports_overlap(&allow.local_ports, &block.local_ports)
+}
+
+/// The LAN profiles where the rules for `old` let fewer in on `port` than a plain Allow rule would:
+/// nobody, only some, or everything is blocked there. Looks at all of its rules together (Private and
+/// Domain may be two). A block beside a plain Allow counts too. Until that block has
+/// been copied the MSI would admit the very addresses it excludes.
+/// 0 if there are no rules to compare with (Windows' prompt rules say nothing about what is wanted).
+fn narrowed(rules: &[Rule], old: &str, port: u16, name: &str) -> u32 {
+    let (mut seen, mut open, mut blocked) = (false, 0, 0);
+    for r in rules.iter().filter(|r| r.for_exe(old) && r.inbound && r.prompt != Some(true)) {
+        if !r.admits_tcp(port) {
+            // A changed port on Glide's own rule also leaves the original port closed.
+            seen |= is_own_name(&r.name, name);
+            continue;
+        }
+        seen = true;
+        if r.enabled && !r.allow {
+            blocked |= r.profiles;
+        } else if r.enabled && r.allow && !limited(r) {
+            open |= r.profiles;
+        }
+    }
+    if seen { LAN & (!open | blocked) } else { 0 }
+}
+
+/// LAN profiles where `exe`'s own non-MSI rules on `(port, name)` restrict access compared to the
+/// MSI's wide Private+Domain Allow rules. Derived directly from admin-protected Windows Firewall
+/// state so MSI upgrades cannot silently re-open narrowed rules even if HKCU state is cleared.
+///
+/// A scoped Block can coexist with the MSI defaults. Once an Allow has been carried across,
+/// preserve its exceptions as part of that move, including after an upgrade.
+fn self_narrowed(rules: &[Rule], exe: &str, port: u16, name: &str) -> u32 {
+    let (mut seen, mut open, mut blocked) = (false, 0, 0);
+    let carried = rules.iter().any(|r| {
+        r.for_exe(exe) && r.inbound && r.allow && r.name.ends_with(KEPT) && r.admits_tcp(port)
+    });
+    for r in rules.iter().filter(|r| r.for_exe(exe) && r.inbound && r.prompt != Some(true) && !msi_name(&r.name)) {
+        if !r.admits_tcp(port) {
+            seen |= is_own_name(&r.name, name);
+            continue;
+        }
+        let kept = r.name.ends_with(KEPT);
+        if r.allow {
+            if r.profiles & LAN == 0 && !kept {
+                continue;
+            }
+            seen = true;
+            if r.enabled && !limited(r) {
+                open |= r.profiles;
+            }
+        } else if r.enabled && (carried || r.source == Source::Policy || !limited(r) || !r.special.is_empty()) && r.profiles & LAN != 0 {
+            seen = true;
+            blocked |= r.profiles;
+        } else if kept && r.profiles & LAN != 0 {
+            seen = true;
+        }
+    }
+    if seen { LAN & (!open | blocked) } else { 0 }
+}
+
+/// If `r` is a present, disabled standard MSI Allow rule for `exe`, returns its `(port, role)`.
+/// A merely missing companion (such as an older MSI that never added `Glide (Domain)`) is not matched.
+fn disabled_msi_standard(r: &Rule, exe: &str) -> Option<(u16, &'static str)> {
+    let same = r.source == Source::Local && !r.enabled && r.inbound && r.allow && r.for_exe(exe) && r.protocol == PROTO_TCP && r.prompt != Some(true) && !limited(r);
+    if !same || !msi_name(&r.name) || r.profiles & LAN == 0 || r.profiles & !LAN != 0 {
+        return None;
+    }
+    let port = r.local_ports.trim().parse().ok()?;
+    let role = if is_own_name(&r.name, REVERSE_RULE) { REVERSE_RULE } else { APP_RULE };
+    Some((port, role))
+}
+
+/// Before the MSI is there: would its rules let more in than `old_exe`'s do? `port`: what the MSI opens;
+/// `reverse`: its port for reverse connect, if it opens that too.
+pub fn has_narrowed_rules(rules: &[Rule], old_exe: &str, port: u16, reverse: Option<u16>) -> bool {
+    narrowed(rules, old_exe, port, APP_RULE) != 0 || reverse.is_some_and(|p| narrowed(rules, old_exe, p, REVERSE_RULE) != 0)
+}
+
+/// Moving the rules from a user's own copy of Glide to the installed one. The indices are into the
+/// rules it was decided from.
+#[derive(Debug, Default, PartialEq)]
+pub struct FirewallMigration {
+    /// The MSI's rules that let more in than the old copy's did: turned off first.
+    pub disable: Vec<usize>,
+    /// Rules to copy to `destination` with all their limits, blocks before allows.
+    pub carry: Vec<usize>,
+    /// Rules to remove, once every copy is in place.
+    pub remove: Vec<usize>,
+    /// What Glide leaves for somebody else to change: Group Policy's rules, and those with limits it
+    /// can't copy.
+    pub policy_notes: Vec<String>,
+    /// The installed Glide.exe.
+    pub destination: String,
+}
+
+impl FirewallMigration {
+    /// Is there anything to do? Notes alone are nothing Glide could do.
+    pub fn changes(&self) -> bool {
+        !(self.disable.is_empty() && self.carry.is_empty() && self.remove.is_empty())
+    }
+}
+
+/// A first move. A custom port remains a custom rule even when another rule on the
+/// destination would also let traffic through it.
+pub fn migrate_plan(rules: &[Rule], old_exe: &str, new_exe: &str, port: u16, reverse: Option<u16>) -> FirewallMigration {
+    migrate_with_history(rules, old_exe, new_exe, port, reverse, &[])
+}
+
+/// How the rules move from `old_exe` (a user's own copy) to `new_exe` (the MSI's):
+/// - Whenever `old_exe`'s rules (or `new_exe`'s own carried/custom non-MSI rules) narrow or restrict
+///   an MSI-covered port — including single-profile narrowing (e.g. Private-only), custom port,
+///   restricted addresses/ports/interfaces, disabled rule, or Block — ALL standard MSI Allow rules
+///   for that port go off, and the user's narrowed/custom rules are carried onto `new_exe` (with
+///   ` (kept)` for MSI names). That way admin-protected Windows Firewall state itself records the
+///   exact narrowing and re-disables re-enabled MSI rules after upgrades even without HKCU memory.
+/// - `off` (previously turned-off MSI rule names) also turns off matching enabled MSI rules.
+/// - A standard rule goes if one that stays on for `new_exe` covers its port and networks (unless
+///   dropping it would make `new_exe`'s carried rules look narrowed on that port).
+/// - Windows' prompt rules and those of the programs Glide.exe replaced just go.
+/// - A rule that opens what a block keeps closed stays where it is if that block can't be copied.
+/// - Group Policy's rules, and other programs' (usbipd.exe's too), are never changed.
+///
+/// Planning again after some of it was done plans the rest, and nothing once all of it was. `old_exe`
+/// can be empty: then `new_exe`'s own carried/custom rules (`self_narrowed`) and `off` still apply.
+pub fn migrate_with_history(rules: &[Rule], old_exe: &str, new_exe: &str, host_port: u16, reverse: Option<u16>, off: &[String]) -> FirewallMigration {
+    let mut plan = FirewallMigration { destination: new_exe.into(), ..Default::default() };
+    if norm_path(old_exe) == norm_path(new_exe) || new_exe.is_empty() {
+        return plan;
+    }
+    let in_off = |name: &str| off.iter().any(|o| o.eq_ignore_ascii_case(name));
+    // Heal installs that already have a present disabled MSI companion (e.g. from an earlier
+    // migration or manual disable) without ` (kept)` markers yet, so a later MSI upgrade cannot
+    // re-open wide rules even if HKCU `DisabledMsiFirewallRules` is cleared. A merely missing
+    // Domain companion (older MSI) is intentionally not in `heal_ports`.
+    let mut heal_ports: Vec<(u16, &'static str)> = Vec::new();
+    if old_exe.is_empty() {
+        for r in rules {
+            let Some((port, role)) = disabled_msi_standard(r, new_exe) else { continue };
+            if self_narrowed(rules, new_exe, port, role) == 0 && !heal_ports.contains(&(port, role)) {
+                heal_ports.push((port, role));
+            }
+        }
+        // Also heal in one step when `off` disables a strict subset of a port's enabled MSI rules.
+        for r in rules.iter().filter(|r| r.for_exe(new_exe) && msi_name(&r.name) && in_off(&r.name)) {
+            let Some(port) = standard(r) else { continue };
+            let role = if is_own_name(&r.name, REVERSE_RULE) { REVERSE_RULE } else { APP_RULE };
+            let has_unmarked_enabled = rules.iter().any(|other| {
+                other.for_exe(new_exe)
+                    && msi_name(&other.name)
+                    && !in_off(&other.name)
+                    && standard(other) == Some(port)
+                    && is_own_name(&other.name, role)
+            });
+            if has_unmarked_enabled && self_narrowed(rules, new_exe, port, role) == 0 && !heal_ports.contains(&(port, role)) {
+                heal_ports.push((port, role));
+            }
+        }
+    }
+    for (i, r) in rules.iter().enumerate().filter(|(_, r)| r.for_exe(new_exe) && msi_name(&r.name)) {
+        let Some(port) = standard(r) else { continue };
+        let name = if is_own_name(&r.name, REVERSE_RULE) { REVERSE_RULE } else { APP_RULE };
+        if narrowed(rules, old_exe, port, name) != 0
+            || self_narrowed(rules, new_exe, port, name) != 0
+            || heal_ports.contains(&(port, name))
+            || in_off(&r.name)
+        {
+            plan.disable.push(i);
+        }
+    }
+    // The installed Glide's own rules, as they are once those are off.
+    let new: Vec<Rule> = rules
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.source == Source::Local && r.for_exe(new_exe) && r.prompt != Some(true))
+        .map(|(i, r)| Rule { enabled: r.enabled && !plan.disable.contains(&i), ..r.clone() })
+        .collect();
+    let covered = |r: &Rule, port: u16| {
+        let open = new.iter().filter(|n| n.enabled && n.inbound && n.allow && !limited(n) && n.admits_tcp(port)).fold(0, |all, n| all | n.profiles);
+        r.profiles & !open == 0
+    };
+    let legacy = old_rules(rules, old_exe);
+    let mut copies: Vec<Rule> = Vec::new();
+    let mut dropped_standard: Vec<(usize, u16, &'static str)> = Vec::new();
+    let copy_for = |r: &Rule| Rule { name: kept_name(&r.name), app: norm_path(new_exe), prompt: None, ..r.clone() };
+    let same = |n: &Rule, c: &Rule| Rule { app: norm_path(&n.app), prompt: None, ..n.clone() } == *c;
+    for (i, r) in rules.iter().enumerate() {
+        if !(r.for_exe(old_exe) || legacy.contains(&i)) {
+            continue;
+        }
+        if r.source == Source::Policy {
+            plan.policy_notes.push(format!("Group Policy still names the old program. Ask your administrator to change {}.", describe_rule(r)));
+            continue;
+        }
+        let std_covered = standard(r).filter(|&port| r.edge_traversal == 0 && (port == host_port || reverse == Some(port)) && covered(r, port));
+        let goes = legacy.contains(&i) || r.prompt == Some(true) || std_covered.is_some();
+        if !goes && !r.special.is_empty() {
+            plan.policy_notes.push(format!(
+                "Glide can’t copy {}. If you still need it, add the same rule for {new_exe} in Windows Firewall, then delete the old one.",
+                describe_rule(r)
+            ));
+            continue;
+        }
+        if !goes && r.enabled && r.inbound && r.allow && rules.iter().any(|b| b.for_exe(old_exe) && stuck_block(b) && overlap(r, b)) {
+            plan.policy_notes.push(format!(
+                "Glide leaves {} as it is, because a rule that blocks some of it can’t be copied. If you still need it, add both for {new_exe} in Windows Firewall, then delete the old ones.",
+                describe_rule(r)
+            ));
+            continue;
+        }
+        plan.remove.push(i);
+        if goes {
+            if let Some(port) = std_covered {
+                let role = if is_own_name(&r.name, REVERSE_RULE) { REVERSE_RULE } else { APP_RULE };
+                dropped_standard.push((i, port, role));
+            }
+            continue;
+        }
+        // Always carry under the non-MSI ` (kept)` name (never deduplicated against a disabled
+        // MSI-named rule on `new_exe`), so even an explicitly disabled standard rule with no other
+        // rules leaves an admin-protected narrowing marker that survives MSI upgrades.
+        let kept = copy_for(r);
+        if !new.iter().any(|n| same(n, &kept)) && !copies.contains(&kept) {
+            copies.push(kept);
+            plan.carry.push(i);
+        }
+    }
+    // If `old_exe` had an unrestricted standard rule on a port alongside another carried rule for
+    // the same role (e.g. both 7421 and custom 7500), also carry the standard rule as ` (kept)`
+    // when dropping it would leave `self_narrowed` non-zero on the next pass.
+    if !copies.is_empty() && !dropped_standard.is_empty() {
+        let mut projected: Vec<Rule> = rules
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.for_exe(new_exe))
+            .map(|(i, r)| Rule { enabled: r.enabled && !plan.disable.contains(&i), ..r.clone() })
+            .collect();
+        projected.extend(copies.iter().cloned());
+        for (i, port, role) in dropped_standard {
+            if self_narrowed(&projected, new_exe, port, role) != 0 {
+                let kept = copy_for(&rules[i]);
+                if !new.iter().any(|n| same(n, &kept)) && !copies.contains(&kept) {
+                    projected.push(kept.clone());
+                    copies.push(kept);
+                    plan.carry.push(i);
+                }
+            }
+        }
+    }
+    // Stamp ` (kept)` markers for healed ports (`heal_ports`) while the disabled MSI companion is
+    // still present on disk: carry any enabled MSI rules not in `off` (e.g. Private-only), or one
+    // already-disabled MSI rule when all rules for that port are disabled.
+    for (port, role) in heal_ports {
+        let enabled_keep: Vec<usize> = rules
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                r.for_exe(new_exe)
+                    && msi_name(&r.name)
+                    && !in_off(&r.name)
+                    && standard(r) == Some(port)
+                    && is_own_name(&r.name, role)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let sources: Vec<usize> = if !enabled_keep.is_empty() {
+            enabled_keep
+        } else {
+            rules
+                .iter()
+                .enumerate()
+                .find(|(_, r)| disabled_msi_standard(r, new_exe) == Some((port, role)))
+                .map(|(i, _)| i)
+                .into_iter()
+                .collect()
+        };
+        for i in sources {
+            let kept = copy_for(&rules[i]);
+            if !new.iter().any(|n| same(n, &kept)) && !copies.contains(&kept) {
+                copies.push(kept);
+                plan.carry.push(i);
+            }
+        }
+    }
+    // Blocks before allows, so nothing is open in between.
+    plan.carry.sort_by_key(|&i| rules[i].allow);
+    plan
+}
+
+/// The name of the copy of `r` (`FirewallMigration::carry`).
+pub fn carried_name(r: &Rule) -> String {
+    kept_name(&r.name)
+}
+
+/// The names of the MSI's rules that are off once `plan` is done: to be remembered, and given to
+/// `migrate_plan` from then on.
+pub fn turned_off(plan: &FirewallMigration, rules: &[Rule], before: &[String]) -> Vec<String> {
+    let mut names = before.to_vec();
+    for r in plan.disable.iter().map(|&i| &rules[i]) {
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(&r.name)) {
+            names.push(r.name.clone());
+        }
+    }
+    names
+}
+
+/// Every change of `plan` in words, for the user to read before any of it is done.
+pub fn describe_migration(plan: &FirewallMigration, rules: &[Rule]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for &i in &plan.disable {
+        lines.push(format!("Turn off {}", describe_rule(&rules[i])));
+    }
+    for &i in &plan.carry {
+        let (old, name) = (&rules[i].name, carried_name(&rules[i]));
+        let renamed = if *old == name { String::new() } else { format!(" as “{name}”") };
+        lines.push(format!("Copy {} to {}{renamed}", describe_rule(&rules[i]), plan.destination));
+    }
+    for &i in &plan.remove {
+        lines.push(format!("Remove {}", describe_rule(&rules[i])));
+    }
+    lines.extend(plan.policy_notes.iter().cloned());
+    lines
+}
+
+/// Compare the underlying properties too. Two distinct rules can have identical
+/// descriptions, and a retained rule can affect which changes are safe.
+pub fn same_snapshot(before: &[Rule], after: &[Rule]) -> bool {
+    if before.len() != after.len() {
+        return false;
+    }
+    let mut remaining: Vec<_> = before.iter().collect();
+    for rule in after {
+        let Some(i) = remaining.iter().position(|&r| r == rule) else { return false };
+        remaining.swap_remove(i);
+    }
+    true
+}
+
+/// The same changes, in whatever order Windows listed the rules: what the user agreed to is what
+/// will be done.
+pub fn same_changes(a: &[String], b: &[String]) -> bool {
+    let sorted = |lines: &[String]| {
+        let mut v = lines.to_vec();
+        v.sort();
+        v
+    };
+    sorted(a) == sorted(b)
 }
 
 /// How Repair ended (`win::firewall::repair`).
@@ -473,15 +982,46 @@ pub struct AppCheck {
     /// Rules for glide-host.exe / glide-client.exe in the install folder.
     pub old: usize,
     /// Glide's own rules are there (`has_own_rule`: "Glide", and "Glide (reverse connect)" when
-    /// `reverse` was checked). Without them only a Windows prompt rule may be letting Glide in,
-    /// which Repair replaces with Glide's own.
+    /// `reverse` was checked), or narrowed/migrated rules intentionally replace them. Without them
+    /// only a Windows prompt rule may be letting Glide in, which Repair replaces with Glide's own.
     pub own: bool,
     /// Glide runs from the Microsoft Store package: its manifest's rule lets Glide in
     /// (`apply_packaged_manifest`), and there is no Repair (Windows owns a package's rules).
     pub packaged: bool,
+    /// Narrowed or migrated rules apply to the host role, so Repair will not add a wide Allow rule
+    /// for it (Repair may still disable Windows prompt blocks or remove old-program rules).
+    pub host_narrowed: bool,
+    /// Narrowed or migrated rules apply to the reverse-connect role, so Repair will not add a wide
+    /// Allow rule for it.
+    pub reverse_narrowed: bool,
+}
+
+/// Read-only check of Glide.exe's firewall rules (`win::firewall::app_check_rules`).
+pub fn app_check(rules: &[Rule], exe: &str, port: u16, reverse: Option<u16>, public: bool, blocks_all: bool) -> AppCheck {
+    let host_narrowed = has_kept_or_narrowed(rules, exe, port, APP_RULE);
+    let reverse_narrowed = reverse.is_some_and(|r| has_kept_or_narrowed(rules, exe, r, REVERSE_RULE));
+    AppCheck {
+        host: host_check(rules, exe, port, public, blocks_all),
+        reverse: reverse.map(|r| host_check(rules, exe, r, public, blocks_all)),
+        old: old_rules(rules, exe).len(),
+        own: has_own_rule(rules, exe, port, APP_RULE) && reverse.is_none_or(|r| has_own_rule(rules, exe, r, REVERSE_RULE)),
+        packaged: false,
+        host_narrowed,
+        reverse_narrowed,
+    }
 }
 
 impl AppCheck {
+    fn role_can_repair(c: HostCheck, narrowed: bool) -> bool {
+        if narrowed {
+            // Never widen a narrowed rule set by adding a wide Allow rule; only Windows prompt
+            // blocks can still be disabled.
+            !c.custom && !c.blocks_all && c.rules.block > 0
+        } else {
+            c.can_repair()
+        }
+    }
+
     pub fn ok(self) -> bool {
         self.host.rules.ok() && self.reverse.is_none_or(|r| r.rules.ok())
     }
@@ -490,7 +1030,9 @@ impl AppCheck {
         if self.packaged {
             return false;
         }
-        self.host.can_repair() || self.reverse.is_some_and(HostCheck::can_repair) || ((self.old > 0 || !self.own) && !self.host.blocks_all)
+        Self::role_can_repair(self.host, self.host_narrowed)
+            || self.reverse.is_some_and(|r| Self::role_can_repair(r, self.reverse_narrowed))
+            || ((self.old > 0 || !self.own) && !self.host.blocks_all)
     }
 
     /// `reverse_port`: the viewer's listen port (7420).
@@ -498,11 +1040,20 @@ impl AppCheck {
         if self.packaged {
             return self.packaged_summary(reverse_port);
         }
-        let mut s = self.host.summary().replace("Glide Host", "Glide").replace("this host", "Glide");
+        let mut s = if self.host_narrowed && !self.host.blocks_all && !self.host.custom && self.host.rules.block == 0 && self.host.rules.allow == 0 {
+            let base = "Custom Windows Firewall rules apply to Glide. Review or change them in Windows Security → Firewall & network protection.";
+            if self.host.rules.public {
+                format!("{base} This PC is on a Public network now, which Glide’s rule leaves out. If you trust this network, set it to Private in Windows Settings → Network & internet.")
+            } else {
+                base.into()
+            }
+        } else {
+            self.host.summary().replace("Glide Host", "Glide").replace("this host", "Glide")
+        };
         if let Some(r) = self.reverse.filter(|r| !r.rules.ok()) {
             s.push_str(&format!(
                 " Reverse connect (TCP {reverse_port}) isn't allowed yet{}",
-                if r.can_repair() { ": Repair adds it." } else { "." }
+                if Self::role_can_repair(r, self.reverse_narrowed) { ": Repair adds it." } else { "." }
             ));
         }
         if !self.own && self.ok() && !self.host.blocks_all {
@@ -543,6 +1094,8 @@ pub fn apply_packaged_manifest(mut check: AppCheck, host_port: u16) -> AppCheck 
     check.packaged = true;
     check.old = 0;
     check.own = true;
+    check.host_narrowed = false;
+    check.reverse_narrowed = false;
     if host_port == crate::packaged::MANIFEST_HOST_PORT {
         check.host.rules.allow = check.host.rules.allow.max(1);
     }
@@ -580,6 +1133,10 @@ pub fn app_alert(check: AppCheck, allow: bool, port: u16, reverse: Option<u16>) 
         }
     } else if check.can_repair() {
         "Open Glide → This computer and choose Repair."
+    } else if (check.host_narrowed && host && check.host.rules.block == 0)
+        || (check.reverse_narrowed && reverse.is_some() && check.reverse.is_some_and(|r| r.rules.block == 0))
+    {
+        "Custom Windows Firewall rules apply: review them in Windows Security → Firewall & network protection."
     } else {
         "A custom or managed firewall rule blocks it: ask your administrator."
     };
@@ -617,6 +1174,13 @@ mod tests {
             allow,
             protocol,
             local_ports: ports.into(),
+            remote_addresses: String::new(),
+            local_addresses: String::new(),
+            remote_ports: String::new(),
+            interface_types: String::new(),
+            interfaces: String::new(),
+            edge_traversal: 0,
+            special: String::new(),
             profiles,
             source: Source::Local,
             prompt: Some(false),
@@ -625,6 +1189,591 @@ mod tests {
 
     fn prompt(r: Rule) -> Rule {
         Rule { prompt: Some(true), ..r }
+    }
+
+    const USER: &str = r"C:\Local\Glide\Glide.exe";
+
+    fn msi_rules() -> Vec<Rule> {
+        vec![
+            rule(APP_RULE, true, PROTO_TCP, "7421", PROFILE_PRIVATE, GLIDE),
+            rule(APP_DOMAIN_RULE, true, PROTO_TCP, "7421", PROFILE_DOMAIN, GLIDE),
+            rule(REVERSE_RULE, true, PROTO_TCP, "7420", PROFILE_PRIVATE, GLIDE),
+            rule(REVERSE_DOMAIN_RULE, true, PROTO_TCP, "7420", PROFILE_DOMAIN, GLIDE),
+        ]
+    }
+
+    /// The rules once Windows did what `plan` says.
+    fn moved(rules: &[Rule], plan: &FirewallMigration) -> Vec<Rule> {
+        let mut out = rules.to_vec();
+        for &i in &plan.disable {
+            out[i].enabled = false;
+        }
+        let copies: Vec<Rule> = plan.carry.iter().map(|&i| Rule { name: carried_name(&rules[i]), app: plan.destination.clone(), prompt: None, ..rules[i].clone() }).collect();
+        for (i, r) in out.iter_mut().enumerate() {
+            if plan.remove.contains(&i) {
+                r.app = String::new();
+            }
+        }
+        out.retain(|r| !r.app.is_empty());
+        out.extend(copies);
+        out
+    }
+
+    /// Plans the move, and that nothing is left to do after it, nor anything else after a stop halfway.
+    fn plan_move(rules: &[Rule]) -> FirewallMigration {
+        let plan = migrate_plan(rules, USER, GLIDE, 7421, Some(7420));
+        assert!(!migrate_plan(&moved(rules, &plan), USER, GLIDE, 7421, Some(7420)).changes(), "{plan:?}");
+        // Stopped before anything was removed: the copies aren't made twice.
+        let halfway = moved(rules, &FirewallMigration { remove: Vec::new(), ..migrate_plan(rules, USER, GLIDE, 7421, Some(7420)) });
+        let rest = migrate_plan(&halfway, USER, GLIDE, 7421, Some(7420));
+        assert!(rest.carry.is_empty() && rest.disable.is_empty(), "{rest:?}");
+        assert_eq!(rest.remove, plan.remove);
+        plan
+    }
+
+    /// Who gets in to the installed Glide on `port`, without limits.
+    fn open(rules: &[Rule], port: u16) -> u32 {
+        let on = |allow: bool| rules.iter().filter(|r| r.for_exe(GLIDE) && r.enabled && r.inbound && r.allow == allow && !limited(r) && r.admits_tcp(port)).fold(0, |p, r| p | r.profiles);
+        on(true) & !on(false)
+    }
+
+    #[test]
+    fn migration_replaces_standard_rules() {
+        let mut r = msi_rules();
+        r.push(rule(APP_RULE, true, PROTO_TCP, "7421", LAN, USER));
+        r.push(rule(REVERSE_RULE, true, PROTO_TCP, "7420", LAN, USER));
+        assert!(!has_narrowed_rules(&r, USER, 7421, Some(7420)));
+        let p = plan_move(&r);
+        assert_eq!((p.disable.len(), p.carry.len()), (0, 0));
+        assert_eq!(p.remove, [4, 5]);
+        assert!(p.changes() && p.policy_notes.is_empty());
+        // Nothing to compare with: the MSI's rules stay as they are.
+        assert!(!migrate_plan(&msi_rules(), USER, GLIDE, 7421, Some(7420)).changes());
+        assert!(!has_narrowed_rules(&msi_rules(), USER, 7421, Some(7420)));
+    }
+
+    #[test]
+    fn migration_profiles_are_a_union_per_port() {
+        let mut r = msi_rules();
+        r.push(rule(APP_RULE, true, PROTO_TCP, "7421", PROFILE_PRIVATE, USER));
+        r.push(rule(REVERSE_DOMAIN_RULE, true, PROTO_TCP, "7420", PROFILE_DOMAIN, USER));
+        assert!(has_narrowed_rules(&r, USER, 7421, None));
+        let p = plan_move(&r);
+        assert_eq!(p.disable, [0, 1, 2, 3]);
+        assert_eq!(p.carry, [4, 5]);
+        assert_eq!(p.remove, [4, 5]);
+        let after = moved(&r, &p);
+        assert_eq!((open(&after, 7421), open(&after, 7420)), (PROFILE_PRIVATE, PROFILE_DOMAIN));
+
+        r.push(rule(APP_DOMAIN_RULE, true, PROTO_TCP, "7421", PROFILE_DOMAIN, USER));
+        assert!(!has_narrowed_rules(&r, USER, 7421, None));
+        assert!(has_narrowed_rules(&r, USER, 7421, Some(7420)));
+        // 7421 is full LAN (Private+Domain union), so MSI 7421 rules stay on; 7420 is Domain-only,
+        // so both MSI 7420 rules go off and the Domain rule is carried as ` (kept)`.
+        let p = plan_move(&r);
+        assert_eq!(p.disable, [2, 3]);
+        assert_eq!(p.carry, [5]);
+        assert_eq!(p.remove, [4, 5, 6]);
+        let after = moved(&r, &p);
+        assert_eq!((open(&after, 7421), open(&after, 7420)), (LAN, PROFILE_DOMAIN));
+
+        // One that was off: 7421 is Private-only again, so all 4 MSI rules go off and the
+        // narrowed rules (including the disabled Domain rule) are carried as ` (kept)`.
+        r[6].enabled = false;
+        let p = plan_move(&r);
+        assert_eq!(p.disable, [0, 1, 2, 3]);
+        assert_eq!(p.carry, [4, 5, 6]);
+        assert_eq!(p.remove, [4, 5, 6]);
+        let after = moved(&r, &p);
+        assert_eq!((open(&after, 7421), open(&after, 7420)), (PROFILE_PRIVATE, PROFILE_DOMAIN));
+    }
+
+    #[test]
+    fn migration_never_loses_a_port_the_msi_doesnt_open() {
+        // Without REVERSECONNECT=1 the MSI has no rule for 7420, and with DISABLELANMODE=1 none at all.
+        for msi in [&msi_rules()[..2], &[]] {
+            let mut r = msi.to_vec();
+            r.push(rule(REVERSE_RULE, true, PROTO_TCP, "7420", LAN, USER));
+            let p = plan_move(&r);
+            assert_eq!(p.carry, [msi.len()]);
+            let after = moved(&r, &p);
+            assert_eq!(open(&after, 7420), LAN);
+            assert!(has_own_rule(&after, GLIDE, 7420, REVERSE_RULE), "or Repair would add another");
+        }
+        // Glide listens on a port the user chose, and only that one was open.
+        let mut r = msi_rules();
+        r.push(rule(APP_RULE, true, PROTO_TCP, "7500", LAN, USER));
+        assert!(has_narrowed_rules(&r, USER, 7421, None));
+        let p = plan_move(&r);
+        assert_eq!((p.disable.clone(), p.carry.clone()), (vec![0, 1], vec![4]));
+        let after = moved(&r, &p);
+        assert_eq!((open(&after, 7500), open(&after, 7421)), (LAN, 0));
+        assert!(has_own_rule(&after, GLIDE, 7500, APP_RULE));
+    }
+
+    #[test]
+    fn migration_does_not_discard_custom_ports_covered_by_another_rule() {
+        let r = [
+            rule("other", true, PROTO_TCP, "7000-8000", LAN, GLIDE),
+            rule(APP_RULE, true, PROTO_TCP, "7500", LAN, USER),
+            rule(REVERSE_RULE, true, PROTO_TCP, "7420", LAN, USER),
+        ];
+        assert_eq!(migrate_plan(&r, USER, GLIDE, 7421, None).carry, [1, 2]);
+        assert!(migrate_plan(&r, USER, GLIDE, 7500, Some(7420)).carry.is_empty());
+    }
+
+    #[test]
+    fn edge_traversal_is_part_of_the_review_and_of_equivalence() {
+        let mut r = msi_rules();
+        r.push(Rule { edge_traversal: 1, ..rule(APP_RULE, true, PROTO_TCP, "7421", LAN, USER) });
+        r.push(rule(&kept_name(APP_RULE), true, PROTO_TCP, "7421", LAN, GLIDE));
+        let p = plan_move(&r);
+        assert_eq!(p.carry, [4]);
+        assert!(describe_migration(&p, &r)[0].contains("edge traversal mode 1"));
+    }
+
+    #[test]
+    fn msi_rules_with_edge_traversal_still_disable_and_heal() {
+        // An administrator-edited MSI rule with edge traversal enabled must still be disabled
+        // during a narrowed migration.
+        let mut r = msi_rules();
+        r[0].edge_traversal = 1;
+        r[1].edge_traversal = 1;
+        r.push(Rule { remote_addresses: "10.0.0.1".into(), ..rule(APP_RULE, true, PROTO_TCP, "7421", LAN, USER) });
+        let p = plan_move(&r);
+        assert_eq!(p.disable, [0, 1]);
+        assert_eq!(p.carry, [4]);
+
+        // `off` naming an edge-traversal-enabled MSI rule still disables and heals the port.
+        let mut r = msi_rules();
+        r[1].edge_traversal = 1;
+        let p = migrate_with_history(&r, "", GLIDE, 7421, Some(7420), &[APP_DOMAIN_RULE.into()]);
+        assert_eq!(p.disable, [0, 1]);
+        assert_eq!(p.carry, [0]);
+
+        // A disabled MSI companion with edge traversal enabled still heals on the empty-path check.
+        let mut r = msi_rules();
+        r[1].enabled = false;
+        r[1].edge_traversal = 1;
+        let p = migrate_plan(&r, "", GLIDE, 7421, Some(7420));
+        assert_eq!(p.disable, [0]);
+        assert_eq!(p.carry, [0]);
+    }
+
+    #[test]
+    fn migration_blocks_and_exceptions() {
+        let standard = rule(APP_RULE, true, PROTO_TCP, "7421", LAN, USER);
+        let with = |extra: Rule| {
+            let mut r = msi_rules()[..2].to_vec();
+            r.extend([standard.clone(), extra]);
+            r
+        };
+        // Everything blocked on Private networks. Both MSI rules go off; the Block and Allow rules are carried.
+        let r = with(rule("no", false, PROTO_TCP, "7421", PROFILE_PRIVATE, USER));
+        let p = plan_move(&r);
+        assert_eq!((p.disable.clone(), p.carry.clone()), (vec![0, 1], vec![3, 2]));
+        assert_eq!(open(&moved(&r, &p), 7421), PROFILE_DOMAIN);
+        // An exception beside a plain Allow rule: everybody else still gets in.
+        let r = with(Rule { remote_addresses: "10.0.0.9".into(), ..rule("not him", false, PROTO_TCP, "7421", LAN, USER) });
+        assert!(has_narrowed_rules(&r, USER, 7421, None));
+        let p = plan_move(&r);
+        assert_eq!(p.disable, [0, 1]);
+        assert_eq!(p.carry, [3, 2]);
+        let after = moved(&r, &p);
+        assert_eq!(open(&after, 7421), LAN);
+        assert!(!migrate_plan(&after, "", GLIDE, 7421, None).changes());
+        // One that is off changes nothing for the others.
+        let r = with(Rule { enabled: false, ..rule("maybe", false, PROTO_TCP, "7421", LAN, USER) });
+        let p = plan_move(&r);
+        assert!(p.disable.is_empty());
+        assert_eq!(p.carry, [3]);
+        // The same without the plain Allow rule: nobody got in before.
+        let mut r = r;
+        r.remove(2);
+        let p = plan_move(&r);
+        assert_eq!((p.disable.clone(), p.carry.clone()), (vec![0, 1], vec![2]));
+        assert_eq!(open(&moved(&r, &p), 7421), 0);
+    }
+
+    #[test]
+    fn migration_carries_every_limit_and_never_repeats_a_copy() {
+        let mut r = msi_rules();
+        let mut scoped = parse_rule_string(
+            "v2.30|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Private|Profile=Domain|LPort=7421|RA4=10.0.0.1|RA6=::1|LA4=10.0.0.2|LA6=::2|RPort=10|RPort=20|IFType=Lan|IFType=Wireless|IF=Ethernet 2|",
+            Source::Local,
+        )
+        .unwrap();
+        scoped.app = USER.into();
+        scoped.name = APP_RULE.into();
+        assert!(scoped.special.is_empty());
+        r.push(scoped.clone());
+        let p = plan_move(&r);
+        assert_eq!(p.disable, [0, 1]);
+        assert_eq!(p.carry, [4]);
+        let lines = describe_migration(&p, &r);
+        assert_eq!(lines.len(), 4);
+        for limit in ["10.0.0.1,::1", "10.0.0.2,::2", "10,20", "Lan,Wireless", "network adapters Ethernet 2", GLIDE, "as “Glide (kept)”"] {
+            assert!(lines[2].contains(limit), "{lines:?}");
+        }
+        // The MSI's upgrade and uninstall look for their own names: the copy has another one, and still
+        // counts as Glide's own rule, so Repair doesn't add a wider one next to it.
+        let after = moved(&r, &p);
+        let copy = after.last().unwrap();
+        assert_eq!(copy.name, "Glide (kept)");
+        assert!(has_own_rule(&after, GLIDE, 7421, APP_RULE));
+        assert!(app_repair(&after, GLIDE, 7421, None, false).remove.is_empty());
+        assert!(app_repair(&after, GLIDE, 7421, None, false).add.is_empty());
+        assert_eq!(kept_name("My rule"), "My rule");
+        // Listed twice, copied once, whatever the program's path looks like.
+        r.push(Rule { app: USER.to_uppercase(), ..scoped });
+        let p = plan_move(&r);
+        assert_eq!((p.carry.clone(), p.remove.clone()), (vec![4], vec![4, 5]));
+    }
+
+    #[test]
+    fn migration_preserves_widening_blocks_and_unrelated_paths() {
+        let mut r = msi_rules();
+        r.extend([
+            rule(APP_RULE, true, PROTO_ANY, "*", PROFILE_ALL, USER),
+            rule("other port", true, PROTO_TCP, "80", LAN, USER),
+            rule("deny", false, PROTO_TCP, "7400-7500", PROFILE_PRIVATE, USER),
+            Rule { inbound: false, ..rule("out", false, 17, "*", LAN, USER) },
+            prompt(rule(APP_RULE, false, PROTO_TCP, "*", LAN, USER)),
+            rule(HOST_RULE, true, PROTO_TCP, "7421", LAN, r"C:\Local\Glide\glide-host.exe"),
+            rule(VIEWER_RULE, true, PROTO_TCP, "7420", LAN, r"C:\Other\glide-client.exe"),
+            rule(crate::usb::fwrule::RULE_NAME, false, PROTO_ANY, "*", PROFILE_ALL, r"C:\Program Files\usbipd-win\usbipd.exe"),
+            Rule { source: Source::Policy, ..rule("managed", true, PROTO_TCP, "7421", LAN, USER) },
+        ]);
+        let p = plan_move(&r);
+        assert_eq!(p.disable, [0, 1, 2, 3]);
+        assert_eq!(p.remove, [4, 5, 6, 7, 8, 9]);
+        assert_eq!(p.carry, [6, 7, 4, 5]);
+        assert_eq!(p.policy_notes.len(), 1);
+        assert!(p.policy_notes[0].contains("managed"));
+        assert!(describe_migration(&migrate_plan(&r, USER, USER, 7421, Some(7420)), &r).is_empty());
+        assert!(describe_migration(&migrate_plan(&r, "", GLIDE, 7421, Some(7420)), &r).is_empty());
+        assert!(!has_narrowed_rules(&r[..6], USER, 7421, None));
+        // Only Group Policy's rule is left: something to say, nothing to do.
+        let p = migrate_plan(&moved(&r, &p), USER, GLIDE, 7421, Some(7420));
+        assert!(!p.changes() && p.policy_notes.len() == 1);
+    }
+
+    #[test]
+    fn migration_leaves_what_it_cant_copy() {
+        let mut r = msi_rules()[..2].to_vec();
+        r.push(Rule { special: "certain users".into(), ..rule(APP_RULE, true, PROTO_TCP, "7421", LAN, USER) });
+        // Not a standard rule, whatever its name: the MSI's would let in people it doesn't.
+        assert!(has_narrowed_rules(&r, USER, 7421, None));
+        let p = plan_move(&r);
+        assert_eq!(p.disable, [0, 1]);
+        assert!(p.carry.is_empty() && p.remove.is_empty());
+        assert!(p.policy_notes[0].contains("certain users") && p.policy_notes[0].contains(GLIDE), "{:?}", p.policy_notes);
+        // One that just goes has nothing to copy.
+        r[2].prompt = Some(true);
+        let p = plan_move(&r);
+        assert!(p.policy_notes.is_empty() && p.disable.is_empty());
+        assert_eq!(p.remove, [2]);
+    }
+
+    #[test]
+    fn migration_never_drops_a_block_it_cant_copy() {
+        let block = |r: Rule| Rule { allow: false, name: "no".into(), profiles: PROFILE_PRIVATE, ..r };
+        let allow = rule(APP_RULE, true, PROTO_TCP, "7421", LAN, USER);
+        for stuck in [
+            block(Rule { special: "certain users".into(), ..allow.clone() }),
+            block(Rule { source: Source::Policy, ..allow.clone() }),
+            block(Rule { source: Source::Policy, remote_addresses: "10.0.0.9".into(), protocol: PROTO_ANY, local_ports: "*".into(), ..allow.clone() }),
+        ] {
+            let mut r = msi_rules()[..2].to_vec();
+            r.extend([allow.clone(), stuck, rule("web", true, PROTO_TCP, "80", LAN, USER)]);
+            assert!(has_narrowed_rules(&r, USER, 7421, None));
+            let p = plan_move(&r);
+            assert_eq!(p.disable, [0, 1]);
+            // Neither the MSI's rules nor a copy opens what was blocked, and the old rules wait for the user.
+            assert_eq!(open(&moved(&r, &p), 7421), 0);
+            assert!(!p.remove.contains(&2) && !p.remove.contains(&3) && !p.carry.contains(&2), "{p:?}");
+            assert!(p.policy_notes.iter().any(|n| n.contains("add both") && n.contains("“Glide”")), "{:?}", p.policy_notes);
+            // What the block doesn't touch still moves.
+            assert_eq!(p.carry.contains(&4), r[3].local_ports != "*", "{p:?}");
+        }
+        assert!(ports_overlap("7421", "7400-7500") && ports_overlap("80, 7421", "7421") && ports_overlap("*", "80") && ports_overlap("RPC", "80"));
+        assert!(!ports_overlap("7421", "80,7422-7430"));
+    }
+
+    #[test]
+    fn migration_after_an_upgrade_turns_its_rules_off_again() {
+        let mut r = msi_rules()[..2].to_vec();
+        r.push(rule(APP_RULE, true, PROTO_TCP, "7421", PROFILE_PRIVATE, USER));
+        let p = plan_move(&r);
+        let off = turned_off(&p, &r, &[]);
+        assert_eq!(off, [APP_RULE, APP_DOMAIN_RULE]);
+        let mut after = moved(&r, &p);
+        assert!(!migrate_with_history(&after, "", GLIDE, 7421, Some(7420), &off).changes());
+        assert!(!migrate_plan(&after, "", GLIDE, 7421, Some(7420)).changes());
+        // The upgrade adds its rules anew: even with empty `off` (wiped HKCU), `Glide (kept)` on
+        // `GLIDE` itself makes `migrate_plan` turn both MSI rules off again.
+        after.retain(|r| !msi_name(&r.name));
+        after.extend(msi_rules());
+        let p_no_hkcu = migrate_plan(&after, "", GLIDE, 7421, Some(7420));
+        assert_eq!(p_no_hkcu.disable.iter().map(|&i| after[i].name.as_str()).collect::<Vec<_>>(), [APP_RULE, APP_DOMAIN_RULE]);
+        assert!(p_no_hkcu.carry.is_empty() && p_no_hkcu.remove.is_empty() && p_no_hkcu.policy_notes.is_empty());
+        assert!(!migrate_plan(&moved(&after, &p_no_hkcu), "", GLIDE, 7421, Some(7420)).changes());
+
+        let p = migrate_with_history(&after, "", GLIDE, 7421, Some(7420), &off);
+        assert_eq!(p.disable, p_no_hkcu.disable);
+        assert_eq!(turned_off(&p, &after, &off), off);
+        // Case-insensitive match of previously disabled MSI rule names when no ` (kept)` rule is
+        // present yet: heals the narrowed port into a ` (kept)` marker and turns off all MSI rules
+        // for that port so later upgrades stay closed even without HKCU.
+        let plain = msi_rules();
+        let lower = vec![APP_DOMAIN_RULE.to_lowercase()];
+        let p_ci = migrate_with_history(&plain, "", GLIDE, 7421, Some(7420), &lower);
+        assert_eq!(p_ci.disable.iter().map(|&i| plain[i].name.as_str()).collect::<Vec<_>>(), [APP_RULE, APP_DOMAIN_RULE]);
+        assert_eq!(p_ci.carry.iter().map(|&i| plain[i].name.as_str()).collect::<Vec<_>>(), [APP_RULE]);
+        let healed_ci = moved(&plain, &p_ci);
+        assert_eq!((open(&healed_ci, 7421), open(&healed_ci, 7420)), (PROFILE_PRIVATE, LAN));
+        assert!(!migrate_with_history(&healed_ci, "", GLIDE, 7421, Some(7420), &lower).changes());
+        assert!(!migrate_plan(&healed_ci, "", GLIDE, 7421, Some(7420)).changes());
+        assert!(!migrate_plan(&plain, "", GLIDE, 7421, Some(7420)).changes());
+    }
+
+    #[test]
+    fn pre_kept_disabled_msi_companion_heals_into_kept_marker_and_survives_upgrade() {
+        // 1. Prior Private-only state: Private MSI rule enabled, Domain MSI companion disabled, no
+        // ` (kept)` copy, and HKCU `DisabledMsiFirewallRules` wiped (`off = []`).
+        let mut legacy = msi_rules();
+        legacy[1].enabled = false;
+        let heal = migrate_plan(&legacy, "", GLIDE, 7421, Some(7420));
+        assert_eq!(heal.disable, [0]);
+        assert_eq!(heal.carry, [0]);
+        assert!(heal.remove.is_empty());
+        let healed = moved(&legacy, &heal);
+        assert_eq!((open(&healed, 7421), open(&healed, 7420)), (PROFILE_PRIVATE, LAN));
+        assert!(healed.iter().any(|x| x.for_exe(GLIDE) && x.name == "Glide (kept)" && x.profiles == PROFILE_PRIVATE && x.enabled));
+        assert!(!migrate_plan(&healed, "", GLIDE, 7421, Some(7420)).changes());
+
+        // Subsequent MSI upgrade re-enables all 4 MSI rules with empty HKCU: Domain stays closed.
+        let mut upgraded = healed;
+        upgraded.retain(|x| !msi_name(&x.name));
+        upgraded.extend(msi_rules());
+        let p2 = migrate_plan(&upgraded, "", GLIDE, 7421, Some(7420));
+        assert_eq!(p2.disable.iter().map(|&i| upgraded[i].name.as_str()).collect::<Vec<_>>(), [APP_RULE, APP_DOMAIN_RULE]);
+        assert_eq!((open(&moved(&upgraded, &p2), 7421), open(&moved(&upgraded, &p2), 7420)), (PROFILE_PRIVATE, LAN));
+
+        // 2. Reverse-only disabled Domain companion heals only 7420, leaving 7421 wide.
+        let mut rev = msi_rules();
+        rev[3].enabled = false;
+        let heal_rev = migrate_plan(&rev, "", GLIDE, 7421, Some(7420));
+        assert_eq!((heal_rev.disable.clone(), heal_rev.carry.clone()), (vec![2], vec![2]));
+        let healed_rev = moved(&rev, &heal_rev);
+        assert_eq!((open(&healed_rev, 7421), open(&healed_rev, 7420)), (LAN, PROFILE_PRIVATE));
+        assert!(!migrate_plan(&healed_rev, "", GLIDE, 7421, Some(7420)).changes());
+
+        // 3. Both MSI rules for 7421 disabled with no ` (kept)` copy: stamps a disabled kept marker.
+        let mut both_off = msi_rules();
+        both_off[0].enabled = false;
+        both_off[1].enabled = false;
+        let heal_off = migrate_plan(&both_off, "", GLIDE, 7421, Some(7420));
+        assert!(heal_off.disable.is_empty());
+        assert_eq!(heal_off.carry, [0]);
+        let healed_off = moved(&both_off, &heal_off);
+        assert_eq!(open(&healed_off, 7421), 0);
+        assert!(!migrate_plan(&healed_off, "", GLIDE, 7421, Some(7420)).changes());
+        let mut upgraded_off = healed_off;
+        upgraded_off.retain(|x| !msi_name(&x.name));
+        upgraded_off.extend(msi_rules());
+        let p3 = migrate_plan(&upgraded_off, "", GLIDE, 7421, Some(7420));
+        assert_eq!(p3.disable.iter().map(|&i| upgraded_off[i].name.as_str()).collect::<Vec<_>>(), [APP_RULE, APP_DOMAIN_RULE]);
+        assert_eq!(open(&moved(&upgraded_off, &p3), 7421), 0);
+
+        // 4. Negative control: an older MSI with only enabled Private `Glide` and a merely MISSING
+        // Domain companion is NOT treated as narrowing, and Repair can still restore Private+Domain.
+        let older_msi = vec![msi_rules()[0].clone()];
+        assert!(!migrate_plan(&older_msi, "", GLIDE, 7421, Some(7420)).changes());
+        let check = super::app_check(&older_msi, GLIDE, 7421, None, false, false);
+        assert!(!check.own && !check.host_narrowed && check.can_repair(), "{check:?}");
+        assert_eq!(app_repair(&older_msi, GLIDE, 7421, None, false).add, [(APP_RULE, 7421)]);
+    }
+
+    #[test]
+    fn private_only_migration_survives_repair_and_upgrade_without_hkcu() {
+        let mut r = msi_rules();
+        r.push(rule(APP_RULE, true, PROTO_TCP, "7421", PROFILE_PRIVATE, USER));
+        let p = plan_move(&r);
+        assert_eq!(p.disable, [0, 1]);
+        assert_eq!(p.carry, [4]);
+        let after = moved(&r, &p);
+        assert_eq!(open(&after, 7421), PROFILE_PRIVATE);
+        assert!(after.iter().any(|x| x.for_exe(GLIDE) && x.name == "Glide (kept)" && x.profiles == PROFILE_PRIVATE && x.enabled));
+
+        let c = super::app_check(&after, GLIDE, 7421, None, false, false);
+        assert!(c.own && c.ok() && c.host_narrowed && !c.can_repair(), "{c:?}");
+        assert_eq!(app_repair(&after, GLIDE, 7421, None, false), AppRepair::default());
+
+        // Repair still disables Windows prompt blocks and removes legacy exe rules without widening
+        // or deleting the disabled MSI companions.
+        let mut with_prompt = after.clone();
+        with_prompt.push(prompt(rule("glide.exe", false, PROTO_TCP, "*", PROFILE_PRIVATE, GLIDE)));
+        with_prompt.push(rule(HOST_RULE, true, PROTO_TCP, "7421", LAN, r"C:\Program Files\Glide\glide-host.exe"));
+        let c_prompt = super::app_check(&with_prompt, GLIDE, 7421, None, false, false);
+        assert!(c_prompt.own && c_prompt.can_repair(), "{c_prompt:?}");
+        let rep = app_repair(&with_prompt, GLIDE, 7421, None, false);
+        assert!(rep.add.is_empty(), "{rep:?}");
+        assert_eq!(rep.disable, [after.len()]);
+        assert_eq!(rep.remove, [after.len() + 1]);
+
+        // MSI upgrade re-enables standard rules and HKCU `DisabledMsiFirewallRules` is wiped.
+        let mut upgraded = after;
+        upgraded.retain(|x| !msi_name(&x.name));
+        upgraded.extend(msi_rules());
+        let p2 = migrate_plan(&upgraded, "", GLIDE, 7421, Some(7420));
+        assert_eq!(p2.disable.iter().map(|&i| upgraded[i].name.as_str()).collect::<Vec<_>>(), [APP_RULE, APP_DOMAIN_RULE]);
+        assert_eq!(open(&moved(&upgraded, &p2), 7421), PROFILE_PRIVATE);
+    }
+
+    #[test]
+    fn custom_port_migration_survives_repair_and_upgrade_without_hkcu() {
+        let mut r = msi_rules();
+        r.push(rule(APP_RULE, true, PROTO_TCP, "7500", LAN, USER));
+        let p = plan_move(&r);
+        assert_eq!((p.disable.clone(), p.carry.clone()), (vec![0, 1], vec![4]));
+        let after = moved(&r, &p);
+        assert_eq!((open(&after, 7500), open(&after, 7421)), (LAN, 0));
+
+        // Checked against 7500 (active host port): ok and not repairable.
+        let c7500 = super::app_check(&after, GLIDE, 7500, None, false, false);
+        assert!(c7500.own && c7500.ok() && !c7500.can_repair(), "{c7500:?}");
+        assert_eq!(app_repair(&after, GLIDE, 7500, None, false), AppRepair::default());
+
+        // Checked against default 7421: Repair MUST NOT open 7421 or remove disabled MSI rules.
+        let c7421 = super::app_check(&after, GLIDE, 7421, None, false, false);
+        assert!(c7421.own && c7421.host_narrowed && !c7421.can_repair(), "{c7421:?}");
+        assert!(!c7421.summary(7420).contains("Repair"), "{}", c7421.summary(7420));
+        assert_eq!(app_repair(&after, GLIDE, 7421, None, false), AppRepair::default());
+
+        // Post-MSI-upgrade with wiped HKCU: 7421 MSI rules are disabled again; 7420 stays untouched.
+        let mut upgraded = after;
+        upgraded.retain(|x| !msi_name(&x.name));
+        upgraded.extend(msi_rules());
+        let p2 = migrate_plan(&upgraded, "", GLIDE, 7421, Some(7420));
+        assert_eq!(p2.disable.iter().map(|&i| upgraded[i].name.as_str()).collect::<Vec<_>>(), [APP_RULE, APP_DOMAIN_RULE]);
+        assert_eq!((open(&moved(&upgraded, &p2), 7500), open(&moved(&upgraded, &p2), 7421)), (LAN, 0));
+    }
+
+    #[test]
+    fn address_and_interface_narrowed_migrations_survive_repair_and_upgrade_without_hkcu() {
+        for narrowed_rule in [
+            Rule { remote_addresses: "10.0.0.1".into(), ..rule(APP_RULE, true, PROTO_TCP, "7421", PROFILE_PRIVATE, USER) },
+            Rule { interface_types: "Lan".into(), interfaces: "Ethernet 2".into(), ..rule(APP_RULE, true, PROTO_TCP, "7421", LAN, USER) },
+            Rule { remote_addresses: "192.168.1.0/24".into(), ..rule("My Glide", true, PROTO_TCP, "7421", PROFILE_PRIVATE, USER) },
+        ] {
+            let mut r = msi_rules();
+            r.push(narrowed_rule);
+            let p = plan_move(&r);
+            assert_eq!((p.disable.clone(), p.carry.clone()), (vec![0, 1], vec![4]));
+            let after = moved(&r, &p);
+            let c = super::app_check(&after, GLIDE, 7421, None, false, false);
+            assert!(c.own && c.ok() && c.host_narrowed && !c.can_repair(), "{c:?}");
+            assert_eq!(app_repair(&after, GLIDE, 7421, None, false), AppRepair::default());
+
+            let mut upgraded = after;
+            upgraded.retain(|x| !msi_name(&x.name));
+            upgraded.extend(msi_rules());
+            let p2 = migrate_plan(&upgraded, "", GLIDE, 7421, Some(7420));
+            assert_eq!(p2.disable.iter().map(|&i| upgraded[i].name.as_str()).collect::<Vec<_>>(), [APP_RULE, APP_DOMAIN_RULE]);
+        }
+    }
+
+    #[test]
+    fn reverse_connect_narrowing_warns_and_survives_repair_and_upgrade_without_hkcu() {
+        let mut r = msi_rules();
+        r.push(rule(APP_RULE, true, PROTO_TCP, "7421", LAN, USER));
+        r.push(Rule { remote_addresses: "10.0.0.5".into(), ..rule(REVERSE_RULE, true, PROTO_TCP, "7420", PROFILE_PRIVATE, USER) });
+        // P28-05: checking port 7420 detects reverse-connect narrowing even when host port 7421 is wide.
+        assert!(!has_narrowed_rules(&r, USER, 7421, None));
+        assert!(has_narrowed_rules(&r, USER, 7421, Some(7420)));
+
+        let p = plan_move(&r);
+        assert_eq!(p.disable, [2, 3]);
+        assert_eq!(p.carry, [5]);
+        let after = moved(&r, &p);
+        let c = super::app_check(&after, GLIDE, 7421, Some(7420), false, false);
+        assert!(c.own && c.ok() && !c.host_narrowed && c.reverse_narrowed && !c.can_repair(), "{c:?}");
+        assert_eq!(app_repair(&after, GLIDE, 7421, Some(7420), false), AppRepair::default());
+
+        let mut upgraded = after;
+        upgraded.retain(|x| !msi_name(&x.name));
+        upgraded.extend(msi_rules());
+        let p2 = migrate_plan(&upgraded, "", GLIDE, 7421, Some(7420));
+        assert_eq!(p2.disable.iter().map(|&i| upgraded[i].name.as_str()).collect::<Vec<_>>(), [REVERSE_RULE, REVERSE_DOMAIN_RULE]);
+    }
+
+    #[test]
+    fn block_and_disabled_rule_migrations_survive_repair_and_upgrade_without_hkcu() {
+        // 1. Explicitly disabled standard rule with zero other rules: carried as disabled `Glide (kept)`.
+        let mut r = msi_rules();
+        r.push(Rule { enabled: false, ..rule(APP_RULE, true, PROTO_TCP, "7421", PROFILE_PRIVATE, USER) });
+        let p = plan_move(&r);
+        assert_eq!((p.disable.clone(), p.carry.clone()), (vec![0, 1], vec![4]));
+        let after = moved(&r, &p);
+        assert_eq!(open(&after, 7421), 0);
+        let c = super::app_check(&after, GLIDE, 7421, None, false, false);
+        assert!(c.own && c.host_narrowed && !c.can_repair(), "{c:?}");
+        assert_eq!(app_repair(&after, GLIDE, 7421, None, false), AppRepair::default());
+        let mut upgraded = after;
+        upgraded.retain(|x| !msi_name(&x.name));
+        upgraded.extend(msi_rules());
+        let p2 = migrate_plan(&upgraded, "", GLIDE, 7421, Some(7420));
+        assert_eq!(p2.disable.iter().map(|&i| upgraded[i].name.as_str()).collect::<Vec<_>>(), [APP_RULE, APP_DOMAIN_RULE]);
+
+        // 2. Unrestricted Block rule on Private alongside LAN Allow.
+        let mut r = msi_rules()[..2].to_vec();
+        r.push(rule(APP_RULE, true, PROTO_TCP, "7421", LAN, USER));
+        r.push(rule("no", false, PROTO_TCP, "7421", PROFILE_PRIVATE, USER));
+        let p = plan_move(&r);
+        assert_eq!((p.disable.clone(), p.carry.clone()), (vec![0, 1], vec![3, 2]));
+        let after = moved(&r, &p);
+        assert_eq!(open(&after, 7421), PROFILE_DOMAIN);
+        let rep = app_repair(&after, GLIDE, 7421, None, false);
+        assert!(rep.add.is_empty() && rep.remove.is_empty() && rep.refused, "{rep:?}");
+        let mut upgraded = after;
+        upgraded.retain(|x| !msi_name(&x.name));
+        upgraded.extend(msi_rules()[..2].iter().cloned());
+        let p2 = migrate_plan(&upgraded, "", GLIDE, 7421, Some(7420));
+        assert_eq!(p2.disable.iter().map(|&i| upgraded[i].name.as_str()).collect::<Vec<_>>(), [APP_RULE, APP_DOMAIN_RULE]);
+    }
+
+    #[test]
+    fn dual_port_migration_is_idempotent_without_closing_default_port() {
+        let mut r = msi_rules();
+        r.push(rule(APP_RULE, true, PROTO_TCP, "7421", LAN, USER));
+        r.push(rule(APP_RULE, true, PROTO_TCP, "7500", LAN, USER));
+        let p = plan_move(&r);
+        assert!(p.disable.is_empty(), "{p:?}");
+        let after = moved(&r, &p);
+        assert_eq!((open(&after, 7421), open(&after, 7500)), (LAN, LAN));
+        assert!(!migrate_plan(&after, "", GLIDE, 7421, Some(7420)).changes());
+    }
+
+    #[test]
+    fn migration_agreed_to_in_any_order() {
+        let mut r = msi_rules();
+        r.push(Rule { remote_addresses: "10.0.0.1".into(), ..rule(APP_RULE, true, PROTO_TCP, "7421", LAN, USER) });
+        let lines = |r: &[Rule]| describe_migration(&migrate_plan(r, USER, GLIDE, 7421, Some(7420)), r);
+        let agreed = lines(&r);
+        let before = r.clone();
+        r.reverse();
+        assert!(same_snapshot(&before, &r));
+        assert_ne!(lines(&r), agreed);
+        assert!(same_changes(&lines(&r), &agreed));
+        // Another address, or one rule more, is something else.
+        let old = r.iter().position(|x| x.for_exe(USER)).unwrap();
+        r[old].remote_ports = "*".into();
+        assert!(same_changes(&lines(&r), &agreed));
+        assert!(!same_snapshot(&before, &r));
+        r[old].remote_addresses = "*".into();
+        assert!(!same_changes(&lines(&r), &agreed));
+        assert!(!same_changes(&agreed[1..], &agreed));
     }
 
     #[test]
@@ -644,11 +1793,15 @@ mod tests {
         assert!(old_rules(&rules, "Glide.exe").is_empty());
     }
 
+    fn check(host: HostCheck, reverse: Option<HostCheck>, old: usize, own: bool) -> AppCheck {
+        AppCheck { host, reverse, old, own, packaged: false, host_narrowed: false, reverse_narrowed: false }
+    }
+
     #[test]
     fn app_check() {
         let ok = HostCheck { rules: FirewallStatus { allow: 1, block: 0, public: false }, custom: false, blocks_all: false };
         let missing = HostCheck { rules: FirewallStatus { allow: 0, block: 0, public: false }, ..ok };
-        let c = AppCheck { host: ok, reverse: None, old: 0, own: true, packaged: false };
+        let c = check(ok, None, 0, true);
         assert!(c.ok() && !c.can_repair());
         assert!(AppCheck { old: 2, ..c }.can_repair());
         assert!(AppCheck { old: 2, ..c }.summary(7420).contains("old Glide Viewer"));
@@ -656,7 +1809,7 @@ mod tests {
         assert!(!r.ok() && r.can_repair());
         assert!(r.summary(7420).contains("Reverse connect (TCP 7420)"));
         let blocked = HostCheck { blocks_all: true, ..missing };
-        assert!(!AppCheck { host: blocked, reverse: None, old: 1, own: true, packaged: false }.can_repair());
+        assert!(!check(blocked, None, 1, true).can_repair());
         assert!(!c.summary(7420).contains("Glide Host"));
     }
 
@@ -683,7 +1836,7 @@ mod tests {
         assert_eq!(plan.add, vec![(APP_RULE, 7421), (REVERSE_RULE, 7420)]);
         // The check offers Repair and says why, though the Mac can connect.
         let host = host_check(&rules, GLIDE, 7421, false, false);
-        let c = AppCheck { host, reverse: None, old: 0, own: false, packaged: false };
+        let c = check(host, None, 0, false);
         assert!(c.ok() && c.can_repair());
         assert!(c.summary(7420).contains("Glide’s own rule"), "{}", c.summary(7420));
         assert_eq!(app_alert(c, true, 7421, None), None, "reachable: no notification");
@@ -698,7 +1851,7 @@ mod tests {
         let plan = app_repair(&rules, GLIDE, 7421, Some(7420), false);
         assert_eq!(plan, AppRepair::default());
         assert_eq!(repair_result(&plan, 0), "Windows Firewall repair: done (nothing to change)");
-        let c = AppCheck { host: host_check(&rules, GLIDE, 7421, false, false), reverse: None, old: 0, own: true, packaged: false };
+        let c = check(host_check(&rules, GLIDE, 7421, false, false), None, 0, true);
         assert!(c.ok() && !c.can_repair());
     }
 
@@ -734,7 +1887,7 @@ mod tests {
     fn repair_log_lines() {
         // The re-check: This computer's summary, then each rule it was decided from.
         let rules = vec![rule(APP_RULE, true, PROTO_TCP, "7421", PROFILE_PRIVATE | PROFILE_DOMAIN, GLIDE)];
-        let c = AppCheck { host: host_check(&rules, GLIDE, 7421, false, false), reverse: None, old: 0, own: true, packaged: false };
+        let c = check(host_check(&rules, GLIDE, 7421, false, false), None, 0, true);
         let lines = check_log("after Repair", &Ok((c, rules.clone())), 7420);
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert_eq!(lines[0], format!("firewall check after Repair: {}", c.summary(7420)));
@@ -823,7 +1976,7 @@ mod tests {
         // Block all incoming: refused, rules still put right.
         let plan = app_repair(&[], GLIDE, 7421, None, true);
         assert!(plan.refused && plan.add == vec![(APP_RULE, 7421)]);
-        let c = AppCheck { host: host_check(&[], GLIDE, 7421, false, true), reverse: None, old: 0, own: false, packaged: false };
+        let c = check(host_check(&[], GLIDE, 7421, false, true), None, 0, false);
         assert!(!c.can_repair());
     }
 
@@ -844,32 +1997,32 @@ mod tests {
         let prompt_block = HostCheck { rules: FirewallStatus { allow: 1, block: 1, public: false }, ..ok };
         let custom = HostCheck { custom: true, ..prompt_block };
         // An update from 0.7: the old "Glide Host" rule names glide-host.exe, Glide.exe has none.
-        let upgraded = AppCheck { host: missing, reverse: None, old: 1, own: true, packaged: false };
+        let upgraded = check(missing, None, 1, true);
         let text = app_alert(upgraded, true, 7421, None).unwrap();
         assert!(text.contains("TCP 7421") && text.contains("This computer") && text.contains("Repair"), "{text}");
         // The switch off: the agent's port doesn't matter.
         assert_eq!(app_alert(upgraded, false, 7421, None), None);
         // Allowed: nothing to say (leftover old rules are This computer's business).
-        assert_eq!(app_alert(AppCheck { host: ok, reverse: None, old: 2, own: true, packaged: false }, true, 7421, None), None);
+        assert_eq!(app_alert(check(ok, None, 2, true), true, 7421, None), None);
         // A Windows prompt block is repaired; a custom one isn't.
-        assert!(app_alert(AppCheck { host: prompt_block, reverse: None, old: 0, own: true, packaged: false }, true, 7421, None).unwrap().contains("Repair"));
-        assert!(app_alert(AppCheck { host: custom, reverse: None, old: 0, own: true, packaged: false }, true, 7421, None).unwrap().contains("administrator"));
+        assert!(app_alert(check(prompt_block, None, 0, true), true, 7421, None).unwrap().contains("Repair"));
+        assert!(app_alert(check(custom, None, 0, true), true, 7421, None).unwrap().contains("administrator"));
         let all = HostCheck { blocks_all: true, ..missing };
-        assert!(app_alert(AppCheck { host: all, reverse: None, old: 0, own: true, packaged: false }, true, 7421, None).unwrap().contains("blocks all incoming"));
+        assert!(app_alert(check(all, None, 0, true), true, 7421, None).unwrap().contains("blocks all incoming"));
         // Reverse connect counts whether the switch is on or not.
-        let rev = AppCheck { host: missing, reverse: Some(missing), old: 0, own: true, packaged: false };
+        let rev = check(missing, Some(missing), 0, true);
         let text = app_alert(rev, false, 7421, Some(7420)).unwrap();
         assert!(text.contains("TCP 7420") && !text.contains("7421"), "{text}");
         let text = app_alert(rev, true, 7421, Some(7420)).unwrap();
         assert!(text.contains("TCP 7421 and TCP 7420"), "{text}");
-        assert_eq!(app_alert(AppCheck { host: ok, reverse: Some(ok), old: 0, own: true, packaged: false }, true, 7421, Some(7420)), None);
+        assert_eq!(app_alert(check(ok, Some(ok), 0, true), true, 7421, Some(7420)), None);
         // Short enough for a notification (Windows cuts its text at 255 characters).
-        assert!(app_alert(AppCheck { host: all, reverse: Some(missing), old: 0, own: true, packaged: false }, true, 65535, Some(65534)).unwrap().chars().count() < 256);
+        assert!(app_alert(check(all, Some(missing), 0, true), true, 65535, Some(65534)).unwrap().chars().count() < 256);
     }
 
     /// What `win::firewall::app_check` gives in the Microsoft Store package.
     fn packaged(host: HostCheck, reverse: Option<HostCheck>, port: u16) -> AppCheck {
-        apply_packaged_manifest(AppCheck { host, reverse, old: 2, own: false, packaged: false }, port)
+        apply_packaged_manifest(check(host, reverse, 2, false), port)
     }
 
     #[test]
@@ -885,7 +2038,7 @@ mod tests {
         let seen = HostCheck { rules: FirewallStatus { allow: 2, ..none.rules }, ..none };
         assert_eq!(packaged(seen, None, 7421).host.rules.allow, 2);
         // Unpackaged, the same check is untouched.
-        let plain = AppCheck { host: none, reverse: None, old: 2, own: false, packaged: false };
+        let plain = check(none, None, 2, false);
         assert!(!plain.ok() && plain.can_repair() && plain.summary(7420).contains("Repair"));
     }
 
