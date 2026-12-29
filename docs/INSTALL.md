@@ -300,7 +300,8 @@ which is still there for assistive apps:
    everything on this Mac, and when you control another computer from here, ⌘Tab and the like would stay on this Mac.
    If you clicked it, Glide says so: click **Allow…** there again (or **−** below the list) and begin again.
 3. Click **OK** for each of the five points (scroll down for the last ones), then **Allow System & App Protection Override**.
-4. Enter your Mac password and click **Modify Settings**.
+4. Enter your Mac password and click **Modify Settings** (or **Unlock**, as macOS sometimes calls it). If your account isn't
+   an administrator's, macOS asks for the name and password of one.
 
 If System Settings shows another page beside Glide's steps, click **Open the Right Page** in them. (With the keyboard: switch
 to Glide with ⌘Tab and press Return.)

@@ -83,7 +83,7 @@ public struct MacPermission: Equatable, Sendable {
         + "To send them to the other computer, remove Glide in \(control.path), add it again and click Override System Protections."
 
     static let allow = "Allow Glide"
-    static let switchOn = Step("Switch on", "Glide", ", and enter your Mac password if macOS asks")
+    static let switchOn = Step("Switch on", "Glide", ", and enter your Mac or an administrator’s password if macOS asks")
 
     /// To use the mouse and keyboard.
     public static func control(on v: OperatingSystemVersion) -> MacPermission {
@@ -102,7 +102,8 @@ public struct MacPermission: Equatable, Sendable {
                 Step("Click", "Override System Protections", ", not Choose Apps"),
                 Step("Click", "OK", " five times; scroll down for the last ones"),
                 Step("Click", "Allow \(name)"),
-                Step("Enter your Mac password and click", "Modify Settings"),
+                // Without administrator rights it has to be an administrator's. macOS has two names for the button.
+                Step("Enter your Mac or an administrator’s password and click", "Modify Settings", " or Unlock"),
             ], title: allow, why: why + "It takes a few clicks. Glide shows them beside System Settings.",
                // A promise: docs/INSTALL.md 2.3 lists every use. Whoever adds one changes both.
                note: "macOS lists everything an app could do with this. Glide only uses it for the mouse and keyboard, yours and the other computer's.",

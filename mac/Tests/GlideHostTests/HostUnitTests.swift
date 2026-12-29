@@ -286,7 +286,8 @@ import Testing
                                    endManaged: { rec.calls.append("managed") },
                                    releaseInput: { rec.calls.append("input") },
                                    showScreens: { rec.calls.append("screens") },
-                                   endFiles: { rec.calls.append("files") })
+                                   endFiles: { rec.calls.append("files") },
+                                   stopListening: { rec.calls.append("listener") })
         HostShutdown.testMode = testMode
         HostShutdown.reset()
         defer { (HostShutdown.steps, HostShutdown.testMode) = saved; HostShutdown.reset() }
@@ -298,14 +299,14 @@ import Testing
             HostShutdown.prepare(reason: "SIGTERM")
             // A second exit path (e.g. Quit until next login, then launchd's SIGTERM) adds nothing.
             HostShutdown.prepare(reason: "quit")
-            #expect(rec.calls == ["backstop", "screens", "input", "socket", "files", "displays SIGTERM", "managed"])
+            #expect(rec.calls == ["backstop", "screens", "input", "listener", "socket", "files", "displays SIGTERM", "managed"])
         }
     }
 
     @Test func testModeOnlyRemovesTheSocket() {
         withRecorder(testMode: true) { rec in
             HostShutdown.prepare(reason: "SIGINT")
-            #expect(rec.calls == ["backstop", "screens", "input", "socket"])
+            #expect(rec.calls == ["backstop", "screens", "input", "listener", "socket"])
         }
     }
 }

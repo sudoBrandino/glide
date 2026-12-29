@@ -218,6 +218,110 @@ import Testing
         }
     }
 
+    /// The other computer of a session, whose clipboard ends up on `mac`.
+    private func end(_ e: FilePaste.End, on: Bool = true, receive: Bool = true) -> ViewerClipboardTests.End {
+        .init(e == .host ? .viewer(id: 1) : .host(formats: ViewerClipboardTests.all, maxBytes: 1000), on: on, switches: true, secrets: true, receive: receive)
+    }
+    private func isEmpty(_ pb: NSPasteboard) -> Bool { pb.types?.isEmpty != false }
+    private func offered(_ pb: NSPasteboard) -> Bool { pb.types?.contains(ClipboardPasteboard.promisedType) == true }
+
+    /// ⌘V would paste it as if it was what was copied on the other computer.
+    @Test(arguments: [(FilePaste.End.viewer, nil), (.host, nil), (.viewer, .mayNot), (.host, .mayNot), (.host, .broken)] as [(FilePaste.End, PasteMount.Look?)])
+    func whatWasHereBeforeGoesWhenTheFilesCantBePasted(_ e: FilePaste.End, _ look: PasteMount.Look?) async throws {
+        let mac = end(e), h = try Here(e, look, mac.sync)
+        defer { h.end(); mac.close(); pb.releaseGlobally() }
+        try await ViewerClipboardTests.settle()
+        if e == .viewer {
+            mac.pasteboard.clearContents()
+            mac.pasteboard.setData(Data("a picture".utf8), forType: .png)
+            try await ViewerClipboardTests.settle()
+        }
+        #expect(!isEmpty(mac.pasteboard))
+        let sent = mac.sent.count
+        h.copy()
+        if look == nil {
+            try #require(try await wait { h.timers.now.count == 1 })
+            #expect(!isEmpty(mac.pasteboard), "it may still be quick")
+            h.timers.now[0]()
+        }
+        #expect(try await wait { isEmpty(mac.pasteboard) && h.texts.count == 1 })
+        try await ViewerClipboardTests.settle()
+        #expect(mac.sent.count == sent && mac.files.isEmpty, "the other computer keeps its clipboard")
+        h.rig.look.with { $0 = .may }
+        if look != nil { h.copy() }
+        #expect(try await wait { offered(mac.pasteboard) }, "as soon as it works")
+    }
+
+    /// `early`: before Glide knows that macOS asks.
+    @Test(arguments: [true, false], [PasteMount.Look.may, .mayNot]) func whatIsCopiedHereLaterStays(_ early: Bool, _ look: PasteMount.Look) async throws {
+        let mac = end(.host), h = try Here(.host, nil, mac.sync)
+        defer { h.end(); mac.close(); pb.releaseGlobally() }
+        try await ViewerClipboardTests.settle()
+        h.copy()
+        try #require(try await wait { h.timers.now.count == 1 })
+        if early { mac.copy("mine") }
+        h.timers.now[0]()
+        #expect(try await wait { h.texts.count == 1 })
+        if !early {
+            #expect(try await wait { isEmpty(mac.pasteboard) })
+            mac.copy("mine")
+        }
+        #expect(try await ViewerClipboardTests.wait { mac.sent.map(\.text) == ["mine"] }, "and it goes to the other computer")
+        #expect(await h.answer(look) == (look == .may ? .ready : .notAllowed))
+        try await ViewerClipboardTests.settle()
+        #expect(mac.text == "mine" && mac.sent.count == 1)
+    }
+
+    /// The other computer has the files now, not what this Mac sent before.
+    @Test func whatWasSentBeforeCountsAsReplaced() async throws {
+        let mac = end(.host), h = try Here(.host, .mayNot, mac.sync)
+        defer { h.end(); mac.close(); pb.releaseGlobally() }
+        try await ViewerClipboardTests.settle()
+        mac.copy("again")
+        #expect(try await ViewerClipboardTests.wait { mac.sent.count == 1 })
+        h.copy()
+        #expect(try await wait { isEmpty(mac.pasteboard) })
+        mac.copy("again")
+        #expect(try await ViewerClipboardTests.wait { mac.sent.count == 2 }, "a new copy, although it is the same text")
+        mac.copy("hunter2", concealed: true)
+        #expect(try await ViewerClipboardTests.wait { mac.sent.count == 3 })
+        h.copy()
+        #expect(try await wait { isEmpty(mac.pasteboard) })
+        try await ViewerClipboardTests.settle()
+        #expect(mac.sent.count == 3 && mac.sent.last?.privacy == .concealed, "no clear: it would take the files off the other clipboard")
+        mac.copyFiles("a.txt")
+        #expect(try await ViewerClipboardTests.wait { mac.files == ["a.txt"] })
+        h.copy()
+        #expect(try await ViewerClipboardTests.wait { mac.files == ["a.txt", "gone"] && isEmpty(mac.pasteboard) })
+    }
+
+    /// Without files copied there, nothing here is older than they are.
+    @Test(arguments: ["something else there", "session over"]) func withoutTheirFilesNothingHereGoes(_ how: String) async throws {
+        let mac = end(.host), h = try Here(.host, nil, mac.sync)
+        defer { h.end(); mac.close(); pb.releaseGlobally() }
+        try await ViewerClipboardTests.settle()
+        let before = try #require(mac.text), n = mac.pasteboard.changeCount
+        h.copy()
+        try #require(try await wait { h.timers.now.count == 1 })
+        if how == "session over" { h.here.paste.disconnected() } else { h.rig.from.host.withdraw() }
+        #expect(try await wait { h.here.paste.current == nil })
+        h.timers.now[0]()
+        h.rig.look.with { $0 = .mayNot }
+        try await ViewerClipboardTests.settle()
+        #expect(mac.text == before && mac.pasteboard.changeCount == n && h.texts.isEmpty && mac.sent.isEmpty)
+    }
+
+    @Test(arguments: [true, false]) func withoutSyncNothingHereGoes(_ on: Bool) async throws {
+        let mac = end(.host, on: on, receive: !on), h = try Here(.host, .mayNot, mac.sync)
+        defer { h.end(); mac.close(); pb.releaseGlobally() }
+        try await ViewerClipboardTests.settle()
+        let before = try #require(mac.text)
+        h.copy()
+        #expect(try await wait { h.texts.count == 1 })
+        try await ViewerClipboardTests.settle()
+        #expect(mac.text == before && mac.sent.isEmpty)
+    }
+
     @Test func itIsNeverSentOnToAnotherComputer() {
         defer { pb.releaseGlobally() }
         let asked = Count(), p = PastePromise(count: 1) { asked.n += 1; return nil }

@@ -69,6 +69,8 @@ final class ClipboardSync: @unchecked Sendable {
     private var promised: (at: Int, files: PastePromise)? { didSet { hold() } }
     private func hold() { Self.holders[ObjectIdentifier(self)] = secret == nil && promised == nil ? nil : self }
     private static var holders: [ObjectIdentifier: ClipboardSync] = [:]
+    /// changeCount after this class cleared the pasteboard: nothing was copied here if it is still that.
+    private var cleared: Int?
     /// changeCount at which a secret was sent. nil once the peer got something else: it may hold the
     /// secret until then.
     private var sentSecret: Int?
@@ -222,7 +224,7 @@ final class ClipboardSync: @unchecked Sendable {
         guard let at = secret else { return }
         secret = nil
         guard pasteboard.changeCount == at else { return }
-        echo.baseline(marker: pasteboard.clearContents())
+        clear()
         log("a secret from the \(peerName) was removed, because its sync ended")
     }
 
@@ -360,32 +362,69 @@ final class ClipboardSync: @unchecked Sendable {
 
     // MARK: Files copied on the peer (§6.7, §6.8)
 
+    /// This Mac's pasteboard when files were copied on the peer. What is on it later was copied here and stays, unless
+    /// `ClipboardSync` put it there. One for each such copy; it outlives a connection. Main thread.
+    final class Since: @unchecked Sendable {
+        fileprivate var at: Int
+        /// The files couldn't be pasted for a while (`withdraw`), and somebody may have copied something here meanwhile.
+        fileprivate var withdrawn = false
+        fileprivate init(_ at: Int) { self.at = at }
+    }
+
+    /// Main thread: files were copied on the peer just now.
+    func since() -> Since { Since(pasteboard.changeCount) }
+
+    /// Main thread: nothing was copied on this Mac since then.
+    private func isOlder(than since: Since) -> Bool {
+        let now = pasteboard.changeCount
+        return now == since.at || now == cleared || now == promised?.at || echo.owns(marker: now)
+    }
+
     /// Puts them on this Mac's pasteboard, after everything received until now. `files` is asked then: nil = there are
-    /// none, and the last ones go. `again`: only in the place of the last ones, if they are still there. `after`: what
-    /// `withdraw` said, so that something the person copied here since then stays. Any thread.
-    func promise(again: Bool = false, after: Int? = nil, _ files: @escaping () -> PastePromise?) {
+    /// none, and the last ones go. `again`: only in the place of the last ones, if they are still there. `since`: after
+    /// `withdraw`, something that the person copied here since then stays. Any thread.
+    func promise(again: Bool = false, since: Since? = nil, _ files: @escaping () -> PastePromise?) {
         work.async { DispatchQueue.main.async { [self] in
             guard !stopped, allowReceive else { return }
             follow()
             guard Self.isOn(follows), let files = files() else { return takeBack() }
-            let now = pasteboard.changeCount
-            if again, promised?.at != now { return }
-            if let after, now != after, !echo.owns(marker: now) { return takeBack() }
+            if again, promised?.at != pasteboard.changeCount { return }
+            if let since, since.withdrawn, !isOlder(than: since) { return takeBack() }
             let marker = files.write(to: pasteboard)
             echo.baseline(marker: marker)
             echo.forget()
             secret = nil
             sentSecret = nil
             promised = (marker, files)
+            since?.at = marker
+            since?.withdrawn = false
             step(copiedFiles.replaced())
             if !again { log("<- \(peerName): files were copied there, and can be pasted here") }
         } }
     }
 
-    /// Main thread: nothing can be pasted for now. The `changeCount` after that.
-    func withdraw() -> Int {
-        takeBack()
-        return pasteboard.changeCount
+    /// Files were copied on the peer, but can't be pasted here, or not yet. What is on this Mac's pasteboard from before
+    /// goes: ⌘V would paste it as if it was that copy. What was copied here since then stays. After everything received
+    /// until now; `current`: whether they are still what was copied last on the peer. Any thread.
+    func withdraw(_ since: Since, if current: @escaping () -> Bool) {
+        work.async { DispatchQueue.main.async { [self] in
+            guard !stopped, allowReceive, current() else { return }
+            follow()
+            guard Self.isOn(follows) else { return takeBack() }
+            since.withdrawn = true
+            guard isOlder(than: since) else { return takeBack() }
+            promised = nil
+            if pasteboard.changeCount != cleared {
+                clear()
+                log("<- \(peerName): files were copied there, but can't be pasted here for now. What was on the clipboard before is gone")
+            }
+            since.at = pasteboard.changeCount
+            // As if the files were there: the peer has a newer copy than what was sent.
+            echo.forget()
+            secret = nil
+            sentSecret = nil
+            step(copiedFiles.replaced())
+        } }
     }
 
     /// Main thread: they can't be pasted any more. What is being pasted goes on.
@@ -393,7 +432,14 @@ final class ClipboardSync: @unchecked Sendable {
         guard let at = promised?.at else { return }
         promised = nil
         guard pasteboard.changeCount == at else { return }
-        echo.baseline(marker: pasteboard.clearContents())
+        clear()
+    }
+
+    /// Main thread. The peer doesn't hear of it: this isn't something that the person did.
+    private func clear() {
+        let marker = pasteboard.clearContents()
+        echo.baseline(marker: marker)
+        cleared = marker
     }
 
     // MARK: Peer -> local

@@ -500,9 +500,9 @@ rules, with Glide 1.0 or later on it. There, Ctrl+Alt+Shift+X cancels.
 - When you copy files on the PC, the Mac only learns how many there are. It gets the names when you paste, and the
   contents while Finder copies. Finder shows how far it is; ⌃⌥⇧X in the session cancels it.
 - The first time you copy files on the PC, macOS asks whether Glide may access files on a network volume. Allow it: to
-  macOS, the PC's files are on one. Glide reads only its own folder there. Until you have answered, ⌘V doesn't paste
-  them. If you said no, turn it on for Glide in **System Settings → Privacy & Security → Files & Folders**, and copy
-  again. Without it, get the files in the other way below.
+  macOS, the PC's files are on one. Glide reads only its own folder there. Until you have answered, ⌘V pastes
+  nothing, not even what was on the Mac's clipboard before. If you said no, turn it on for Glide in **System Settings →
+  Privacy & Security → Files & Folders**, and copy again. Without it, get the files in the other way below.
 - While files can be pasted, macOS has a folder of Glide's mounted that only your account can look into. Finder
   doesn't show it, and it goes when it isn't needed any more or Glide ends.
 - If the PC takes longer than 5 seconds to list what you copied, Glide says so. Paste again in a moment.

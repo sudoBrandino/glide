@@ -810,6 +810,12 @@ final class Server: @unchecked Sendable {
         l.cancel()
     }
 
+    /// Glide quits, which can take some seconds more: the next Glide gets the port now. Sessions end later.
+    func stopListeningForGood() {
+        lock.withLock { wantsListen = false }
+        stopListening()
+    }
+
     /// Listener failures in a row (only touched on `listenerQueue`).
     private var listenFailures = 0
 
@@ -826,10 +832,11 @@ final class Server: @unchecked Sendable {
         }
     }
 
-    /// What to show for a listener that failed. Nothing for the first 3 s of "address in use": that is
-    /// an older Glide still quitting (an update, the login item taking over), and the next try works.
+    /// What to show for a listener that failed. Nothing for the first 10 s of "address in use": that is
+    /// an older Glide still quitting (an update, the login item taking over), which takes at most
+    /// `HostShutdown.backstop`, and one of the next tries works.
     static func listenProblem(_ e: NWError, on place: String, failures: Int) -> String? {
-        e == .posix(.EADDRINUSE) && failures < 3 ? nil : "Can't listen on \(place): \(e)"
+        e == .posix(.EADDRINUSE) && failures < 10 ? nil : "Can't listen on \(place): \(e)"
     }
 
     private func startListening() {

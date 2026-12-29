@@ -127,6 +127,8 @@ final class PasteHere: @unchecked Sendable {
     weak var sync: ClipboardSync? { didSet { if sync != nil { changed() } } }
     // Main thread: what was put on the pasteboard last, and that it will be once more.
     private var shown: FilePaste.Clip?
+    /// Main thread: what was copied last on the other computer, and this Mac's clipboard at that time.
+    private var since: (clip: FilePaste.Clip, mark: ClipboardSync.Since)?
     private var again: DispatchWorkItem?
     /// What was said since the last time that files could be pasted.
     private var said: Set<Trouble> = []
@@ -174,12 +176,9 @@ final class PasteHere: @unchecked Sendable {
     /// One copy, while Glide finds out whether it can be pasted. Main thread.
     private final class Asked: @unchecked Sendable {
         let clip: FilePaste.Clip, lost: Bool
-        /// What `ClipboardSync.withdraw` said when macOS began to ask.
-        var after: Int?
         /// `before`: not answered yet. If that is the same copy, what is known about it still holds.
         init(_ clip: FilePaste.Clip, lost: Bool, before: Asked?) {
-            let same = before?.clip == clip ? before : nil
-            (self.clip, self.lost, after) = (clip, lost || same?.lost == true, same?.after)
+            (self.clip, self.lost) = (clip, lost || before?.clip == clip && before?.lost == true)
         }
     }
     /// Reads finish one at a time, but their answers can reach the main queue out of order.
@@ -191,17 +190,19 @@ final class PasteHere: @unchecked Sendable {
         guard let clip = paste.current else {
             pending = nil
             shown = nil
-            sync?.promise { nil }
+            since = nil
+            sync?.promise { nil }  // only the files go: anything else on this Mac's clipboard is not theirs
             return mount.release()  // programs that wait for the connection still have it for a while
         }
-        guard let sync, !useless else { return }
+        guard let sync else { return }
+        if since?.clip != clip { since = (clip, sync.since()) }
+        guard !useless else { return withdraw(clip) }
         let asked = Asked(clip, lost: lost, before: pending)
         pending = asked
-        mount.prepare(asking: { [weak self, weak sync] in
+        mount.prepare(asking: { [weak self] in
             DispatchQueue.main.async {
                 guard let self, self.pending === asked, self.paste.current == clip else { return }
-                let now = sync?.withdraw()
-                asked.after = asked.after ?? now
+                self.withdraw(clip)
                 self.say(.asking)
             }
         }, { [weak self, weak sync] answer in
@@ -211,26 +212,33 @@ final class PasteHere: @unchecked Sendable {
                 guard self.paste.current == clip else { return }
                 switch answer {
                 case .over: return
-                case .notAllowed: self.cant(.notAllowed)
-                case .refused: self.cant(.refused)
+                case .notAllowed: self.cant(.notAllowed, clip)
+                case .refused: self.cant(.refused, clip)
                 case .ready where asked.lost:
                     self.useless = true
-                    self.cant(.refused)
+                    self.cant(.refused, clip)
                 case .ready:
                     self.said = []
                     // The same once more, only if the person hasn't copied anything else here.
-                    sync?.promise(again: self.shown == clip, after: asked.after) { self.promise(clip) }
+                    sync?.promise(again: self.shown == clip, since: self.since?.mark) { self.promise(clip) }
                     self.shown = clip
                 }
             }
         })
     }
 
-    private func cant(_ why: Trouble) {
-        shown = nil
-        sync?.promise { nil }
+    private func cant(_ why: Trouble, _ clip: FilePaste.Clip) {
+        withdraw(clip)
         mount.release()
         say(why)
+    }
+
+    /// Main thread: `clip` can't be pasted, or not yet. At both ends alike, ⌘V then pastes nothing rather than what was
+    /// on this Mac's clipboard before.
+    private func withdraw(_ clip: FilePaste.Clip) {
+        shown = nil
+        guard let since, since.clip == clip else { return }
+        sync?.withdraw(since.mark) { [weak self] in self?.paste.current == clip }
     }
 
     private func say(_ why: Trouble) {
@@ -245,8 +253,7 @@ final class PasteHere: @unchecked Sendable {
     private func lost(_ clip: FilePaste.Clip) {
         guard paste.current == clip, shown == clip else { return }
         log("files: the pasteboard didn't take the address of a copied file")
-        shown = nil
-        _ = sync?.withdraw()
+        withdraw(clip)
         mount.doubt()
         changed(lost: true)
     }
