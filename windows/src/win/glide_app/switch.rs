@@ -129,7 +129,7 @@ pub(super) fn first(name: &[u16]) -> bool {
 
 /// CreateMutex gives even the losing process a handle. It must close that handle before
 /// retrying or the old object would never go away. The winner holds it until process exit.
-fn acquire(name: &[u16]) -> bool {
+pub(super) fn acquire(name: &[u16]) -> bool {
     unsafe {
         let Ok(h) = CreateMutexW(None, false, PCWSTR(name.as_ptr())) else { return false };
         if GetLastError() != ERROR_ALREADY_EXISTS {
