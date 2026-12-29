@@ -112,13 +112,14 @@ final class WalkThrough: XCTestCase {
 
     /// Scrolls to `last`. It has to stay there while the session goes on and changes, and be the one that a tap finds.
     @MainActor
-    private func stays(_ last: XCUIElement, in list: XCUIElement, _ what: String) {
+    private func stays(_ last: XCUIElement, in list: XCUIElement, _ what: String, scrollToEnd: Bool = true) {
         let fits = last.exists && last.isHittable
         for _ in 0..<8 where !(last.exists && last.isHittable) { list.swipeUp(velocity: .slow); pause(0.5) }
         guard last.exists, last.isHittable else { return XCTFail("\(what): the end can't be reached") }
         // As far as it goes. Where all of a menu is in sight, a finger that moves over it chooses.
-        if !fits { list.swipeUp(velocity: .slow) }
+        if !fits && scrollToEnd { list.swipeUp(velocity: .slow) }
         pause(1)
+        guard last.exists, last.isHittable else { return XCTFail("\(what): the last entry disappeared after scrolling") }
         let at = last.frame.minY
         for s in 1...5 {
             pause(1)
@@ -614,14 +615,18 @@ final class WalkThrough: XCTestCase {
         shot("large-more")
         try choose("Connection")
         try choose("Show the numbers")
-        pause(1)
+        pause(2)
+        try session()
+        shot("large-numbers")
         try more()
         stays(app.buttons["Connection"], in: menu, "largest text, the menu")
         shot("large-more-end")
         try tap(app.buttons["Gestures"], "Gestures")
         pause(1)
         shot("large-gestures")
-        stays(lastGesture, in: menu, "largest text, the gestures")
+        // The help text below the final gesture can fill the screen. Another swipe can take the gesture off it.
+        stays(lastGesture, in: menu, "largest text, the gestures", scrollToEnd: false)
+        shot("large-last-gesture")
         try bar()
         let end = app.buttons["disconnect"]
         shot("large-bar")
