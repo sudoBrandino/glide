@@ -2599,9 +2599,13 @@ fn update_hud(hwnd: HWND, latency: Option<crate::latency::Summary>, kb_released:
         v.stats_last.replace(now)
     });
     let rates = prev.flatten().map(|p| hud::rates(&p, &now)).unwrap_or_default();
-    let lines = hud::lines(&source.hud_info(rates, audio_hud(), latency, !kb_released));
+    let info = source.hud_info(rates, audio_hud(), latency, !kb_released);
+    let lines = hud::lines(&info);
     if source.pane == Pane::Main {
-        STATE.with(|s| s.borrow_mut().last_hud = lines.clone());
+        // Keep the connection total out of the GLIDE_EXIT_AFTER diagnostic.
+        let mut diagnostic = lines.clone();
+        diagnostic[0] = info.heading();
+        STATE.with(|s| s.borrow_mut().last_hud = diagnostic);
     }
     views::send(hwnd, RenderCmd::Hud(Some(lines)));
 }

@@ -262,6 +262,8 @@ pub(crate) struct Stats {
     pub(crate) decoded: AtomicU64,
     pub(crate) presented: AtomicU64,
     pub(crate) bytes: AtomicU64,
+    /// Encoded video bytes already received before this connection.
+    hud_start_bytes: AtomicU64,
     pub(crate) decode_us_total: AtomicU64,
     pub(crate) decode_errors: AtomicU64,
     pub(crate) sharp: AtomicU64,
@@ -270,6 +272,16 @@ pub(crate) struct Stats {
     pub(crate) showing_sharp: AtomicU64,
     /// For the log's summary lines.
     pub(crate) session: SessionStats,
+}
+
+impl Stats {
+    fn start_video_total(&self) {
+        self.hud_start_bytes.store(self.bytes.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    fn video_received(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed).saturating_sub(self.hud_start_bytes.load(Ordering::Relaxed))
+    }
 }
 
 /// One stream's picture (§13): how it arrives, and how its window wants it.
@@ -660,6 +672,7 @@ impl Shared {
             chroma: cfg.chroma_name().to_string(),
             decoder: feed.decoder_desc.lock().unwrap().clone(),
             rates,
+            video_bytes: feed.stats.video_received(),
             rtt_ms: self.clock.lock().unwrap().as_ref().and_then(|c| c.lock().unwrap().last_rtt_ms),
             mode: Some(Mode::from_u8(self.mode.load(Ordering::Relaxed))),
             showing_sharp: feed.stats.showing_sharp.load(Ordering::Relaxed) == 1,
@@ -1920,6 +1933,12 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     tx.send(RenderCmd::Config { cfg, restart: false });
     shared.latency.lock().unwrap().reset();
     *shared.local_close.lock().unwrap() = None;
+    // Viewer windows can survive reconnects. Take their baselines before the first frame,
+    // even with the overlay hidden. Leave the running counters alone.
+    shared.stats.start_video_total();
+    for side in shared.panes.lock().unwrap().sides() {
+        side.feed.stats.start_video_total();
+    }
     let mut log = SessionLog::new(&shared.stats.session, now_us(), log_counters(s));
 
     enum SessionEvent {
@@ -2439,6 +2458,19 @@ mod tests {
     use std::io::Write;
     use std::net::{Shutdown, TcpListener, TcpStream};
     use std::thread::{self, JoinHandle};
+
+    #[test]
+    fn hud_counts_this_connections_video_even_when_sampling_stops() {
+        let stats = Stats::default();
+        stats.bytes.store(5_000_000_000, Ordering::Relaxed);
+        stats.start_video_total();
+        assert_eq!(stats.video_received(), 0);
+        stats.bytes.fetch_add(123, Ordering::Relaxed);
+        assert_eq!(stats.video_received(), 123);
+        stats.start_video_total();
+        assert_eq!(stats.video_received(), 0);
+        assert_eq!(stats.bytes.load(Ordering::Relaxed), 5_000_000_123);
+    }
 
     /// A window that writes down what it is told.
     struct Desk {
