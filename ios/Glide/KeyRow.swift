@@ -28,7 +28,7 @@ struct KeyRow: View {
     @ObservedObject var model: PictureModel
     @State private var page = Page.main
     static let height: CGFloat = 52
-    private enum Page { case main, arrows, functions }
+    private enum Page { case main, arrows, functions, favorites }
 
     private var host: HostType { model.state.host }
 
@@ -36,28 +36,29 @@ struct KeyRow: View {
         GeometryReader { g in
             HStack(spacing: 0) {
                 // An iPad has room for the arrows beside the others.
-                if g.size.width >= 700, page != .functions {
+                let wide = g.size.width >= 700
+                switch wide && page == .arrows ? .main : page {
+                case .main:
                     main
-                    arrows
-                    more
-                } else {
-                    switch page {
-                    case .main: main
-                    case .arrows: back; arrows; more
-                    case .functions: back; functions
-                    }
-                }
-                if page == .main {
+                    if wide { arrows; more }
                     key("fn", "Function keys") { page = .functions }
-                    if g.size.width < 700 { key("arrow.up.and.down.and.arrow.left.and.right", "Arrow keys", symbol: true) { page = .arrows } }
+                    if !wide { key("arrow.up.and.down.and.arrow.left.and.right", "Arrow keys", symbol: true) { page = .arrows } }
+                    key("star", "Favorite shortcuts", symbol: true) { page = .favorites }
                     key("keyboard.chevron.compact.down", "Hide keyboard", symbol: true) { model.showsKeyboard = false }.accessibilityIdentifier("hide-keys")
+                case .arrows: back; arrows; more
+                case .functions: back; functions
+                case .favorites:
+                    back
+                    FavoriteKeys(model: model, host: host) { page = .main }.id(host)
                 }
             }
-            .padding(.horizontal, 6)
+            .padding(.horizontal, g.size.width < 360 ? 2 : 6)
             .frame(width: g.size.width, height: KeyRow.height)
         }
         // The system's keyboard ends below it, and behind it may be a white window.
         .background(.thickMaterial)
+        .onChange(of: model.showsKeyboard) { _, shown in if !shown { page = .main } }
+        .onChange(of: host) { page = .main }
         .foregroundStyle(Theme.ink)
         .frame(height: KeyRow.height)
         .dynamicTypeSize(...DynamicTypeSize.xLarge)
@@ -82,7 +83,9 @@ struct KeyRow: View {
         stroke("arrow.down.to.line", "Page down", Key.pageDown, symbol: true)
     }
 
-    private var back: some View { key("chevron.left", "Back to the other keys", symbol: true) { page = .main } }
+    private var back: some View {
+        key("chevron.left", "Back to the other keys", symbol: true) { page = .main }.frame(width: 44)
+    }
 
     private var functions: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -134,11 +137,12 @@ private struct KeyCap: View {
             .font(.system(size: title.count == 1 ? 20 : 16, weight: .medium))
             .lineLimit(1).minimumScaleFactor(0.7)
             .foregroundStyle(isOn ? Theme.page : Theme.ink)
-            .padding(.horizontal, 6)
-            .frame(minWidth: 38, minHeight: 38)
+            // Nine keys share the narrow row, including on a floating iPad keyboard.
+            .padding(.horizontal, 2)
+            .frame(minWidth: 32, minHeight: 38)
             .background(isOn ? Theme.ink : isPressed ? Theme.ink.opacity(0.15) : .clear, in: Capsule())
             .overlay(alignment: .bottom) { if isLocked { Capsule().fill(Theme.page).frame(width: 14, height: 2).padding(.bottom, 5) } }
-            .frame(maxWidth: .infinity, minHeight: KeyRow.height)
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: KeyRow.height)
             .contentShape(Rectangle())
     }
 }
@@ -161,5 +165,107 @@ private struct RepeatingKey: View {
         var title: String
         var symbol: Bool
         func makeBody(configuration: Configuration) -> some View { KeyCap(title: title, symbol: symbol, isPressed: configuration.isPressed) }
+    }
+}
+
+/// Keep editing inside the accessory. There are no send buttons while choosing favorites.
+private struct FavoriteKeys: View {
+    @ObservedObject var model: PictureModel
+    let host: HostType
+    let close: () -> Void
+    @AppStorage private var saved: String
+    @State private var editing = false
+
+    init(model: PictureModel, host: HostType, close: @escaping () -> Void) {
+        self.model = model
+        self.host = host
+        self.close = close
+        _saved = AppStorage(wrappedValue: "", ShortcutFavorites.storageKey(host))
+    }
+
+    var body: some View {
+        let favorites = ShortcutFavorites(host, saved: saved)
+        if editing || favorites.pinned.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 0) {
+                    ForEach(favorites.choices) { key in
+                        let pinned = favorites.pinned.contains(key)
+                        Button {
+                            var current = ShortcutFavorites(host, saved: saved)
+                            current.toggle(key)
+                            editing = true
+                            saved = current.saved
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: pinned ? "star.fill" : "star").font(.subheadline)
+                                label(key)
+                            }
+                            .padding(.horizontal, 10)
+                            .frame(height: KeyRow.height)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!pinned && favorites.pinned.count == ShortcutFavorites.limit)
+                        .accessibilityLabel("\(pinned ? "Unpin" : "Pin") \(key.spoken)")
+                        .accessibilityValue(key.title)
+                    }
+                }
+            }
+            Button {
+                if favorites.pinned.isEmpty { close() } else { editing = false }
+            } label: {
+                VStack(spacing: 0) {
+                    Text("Done").font(.subheadline.bold())
+                    Text("\(favorites.pinned.count)/\(ShortcutFavorites.limit)").font(.caption)
+                }
+                .frame(minWidth: 54, minHeight: KeyRow.height)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Done editing favorites")
+            .accessibilityValue("\(favorites.pinned.count) of \(ShortcutFavorites.limit) pinned")
+        } else {
+            ViewThatFits(in: .horizontal) {
+                buttons(favorites)
+                ScrollView(.horizontal, showsIndicators: false) { buttons(favorites) }
+            }
+            Button { editing = true } label: {
+                Text("Edit").font(.subheadline.bold())
+                    .frame(minWidth: 48, minHeight: KeyRow.height)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Edit favorite shortcuts")
+        }
+    }
+
+    private func buttons(_ favorites: ShortcutFavorites) -> some View {
+        HStack(spacing: 0) {
+            ForEach(favorites.pinned) { key in
+                Button {
+                    guard model.isLive, !model.isCovered,
+                          let strokes = favorites.strokes(for: key, state: model.state, latch: model.controls.latch) else { return }
+                    model.controls.press(strokes)
+                } label: {
+                    label(key)
+                        .padding(.horizontal, 8)
+                        .frame(minWidth: 52, maxWidth: .infinity, minHeight: KeyRow.height)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!model.isLive || model.isCovered || favorites.strokes(for: key, state: model.state, latch: model.latch) == nil)
+                .accessibilityLabel("Send \(key.spoken)")
+                .accessibilityValue(key.title)
+            }
+        }
+    }
+
+    private func label(_ key: NamedKeys) -> some View {
+        VStack(spacing: 1) {
+            Text(key.title).font(.subheadline.weight(.medium))
+            if key.spoken != key.title { Text(key.spoken).font(.caption) }
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.7)
     }
 }
