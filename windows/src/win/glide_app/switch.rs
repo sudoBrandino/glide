@@ -38,7 +38,7 @@ fn known_folder(id: &windows::core::GUID) -> Option<PathBuf> {
 /// Folders first so environment tampering cannot point firewall scans at another user's profile.
 pub(in crate::win) fn user_profile_roots() -> Vec<PathBuf> {
     use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, FOLDERID_Profile};
-    let mut roots = Vec::new();
+    let mut roots: Vec<PathBuf> = Vec::new();
     for (id, env) in [(&FOLDERID_Profile, "USERPROFILE"), (&FOLDERID_LocalAppData, "LOCALAPPDATA")] {
         let dir = known_folder(id).or_else(|| std::env::var_os(env).filter(|s| !s.is_empty()).map(PathBuf::from));
         if let Some(d) = dir.filter(|d| !roots.iter().any(|r| same_path(r, d))) {

@@ -619,6 +619,18 @@ fn self_narrowed(rules: &[Rule], exe: &str, port: u16, name: &str) -> u32 {
     if seen { LAN & (!open | blocked) } else { 0 }
 }
 
+/// If `r` is a present, disabled standard MSI Allow rule for `exe`, returns its `(port, role)`.
+/// A merely missing companion (such as an older MSI that never added `Glide (Domain)`) is not matched.
+fn disabled_msi_standard(r: &Rule, exe: &str) -> Option<(u16, &'static str)> {
+    let same = r.source == Source::Local && !r.enabled && r.inbound && r.allow && r.for_exe(exe) && r.protocol == PROTO_TCP && r.prompt != Some(true) && !limited(r);
+    if !same || !msi_name(&r.name) || r.profiles & LAN == 0 || r.profiles & !LAN != 0 {
+        return None;
+    }
+    let port = r.local_ports.trim().parse().ok()?;
+    let role = if is_own_name(&r.name, REVERSE_RULE) { REVERSE_RULE } else { APP_RULE };
+    Some((port, role))
+}
+
 /// Before the MSI is there: would its rules let more in than `old_exe`'s do? `port`: what the MSI opens;
 /// `reverse`: its port for reverse connect, if it opens that too.
 pub fn has_narrowed_rules(rules: &[Rule], old_exe: &str, port: u16, reverse: Option<u16>) -> bool {
@@ -670,12 +682,42 @@ pub fn migrate_plan(rules: &[Rule], old_exe: &str, new_exe: &str, off: &[String]
     if norm_path(old_exe) == norm_path(new_exe) || new_exe.is_empty() {
         return plan;
     }
+    let in_off = |name: &str| off.iter().any(|o| o.eq_ignore_ascii_case(name));
+    // Heal installs that already have a present disabled MSI companion (e.g. from an earlier
+    // migration or manual disable) without ` (kept)` markers yet, so a later MSI upgrade cannot
+    // re-open wide rules even if HKCU `DisabledMsiFirewallRules` is cleared. A merely missing
+    // Domain companion (older MSI) is intentionally not in `heal_ports`.
+    let mut heal_ports: Vec<(u16, &'static str)> = Vec::new();
+    if old_exe.is_empty() {
+        for r in rules {
+            let Some((port, role)) = disabled_msi_standard(r, new_exe) else { continue };
+            if self_narrowed(rules, new_exe, port, role) == 0 && !heal_ports.contains(&(port, role)) {
+                heal_ports.push((port, role));
+            }
+        }
+        // Also heal in one step when `off` disables a strict subset of a port's enabled MSI rules.
+        for r in rules.iter().filter(|r| r.for_exe(new_exe) && msi_name(&r.name) && in_off(&r.name)) {
+            let Some(port) = standard(r) else { continue };
+            let role = if is_own_name(&r.name, REVERSE_RULE) { REVERSE_RULE } else { APP_RULE };
+            let has_unmarked_enabled = rules.iter().any(|other| {
+                other.for_exe(new_exe)
+                    && msi_name(&other.name)
+                    && !in_off(&other.name)
+                    && standard(other) == Some(port)
+                    && is_own_name(&other.name, role)
+            });
+            if has_unmarked_enabled && self_narrowed(rules, new_exe, port, role) == 0 && !heal_ports.contains(&(port, role)) {
+                heal_ports.push((port, role));
+            }
+        }
+    }
     for (i, r) in rules.iter().enumerate().filter(|(_, r)| r.for_exe(new_exe) && msi_name(&r.name)) {
         let Some(port) = standard(r) else { continue };
         let name = if is_own_name(&r.name, REVERSE_RULE) { REVERSE_RULE } else { APP_RULE };
         if narrowed(rules, old_exe, port, name) != 0
             || self_narrowed(rules, new_exe, port, name) != 0
-            || off.iter().any(|o| o.eq_ignore_ascii_case(&r.name))
+            || heal_ports.contains(&(port, name))
+            || in_off(&r.name)
         {
             plan.disable.push(i);
         }
@@ -756,6 +798,41 @@ pub fn migrate_plan(rules: &[Rule], old_exe: &str, new_exe: &str, off: &[String]
                     copies.push(kept);
                     plan.carry.push(i);
                 }
+            }
+        }
+    }
+    // Stamp ` (kept)` markers for healed ports (`heal_ports`) while the disabled MSI companion is
+    // still present on disk: carry any enabled MSI rules not in `off` (e.g. Private-only), or one
+    // already-disabled MSI rule when all rules for that port are disabled.
+    for (port, role) in heal_ports {
+        let enabled_keep: Vec<usize> = rules
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                r.for_exe(new_exe)
+                    && msi_name(&r.name)
+                    && !in_off(&r.name)
+                    && standard(r) == Some(port)
+                    && is_own_name(&r.name, role)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let sources: Vec<usize> = if !enabled_keep.is_empty() {
+            enabled_keep
+        } else {
+            rules
+                .iter()
+                .enumerate()
+                .find(|(_, r)| disabled_msi_standard(r, new_exe) == Some((port, role)))
+                .map(|(i, _)| i)
+                .into_iter()
+                .collect()
+        };
+        for i in sources {
+            let kept = copy_for(&rules[i]);
+            if !new.iter().any(|n| same(n, &kept)) && !copies.contains(&kept) {
+                copies.push(kept);
+                plan.carry.push(i);
             }
         }
     }
@@ -1365,15 +1442,77 @@ mod tests {
         let p = migrate_plan(&after, "", GLIDE, &off);
         assert_eq!(p.disable, p_no_hkcu.disable);
         assert_eq!(turned_off(&p, &after, &off), off);
-        // Case-insensitive match and deduplication of previously disabled MSI rule names when no
-        // ` (kept)` rule is present (e.g. from an earlier version).
+        // Case-insensitive match of previously disabled MSI rule names when no ` (kept)` rule is
+        // present yet: heals the narrowed port into a ` (kept)` marker and turns off all MSI rules
+        // for that port so later upgrades stay closed even without HKCU.
         let plain = msi_rules();
         let lower = vec![APP_DOMAIN_RULE.to_lowercase()];
         let p_ci = migrate_plan(&plain, "", GLIDE, &lower);
-        assert_eq!(p_ci.disable.iter().map(|&i| plain[i].name.as_str()).collect::<Vec<_>>(), [APP_DOMAIN_RULE]);
-        assert_eq!(turned_off(&p_ci, &plain, &lower), lower);
-        assert!(!migrate_plan(&moved(&plain, &p_ci), "", GLIDE, &lower).changes());
+        assert_eq!(p_ci.disable.iter().map(|&i| plain[i].name.as_str()).collect::<Vec<_>>(), [APP_RULE, APP_DOMAIN_RULE]);
+        assert_eq!(p_ci.carry.iter().map(|&i| plain[i].name.as_str()).collect::<Vec<_>>(), [APP_RULE]);
+        let healed_ci = moved(&plain, &p_ci);
+        assert_eq!((open(&healed_ci, 7421), open(&healed_ci, 7420)), (PROFILE_PRIVATE, LAN));
+        assert!(!migrate_plan(&healed_ci, "", GLIDE, &lower).changes());
+        assert!(!migrate_plan(&healed_ci, "", GLIDE, &[]).changes());
         assert!(!migrate_plan(&plain, "", GLIDE, &[]).changes());
+    }
+
+    #[test]
+    fn pre_kept_disabled_msi_companion_heals_into_kept_marker_and_survives_upgrade() {
+        // 1. Prior Private-only state: Private MSI rule enabled, Domain MSI companion disabled, no
+        // ` (kept)` copy, and HKCU `DisabledMsiFirewallRules` wiped (`off = []`).
+        let mut legacy = msi_rules();
+        legacy[1].enabled = false;
+        let heal = migrate_plan(&legacy, "", GLIDE, &[]);
+        assert_eq!(heal.disable, [0]);
+        assert_eq!(heal.carry, [0]);
+        assert!(heal.remove.is_empty());
+        let healed = moved(&legacy, &heal);
+        assert_eq!((open(&healed, 7421), open(&healed, 7420)), (PROFILE_PRIVATE, LAN));
+        assert!(healed.iter().any(|x| x.for_exe(GLIDE) && x.name == "Glide (kept)" && x.profiles == PROFILE_PRIVATE && x.enabled));
+        assert!(!migrate_plan(&healed, "", GLIDE, &[]).changes());
+
+        // Subsequent MSI upgrade re-enables all 4 MSI rules with empty HKCU: Domain stays closed.
+        let mut upgraded = healed;
+        upgraded.retain(|x| !msi_name(&x.name));
+        upgraded.extend(msi_rules());
+        let p2 = migrate_plan(&upgraded, "", GLIDE, &[]);
+        assert_eq!(p2.disable.iter().map(|&i| upgraded[i].name.as_str()).collect::<Vec<_>>(), [APP_RULE, APP_DOMAIN_RULE]);
+        assert_eq!((open(&moved(&upgraded, &p2), 7421), open(&moved(&upgraded, &p2), 7420)), (PROFILE_PRIVATE, LAN));
+
+        // 2. Reverse-only disabled Domain companion heals only 7420, leaving 7421 wide.
+        let mut rev = msi_rules();
+        rev[3].enabled = false;
+        let heal_rev = migrate_plan(&rev, "", GLIDE, &[]);
+        assert_eq!((heal_rev.disable.clone(), heal_rev.carry.clone()), (vec![2], vec![2]));
+        let healed_rev = moved(&rev, &heal_rev);
+        assert_eq!((open(&healed_rev, 7421), open(&healed_rev, 7420)), (LAN, PROFILE_PRIVATE));
+        assert!(!migrate_plan(&healed_rev, "", GLIDE, &[]).changes());
+
+        // 3. Both MSI rules for 7421 disabled with no ` (kept)` copy: stamps a disabled kept marker.
+        let mut both_off = msi_rules();
+        both_off[0].enabled = false;
+        both_off[1].enabled = false;
+        let heal_off = migrate_plan(&both_off, "", GLIDE, &[]);
+        assert!(heal_off.disable.is_empty());
+        assert_eq!(heal_off.carry, [0]);
+        let healed_off = moved(&both_off, &heal_off);
+        assert_eq!(open(&healed_off, 7421), 0);
+        assert!(!migrate_plan(&healed_off, "", GLIDE, &[]).changes());
+        let mut upgraded_off = healed_off;
+        upgraded_off.retain(|x| !msi_name(&x.name));
+        upgraded_off.extend(msi_rules());
+        let p3 = migrate_plan(&upgraded_off, "", GLIDE, &[]);
+        assert_eq!(p3.disable.iter().map(|&i| upgraded_off[i].name.as_str()).collect::<Vec<_>>(), [APP_RULE, APP_DOMAIN_RULE]);
+        assert_eq!(open(&moved(&upgraded_off, &p3), 7421), 0);
+
+        // 4. Negative control: an older MSI with only enabled Private `Glide` and a merely MISSING
+        // Domain companion is NOT treated as narrowing, and Repair can still restore Private+Domain.
+        let older_msi = vec![msi_rules()[0].clone()];
+        assert!(!migrate_plan(&older_msi, "", GLIDE, &[]).changes());
+        let check = super::app_check(&older_msi, GLIDE, 7421, None, false, false);
+        assert!(!check.own && !check.host_narrowed && check.can_repair(), "{check:?}");
+        assert_eq!(app_repair(&older_msi, GLIDE, 7421, None, false).add, [(APP_RULE, 7421)]);
     }
 
     #[test]
