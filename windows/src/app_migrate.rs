@@ -474,7 +474,7 @@ mod tests {
         );
         // Never touches another user's profile, system folders, traversal, or non-Glide executables.
         for bad in [
-            r"C:\Users\other\AppData\Local\Glide\Glide.exe",
+            r"C:\Users\you\AppData\Local\Glide\Glide.exe",
             r"C:\Users\me2\AppData\Local\Glide\Glide.exe",
             r"C:\Program Files\Glide\Glide.exe",
             r"C:\Program Files\usbipd-win\usbipd.exe",
@@ -519,7 +519,7 @@ mod tests {
 
         // Even corroborated Run + Start Menu outside USERPROFILE (or in another user's profile) is rejected.
         assert!(discover_candidates(None, Some(outside), Some(outside), &roots, Some(msi), |_| false).is_empty());
-        let other = Path::new(r"C:\Users\other\AppData\Local\Glide\Glide.exe");
+        let other = Path::new(r"C:\Users\you\AppData\Local\Glide\Glide.exe");
         assert!(discover_candidates(None, Some(other), Some(other), &roots, Some(msi), |_| false).is_empty());
         assert!(discover_candidates(None, Some(msi), Some(msi), &roots, Some(msi), |_| false).is_empty());
         // Pre-MSI guidance (`msi_exe: None`) still accepts valid per-user paths.
