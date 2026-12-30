@@ -839,6 +839,7 @@ fn use_less(shared: &Shared, next: Next, failures: u32) {
 
 /// Draws one window: what comes through `rx`, which is about `source`.
 pub(super) fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, source: Source, init: (u32, u32)) {
+    super::use_physical_pixels();
     let hwnd = HWND(hwnd_raw as *mut _);
     let (shared, feed, is_main) = (&source.shared, source.feed(), source.pane == Pane::Main);
     let fail = |e: String| {
@@ -4451,8 +4452,8 @@ pub fn incoming_hello(template: &ClientMsg, clipboard: bool) -> ClientMsg {
 
 pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
     let _ = VIEWER_FINGERPRINT.set(connector.identity.fingerprint());
+    super::set_dpi_awareness();
     unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // The UI thread is an STA: the file dialog and shell calls expect one. (Media Foundation
         // runs on the render and probe threads, in the MTA.) Never OleUninitialize'd, on purpose:
         // COM stays up for the life of the process and the OS tears it down at exit.

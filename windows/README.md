@@ -643,8 +643,8 @@ The host agent (`Glide.exe --host-agent`; 0.7's `glide-host.exe`) is the reverse
 (`../docs/WINDOWS_HOST.md`): the PC is the **host** (Noise responder) and a Mac running Glide Viewer
 controls it. Same wire protocol (`../docs/PROTOCOL.md`), hybrid and sharp mode on NVIDIA cards, otherwise fast mode:
 hardware H.264, or HEVC when the viewer decodes it, 4:2:0, keyboard, mouse, wheel, cursor shape and position,
-Ping/Pong. Not yet: audio, clipboard, file transfer, display picker, input extensions
-(none of them is advertised), dial-out (the host only listens).
+Ping/Pong and a display picker. A viewer that supports multiple streams can also open each display
+in its own window.
 
 ```
 Glide.exe --host-agent [--port N] [--bind ADDR | --tailscale-only] [--no-tailscale] [--pair] [--name NAME]
@@ -698,16 +698,30 @@ pairing window clears that.
 unreadable file is an error, never replaced: delete it to make the PC a new, unpaired host). `GLIDE_CONFIG_DIR`
 uses another folder.
 
-**Pipeline.** DXGI Desktop Duplication of the primary monitor (re-created after `DXGI_ERROR_ACCESS_LOST`) → our
+**Displays.** Automatic follows the primary monitor. Picking a monitor keeps the stream on it when
+the desktop is rearranged, including when it moves left of or above the primary. Mirrored monitors
+share one entry. If the selected monitor goes away, Glide shows the primary and switches back when
+the selected monitor returns. If a switch fails, Glide retries and returns to the previous display
+when it is still available.
+
+**Pipeline.** DXGI Desktop Duplication of each streamed monitor on its own adapter (re-created after `DXGI_ERROR_ACCESS_LOST`) → our
 own BGRA copy (with Windows HDR on: an FP16 scRGB copy, tone-mapped to BGRA sRGB by a pixel shader, see below) → D3D11 video processor scales to the encoded size (width ≤ min(monitor, viewer `view_w`, 3840),
 aspect kept, even) and converts to NV12 BT.709 limited → Media Foundation encoder MFT (hardware first, on the
 capture GPU; the Microsoft software MFT as fallback), low-latency, no B-frames, CBR, keyframes on demand, Annex-B
-with parameter sets in-band. Frames go out only when the screen changes (or on a keyframe request / new
-configuration), at most the viewer's `max_fps` (10–144; 0 = 60), one at a time. `SetMode` changes the bitrate
-(1–200 Mbps, 0 = automatic) and the frame rate (10–144) on the fly; the mode itself stays fast. `VideoConfig.scale` is the monitor's DPI scale.
-Input uses SendInput (scancodes; absolute mouse over the captured monitor; X buttons; wheel in 1/120 notches).
-The cursor is polled at ~120 Hz and sent as shape (cached per cursor handle) + position. The process is
-per-monitor-DPI aware.
+with parameter sets in-band. The host paces changes and requested keyframes at the viewer's `max_fps`
+(10–144, default 60). It waits on the hardware encoder for up to one frame period, capped at 16 ms,
+then resumes capture and collects late output. In Fast mode, when motion stops for 120 ms, the hardware
+encoder can refine the last picture up to ten times while the sender has room. An isolated screen change
+doesn't trigger this. These frames keep the original capture time and carry the refresh flag.
+Hybrid mode uses its 4:4:4 sharp picture instead.
+`SetMode` changes the bitrate (1–200 Mbps, 0 = automatic) and frame rate on the fly.
+`VideoConfig.scale` is the monitor's DPI scale.
+Input uses SendInput (scancodes, absolute mouse over the captured monitor, X buttons, wheel in 1/120 notches).
+Capture and input use physical desktop pixels, including negative coordinates for monitors to the left or
+above the primary. The host checks the captured monitor's position, rotation and DPI every half second,
+even if the desktop image stays the same. A change restarts capture and updates the pointer mapping.
+The cursor comes from Desktop Duplication or, for rotated or multiple displays, from polling Windows.
+Cursor shapes scale with the encoded picture. The monitor's DPI doesn't scale the pointer coordinates.
 
 **HDR desktops.** With "Use HDR" on for the captured monitor (`IDXGIOutput6::GetDesc1` reports the HDR10
 color space; checked whenever the duplicator is created and every 5 s), the desktop is duplicated as

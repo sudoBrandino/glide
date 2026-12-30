@@ -3,14 +3,63 @@
 use crate::{annexb::is_vcl, protocol::Codec};
 use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Stay on the event channel for a normal fast completion. A transform that needs
+/// the next picture must give the capture loop a chance to supply it.
+pub(super) fn output_wait(fps: u32) -> Duration {
+    Duration::from_micros(1_000_000 / u64::from(fps.max(1))).min(Duration::from_millis(16))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InputKind {
+    Picture,
+    /// A picture for which we asked the encoder to force an IDR.
+    Keyframe,
+    /// A repeat to improve detail on a still desktop. Its output matters too.
+    Refresh,
+    /// A repeat solely to push an earlier picture out of a buffering transform.
+    Filler,
+}
+
+impl InputKind {
+    pub fn repeated(self) -> bool {
+        matches!(self, Self::Refresh | Self::Filler)
+    }
+}
+
+/// CBR may spend the first few repeats recovering from scrolling before it
+/// improves text. Bound that work and avoid starting it for an isolated caret blink.
+#[derive(Default)]
+pub(super) struct Refinements {
+    last_picture: Option<Instant>,
+    left: u8,
+}
+
+impl Refinements {
+    const QUIET: Duration = Duration::from_millis(120);
+
+    /// Only a new picture can start another round.
+    pub fn picture(&mut self, now: Instant) {
+        let moving = self.last_picture.replace(now).is_some_and(|last| now.duration_since(last) < Self::QUIET);
+        self.left = if moving { 10 } else { 0 };
+    }
+
+    pub fn take(&mut self, now: Instant) -> bool {
+        if self.left == 0 || self.last_picture.is_none_or(|last| now.duration_since(last) < Self::QUIET) {
+            return false;
+        }
+        self.left -= 1;
+        true
+    }
+}
 
 pub(super) struct InFlight {
     pub pts: i64,
     pub capture_us: u64,
     pub request_gen: u64,
     pub submitted: Instant,
-    pub filler: bool,
+    pub kind: InputKind,
 }
 
 /// One position per submission since the oldest outstanding input. A completed position
@@ -29,6 +78,26 @@ impl InFlightQueue {
 
     pub fn push(&mut self, entry: InFlight) {
         self.0.push_back(Some(entry));
+    }
+
+    pub fn awaiting_picture(&self) -> bool {
+        self.pending().any(|f| f.kind != InputKind::Filler)
+    }
+
+    /// Desktop Duplication can't wait on the encoder's event channel. Check again
+    /// soon for late output, but let the screen sleep if only a filler is pending.
+    pub fn capture_wait(&self, timeout: Duration) -> Duration {
+        if self.awaiting_picture() { timeout.min(Duration::from_millis(2)) } else { timeout }
+    }
+
+    pub fn forcing(&self, generation: u64) -> bool {
+        self.pending().any(|f| f.kind == InputKind::Keyframe && f.request_gen == generation)
+    }
+
+    /// If nothing newer came in, give a buffering MFT another input. Allow
+    /// two 60 Hz frame periods for a genuinely slow encode first.
+    pub fn flush_due(&self, now: Instant) -> bool {
+        self.awaiting_picture() && self.pending().next_back().is_some_and(|f| now.duration_since(f.submitted) >= Duration::from_millis(34))
     }
 
     pub fn take(&mut self, pts: Option<i64>) -> Option<InFlight> {

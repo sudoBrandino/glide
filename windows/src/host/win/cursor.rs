@@ -242,6 +242,7 @@ impl Drop for Cursor {
 }
 
 fn run(tx: Sender, shared: Arc<CursorShared>) {
+    crate::win::use_physical_pixels();
     let mut v = Viewer { tx, cache: HashMap::new(), next_id: 1, last_shape: None, last_pos: None, last_pos_at: None };
     // The last DXGI shape, kept to re-send it when the encoded scale changes.
     let mut dxgi_shape: Option<(ShapeKey, CursorImage)> = None;

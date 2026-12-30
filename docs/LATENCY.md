@@ -403,6 +403,22 @@ before and after each run): 1 to 4 % in fast mode and in hybrid mode, with no di
 noise of about 2 %. Sharp mode costs the same, except 7 % at 3840×2160 and 120 Hz. Capturing the screen isn't part of
 these numbers.
 
+#### Windows Fast mode after scrolling
+
+On an RTX 5070 Ti, `cargo test --release --lib measure_fast_refresh -- --ignored --nocapture`
+scrolls colored text for 43 pictures at 1920×1080 with the encoder set to 60 fps and 8 Mbps.
+It compares the Windows viewer's decoded brightness with the last NV12 input. Higher PSNR
+means less error. The byte counts cover the extra encoded data only.
+
+| Codec | At rest, before refresh | After 2 refreshes | After 10 refreshes | Extra bytes for all 10 |
+|---|---:|---:|---:|---:|
+| H.264 | 24.13 dB | 24.20 dB | 27.10 dB | 60,695 |
+| HEVC | 24.76 dB | 24.79 dB | 28.43 dB | 64,917 |
+
+The first two repeats barely changed the picture here. Fast mode allows up to ten after
+120 ms of quiet following motion. New captures take priority, and the host skips refreshes
+while the sender is backed up. The rate controller and the desktop content affect the gain.
+
 ### Backlog after a display change
 
 A live session (4K fast mode, link around 20 Mbps) logged `net 3920 ms` after a monitor left the

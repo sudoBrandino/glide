@@ -340,26 +340,59 @@ pub const MAX_PARTIAL_REGIONS: usize = 64;
 /// Which regions of the desktop copy to update for a frame whose changed regions (DXGI dirty rects
 /// and move destinations, `(left, top, right, bottom)`) are `changed`, on a `w` x `h` texture.
 /// None = copy the whole texture: no regions (DXGI reported an update without saying where), too
-/// many, or together at least 2/3 of the area. Regions are clipped to the texture; empty ones are
-/// dropped (if nothing is left, that's None too: never skip a frame DXGI said was updated).
+/// many, or together at least 2/3 of the area. Clip to the texture, falling back to a full copy
+/// if even one entry doesn't describe a valid region.
 pub fn plan_partial_copy(changed: &[(i32, i32, i32, i32)], w: u32, h: u32) -> Option<Vec<PxBox>> {
-    if changed.is_empty() || changed.len() > MAX_PARTIAL_REGIONS || w == 0 || h == 0 {
-        return None;
-    }
+    let mut out = Vec::new();
+    plan_partial_copy_into(changed.iter().copied(), w, h, &mut out);
+    (!out.is_empty()).then_some(out)
+}
+
+/// The capture loop feeds both DXGI lists straight into the same buffer each frame.
+/// An empty output always means a full copy, including after a failed partial plan.
+pub(super) fn plan_partial_copy_into(changed: impl Iterator<Item = (i32, i32, i32, i32)>, w: u32, h: u32, out: &mut Vec<PxBox>) {
+    out.clear();
     let (wi, hi) = (w.min(i32::MAX as u32) as i32, h.min(i32::MAX as u32) as i32);
-    let mut out = Vec::with_capacity(changed.len());
+    let pixels = u64::from(w) * u64::from(h);
+    let limit = pixels - pixels / 3;
     let mut area = 0u64;
-    for &(l, t, r, b) in changed {
+    for (i, (l, t, r, b)) in changed.enumerate() {
         let (l, t, r, b) = (l.clamp(0, wi), t.clamp(0, hi), r.clamp(0, wi), b.clamp(0, hi));
-        if l < r && t < b {
-            area += (r - l) as u64 * (b - t) as u64;
-            out.push((l as u32, t as u32, r as u32, b as u32));
+        if i >= MAX_PARTIAL_REGIONS || l >= r || t >= b {
+            out.clear();
+            return;
         }
+        let mut next = (l as u32, t as u32, r as u32, b as u32);
+        // DXGI often splits a band into adjacent rectangles. Join consecutive spans in
+        // one pass, saving both a copy and an HDR draw without touching any extra pixels.
+        if let Some(&prev) = out.last() {
+            if let Some(joined) = join_spans(prev, next) {
+                area -= box_area(prev);
+                out.pop();
+                next = joined;
+            }
+        }
+        area += box_area(next);
+        if area >= limit {
+            out.clear();
+            return;
+        }
+        out.push(next);
     }
-    if out.is_empty() || area * 3 >= w as u64 * h as u64 * 2 {
-        return None;
+}
+
+fn box_area((l, t, r, b): PxBox) -> u64 {
+    u64::from(r - l) * u64::from(b - t)
+}
+
+fn join_spans((l, t, r, b): PxBox, (x, y, u, v): PxBox) -> Option<PxBox> {
+    if t == y && b == v && l <= u && x <= r {
+        Some((l.min(x), t, r.max(u), b))
+    } else if l == x && r == u && t <= v && y <= b {
+        Some((l, t.min(y), r, b.max(v)))
+    } else {
+        None
     }
-    Some(out)
 }
 
 // ---------------------------------------------------------------- cursor bitmaps
@@ -807,6 +840,30 @@ mod tests {
         assert_eq!(plan_partial_copy(&[(0, 0, 100, 67)], 100, 100), None);
         assert!(plan_partial_copy(&[(0, 0, 100, 66)], 100, 100).is_some());
         assert_eq!(plan_partial_copy(&[(0, 0, 1, 1)], 0, 100), None);
+    }
+
+    #[test]
+    fn partial_copy_joins_bands_without_covering_gaps() {
+        // The overlap alone would have pushed the unmerged area past the full-copy limit.
+        let bands = [(30, 0, 60, 100), (0, 0, 40, 100), (60, 0, 65, 100)];
+        assert_eq!(plan_partial_copy(&bands, 100, 100), Some(vec![(0, 0, 65, 100)]));
+        let rows = [(0, 5, 10, 10), (0, 0, 10, 5), (0, 11, 10, 15), (10, 12, 20, 15)];
+        assert_eq!(plan_partial_copy(&rows, 100, 100), Some(vec![(0, 0, 10, 10), (0, 11, 10, 15), (10, 12, 20, 15)]));
+        assert_eq!(plan_partial_copy(&[(0, 0, 1, 1), (1, 0, 2, 1)], 3, 1), None);
+    }
+
+    #[test]
+    fn partial_copy_reuses_storage_and_discards_incomplete_plans() {
+        let mut out = Vec::with_capacity(MAX_PARTIAL_REGIONS);
+        let storage = out.as_ptr();
+        let small = (0, 0, 2, 2);
+        for bad in [(3, 3, 3, 9), (0, 20, 1, 10), (100, 0, 110, 10), (0, 0, 100, 100)] {
+            plan_partial_copy_into([small].into_iter(), 100, 100, &mut out);
+            assert_eq!(out, [(0, 0, 2, 2)]);
+            plan_partial_copy_into([small, bad].into_iter(), 100, 100, &mut out);
+            assert!(out.is_empty());
+        }
+        assert_eq!(out.as_ptr(), storage);
     }
 
     #[test]

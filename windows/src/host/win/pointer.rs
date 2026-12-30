@@ -280,17 +280,20 @@ impl Pointers {
             return;
         }
         let inner = self.0.clone();
-        let thread = std::thread::Builder::new().name("glide-touch".into()).spawn(move || loop {
-            std::thread::sleep(REPEAT);
-            let mut i = inner.lock().unwrap_or_else(|e| e.into_inner());
-            match i.contacts.expire(Instant::now()).and_then(|ended| i.contacts.refresh().map(|()| ended)) {
-                Ok(false) => {}
-                Ok(true) => log("input: nothing from the viewer for a while; ending its touch or pen"),
-                Err(e) => log(&format!("input: {e}; it has to touch again")),
-            }
-            if !i.contacts.any() {
-                i.repeating = false;
-                return;
+        let thread = std::thread::Builder::new().name("glide-touch".into()).spawn(move || {
+            crate::win::use_physical_pixels();
+            loop {
+                std::thread::sleep(REPEAT);
+                let mut i = inner.lock().unwrap_or_else(|e| e.into_inner());
+                match i.contacts.expire(Instant::now()).and_then(|ended| i.contacts.refresh().map(|()| ended)) {
+                    Ok(false) => {}
+                    Ok(true) => log("input: nothing from the viewer for a while; ending its touch or pen"),
+                    Err(e) => log(&format!("input: {e}; it has to touch again")),
+                }
+                if !i.contacts.any() {
+                    i.repeating = false;
+                    return;
+                }
             }
         });
         i.repeating = thread.is_ok();

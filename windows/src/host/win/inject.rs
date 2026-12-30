@@ -722,6 +722,9 @@ impl Injector {
 }
 
 impl InputSink for Injector {
+    fn start_input_thread() {
+        crate::win::use_physical_pixels();
+    }
     fn handle(&mut self, ev: &InputEvent) {
         if matches!(ev, InputEvent::MouseMove { .. }) {
             self.other = None;
