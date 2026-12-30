@@ -484,7 +484,7 @@ cmd_notes() {
   body="$(changelog_section "$VERSION" | sed -E "s#\]\((docs/|meet/|ios/|[A-Z]+\.md)#]($blob/\1#g")"
   [[ -n "${body//[[:space:]]/}" ]] || die "CHANGELOG.md has no '## [$VERSION]' section"
   {
-    # A tag release gets here only under the GLIDE_ALLOW_UNSIGNED override (docs/RELEASING.md).
+    # A tag release gets here only with an explicit signing exception (docs/RELEASING.md).
     if [[ $notarized != 1 || $pkgs_notarized != 1 || $signed != 1 ]]; then
       echo "> [!WARNING]"
       echo "> **Unsigned/self-signed build.**"
@@ -498,7 +498,8 @@ cmd_notes() {
       fi
       if [[ $signed != 1 ]]; then
         echo "> The Windows exes and the MSI are not code-signed: SmartScreen warns before they run and"
-        echo "> the publisher shows as unknown. Smart App Control in Windows 11 can block them without a way around it:"
+        echo "> Windows shows **Unknown publisher**. The MSI adds privileged services that start disabled"
+        echo "> on a fresh install. Verify the download before approving setup. If Smart App Control blocks it,"
         echo "> then use the app from the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW), which is signed by Microsoft."
       fi
       echo "> Check every download against \`SHA256SUMS\` and its build provenance:"
@@ -565,6 +566,9 @@ cmd_notes() {
     else
       echo "**Windows:** get Glide from the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW), run the PowerShell line below, or download the zip, extract it to a folder you'll keep and run \`Glide.exe\`. Add a computer and click **Pair**."
     fi
+    echo
+    echo "**Secure Screens:** use the all-users Windows MSI and the Mac app. The ZIP and Store editions"
+    echo "do not include these services. [Set up unlocking and administrator prompts]($blob/docs/WINDOWS_HOST.md#secure-screens)."
     echo
     echo "**Organizations:** the \`.pkg\` and \`.msi\` installers, configuration profiles and Group Policy"
     echo "templates are described in the [deployment guide]($blob/docs/DEPLOYMENT.md)."

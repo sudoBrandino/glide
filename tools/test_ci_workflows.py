@@ -182,6 +182,21 @@ for migrated in ("false", "true"):
         assert result.returncode != 0 and "SIGNPATH_MSI_EXES_ARTIFACT_CONFIGURATION_SLUG" in result.stdout
 
 
+# The old repository-wide opt-out must not apply to a privileged MSI.
+sha = "a" * 40
+for override, legacy, allowed in [("", "", False), ("", "windows", False),
+                                  ("v1.1.0@" + sha, "", False), ("v1.1.1@" + "b" * 40, "", False),
+                                  ("v1.1.1@" + sha, "", True)]:
+    env = dict(PATH=os.environ["PATH"], GITHUB_EVENT_NAME="push", GITHUB_REF="refs/tags/v1.1.1",
+               GITHUB_SHA=sha, GLIDE_UNSIGNED_WINDOWS_FOR=override, GLIDE_ALLOW_UNSIGNED=legacy,
+               HAS_DEVELOPER_ID="true", HAS_INSTALLER_ID="true", HAS_NOTARY_KEY="true")
+    result = subprocess.run(["tools/signing-preflight.sh"], env=env, capture_output=True, text=True)
+    assert (result.returncode == 0) == allowed, result.stdout
+    if allowed:
+        assert "mac=production" in result.stdout and "windows=override" in result.stdout
+        assert "UNSIGNED RELEASE" in result.stdout
+
+
 def downloads(job):
     return {s["with"]["name"]: s["with"]["path"] for s in job["steps"]
             if s.get("uses", "").startswith("actions/download-artifact@")}
@@ -206,6 +221,7 @@ assert release["windows-files"]["steps"] == release["windows-files-dry-run"]["st
 for suffix in ("", "-dry-run"):
     verify = release["windows-files" + suffix]
     assert verify["needs"] == "windows" + suffix
+    assert verify["env"]["WINDOWS_SIGNING_MODE"] == "${{ needs.windows" + suffix + ".outputs.signing-mode }}"
     assert "windows-files" + suffix in release["publish" + suffix]["needs"]
     assert verify["env"]["EXPECTED_PAYLOAD"] == "${{ needs.windows" + suffix + ".outputs.payload }}"
     assert verify["env"]["EXPECTED_MSI_HASH"] == "${{ needs.windows" + suffix + ".outputs.msi-hash }}"

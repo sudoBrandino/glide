@@ -8,7 +8,8 @@
 #   HAS_DEVELOPER_ID, HAS_INSTALLER_ID, HAS_NOTARY_KEY, HAS_SELF_SIGN, HAS_AZURE_SIGNING,
 #   HAS_SIGNPATH_SIGNING  true|false (Windows needs Azure or SignPath; SignPath wins if both)
 #   HAS_SIGNPATH_MSI_EXES  separate four-program signing configuration for the Windows MSI
-#   GLIDE_ALLOW_UNSIGNED   repository variable: "", mac, windows or mac,windows (docs/RELEASING.md)
+#   GLIDE_ALLOW_UNSIGNED   repository variable: "" or mac (docs/RELEASING.md)
+#   GLIDE_UNSIGNED_WINDOWS_FOR   exact vX.Y.Z@commit approved for unsigned Windows files
 #   GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_OUTPUT, GITHUB_STEP_SUMMARY   from Actions
 # Output: mac=… and windows=… in $GITHUB_OUTPUT: production, override or dry-run.
 set -euo pipefail
@@ -25,10 +26,19 @@ IFS=', ' read -r -a allowed <<< "${GLIDE_ALLOW_UNSIGNED:-}"
 for p in ${allowed[@]+"${allowed[@]}"}; do
   case "$p" in
     mac) allow_mac=true ;;
-    windows) allow_windows=true ;;
+    windows) echo "::error::A blanket Windows override is no longer accepted. Scope GLIDE_UNSIGNED_WINDOWS_FOR to a tag and commit."; exit 1 ;;
     *) echo "::error::GLIDE_ALLOW_UNSIGNED='$GLIDE_ALLOW_UNSIGNED': '$p' is not mac or windows (docs/RELEASING.md)"; exit 1 ;;
   esac
 done
+
+if [[ -n "${GLIDE_UNSIGNED_WINDOWS_FOR:-}" ]]; then
+  if [[ "${GITHUB_SHA:-}" =~ ^[a-f0-9]{40}$ && "$GLIDE_UNSIGNED_WINDOWS_FOR" == "${GITHUB_REF#refs/tags/}@$GITHUB_SHA" ]]; then
+    allow_windows=true
+  else
+    echo "::error::Unsigned Windows approval does not match this tag and commit"
+    exit 1
+  fi
+fi
 
 docs="see docs/RELEASING.md#secrets (secrets belong in the 'release' environment)"
 azure="AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET, AZURE_SIGNING_ENDPOINT, AZURE_SIGNING_ACCOUNT, AZURE_CERT_PROFILE"
@@ -64,10 +74,10 @@ fi
 if [[ "${HAS_SIGNPATH_SIGNING:-}" == true || "${HAS_AZURE_SIGNING:-}" == true ]]; then
   windows=production
   [[ "${HAS_SIGNPATH_SIGNING:-}" == true ]] && echo "Windows: signing with SignPath." || echo "Windows: signing with Azure Artifact Signing."
-  [[ $allow_windows == false ]] || echo "::warning::GLIDE_ALLOW_UNSIGNED includes windows but Windows signing is configured: signing normally. Remove windows from the variable."
+  [[ $allow_windows == false ]] || echo "::warning::GLIDE_UNSIGNED_WINDOWS_FOR is set but Windows signing is configured: signing normally. Remove the variable."
 elif [[ $allow_windows == true ]]; then
   windows=override
-  echo "::warning::UNSIGNED RELEASE (GLIDE_ALLOW_UNSIGNED=windows): no Windows signing configured (SignPath: $signpath; or Azure Artifact Signing: $azure). Windows exes and MSI will be unsigned."
+  echo "::warning::UNSIGNED RELEASE (GLIDE_UNSIGNED_WINDOWS_FOR=${GLIDE_UNSIGNED_WINDOWS_FOR}): no Windows signing configured (SignPath: $signpath; or Azure Artifact Signing: $azure). Windows exes and MSI will be unsigned."
 else
   echo "::error::Tag releases require Windows signing: SignPath ($signpath) or Azure Artifact Signing ($azure); $docs"
   fail=1

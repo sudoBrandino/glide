@@ -166,11 +166,16 @@ function Expand-SecureMsi([string]$Path, [string]$Destination) {
 }
 
 function Assert-ReleaseSignatures([string[]]$Files) {
-    # Dry runs can be wholly unsigned. A tag or any signed file requires valid
-    # signatures throughout. Azure can renew a certificate between signing jobs.
+    # Tag runs require a successful, scoped override from the signing job to accept
+    # unsigned files. A production job must have valid signatures on every file.
+    $unsigned = if ($env:GITHUB_REF -like 'refs/tags/v*') {
+        $env:WINDOWS_SIGNING_MODE -ceq 'override'
+    } else {
+        $env:WINDOWS_SIGNING_MODE -cne 'production'
+    }
     $publishers = foreach ($file in $Files) {
         $signature = Get-AuthenticodeSignature -LiteralPath $file
-        if ($signature.Status -eq 'NotSigned' -and $env:GITHUB_REF -notlike 'refs/tags/v*') {
+        if ($signature.Status -eq 'NotSigned' -and $unsigned) {
             'unsigned'
         } elseif ($signature.Status -eq 'Valid' -and $signature.SignerCertificate) {
             "$($signature.SignerCertificate.Issuer)|$($signature.SignerCertificate.Subject)"

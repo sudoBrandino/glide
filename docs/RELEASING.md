@@ -61,7 +61,7 @@ credential is missing, or if Windows has neither SignPath nor Azure signing set 
 environment can see its secrets) checks every group for both platforms, names any missing one and
 stops before anything is built, signed or notarized: missing Windows signing stops the `mac` job
 too. The only way past it is the deliberate
-[`GLIDE_ALLOW_UNSIGNED` override](#releasing-without-production-signing).
+[platform-specific override](#releasing-without-production-signing).
 
 Pull requests that touch the release tooling and manual runs are dry runs: `mac-dry-run` and
 `windows-dry-run` run the same steps with no environment (so they never wait for approval or meet
@@ -245,27 +245,24 @@ Production tag releases require both Developer ID identities and notarization. D
 
 ## Releasing without production signing
 
-Until the Developer ID and a Windows signer (SignPath or Azure) exist, a tag release can only go out under an explicit
-override: the **repository variable** (not a secret, and not an environment variable, so the
-signing jobs read it on every run) `GLIDE_ALLOW_UNSIGNED`, under **Settings → Secrets and
-variables → Actions → Variables**. Release 0.5.0 is configured with
-`GLIDE_ALLOW_UNSIGNED=mac,windows` so the Mac apps sign with the self-signed "Glide Release
-Signing" certificate (`MACOS_SELF_SIGN_P12`) without notarization while Apple Developer ID
-enrollment is pending, and the Windows files are unsigned because no Windows signer is set up.
-Drop `mac` from the value once the Developer ID secrets are in place, and `windows` once the
-ones for a Windows signer are.
+Tag releases require production signing by default. For an explicitly authorized exception,
+set the appropriate repository variable under **Settings → Secrets and variables → Actions → Variables**.
 
-| Value | Effect on a tag release with that platform's secrets missing |
-|---|---|
-| `mac` | Mac apps signed with the self-signed "Glide Release Signing" certificate (or with the Developer ID Application certificate, if only the Installer or notarization group is missing), not notarized; pkgs unsigned unless the Installer group is set. Without a Developer ID it **requires** `MACOS_SELF_SIGN_P12`: an ad hoc signature would reset every user's Screen Recording and Accessibility grants on each update |
-| `windows` | exes and MSI unsigned |
-| `mac,windows` | both |
+- **Windows** requires `GLIDE_UNSIGNED_WINDOWS_FOR` set to the exact tag, an `@`, and the full
+  40-character commit SHA. Generate the value with
+  `printf 'v%s@%s\n' "$(tools/version.sh)" "$(git rev-parse HEAD)"` on the reviewed release
+  commit. Both signing jobs reject a mismatched tag or commit. The old blanket `windows` value
+  of `GLIDE_ALLOW_UNSIGNED` is rejected. A missing MSI configuration on an existing SignPath
+  project must be fixed before signing.
+- **Mac** requires `GLIDE_ALLOW_UNSIGNED=mac`. If Developer ID is missing, the build needs
+  `MACOS_SELF_SIGN_P12` and its password to avoid losing existing privacy grants.
+  An unsigned Windows exception has no effect on Mac signing or notarization.
 
-The override changes nothing for a platform whose secrets are complete (the run warns that the
-variable is stale), and an unknown value fails the preflight. Every run that uses it logs an
-`UNSIGNED RELEASE` warning in the preflight and in the platform's job, records the signing mode
-in the run summary, and the release notes open with an **Unsigned/self-signed build** notice
-saying what is unsigned. The build provenance attestation and `SHA256SUMS` are produced either way.
+Configured signers take precedence. An override never excuses failed signing or mixed signatures.
+When an exception applies, both jobs print an `UNSIGNED RELEASE` warning and record the mode
+in the run summary. The release notes warn about unsigned files. Build provenance attestations
+and `SHA256SUMS` remain mandatory. Remove the temporary variable after both preflights pass.
+The verification job reads the signing job's recorded mode, so it needs no live override.
 
 Risks, which is why it is opt-in per platform rather than a silent fallback:
 
@@ -276,14 +273,8 @@ Risks, which is why it is opt-in per platform rather than a silent fallback:
   keeps the privacy grants); rotate it if it leaks.
 - MDM: PPPC profiles can't name a team ID, and `spctl` rejects the pkgs, so organizations can't
   deploy the release as documented in [DEPLOYMENT.md](DEPLOYMENT.md).
-- It is a repository-wide switch: a forgotten value lets a later release ship unsigned if a secret
-  expires or is deleted. Delete the variable right after the release (`gh variable delete
-  GLIDE_ALLOW_UNSIGNED`), and remove each platform from it as soon as its secrets are in place.
-
-```sh
-gh variable set GLIDE_ALLOW_UNSIGNED --body mac,windows   # before pushing the tag
-gh variable delete GLIDE_ALLOW_UNSIGNED                   # after the draft release is built
-```
+- A forgotten Mac exception could affect a later release. A stale Windows approval blocks
+  a different tag or commit.
 
 ### Windows: Azure Artifact Signing
 
@@ -308,7 +299,7 @@ project, so these steps are skipped. They are described here because the workflo
 them. SignPath takes precedence over Azure when both are configured. Existing six-value
 setups must add the separate MSI programs configuration before either platform can sign. It signs final `vX.Y.Z` tags only: a prerelease's exes carry `X.Y.Z-pre` but its MSI can
 only carry `X.Y.Z`, so it can't meet the one-product-version rule. Release a prerelease with Azure
-or under the `windows` override.
+or with a separately approved Windows exception for that exact revision.
 
 | Name | Kind | What |
 |---|---|---|
