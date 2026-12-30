@@ -112,6 +112,41 @@ import Testing
         #expect(c.pinnedHosts[target.pinKey] == p)
     }
 
+    @Test func localNameUsesTheNewDHCPAddressBackHomeWithTheVPNStillOn() {
+        let local = ViewerTarget(host: "studio.local", port: 17443)
+        var c = ViewerConfig()
+        c.pin(local, key: key, name: "Studio", at: Date(timeIntervalSince1970: 0))
+        let home = WakeNetwork(ip: IPv4("192.168.1.9")!, prefix: 24, name: "en0")
+        let away = WakeNetwork(ip: IPv4("172.16.0.9")!, prefix: 24, name: "en0")
+        // The tunnel covers both the old and the new address, even when Wi-Fi doesn't.
+        let tunnel = WakeNetwork(ip: IPv4("192.168.0.2")!, prefix: 16, name: "utun3", isTunnel: true)
+
+        func check(_ networks: [WakeNetwork], direct: [DirectWay.Way], delay: TimeInterval) {
+            let ways = DirectWay.ways(to: local, in: c, networks: networks)
+            #expect(ways == direct)
+            #expect(DirectWay.othersDelay(for: local, networks: networks, hasDirect: !ways.isEmpty) == delay)
+        }
+        func candidates() -> [String] {
+            let result = FindAgain.candidates([], target: local, pin: c.pinnedHosts[local.pinKey], skipBefore: false)
+            #expect(result.saved == 0)
+            return result.all.map(\.display)
+        }
+
+        // No wake cards or unicast DNS record. Only the short name can help until a peer is known.
+        #expect(candidates() == ["studio.local:17443", "studio:17443"])
+        check([tunnel, home], direct: [], delay: 0)
+
+        c.rememberPlace(local, key: key, hostName: "Studio", dns: nil, peer: "192.168.1.20")
+        check([home], direct: [.init(ViewerTarget(host: "192.168.1.20", port: 17443), interface: "en0")], delay: DirectWay.othersAfter)
+        check([tunnel, away], direct: [], delay: 0)
+        #expect(candidates() == ["studio.local:17443", "192.168.1.20:17443", "studio:17443"])
+
+        // A fallback reached the new DHCP address. Only Wi-Fi is direct even with the tunnel listed first.
+        c.rememberPlace(local, key: key, hostName: "Studio", dns: nil, peer: "::ffff:192.168.1.35")
+        #expect(candidates() == ["studio.local:17443", "192.168.1.35:17443", "studio:17443"])
+        check([tunnel, home], direct: [.init(ViewerTarget(host: "192.168.1.35", port: 17443), interface: "en0")], delay: DirectWay.othersAfter)
+    }
+
     @Test func localMdnsNamesFallBackToUnicastDNSLastIPAndWakeCards() throws {
         for ok in ["studio.local", "Studio-Mac.LOCAL.", "a.local"] { #expect(FindAgain.isLocalName(ok), "\(ok)") }
         for no in [".local", "local", "studio.lan", "10.0.1.4", "a b.local", ""] { #expect(!FindAgain.isLocalName(no), "\(no)") }
