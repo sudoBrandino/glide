@@ -96,15 +96,28 @@ fn working(k: &Known) -> Option<Shown> {
             ..Default::default()
         },
         _ if d.waiting => Shown { title: format!("Glide {v} is ready"), text: "It is installed as soon as nobody is using Glide on this computer.".into(), buttons: cancel, ..Default::default() },
-        UpdateStep::Downloading => Shown { title: format!("Downloading Glide {v}"), text: format!("{} %", d.percent), busy: Some(Some(f32::from(d.percent) / 100.0)), buttons: cancel, ..Default::default() },
+        UpdateStep::Downloading if d.percent == 100 => Shown {
+            title: format!("Preparing Glide {v}"),
+            text: "Checking the files and saving a copy of this version.".into(),
+            busy: Some(None), buttons: cancel, ..Default::default()
+        },
+        UpdateStep::Downloading => {
+            let mut text = format!("{} %", d.percent);
+            if let Some(file) = k.newer.filter(|l| l.version == *v).and_then(List::windows) {
+                text.push_str(&format!(" of {}", crate::files::human_bytes(file.size)));
+            }
+            Shown { title: format!("Downloading Glide {v}"), text, busy: Some(Some(f32::from(d.percent) / 100.0)), buttons: cancel, ..Default::default() }
+        }
         UpdateStep::Restarting => Shown { title: format!("Installing Glide {v}"), text: "Glide closes and opens again.".into(), busy: Some(None), ..Default::default() },
-        _ => Shown { title: "Looking for a new version…".into(), busy: Some(None), ..Default::default() },
+        _ => Shown { title: "Looking for a new version…".into(), busy: Some(None), buttons: cancel, ..Default::default() },
     })
 }
 
 fn failure(k: &Known) -> Option<Shown> {
     let step = k.doing.step.filter(|s| s.failed())?;
-    Some(Shown { title: words::here(step).into(), text: k.doing.why.clone(), problem: true, buttons: vec![(Do::Install, "Try again".into())], close: Some(Do::Dismiss), ..Default::default() })
+    // A failed check never gives permission to install, even if a previous check found an update.
+    let retry = if k.newer.is_some_and(|l| l.version == k.doing.version) { Do::Install } else { Do::Look };
+    Some(Shown { title: words::here(step).into(), text: k.doing.why.clone(), problem: true, buttons: vec![(retry, "Try again".into())], close: Some(Do::Dismiss), ..Default::default() })
 }
 
 pub fn card(k: &Known) -> Card {
@@ -113,11 +126,17 @@ pub fn card(k: &Known) -> Card {
         return Card { state: Shown { title: words::owner(k.who).unwrap_or_default().into(), buttons, ..Default::default() }, ..Default::default() };
     }
     let look = vec![(Do::Look, "Look now".to_string())];
-    let state = working(k).or_else(|| failure(k).map(|f| Shown { close: None, buttons: if k.newer.is_some() { f.buttons } else { look.clone() }, ..f })).unwrap_or_else(|| match k.newer {
+    let state = working(k).or_else(|| failure(k).map(|f| Shown { close: None, ..f })).unwrap_or_else(|| match k.newer {
         Some(l) if k.memory.failed.as_ref().is_some_and(|f| f.version == l.version) => {
             Shown { title: format!("Glide {} is here", l.version), text: words::FAILED_BEFORE.into(), buttons: vec![(Do::Install, "Try again".into())], ..Default::default() }
         }
-        Some(l) => Shown { title: format!("Glide {} is here", l.version), text: format!("You have {}.", k.running), buttons: vec![(Do::Install, "Update".into())], ..Default::default() },
+        Some(l) => {
+            let mut text = format!("You have {}.", k.running);
+            if let Some(file) = l.windows() {
+                text.push_str(&format!(" The download is {}.", crate::files::human_bytes(file.size)));
+            }
+            Shown { title: format!("Glide {} is here", l.version), text, buttons: vec![(Do::Install, "Update".into()), look[0].clone()], ..Default::default() }
+        }
         None => {
             let (title, text) = match k.memory.looked {
                 0 => ("Glide hasn’t looked for a new version yet".into(), String::new()),
@@ -136,9 +155,11 @@ pub fn banner(k: &Known) -> Option<Shown> {
         let buttons = if n.why.is_some() && n.old == OldOne::Gone { vec![site()] } else { vec![] };
         Shown { title, text, problem: n.why.is_some(), buttons, close: Some(Do::Dismiss), ..Default::default() }
     });
-    // Looking is no news here, and nothing found neither: Settings says so.
-    let working = working(k).filter(|_| k.doing.step != Some(UpdateStep::Looking));
-    if let Some(s) = working.or(news) {
+    // A background check has nothing to announce. Don't leave an old Update button live during it.
+    if k.doing.step == Some(UpdateStep::Looking) && !k.doing.checking_to_install {
+        return news;
+    }
+    if let Some(s) = working(k).or(news) {
         return Some(s);
     }
     if !ours(k.who) {
@@ -166,7 +187,7 @@ pub fn banner(k: &Known) -> Option<Shown> {
 
 #[cfg(test)]
 pub mod tests {
-    use super::super::list::{Kind, Note};
+    use super::super::list::{Download, Kind, Note};
     use super::super::memory::News;
     use super::*;
 
@@ -186,7 +207,7 @@ pub mod tests {
         let mut new = list();
         new.notes.push(Note { kind: Kind::New, text: "Glide updates itself. It tells you when there is a new version, and installs it when you say so.".into() });
         let loading = Doing { step: Some(UpdateStep::Downloading), percent: 40, version: "1.0.1".into(), ..Default::default() };
-        let failed = Doing { step: Some(UpdateStep::BadDownload), why: "Glide-1.0.1-windows-x64.zip isn’t the file the Glide project published".into(), ..Default::default() };
+        let failed = Doing { step: Some(UpdateStep::BadDownload), version: "1.0.1".into(), why: "Glide-1.0.1-windows-x64.zip isn’t the file the Glide project published".into(), ..Default::default() };
         let news = News { version: "1.0.0".into(), by: Some("Studio Mac".into()), at: 5, ..Default::default() };
         add("ask", Updates::Itself, Doing::default(), Memory::default(), None);
         add("current", Updates::Itself, Doing::default(), yes.clone(), None);
@@ -257,6 +278,43 @@ pub mod tests {
         });
         with(Updates::Itself, Doing { step: Some(UpdateStep::NoRoom), why: "disk".into(), ..Default::default() }, m, Some(list()), |k| {
             assert!(banner(k).unwrap().problem && card(k).state.problem);
+        });
+    }
+
+    #[test]
+    fn retry_only_installs_after_an_install_attempt() {
+        for (step, version, retry) in [
+            (UpdateStep::Unchecked, "", Do::Look),
+            (UpdateStep::NoRoom, "", Do::Look),
+            (UpdateStep::BadDownload, "1.0.1", Do::Install),
+            (UpdateStep::NoRoom, "1.0.1", Do::Install),
+            (UpdateStep::BadDownload, "1.0.2", Do::Look),
+        ] {
+            let doing = Doing { step: Some(step), version: version.into(), ..Default::default() };
+            with(Updates::Itself, doing, Memory::default(), Some(list()), |k| {
+                assert_eq!(card(k).state.buttons[0].0, retry);
+                assert_eq!(banner(k).unwrap().buttons[0].0, retry);
+                assert_eq!(banner(&Known { newer: None, ..*k }).unwrap().buttons[0].0, Do::Look);
+            });
+        }
+    }
+
+    #[test]
+    fn from_checking_to_preparing() {
+        let mut release = list();
+        release.files.push(Download { system: "windows-x64", name: String::new(), size: 5_500_000, sha256: [0; 32], contents: vec![] });
+        with(Updates::Itself, Doing::default(), Memory::default(), Some(release), |k| {
+            assert!(card(k).state.text.contains("5.5 MB"));
+            let checking = Doing { step: Some(UpdateStep::Looking), ..Default::default() };
+            assert!(banner(&Known { doing: &checking, ..*k }).is_none());
+            let install = Doing { checking_to_install: true, ..checking };
+            assert_eq!(banner(&Known { doing: &install, ..*k }).unwrap().buttons[0].0, Do::Cancel);
+            let loading = Doing { step: Some(UpdateStep::Downloading), percent: 50, version: "1.0.1".into(), ..Default::default() };
+            assert_eq!(card(&Known { doing: &loading, ..*k }).state.text, "50 % of 5.5 MB");
+            let preparing = Doing { percent: 100, ..loading };
+            let b = banner(&Known { doing: &preparing, ..*k }).unwrap();
+            assert!(b.title.contains("Preparing"));
+            assert_eq!((b.busy, b.buttons[0].0), (Some(None), Do::Cancel));
         });
     }
 

@@ -167,6 +167,10 @@ pub(crate) mod tests {
                 "notes": [{"kind": "new", "text": "Something."}],
             })
             .to_string();
+            self.signed(&payload)
+        }
+
+        pub fn signed(&self, payload: &str) -> Vec<u8> {
             let message = format!("glide-update-v1\n{payload}");
             format!("glide-update-v1 {}\n{payload}", base64(&self.key.sign(message.as_bytes()).to_bytes())).into_bytes()
         }

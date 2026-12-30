@@ -73,9 +73,9 @@ fn policy() -> bool {
     })
 }
 
-/// A full administrator token, from "Run as administrator".
+/// A full administrator token, or we can't establish that this is an ordinary user.
 fn elevated() -> bool {
-    pipe::current_integrity().is_ok_and(|l| l >= 0x3000)
+    !pipe::current_integrity().is_ok_and(|l| l < 0x3000)
 }
 
 /// What every way into an update begins with. None or one of the project's keys (`Keys::complete`), and
@@ -111,7 +111,7 @@ fn owner() -> Updates {
     let fixed = *FIXED.get_or_init(|| {
         if is_packaged() {
             Updates::Store
-        } else if keys().complete() && own_folder().is_some() {
+        } else if keys().complete() && memory::path().is_some() && own_folder().is_some() {
             Updates::Itself
         } else {
             Updates::ByHand
@@ -209,6 +209,9 @@ impl Net for Web {
         let mut url = url.to_string();
         within(time_for(max), progress, move |tell| {
             for _ in 0..=REDIRECTS {
+                if !tell(0) {
+                    return Err("stopped".into());
+                }
                 let a = crate::cloud::winhttp::Plain.get(&url, max, tell)?;
                 match (a.status, a.location) {
                     (200, _) => return Ok(a.body),
@@ -291,13 +294,22 @@ fn here() -> &'static Here {
     HERE.get_or_init(|| Here { web: Web })
 }
 
+fn busy(u: &app::InUse, asked: &Asked) -> bool {
+    // A files-only transfer can be active even when no screen is being shared.
+    u.hold || u.prompt || u.host == HostSession::Cloud || match asked {
+        Asked::Here => u.host != HostSession::None || u.windows,
+        Asked::HereNow => u.host != HostSession::None,
+        Asked::Viewer(..) => u.windows,
+    }
+}
+
 impl System for Here {
     fn net(&self) -> &dyn Net {
         &self.web
     }
 
     fn keys(&self) -> Keys {
-        keys()
+        if owner() == Updates::Itself { keys() } else { Keys::default() }
     }
 
     fn in_use(&self, asked: &Asked) -> bool {
@@ -305,14 +317,7 @@ impl System for Here {
         if SETTLING.load(Ordering::SeqCst) {
             return true;
         }
-        let u = app::in_use();
-        let managed = u.host == HostSession::Cloud || u.prompt;
-        match asked {
-            Asked::Here => managed || u.host != HostSession::None || u.windows,
-            Asked::HereNow => managed || u.host != HostSession::None,
-            // `hold`: the one connected isn't the one that asked, or gets files.
-            Asked::Viewer(..) => managed || u.windows || u.hold,
-        }
+        busy(&app::in_use(), asked)
     }
 
     fn prepare(&self, text: &str, list: &List, files: &[(Member, Vec<u8>)], asked: &Asked) -> io::Result<()> {
@@ -356,33 +361,37 @@ impl System for Here {
         let mut job = p.job().ok_or_else(|| io::Error::other("the prepared update is gone"))?;
         job.before = app::standing();
         p.note(&job)?;
-        if *asked == Asked::HereNow {
-            app::close_sessions(Duration::from_secs(5));
-        }
         // Before anything else, so that nothing can stop it half way for good.
         run_once(Some(&p.helper()))?;
         // The viewer that asked is told first.
         std::thread::sleep(Duration::from_millis(500));
-        let ready = start_helper(&p, &job, true).and_then(|mut helper| wait_ready(&mut helper).map(|_| helper)).map(|mut helper| {
-            let used = self.in_use(asked);
-            if used {
-                // It hasn't touched anything: this program still runs.
+        let ready = start_helper(&p, &job, true).and_then(|mut helper| {
+            let leave = wait_ready(&mut helper).and_then(|_| {
+                if owner() != Updates::Itself || (matches!(asked, Asked::Viewer(..)) && !memory().from_viewers()) {
+                    return Err(io::Error::other("updates are no longer allowed"));
+                }
+                // Close only after the helper has checked the download and the way back. A
+                // window that won't close, or one that just opened, still prevents the restart.
+                if *asked == Asked::HereNow && !self.in_use(asked) {
+                    app::close_sessions(Duration::from_secs(5));
+                }
+                app::leave_for_update(&job.to, |u| u.windows || busy(u, asked))
+            });
+            if !matches!(leave, Ok(true)) {
                 let _ = helper.kill().and_then(|_| helper.wait());
             }
-            !used
+            leave
         });
         if !matches!(ready, Ok(true)) {
             let _ = run_once(None);
-            return ready;
         }
-        crate::viewer_log!("update: Glide closes for {}", job.to);
-        app::leave_for_update();
-        Ok(true)
+        ready
     }
 
     fn changed(&self) {
         let d = updater().doing();
-        if let Some(step) = d.step {
+        // Preparing is a local detail. Keep the wire's limit of two progress reports per second.
+        if let Some(step) = d.step.filter(|s| *s != UpdateStep::Downloading || d.percent < 100 || d.waiting) {
             app::tell_agent(&Msg::UpdateState { step, percent: d.percent, version: d.version });
         }
         app::updates_changed();
@@ -391,6 +400,14 @@ impl System for Here {
 
 fn updater() -> &'static Updater {
     UPDATER.get_or_init(|| Updater::new(store(), crate::update::running(), &keys(), crate::update::now()))
+}
+
+/// Closing the last viewer window can be exactly what a prepared update is waiting for.
+pub(super) fn installing() -> bool {
+    UPDATER.get().is_some_and(|u| {
+        let d = u.doing();
+        d.checking_to_install || matches!(d.step, Some(UpdateStep::Downloading | UpdateStep::Restarting))
+    })
 }
 
 fn run(name: &str, f: impl FnOnce() + Send + 'static) {
@@ -420,8 +437,8 @@ pub fn choose(what: Do) {
         Do::Now => u.now(),
         Do::Site => super::tray::open_page(shown::SITE),
         // The first look comes with the yes.
-        Do::Daily(true) => run("glide-update", || updater().look(here(), true)),
-        Do::Look => run("glide-update", || updater().look(here(), false)),
+        Do::Daily(true) => run("glide-update", || { updater().look(here(), true); }),
+        Do::Look => run("glide-update", || { updater().look(here(), false); }),
         Do::Install => run("glide-update", || updater().install(here(), Asked::Here)),
         _ => {}
     }
@@ -451,7 +468,7 @@ fn known<T>(f: impl FnOnce(&Known) -> T) -> T {
         memory: &memory,
         newer: newer.as_ref(),
         failed: newer.is_some() && u.newer(true).is_none(),
-        windows: used.windows && used.host == HostSession::None && !used.prompt,
+        windows: used.windows && !busy(&used, &Asked::HereNow),
         later: LATER.load(Ordering::SeqCst),
         clock: &clock,
     })
@@ -513,8 +530,8 @@ fn daily() {
         let ours = matches!(who(), Updates::Itself | Updates::NotFromViewers);
         if ours && u.memory().due(crate::update::now()) && tried.is_none_or(|t| t.elapsed() >= AFTER_FAILURE) {
             tried = Some(Instant::now());
-            u.look(here(), true);
-            if let Some(l) = u.newer(true).filter(|l| u.memory().told.as_ref() != Some(&l.version)) {
+            let found = u.look(here(), true);
+            if let Some(l) = u.newer(true).filter(|l| found && u.memory().told.as_ref() != Some(&l.version)) {
                 let _ = u.remember(|m| m.told = Some(l.version.clone()));
                 app::update_notice(&format!("Glide {} is here", l.version), "Open Glide to see what is new and to install it.");
             }
@@ -548,8 +565,7 @@ fn start_helper(p: &Place, job: &Job, asks: bool) -> io::Result<Child> {
     c.spawn()
 }
 
-/// Until the helper says that it is ready, Glide stays: otherwise nobody would start it again. After
-/// an error the helper is gone.
+/// Until the helper says that it is ready, Glide stays. The caller stops the helper on error.
 fn wait_ready(helper: &mut Child) -> io::Result<()> {
     let (tx, rx) = std::sync::mpsc::channel();
     if let Some(out) = helper.stdout.take() {
@@ -560,9 +576,8 @@ fn wait_ready(helper: &mut Child) -> io::Result<()> {
         })?;
     }
     let said = rx.recv_timeout(READY_IN);
-    match said.as_deref().map(str::trim) {
-        Ok(READY) => return Ok(()),
-        _ => drop(helper.kill().and_then(|_| helper.wait())),
+    if matches!(said.as_deref().map(str::trim), Ok(READY)) {
+        return Ok(());
     }
     Err(io::Error::other(match said {
         Ok(why) if !why.trim().is_empty() => why.trim().to_string(),
@@ -740,34 +755,78 @@ fn run_once(helper: Option<&Path>) -> io::Result<()> {
     Ok(r.ok()?)
 }
 
-/// The programs that run from `dir` itself (not from a folder in it).
-fn running_from(dir: &Path) -> Vec<u32> {
+/// All of Glide's roles run as Glide.exe. A portable copy can share its folder with unrelated
+/// programs. Never wait for those, count them as proof of life, or end them on rollback.
+fn running_from(dir: &Path) -> bool {
+    glide_processes(dir, false).running
+}
+
+#[derive(Default)]
+struct ProcessScan {
+    running: bool,
+    uncertain: bool,
+}
+
+impl ProcessScan {
+    // Only a confirmed match may be stopped. An incomplete scan must block file replacement
+    // without counting as a live app when the helper needs to relaunch the old version.
+    fn matches(&mut self, exe: &Path, image: Option<&[u16]>) -> bool {
+        let Some(path) = image.filter(|p| !p.is_empty()).and_then(|p| String::from_utf16(p).ok()) else {
+            self.uncertain = true;
+            return false;
+        };
+        let same = crate::setup::same_path(Path::new(&path), exe);
+        self.running |= same;
+        same
+    }
+
+    fn gone(&self) -> bool {
+        !self.running && !self.uncertain
+    }
+}
+
+fn glide_processes(dir: &Path, stop: bool) -> ProcessScan {
     use windows::Win32::System::Diagnostics::ToolHelp::*;
-    let mut found = Vec::new();
+    let exe = dir.join("Glide.exe");
+    let mut scan = ProcessScan::default();
+    let mut rights = PROCESS_QUERY_LIMITED_INFORMATION;
+    if stop {
+        rights |= PROCESS_TERMINATE;
+    }
     unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return found };
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return ProcessScan { uncertain: true, ..Default::default() };
+        };
+        let mut buf = vec![0u16; 32_768];
         let mut e = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        let mut more = Process32FirstW(snap, &mut e).is_ok();
-        while more {
-            if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, e.th32ProcessID) {
-                let (mut buf, mut len) = ([0u16; 1024], 1024);
-                let named = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
-                let _ = CloseHandle(h);
-                let path = PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]));
-                if named && path.parent().is_some_and(|p| crate::setup::same_path(p, dir)) {
-                    found.push(e.th32ProcessID);
+        let mut more = Process32FirstW(snap, &mut e);
+        while more.is_ok() {
+            let len = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(e.szExeFile.len());
+            if String::from_utf16_lossy(&e.szExeFile[..len]).eq_ignore_ascii_case("Glide.exe") {
+                if let Ok(h) = OpenProcess(rights, false, e.th32ProcessID) {
+                    let mut len = buf.len() as u32;
+                    let image = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+                        .ok().and_then(|_| buf.get(..len as usize));
+                    if scan.matches(&exe, image) && stop {
+                        // Use the very handle we checked. A PID can be reused.
+                        let _ = TerminateProcess(h, 1);
+                    }
+                    let _ = CloseHandle(h);
+                } else {
+                    scan.uncertain = true;
                 }
             }
-            more = Process32NextW(snap, &mut e).is_ok();
+            more = Process32NextW(snap, &mut e);
         }
+        scan.uncertain |= more.is_err_and(|e| e.code() != ERROR_NO_MORE_FILES.to_hresult());
         let _ = CloseHandle(snap);
     }
-    found
+    scan
 }
 
 fn all_gone(dir: &Path, wait: Duration) -> bool {
     let end = Instant::now() + wait;
-    while !running_from(dir).is_empty() {
+    while !glide_processes(dir, false).gone() {
         if Instant::now() >= end {
             return false;
         }
@@ -777,16 +836,9 @@ fn all_gone(dir: &Path, wait: Duration) -> bool {
 }
 
 /// Ends the new version, which didn't prove itself.
-fn end_all(dir: &Path) {
-    for pid in running_from(dir) {
-        unsafe {
-            if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
-                let _ = TerminateProcess(h, 1);
-                let _ = CloseHandle(h);
-            }
-        }
-    }
-    all_gone(dir, Duration::from_secs(10));
+fn end_all(dir: &Path) -> bool {
+    glide_processes(dir, true);
+    all_gone(dir, Duration::from_secs(10))
 }
 
 /// A program that can't run (a damaged file, a missing library) is an error here, not a window
@@ -825,7 +877,7 @@ fn prove(dir: &Path, job: &Job) -> Result<(), String> {
             Err(_) => {}
         }
         // Nothing runs any more: it won't get better.
-        if running_from(dir).is_empty() {
+        if !running_from(dir) {
             if quiet.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(5) {
                 return Err("it ended by itself".into());
             }
@@ -906,8 +958,13 @@ pub fn finish() -> ExitCode {
     }
     let end = if job.phase == Phase::Ready {
         // Without the settings nobody knows which of the keys still count.
-        let memory = store().map(|s| s.read(memory::PATIENCE)).transpose().map_err(|e| format!("the settings can’t be read: {e}"));
-        let signed = memory.and_then(|m| p.signed(&job, &keys.without(&m.unwrap_or_default().withdrawn)));
+        let signed = if policy() || app::msi_installed(&dir.join("Glide.exe")) {
+            Err("this copy is managed elsewhere".into())
+        } else {
+            store().ok_or_else(|| "the settings folder isn't available".to_string())
+                .and_then(|s| s.read(memory::PATIENCE).map_err(|e| format!("the settings can’t be read: {e}")))
+                .and_then(|m| p.signed(&job, &keys, &m))
+        };
         let fine = once.map_err(|e| format!("Windows wouldn’t go on with it after a restart: {e}")).and(signed).and_then(|_| p.ready(&job).map_err(|e| e.to_string()));
         // Glide waits for this word before it leaves.
         let say = |what: &str| {
@@ -919,7 +976,7 @@ pub fn finish() -> ExitCode {
             say(&why);
             let _ = run_once(None);
             // After a restart of the computer nobody waits, and Glide may have left it to this one.
-            if running_from(&dir).is_empty() {
+            if !running_from(&dir) {
                 let _ = start_glide(&dir, &job.args);
             }
             return ExitCode::FAILURE;
@@ -956,7 +1013,7 @@ pub fn finish() -> ExitCode {
             crate::viewer_log!("update: RunOnce: {e}");
         }
     }
-    if matches!(end, End::Old | End::Later) && running_from(&dir).is_empty() {
+    if matches!(end, End::Old | End::Later) && !running_from(&dir) {
         if let Err(e) = start_glide(&dir, &job.args) {
             crate::viewer_log!("update: Glide doesn't start: {e}");
         }
@@ -966,7 +1023,7 @@ pub fn finish() -> ExitCode {
 
 /// The new files are there.
 fn prove_or_back(dir: &Path, p: &Place, job: &mut Job) -> End {
-    if running_from(dir).is_empty() {
+    if !running_from(dir) {
         if let Err(e) = start_glide(dir, &job.args) {
             crate::viewer_log!("update: Glide {} doesn't start: {e}", job.to);
         }
@@ -1005,11 +1062,16 @@ fn back(dir: &Path, p: &Place, job: &mut Job, why: String) -> End {
         }
     }
     // The new version, which didn't prove itself.
-    end_all(dir);
+    if !end_all(dir) {
+        crate::viewer_log!("update: can't confirm Glide stopped, deferring rollback");
+        return End::Later;
+    }
     // A program that was just ended may keep its file for a moment, and a virus scanner may look at it.
     let mut last = String::new();
     for _ in 0..20 {
-        all_gone(dir, Duration::from_secs(1));
+        if !all_gone(dir, Duration::from_secs(1)) {
+            return End::Later;
+        }
         match p.undo(job, &why, &swap::go) {
             Ok(()) => return End::Old,
             Err(_) if matches!(p.found(job), Ok(Found::Foreign)) => return End::Foreign,
@@ -1027,6 +1089,75 @@ fn back(dir: &Path, p: &Place, job: &mut Job, why: String) -> End {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uncertain_images_neither_authorize_stopping_nor_prove_the_app_is_gone() {
+        let long = format!(r"C:\{}Glide.exe", "folder\\".repeat(160));
+        let exe = Path::new(&long);
+        for image in [None, Some(&[][..]), Some(&[0xd800][..])] {
+            let mut scan = ProcessScan::default();
+            assert!(!scan.matches(exe, image));
+            assert!(!scan.running && !scan.gone());
+        }
+        let mut scan = ProcessScan::default();
+        assert!(!scan.matches(exe, Some(&r"C:\Other\Glide.exe".encode_utf16().collect::<Vec<_>>())));
+        assert!(scan.gone());
+        assert!(scan.matches(exe, Some(&long.encode_utf16().collect::<Vec<_>>())));
+        assert!(scan.running && !scan.gone());
+    }
+
+    /// Two copies of this test program, both waiting on their parent's pipe. Only the one
+    /// named Glide.exe belongs to the update, even in the very same folder.
+    #[test]
+    fn rollback_leaves_neighbors_running() {
+        use std::os::windows::process::CommandExt;
+        const CHILD: &str = "GLIDE_TEST_ROLLBACK_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let mut line = String::new();
+            let _ = io::stdin().read_line(&mut line);
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("glide-neighbors-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let start = |name: &str| {
+            let path = dir.join(name);
+            std::fs::copy(std::env::current_exe().unwrap(), &path).unwrap();
+            Command::new(path).env(CHILD, "1").args(["--exact", "win::update::tests::rollback_leaves_neighbors_running"])
+                .creation_flags(CREATE_NO_WINDOW.0).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap()
+        };
+        let mut other = start("Other.exe");
+        assert!(!running_from(&dir));
+        let mut glide = start("Glide.exe");
+        assert!(running_from(&dir));
+        assert!(end_all(&dir));
+        assert!(!running_from(&dir));
+        assert!(!glide.wait().unwrap().success());
+        assert!(other.try_wait().unwrap().is_none());
+        assert!(other.wait().unwrap().success());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn closing_windows_cannot_override_other_activity() {
+        let mut u = app::InUse { host: HostSession::None, windows: true, prompt: false, hold: false };
+        assert!(busy(&u, &Asked::Here));
+        assert!(!busy(&u, &Asked::HereNow));
+        for host in [HostSession::Direct, HostSession::Cloud, HostSession::Files] {
+            u.host = host;
+            assert!(busy(&u, &Asked::HereNow));
+        }
+        let viewer = Asked::Viewer("Laptop".into(), "key".into());
+        u.windows = false;
+        u.host = HostSession::Direct;
+        assert!(!busy(&u, &viewer));
+        u.hold = true;
+        assert!(busy(&u, &viewer));
+        u.host = HostSession::None;
+        assert!(busy(&u, &Asked::HereNow));
+        u.hold = false;
+        u.prompt = true;
+        assert!(busy(&u, &Asked::HereNow));
+    }
 
     #[test]
     fn old_keys_in_the_registry() {

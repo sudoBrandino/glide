@@ -1029,7 +1029,7 @@ pub fn note_firewall(check: crate::firewall::AppCheck, port: u16, reverse: Optio
 pub(super) struct InUse {
     /// Another computer controls this one.
     pub host: ipc::HostSession,
-    /// An update a viewer asked for has to wait (`ipc::AgentStatus::hold`).
+    /// The agent hasn't reported yet, files are moving, or the connected viewer changed.
     pub hold: bool,
     /// Windows to other computers.
     pub windows: bool,
@@ -1050,9 +1050,9 @@ fn usage(st: &State) -> InUse {
             Some(s) => s.host_session,
             None => ipc::HostSession::None,
         },
-        hold: s.is_some_and(|s| s.hold),
+        hold: s.map_or_else(|| st.agent.is_some() || st.agent_conn.is_some(), |s| s.hold),
         windows: !st.sessions.is_empty() || st.launching.values().any(|t| t.elapsed() < LAUNCH_GRACE),
-        prompt: !st.prompts.is_empty() || s.is_some_and(|s| s.pairing_left.is_some()),
+        prompt: st.pending_pair || !st.prompts.is_empty() || s.is_some_and(|s| s.pairing_left.is_some()),
     }
 }
 
@@ -1090,9 +1090,21 @@ pub(super) fn close_sessions(wait: Duration) {
     }
 }
 
-/// Ends the app; the update's helper waits for that.
-pub(super) fn leave_for_update() {
-    post(WM_UPDATE_LEAVE);
+/// Check again under the same lock that admits new viewer windows. Once committed, don't
+/// start another session between the last check and the UI thread handling the message.
+pub(super) fn leave_for_update(version: &str, busy: impl FnOnce(&InUse) -> bool) -> std::io::Result<bool> {
+    let mut st = state();
+    if st.quitting || busy(&usage(&st)) {
+        return Ok(false);
+    }
+    let h = app().hwnd.load(Ordering::SeqCst);
+    if h == 0 {
+        return Err(std::io::Error::other("Glide's window isn't ready"));
+    }
+    unsafe { PostMessageW(Some(HWND(h as *mut _)), WM_UPDATE_LEAVE, WPARAM(0), LPARAM(0)) }?;
+    st.quitting = true;
+    crate::viewer_log!("update: Glide closes for {version}");
+    Ok(true)
 }
 
 pub(super) fn updates_changed() {
@@ -1742,7 +1754,7 @@ fn exit_if_idle() {
         let keep = keep || st.watching;
         (keep, st.quitting)
     };
-    if !keep && !quitting {
+    if !keep && !quitting && !super::update::installing() {
         crate::viewer_log!("nothing open and this computer can't be controlled: exiting");
         quit_now();
     }

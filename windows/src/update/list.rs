@@ -137,6 +137,12 @@ pub struct List {
     pub key: String,
 }
 
+impl List {
+    pub fn windows(&self) -> Option<&Download> {
+        self.files.iter().find(|f| f.system == "windows-x64")
+    }
+}
+
 pub const MAX_LIST: usize = 64 * 1024;
 const MAGIC: &str = "glide-update-v1";
 const MAX_FILES: usize = 8;
