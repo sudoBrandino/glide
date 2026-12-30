@@ -52,6 +52,8 @@ jobs:
             docs
             tools
             windows/assets
+      - name: Check simulator selection
+        run: python3 ios/choose_simulator.py --selftest
       - name: Swift toolchain
         id: swift
         run: |
@@ -102,22 +104,7 @@ jobs:
           mkdir -p "$OUT/shots"
           xcodebuild -version
           # The newest iOS that is installed; a normal iPhone and the large iPad.
-          xcrun simctl list devices available --json | python3 -c '
-          import json, os, re, sys
-          d = json.load(sys.stdin)["devices"]
-          runtimes = [(tuple(map(int, re.findall(r"\d+", k.split("iOS-")[1]))), v) for k, v in d.items() if "iOS-" in k and v]
-          version, devices = max(runtimes, key=lambda x: x[0])
-          def pick(*names):
-              for n in names:
-                  for x in devices:
-                      if re.fullmatch(n, x["name"]): return x
-          device = os.environ["DEVICE"]
-          x = pick(r"iPhone \d+ Pro", r"iPhone.*") if device == "iPhone" else pick(r"iPad Pro 13.*", r"iPad.*")
-          if not x: sys.exit(f"No {device} simulator for {version}")
-          print("SIMULATOR=" + x["udid"]); print(version, x["name"], file=sys.stderr)
-          runtime = next(k for k, v in d.items() if v is devices)
-          print("RUNTIME=" + runtime)
-          ' >> "$GITHUB_ENV"
+          xcrun simctl list devices available --json | python3 ios/choose_simulator.py >> "$GITHUB_ENV"
           # The keyboard on the screen, also when a hardware one is there.
           defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
       - name: Start the simulator
