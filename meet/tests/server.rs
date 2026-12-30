@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::timeout;
 use tokio_rustls::rustls;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -78,11 +78,13 @@ async fn strangers_learn_nothing() {
 
 #[tokio::test]
 async fn a_call_between_two_computers() {
-    let (_s, to, key) = server(str::to_string).await;
+    let (s, to, key) = server(str::to_string).await;
     let (mut h, mut v) = (connect(to, &key, "1.1.1.1").await.unwrap(), connect(to, &key, "2.2.2.2").await.unwrap());
     let hello = bytes(&mut h).await;
     assert_eq!((&hello[..7], hello[7]), (&[0x10, 1, 1, 0x20, 0x4e, 0, 0][..], 1), "relays, 20,000 kbit/s, one STUN server");
-    assert!(hello[10..].starts_with(b"meet.example.org:"));
+    let stun = format!("meet.example.org:{}", s.stun[0].port());
+    assert_eq!(&hello[8..10], &(stun.len() as u16).to_le_bytes());
+    assert_eq!(&hello[10..], stun.as_bytes());
     assert_eq!(bytes(&mut v).await, hello);
     h.send(Message::text("ping")).await.unwrap();
     assert_eq!(next(&mut h).await, Some(Message::text("pong")));
@@ -100,6 +102,32 @@ async fn a_call_between_two_computers() {
     }
     v.close(None).await.unwrap();
     assert_eq!(bytes(&mut h).await, [&[5][..], &ring[1..5], &[3]].concat());
+}
+
+#[tokio::test]
+async fn a_failed_stun_bind_releases_the_tcp_listener_immediately() {
+    let mut c = config(str::to_string);
+    let busy = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let udp = busy.local_addr().unwrap();
+    c.stun_listen = Some(vec![udp]);
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    c.listen = vec![tcp];
+    let err = start(c).await.err().expect("UDP port already taken");
+    assert!(err.contains(&udp.to_string()), "{err}");
+    // No yield to let a detached task finish before retrying.
+    TcpListener::bind(tcp).await.unwrap();
+}
+
+#[tokio::test]
+async fn dropping_the_server_closes_pending_and_active_connections() {
+    let (server, to, key) = server(str::to_string).await;
+    let mut pending = TcpStream::connect(to).await.unwrap();
+    let mut active = connect(to, &key, "192.0.2.1").await.unwrap();
+    assert_eq!(bytes(&mut active).await[0], 0x10);
+    drop(server);
+    let read = timeout(Duration::from_secs(5), pending.read(&mut [0])).await.expect("handshake stopped");
+    assert!(matches!(read, Ok(0) | Err(_)));
+    assert!(next(&mut active).await.is_none());
 }
 
 #[tokio::test]

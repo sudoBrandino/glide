@@ -1,6 +1,6 @@
 //! The config file, and the links it makes (docs/AWAY_PROTOCOL.md §1).
 use serde::Deserialize;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 
 pub const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -97,6 +97,54 @@ impl Net {
     }
 }
 
+/// The host as written, including IPv6 brackets. Keep the link rules in sync with
+/// the apps (docs/AWAY_PROTOCOL.md §1), including their treatment of numeric names.
+struct Endpoint<'a> {
+    host: &'a str,
+    port: Option<u16>,
+    loopback: bool,
+}
+
+fn endpoint(place: &str) -> Option<Endpoint<'_>> {
+    let (host, port) = match place.rsplit_once(':') {
+        Some((host, port)) if !place.ends_with(']') => {
+            if port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (host, Some(port.parse::<u16>().ok().filter(|p| *p != 0)?))
+        }
+        _ => (place, None),
+    };
+    let loopback = if let Some(v6) = host.strip_prefix('[') {
+        v6.strip_suffix(']')?.parse::<Ipv6Addr>().ok()?.is_loopback()
+    } else if host.rsplit('.').next()?.bytes().all(|b| b.is_ascii_digit()) {
+        host.parse::<Ipv4Addr>().ok()?.is_loopback()
+    } else {
+        let label = |s: &str| {
+            (1..=63).contains(&s.len()) && !s.starts_with('-') && !s.ends_with('-')
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        };
+        if host.len() > 253 || !host.split('.').all(label) {
+            return None;
+        }
+        false
+    };
+    Some(Endpoint { host, port, loopback })
+}
+
+/// Check the argument to `init` before inserting it into TOML, and the URL read back from a config.
+pub fn server_url(url: &str) -> Result<&str, &'static str> {
+    const BAD: &str = "url must look like https://meet.example.org, with an optional port and no path";
+    let url = url.strip_suffix('/').unwrap_or(url);
+    let (scheme, place) = url.split_once("://").ok_or(BAD)?;
+    let server = endpoint(place).ok_or(BAD)?;
+    if scheme.eq_ignore_ascii_case("https") || (scheme.eq_ignore_ascii_case("http") && server.loopback) {
+        Ok(url)
+    } else {
+        Err(BAD)
+    }
+}
+
 impl Config {
     pub fn parse(text: &str) -> Result<Config, String> {
         let mut c: Config = toml::from_str(text).map_err(|e| {
@@ -105,12 +153,7 @@ impl Config {
             let what = e.message();
             format!("line {line}: {}", what.split('"').next().unwrap_or(what).trim_end())
         })?;
-        let url = c.url.trim_end_matches('/');
-        let place = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://127.0.0.1"));
-        if place.is_none_or(|p| p.contains(['/', '#', '?', '@', ' '])) || url == "https://" {
-            return Err("url must look like https://meet.example.org, with nothing behind the name but a port".into());
-        }
-        c.url = url.to_string();
+        c.url = server_url(&c.url)?.to_string();
         if c.listen.is_empty() {
             return Err("listen is empty".into());
         }
@@ -126,7 +169,8 @@ impl Config {
         if c.certificate.is_some() != c.private_key.is_some() {
             return Err("certificate and private_key go together".into());
         }
-        if c.stun.as_ref().is_some_and(|s| s.len() > 4 || s.iter().any(|s| s.len() > 255 || !s.contains(':'))) {
+        let valid_stun = |s: &String| s.len() <= 255 && endpoint(s).is_some_and(|e| e.port.is_some());
+        if c.stun.as_ref().is_some_and(|s| s.len() > 4 || !s.iter().all(valid_stun)) {
             return Err("stun takes at most 4 servers, each as host:port".into());
         }
         let l = &c.limits;
@@ -136,22 +180,13 @@ impl Config {
         Ok(c)
     }
 
-    /// `HOST` or `HOST:PORT` of the address.
-    fn host(&self) -> &str {
-        self.url.split_once("://").map_or(&self.url, |u| u.1)
-    }
-
     pub fn stun_servers(&self) -> Vec<String> {
         if let Some(s) = &self.stun {
             return s.clone();
         }
         let Some(port) = self.stun_listen.iter().flatten().next().map(|a| a.port()) else { return Vec::new() };
-        let host = self.host();
-        let bare = match host.rsplit_once(':') {
-            Some((h, p)) if !p.contains(']') => h,
-            _ => host,
-        };
-        vec![format!("{bare}:{port}")]
+        let Some(server) = self.url.split_once("://").and_then(|(_, place)| endpoint(place)) else { return Vec::new() };
+        vec![format!("{}:{port}", server.host)]
     }
 
     pub fn links(&self) -> impl Iterator<Item = String> + '_ {
@@ -250,6 +285,49 @@ mod tests {
         assert!(!c.is_proxy("fd47:6c69:6465:83::1".parse().unwrap()));
         assert_ne!(new_key(), new_key());
         assert!((0..100).all(|_| good_key(&new_key())));
+    }
+
+    #[test]
+    fn servers_in_the_apps_link_vectors() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!("../../docs/away-vectors.json")).unwrap();
+        for link in vectors["links"].as_array().unwrap() {
+            // The config requires a scheme and stores its keys separately. Only compare
+            // examples where the key is valid and the URL decides the result.
+            let text = link["text"].as_str().unwrap().trim();
+            let Some((url, key)) = text.split_once('#') else { continue };
+            if !url.contains("://") || !good_key(key) {
+                continue;
+            }
+            let c = Config::parse(&template(url, Https::Proxy));
+            assert_eq!(c.is_ok(), !link["is"].is_null(), "{url}");
+        }
+    }
+
+    #[test]
+    fn urls_and_stun_addresses() {
+        for url in ["http://127.0.0.1.example.org", "https://example.org:000001", "https://example.org\t", "https://example.org\"\n"] {
+            assert!(server_url(url).is_err(), "{url:?}");
+        }
+        // Match the link parsers in both viewers. Only a final numeric label
+        // requires a complete IPv4 literal.
+        assert!(server_url("https://123.meet.example").is_ok());
+        assert!(server_url("https://meet.example.123").is_err());
+        assert!(server_url("https://meet.example.").is_err());
+        assert!(server_url("http://127.0.0.2:8080").is_ok());
+        assert!(server_url("http://[::1]:8080").is_ok());
+        assert!(server_url("http://[::2]:8080").is_err());
+        let text = template("https://[2001:db8::1]:8443/", Https::Proxy);
+        let c = Config::parse(&text).unwrap();
+        assert_eq!(c.links().next().unwrap(), format!("https://[2001:db8::1]:8443/#{}", c.keys[0]));
+        assert_eq!(c.stun_servers(), ["[2001:db8::1]:3478"]);
+        let with = |stun: &[&str]| Config::parse(&format!("stun = {stun:?}\n{text}"));
+        assert!(with(&[]).unwrap().stun_servers().is_empty());
+        let servers = ["stun.example.org:3478", "192.0.2.1:1", "[::1]:65535"];
+        assert_eq!(with(&servers).unwrap().stun_servers(), servers);
+        for address in [":3478", "host", "host:", "host:0", "host:+1", "host:65536", "host:abc", "::1:3478", "[::1]", "host/path:1"] {
+            assert!(with(&[address]).is_err(), "{address}");
+        }
+        assert!(with(&["a:1", "b:2", "c:3", "d:4", "e:5"]).is_err());
     }
 
     #[test]
