@@ -409,7 +409,7 @@ in place (unused) so a rollback to v1 binaries still works.
 | `0x13` | Key | `u16 hid_usage` (USB HID Keyboard page 0x07), `u8 down` (1/0). A down for an already-held key is an autorepeat |
 | `0x14` | ReleaseAll | (none) — host releases every held key/button. Viewers send a `Ping` at least once a second. After 2 seconds without a byte a Windows or Linux host lets go of held keys, except Shift, Ctrl, Alt and Super and except mouse buttons; after 15 seconds every host ends the session, which releases the rest |
 | `0x15` | ViewSize | `u16 view_w`, `u16 view_h` — physical pixels of the monitor/area the viewer will present on (the window's current monitor in fullscreen). Sent whenever it changes (window moved to another monitor, display mode change). The host re-captures so the encoded width ≤ `view_w` and follows with `VideoConfig` + keyframe. Optionally followed by `u16 screen_w`, `u16 screen_h`, `u16 scale`, see §3.3 |
-| `0x16` | SetDisplayPreference | `u8 mode` — display-mode preference for this session, see §3.3 |
+| `0x16` | SetDisplayPreference | `u8 mode` — display-mode preference for this session, with a body for mode 5, see §3.3 |
 | `0x17` | Scroll | `u8 flags`, `f32 dx`, `f32 dy` — wheel/touchpad scroll with its source, see §3.6 (only after `InputCaps` bit0) |
 | `0x18` | MouseDelta | `i16 dx`, `i16 dy` — relative pointer motion, see §3.6 (only after `InputCaps` bit1) |
 | `0x19` | KeyExtra | `u8 kind`, then a kind-specific body: lock-key state, a consumer (media) key or typed text, see §3.6 (only after `InputCaps` bit2/bit3/bit4) |
@@ -446,7 +446,7 @@ extensions (§3.6), `13` display selection (§3.5), `14–15` viewer keyboard ge
 field, §3.6), `16` clipboard privacy (§5), `17` security keys (§7), `18` USB redirection (§8, specified, not
 implemented), `19` UDP video transport (§9), `20` pasting the host's copied files (§6.7), `21` host screen state
 (§3.7), `22` pasting the viewer's copied files on the host (§6.8), `23` secure screens (§10, specified, not implemented),
-`24` clipboard switch (§5), `25` power, wake and privacy screen (§12), `26` game controllers (§11), `27` microphone (§14), `28` touch and pen (§3.10), `29` every display at once (§13). Hosts ignore bits
+`24` clipboard switch (§5), `25` power, wake and privacy screen (§12), `26` game controllers (§11), `27` microphone (§14), `28` touch and pen (§3.10), `29` every display at once (§13), `30` window matching (§3.3). Hosts ignore bits
 they don't know;
 codec selection looks at bits 0–7 only.
 `mode`: `0` fast (4:2:0 only), `1` sharp (4:4:4 every frame), `2` **hybrid** (4:2:0 while the screen
@@ -483,6 +483,7 @@ dimensions separately.
 | `0x02` | ServerHello | `u16 version` (= 2), `str host_name`, then a `VideoConfig` body (below) |
 | `0x04` | SharpLayerConfig | `VideoConfig` body for the refinement layer (hybrid mode only; sent right after `ServerHello`/`VideoConfig`). Same width/height as the base layer, HEVC 4:4:4 |
 | `0x05` | DisplayInfo | `u8 preference`, `u16 mode_w`, `u16 mode_h`, `u8 hidpi` — see §3.3 |
+| `0x4B` | DisplayMatchResult | `u32 token`, `u8 result` — see §3.3 (only to clients with caps bits 13 and 30) |
 | `0x06` | DisplayList | the Mac's displays and which one is streamed — see §3.5 (only to clients with caps bit 13) |
 | `0x07` | DisplayChanged | `u32 display_id`, `u8 reason`, `u32 requested_id` — see §3.5 (only to clients with caps bit 13) |
 | `0x03` | VideoConfig | `u16 width`, `u16 height` (encoded pixels), `u8 codec` (1 HEVC, 2 H.264), `u8 chroma` (0 4:2:0, 1 4:4:4), `u8 color` (0 BT.709 limited), `f32 scale` (host backing scale, e.g. 2.0) |
@@ -683,7 +684,7 @@ the host). The viewer can choose the preference **for the current session**:
 
 | dir | type | name | payload |
 |----|----|----|----|
-| C→H | `0x16` | SetDisplayPreference | `u8 mode` |
+| C→H | `0x16` | SetDisplayPreference | `u8 mode`, followed by the window request below for mode 5 |
 | H→C | `0x05` | DisplayInfo | `u8 preference`, `u16 mode_w`, `u16 mode_h`, `u8 hidpi` |
 
 `mode` / `preference`: `0` automatic, `1` crisp (non-HiDPI, pixels 1:1 with the viewer), `2` smooth
@@ -699,6 +700,34 @@ the host). The viewer can choose the preference **for the current session**:
   messages that follow it) and again whenever the preference or mode changes.
 - Older peers ignore these: viewers ignore unknown host message types; a host that doesn't know
   `0x16` logs and drops it. A viewer that never got `DisplayInfo` should treat the feature as unavailable.
+
+**Match a window (Mac, optional).** A viewer sets ClientHello bits 13 and 30. A Mac that
+accepts display control can then mark each eligible display in DisplayList with bit 5 and
+identify its own virtual display with bit 4. Without both capabilities and the offer, the
+viewer fits the picture locally. Other hosts and viewers continue using modes 0–4.
+
+Only for the main stream, SetDisplayPreference mode `5` carries these additional fields in order.
+
+| Field | Meaning |
+|---|---|
+| `u32 token` | Viewer request number, different for each request in this session |
+| `u32 display_id` | Nonzero ID of the display being streamed |
+| `u8 kind` | 0 restore, 1 physical, 2 Glide virtual |
+| `u16 width`, `u16 height` | Usable window in logical points, 640–1920 by 480–1728, or both zero for restore |
+
+The viewer asks for the settled window, independently of zoom, keyboard and video size.
+The Mac checks control permission, session ownership, current display ID and kind, host
+settings and manual overrides. It prefers a desktop mode of the requested shape (up to 3% difference for safe insets)
+or a Retina mode on the existing virtual display. It never creates a display or changes
+the arrangement for this request. ViewSize still limits capture and cannot resize a match.
+DisplayInfo continues to report the underlying policy and actual mode.
+
+DisplayMatchResult echoes the token. Result `0` means restored or released, `1` matched
+after read-back, `2` no suitable mode, `3` refused or failed, `4` superseded on the Mac.
+The latter can follow a success for the same token. Only the latest request counts.
+A newer request may supersede a pending one. Restore on failure, release, display change
+or disconnect, except that a manual mode change wins. A viewer never substitutes an
+extended desktop for a physical one without a separate choice.
 
 **PC and Linux hosts (v1.17)** use the same messages (docs/design/FITTED_SCREEN.md):
 
@@ -819,7 +848,7 @@ Display entry (35 bytes + name):
 | size | field |
 |----|----|
 | 4 | `u32 id` — the macOS `CGDirectDisplayID`. **Volatile**: valid for this connection only |
-| 1 | `u8 flags` — bit0 main display, bit1 built-in panel, bit2 HiDPI (current mode has Retina backing), bit3 default (what `SelectDisplay(0)` streams); other bits zero |
+| 1 | `u8 flags` — bit0 main display, bit1 built-in panel, bit2 HiDPI (current mode has Retina backing), bit3 default (what `SelectDisplay(0)` streams), bit4 Glide virtual display and bit5 window matching offered (§3.3, only with caps 13 and 30), other bits zero |
 | 4 + 4 | `i32 x`, `i32 y` — top-left corner in global points (the main display's top-left is 0,0; y grows downwards) |
 | 2 + 2 | `u16 width`, `u16 height` — current mode, points ("looks like") |
 | 2 + 2 | `u16 pixel_width`, `u16 pixel_height` — current mode, backing pixels |

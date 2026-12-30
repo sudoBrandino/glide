@@ -183,10 +183,12 @@ public struct PinnedHostEntry: Codable, Equatable, Sendable {
     /// The port it answered on, for an address without one (`PortRace`). nil (paired before 1.0): the one in
     /// the pin's key.
     public var port: UInt16?
+    /// The iPad's explicit choice follows the pairing across addresses and is forgotten with it.
+    public var ipadDisplay: IPadDisplayChoice?
 
     public init(key: String, name: String, paired: String) { self.key = key; self.name = CloudText.deviceName(name); self.paired = paired }
 
-    enum CodingKeys: String, CodingKey { case key, name, paired, networkNames, foundAt, away, port }
+    enum CodingKeys: String, CodingKey { case key, name, paired, networkNames, foundAt, away, port, ipadDisplay }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -198,6 +200,7 @@ public struct PinnedHostEntry: Codable, Equatable, Sendable {
         networkNames = try c.decodeIfPresent([String].self, forKey: .networkNames)
         foundAt = try c.decodeIfPresent(String.self, forKey: .foundAt)
         port = try c.decodeIfPresent(UInt16.self, forKey: .port)
+        ipadDisplay = try c.decodeIfPresent(IPadDisplayChoice.self, forKey: .ipadDisplay)
     }
 
     public var keyData: Data? {
@@ -321,6 +324,10 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         p.port = port
         pinnedHosts[t.pinKey] = p
         settle()
+    }
+
+    public mutating func setIPadDisplay(_ choice: IPadDisplayChoice?, for key: Data) {
+        for address in places(of: key) { pinnedHosts[address]?.ipadDisplay = choice }
     }
 
     /// Keeps what a host says about its network cards, for all its addresses; none = forgets them. Only with its pin.
