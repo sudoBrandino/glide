@@ -441,18 +441,19 @@ is created on first run and rewritten when settings change. Most of it is in the
 
   The HUD, the bar, the notes and the status in the middle of the window are drawn like Glide's other windows (`src/ui/session.rs`), into a texture only when they change, and blended 1:1 over the video, so they stay crisp.
   The window title now shows only `<host> — Glide`; the stats moved to the HUD.
-- **Audio** (protocol §3.2): the Mac's sound plays on this PC's default output device. On by default; `--no-audio`
+- **Audio** (protocol §3.2): the other computer's sound plays on this PC's default output device. On by default; `--no-audio`
   turns it off (the viewer then doesn't advertise it, so the host doesn't even capture audio).
   - **Ctrl+Alt+Shift+A**, the tray menu or the window menu's *Mute audio* mutes/unmutes. The host stops sending while
     muted. Mute is saved in the config (`audio_muted`), so it persists across reconnects and restarts. Config `"audio": false` is the same as `--no-audio`.
     (The audio branch's Ctrl+F11 was dropped to keep all viewer hotkeys on Ctrl+Alt+Shift; Cmd+F11 now reaches the Mac.)
-  - Uncompressed 48 kHz stereo PCM (1.5 Mbit/s), WASAPI shared mode, event-driven, on an MMCSS "Pro Audio" thread.
-    A jitter buffer primes to 30 ms and holds it against clock drift by resampling only when it leaves a ±8 ms
-    band (±0.2 % just outside it, up to ±1.5 % at 40 ms or more off); underruns raise the target 10 ms (max
-    120 ms, decays back); more than target + 60 ms is dropped, so latency stays bounded.
-  - Switching the Windows default output device moves playback within ~1 s; a device error reopens it.
+  - Glide starts with uncompressed 48 kHz stereo PCM (1.5 Mbit/s) and can switch to Opus on slower connections.
+    Playback uses event-driven WASAPI shared mode on an MMCSS "Pro Audio" thread. The jitter buffer adapts to
+    network delays and the output device's requests (see [protocol §3.2](../docs/PROTOCOL.md#32-audio-v12-opus-v125)).
+  - Both playback and sharing this PC's sound follow the Windows default output. If you unplug the last
+    output, Glide retries until one is available. When sharing your microphone, Glide follows the Windows
+    default input for calls. Changing speakers alone doesn't switch microphones.
   - The stats HUD (Ctrl+Alt+Shift+H) shows `audio N ms` (estimated host capture → speaker, from the ping clock sync), underruns, or "muted".
-  - Tuning (environment): `GLIDE_AUDIO_TARGET_MS` (jitter target, default 30), `GLIDE_AUDIO_FILL_MS` (audio kept
+  - Tuning (environment): `GLIDE_AUDIO_TARGET_MS` (minimum jitter target, automatic by default), `GLIDE_AUDIO_FILL_MS` (audio kept
     queued in the device, default 16), `GLIDE_AUDIO_LOWLAT=1` (IAudioClient3 minimum engine period, if the device
     supports one below 10 ms; the CORSAIR headset doesn't).
 - Modifier remap (on by default; turn it off with `--no-ctrl-as-cmd`): Ctrl → Command, Win → Control, Alt → Option. Only for a Mac: a host that says it is a PC or a Linux computer gets the keys as they are.
