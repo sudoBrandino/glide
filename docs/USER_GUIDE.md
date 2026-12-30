@@ -407,9 +407,10 @@ falls back to TCP if UDP is blocked:
 | **Viewer** | On :7420 (`listen_port`) for a computer with reverse connect on ("Let the other computer connect to this PC"; off for computers you add) | The Mac, once it knows its address: a saved computer in Glide, or `Glide.exe --viewer MAC[:PORT]` | Turn reverse connect off in Edit, `--no-listen`, or `"accept_incoming": false` |
 
 The viewer with no Mac address (`Glide.exe --viewer --listen [PORT]`)
-only listens. While disconnected, a viewer dials again every 2 s, and a Mac that dials a PC after 2 s at first and then up to
-10 s apart. A listening viewer accepts again after
-every disconnect, and there is one session at a time.
+only listens. With reverse connect off, the viewer retries a lost connection after 1 s. Repeated network
+failures double the delay up to 30 s. Choose Reconnect to skip the wait. A Mac that dials a PC tries after
+2 s at first and then up to 10 s apart. A listening viewer accepts again after every disconnect, and there
+is one session at a time.
 
 **Example: a one-way firewall.** Say the Mac (192.168.1.50) is on a restricted network segment.
 The firewall lets the Mac reach the PC (192.168.1.60) but blocks the other direction. The setup is:

@@ -2545,7 +2545,7 @@ fn update_titles() {
         }
     }
     // Keep a toast line up while the connection doesn't answer, or transfers run (this runs every 500 ms).
-    if let Some(line) = sh.unsteady(now_us()).or_else(files::progress_line) {
+    if let Some(line) = sh.unsteady().or_else(files::progress_line) {
         toast(line);
     }
 

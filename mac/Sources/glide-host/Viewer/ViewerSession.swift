@@ -67,9 +67,33 @@ final class StreamGate: @unchecked Sendable {
     /// How long the host hasn't answered. Kept on the network queue, where the Pongs arrive: neither a
     /// busy main thread (menu tracking, a modal sheet) nor a pause of that queue looks like silence.
     private var clock = SilenceClock()
+    private var pinger: DispatchSourceTimer?
     private var quiet = 0.0, over = false
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
-    func pongReceived() { lock.withLock { clock.heard(now) } }
+    func pongReceived() {
+        lock.withLock {
+            clock.heard(now)
+            (quiet, over) = (0, false)
+        }
+    }
+
+    /// A busy main thread mustn't make the host let go of keys or drop the session. The timer
+    /// belongs to this connection alone, even if the window is already connecting again.
+    func startPinging(_ channel: SecureChannel, udp: UdpViewer?) {
+        lock.withLock {
+            guard streaming, pinger == nil else { return }
+            let t = DispatchSource.makeTimerSource(queue: channel.queue)
+            t.schedule(deadline: .now(), repeating: SilenceClock.every)
+            t.setEventHandler { [weak self, weak channel, weak udp] in
+                guard let self, let channel, self.isStreaming else { return }
+                self.tick(received: [channel.secondsSinceLastReceive, udp?.secondsSinceLastReceive].compactMap { $0 }.min())
+                channel.send(ClientMessage.ping(clientTimeUs: hostTimeMicros()).encoded)
+            }
+            pinger = t
+            t.activate()
+        }
+    }
+
     /// Every `SilenceClock.every` seconds, on the network queue.
     func tick(received: TimeInterval?) {
         lock.withLock {
@@ -84,6 +108,8 @@ final class StreamGate: @unchecked Sendable {
 
     func close() {
         lock.lock()
+        pinger?.cancel()
+        pinger = nil
         helloSent = false
         streaming = false
         blocked = false
@@ -230,8 +256,8 @@ final class ViewerSession: NSObject, KeySink {
     private var deadlineWork: DispatchWorkItem?
     private var closing = false
     private var streamStart = 0.0
-    private var pingTimer: Timer?
-    private var pingTicks = 0
+    private var streamTimer: Timer?
+    private var streamTicks = 0
     /// What the toast says while the host doesn't answer.
     private var silenceWords: String?
     private var hostName = ""
@@ -1763,6 +1789,7 @@ final class ViewerSession: NSObject, KeySink {
                 ch.close()
                 return
             }
+            gate.startPinging(ch, udp: udp)
             log.start(atUs: hostTimeMicros())
             feed.decoder.reset(cfg)
             ch.maxRecordBytes = RecordCipher.maxRecord
@@ -1881,7 +1908,7 @@ final class ViewerSession: NSObject, KeySink {
                 secure.start(over: (secureWindow ?? main).video, pc: name, hasKeyboard: isKey)
             }
             if muted { send(.audioEnable(false)) }
-            startPing()
+            startStreamTimer()
             updateTitle()
             if !isKey { releaseAll() }
             if !hintShown {
@@ -2513,16 +2540,12 @@ final class ViewerSession: NSObject, KeySink {
         }
     }
 
-    private func startPing() {
-        pingTimer?.invalidate()
-        pingTicks = 0
+    private func startStreamTimer() {
+        streamTimer?.invalidate()
+        streamTicks = 0
         let t = Timer(timeInterval: SilenceClock.every, repeats: true) { [weak self] _ in
             guard let self, self.phase == .streaming else { return }
             let gate = self.main.feed?.gate, silence = gate?.silence ?? 0
-            // On a slow line the answers wait behind the video: what arrives is a sign of life, too.
-            self.net.async { [udp = self.main.feed?.udp, ch = self.channel] in
-                gate?.tick(received: [ch?.secondsSinceLastReceive, udp?.secondsSinceLastReceive].compactMap { $0 }.min())
-            }
             if gate?.isGone == true {
                 self.failed(self.generation, "Connection to \(self.shownName) timed out", retryAfter: nil)
                 return
@@ -2534,15 +2557,13 @@ final class ViewerSession: NSObject, KeySink {
             if self.panes.waiting { self.askForStreams() }
             // The displays share one connection: none may hold it up while its decoder is slow.
             self.main.feed?.decoder.mayWait = self.feeds.isEmpty
-            self.pingTicks += 1
-            guard self.pingTicks % 2 == 0 else { return }  // once a second
+            self.streamTicks += 1
+            guard self.streamTicks % 2 == 0 else { return }  // once a second
             self.sampleStats()
             if let said = self.hostGlide.due(host: self.shownName) { self.toast.show(said, seconds: 6) }
-            self.channel?.send(ClientMessage.ping(clientTimeUs: hostTimeMicros()).encoded)
         }
         RunLoop.main.add(t, forMode: .common)
-        pingTimer = t
-        channel?.send(ClientMessage.ping(clientTimeUs: hostTimeMicros()).encoded)
+        streamTimer = t
     }
 
     /// Keeps the line up while the host doesn't answer. nil: it does, or the connection is over.
@@ -2643,8 +2664,8 @@ final class ViewerSession: NSObject, KeySink {
         deadlineWork = nil
         portFinder?.cancel()
         portFinder = nil
-        pingTimer?.invalidate()
-        pingTimer = nil
+        streamTimer?.invalidate()
+        streamTimer = nil
         show(silence: nil)
         stopCountdown()
         dismissPairingAlert()

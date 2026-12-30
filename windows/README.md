@@ -342,7 +342,8 @@ transfers, use `"file_transfer": false` in the viewer or `"files": {"enabled": f
 
 - **The viewer survives disconnects.** The window opens right away and shows a centered status line, for example
   "Waiting for host on port 7420…".
-  - In `--listen` mode it goes back to listening after every disconnect. In connect mode it retries every 2 s.
+  - In `--listen` mode it goes back to listening after every disconnect. When only dialing, it retries a lost
+    connection after 1 s and doubles the delay up to 30 s on repeated network failures. Reconnect skips the wait.
   - **Both mode** (a positional host or a saved address with `accept_incoming` on): one loop,
     one connection at a time. Each round it first takes a Mac connection that arrived while it was
     busy (it waits in the kernel backlog), else dials the Mac with a 1.5 s connect timeout, else waits

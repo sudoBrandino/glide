@@ -1034,7 +1034,7 @@ impl View {
             return;
         }
         self.kept_note = Instant::now();
-        if let Some(line) = self.shared.unsteady(now_us()).or_else(|| files?.progress(self.host_type())) {
+        if let Some(line) = self.shared.unsteady().or_else(|| files?.progress(self.host_type())) {
             self.note(&line);
         }
     }
@@ -1648,7 +1648,10 @@ impl View {
             Action::Reconnect if self.idle() => self.pause(false),
             Action::Reconnect => {
                 let current = self.shared.sender.lock().unwrap().clone();
-                let Some(s) = current else { return self.note("Not connected — retrying") };
+                let Some(s) = current else {
+                    self.shared.wake_session();
+                    return self.note("Not connected — retrying");
+                };
                 self.shared.reconnect.store(true, Ordering::Relaxed);
                 self.shared.close_connection(s, LocalClose::Reconnect, None);
             }

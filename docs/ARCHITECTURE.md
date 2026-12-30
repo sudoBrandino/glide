@@ -307,9 +307,11 @@ nothing of Windows in it) runs these threads:
 - **Session thread:** dials the Mac and listens (both mode, `both_round`), only dials
   (`--no-listen`) or only listens (no Mac address), runs one connection at a time and survives
   disconnects. While disconnected it shows a status line over the dimmed last frame, releases held
-  keys, and retries every 2 s or re-listens. Each connection has its own receive
-  thread and a 2 Hz ping thread from `net.rs`. The ping thread tracks RTT and the host clock
-  offset: the lowest-RTT samples of a sliding 30 s window, with drift tracking (LATENCY.md).
+  keys, and re-listens or redials. Dial-only viewers back off from 1 to 30 s on network failures.
+  The session thread also checks for unanswered pings, even if the receive thread still sees video.
+  Each connection has its own receive thread and a 2 Hz ping thread from `net.rs`. The receiver
+  tracks RTT and the host clock offset using the lowest-RTT samples of a sliding 30 s window,
+  with drift tracking (LATENCY.md).
 
 ### Decode
 

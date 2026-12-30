@@ -21,6 +21,7 @@ use crate::util::now_us;
 use crate::viewer::host_screen::{HostScreen, InputGate};
 use crate::viewer::panes::{Pane, Panes};
 use crate::viewer::power::{self, Ended, HostPower, Phase, Waker};
+use crate::viewer::recovery::{PongWatch, ReconnectBackoff, UNANSWERED};
 use crate::audio::limit::Allowance;
 use crate::viewer::microphone::Microphone;
 use std::collections::HashMap;
@@ -168,7 +169,7 @@ pub(crate) struct Session {
 pub enum Target {
     /// Reverse connect: listen on 0.0.0.0:port and accept the host's connection.
     Listen(u16),
-    /// Dial `host[:port]`, retrying every 2 s.
+    /// Dial `host[:port]`, retrying with backoff.
     Connect(String),
     /// Dial `addr` and listen on 0.0.0.0:`port`, one connection at a time (`both_round`).
     Both { addr: String, port: u16 },
@@ -360,6 +361,8 @@ pub(crate) struct Shared {
     /// Current connection's writer; None while disconnected.
     pub(crate) sender: Mutex<Option<Sender>>,
     pub(crate) clock: Mutex<Option<Arc<Mutex<ClockSync>>>>,
+    /// Silence measured by the session thread, including the wait for the very first Pong.
+    unanswered_us: AtomicU64,
     /// Status text shown in the window while not connected.
     pub(crate) status: Mutex<Option<String>>,
     pub(crate) quit: AtomicBool,
@@ -534,6 +537,7 @@ impl Shared {
             pin_fallback: connector.pin_fallback.clone(),
             sender: Mutex::new(None),
             clock: Mutex::new(None),
+            unanswered_us: AtomicU64::new(0),
             status: Mutex::new(Some(initial_status)),
             quit: AtomicBool::new(false),
             screen: Mutex::default(),
@@ -580,16 +584,18 @@ impl Shared {
         }
     }
 
-    /// How long the host has left pings unanswered, once that is long enough to tell the user.
-    fn silent(&self, now: u64) -> Option<Duration> {
-        let last = self.clock.lock().unwrap().as_ref()?.lock().unwrap().last_pong_us?;
-        Some(Duration::from_micros(now.saturating_sub(last))).filter(|d| *d >= crate::net::UNSTEADY_AFTER)
+    fn check_pongs(&self, watch: &mut PongWatch, now: u64, pong: Option<u64>) -> Option<Duration> {
+        let quiet = watch.tick(now, pong);
+        self.unanswered_us.store(quiet.as_micros() as u64, Ordering::Relaxed);
+        (quiet >= crate::net::UNSTEADY_AFTER).then_some(quiet)
     }
 
-    /// The line to keep over the picture while the connection doesn't answer: the picture stands
-    /// still then, and it takes `STREAM_READ_TIMEOUT` until the viewer gives up and reconnects.
-    pub(crate) fn unsteady(&self, now: u64) -> Option<String> {
-        let silent = self.silent(now)?;
+    /// The line to keep over the picture while the connection doesn't answer.
+    pub(crate) fn unsteady(&self) -> Option<String> {
+        let silent = Duration::from_micros(self.unanswered_us.load(Ordering::Relaxed));
+        if silent < crate::net::UNSTEADY_AFTER {
+            return None;
+        }
         Some(format!("Connection unsteady: no answer from {} for {} s", protocol::HostType::the(*self.host_type.lock().unwrap()), silent.as_secs()))
     }
 
@@ -1019,9 +1025,15 @@ fn put_status(shared: &Shared, tx: &RenderQueue<RenderCmd>, text: Option<String>
 /// else called `wake_session` (pause/resume, managed-session progress): callers re-check their
 /// state either way. Blocks on `session_wake` instead of polling.
 fn sleep_or_quit(shared: &Shared, d: Duration) -> bool {
+    let gen = *shared.session_wake.0.lock().unwrap();
+    wait_since(shared, d, gen)
+}
+
+/// For a redial, remember the generation from before the attempt: a Disconnect or a new
+/// request during DNS, authentication or teardown must also interrupt the ensuing delay.
+fn wait_since(shared: &Shared, d: Duration, gen: u64) -> bool {
     let end = Instant::now() + d;
     let mut g = shared.session_wake.0.lock().unwrap();
-    let gen = *g;
     loop {
         // Checked under the lock: a notifier stores first, then bumps the generation under the
         // lock, so a change made after this check still ends the wait below.
@@ -1085,6 +1097,8 @@ pub(crate) fn session_thread(mut s: Session) {
     let mut ever_connected = false;
     // Listen mode: per-IP backoff after failed handshakes.
     let mut backoff = peers::Backoff::default();
+    let mut redial = ReconnectBackoff::default();
+    let mut retry = None;
     // The last connection admission control dropped, and when: stays in the status line for a
     // while (both mode rewrites the status every round).
     let last_refused: std::cell::RefCell<Option<(String, Instant)>> = std::cell::RefCell::new(None);
@@ -1105,6 +1119,8 @@ pub(crate) fn session_thread(mut s: Session) {
     // The host restarts because the person wanted that, and is waited for until then.
     let mut back_by: Option<Instant> = None;
     loop {
+        let wake = *shared.session_wake.0.lock().unwrap();
+        let delay = retry.take();
         if shared.quit.load(Ordering::Relaxed) {
             return;
         }
@@ -1138,6 +1154,7 @@ pub(crate) fn session_thread(mut s: Session) {
         }
         if shared.paused.load(Ordering::Relaxed) {
             // Tray "Disconnect": stop listening too, so the host can't reconnect until "Connect".
+            redial = ReconnectBackoff::default();
             listener = None;
             note = None;
             if !std::mem::replace(&mut left, true) {
@@ -1200,6 +1217,16 @@ pub(crate) fn session_thread(mut s: Session) {
             _ => text,
         };
         set_status(s, Some(text));
+        // Show the failure and dim the last frame before waiting, even on a long backoff.
+        if let Some((d, before)) = delay {
+            if wait_since(shared, d, before) {
+                return;
+            }
+            if *shared.session_wake.0.lock().unwrap() != before {
+                redial = ReconnectBackoff::default();
+            }
+            continue;
+        }
 
         // Trust state for this attempt: the pinned host key (if paired) and our identity.
         let may_pair = s.platform.pairing_allowed();
@@ -1296,9 +1323,7 @@ pub(crate) fn session_thread(mut s: Session) {
                 crate::viewer_log!("connection attempt failed: {e}");
                 shared.repair.store(true, Ordering::Relaxed);
                 note = Some(e.user_message(&host));
-                if sleep_or_quit(shared, Duration::from_secs(2)) {
-                    return;
-                }
+                retry = Some((Duration::from_secs(2), wake));
                 continue;
             }
             Attempt::InboundFailed(e) if matches!(connector.target, Target::Both { .. }) && matches!(e, ConnectError::HostIsV1 | ConnectError::ClosedBeforeHandshake | ConnectError::Io(_)) => {
@@ -1342,10 +1367,16 @@ pub(crate) fn session_thread(mut s: Session) {
                 if !(rate_limited && note.is_some()) {
                     note = Some(msg);
                 }
-                let retry = if matches!(e, ConnectError::Refused { .. }) { Duration::from_secs(5) } else { Duration::from_secs(2) };
-                if sleep_or_quit(shared, retry) {
-                    return;
-                }
+                // Keep both mode listening regularly, and check promptly for a wake or restart.
+                let back_off = matches!(connector.target, Target::Connect(_))
+                    && back_by.is_none()
+                    && waker.as_ref().is_none_or(|w| w.phase() == Phase::GaveUp);
+                let d = match e {
+                    ConnectError::Refused { .. } | ConnectError::Rejected(protocol::AUTH_BUSY) => Duration::from_secs(5),
+                    ConnectError::Resolve(_) | ConnectError::Io(_) | ConnectError::Away { .. } | ConnectError::ClosedBeforeHandshake if back_off => redial.next(),
+                    _ => Duration::from_secs(2),
+                };
+                retry = Some((d, wake));
                 continue;
             }
             Attempt::NoAnswer(e) => {
@@ -1417,7 +1448,10 @@ pub(crate) fn session_thread(mut s: Session) {
         if let Some(peer) = Place::of(s).usual_peer(&conn, &shared.pin_target).filter(|_| !inbound && conn.away().is_none()) {
             s.platform.store().lock().unwrap().remember_host(&shared.pin_target, &conn.host_key, Some(peer.port()), None);
         }
+        let start = now_us();
+        let clock = conn.clock.clone();
         let reason = run_connection(s, conn, sk);
+        redial.disconnected(start, clock.lock().unwrap().last_pong_us);
         if let Some(p) = place {
             p.keep(s);
         }
@@ -1425,6 +1459,7 @@ pub(crate) fn session_thread(mut s: Session) {
             None => return, // quitting
             Some(_) => {
                 if shared.reconnect.swap(false, Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed) {
+                    redial = ReconnectBackoff::default();
                     note = None; // on purpose: reconnect right away (or pause)
                     continue;
                 }
@@ -1439,9 +1474,8 @@ pub(crate) fn session_thread(mut s: Session) {
                 }
                 note = Some(if shared.host_app.lock().unwrap().restarting() { "Glide is being updated there" } else { "Connection lost" }.into());
                 if let Target::Connect(_) = connector.target {
-                    if sleep_or_quit(shared, Duration::from_secs(2)) {
-                        return;
-                    }
+                    let d = if back_by.is_some() { Duration::from_secs(2) } else { redial.next() };
+                    retry = Some((d, wake));
                 }
             }
         }
@@ -2283,6 +2317,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
             }
         });
     }
+    let mut watch = PongWatch::start(now_us());
     let _pinger = conn.spawn_pinger(crate::net::PING_INTERVAL);
     if let Some(a) = &sound {
         a.on_connected(conn.clock.clone());
@@ -2333,7 +2368,12 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     let mut judged = 0;
     // Some(how the connection ended), or None on quit.
     let end = loop {
-        match (shared.silent(now_us()), silent) {
+        let pong = conn.clock.lock().unwrap().last_pong_us;
+        match (shared.check_pongs(&mut watch, now_us(), pong), silent) {
+            (Some(d), _) if d > UNANSWERED && !conn.sender.is_closed() => {
+                conn.stop();
+                break Some(Closed::Lost(format!("no answer from the host for {} s", UNANSWERED.as_secs())));
+            }
             (now @ Some(_), before) => {
                 if before.is_none() {
                     crate::viewer_log!("connection unsteady: no answer for {} s", crate::net::UNSTEADY_AFTER.as_secs());
@@ -2404,6 +2444,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     };
     *shared.sender.lock().unwrap() = None;
     *shared.clock.lock().unwrap() = None;
+    shared.unanswered_us.store(0, Ordering::Relaxed);
     shared.panes(|p| p.lost());
     let quit = end.is_none();
     let local = shared.local_close.lock().unwrap().take().or(quit.then_some(LocalClose::Window));
@@ -2690,19 +2731,31 @@ mod tests {
     #[test]
     fn an_unanswered_connection_is_unsteady() {
         let r = Rig::new(true, false);
-        assert_eq!(r.shared.unsteady(60_000_000), None, "no connection");
-        let clock = Arc::new(Mutex::new(ClockSync::default()));
-        *r.shared.clock.lock().unwrap() = Some(clock.clone());
-        assert_eq!(r.shared.unsteady(60_000_000), None, "nothing answered yet");
-        clock.lock().unwrap().on_pong(1_000_000, 5, 1_020_000);
-        assert_eq!(r.shared.unsteady(4_000_000), None);
-        assert_eq!(r.shared.unsteady(4_020_000).unwrap(), "Connection unsteady: no answer from the Mac for 3 s");
+        assert_eq!(r.shared.unsteady(), None, "no connection");
+        let mut watch = PongWatch::start(1_020_000);
+        for i in 1..=3 {
+            r.shared.check_pongs(&mut watch, 1_020_000 + i * 1_000_000, None);
+            assert_eq!(r.shared.unsteady().is_some(), i == 3);
+        }
+        assert_eq!(r.shared.unsteady().unwrap(), "Connection unsteady: no answer from the Mac for 3 s");
         *r.shared.host_type.lock().unwrap() = Some(protocol::HostType::Windows);
-        assert_eq!(r.shared.unsteady(9_000_000).unwrap(), "Connection unsteady: no answer from the other PC for 7 s");
-        clock.lock().unwrap().on_pong(8_900_000, 5, 9_000_000);
-        assert_eq!(r.shared.unsteady(9_000_000), None);
-        *r.shared.clock.lock().unwrap() = None;
-        assert_eq!(r.shared.unsteady(60_000_000), None);
+        for i in 5..=9 {
+            r.shared.check_pongs(&mut watch, i * 1_000_000, Some(1_020_000));
+        }
+        assert_eq!(r.shared.unsteady().unwrap(), "Connection unsteady: no answer from the other PC for 7 s");
+        r.shared.check_pongs(&mut watch, 9_000_000, Some(9_000_000));
+        assert_eq!(r.shared.unsteady(), None);
+    }
+
+    #[test]
+    fn a_wake_during_a_failed_dial_also_skips_the_retry_delay() {
+        let r = Rig::new(true, false);
+        let wake = *r.shared.session_wake.0.lock().unwrap();
+        r.shared.paused.store(true, Ordering::Relaxed);
+        r.shared.wake_session();
+        let at = Instant::now();
+        assert!(!wait_since(&r.shared, Duration::from_secs(2), wake));
+        assert!(at.elapsed() < Duration::from_secs(1));
     }
 
     /// The router gave the saved address to another computer: the names lead to the right one, and the

@@ -3039,9 +3039,10 @@ retry the session stays on TCP. Paths that failed in the viewer's last session o
 (§9.8): the first offer then waits as well. After a path that carried the video for 2 minutes the count
 starts again.
 
-A viewer counts everything of the host's that arrives, TCP bytes and authentic datagrams, as a sign of life:
-on a slow line a `Pong` can wait behind the video. The iPhone, iPad and Mac viewers end the session after 6 s
-in which nothing arrives, or 20 s without a `Pong`; the Windows and Linux viewers after 15 s without a byte on TCP.
+On a slow line a `Pong` can wait behind the video. The iPhone, iPad and Mac viewers end the session after 6 s
+without TCP bytes or authentic datagrams. Windows and Linux viewers do so after 15 s without a byte on TCP.
+Even if data keeps arriving, all viewers end the streaming session after 20 s without a `Pong`, counting from
+the start of pinging if the host never answered. A pause of the viewer itself doesn't count toward that limit.
 
 When the TCP session ends, the path ends with it. Both sides forget the keys and `conn_id`.
 

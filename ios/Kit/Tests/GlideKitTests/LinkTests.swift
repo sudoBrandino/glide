@@ -263,6 +263,20 @@ final class SessionTests: XCTestCase {
         XCTAssertTrue(until(10) { c.state.phase == .streaming && c.frames > before }, host.log)
     }
 
+    func testAHostThatStopsAnsweringWithoutClosing() throws {
+        let (host, c) = try session(["--log-pings"])
+        defer { host.freeze(false) }
+        host.clearLog()
+        XCTAssertTrue(until(3.5) { host.log.components(separatedBy: "ping queueing").count >= 6 }, host.log)
+        host.freeze(true)
+        XCTAssertTrue(until(5) { c.state.silence != nil })
+        XCTAssertTrue(until(6) { c.state.phase == .idle && c.state.trouble == .silent }, "\(c.state)")
+        let before = c.frames
+        host.freeze(false)
+        XCTAssertTrue(until(12) { c.state.phase == .streaming && c.frames > before }, host.log)
+        XCTAssertNil(c.state.silence)
+    }
+
     func testNetworkComesBack() throws {
         let (host, c) = try session()
         c.link.networkChanged(online: false)

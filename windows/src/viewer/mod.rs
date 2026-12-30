@@ -11,5 +11,6 @@ pub mod pads;
 pub mod panes;
 pub mod pointer;
 pub mod power;
+mod recovery;
 pub mod session;
 pub mod typing;

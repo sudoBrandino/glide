@@ -1747,9 +1747,10 @@ public final class SessionLink: @unchecked Sendable {
         if words != state.silence { state.silence = words; publish() }
         let none = visible && !gotPicture && now - streamStart > 3 && state.screenWords == nil ? setup.words.noPicture(state.name, type: state.host) : nil
         if none != state.noPicture { state.noPicture = none; publish() }
+        // Leave room for a late timer tick before the host releases held keys (§3).
+        write(.ping(clientTimeUs: hostTimeMicros()))
         defer { pingCount += 1 }
         guard pingCount % 2 == 0 else { return }
-        write(.ping(clientTimeUs: hostTimeMicros()))
         size.tick(now)
         tellSize()
         streams.tick()
