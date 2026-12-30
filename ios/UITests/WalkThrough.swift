@@ -195,13 +195,24 @@ final class WalkThrough: XCTestCase {
         // The one that waits to be paired shows up by itself.
         // Only the mock host: a real computer in the same network isn't touched.
         let nearby = app.buttons.matching(identifier: "nearby").matching(NSPredicate(format: "label CONTAINS %@", "Studio Mac")).firstMatch, type = app.buttons["Type its address"]
-        step("first start") {
+        step("pairing help") {
             guard type.waitForExistence(timeout: 30) else { throw Missing(what: "Type its address") }
             shot("first-start")
+            // The first search inserts Search again above the help links. If the layout
+            // changes between XCTest finding Windows and tapping it, the tap misses.
+            if app.staticTexts["Looking nearby…"].exists {
+                guard app.buttons["Search again"].waitForExistence(timeout: 15) else {
+                    throw Missing(what: "the end of the initial search")
+                }
+            }
             try tap(app.buttons["Windows"], "how to pair on Windows")
-            pause(1)
+            let close = app.buttons["close"]
+            guard close.waitForExistence(timeout: 10) else { throw Missing(what: "Close in Windows help") }
             shot("how-to-pair")
-            try tap(app.buttons["close"], "Close")
+            close.tap()
+        }
+        // Still exercise discovery and pairing if the help check reported a failure.
+        step("first start") {
             mockHost("ANNOUNCE")
             XCTAssert(nearby.waitForExistence(timeout: 30), "the computer that announces itself")
             XCTAssert(app.buttons["Windows"].exists, "setup help stays available when another computer appears")
