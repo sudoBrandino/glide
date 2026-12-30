@@ -148,6 +148,19 @@ public final class SecureScreens {
     /// The hint in `SecureCaps`: the set-up window is open.
     public private(set) var windowOpen = false
     private var otherVersion = false
+
+    /// For the setup guide only. Silence can mean that the Windows services haven't started yet.
+    /// Even when the PC reports an open window, only the inner connection can prove it.
+    public enum SetupStatus: Equatable, Sendable {
+        case waiting, windowClosed, windowOpen, versions
+    }
+
+    public var setupStatus: SetupStatus {
+        if otherVersion { return .versions }
+        guard isOffered else { return .waiting }
+        return windowOpen ? .windowOpen : .windowClosed
+    }
+
     private var link: SecureLink?
     private var conn: UInt32 = 0
     /// The inner connection that there is now.
