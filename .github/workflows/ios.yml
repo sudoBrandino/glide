@@ -118,7 +118,7 @@ jobs:
           # A Mac host with power commands and the privacy screen for testPower.
           "$OUT/venv/bin/python" tools/mock_host.py --bind 127.0.0.1 --port 7524 --name "Studio Mac" --host-type mac \
             --hevc ios/UITests/desktop.h265 --hevc444 "" --h264 "" --fps 30 --pair 4800 --pair-confirm yes --displays 1 \
-            --power 31 --privacy 55 --privacy-ends-after 8 --lock-on-key \
+            --power 31 --privacy 55 --privacy-ends-when "$OUT/gestures-open" --lock-on-key \
             --key-file "$OUT/key-7524" --paired-file "$OUT/paired-7524.json" > "$OUT/host-7524.log" 2>&1 &
           sleep 3; tail -n 3 "$OUT"/host-*.log
       - name: iPhone
@@ -132,6 +132,7 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
           TEST_RUNNER_HOST: 127.0.0.1:7524
+          TEST_RUNNER_PRIVACY_GATE: ${{ github.workspace }}/out/gestures-open
           TEST_RUNNER_SHOTS: ${{ github.workspace }}/out/shots
         run: |
           xcrun simctl uninstall "$IPHONE" dev.getglide.ios || true
@@ -161,14 +162,22 @@ jobs:
         run: |
           for f in "$OUT"/host-*.log; do echo "== $f"; grep -vE "MouseMove|Ping" "$f" | tail -n 60; done
           # The taps and keys of the walk really arrived.
-          for f in "$OUT"/host-7[45]20.log; do for m in "MouseButton L down" "MouseButton R down" "Key usage=0x29 down" "Text 'g'"; do grep -qF "$m" "$f" || { echo "missing in $f: $m"; bad=1; }; done; done
+          # Both walks send Escape, text, the pinned Switch apps (Tab) and Lock screen (Q).
+          for f in "$OUT"/host-7[45]20.log; do
+            for m in "MouseButton L down" "MouseButton R down" "Key usage=0x29 down" "Text 'g'" "Key usage=0x2B down" "Key usage=0x14 down"; do
+              grep -qF "$m" "$f" || { echo "missing in $f: $m"; bad=1; }
+            done
+          done
           # Opus was announced, sent and played, and no microphone was announced.
-          grep -qF "sound as Opus negotiated" "$OUT/host-7520.log" && grep -qF "sound: playing at 48000 Hz" "$OUT/app-iphone.log" || { echo "no sound from Opus"; bad=1; }
+          if ! grep -qF "sound as Opus negotiated" "$OUT/host-7520.log" || ! grep -qF "sound: playing at 48000 Hz" "$OUT/app-iphone.log"; then
+            echo "no sound from Opus"; bad=1
+          fi
           if grep -F "has a microphone" "$OUT"/host-*.log; then bad=1; fi
           # ⌘N, ⌘W and ⌘, of the iPad's keyboard: each arrived once, and not in this app.
           for k in 0x11 0x1A 0x36; do n=$(grep -cF "Key usage=$k down" "$OUT/host-7420.log" || true); echo "key $k: $n"; [ "$n" = 1 ] || bad=1; done
           # Power commands (Lock=0, Shut Down=4) and privacy screen toggle arrived in testPower.
-          for m in "PrivacySwitch" "PowerCommand 0" "PowerCommand 4"; do grep -qF "$m" "$OUT/host-7524.log" || { echo "missing in host-7524.log: $m"; bad=1; }; done
+          for m in "PrivacySwitch 1" "PrivacySwitch 0" "Key usage=0x21 down" "PowerCommand 0" "PowerCommand 4"; do grep -qF "$m" "$OUT/host-7524.log" || { echo "missing in host-7524.log: $m"; bad=1; }; done
+          [ -f "$OUT/gestures-open.sent-4" ] || { echo "no privacy reply behind the sheet"; bad=1; }
           [ -z "${bad:-}" ]
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
