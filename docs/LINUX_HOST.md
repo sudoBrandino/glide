@@ -59,7 +59,7 @@ The FFmpeg of [RPM Fusion](https://rpmfusion.org) works too, and encodes with le
 
 Letting others in is off after installing: nothing listens.
 
-Open **Glide** from the launcher and choose **This computer**:
+Open **Glide** from the launcher and choose **Set up this computer** or **This computer**.
 
 1. Turn on **Allow this computer to be controlled**. This also starts it each time you log in.
 2. If the page says that other computers may not get through yet, choose **Allow Glide…**. Glide shows what it
@@ -242,7 +242,8 @@ The [user guide](USER_GUIDE.md#wake-lock-restart-and-hide-the-screen) explains h
 Allow it on the other computer first: in Glide's settings on a Mac or a Windows PC, or
 [as above](#let-other-computers-in) on Linux. Then open **Glide** from the launcher here (from Glide 1.0 on)
 and choose **Add computer**. A computer in the same network that waits to be paired shows up there ([needs Avahi](#in-a-terminal)); for any other,
-enter its address. If both are on the same Tailscale network, it is already in the list. Enter or a double-click
+enter its address. Choose **Add and connect** to start now or **Add only** to save it for later.
+If both are on the same Tailscale network, it is already in the list. Enter or a double-click
 connects; each computer gets a window of its own. If two entries are the same computer, their menu (right-click)
 offers to combine them. **Settings** is on the same window and in the menu of each connection, and changes hold
 at once where they can.
@@ -259,13 +260,16 @@ PC or a Linux PC answers there; add `:PORT` only if Glide uses another port ther
 In the same network you don't need the address: start pairing on the other computer, run `glide connect` alone,
 and choose from the list. This uses Avahi, too ([above](#in-a-terminal)).
 
-**The first time,** let the other computer accept a new one: **Settings → This Computer → Pair New Viewer…** on a Mac,
-**This computer → Pair a computer** on a Windows or Linux PC (or `glide host pair` on Linux). Then click **Pair** here. This
-computer shows six digits. A Mac shows them, too: compare. A Windows or Linux PC asks for them: type them there. Confirm
-only if they match.
+**The first time**, start pairing on the other computer with **Settings → This Computer → Pair New Viewer…** on a Mac
+or **This computer → Pair a computer** on Windows or Linux (or `glide host pair` on Linux). If you saved the computer
+without connecting, choose **Pair** in the list here. Compare the six digits with those on the Mac, or type them on
+the Windows or Linux host. Confirm only if the codes match or the host accepts the code.
 
 The window belongs to the other computer: while it has the keyboard, Super+1 or Super+W go there too. Move
 the mouse to the middle of the window's upper edge for the bar with the menu, full screen and close.
+Under **Picture**, [Video bitrate per display](USER_GUIDE.md#choosing-between-responsiveness-and-detail)
+works with software or hardware decoding. **Automatic** lets the host choose. **Stream resolution**
+is available with hardware decoding.
 
 | Keys | What they do |
 |---|---|
@@ -284,8 +288,8 @@ sync** in the menu turns that off, and `--no-clipboard` for one connection. What
 
 **Where pasting doesn't work,** click into the field on the other computer and choose **Type the clipboard** in the menu. Glide
 types the text you copied here, up to 5000 characters. Any key or click stops it. If the text has line breaks or tabs, Glide asks
-first: Return can send a message or run a command. The other computer needs Glide 1.0 or later, and GNOME and KDE don't take
-typed text yet.
+first because Return can send a message or run a command. The other computer must support typed text.
+On Linux, including GNOME and KDE, the host needs a keyboard layout that can type those characters.
 
 **Your microphone:** while you control another Linux computer, **Use your microphone on the other computer** in the menu lets
 programs on it use the microphone here, for calls or dictation. It is off in every new session. A

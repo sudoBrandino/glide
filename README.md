@@ -89,14 +89,18 @@ You need Glide on both computers. It takes a few minutes.
    - **Windows:** get it from the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW), which also
      keeps it up to date, or download the `.zip`, extract it to a folder you'll keep and run `Glide.exe`.
    - **Linux** (preview): packages for Omarchy, Arch, Ubuntu, Debian and Fedora, [with a page of their own](docs/LINUX_HOST.md).
-2. **On the computer you want to use,** turn on **Allow this computer to be controlled** (in Settings, under
-   This Computer). A Mac then needs two permissions from you, and Glide shows you where to give them. If Windows asks
-   about the firewall, allow Glide on private networks; if the page offers **Repair** or **Allow Glide…**, click it.
-3. **Start pairing there:** **Pair New Viewer…** on a Mac, **Pair a computer** on Windows and Linux.
-4. **On the computer you sit at,** click **Add computer**. In the same network, the other one shows up there and one click
-   fills in the form. Otherwise type its name or address, or pick it from your Tailscale devices. Add it, then click **Pair**
-   (on a Mac, **Connect**). You see six digits. A Windows or Linux PC asks for them: type them there. A Mac shows them,
-   too: compare. Then confirm on both, or cancel if they differ or are refused.
+2. **On the computer you want to control**, choose **Set up this computer** (**Set Up This Mac…** on a Mac).
+   You can also open **Settings → This computer**. Turn on **Allow this computer to be controlled**.
+   On a Mac, click **Allow…** beside each missing permission, one at a time. If Windows asks about the firewall, allow Glide on private networks.
+   If the page offers **Repair** or **Allow Glide…**, click it.
+3. **On that same computer**, choose **Pair a computer** (**Pair New Viewer…** on a Mac).
+   You have two minutes to connect. You can reopen pairing if you need more time.
+4. **On the computer you’re sitting at**, choose **Add computer**. Select the nearby computer or type its address
+   from **This computer**, then choose **Add and connect**. If it’s already listed, including on Tailscale,
+   choose **Pair** (**Connect** on a Mac).
+5. **Check the six digits** shown where you’re sitting. If you’re controlling a Windows or Linux PC, type them
+   on that PC. If you’re controlling a Mac, compare them with the digits on the Mac. Confirm on both computers
+   only if the codes match or the PC accepts the code.
 
 > [!IMPORTANT]
 > **Windows warns you about the `.zip`,** because it isn't signed yet: SmartScreen shows an unknown publisher. Click

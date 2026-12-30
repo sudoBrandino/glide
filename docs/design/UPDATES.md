@@ -95,7 +95,10 @@ say so.**
 - The computer list shows one question, once: *Let Glide look for new versions?* It says that Glide then asks
   GitHub once a day, and that GitHub sees your IP address, as with any download. **Yes** or **No thanks**.
   Until it is answered, nothing is sent. It doesn't block anything, and Settings can change it.
-- **Look now** in Settings works whatever the answer was.
+- On copies that Glide updates itself, **Look now** in Settings works whatever the answer was.
+  On Mac, **Check for Updates…** in either menu and **Check Again** beside an available release
+  do the same. On Mac and Windows, retrying a failed check only asks for the list, even when an older
+  check found a release. Retrying a failed installation can start another installation.
 - The request is a plain download of a public file. It carries no version, system, name, number or cookie, and
   its `User-Agent` is just `Glide`.
 - Updating the other computer makes *that* computer ask GitHub. Pressing the button there is the consent.
@@ -108,7 +111,7 @@ say so.**
 | Found | Glide says | Updates itself |
 |---|---|---|
 | Mac: `/Library/LaunchAgents` entry, app not writable, or managed settings | your organization updates it | no |
-| Mac: a Homebrew cask folder for `glide-host` | `brew upgrade --cask glide-host` | no |
+| Mac: a Homebrew cask folder for `glide-host` | Copy `brew upgrade --cask glide-host`, with `&& glide-setup` when hosting is on | no |
 | Mac: outside Applications, or a test build (another signature or none) | install it from getglide.dev | no |
 | Mac: anything else | | **yes** |
 | Windows: Store package | the Microsoft Store updates it | no |
@@ -125,7 +128,7 @@ administrator from a folder the user can write to (#129) exactly as it is.
 
 Everything up to step 4 happens while the old version keeps running.
 
-1. Get the list, check the signature, compare versions.
+1. Get the list, check the signature and compare versions. Windows offers a release only if the list includes a Windows download.
 2. Download into a new private folder on the same disk as the app. Stop as soon as it is larger than the list
    says. Compare size and SHA-256.
 3. Unpack. Windows: only the files Glide has, by name. Mac: first look through the names in the archive: all below

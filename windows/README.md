@@ -95,7 +95,9 @@ Glide.exe --viewer --firewall-status                                 (what Windo
 
 `Glide.exe` is a Windows GUI program: started from Explorer, the Start menu, a shortcut or at sign-in, no
 console window appears, and messages go to `%LOCALAPPDATA%\Glide\app.log` (the app), `viewer.log` (sessions
-and `--viewer`) and `host.log` (the host agent), each moved to `.log.1` past 2 MB. Started from a terminal,
+and `--viewer`), `host.log` (the host agent) and `update.log` (the update helper), each moved to `.log.1`
+past 2 MB. [Troubleshooting](../docs/USER_GUIDE.md#troubleshooting) explains how to match a process in
+`app.log` to a session or host failure. Started from a terminal,
 it attaches to it: the printing options (`--help`, `--version`, `--identity`, `--list-connections`,
 `--probe`, …) and the log print there, and output redirected to a file or pipe stays redirected. The terminal
 doesn't wait for a GUI program, so its prompt comes back first; `start /wait Glide.exe …` (cmd) or
@@ -128,8 +130,10 @@ from another computer).
   the **Glide** rule for TCP 7421, and **Glide (reverse connect)** for TCP 7420 while a saved computer uses reverse
   connect, and removes 0.7's rules for the programs in this folder).
 - **The host agent.** While the switch is on, the app runs `Glide.exe --host-agent` (no window)
-  and restarts it if it stops, waiting 1 s, then twice as long each time up to 60 s (an agent
-  that ran for a minute starts that over). The agent reports its status and sends pairing and managed-session
+  and restarts it after a crash or if its first full status takes more than 60 s. Only a child
+  started by this app has that deadline. The first retry waits 1 s, doubling each time up to 60 s.
+  A minute of running after initialization resets the delay. Policy, elevation and unreadable settings
+  or keys stop retries. The agent reports its status and sends pairing and managed-session
   prompts to the app, which shows them. Turning the switch off stops it. The agent exits by itself
   if the `AllowControl` policy turns control off.
 - **Pairing prompts.** A Mac that wants to control this PC: the agent asks the app over the pipe,
@@ -149,7 +153,8 @@ when I sign in** is on, runs the host agent if the switch is on, and exits if ne
 Updating from 0.7, the first start of `Glide.exe` turns the switch on if Glide Host started at
 sign-in (its Startup shortcut "Glide Host.lnk", a Run value "Glide Host", or the MSI's
 `HOSTAUTOSTART`) or had paired Macs, and **Open Glide when I sign in** on if the viewer started at
-sign-in (Run value "Glide Viewer", or the MSI's `AUTOSTART`). It then removes those 0.7 entries, and the Start menu's
+sign-in (Run value "Glide Viewer", or the MSI's `AUTOSTART`). It keeps the old sign-in entries until
+it saves the choices and updates the new entry. It removes the Start menu's
 "Glide Viewer", "Glide Host" and "Glide Host - Pair New Mac" shortcuts, when they point into this
 folder, and adds one Start menu entry, **Glide** (not for an MSI installation, which has its
 own). Settings, keys, ports and pairings stay as they are.
@@ -161,7 +166,7 @@ Glide remembers the Macs it connects to; each session window shows one of them.
 - **The Glide window** (in a session: Glide menu → *Computers…*): the saved Macs, grouped, with
   their pairing state and when each was last used. Connect, add, edit, duplicate, remove and unpair
   from there.
-- **Reverse connect** is a per-computer option, **Let the Mac send its screen to this PC** in
+- **Reverse connect** is a per-computer option, **Let the other computer connect to this PC** in
   Add/Edit (`accept_incoming`): the Mac can connect to this PC on `listen_port` (7420). While a
   paired computer has it on and Glide runs (window or tray icon), the app listens there; when the
   Mac dials in, it admits the address (`allowed_peers`, back-off) and picks the computer (the only
@@ -221,7 +226,7 @@ back.
 |---|---|
 | This computer (only in the app) | See *The Glide app* above |
 | General | Open Glide when I sign in (`open_at_signin`; see *Start at sign-in*), Keep the connection bar in sight (`bar_pinned`), Show connection details (`hud`) |
-| Picture and sound | Picture quality: Automatic, Hybrid, Fast or Sharp (`mode`; Automatic = `null`), with a line about each and a note when this PC can't decode HEVC 4:4:4; Picture size (`stream_resolution`: absent, `"2560"` or `"1920"`); Play the other computer's sound here (`audio`), Start muted (`audio_muted`) |
+| Picture and sound | Video bitrate (`bitrate_preset`, automatic by default), Picture quality (Automatic, Hybrid, Fast or Sharp in `mode`), Picture size (`stream_resolution`, absent, `"2560"` or `"1920"`), Play the other computer's sound here (`audio`), Start muted (`audio_muted`) |
 | Keyboard and mouse | Ctrl works as Command on a Mac (`ctrl_as_cmd`), Natural scrolling (`natural_scrolling`) |
 | Clipboard and files | Share the clipboard (`clipboard`), Also share what is marked as private (`clipboard_sync_secrets`), Share files (`file_transfer`), Accept files from the other computer (`file_receive`), the folder for received files (`download_dir`), Let a Mac use devices plugged into this PC (`usb_redirection`) |
 | Advanced | Let the other computer connect to this PC (`accept_incoming` of the current connection), Port (`listen_port`), Allowed addresses (`allowed_peers`, one IP or CIDR per line), the largest transfer in GB and the most files in one (`file_max_total_bytes`, `file_max_files`), paired Macs (`pinned_hosts`) with Unpair, this PC's key, Remembered displays (`last_display`), Reset (keeps saved connections, pairings, allowed addresses and start at sign-in), the settings file (opens in Notepad) |
@@ -232,7 +237,7 @@ back.
 - **If saving fails**, nothing of the change stays, in the file or in memory
   (`Store::update_or_undo`), and the window says so.
 - **Applied at once** to the session the window belongs to: connection details, connection bar,
-  picture quality (sent to the Mac like the menu does), Ctrl→Command, natural scrolling, mute,
+  picture quality and video bitrate, Ctrl→Command, natural scrolling, mute,
   clipboard sharing (it reconnects if the host is too old to switch it), private items, allowed
   addresses (checked on the next connection), forgotten displays. Changed in the app, a setting
   reaches windows that are open already when they connect again; the window says so.
@@ -255,12 +260,13 @@ is created on first run and rewritten when settings change. Most of it is in the
 {
   "version": 1,
   "listen_port": 7420,      // where the Mac can connect to this PC (glide-host --connect)
-  "host": null,             // "mac.local:7420" = dial the Mac (and keep listening, see below)
-  "accept_incoming": true,  // with "host": also listen on listen_port; false = dial only
+  "host": null,             // "mac.local:7420" = dial the Mac
+  "accept_incoming": false, // with "host": true also listens on listen_port
   "connections": [],        // saved connections (see Saved connections); the active one sets "host"
   "active_connection": null, // id of the saved connection in use ("c1"), or null
   "open_at_signin": false,  // "Open Glide when I sign in" (absent = decided on the first start of Glide.exe)
   "mode": null,             // "fast" | "hybrid" | "sharp"; null = auto (hybrid if 4:4:4 decodes)
+  "bitrate_preset": "automatic", // also "low_latency" (6 Mbps), "balanced" (20), "high_detail" (60) per display
   "ctrl_as_cmd": true,       // Ctrl → Command, Win → Control (menu → Input)
   "natural_scrolling": false, // reverse the wheel/touchpad direction sent to the Mac (menu → Input)
   "hud": false,             // stats overlay, toggled with Ctrl+Alt+Shift+H
@@ -290,10 +296,19 @@ is created on first run and rewritten when settings change. Most of it is in the
 
 (The real file is plain JSON, without comments.)
 
+The viewer backs up the original as `config.json.bad.*` before repairing invalid settings.
+A malformed saved computer or pairing doesn't remove the others. Invalid entries in
+`allowed_peers` match no address. Correct them in Settings before saving changes.
+
+In the viewer and host configuration files, the limits are 16 TiB and 1,000,000 files.
+Glide preserves an explicit zero in the file, though the Settings fields require positive values.
+An oversized limit falls back to 8 GiB or 10,000 files without resetting the other limit.
+To turn off transfers, use `"file_transfer": false` in the viewer or `"files": {"enabled": false}` in the host.
+
 - **Precedence:** command-line flags win over the config file.
   - A positional `host` (both mode; `--no-listen` = dial only; `--listen PORT` sets the port it
-    listens on), then `--listen [PORT]` alone (listen only), then the config's `host` (both mode
-    unless `"accept_incoming": false`), then listening on `listen_port`. `--connection NAME`
+    listens on), then `--listen [PORT]` alone (listen only), then the config's `host` (dial only
+    unless `"accept_incoming": true`), then listening on `listen_port`. `--connection NAME`
     first makes that saved connection the config's `host`.
   - `--mode` wins over `"mode"`, which wins over auto.
   - `--no-ctrl-as-cmd` / `--ctrl-as-cmd` win over `"ctrl_as_cmd"`.
@@ -333,8 +348,9 @@ is created on first run and rewritten when settings change. Most of it is in the
 
 - **The viewer survives disconnects.** The window opens right away and shows a centered status line, for example
   "Waiting for host on port 7420…".
-  - In `--listen` mode it goes back to listening after every disconnect. In connect mode it retries every 2 s.
-  - **Both mode** (the Mac's address is known and `accept_incoming` is on, the default): one loop,
+  - In `--listen` mode it goes back to listening after every disconnect. When only dialing, it retries a lost
+    connection after 1 s and doubles the delay up to 30 s on repeated network failures. Reconnect skips the wait.
+  - **Both mode** (a positional host or a saved address with `accept_incoming` on, unless overridden by `--no-listen`): one loop,
     one connection at a time. Each round it first takes a Mac connection that arrived while it was
     busy (it waits in the kernel backlog), else dials the Mac with a 1.5 s connect timeout, else waits
     up to 2 s for the Mac to dial in. Whichever direction the network allows connects; the status
@@ -416,7 +432,7 @@ is created on first run and rewritten when settings change. Most of it is in the
   - **Opening the menu:** click the bar and the Glide menu opens below it. Ctrl+Alt+Shift+Space opens the same menu at the pointer. Glide draws it itself (`src/ui/menu.rs`), in Windows' dark or light mode. A submenu opens in place, with its name at the top to go back. Arrow keys, Home, End, Enter, Esc and the underlined letters work as in any menu; a click elsewhere closes it, and nothing done in it reaches the other computer.
   - **Menu items** (`src/menu_model.rs`):
     - Display ▸ which Mac display to show: Automatic (Mac's main display), one item per display, Next / Previous display. Also in the title-bar (system) menu. With several displays the bar names the one shown, e.g. `mac · DELL U2723QE (2/3)`.
-    - Picture ▸ stream mode (Fast / Hybrid / Sharp), stream resolution (Match window / Up to 2560 wide / Up to 1920 wide), Refresh picture, Stats overlay, Latency test.
+    - Picture ▸ stream mode (Fast / Hybrid / Sharp), [video bitrate](../docs/USER_GUIDE.md#choosing-between-responsiveness-and-detail), stream resolution (Match window / Up to 2560 wide / Up to 1920 wide), Refresh picture, Stats overlay, Latency test.
     - Mac display mode ▸ (not when the host says it isn't a Mac, PROTOCOL.md §3.8) Automatic (keep Mac's resolution) / Crisp / Retina / Smooth (each switches the Mac's resolution for the session) / Don't change Mac's resolution, plus a "Now: 1920×1080 Retina" line. This uses `SetDisplayPreference` / `DisplayInfo` (PROTOCOL.md §3.3), applies for the current session, and is disabled for hosts that don't send `DisplayInfo`.
     - Send to Mac ▸ (the same) Spotlight (Cmd+Space), Mission Control (Ctrl+Up), App switcher (Cmd+Tab), Force Quit (Cmd+Opt+Esc), Lock screen (Ctrl+Cmd+Q), Screenshot (Cmd+Shift+5).
     - Files ▸ Send files / Send folder to the Mac… (enabled while the host accepts files), Receive files copied on the Mac, Cancel file transfer, Open received files folder.
@@ -425,7 +441,7 @@ is created on first run and rewritten when settings change. Most of it is in the
       (`ctrl_as_cmd`, `natural_scrolling`).
     - Directly in the menu: Use this PC's security keys on *host*, Clipboard sync, Mute audio, Fullscreen, Pin connection bar, Reconnect, Disconnect/Connect, Computers…, Settings….
   - **Clipboard sync** can be switched at runtime and is saved as `"clipboard"`. Off means the clipboard listener is removed and nothing is sent or applied; the host is told (`ClipboardSwitch`, PROTOCOL.md §5) and sends nothing either. A host without caps bit 24 only learns of it from the next ClientHello, so turning it on in a session with such a host that started with it off reconnects once.
-  - **System menu:** the main items are also in the window's system menu (title-bar right-click, or Alt+Space while the keyboard is released): Glide menu…, Stream mode ▸, Stream resolution ▸, Mute audio, Stats overlay, Fullscreen, Refresh picture, Reconnect, Settings….
+  - **System menu:** the main items are also in the window's system menu (title-bar right-click, or Alt+Space while the keyboard is released): Glide menu…, Stream mode ▸, Video bitrate ▸, Stream resolution ▸, Mute audio, Stats overlay, Fullscreen, Refresh picture, Reconnect, Settings….
 - **Stats HUD** (off by default): a small translucent panel in the top-left corner. It shows:
   - host name;
   - fps, decode ms and RTT;
@@ -436,18 +452,19 @@ is created on first run and rewritten when settings change. Most of it is in the
 
   The HUD, the bar, the notes and the status in the middle of the window are drawn like Glide's other windows (`src/ui/session.rs`), into a texture only when they change, and blended 1:1 over the video, so they stay crisp.
   The window title now shows only `<host> — Glide`; the stats moved to the HUD.
-- **Audio** (protocol §3.2): the Mac's sound plays on this PC's default output device. On by default; `--no-audio`
+- **Audio** (protocol §3.2): the other computer's sound plays on this PC's default output device. On by default; `--no-audio`
   turns it off (the viewer then doesn't advertise it, so the host doesn't even capture audio).
   - **Ctrl+Alt+Shift+A**, the tray menu or the window menu's *Mute audio* mutes/unmutes. The host stops sending while
     muted. Mute is saved in the config (`audio_muted`), so it persists across reconnects and restarts. Config `"audio": false` is the same as `--no-audio`.
     (The audio branch's Ctrl+F11 was dropped to keep all viewer hotkeys on Ctrl+Alt+Shift; Cmd+F11 now reaches the Mac.)
-  - Uncompressed 48 kHz stereo PCM (1.5 Mbit/s), WASAPI shared mode, event-driven, on an MMCSS "Pro Audio" thread.
-    A jitter buffer primes to 30 ms and holds it against clock drift by resampling only when it leaves a ±8 ms
-    band (±0.2 % just outside it, up to ±1.5 % at 40 ms or more off); underruns raise the target 10 ms (max
-    120 ms, decays back); more than target + 60 ms is dropped, so latency stays bounded.
-  - Switching the Windows default output device moves playback within ~1 s; a device error reopens it.
+  - Glide starts with uncompressed 48 kHz stereo PCM (1.5 Mbit/s) and can switch to Opus on slower connections.
+    Playback uses event-driven WASAPI shared mode on an MMCSS "Pro Audio" thread. The jitter buffer adapts to
+    network delays and the output device's requests (see [protocol §3.2](../docs/PROTOCOL.md#32-audio-v12-opus-v125)).
+  - Both playback and sharing this PC's sound follow the Windows default output. If you unplug the last
+    output, Glide retries until one is available. When sharing your microphone, Glide follows the Windows
+    default input for calls. Changing speakers alone doesn't switch microphones.
   - The stats HUD (Ctrl+Alt+Shift+H) shows `audio N ms` (estimated host capture → speaker, from the ping clock sync), underruns, or "muted".
-  - Tuning (environment): `GLIDE_AUDIO_TARGET_MS` (jitter target, default 30), `GLIDE_AUDIO_FILL_MS` (audio kept
+  - Tuning (environment): `GLIDE_AUDIO_TARGET_MS` (minimum jitter target, automatic by default), `GLIDE_AUDIO_FILL_MS` (audio kept
     queued in the device, default 16), `GLIDE_AUDIO_LOWLAT=1` (IAudioClient3 minimum engine period, if the device
     supports one below 10 ms; the CORSAIR headset doesn't).
 - Modifier remap (on by default; turn it off with `--no-ctrl-as-cmd`): Ctrl → Command, Win → Control, Alt → Option. Only for a Mac: a host that says it is a PC or a Linux computer gets the keys as they are.
@@ -643,8 +660,8 @@ The host agent (`Glide.exe --host-agent`; 0.7's `glide-host.exe`) is the reverse
 (`../docs/WINDOWS_HOST.md`): the PC is the **host** (Noise responder) and a Mac running Glide Viewer
 controls it. Same wire protocol (`../docs/PROTOCOL.md`), hybrid and sharp mode on NVIDIA cards, otherwise fast mode:
 hardware H.264, or HEVC when the viewer decodes it, 4:2:0, keyboard, mouse, wheel, cursor shape and position,
-Ping/Pong. Not yet: audio, clipboard, file transfer, display picker, input extensions
-(none of them is advertised), dial-out (the host only listens).
+Ping/Pong and a display picker. A viewer that supports multiple streams can also open each display
+in its own window.
 
 ```
 Glide.exe --host-agent [--port N] [--bind ADDR | --tailscale-only] [--no-tailscale] [--pair] [--name NAME]
@@ -698,16 +715,30 @@ pairing window clears that.
 unreadable file is an error, never replaced: delete it to make the PC a new, unpaired host). `GLIDE_CONFIG_DIR`
 uses another folder.
 
-**Pipeline.** DXGI Desktop Duplication of the primary monitor (re-created after `DXGI_ERROR_ACCESS_LOST`) → our
+**Displays.** Automatic follows the primary monitor. Picking a monitor keeps the stream on it when
+the desktop is rearranged, including when it moves left of or above the primary. Mirrored monitors
+share one entry. If the selected monitor goes away, Glide shows the primary and switches back when
+the selected monitor returns. If a switch fails, Glide retries and returns to the previous display
+when it is still available.
+
+**Pipeline.** DXGI Desktop Duplication of each streamed monitor on its own adapter (re-created after `DXGI_ERROR_ACCESS_LOST`) → our
 own BGRA copy (with Windows HDR on: an FP16 scRGB copy, tone-mapped to BGRA sRGB by a pixel shader, see below) → D3D11 video processor scales to the encoded size (width ≤ min(monitor, viewer `view_w`, 3840),
 aspect kept, even) and converts to NV12 BT.709 limited → Media Foundation encoder MFT (hardware first, on the
 capture GPU; the Microsoft software MFT as fallback), low-latency, no B-frames, CBR, keyframes on demand, Annex-B
-with parameter sets in-band. Frames go out only when the screen changes (or on a keyframe request / new
-configuration), at most the viewer's `max_fps` (10–144; 0 = 60), one at a time. `SetMode` changes the bitrate
-(1–200 Mbps, 0 = automatic) and the frame rate (10–144) on the fly; the mode itself stays fast. `VideoConfig.scale` is the monitor's DPI scale.
-Input uses SendInput (scancodes; absolute mouse over the captured monitor; X buttons; wheel in 1/120 notches).
-The cursor is polled at ~120 Hz and sent as shape (cached per cursor handle) + position. The process is
-per-monitor-DPI aware.
+with parameter sets in-band. The host paces changes and requested keyframes at the viewer's `max_fps`
+(10–144, default 60). It waits on the hardware encoder for up to one frame period, capped at 16 ms,
+then resumes capture and collects late output. In Fast mode, when motion stops for 120 ms, the hardware
+encoder can refine the last picture up to ten times while the sender has room. An isolated screen change
+doesn't trigger this. These frames keep the original capture time and carry the refresh flag.
+Hybrid mode uses its 4:4:4 sharp picture instead.
+`SetMode` changes the bitrate (1–200 Mbps, 0 = automatic) and frame rate on the fly.
+`VideoConfig.scale` is the monitor's DPI scale.
+Input uses SendInput (scancodes, absolute mouse over the captured monitor, X buttons, wheel in 1/120 notches).
+Capture and input use physical desktop pixels, including negative coordinates for monitors to the left or
+above the primary. The host checks the captured monitor's position, rotation and DPI every half second,
+even if the desktop image stays the same. A change restarts capture and updates the pointer mapping.
+The cursor comes from Desktop Duplication or, for rotated or multiple displays, from polling Windows.
+Cursor shapes scale with the encoded picture. The monitor's DPI doesn't scale the pointer coordinates.
 
 **HDR desktops.** With "Use HDR" on for the captured monitor (`IDXGIOutput6::GetDesc1` reports the HDR10
 color space; checked whenever the duplicator is created and every 5 s), the desktop is duplicated as

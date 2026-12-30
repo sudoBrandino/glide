@@ -71,13 +71,13 @@ is made anew (`docker compose up -d --force-recreate caddy`).
 
 | Line | What it does |
 |---|---|
-| `url` | Where the apps reach the server. Goes into the links |
+| `url` | The public HTTPS address used in links, for example `https://meet.example.org:8443`. Use an ASCII DNS name, IPv4 address or bracketed IPv6 address. Leave off any path. For local tests, HTTP works on `127.0.0.0/8` and `[::1]` |
 | `listen` | Addresses and ports, for example `["[::]:443"]` (IPv4 and IPv6) |
 | `certificate`, `private_key` | PEM files. Leave out behind a proxy |
 | `trusted_proxies` | Addresses of your web proxies. Keep it to exactly those: they may connect without HTTPS, and what they say about who is calling is believed |
 | `keys` | Access keys. One link each, printed by `glide-meet link`. Remove one and restart to lock its users out |
-| `stun_listen` | UDP address that tells computers what they look like from outside |
-| `stun` | Other servers for that, up to 4, for example `["stun.example.net:3478"]` |
+| `stun_listen` | UDP addresses where this server answers STUN, for example `["[::]:3478"]`. By default the apps use the host from `url` and the first UDP port |
+| `stun` | Overrides the servers advertised to apps. Give up to four addresses with ports, for example `["stun.example.net:3478", "[2001:db8::1]:3478"]`. Use `[]` to advertise none |
 | `relay` | `false`: only introduce computers, never carry their bytes. About one session in five then doesn't connect |
 
 Under `[limits]`, with what applies if you leave a line out:

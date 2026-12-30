@@ -13,7 +13,7 @@ Mac host, and the Mac viewer is a Noise **initiator** like the Windows viewer.
 
 ## Set up both directions
 
-1. On Windows, open **Glide** (Start menu) and click **This computer**, or
+1. On Windows, open **Glide** (Start menu) and click **Set up this computer** or **This computer**, or
    choose **This computer…** from the Glide icon in the notification area. Turn on **Allow
    this computer to be controlled**. Glide starts its host agent, shows where it listens
    (with this PC's Tailscale name first, if it has one), and starts Glide at sign-in for as
@@ -22,8 +22,9 @@ Mac host, and the Mac viewer is a Noise **initiator** like the Windows viewer.
    and port before approving the Windows administrator prompt. **Check again** refreshes
    the result. Glide and its host agent keep running as your usual user.
 3. Click **Pair a computer** on the PC (This computer, or the tray menu). The other computer has 2 minutes to connect.
-4. Open Glide on the other computer. If the PC isn't in its list yet, add it by its address. Then click **Connect** (on
-   Windows and Linux: **Pair**). It shows six digits. Type them on the PC, and confirm on the other computer. If the
+4. On the other computer, choose **Add computer**, select the PC or type its address, then choose **Add and connect**.
+   For a PC already in your list, choose **Connect** on Mac or **Pair** on Windows and Linux.
+   It shows six digits. Type them on the PC, and confirm on the other computer. If the
    PC refuses them, cancel. Paired computers are listed under This computer, with **Unpair**.
 
 If they don't reach each other, **More → Test Connection** in the Mac's list tries the PC's TCP port without starting a session.
@@ -48,6 +49,19 @@ managed installations, ask the administrator about firewall and sign-in changes:
 These settings are separate from controlling other computers from this PC. Each direction
 has its own pairing.
 
+## Starting at sign-in and recovering from a failure
+
+Glide runs the host in your Windows session. After a reboot, sign in to Windows before
+connecting. **Open Glide when I sign in** controls whether the window opens. You can leave
+it off and still host in the background. **Quit Glide** stops hosting until you open Glide
+again or sign in again.
+
+Glide retries if the agent crashes. If an agent it started hasn't reported its status
+after a minute, Glide also tries to restart it. Check **Settings → This computer** for the reason and the next retry.
+If Windows policy blocks hosting, Glide is running as administrator, or the host settings
+or key can't be read, fix that problem first. Reopen Glide as your usual user to try again.
+For details, see `app.log` and `host.log` in `%LOCALAPPDATA%\Glide`.
+
 ## Status
 
 Newer than using a Mac from a PC. Built and tested in CI. With 0.9.7, picture, sound, switching monitors, full screen, clipboard and
@@ -62,7 +76,7 @@ lock screen.
 | Keyboard (USB HID usages), mouse, wheel | yes (SendInput) | yes |
 | Cursor shape and position | yes | yes |
 | Ping / Pong | yes | yes |
-| `SetMode` frame-rate limit, `RequestKeyframe` (refresh the picture) | yes | yes |
+| `SetMode` bitrate and frame-rate limits, `RequestKeyframe` (refresh the picture) | yes | yes |
 | Video over UDP on direct connections (§9), TCP as the fallback; from 1.0 on | yes | yes |
 | Choosing the display to stream (§3.5) | yes | yes |
 | A screen that fits the viewer (§3.3), from 1.0 on | yes | yes |
@@ -141,6 +155,7 @@ Glide brings no display driver of its own; [why, and what there is](design/FITTE
   [More limits](USER_GUIDE.md#hide-the-screen).
 - **Several displays:** Glide shows the main one, the one you pick, or with version 1.0 on both computers
   [each in a window of its own](USER_GUIDE.md#every-display-at-once). Mirrored monitors count as one.
+  If Glide can't capture a display you pick, it retries, then returns to the previous display if available.
 - **Game controllers** need the ViGEmBus driver, which Glide uses if it is there but doesn't install
   ([why](design/CONTROLLERS.md#windows-vigembus-but-only-if-its-there)). Up to four, all as Xbox controllers.
 - **Touch and pen,** like the mouse, don't reach the windows of programs that run as administrator.
@@ -258,7 +273,7 @@ just added has a neutral icon.
 | Action | How | What it does |
 |---|---|---|
 | Connect | Return, double-click, **Connect** | Opens a session window; several can be open at once, and connecting to a computer that already has one brings it forward |
-| Add | **Add Computer…**, Connection → Add Computer… (⌘N) | Name, address, port (blank: Glide finds it), group, favorite. At the top are the computers nearby that wait to be paired; a click fills in the form |
+| Add | **Add Computer…**, Connection → Add Computer… (⌘N) | Name, address, port (blank: Glide finds it), group, favorite. At the top are the computers nearby that wait to be paired; a click fills in the form. **Add and Connect** opens the session, **Add Only** saves it for later |
 | Edit | **More → Edit…**, right-click | Same form. A blank name becomes the address; names are unique (case-insensitive) |
 | Duplicate | **More → Duplicate**, right-click | A copy named "NAME (copy)", never used |
 | Remove | **More → Remove…**, Delete key, right-click | Asks first. Also forgets the computer's pinned key and the display you last chose on it, unless another saved connection is the same computer |
@@ -289,6 +304,7 @@ Everything you can adjust during a session is in one **Controls** menu. Open it:
 | Display Mode | How the other computer sets its own display for this session: see [A screen that fits yours](#a-screen-that-fits-yours). Only with one that can change it |
 | Stream Resolution | **Match This Mac's Display** (default), or at most 2560 or 1920 pixels wide. The window keeps its size |
 | Frame Rate | **Match This Mac's Display** (default), or at most 60 or 30 fps |
+| Video Bitrate | [Automatic or a target per display](USER_GUIDE.md#choosing-between-responsiveness-and-detail). Automatic lets the host choose |
 | Send to PC | Start menu, Task View, Switch Windows, Task Manager, Screenshot, File Explorer. Sent as Windows shortcuts whatever the modifier mapping |
 | Files | Send files, get the ones copied on the PC, cancel, and show what you received. See [File transfer](#file-transfer). Not with a computer that has none, or if your organization doesn't allow it |
 | Power | Lock, sleep, sign out, restart, shut down. See [the user guide](USER_GUIDE.md#wake-lock-restart-and-hide-the-screen) |
@@ -308,9 +324,8 @@ Everything you can adjust during a session is in one **Controls** menu. Open it:
 The names and the order follow the Windows viewer's menu. The menu only lists what works with the
 computer you're connected to: a view-only managed session has nothing about input, and *Send to PC*
 needs a Windows PC. From Glide 0.9.7 on, the other computer says what it is, and the Mac remembers it for
-saved computers; an older one is taken for a PC unless it was saved as a Mac or uses a Mac's port. The limits are for a slow or metered connection. They apply to every session, and are
-remembered. They work with a PC on Glide 0.9.4 or earlier too. The Connection and View menus in the
-menu bar have the same items.
+saved computers. An older host is taken for a PC unless it was saved as a Mac or uses a Mac's port.
+Glide remembers the stream resolution, frame rate and bitrate settings and applies them across sessions.
 
 **Display:** the Mac remembers the display you picked on each computer and goes back to it the next time
 you connect, unless the session is managed by Glide Cloud. If the monitor is unplugged during a session,
@@ -430,8 +445,8 @@ Glide's menu). Glide types the text of this computer's clipboard on the other on
 - Any key or click stops it. So does switching to another window, and a lock screen or an administrator prompt there.
 - If the text has line breaks or tabs, Glide asks first: Return can send a message or run a command.
 - Up to 5000 characters, without fonts and colors. It works with clipboard sync off too, and with a password from a password manager.
-- The other computer needs Glide 1.0 or later. On a Linux computer it works with Hyprland and similar desktops, not
-  yet with GNOME and KDE, and only for characters that its keyboard layout has.
+- The host must support typed text. On Linux, including GNOME and KDE, only characters available in the
+  host's keyboard layout can be typed.
 
 ### File transfer
 
@@ -561,8 +576,8 @@ ordinary keys, and media keys stay with the Mac.
   [Keyboard mapping](#keyboard-mapping).
 - **Open sessions in full screen** (`startFullScreen`, off by default). `--fullscreen` forces it
   for one run.
-- **Stream resolution** (`streamResolution`: `display`, the default, `2560` or `1920`) and
-  **Frame rate** (`maxFrameRate`: 0, the default, matches this Mac's display; 60 or 30): see
+- **Stream resolution** (`streamResolution`, default `display`), **Frame rate** (`maxFrameRate`, default 0)
+  and **Video bitrate** (`videoBitrateMbps`, default 0 for Automatic, or 6, 20 or 60). See
   [Session controls](#session-controls). Changes apply to running sessions at once.
 - **Exchange files with the other computer** (`files`, on by default): see [File transfer](#file-transfer).
   Applies from the next connection.
@@ -590,17 +605,14 @@ paired computers. After a session it keeps, with the pin, the names that compute
 network — its own name (`studio.local`) and what your router's DNS calls its address (`studio.lan`)
 — along with its last private IP. If a saved private IP stops answering, the viewer tries those
 names and tries the new IP first next time. If a saved `.local` name doesn't resolve (for example over a WireGuard VPN), the viewer falls back to
-the computer's unicast DNS name, its last private IP, the LAN addresses it reported, and its short
+the computer's unicast DNS name, its last private IP, up to four additional LAN addresses it reported, and its short
 hostname (so the VPN's DNS search domain can resolve it). When a VPN tunnel is active and no direct
 LAN path exists, those pinned-key fallbacks race immediately alongside `.local` instead of waiting for
 mDNS to time out. Only the pinned key decides that it is the same computer; if none of them leads to
 it, you see what the saved address said, as before.
 
-Only for a saved private address (such as `192.168.1.20`) of a computer you have paired with. Tailscale
-addresses don't change, and a name you saved is looked up each time anyway. It can't work when the network
-has no name for the computer: `.local` names don't cross into another subnet, and not every router's DNS
-knows its computers. A computer with letters outside A to Z in its name has no `.local` name here. The
-first session after this update is what fills in the names. For this Glide announces nothing and scans nothing.
+The viewer learns these alternatives during a connection. A VPN still needs a route to the computer.
+Glide can also try another address and port already paired with the same key. It doesn't scan the network.
 
 ### You pair two computers once
 
@@ -651,6 +663,7 @@ VPN that blocks the local network, or a Wi-Fi that keeps its devices apart (many
   "preferTailscale": true,
   "streamResolution": "display",
   "maxFrameRate": 0,
+  "videoBitrateMbps": 0,
   "pinConnectionBar": false,
   "udpVideo": true,
   "lastDisplays": {}

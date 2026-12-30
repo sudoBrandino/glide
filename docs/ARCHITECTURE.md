@@ -113,17 +113,14 @@ else uses TCP. See [Transport and security](#transport-and-security).
     `--max-width` (default 3840) and at the viewer's reported width, and rounded down to even.
   - It runs at the target fps, with `showsCursor = false` because the cursor is sent separately.
   - It delivers `420v` (NV12, BT.709) frames, or BGRA in sharp mode.
-- **Second stream (hybrid mode only).** A BGRA stream of the same display, which feeds the 4:4:4
-  sharp layer.
+- **Sharp layer (hybrid mode only).** The host requests a BGRA screenshot of the same display
+  on demand for the 4:4:4 encoder.
 
-Capture runs on a single serial `glide.video` queue, at user-interactive QoS. Each SCK callback
-does the following:
-
-1. It stores the buffer as `latest`: latest-frame-wins, and older captures are dropped.
-2. It collects SCK's dirty rects for the update.
-3. In hybrid mode it starts a pixel diff against the previous base capture (see below).
-4. It calls `pump()`, which starts an encode when the encoder is free and the network isn't
-   backed up.
+Capture runs on a single serial `glide.video` queue. The first complete sample always supplies
+a full picture. On subsequent complete samples, missing, empty, malformed or overly
+fragmented regions fall back to the whole picture. The newest sample
+replaces any older capture still waiting for the encoder. In hybrid mode the host starts a
+pixel comparison in parallel with encoding.
 
 ### Scheduling and backpressure
 
@@ -175,7 +172,9 @@ one-line change. In hybrid mode, `TileDiff` compares the new NV12 capture with t
 - It returns merged rects of tiles that actually changed.
 
 The diff takes a few ms at 4K. It runs *while* the hardware encoder works on the same frame, and
-its rects are attached when the encoded frame is sent.
+at most two comparisons can be in flight. Only one encoded picture can wait for a comparison.
+After 25 ms or when the next encode completes, the host uses the original capture bounds and
+ignores the late result.
 
 Before sending, the rects go through `VideoPipeline.takeRects`:
 
@@ -212,20 +211,18 @@ The state machine in `VideoPipeline` works as follows:
 2. **Classifying changes.** A *significant* change (a large area) restarts the "sharpen" countdown.
    A small change, such as a blinking caret, a clock or a spinner, doesn't restart it. Instead its
    area is added up since the last sharp frame.
-3. **When the sharp frame is sent.** The host sends one 4:4:4 IDR of the current screen on the
-   sharp layer (flag bit2) in either case:
-   - after a significant change, once the screen has been quiet for `sharpDelay` (200 ms by default, set with `GLIDE_SHARP_DELAY_MS`);
-   - once small changes add up to more than about 3% of the screen and the screen has been quiet
-     for about a second.
-
-   While small areas keep changing, it repeats at most once every 3 s. A caret or clock
-   alone never triggers a full 4:4:4 IDR.
-4. **Patch after the sharp frame.** The sharp frame overwrites the whole canvas on the viewer.
-   Anything captured *after* the sharp buffer was already sent on the base layer, so the host
-   re-sends the rects changed since then as a base-layer patch right after the sharp frame. This
-   way the canvas never regresses.
-5. **Ordering.** The host never sends a sharp frame whose capture is older than the newest base
-   frame already sent. That is why "apply in arrival order" on the viewer is always correct.
+3. **When to sharpen.** Once the base stream has caught up, `HybridRefinement` schedules an
+   on-demand screenshot for one standalone 4:4:4 IDR (flag bit2).
+   - A significant change or a full base update starts a 200 ms countdown (`GLIDE_SHARP_DELAY_MS`).
+   - Small changes totaling over 3% of the screen need one quiet second and 3 s since the
+     last attempt. Smaller edits need two quiet seconds and 10 s since the last attempt.
+     Identical captures leave the quiet timer alone.
+4. **Resumed motion.** The host checks for a new significant change, a full base update or a
+   backed-up link before submitting the screenshot to VideoToolbox and again before sending
+   the encoded picture. If any applies, it skips that picture and schedules another attempt.
+5. **Patch after the sharp frame.** Small changes can go out on the base layer while the
+   screenshot or encode runs. The host patches them back on top of the sharp picture so the
+   viewer ends up showing the latest content.
 
 **Color-matched layers.** Base pixels come from SCK's 420v output and sharp pixels from BGRA.
 Base-layer patches sit right next to sharp pixels on the canvas, so the two must convert
@@ -240,9 +237,7 @@ identically:
 **Windows and Linux hosts.** `windows/src/host/sharp.rs` makes the same decisions there, without
 anything platform-specific: it turns changed areas into rects, keeps them with their picture while it
 is in the encoder, and says when a sharp picture is due. `host/session.rs` asks the platform's
-`Pipeline` for it (`sharpen`, `sharpened`). It differs from the Mac in one point: small changes that
-never add up to 3% are sharpened too, once the screen has been quiet for 2 s and 10 s after the last
-sharp frame. A blinking caret still never triggers one. On Windows, Media Foundation encodes the base
+`Pipeline` for it (`sharpen`, `sharpened`). On Windows, Media Foundation encodes the base
 layer and NVENC the sharp one (`host/win/nvenc.rs`); one shader converts for both (`host/win/yuv.rs`).
 
 ### Cursor, input and power
@@ -304,12 +299,15 @@ nothing of Windows in it) runs these threads:
 - **Render thread:** owns the D3D11 device, both Media Foundation decoders, the canvas and the
   swap chain. Frames arrive from the network over a channel and are presented as soon as they
   decode.
-- **Session thread:** dials the Mac and listens (both mode, `both_round`), only dials
-  (`--no-listen`) or only listens (no Mac address), runs one connection at a time and survives
-  disconnects. While disconnected it shows a status line over the dimmed last frame, releases held
-  keys, and retries every 2 s or re-listens. Each connection has its own receive
-  thread and a 2 Hz ping thread from `net.rs`. The ping thread tracks RTT and the host clock
-  offset: the lowest-RTT samples of a sliding 30 s window, with drift tracking (LATENCY.md).
+- **Session thread:** dials a saved address by default. On Windows it can also listen while
+  dialing (reverse connect or a positional address, `both_round`) or listen alone. It runs one
+  connection at a time and survives disconnects. While disconnected it shows a status line over
+  the dimmed last frame, releases held keys and listens or dials again. Dial-only viewers back off
+  from 1 to 30 s on network failures.
+  The session thread also checks for unanswered pings, even if the receive thread still sees video.
+  Each connection has its own receive thread and a 2 Hz ping thread from `net.rs`. The receiver
+  tracks RTT and the host clock offset using the lowest-RTT samples of a sliding 30 s window,
+  with drift tracking (LATENCY.md).
 
 ### Decode
 
@@ -338,8 +336,9 @@ mode) only if the 4:4:4 clip actually decodes.
 
 ### Canvas model (hybrid mode, viewer side)
 
-The renderer keeps a **canvas**, an RGB10A2 texture the size of the encoded video. Every present
-draws the canvas, never a decoder output directly.
+The Windows renderer can present a full frame directly from its decoded texture. When it needs
+to combine patches, dim the picture or read pixels for a latency test, it first copies the
+latest frame into a **canvas**, an RGB10A2 texture the size of the encoded video.
 
 - **Base-layer frames** go to decoder #1 and are always decoded, in order.
   - A non-keyframe with patch rects is converted (BT.709 limited → RGB) into the canvas through
@@ -351,10 +350,13 @@ draws the canvas, never a decoder output directly.
 - **`VideoConfig`** resets the base decoder and the canvas and invalidates the sharp layer. A new
   `SharpLayerConfig` follows it in hybrid mode.
 
-Because the canvas persists, resizing or exposing the window re-presents it without waiting for a
-new frame. The canvas is drawn aspect-fit into a waitable flip-model swap chain (maximum frame
-latency 1). If the video matches the window, or fits within about 6% of it, it is drawn 1:1 and
-centered rather than resampled.
+Resizing or exposing the window re-presents the last picture without waiting for a new frame.
+The picture is drawn aspect-fit into a waitable flip-model swap chain (maximum frame
+latency 1). The desktop viewers center the picture at native size or a whole multiple when
+that fills at least 15/16 of the limiting dimension. Bars on the other axis don't count.
+Wayland also needs to be able to express that placement in logical units. Windows uses the
+same filter for direct frames and the canvas. When enlarging, it blends only where an output
+pixel straddles a source pixel boundary, so whole multiples repeat the original pixels.
 
 ### The Mac viewer's picture
 
@@ -381,8 +383,8 @@ of the fast layer:
   which slows the host down. If the decoder has finished nothing for 0.25 s, the queue goes on: 30 pictures wait at
   most, further ones are left out, and a keyframe is asked for once the decoder has caught up. Time in which the
   viewer itself stood still doesn't count as the host's silence either (`SilenceClock`).
-- **On whole pixels:** `PointerMath.videoRect` places the video 1:1, or at a whole multiple (which
-  macOS smooths), wherever it fills the window to within about 6%, and resizes it only otherwise.
+- **On whole pixels:** `PointerMath.videoRect` applies the same placement rule in backing pixels.
+  The display layer fills that rectangle exactly, and pointer events use the same rectangle.
 
 ### View size
 

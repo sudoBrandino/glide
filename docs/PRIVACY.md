@@ -61,8 +61,9 @@ authorizes instead; see below.) See [THREAT_MODEL.md](THREAT_MODEL.md).
 The app only controls other computers. It follows the same rules as the other viewers: it talks to the
 computers you add, and to nobody else but a [meeting point](#meeting-point-only-if-you-set-one), if you or one of those computers has one. Its key is in the iPhone's or iPad's Keychain and never leaves the
 device. The saved computers (name, address, key fingerprint) stay in the app; like any app's data they are
-part of the device's own backup. What you copied on the device reaches the other computer only when you tap
-**Paste**, and the app takes what is copied there only when you choose **Copy from** with that computer's name. That is text or a picture. iOS asks once whether Glide may
+part of the device's own backup. Clipboard sync starts off. **Paste** sends text or a picture to the
+other computer. **Copy from** requests text or a picture from it. Glide enables sync briefly for these
+actions. **Type the clipboard** sends text as typing, even with sync off. iOS asks once whether Glide may
 find devices in the local network. It needs that to reach a computer there. While you add a computer,
 and on the first page as long as there is none, the app also asks that network (Bonjour) for computers that are waiting to be paired. It connects to none of
 them until you choose one.
@@ -139,7 +140,7 @@ Glide asks about new versions, and gets them, only in these cases:
 | When | What it asks GitHub for |
 |---|---|
 | Once a day, if you answered **Yes** to *Let Glide look for new versions?* | the public list of the newest version |
-| You press **Look now** or **Update** | the list, and for an update the new version |
+| You choose to check for updates, install an update or retry either action | the list, and for an update the new version |
 | A computer you paired asks this one to update itself, and you allow that here | the same |
 
 Until you answer, nothing is sent. The request is a plain download of a public file: it has no version,
@@ -234,9 +235,12 @@ Files that you drag onto a session from a program that has no file for them (a m
 of a zip) are first written to a folder in your user account's temporary folder that only Glide uses. It is
 deleted once they are sent, or at the next start if Glide ended before that.
 
-Glide makes no crash reports of its own. If it crashes, its log may get the error message and where in the
-program it happened, and macOS or Windows may keep a crash report and send it to Apple or Microsoft,
-as your system settings say. Notifications about files can name them; how long they stay in the
+Glide sends no crash reports. On Windows the local logs include process IDs. If something fails,
+Glide can also log the thread, the kind of error, the source file and line in Glide, or a Windows
+exception code and the instruction's offset within the program or library. Glide doesn't save a
+memory dump. On the Mac the log may get the error message and where in the program it happened.
+macOS or Windows may keep a crash report and send it to Apple or Microsoft, as your system settings say.
+Notifications about files can name them; how long they stay in the
 notification list is up to macOS or Windows.
 
 [INSTALL.md](INSTALL.md#6-uninstall) says how to delete all of it.
