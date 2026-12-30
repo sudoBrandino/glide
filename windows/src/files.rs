@@ -2327,7 +2327,7 @@ enum Stopped {
 
 /// How an outgoing transfer begins.
 enum Begin {
-    Offer,
+    Offer { pulled: bool },
     /// Viewer: asks the host where to go on.
     Ask,
     /// Host: the viewer asked, and this is the answer.
@@ -2448,7 +2448,6 @@ fn send_new(sh: &Arc<Shared>, line: Line, given: Given, peer_limits: Limits) {
         let why = if c.skipped.is_empty() { "Nothing to send (only empty folders)" } else { "Nothing to send (no available regular files)" };
         return failed(status::NOTHING, why.into(), why.into());
     }
-    pull_result(status::OK, "");
     let id = if sh.host_role() {
         FILE_HOST_ID_BIT | sh.kept.next_id()
     } else {
@@ -2466,7 +2465,8 @@ fn send_new(sh: &Arc<Shared>, line: Line, given: Given, peer_limits: Limits) {
     eprintln!("files: offering {} ({}) as transfer {id:#x}", count_files(og.file_count()), human_bytes(og.total));
     let (gen, who, copied) = (line.gen, line.who.clone(), locked.is_some());
     // The numbers of the file window were that connection's.
-    if !run(sh, line, og, copied, locked.clone(), Begin::Offer, None) && given.pick.is_none() {
+    let begin = Begin::Offer { pulled: copied && pick.is_none() };
+    if !run(sh, line, og, copied, locked.clone(), begin, None) && given.pick.is_none() {
         sh.requeue(gen, who, given);
     }
 }
@@ -2504,14 +2504,14 @@ fn run(sh: &Arc<Shared>, line: Line, mut og: Outgoing, copied: bool, locked: Opt
     {
         let mut st = sh.st.lock().unwrap();
         let phase = match begin {
-            Begin::Offer => Phase::Offered,
+            Begin::Offer { .. } => Phase::Offered,
             Begin::Ask => Phase::Asked,
             Begin::GoOn { .. } => Phase::Sending,
         };
         let progress = Progress::new(false, files, og.sent, total);
         st.out = Some(Out { id: og.id, total, gen: line.gen, progress, acked: og.sent, phase });
     }
-    let offered = matches!(begin, Begin::Offer);
+    let offered = matches!(begin, Begin::Offer { .. });
     let result = run_outgoing(sh, &line, &mut og, locked.as_ref(), begin);
     report_sent(sh, &line.session, &mut og); // if it ended before everything was sent
     let mut accepted = true;
@@ -2608,8 +2608,18 @@ fn run_outgoing(sh: &Shared, line: &Line, og: &mut Outgoing, locked: Option<&Loc
     };
     let answered = Duration::from_secs(60);
     match begin {
-        Begin::Offer => {
-            send(&og.offer(), false).map_err(lost)?;
+        Begin::Offer { pulled } => {
+            let offer = og.offer();
+            if pulled {
+                send(&FileMsg::PullResult { status: status::OK, detail: String::new() }, false).map_err(lost)?;
+                // The reply can block. If the desktop locked meanwhile, withdraw
+                // the success before disclosing any file names (§6.7).
+                if locked.is_none_or(|l| l()) {
+                    let _ = send(&FileMsg::PullResult { status: status::DECLINED, detail: LOCKED.into() }, false);
+                    return Err(Stopped::Failed(KEPT.into()));
+                }
+            }
+            send(&offer, false).map_err(lost)?;
             wait(&|o| o.phase != Phase::Offered, answered)?;
             (sh.notify)(Notice::Started { incoming: false, files: og.file_count(), bytes: og.total });
         }
@@ -3847,7 +3857,13 @@ pub(crate) mod tests {
         fs::write(&file, b"").unwrap();
         refused(vec![file.clone(), file.clone()], false, status::TOO_LARGE, "Files not sent: more than 1 file");
 
-        // No stray success or offer from a failed request. An empty file is transferable.
+        // Unlocked after collection, locked by the time the OK has been sent.
+        let checked = AtomicBool::new(false);
+        t.host.send_copied(vec![file.clone()], Arc::new(move || checked.swap(true, Ordering::SeqCst)));
+        assert!(matches!(t.host_sends(), FileMsg::PullResult { status: status::OK, .. }));
+        assert_eq!(t.host_sends(), FileMsg::PullResult { status: status::DECLINED, detail: LOCKED.into() });
+
+        // No stray offer from a failed request. An empty file is transferable.
         t.host.send_copied(vec![file], Arc::new(|| false));
         assert_eq!(t.host_sends(), FileMsg::PullResult { status: status::OK, detail: String::new() });
         assert!(matches!(t.host_sends(), FileMsg::Offer { total_bytes: 0, .. }));
