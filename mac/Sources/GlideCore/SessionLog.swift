@@ -189,7 +189,9 @@ public final class SessionLog: @unchecked Sendable {
             now.bytes = s.bytes
             var d = all
             d.merge(delays)
+            // One picture before a stall can round to 0.0 fps.
             return Self.line("session total", first, now, d, s)
+                + "; frames received \(now.received - first.received), shown \(now.shown - first.shown)"
         }
     }
 

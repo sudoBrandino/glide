@@ -3414,7 +3414,7 @@ fn forget_host(hwnd: HWND) {
     let had = match saved {
         Ok(had) => had,
         Err(e) => {
-            crate::viewer_log!("warning: unpair of {target} not saved: {e}");
+            crate::viewer_log!("warning: unpair not saved: {e}");
             prompt::say(Some(hwnd), Mark::Attention, "This couldn’t be saved", &format!("Glide stopped trusting “{name}” for now, but it will be trusted again the next time Glide starts.\n\n{e}"));
             None
         }
@@ -3423,10 +3423,10 @@ fn forget_host(hwnd: HWND) {
         let mut old = Vec::new();
         ui().store.lock().unwrap().update(|c| old = std::mem::take(&mut c.allowed_peers));
         if !old.is_empty() {
-            crate::viewer_log!("also forgot pinned host IPs {old:?}");
+            crate::viewer_log!("also forgot pinned host addresses");
         }
     }
-    crate::viewer_log!("unpaired {target}: {:?}", had.map(|p| p.key));
+    crate::viewer_log!("unpaired computer (had a saved key: {})", had.is_some());
     ui().shared.repair.store(false, Ordering::Relaxed);
     // Pairing again from the Mac must work right away (the toast says to).
     ui().shared.inbound_pairing.lock().unwrap().open(Instant::now());
@@ -4209,15 +4209,16 @@ fn run_managed(ms: crate::cloud::viewer::ManagedSession, s: &Session) -> bool {
         }
         other => other,
     };
+    let started = std::time::Instant::now();
     let mut conn = match Connection::from_stream(stream, &auth, &hello) {
         Ok(c) => c,
         Err(e) => {
-            crate::viewer_log!("managed session {session_id}: {e}");
+            crate::viewer_log!("{}: managed handshake failed after {} ms: {}", shared.log_id, started.elapsed().as_millis(), e.log_reason());
             bridge.close();
             let reason = bridge.close_reason().filter(|(c, _)| *c >= 4000).map(|(c, _)| crate::cloud::api::close::describe(c).to_string());
             let text = reason.unwrap_or_else(|| e.user_message(&host_name));
             if let Some(a) = super::managed::agent() {
-                a.audit.client_error(Some(&session_id), "handshake", &e.to_string());
+                a.audit.client_error(Some(&session_id), "handshake", &e.log_reason());
             }
             super::managed::ended(&session_id, false);
             super::managed::set_note(format!("Couldn't connect to {host_name}: {text}"));
@@ -4225,7 +4226,7 @@ fn run_managed(ms: crate::cloud::viewer::ManagedSession, s: &Session) -> bool {
         }
     };
     conn.restrict(permissions);
-    crate::viewer_log!("managed session {session_id} with {host_name}: {}", permissions_line(permissions));
+    crate::viewer_log!("{}: managed session: {}", shared.log_id, permissions_line(permissions));
     super::managed::set_active(Some(super::managed::Active { session_id: session_id.clone(), host_name: host_name.clone(), permissions }));
     // The dialog names the computer as Glide Cloud does, not as the host calls itself.
     let sk = SkSetup { usable: sk_usable(s, &hello, Some(&permissions)), usb: usb_usable(s, &hello, Some(&permissions)), host_label: host_name.clone() };
@@ -4236,7 +4237,7 @@ fn run_managed(ms: crate::cloud::viewer::ManagedSession, s: &Session) -> bool {
     bridge.close();
     bridge.join();
     if let Some((c, _)) = bridge.close_reason().filter(|(c, _)| *c >= 4000) {
-        crate::viewer_log!("managed session {session_id}: the relay closed it: {} ({c})", crate::cloud::api::close::describe(c));
+        crate::viewer_log!("{}: the relay closed the managed session: {} ({c})", shared.log_id, crate::cloud::api::close::describe(c));
     }
     let by_user = shared.paused.load(Ordering::Relaxed) || shared.reconnect.swap(false, Ordering::Relaxed) || super::managed::busy() || reason.is_none();
     super::managed::ended(&session_id, by_user);

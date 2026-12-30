@@ -8,6 +8,7 @@ import IOKit.pwr_mgt
 /// docs/PROTOCOL.md §2), message dispatch, video + cursor streaming.
 final class Session: @unchecked Sendable {
     let id: Int
+    private let startedAt = ProcessInfo.processInfo.systemUptime
     private let channel: SecureChannel
     private let settings: HostSettings
     private let injector: InputInjector
@@ -674,7 +675,8 @@ final class Session: @unchecked Sendable {
         if authed, let summary = sessionLog.flush(now: ProcessInfo.processInfo.systemUptime, force: true) {
             log("session \(id): " + summary)
         }
-        connectionLog("session \(id): ended")
+        let elapsed = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
+        connectionLog("session \(id): ended during \(phase) after \(elapsed) ms (lost: \(lost), files only: \(filesOnly))")
         if !filesOnly || f == nil { last() }
     }
 

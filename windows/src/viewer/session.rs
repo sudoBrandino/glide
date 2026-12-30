@@ -320,6 +320,8 @@ impl Feed {
 
 /// The session, and as itself (`Deref`) the main stream's picture.
 pub(crate) struct Shared {
+    /// A local window number, stable across retries. Multiple processes share viewer.log.
+    pub(crate) log_id: String,
     /// The main stream's.
     pub(crate) main: Feed,
     /// Which windows there are, and what they show (§13).
@@ -498,6 +500,7 @@ impl Source {
 
 impl Shared {
     pub(crate) fn new(connector: &Connector, start: Start) -> Shared {
+        static NEXT_VIEWER: AtomicU64 = AtomicU64::new(1);
         let initial_status = match &connector.target {
             Target::Listen(port) if start.paused => crate::signin::paused_status(crate::signin::PausedTarget::Listen(*port)),
             Target::Connect(_) | Target::Both { .. } if start.paused => {
@@ -507,6 +510,7 @@ impl Shared {
             Target::Connect(addr) | Target::Both { addr, .. } => format!("Connecting to {addr}…"),
         };
         Shared {
+            log_id: format!("viewer {}.{}", std::process::id(), NEXT_VIEWER.fetch_add(1, Ordering::Relaxed)),
             main: Feed::new(match &connector.hello {
                 ClientMsg::ClientHello { view_w, view_h, max_fps, .. } => (*view_w, *view_h, *max_fps),
                 _ => (0, 0, 60),
@@ -1012,9 +1016,8 @@ fn put_status(shared: &Shared, tx: &RenderQueue<RenderCmd>, text: Option<String>
         c
     };
     if changed {
-        if let Some(t) = &text {
-            crate::viewer_log!("status: {t}");
-        }
+        // The status card may include typed addresses and free-form server responses. Log the
+        // connection outcome at its source instead.
         tx.send(RenderCmd::Status(text));
         shared.panes(|_| ()); // the other windows say it, too
     }
@@ -1089,6 +1092,8 @@ pub(crate) fn session_thread(mut s: Session) {
     let mut incoming = s.connector.incoming.take();
     let s = &s;
     let (connector, shared) = (&s.connector, &s.shared);
+    let id = &shared.log_id;
+    let mut round = 0u64;
     let mut listener: Option<std::net::TcpListener> = None;
     // Both mode: why the listener isn't up (shown in the status line); retried every round.
     let mut listen_problem: Option<String> = None;
@@ -1264,6 +1269,8 @@ pub(crate) fn session_thread(mut s: Session) {
             set_status(s, Some(format!("{line} — {waiting}")));
             *last_refused.borrow_mut() = Some((line, Instant::now()));
         };
+        round += 1;
+        let started = Instant::now();
         let attempt = match (incoming.take(), &connector.target) {
             (Some((conn, ip)), _) => inbound_connected(s, conn, ip),
             (None, Target::Listen(port)) => {
@@ -1274,6 +1281,9 @@ pub(crate) fn session_thread(mut s: Session) {
                             listener = Some(l);
                         }
                         Err(e) => {
+                            if note.is_none() {
+                                crate::viewer_log!("{id}: cannot listen on port {port}: {}, retry in 2 s", e.kind());
+                            }
                             note = Some(format!("Cannot listen on port {port}: {e}"));
                             if sleep_or_quit(shared, Duration::from_secs(2)) {
                                 return;
@@ -1314,27 +1324,41 @@ pub(crate) fn session_thread(mut s: Session) {
         if attempt.shows_it_is_awake() {
             waker = None;
         }
+        let direction = match &attempt {
+            Attempt::InboundFailed(_) | Attempt::Connected { inbound: true, .. } => "inbound",
+            Attempt::NoAnswer(_) => "no answer in either direction",
+            _ => "outbound",
+        };
+        let elapsed = started.elapsed().as_millis();
+        let failed = |e: &ConnectError, retry: Duration| {
+            crate::viewer_log!(
+                "{id}: attempt {round} ({direction}) failed after {elapsed} ms: {}, retry in {} ms",
+                e.log_reason(), retry.as_millis()
+            );
+        };
         let (conn, inbound) = match attempt {
             Attempt::Quit => return,
             Attempt::Again => continue,
             Attempt::Connected { conn, inbound } => (conn, inbound),
             Attempt::InboundFailed(e) | Attempt::DialFailed(e) | Attempt::NoAnswer(e) if e.is_unknown_viewer() => {
                 // The host no longer knows our key: ask to pair (same pinned host key) next time.
-                crate::viewer_log!("connection attempt failed: {e}");
+                let d = Duration::from_secs(2);
+                failed(&e, d);
                 shared.repair.store(true, Ordering::Relaxed);
                 note = Some(e.user_message(&host));
-                retry = Some((Duration::from_secs(2), wake));
+                retry = Some((d, wake));
                 continue;
             }
             Attempt::InboundFailed(e) if matches!(connector.target, Target::Both { .. }) && matches!(e, ConnectError::HostIsV1 | ConnectError::ClosedBeforeHandshake | ConnectError::Io(_)) => {
                 // Both mode: usually a connection the Mac made while this PC was busy dialing,
                 // already given up by the Mac (closed before its preamble). Not worth a message.
-                crate::viewer_log!("inbound connection dropped: {e}");
+                failed(&e, Duration::ZERO);
                 continue;
             }
             Attempt::InboundFailed(e) => {
                 // Inbound peers are untrusted until their key checks out: keep listening.
-                crate::viewer_log!("connection attempt failed: {e}");
+                let retry = Duration::from_millis(200);
+                failed(&e, retry);
                 let label = match &connector.target {
                     Target::Listen(port) if !ever_connected => format!("the host on port {port}"),
                     _ => host.clone(),
@@ -1350,13 +1374,12 @@ pub(crate) fn session_thread(mut s: Session) {
                     _ if matches!(connector.target, Target::Both { .. }) => Some(format!("A connection attempt failed ({})", short_error(&msg))),
                     _ => Some(format!("A connection attempt failed ({}) — still waiting for {label}…", short_error(&msg))),
                 };
-                if sleep_or_quit(shared, Duration::from_millis(200)) {
+                if sleep_or_quit(shared, retry) {
                     return;
                 }
                 continue;
             }
             Attempt::DialFailed(e) => {
-                crate::viewer_log!("connection attempt failed: {e}");
                 let label = match &connector.target {
                     Target::Connect(addr) | Target::Both { addr, .. } if !ever_connected => addr.clone(),
                     _ => host.clone(),
@@ -1371,24 +1394,23 @@ pub(crate) fn session_thread(mut s: Session) {
                 let back_off = matches!(connector.target, Target::Connect(_))
                     && back_by.is_none()
                     && waker.as_ref().is_none_or(|w| w.phase() == Phase::GaveUp);
-                let d = match e {
+                let d = match &e {
                     ConnectError::Refused { .. } | ConnectError::Rejected(protocol::AUTH_BUSY) => Duration::from_secs(5),
                     ConnectError::Resolve(_) | ConnectError::Io(_) | ConnectError::Away { .. } | ConnectError::ClosedBeforeHandshake if back_off => redial.next(),
                     _ => Duration::from_secs(2),
                 };
+                failed(&e, d);
                 retry = Some((d, wake));
                 continue;
             }
             Attempt::NoAnswer(e) => {
                 // Both mode: the round already waited for the Mac to dial in; go again at once.
-                crate::viewer_log!("no connection yet: {e}");
+                failed(&e, Duration::ZERO);
                 note = Some(format!("No answer from {} ({})", if ever_connected { host.clone() } else { connector.target.addr().unwrap_or_default() }, short_error(&e.to_string())));
                 continue;
             }
         };
-        if inbound {
-            crate::viewer_log!("the other computer connected to this PC");
-        }
+        crate::viewer_log!("{id}: attempt {round} ({direction}) authenticated after {elapsed} ms");
         {
             // A pin found under the listen-mode fallback key moves to the address key, so the
             // pairing survives switching modes (and "Forget host" finds it).
@@ -1408,7 +1430,7 @@ pub(crate) fn session_thread(mut s: Session) {
         if conn.known {
             let mut name = None;
             s.platform.store().lock().unwrap().update(|c| name = c.recognize(&shared.pin_target, &conn.host_key, conn.peer().map(|p| p.port())));
-            crate::viewer_log!("{} is a computer that is already paired", shared.pin_target);
+            crate::viewer_log!("{id}: recognized a computer that is already paired");
             *shared.just_known.lock().unwrap() = name.map(|n| crate::pins::known_line(&n));
         }
         if conn.paired && !s.platform.pairing_allowed() {
@@ -1926,15 +1948,24 @@ fn sk_host_label(s: &Session) -> String {
 /// Run one authenticated connection until it closes. Returns the close reason, or None on quit.
 pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> Option<String> {
     let (shared, tx) = (&s.shared, &s.tx);
+    let id = &shared.log_id;
     let _at_work = shared.at_work();
     let (sound, microphone) = (s.platform.sound(), s.platform.microphone());
     // The host can send its sound as Opus (§3.2).
     let opus = Arc::new(AtomicBool::new(false));
     shared.stats.udp_video.store(false, Ordering::Relaxed);
     let (cfg, host_key) = (conn.config, conn.host_key);
+    let route = if s.platform.managed_active() {
+        "managed"
+    } else if let Some(carrier) = conn.away() {
+        if carrier.direct().is_some() { "meeting point, direct" } else { "meeting point, relayed" }
+    } else if conn.direct() {
+        "direct interface"
+    } else {
+        "TCP"
+    };
     crate::viewer_log!(
-        "connected to {} ({}x{} {} {}, scale {})",
-        conn.host_name,
+        "{id}: connected via {route} ({}x{} {} {}, scale {})",
         cfg.width,
         cfg.height,
         cfg.codec.name(),
@@ -2376,12 +2407,12 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
             }
             (now @ Some(_), before) => {
                 if before.is_none() {
-                    crate::viewer_log!("connection unsteady: no answer for {} s", crate::net::UNSTEADY_AFTER.as_secs());
+                    crate::viewer_log!("{id}: connection unsteady: no answer for {} s", crate::net::UNSTEADY_AFTER.as_secs());
                 }
                 silent = now;
             }
             (None, Some(d)) => {
-                crate::viewer_log!("the host answers again, after {:.1} s", d.as_secs_f32());
+                crate::viewer_log!("{id}: the host answers again, after {:.1} s", d.as_secs_f32());
                 silent = None;
             }
             (None, None) => {}
@@ -2403,7 +2434,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
         }
         if log.due(now_us()) {
             let state = log_now(s, &conn);
-            crate::viewer_log!("{}", log.period(&shared.stats.session, now_us(), log_counters(s), &state));
+            crate::viewer_log!("{id}: {}", log.period(&shared.stats.session, now_us(), log_counters(s), &state));
         }
         match ended_rx.recv_timeout(Duration::from_millis(100)) {
             Ok(SessionEvent::Closed(r)) => break Some(r),
@@ -2450,8 +2481,10 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     let local = shared.local_close.lock().unwrap().take().or(quit.then_some(LocalClose::Window));
     let end = session_log::End::new(end.unwrap_or(Closed::Local), local);
     let state = log_now(s, &conn);
-    crate::viewer_log!("session ended after {}: {end}", log.lasted(now_us()));
-    crate::viewer_log!("{}", log.total(&shared.stats.session, now_us(), log_counters(s), &state));
+    let now = now_us();
+    let pong = conn.clock.lock().unwrap().last_pong_us.map_or_else(|| "no pong".into(), |t| format!("last pong {} ms ago", now.saturating_sub(t) / 1000));
+    crate::viewer_log!("{id}: session ended after {}: {end} ({pong})", log.lasted(now));
+    crate::viewer_log!("{id}: {}", log.total(&shared.stats.session, now, log_counters(s), &state));
     if shared.quit.load(Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed) {
         s.platform.left();
     }

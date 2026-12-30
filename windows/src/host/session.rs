@@ -639,7 +639,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     let audit = audit.zip(grant.map(|g| g.session_id));
     let tx = match sender(&stream, sealer) {
         Ok(t) => t,
-        Err(e) => return log(&format!("session {id}: {e}")),
+        Err(e) => return log(&format!("session {id}: starting the screen sender failed: {e}")),
     };
     if let Some(p) = perms {
         // Managed session: never send what it doesn't allow.
@@ -728,7 +728,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     let _sound = start_sound(platform, id, &tx, hello.codec_caps, perms, opts.audio, &sound_switch);
     let read_half = match stream.try_clone() {
         Ok(s) => s,
-        Err(e) => return log(&format!("session {id}: {e}")),
+        Err(e) => return log(&format!("session {id}: opening the session reader failed: {e}")),
     };
     let control = Arc::new(Control::new(view_w, opts.bitrate_kbps.unwrap_or(0), fps, hello.mode));
     // Before the first message is read, in case the PC is locked now.
@@ -851,7 +851,7 @@ pub fn run_files<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop:
     let audit = audit.zip(grant.map(|g| g.session_id));
     let tx = match sender(&stream, sealer) {
         Ok(t) => t,
-        Err(e) => return log(&format!("session {id}: {e}")),
+        Err(e) => return log(&format!("session {id}: starting the files sender failed: {e}")),
     };
     if let Some(p) = perms {
         tx.set_filter(crate::cloud::perms::filter(p, crate::cloud::perms::Flow::FromHost));
@@ -860,7 +860,7 @@ pub fn run_files<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop:
     tx.set_gate(gate.clone());
     let _cut = match Cut::after(stop.clone(), tx.clone()) {
         Ok(c) => c,
-        Err(e) => return log(&format!("session {id}: {e}")),
+        Err(e) => return log(&format!("session {id}: starting the files shutdown worker failed: {e}")),
     };
     let config = VideoConfig { width: 0, height: 0, codec: Codec::H264, chroma: 0, color: 0, scale: 1.0 };
     let hello_msg = HostMsg::ServerHello { version: PROTOCOL_VERSION, host_name: opts.host_name.clone(), config };

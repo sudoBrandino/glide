@@ -636,6 +636,13 @@ Look at the logs first: on the Mac, menu bar → **Open Log** (`~/Library/Logs/g
 host rotates it at 10 MiB and keeps the previous one as `glide-host.log.1`); on the PC,
 `%LOCALAPPDATA%\Glide\app.log`, `viewer.log` (connections) and `host.log` (control of this PC).
 
+To follow one window across retries, search for its `viewer` label. Attempt lines show elapsed
+time and when Glide will retry. The label is local to the viewer. Match it to the other
+computer's host log by time. If a session opened but the picture stayed blank, look for
+`frames received` and `shown` in the session total. Zero received means no video reached
+the viewer. Frames received with zero shown point to the viewer's decode or display path.
+Review logs before sharing them. They can include computer names and network addresses.
+
 | Symptom | What to do |
 |---|---|
 | macOS says *Glide* "is damaged" or "can't be opened" | The quarantine flag is still set: `xattr -dr com.apple.quarantine ~/Applications/Glide.app` ([2.1](#21-unzip-and-clear-the-quarantine-flag)) |

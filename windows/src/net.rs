@@ -497,7 +497,7 @@ impl Closed {
 fn io_reason(e: &std::io::Error) -> String {
     match e.raw_os_error() {
         Some(code) => format!("{} (os error {code})", e.kind()),
-        None => e.to_string(),
+        None => e.kind().to_string(),
     }
 }
 
@@ -662,6 +662,8 @@ pub enum ConnectError {
     Io(std::io::Error),
     Crypto(CryptoError),
     Protocol(String),
+    /// Only the type byte of an out-of-order record is safe to show.
+    UnexpectedMessage { expected: &'static str, tag: u8 },
     Handshake(HsError),
     /// The response carried the v1 magic.
     HostIsV1,
@@ -697,6 +699,57 @@ const ALLOW_PAIRING: &str = "There, choose Settings → This Computer → Pair N
 const FORGET: &str = if cfg!(target_os = "linux") { "run “glide forget ADDRESS” in a terminal, then pair again" } else { "choose Unpair… for it in Glide’s list of computers, then pair again" };
 
 impl ConnectError {
+    /// Local diagnostics, separate from the status card. Resolver input and transport errors can
+    /// include an address, a full link or server-supplied text. Keep only their kind and OS code.
+    pub fn log_reason(&self) -> String {
+        use crate::away::{viewer::NoCall, NoLine};
+        match self {
+            Self::Resolve(_) => "address lookup failed".into(),
+            Self::Io(e) | Self::Crypto(CryptoError::Io(e)) => io_reason(e),
+            Self::Away { why, silent } => {
+                let reason = match why {
+                    NoCall::Failed(_) => "call failed".into(),
+                    NoCall::Line(NoLine::Network(_)) => "server unreachable".into(),
+                    _ => why.to_string(),
+                };
+                format!("meeting point: {reason} (address silent: {silent})")
+            }
+            Self::HostKeyChanged { .. } => "host key changed".into(),
+            Self::InboundPairingClosed { .. } => "inbound pairing closed".into(),
+            Self::Refused { status, version } => {
+                let why = match *status {
+                    crate::handshake::ST_UNSUPPORTED_VERSION => "unsupported version",
+                    crate::handshake::ST_PAUSED => "paused",
+                    crate::handshake::ST_RATE_LIMITED => "rate limited",
+                    _ => "refused",
+                };
+                format!("handshake: {why} (status {status}, version {version})")
+            }
+            Self::Rejected(code) => {
+                use crate::protocol::*;
+                let why = match *code {
+                    AUTH_UNKNOWN_VIEWER => "unknown viewer",
+                    AUTH_PAIRING_CLOSED => "pairing closed",
+                    AUTH_DECLINED => "declined",
+                    AUTH_TIMEOUT => "pairing timed out",
+                    AUTH_BUSY => "busy",
+                    _ => "rejected",
+                };
+                format!("authentication: {why} (AuthResult {code})")
+            }
+            // Only report known conditions from free-form descriptions. Never copy the text.
+            Self::Protocol(s) if s == "host closed the connection after the handshake" => "closed while waiting for ServerHello".into(),
+            Self::Protocol(s) if s.starts_with("handshake timed out") => "handshake timed out".into(),
+            Self::Protocol(_) => "protocol error during handshake".into(),
+            Self::PairingFailed(s) if s.starts_with("timed out waiting") => "pairing confirmation timed out".into(),
+            Self::PairingFailed(s) if s == "the host closed the connection" => "host disconnected during pairing".into(),
+            Self::PairingFailed(s) if s.contains("doesn't match its commitment") => "pairing commitment mismatch".into(),
+            Self::PairingFailed(_) => "pairing failed".into(),
+            Self::UnexpectedMessage { .. } | Self::PairingCancelled | Self::HostPairingClosed
+            | Self::Handshake(_) | Self::Crypto(_) | Self::HostIsV1 | Self::ClosedBeforeHandshake => self.to_string(),
+        }
+    }
+
     /// The attempt got an answer, not a connection failure: the host's AuthResult, or a pairing
     /// that reached the code prompt and was declined / cancelled / timed out / broke off. Retrying
     /// the same Mac on another address would not change it (and would spend another of the
@@ -721,7 +774,7 @@ impl ConnectError {
         matches!(self, ConnectError::Rejected(crate::protocol::AUTH_UNKNOWN_VIEWER))
     }
 
-    /// One-line status for the viewer window / log. `host` names the target.
+    /// One-line status for the viewer window. `host` names the target.
     pub fn user_message(&self, host: &str) -> String {
         use crate::protocol::*;
         match self {
@@ -773,6 +826,7 @@ impl std::fmt::Display for ConnectError {
             ConnectError::Io(e) => write!(f, "{e}"),
             ConnectError::Crypto(e) => write!(f, "{e}"),
             ConnectError::Protocol(s) => write!(f, "{s}"),
+            ConnectError::UnexpectedMessage { expected, tag } => write!(f, "expected {expected}, got message type 0x{tag:02x}"),
             ConnectError::Handshake(e) => write!(f, "{e}"),
             ConnectError::HostIsV1 => write!(f, "host answered with Glide v1"),
             ConnectError::ClosedBeforeHandshake => write!(f, "host closed the connection before the handshake"),
@@ -955,18 +1009,24 @@ fn timed<R: HasSocket>(r: &mut R, until: Instant) -> Timed<'_, R> {
     Timed { r, until, cancelled: None }
 }
 
-/// Read + decrypt + decode one host record during the auth phase (bounded size and time).
-fn read_host_msg(opener: &mut Opener, r: &mut BufReader<TcpStream>, buf: &mut Vec<u8>, max: usize, until: Instant) -> Result<HostMsg, ConnectError> {
+/// Keep the wire type for diagnostics. Never format a decoded message, even on a pairing error:
+/// it could be a nonce, clipboard data, a file or a meeting point link.
+fn read_host_msg(opener: &mut Opener, r: &mut BufReader<TcpStream>, buf: &mut Vec<u8>, max: usize, until: Instant) -> Result<(HostMsg, u8), ConnectError> {
     read_host_record(opener, timed(r, until), buf, max)
 }
 
-fn read_host_record(opener: &mut Opener, mut reader: impl Read, buf: &mut Vec<u8>, max: usize) -> Result<HostMsg, ConnectError> {
+fn read_host_record(opener: &mut Opener, mut reader: impl Read, buf: &mut Vec<u8>, max: usize) -> Result<(HostMsg, u8), ConnectError> {
     match opener.read_record_max_into(&mut reader, buf, max) {
         Ok(()) => {}
         Err(CryptoError::Io(e)) => return Err(ConnectError::Io(e)),
         Err(e) => return Err(ConnectError::Crypto(e)),
     }
-    HostMsg::decode_slice(buf).map_err(|e| ConnectError::Protocol(format!("bad host message: {e}")))
+    let msg = HostMsg::decode_slice(buf).map_err(|e| ConnectError::Protocol(format!("bad host message: {e}")))?;
+    Ok((msg, buf[0]))
+}
+
+fn unexpected_host_message(expected: &'static str, tag: u8) -> ConnectError {
+    ConnectError::UnexpectedMessage { expected, tag }
 }
 
 /// The port each system's host listens on, in the order in which an answer counts when an address
@@ -1102,7 +1162,7 @@ pub fn try_substitutes<T>(
     skip_substitute: &mut bool,
     attempt: &mut impl FnMut(TcpStream) -> Result<T, ConnectError>,
 ) -> Option<Result<T, ConnectError>> {
-    let (target, substitutes) = candidates.split_last()?;
+    let (_, substitutes) = candidates.split_last()?;
     if *skip_substitute {
         return None;
     }
@@ -1112,7 +1172,7 @@ pub fn try_substitutes<T>(
                 Ok(v) => return Some(Ok(v)),
                 Err(e) if e.is_final() => return Some(Err(e)),
                 Err(e) => {
-                    eprintln!("{cand} (tried first for {target}) failed before authenticating ({e}); using {target} from now on");
+                    crate::viewer_log!("alternate address failed before authentication ({}), trying the saved address", e.log_reason());
                     *skip_substitute = true;
                 }
             }
@@ -1239,9 +1299,9 @@ impl Connection {
         if pairing {
             // Still pre-auth: PairReveal must come within the same short deadline, and be small.
             let n_h = match read_host_msg(&mut opener, &mut reader, &mut buf, PAIR_REVEAL_MAX_RECORD, preauth) {
-                Ok(HostMsg::PairReveal { nonce }) => nonce,
-                Ok(HostMsg::AuthResult { code }) => return Err(ConnectError::Rejected(code)),
-                Ok(other) => return Err(ConnectError::Protocol(format!("expected PairReveal, got {other:?}"))),
+                Ok((HostMsg::PairReveal { nonce }, _)) => nonce,
+                Ok((HostMsg::AuthResult { code }, _)) => return Err(ConnectError::Rejected(code)),
+                Ok((_, tag)) => return Err(unexpected_host_message("PairReveal", tag)),
                 Err(ConnectError::Io(e)) if is_eof(&e) => return Err(ConnectError::PairingFailed("the host closed the connection".into())),
                 Err(e) => return Err(e),
             };
@@ -1260,7 +1320,7 @@ impl Connection {
                 peer: peer_label(&auth.target, inbound),
                 inbound: inbound.is_some(),
             };
-            crate::viewer_log!("pairing with {} ({}, host key {})", prompt.peer, prompt.target, prompt.host_fingerprint);
+            crate::viewer_log!("pairing: waiting for confirmation");
             // The host's verdict may arrive while the prompt is open (declined/timeout on the Mac),
             // and the whole pairing has a total deadline: a helper thread reads the verdict until
             // then and closes the prompt as soon as it has one (or time is up).
@@ -1282,8 +1342,8 @@ impl Connection {
                 let (r, _, _) = watcher.join().expect("pairing watcher");
                 let _ = stream.shutdown(Shutdown::Both);
                 return Err(match r {
-                    Ok(HostMsg::AuthResult { code }) if code != 0 => ConnectError::Rejected(code),
-                    Ok(other) => ConnectError::Protocol(format!("unexpected {other:?} during pairing")),
+                    Ok((HostMsg::AuthResult { code }, _)) if code != 0 => ConnectError::Rejected(code),
+                    Ok((_, tag)) => unexpected_host_message("a rejection before pairing confirmation", tag),
                     Err(ConnectError::Io(e)) if is_eof(&e) => ConnectError::PairingFailed("the host closed the connection".into()),
                     Err(ConnectError::Io(e)) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
                         ConnectError::PairingFailed("timed out waiting for the codes to be confirmed".into())
@@ -1305,9 +1365,9 @@ impl Connection {
             opener = op;
             reader = rd;
             match r {
-                Ok(HostMsg::AuthResult { code: 0 }) => {}
-                Ok(HostMsg::AuthResult { code }) => return Err(ConnectError::Rejected(code)),
-                Ok(other) => return Err(ConnectError::Protocol(format!("expected AuthResult, got {other:?}"))),
+                Ok((HostMsg::AuthResult { code: 0 }, _)) => {}
+                Ok((HostMsg::AuthResult { code }, _)) => return Err(ConnectError::Rejected(code)),
+                Ok((_, tag)) => return Err(unexpected_host_message("AuthResult", tag)),
                 Err(ConnectError::Io(e)) if is_eof(&e) => return Err(ConnectError::PairingFailed("the host closed the connection".into())),
                 Err(ConnectError::Io(e)) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
                     let _ = stream.shutdown(Shutdown::Both);
@@ -1315,21 +1375,21 @@ impl Connection {
                 }
                 Err(e) => return Err(ConnectError::PairingFailed(e.to_string())),
             }
-            eprintln!("paired with {} ({}, host key {})", prompt.peer, prompt.target, prompt.host_fingerprint);
+            crate::viewer_log!("pairing: confirmed on both computers");
             hello_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
             stream.write_all(&sealer.seal(&hello.encode()))?;
         }
 
         // <- ServerHello (or AuthResult != 0)
         let (host_name, config) = match read_host_msg(&mut opener, &mut reader, &mut buf, PREAUTH_MAX_RECORD, hello_deadline) {
-            Ok(HostMsg::ServerHello { version, host_name, config }) => {
+            Ok((HostMsg::ServerHello { version, host_name, config }, _)) => {
                 if version != crate::protocol::PROTOCOL_VERSION {
                     return Err(ConnectError::Protocol(format!("host speaks protocol version {version}")));
                 }
                 (crate::util::shown_name(&host_name), config)
             }
-            Ok(HostMsg::AuthResult { code }) => return Err(ConnectError::Rejected(code)),
-            Ok(other) => return Err(ConnectError::Protocol(format!("expected ServerHello, got {other:?}"))),
+            Ok((HostMsg::AuthResult { code }, _)) => return Err(ConnectError::Rejected(code)),
+            Ok((_, tag)) => return Err(unexpected_host_message("ServerHello", tag)),
             Err(ConnectError::Io(e)) if is_eof(&e) => {
                 return Err(ConnectError::Protocol("host closed the connection after the handshake".into()))
             }
@@ -1689,6 +1749,40 @@ pub(crate) mod tests {
             pairing: ui,
             inbound_pairing: Arc::new(|| true),
         }
+    }
+
+    #[test]
+    fn connection_log_omits_free_text_and_keys() {
+        use crate::away::{viewer::NoCall, NoLine};
+        let secret = "https://example.invalid/?token=sensitive\nforged";
+        for e in [
+            ConnectError::Resolve(secret.into()),
+            ConnectError::Protocol(secret.into()),
+            ConnectError::PairingFailed(secret.into()),
+            ConnectError::Io(std::io::Error::other(secret)),
+            ConnectError::Away { why: NoCall::Failed(secret.into()), silent: true },
+            ConnectError::Away { why: NoCall::Line(NoLine::Network(secret.into())), silent: false },
+            ConnectError::InboundPairingClosed { peer: secret.into() },
+        ] {
+            let line = e.log_reason();
+            assert!(!line.contains("sensitive") && !line.contains('\n'), "{line}");
+        }
+        let changed = ConnectError::HostKeyChanged { pinned: [1; 32], presented: [2; 32] };
+        assert_eq!(changed.log_reason(), "host key changed");
+        let timeout = ConnectError::PairingFailed(format!("timed out waiting for {secret}"));
+        assert_eq!(timeout.log_reason(), "pairing confirmation timed out");
+        assert_eq!(ConnectError::Refused { status: 3, version: 2 }.log_reason(), "handshake: rate limited (status 3, version 2)");
+        assert_eq!(ConnectError::Rejected(crate::protocol::AUTH_BUSY).log_reason(), "authentication: busy (AuthResult 5)");
+    }
+
+    #[test]
+    fn unexpected_host_message_reports_only_the_type() {
+        let key = [4; 32];
+        let record = Sealer::new(&key).seal(&HostMsg::PairReveal { nonce: [77; 32] }.encode());
+        let (_, tag) = read_host_record(&mut Opener::new(&key), &record[..], &mut vec![], PREAUTH_MAX_RECORD).unwrap();
+        let e = unexpected_host_message("ServerHello", tag);
+        assert_eq!(e.log_reason(), "expected ServerHello, got message type 0x09");
+        assert_eq!(e.to_string(), e.log_reason());
     }
 
     /// Run the fake host on a loopback listener and connect the viewer to it.

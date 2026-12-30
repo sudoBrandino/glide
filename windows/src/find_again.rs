@@ -7,7 +7,6 @@
 //! the same computer: without a pin nothing is tried, so a new key is never paired with this way.
 //! Nothing is announced and no addresses are scanned.
 
-use crate::handshake::fingerprint;
 use crate::net::{tcp_connect, ConnectError};
 use crate::tailscale::format_host_port;
 use std::net::{IpAddr, SocketAddr, TcpStream};
@@ -164,18 +163,18 @@ pub fn worth_looking(e: &ConnectError) -> bool {
 /// Tries `names` with the port of `target`, then the `others` that the computer is paired under. Some: the computer with the pinned key answered (or its
 /// verdict, `ConnectError::is_final`). None: not found; the caller reports what the saved address said.
 pub fn try_names<T>(target: &str, names: &[String], others: &[String], pinned: Option<[u8; 32]>, timeout: Duration, attempt: &mut impl FnMut(TcpStream) -> Result<T, ConnectError>) -> Option<Result<T, ConnectError>> {
-    let pinned = pinned?;
+    pinned?;
     let port = crate::net::parse_addr(target).parse::<SocketAddr>().ok().filter(|_| applies(target)).map(|a| a.port());
     let names = port.into_iter().flat_map(|port| names.iter().map(move |n| format_host_port(n, port)));
     for name in names.chain(others.iter().cloned()) {
         let Ok(stream) = tcp_connect(&name, timeout) else { continue };
         match attempt(stream) {
             Ok(v) => {
-                crate::viewer_log!("{target} didn't answer; found the computer with the pinned key {} as {name}", fingerprint(&pinned));
+                crate::viewer_log!("saved address failed, found the paired computer at another address");
                 return Some(Ok(v));
             }
             Err(e) if e.is_final() => return Some(Err(e)),
-            Err(e) => crate::viewer_log!("{name} isn't the computer saved as {target}, or didn't let us in ({e})"),
+            Err(e) => crate::viewer_log!("alternate address failed authentication ({})", e.log_reason()),
         }
     }
     None

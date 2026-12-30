@@ -545,10 +545,10 @@ pub fn accept_admitted_within(
                     e => e,
                 };
                 match classify(&e, roaming) {
-                    Outcome::Neutral => eprintln!("handshake from {peer} ended: {e} (not counted as a failed attempt)"),
+                    Outcome::Neutral => crate::viewer_log!("inbound handshake ended: {} (not counted as a failed attempt)", e.log_reason()),
                     Outcome::Failure => {
                         let d = backoff.failed_in(ip, exact, Instant::now(), weight);
-                        eprintln!("handshake from {peer} failed: {e}; refusing {ip} for {d:?}");
+                        crate::viewer_log!("inbound handshake failed: {}, refusing further attempts from this address for {d:?}", e.log_reason());
                     }
                 }
                 return Err(e);
