@@ -538,10 +538,11 @@ final class ViewerSession: NSObject, KeySink {
     /// Whether input for the ordinary session goes anywhere.
     private var inputReachesScreen: Bool { inputGate.isOpen && !secureScreenShown }
 
-    /// Only a direct session in a build that offers setup has a SecureSession. A port
-    /// number alone is too little to tell someone to install Windows services.
+    private var offersSecureScreens: Bool { SecureScreensRelease.offers(managed: cloud != nil, away: carrier != nil) }
+
+    /// A port number alone is too little to tell someone to install Windows services.
     private var setupSession: SecureSession? {
-        phase == .streaming && cloud == nil && adviceType == .windows ? secure : nil
+        phase == .streaming && offersSecureScreens && adviceType == .windows ? secure : nil
     }
 
     func menuState(for w: SessionWindow) -> SessionMenuState {
@@ -1580,10 +1581,11 @@ final class ViewerSession: NSObject, KeySink {
         let files = filesOn ? makeFiles(ch) : nil
         if files == nil { pasteHere.paste.disconnected(); keptClips.forget() }  // nothing goes on in a session without files
         self.files = files
-        let perms = cloud?.permissions
+        // Snapshot the route on the main thread before handing the receiver to the network queue.
+        let perms = cloud?.permissions, secureOffered = offersSecureScreens
         let handle = { [weak self, weak ch, weak feed] (d: Data) in
             guard let ch, let feed else { return }
-            self?.received(d, gen: gen, channel: ch, feed: feed, feeds: feeds, sound: sound, files: files, permissions: perms)
+            self?.received(d, gen: gen, channel: ch, feed: feed, feeds: feeds, sound: sound, files: files, permissions: perms, secureOffered: secureOffered)
         }
         if let carrier { feed.udp?.tunnelPort = { carrier.videoPort(for: $0) } }
         feed.udp?.interface = way?.interface
@@ -1741,7 +1743,9 @@ final class ViewerSession: NSObject, KeySink {
         // ClientHello has no bitrate. Ask for a non-default target after each ServerHello.
         sentBitrate = .automatic
         secure = nil
-        if SecureScreensRelease.offers(managed: cloud != nil) {
+        // Even on Away or in a build without the offer, honor an existing broker pin.
+        // The user must explicitly choose to continue without protection in this session.
+        if cloud == nil {
             do {
                 let s = try SecureSession(identity: identity, name: Host.current().localizedName ?? "Mac", pcKey: hostKey, address: target.pinKey, owner: self)
                 microphone?.setBlocked(!s.isNormalOpen)
@@ -1756,7 +1760,7 @@ final class ViewerSession: NSObject, KeySink {
         tellTurns()
         main.feed?.gate.openHello()
         var hello = ViewerHello.message(viewW: px.w, viewH: px.h, maxFps: fps, name: Host.current().localizedName ?? "Mac", clipboard: clip.on, files: files != nil, udp: main.feed?.udp != nil, hevc: MacVideo.decodesHEVC, sharp: mode == .hybrid,
-                                          managed: cloud != nil, microphone: microphone != nil, pastes: PasteMount.works)
+                                          managed: cloud != nil, away: carrier != nil, microphone: microphone != nil, pastes: PasteMount.works)
         if case .hello(let v, var caps, let w, let h, let mode, let f, let n) = hello {
             if let p = cloud?.permissions { caps = ManagedPermissions.viewerCaps(caps, p) }
             clip.hello(caps)
@@ -1785,9 +1789,9 @@ final class ViewerSession: NSObject, KeySink {
     /// serial decode queues, so `net` doesn't wait for a picture (`VideoBacklog`); non-video messages
     /// go to the main thread.
     private func received(_ d: Data, gen: Int, channel ch: SecureChannel, feed: PictureFeed, feeds: PictureFeeds, sound: SoundPlayer, files: ViewerFiles?,
-                          permissions: CloudPermissions?) {
+                          permissions: CloudPermissions?, secureOffered: Bool) {
         let gate = feed.gate, udp = feed.udp, log = feed.log
-        if SecureScreensRelease.offers(managed: cloud != nil), SecureOuter.isOuter(d) {
+        if secureOffered, SecureOuter.isOuter(d) {
             // The time counts here: the main thread may get to it late (§10.4).
             let arrived = SecureSession.now
             guard gate.isStreaming, let m = try? SecureOuter.decode(d) else { return }
@@ -3271,7 +3275,7 @@ final class ViewerSession: NSObject, KeySink {
 
 extension ViewerSession: SecureSessionOwner {
     func secureSend(_ m: SecureOuter) {
-        guard phase == .streaming else { return }
+        guard phase == .streaming, offersSecureScreens else { return }
         channel?.send(m.encoded)
     }
 

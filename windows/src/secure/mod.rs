@@ -1,10 +1,9 @@
 //! Administrator prompts and the lock screen (docs/PROTOCOL.md §10, docs/design/SECURE_DESKTOP.md):
 //! the inner connection between the viewer and the PC's broker.
 //!
-//! **Not in any release yet.** The module exists in tests and with the build feature
-//! `secure-screens` only. Until stage 2 is done, no released program may send `SecureCaps` or set
-//! caps bit 23: the viewer opens the normal session on the broker's word, and the service that
-//! checks the screen itself doesn't exist yet. `not_in_release` below and CI check that.
+//! The all-users Windows MSI builds this with `secure-screens` and installs the services
+//! disabled until setup. Portable and Store builds leave the feature off. CI checks both
+//! sets of programs after packaging.
 //!
 //! Everything but `win` is free of I/O, clocks and Windows calls.
 
@@ -57,15 +56,28 @@ mod tests {
     /// The build feature is off unless someone asks for it, and nothing outside this module knows
     /// the capability bit or the outer messages.
     #[test]
-    fn not_in_release() {
+    fn only_in_the_windows_msi() {
         let root = env!("CARGO_MANIFEST_DIR");
         let toml = std::fs::read_to_string(format!("{root}/Cargo.toml")).unwrap();
         let default = toml.lines().find(|l| l.trim_start().starts_with("default ="));
-        assert!(!default.is_some_and(|l| l.contains("secure-screens")), "secure-screens is on by default");
+        for feature in ["secure-screens", "test-hooks"] {
+            assert!(!default.is_some_and(|l| l.contains(feature)), "{feature} is on by default");
+        }
         for f in ["../.github/workflows/release.yml", "../tools/release.sh"] {
             if let Ok(t) = std::fs::read_to_string(format!("{root}/{f}")) {
                 assert!(!t.contains("--all-features"), "{f} builds every feature");
-                assert!(!t.contains("--features secure-screens"), "{f} builds secure-screens");
+                assert!(!t.contains("test-hooks"), "{f} enables test hooks");
+                let allowed = if f.ends_with("release.sh") {
+                    vec!["build_windows windows-msi --features secure-screens --bin glide-secure"]
+                } else {
+                    vec![]
+                };
+                // A release note can link to the guide. Count feature names in build arguments,
+                // including comma-separated Cargo features, without counting URL fragments.
+                let uses: Vec<_> = t.lines().map(str::trim).filter(|line| {
+                    line.split([' ', '\t', ',', '=', '\'', '"', '/']).any(|arg| arg == "secure-screens")
+                }).collect();
+                assert_eq!(uses, allowed, "{f} must isolate secure-screens to the MSI build");
             }
         }
         for f in ["../mac/Package.swift", "../.github/workflows/release.yml", "../tools/release.sh"] {

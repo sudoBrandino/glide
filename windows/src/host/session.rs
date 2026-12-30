@@ -381,7 +381,7 @@ pub trait Platform {
     fn pads(&self) -> Option<Arc<dyn PadDesk>> {
         None
     }
-    /// What shows administrator prompts and the lock screen (PROTOCOL.md §10). In no release yet.
+    /// What shows administrator prompts and the lock screen (PROTOCOL.md §10).
     #[cfg(any(test, feature = "secure-screens"))]
     fn broker(&self) -> Option<Arc<dyn crate::secure::agent::Broker>> {
         None
@@ -727,7 +727,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
         f.begin(false); // unless clipboard sync did
     }
     let sound_switch = Arc::new(AudioSwitch::default());
-    let secure = start_secure_screens(platform, &tx, hello.codec_caps, perms.is_some());
+    let secure = start_secure_screens(platform, &tx, hello.codec_caps, perms.is_some(), away.is_some());
     // (Never in a Glide Cloud session, §14.) Where somebody here is asked first, it is offered after that.
     let offered = hello.codec_caps & CAP_MICROPHONE != 0 && perms.is_none() && opts.microphone;
     let opus = if hello.codec_caps & CAP_AUDIO_OPUS != 0 { SOUND_CAPS_OPUS } else { 0 };
@@ -1021,12 +1021,17 @@ fn sharp_config(base: VideoConfig) -> VideoConfig {
 /// Takes a message if it is of the types that it carries.
 type Carries = Box<dyn Fn(&[u8]) -> bool + Send>;
 
-/// Carries the viewer's connection to the broker. Not in a managed session: there only the organization says what a
-/// viewer may do, and the broker doesn't know it.
+/// Only a direct paired session may reach the broker. Decide from the authenticated
+/// route here even if a managed or Away viewer advertises the capability.
 #[cfg(any(test, feature = "secure-screens"))]
-fn start_secure_screens<P: Platform>(platform: &P, tx: &Sender, caps: u32, managed: bool) -> Option<Carries> {
+fn allows_secure_screens(caps: u32, managed: bool, away: bool) -> bool {
+    !managed && !away && caps & crate::secure::agent::CAP_SECURE_SCREENS != 0
+}
+
+#[cfg(any(test, feature = "secure-screens"))]
+fn start_secure_screens<P: Platform>(platform: &P, tx: &Sender, caps: u32, managed: bool, away: bool) -> Option<Carries> {
     use crate::secure::{agent, outer};
-    if caps & agent::CAP_SECURE_SCREENS == 0 || managed {
+    if !allows_secure_screens(caps, managed, away) {
         return None;
     }
     let tx = tx.clone();
@@ -1041,7 +1046,7 @@ fn start_secure_screens<P: Platform>(platform: &P, tx: &Sender, caps: u32, manag
 }
 
 #[cfg(not(any(test, feature = "secure-screens")))]
-fn start_secure_screens<P: Platform>(_: &P, _: &Sender, _: u32, _: bool) -> Option<Carries> {
+fn start_secure_screens<P: Platform>(_: &P, _: &Sender, _: u32, _: bool, _: bool) -> Option<Carries> {
     None
 }
 
@@ -4737,6 +4742,16 @@ pub(crate) mod tests {
             v.join();
         }
         assert_eq!(types[0][0], types[1][0], "both start with the same ServerHello");
+    }
+
+    #[test]
+    fn secure_screens_require_a_direct_session() {
+        let caps = CAP_H264_420 | crate::secure::agent::CAP_SECURE_SCREENS;
+        assert!(allows_secure_screens(caps, false, false));
+        assert!(!allows_secure_screens(CAP_H264_420, false, false));
+        assert!(!allows_secure_screens(caps, false, true));
+        assert!(!allows_secure_screens(caps, true, false));
+        assert!(!allows_secure_screens(caps, true, true));
     }
 
     /// With a broker on this computer (only in a build with `secure-screens`), and next to the ordinary session.

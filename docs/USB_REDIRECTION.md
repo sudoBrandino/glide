@@ -592,8 +592,10 @@ following commands with administrator privileges"). usbipd offers two ways:
 
 **Glide uses `bind` for the device the user picked, with one UAC prompt naming Glide.**
 Only the protected MSI copy in Program Files runs as administrator. If Glide can't confirm
-that installation, it asks you to install or repair the Windows MSI for all users and try
-again. No administrator prompt opens and devices already shared stay shared. Attaching a device that
+that installation, install Glide for all users with the
+Windows MSI. For an [upgrade](INSTALL.md#5-update), run a newer MSI over the existing installation
+to preserve Secure Screens grants. No administrator prompt opens for a refused USB request
+and devices already shared stay shared. Attaching a device that
 is already shared and repairing just the firewall rule don't require the Glide MSI.
 The [Store package](#open-questions) still can't request administrator approval.
 
@@ -733,7 +735,7 @@ Each phase is one or a few small PRs. Estimates are for one developer.
 2. Register the explicit App ID `dev.brandino.glide.host` (profiles need it).
 3. File [Appendix A](#appendix-a-feedback-assistant-request-usb-host-controller-interface) and
    [Appendix B](#appendix-b-capability-request-hid-virtual-device) the same day.
-4. Drop `mac` from `GLIDE_ALLOW_UNSIGNED`; fill the PPPC profile's team ID
+4. Verify Developer ID signing and notarization. Fill in the PPPC profile's team ID
    (`tools/fill-mdm-profiles.sh`).
 5. Expect every Mac to ask for Screen Recording and Accessibility once more after the first Developer
    ID release: the signing identity, and so the designated requirement the grants are tied to,

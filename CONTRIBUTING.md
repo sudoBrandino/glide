@@ -123,13 +123,12 @@ To cut a release (maintainers):
    `SHA256SUMS` to `dist/release/X.Y.Z/`. It runs the host selftest and `cargo test` first, and
    reads `.dev/build.env` like the other packaging scripts. Leave `GLIDE_BUNDLE_ID` at its default
    for a public build.
-3. Check signing. A tag release needs every Developer ID, notarization and Azure signing secret
-   in the protected `release` environment; the workflow's preflight fails first and names any
-   missing group. Until they exist, a release can ship self-signed (Mac) or unsigned (Windows)
-   only by setting the repository variable `GLIDE_ALLOW_UNSIGNED` (`mac`, `windows` or
-   `mac,windows`) before tagging; read the risks in
-   [`docs/RELEASING.md`](docs/RELEASING.md#releasing-without-production-signing) first, and
-   delete the variable once the draft is built.
+3. Check signing in the protected `release` environment. Mac releases require Developer ID
+   signing and Apple notarization. Check the Windows signer for both executables and the MSI.
+   Only with explicit approval for one unsigned Windows release, follow the
+   [signing exception procedure](docs/RELEASING.md#releasing-without-production-signing)
+   to bind `GLIDE_UNSIGNED_WINDOWS_FOR` to the exact tag and full commit SHA before tagging.
+   Remove the variable after both preflights pass.
 4. Tag the merge commit and push the tag (only repository admins can push `v*` tags):
    `git tag -a vX.Y.Z -m "Glide X.Y.Z" && git push origin vX.Y.Z`. The
    [release workflow](.github/workflows/release.yml) checks that the tag matches `VERSION` and

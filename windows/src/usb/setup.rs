@@ -298,7 +298,7 @@ pub fn exit_text(code: Option<i32>) -> &'static str {
         Some(EXIT_NO_RULE) => "Glide couldn't put its firewall rule for usbipd in place, so it shared nothing new. A device you shared before is still shared, and other computers on the network may be able to use it: try Repair again, or stop sharing it.",
         Some(EXIT_NO_USBIPD) => "usbipd-win isn't installed.",
         Some(EXIT_PACKAGED) => "The Microsoft Store version of Glide can't change Windows Firewall or share devices yet. Use the installer (MSI) version for USB devices.",
-        Some(EXIT_NEEDS_MSI) => "To share or stop sharing USB devices, install or repair Glide for all users with the Windows MSI in Program Files, then try again. Devices already shared are still shared.",
+        Some(EXIT_NEEDS_MSI) => "Glide couldn't verify its installation in Program Files. To share or stop sharing USB devices, install Glide for all users with the Windows MSI or upgrade with a newer MSI. Devices already shared are still shared.",
         Some(EXIT_USAGE) => "Glide's USB setup step didn't understand its options.",
         Some(EXIT_UNSAFE) => "usbipd-win's files or folders can be changed without administrator rights, so Glide won't run it as administrator. Reinstall usbipd-win in Program Files.",
         Some(EXIT_UNBIND_FAILED) => "usbipd-win couldn't stop sharing a device, so it may still be shared. Try again, or run usbipd unbind as administrator.",

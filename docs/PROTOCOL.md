@@ -3164,10 +3164,9 @@ UdpClose   {epoch 1, no resync}     b3 0100 02
 
 ## 10. Secure screens (v1.13)
 
-**Status: not in any release.** The rules of both sides exist (`windows/src/secure/`,
-`SecureScreens.swift`), but nothing offers them yet: the service that checks the PC's screen itself is
-still missing. Lets a Mac see and answer a Windows PC's administrator prompts and lock screen. Why it is
-built this way: [design/SECURE_DESKTOP.md](design/SECURE_DESKTOP.md).
+Starting with Glide 1.1.1, a packaged Mac viewer and the all-users Windows MSI support
+[Secure Screens](WINDOWS_HOST.md#secure-screens) on direct connections. The PC grants access
+to administrator prompts and unlocking separately. See the [design](design/SECURE_DESKTOP.md).
 
 The host process that ends the normal session (the **agent**) runs as the user, so any program of that
 user can take it over. It is **not trusted** here. The viewer has a second, *inner* connection to the
@@ -3178,7 +3177,7 @@ delay, drop or end them, but not read, change or forge them. Every rule below as
 
 ClientHello `codec_caps` bit **23** = `SECURE_SCREENS`. A host with a broker answers such a viewer with
 `SecureCaps` after `ServerHello`, or later if the PC is set up while the session runs, and again when the flags
-change. Managed sessions (Glide Cloud) and view-only ones don't use this section.
+change. Managed sessions (Glide Cloud), Away tunnels and view-only sessions don't use this section.
 Whether a session is one of those is decided by what the viewer itself knows, never by what the host says.
 
 | dir | type | name | payload |

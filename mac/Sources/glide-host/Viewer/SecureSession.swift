@@ -5,7 +5,7 @@ import Foundation
 import GlideCore
 
 // A PC's administrator prompts and lock screen in a viewer session (docs/PROTOCOL.md §10): what
-// GlideCore's `SecureScreens` decides, carried out. In no release yet (`SecureScreensRelease`).
+// GlideCore's `SecureScreens` decides, carried out.
 
 /// The file with the PCs that this Mac was set up with.
 enum SecureStore {
@@ -29,7 +29,7 @@ enum SecureStore {
 
     /// Whether *Forget* has something to do for this PC. `pcKey`: nil if it isn't paired any more.
     static func isSetUp(pcKey: Data?, address: String) -> Bool {
-        SecureScreensRelease.offered && (try? load())?.broker(pcKey: pcKey ?? Data(), address: address) != nil
+        (try? load())?.broker(pcKey: pcKey ?? Data(), address: address) != nil
     }
 
     /// Returns what went wrong.

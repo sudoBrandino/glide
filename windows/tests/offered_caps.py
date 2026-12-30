@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """CI: runs a finished Glide.exe as the controlled PC and as the viewer, and checks what it offers on
-the wire: nothing of secure screens (docs/PROTOCOL.md §10), which no release may have yet. That is caps
+the wire: without a configured broker, neither Windows build offers secure screens (docs/PROTOCOL.md §10).
+The Windows viewer never offers it, even in the separate Secure Screens MSI. Check caps
 bit 23 in the viewer's ClientHello, and any message 0xC0-0xCF from the host to a viewer that sets it.
 The viewer must offer controllers, touch and pen (§11, §3.10; caps bits 26 and 28).
 

@@ -13,6 +13,7 @@
 #   tools/release.sh viewer-build    cargo test + cross-build; Glide.exe and the forwarders
 #                                    glide-client.exe and glide-host.exe into <out>/windows/ (the
 #                                    release workflow signs them there)
+#   tools/release.sh msi-build       the four programs for the all-users MSI only, in <out>/windows-msi/
 #   tools/release.sh viewer-zip      the Windows zip from <out>/windows/ (needs zip or 7z)
 #   tools/release.sh linux           Glide-<ver>-arch-linux-x64.pkg.tar.zst (Arch Linux only, not as
 #                                    root: makepkg, with the FFmpeg installed there)
@@ -32,7 +33,8 @@
 #   tools/release.sh fold            puts the entries in changelog.d/ under [Unreleased] in
 #                                    CHANGELOG.md and deletes the files (tools/changelog.py)
 #
-# The Windows MSI is built on Windows, after viewer-build: pwsh packaging/windows/build-msi.ps1.
+# After msi-build, sign those four programs separately, then on Windows run
+# pwsh packaging/windows/build-msi.ps1 -SecureScreens -StrictIce -ExeDir <out>/windows-msi
 #
 # Options (environment):
 #   GLIDE_RELEASE_OUT=DIR     output folder (default: dist/release/<version>)
@@ -351,7 +353,23 @@ cmd_viewer() {
 }
 
 cmd_viewer_build() {
-  mkdir -p "$OUT/windows"
+  build_windows windows
+}
+
+# Only this command can select the service and the feature. Keep both the Cargo outputs
+# and the signing inputs separate, even when building the zip and MSI in the same checkout.
+cmd_msi_build() {
+  build_windows windows-msi --features secure-screens --bin glide-secure
+}
+
+build_windows() {
+  local variant="$1" target_dir="$ROOT/windows/target"
+  shift
+  local exes=("${WINDOWS_EXES[@]}")
+  if [[ "$variant" == windows-msi ]]; then
+    target_dir="$target_dir/msi"
+    exes+=(glide-secure.exe)
+  fi
   ensure_cargo
   if [[ "${GLIDE_SKIP_TESTS:-0}" != 1 ]]; then
     say "viewer: cargo test"
@@ -361,20 +379,31 @@ cmd_viewer_build() {
     fi
     grep -E '^test result' "$log"; rm -f "$log"
   fi
-  say "viewer: cross-build $TARGET"
-  (cd "$ROOT/windows" && cargo build --locked --release --target "$TARGET")
-  local exe=""
-  for exe in "${WINDOWS_EXES[@]}"; do
-    [[ -f "$ROOT/windows/target/$TARGET/release/$exe" ]] || die "build produced no $exe"
+  say "$variant: cross-build $TARGET"
+  (cd "$ROOT/windows" && cargo build --locked --release --target "$TARGET" --target-dir "$target_dir" \
+    --no-default-features --bin Glide --bin glide-client --bin glide-host "$@")
+  local exe="" bin="$target_dir/$TARGET/release" dlls
+  for exe in "${exes[@]}"; do
+    [[ -f "$bin/$exe" ]] || die "build produced no $exe"
     # Static CRT (+crt-static in windows/.cargo/config.toml): no MinGW runtime DLLs allowed.
     if command -v x86_64-w64-mingw32-objdump >/dev/null; then
-      if x86_64-w64-mingw32-objdump -p "$ROOT/windows/target/$TARGET/release/$exe" | grep -iE 'DLL Name: (libgcc|libwinpthread|libstdc)'; then
+      dlls="$(x86_64-w64-mingw32-objdump -p "$bin/$exe" | sed -n 's/.*DLL Name: //p' | tr '[:upper:]' '[:lower:]')"
+      if grep -E '^(libgcc|libwinpthread|libstdc)' <<< "$dlls"; then
         die "$exe links MinGW runtime DLLs"
       fi
+      # Match CI's cross-secure check on the actual service about to ship.
+      if [[ "$exe" == glide-secure.exe ]] && grep -vxE '(kernel32|ntdll|advapi32|oleaut32|wevtapi|bcryptprimitives|msvcrt|api-ms-win-(core|crt)-[a-z0-9-]+)\.dll' <<< "$dlls"; then
+        die "$exe has unexpected imports"
+      fi
+    elif [[ "$exe" == glide-secure.exe ]]; then
+      die "checking $exe requires x86_64-w64-mingw32-objdump"
     fi
-    cp "$ROOT/windows/target/$TARGET/release/$exe" "$OUT/windows/$exe"
   done
-  echo "wrote $OUT/windows/${WINDOWS_EXES[*]}"
+  mkdir -p "$OUT/$variant"
+  for exe in "${exes[@]}"; do
+    cp "$bin/$exe" "$OUT/$variant/$exe"
+  done
+  echo "wrote $OUT/$variant/${exes[*]}"
 }
 
 # The Windows zip, from the exes in <out>/windows/ (signed by then in the release workflow).
@@ -455,7 +484,7 @@ cmd_notes() {
   body="$(changelog_section "$VERSION" | sed -E "s#\]\((docs/|meet/|ios/|[A-Z]+\.md)#]($blob/\1#g")"
   [[ -n "${body//[[:space:]]/}" ]] || die "CHANGELOG.md has no '## [$VERSION]' section"
   {
-    # A tag release gets here only under the GLIDE_ALLOW_UNSIGNED override (docs/RELEASING.md).
+    # A tag release gets here only with an explicit signing exception (docs/RELEASING.md).
     if [[ $notarized != 1 || $pkgs_notarized != 1 || $signed != 1 ]]; then
       echo "> [!WARNING]"
       echo "> **Unsigned/self-signed build.**"
@@ -469,7 +498,8 @@ cmd_notes() {
       fi
       if [[ $signed != 1 ]]; then
         echo "> The Windows exes and the MSI are not code-signed: SmartScreen warns before they run and"
-        echo "> the publisher shows as unknown. Smart App Control in Windows 11 can block them without a way around it:"
+        echo "> Windows shows **Unknown publisher**. The MSI adds privileged services that start disabled"
+        echo "> on a fresh install. Verify the download before approving setup. If Smart App Control blocks it,"
         echo "> then use the app from the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW), which is signed by Microsoft."
       fi
       echo "> Check every download against \`SHA256SUMS\` and its build provenance:"
@@ -536,6 +566,9 @@ cmd_notes() {
     else
       echo "**Windows:** get Glide from the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW), run the PowerShell line below, or download the zip, extract it to a folder you'll keep and run \`Glide.exe\`. Add a computer and click **Pair**."
     fi
+    echo
+    echo "**Secure Screens:** use the all-users Windows MSI and the Mac app. The ZIP and Store editions"
+    echo "do not include these services. [Set up unlocking and administrator prompts]($blob/docs/WINDOWS_HOST.md#secure-screens)."
     echo
     echo "**Organizations:** the \`.pkg\` and \`.msi\` installers, configuration profiles and Group Policy"
     echo "templates are described in the [deployment guide]($blob/docs/DEPLOYMENT.md)."
@@ -649,6 +682,7 @@ case "${1:-all}" in
   pkg) cmd_pkg ;;
   viewer) cmd_viewer ;;
   viewer-build) cmd_viewer_build ;;
+  msi-build) cmd_msi_build ;;
   viewer-zip) cmd_viewer_zip ;;
   linux) cmd_linux ;;
   linux-any) "$ROOT/tools/build-linux-packages.sh" "$OUT" ;;

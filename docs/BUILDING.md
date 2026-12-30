@@ -7,8 +7,9 @@ change, read [CONTRIBUTING.md](../CONTRIBUTING.md) as well.
 ## Requirements
 
 - **Host:** macOS 15 or later. Only Apple silicon has hardware HEVC 4:4:4 encode; Intel Macs use `fast`
-  mode. Building
-  needs Swift 6, either from Xcode or the Command Line Tools.
+  mode. Plain Swift package builds need Swift 6 from Xcode or the Command Line Tools.
+  Packaging Glide.app requires stable Xcode 27.3 (27C47). Set `DEVELOPER_DIR` to its
+  `Contents/Developer` folder and run `tools/check-xcode.sh` to verify the selection.
 - **Viewer:** Windows 10/11. Without a GPU that decodes HEVC, or without the "HEVC Video
   Extensions" from the Microsoft Store, it uses H.264. The HEVC 4:4:4 decode needed for hybrid and
   sharp mode requires those extensions and a recent NVIDIA or Intel GPU.

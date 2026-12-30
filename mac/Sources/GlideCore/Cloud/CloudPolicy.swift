@@ -364,6 +364,7 @@ public enum ManagedPermissions {
     /// ClientHello caps a viewer may advertise for these permissions (drops what it may not use).
     public static func viewerCaps(_ caps: CodecCaps, _ p: CloudPermissions) -> CodecCaps {
         var c = caps
+        c.remove(.secureScreens)  // never in a managed session, even with full control (§10.1)
         c.remove(.microphone)  // never in a managed session (PROTOCOL.md §14)
         func usable(_ d: DataDirection) -> Bool { d.toViewerAllowed || (p.control && d.toHostAllowed) }
         if !usable(p.clipboard) { c.subtract([.clipboard, .clipboardPrivacy, .clipboardSwitch]) }  // the others mean nothing without clipboard

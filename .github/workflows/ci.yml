@@ -269,18 +269,15 @@ jobs:
         id: signing
         background: true
         run: tools/test-mac-sign.sh
-      - name: Build (release)
-        working-directory: mac
-        # The default build backend is used when it works; fall back to the native backend
-        # (needed with Command Line Tools-only setups, see README).
+      - name: Build and check the packaged Mac viewer (native, ad hoc)
+        # Use the release compiler options and run the signed viewer's ClientHello check.
+        # The universal release dry run also checks the cross-built slice.
+        env:
+          GLIDE_SIGN_ID: "-"
+          GLIDE_BUILD_ENV: /dev/null
         run: |
-          if ! swift build -c release; then
-            echo "::warning::default build system failed; retrying with --build-system native"
-            swift build -c release --build-system native
-          fi
-          BIN="$(swift build -c release --show-bin-path 2>/dev/null || echo "$PWD/.build/release")"
-          [ -x "$BIN/glide-selftest" ] || BIN="$PWD/.build/release"
-          echo "MAC_BIN=$BIN" >> "$GITHUB_ENV"
+          GLIDE_APP_OUT="$RUNNER_TEMP/Glide.app" tools/make-host-app.sh
+          echo "MAC_BIN=$PWD/mac/.build/release" >> "$GITHUB_ENV"
       - name: Tool checks passed
         wait: tools
       - name: Signing checks passed

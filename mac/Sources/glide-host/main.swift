@@ -178,6 +178,22 @@ if let current = Bundle.main.executablePath,
     FileHandle.standardError.write(Data("warning: couldn't run \(inApp) (\(String(cString: strerror(errno)))); continuing outside the app\n".utf8))
 }
 
+#if GLIDE_SECURE_SCREENS
+// Packaging runs the signed viewer before distribution. Exercise ClientHello without
+// opening the user's settings, pairing store, control socket or a network connection.
+if GlideAppBundle.command(argv0: CommandLine.arguments[0]) == .viewer,
+   CommandLine.arguments.dropFirst().elementsEqual([SecureScreensRelease.checkArgument]) {
+    func bit23(managed: Bool, away: Bool) -> Int {
+        let hello = ViewerHello.message(viewW: 1920, viewH: 1080, maxFps: 60, name: "mac",
+                                        clipboard: false, files: false, udp: false, managed: managed, away: away)
+        guard case let .hello(_, caps, _, _, _, _, _)? = try? ClientMessage.decode(hello.encoded) else { exit(1) }
+        return Int((caps.rawValue >> 23) & 1)
+    }
+    print("direct=\(bit23(managed: false, away: false)) managed=\(bit23(managed: true, away: false)) away=\(bit23(managed: false, away: true))")
+    exit(0)
+}
+#endif
+
 // Before anything can create it: whether host.json was already there decides the switch on an
 // upgrade (AllowControl.initial).
 let hostConfigExisted = FileManager.default.fileExists(atPath: HostConfig.url.path)

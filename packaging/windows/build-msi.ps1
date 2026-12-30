@@ -9,7 +9,7 @@ Runs on Windows (the release workflow's windows job); WiX does not build MSIs el
   -ExeDir   folder with Glide.exe, glide-client.exe and glide-host.exe (default: <OutDir>\windows, where
             tools/release.sh viewer-build puts them). Each must be an x64 Glide binary matching
             VERSION and its original filename. Sign them first: the MSI embeds them.
-  -SecureScreens  with the services for the lock screen (wix/SecureScreens.wxs). Not for a release yet. Then
+  -SecureScreens  with the services for the lock screen (wix/SecureScreens.wxs). When enabled,
             glide-secure.exe has to be in ExeDir too, and all exes built with the feature secure-screens.
   -StrictIce  fail the build (leaving any previous MSI intact) when ICE validation reports errors. Off by
             default for local builds without the Windows Installer service. CI and release builds require it.
