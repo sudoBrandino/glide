@@ -26,6 +26,7 @@ fn sharing_and_every_way_to_stop_sharing_require_a_checked_program() {
     }
     let advice = exit_text(Some(EXIT_NEEDS_MSI));
     assert!(advice.contains("MSI") && advice.contains("Program Files") && advice.contains("still shared"));
+    assert!(!advice.to_ascii_lowercase().contains("repair"));
     assert!(!is_caveat(EXIT_NEEDS_MSI));
 }
 
