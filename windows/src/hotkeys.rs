@@ -37,6 +37,12 @@ impl Action {
     pub fn from_u8(v: u8) -> Option<Action> {
         TABLE.iter().map(|t| t.1).find(|a| *a as u8 == v)
     }
+    /// For hints in Settings that refer to a particular action.
+    pub(crate) fn accelerator(self) -> String {
+        let binding = TABLE.iter().find(|t| t.1 == self).expect("every action has a hotkey");
+        accelerator(binding.0)
+    }
+
     /// Name used by the `GLIDE_TEST_ACTIONS` test hook.
     pub fn from_name(s: &str) -> Option<Action> {
         Some(match s.trim().to_ascii_lowercase().as_str() {
@@ -77,26 +83,47 @@ pub const KEY_F11: u16 = 0x44;
 pub const KEY_RIGHT: u16 = 0x4F;
 pub const KEY_LEFT: u16 = 0x50;
 
-/// Hotkey table: (letter usage, action, description) — all with Ctrl+Alt+Shift.
+/// Physical key, action and explanation for both Settings and command-line help.
+/// All of these use Ctrl+Alt+Shift. The two other fullscreen keys are matched separately.
 pub const TABLE: &[(u16, Action, &str)] = &[
-    (KEY_H, Action::ToggleHud, "Ctrl+Alt+Shift+H  toggle the stats overlay"),
-    (KEY_M, Action::CycleMode, "Ctrl+Alt+Shift+M  cycle stream mode fast → hybrid → sharp"),
-    (KEY_F, Action::ToggleFullscreen, "Ctrl+Alt+Shift+F  toggle fullscreen (also F11, Alt+Enter)"),
-    (KEY_K, Action::ToggleKeyboardCapture, "Ctrl+Alt+Shift+K  release/recapture the keyboard (released: keys go to Windows)"),
-    (KEY_R, Action::RequestKeyframe, "Ctrl+Alt+Shift+R  request a keyframe (fix a smeared picture)"),
-    (KEY_D, Action::Reconnect, "Ctrl+Alt+Shift+D  disconnect and reconnect"),
-    (KEY_A, Action::ToggleMute, "Ctrl+Alt+Shift+A  mute / unmute audio"),
-    (KEY_SPACE, Action::OpenMenu, "Ctrl+Alt+Shift+Space  open the Glide menu at the mouse pointer"),
-    (KEY_V, Action::PullFiles, "Ctrl+Alt+Shift+V  paste files copied on the other computer (saved to Downloads\\Glide)"),
-    (KEY_X, Action::CancelFiles, "Ctrl+Alt+Shift+X  cancel the file transfer"),
-    (KEY_L, Action::LatencyTest, "Ctrl+Alt+Shift+L  latency test: read the host's test pattern (glide-probe --pattern-only)"),
-    (KEY_RIGHT, Action::NextDisplay, "Ctrl+Alt+Shift+→  show the next display (to the right)"),
-    (KEY_LEFT, Action::PrevDisplay, "Ctrl+Alt+Shift+←  show the previous display (to the left)"),
-    (KEY_G, Action::ToggleRelativeMouse, "Ctrl+Alt+Shift+G  relative mouse for games / 3D apps (hides and locks the pointer)"),
+    (KEY_SPACE, Action::OpenMenu, "Open the Glide menu"),
+    (KEY_F, Action::ToggleFullscreen, "Enter or leave full screen (also F11 or Alt+Enter)"),
+    (KEY_K, Action::ToggleKeyboardCapture, "Switch which computer gets the keyboard"),
+    (KEY_A, Action::ToggleMute, "Mute or unmute sound"),
+    (KEY_H, Action::ToggleHud, "Show or hide connection details"),
+    (KEY_M, Action::CycleMode, "Switch between Fast, Hybrid and Sharp"),
+    (KEY_R, Action::RequestKeyframe, "Refresh a blurry picture"),
+    (KEY_LEFT, Action::PrevDisplay, "Show the previous display"),
+    (KEY_RIGHT, Action::NextDisplay, "Show the next display"),
+    (KEY_V, Action::PullFiles, "Receive files copied on the other computer"),
+    (KEY_X, Action::CancelFiles, "Cancel the file transfer"),
+    (KEY_D, Action::Reconnect, "Disconnect and reconnect"),
+    (KEY_G, Action::ToggleRelativeMouse, "Lock or release the pointer for games and 3D apps"),
+    (KEY_L, Action::LatencyTest, "Start or stop the latency test"),
 ];
 
+/// Read the key from the same HID usage the viewer matches. Letter usages are consecutive.
+pub(crate) fn accelerator(usage: u16) -> String {
+    let mut keys = String::from("Ctrl+Alt+Shift+");
+    match usage {
+        KEY_SPACE => keys.push_str("Space"),
+        KEY_LEFT => keys.push('←'),
+        KEY_RIGHT => keys.push('→'),
+        KEY_A..=0x1D => keys.push(char::from(b'A' + (usage - KEY_A) as u8)),
+        _ => unreachable!("missing hotkey label for {usage}"),
+    }
+    keys
+}
+
 pub fn help() -> String {
-    TABLE.iter().map(|t| format!("  {}", t.2)).collect::<Vec<_>>().join("\n")
+    TABLE.iter().map(|&(usage, action, about)| {
+        let detail = match action {
+            Action::RequestKeyframe => " (request a keyframe)",
+            Action::LatencyTest => " (run glide-probe --pattern-only on the other computer)",
+            _ => "",
+        };
+        format!("  {}  {about}{detail}", accelerator(usage))
+    }).collect::<Vec<_>>().join("\n")
 }
 
 /// Physical modifier state.
@@ -205,6 +232,38 @@ mod tests {
         assert_eq!(match_hotkey(Mods { alt: true, ..Default::default() }, KEY_ENTER), Some(Action::ToggleFullscreen));
         assert_eq!(match_hotkey(Mods::default(), KEY_ENTER), None);
         assert_eq!(match_hotkey(Mods { alt: true, ctrl: true, ..Default::default() }, KEY_ENTER), None);
+    }
+
+    #[test]
+    fn advertised_shortcuts_match_the_menu_and_run_once_before_remapping() {
+        use crate::input::{KeyCtx, KeyOutcome, KeyRouter};
+        use crate::menu_model::{build, system_items, to_text, MenuState};
+
+        let state = MenuState { connected: true, files_on: true, displays: Some(Default::default()), ..Default::default() };
+        let menu = to_text(&build(&state)) + &to_text(&system_items(&state));
+        let help = help();
+        for &(usage, action, about) in TABLE {
+            let keys = accelerator(usage);
+            assert_eq!(action.accelerator(), keys);
+            let key = keys.strip_prefix("Ctrl+Alt+Shift+").unwrap();
+            let name = match key {
+                "←" => "left",
+                "→" => "right",
+                _ => key,
+            };
+            assert_eq!(Action::from_name(name), Some(action), "{keys}");
+            assert!(menu.contains(&keys), "{keys}");
+            assert!(help.contains(&format!("{keys}  {about}")));
+
+            let mut router = KeyRouter::default();
+            let ctx = KeyCtx { forwarding: true, ctrl_as_cmd: true, locks_local: false };
+            for m in [HID_LCTRL, HID_RALT, HID_RSHIFT] {
+                router.on_key(m, m, true, ctx);
+            }
+            assert_eq!(router.on_key(usage, usage, true, ctx), KeyOutcome::Hotkey(action));
+            assert_eq!(router.on_key(usage, usage, true, ctx), KeyOutcome::Swallow);
+            assert_eq!(router.on_key(usage, usage, false, ctx), KeyOutcome::Swallow);
+        }
     }
 
     #[test]
