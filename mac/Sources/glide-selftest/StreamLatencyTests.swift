@@ -12,6 +12,54 @@ func streamLatencyTests() {
     recaptureTests()
     governorTests()
     tuningTests()
+    hybridRefinementTests()
+}
+
+private func hybridRefinementTests() {
+    print("hybrid sharp frames:")
+    var s = HybridRefinement()
+    func wait(_ now: UInt64, retry: UInt64 = 250_000) -> UInt64? {
+        s.delayUs(now: now, screenArea: 1_000_000, settleUs: 200_000, retryUs: retry)
+    }
+    check(wait(0) == nil, "sharp: nothing to do before the first picture")
+    s.largeChange(at: 0)
+    check(wait(25_000) == 175_000, "sharp: a full frame's encode counts toward the settle delay")
+    s.smallChange(area: 100, now: 190_000)
+    check(wait(199_999) == 1 && wait(200_000) == 0, "sharp: a caret doesn't delay a whole picture")
+    s.begin(now: 200_000)
+    check(wait(500_000) == nil && !s.outdated, "sharp: one screenshot or encode at a time")
+    s.largeChange(at: 510_000)
+    s.largeChange(at: 505_000)  // an older base encode finished after the change
+    check(s.outdated, "sharp: scrolling during capture or encode makes the IDR obsolete")
+    s.finish(sent: false)
+    check(wait(520_000) == 190_000, "sharp: re-arm from the newer change")
+    s.begin(now: 710_000)
+    s.finish(sent: false)
+    check(wait(720_000) == 240_000 && wait(720_000, retry: 500_000) == 490_000,
+          "sharp: a busy link preserves the request, an encoder failure respects backoff")
+    s.begin(now: 1_210_000)
+    s.smallChange(area: 100, now: 1_220_000)
+    check(!s.outdated, "sharp: patch a small change over the new IDR")
+    s.finish(sent: true)
+    check(wait(3_220_000) == 7_990_000 && wait(11_210_000) == 0,
+          "sharp: a single small edit during encode is remembered, spaced ten seconds apart")
+    s.begin(now: 11_210_000)
+    s.finish(sent: true)
+    check(wait(20_000_000) == nil, "sharp: no repeat without another change")
+    var stayedQuiet = true
+    for i in 0..<30 {
+        let now = 22_000_000 + UInt64(i) * 500_000
+        s.smallChange(area: 100, now: now)
+        if wait(now + 499_999) == 0 { stayedQuiet = false }
+    }
+    check(stayedQuiet, "sharp: a blinking caret never settles")
+    check(wait(38_499_999) == 1 && wait(38_500_000) == 0, "sharp: two seconds of quiet after a tiny edit")
+    s.begin(now: 38_500_000)
+    s.finish(sent: true)
+    s.smallChange(area: 30_001, now: 38_600_000)
+    check(wait(39_600_000) == 1_900_000, "sharp: accumulated edits use the three-second interval")
+    s.smallChange(area: 1, now: 41_000_000)
+    check(wait(41_500_000) == 500_000 && wait(42_000_000) == 0, "sharp: accumulated edits need one quiet second")
 }
 
 private func sendQueueTests() {
