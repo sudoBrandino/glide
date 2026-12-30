@@ -14,9 +14,9 @@ use crate::protocol::Mode;
 use crate::view_size::StreamResolution;
 
 /// Largest transfer limit the window accepts, in GB (GiB, as Explorer counts them).
-pub const MAX_TRANSFER_GB: f64 = 16_384.0;
+pub const MAX_TRANSFER_GB: f64 = crate::files::Limits::MAX_CONFIGURED.max_total_bytes as f64 / GIB;
 /// Most files per transfer the window accepts.
-pub const MAX_FILES: u32 = 1_000_000;
+pub const MAX_FILES: u32 = crate::files::Limits::MAX_CONFIGURED.max_files;
 const GIB: f64 = (1u64 << 30) as f64;
 
 /// The pages of the window, in list order.
@@ -167,12 +167,16 @@ impl Settings {
         }
     }
 
-    /// Defaults for everything the window edits, except what isn't a preference: start at sign-in
-    /// (left as it is), pairings, remembered displays and the allowlist (security state, not
-    /// settings; they have their own buttons).
+    /// Keep start at sign-in, pairings, remembered displays, the allowlist and the active
+    /// computer's reverse-connect choice. Reset mustn't start listening for that computer.
     pub fn reset(&self) -> Settings {
-        let d = Settings::from_config(&Config::default(), self.autostart);
-        Settings { allowed_peers: self.allowed_peers.clone(), remembered_displays: self.remembered_displays, paired: self.paired.clone(), ..d }
+        Settings {
+            accept_incoming: self.accept_incoming,
+            allowed_peers: self.allowed_peers.clone(),
+            remembered_displays: self.remembered_displays,
+            paired: self.paired.clone(),
+            ..Settings::from_config(&Config::default(), self.autostart)
+        }
     }
 }
 
@@ -750,7 +754,7 @@ mod tests {
         let ch = diff(&s, &Settings { audio_muted: true, ..s.clone() }, &Running { audio: false, ..run.clone() });
         assert!(ch.any && ch.live.is_empty() && ch.restart.is_empty());
 
-        let after = Settings { audio: false, file_receive: false, file_max_files: 5, listen_port: 7421, accept_incoming: false, ..s.clone() };
+        let after = Settings { audio: false, file_receive: false, file_max_files: 5, listen_port: 7421, accept_incoming: true, ..s.clone() };
         let ch = diff(&s, &after, &run);
         assert!(ch.live.is_empty());
         assert_eq!(ch.restart, vec!["sound", "file transfer", "the listen port", "letting the other computer connect"]);
@@ -810,7 +814,7 @@ mod tests {
 
     #[test]
     fn accept_incoming_follows_the_active_connection() {
-        let mut c = Config { host: Some("studio.local".into()), ..Config::default() };
+        let mut c = Config { host: Some("studio.local".into()), accept_incoming: true, ..Config::default() };
         assert!(crate::connections::sync_from_host(&mut c));
         let s = Settings::from_config(&c, false);
         assert!(s.accept_incoming);
@@ -819,6 +823,19 @@ mod tests {
         assert!(!crate::connections::active(&c).unwrap().accept_incoming);
         // Already in sync: a reload changes nothing.
         assert!(!crate::connections::sync_from_host(&mut c));
+    }
+
+    #[test]
+    fn reset_preserves_reverse_connect_for_the_active_computer() {
+        for accept_incoming in [false, true] {
+            let mut c = Config { host: Some("studio.local".into()), accept_incoming, hud: true, ..Config::default() };
+            crate::connections::sync_from_host(&mut c);
+            let before = Settings::from_config(&c, false);
+            apply(&mut c, &before, &before.reset());
+            assert!(!c.hud);
+            assert_eq!(c.accept_incoming, accept_incoming);
+            assert_eq!(crate::connections::active(&c).unwrap().accept_incoming, accept_incoming);
+        }
     }
 
     #[test]

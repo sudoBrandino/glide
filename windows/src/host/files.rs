@@ -52,8 +52,10 @@ impl FileOptions {
             receive: on("receive"),
             download_dir: get("downloadDir").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
             limits: Limits {
-                max_total_bytes: get("maxTotalBytes").and_then(|v| v.as_u64()).unwrap_or(d.max_total_bytes),
-                max_files: get("maxFiles").and_then(|v| v.as_u64()).map_or(d.max_files, |n| n.try_into().unwrap_or(u32::MAX)),
+                max_total_bytes: get("maxTotalBytes").and_then(|v| v.as_u64())
+                    .filter(|n| *n <= Limits::MAX_CONFIGURED.max_total_bytes).unwrap_or(d.max_total_bytes),
+                max_files: get("maxFiles").and_then(|v| v.as_u64()).and_then(|n| u32::try_from(n).ok())
+                    .filter(|n| *n <= Limits::MAX_CONFIGURED.max_files).unwrap_or(d.max_files),
             },
         }
     }
@@ -615,6 +617,9 @@ mod tests {
     fn options_from_host_json() {
         let o = |s: &str| FileOptions::from_config(&HostConfig::parse(s).unwrap());
         assert_eq!(o("{}"), FileOptions::default());
+        assert_eq!(o(r#"{"files":{"maxFiles":0,"maxTotalBytes":0}}"#).limits, Limits { max_files: 0, max_total_bytes: 0 });
+        assert_eq!(o(r#"{"files":{"maxFiles":4294967296,"maxTotalBytes":42}}"#).limits, Limits { max_total_bytes: 42, ..Limits::default() });
+        assert_eq!(o(r#"{"files":{"maxFiles":3,"maxTotalBytes":17592186044417}}"#).limits, Limits { max_files: 3, ..Limits::default() });
         assert_eq!(o(r#"{"files": {"receive": false, "downloadDir": " "}}"#), FileOptions { receive: false, ..FileOptions::default() });
         let folders = |s: &str| folders_on(&HostConfig::parse(s).unwrap());
         assert!(folders("{}") && folders(r#"{"files": {"folders": true, "receive": false}}"#));

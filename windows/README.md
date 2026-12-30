@@ -255,8 +255,8 @@ is created on first run and rewritten when settings change. Most of it is in the
 {
   "version": 1,
   "listen_port": 7420,      // where the Mac can connect to this PC (glide-host --connect)
-  "host": null,             // "mac.local:7420" = dial the Mac (and keep listening, see below)
-  "accept_incoming": true,  // with "host": also listen on listen_port; false = dial only
+  "host": null,             // "mac.local:7420" = dial the Mac
+  "accept_incoming": false, // with "host": true also listens on listen_port
   "connections": [],        // saved connections (see Saved connections); the active one sets "host"
   "active_connection": null, // id of the saved connection in use ("c1"), or null
   "open_at_signin": false,  // "Open Glide when I sign in" (absent = decided on the first start of Glide.exe)
@@ -290,10 +290,19 @@ is created on first run and rewritten when settings change. Most of it is in the
 
 (The real file is plain JSON, without comments.)
 
+The viewer backs up the original as `config.json.bad.*` before repairing invalid settings.
+A malformed saved computer or pairing doesn't remove the others. Invalid entries in
+`allowed_peers` match no address. Correct them in Settings before saving changes.
+
+The viewer and host accept transfer limits up to 16 TiB and 1,000,000
+files. Explicit zero limits are preserved. An oversized limit falls back to 8 GiB or 10,000 files.
+To turn off
+transfers, use `"file_transfer": false` in the viewer or `"files": {"enabled": false}` in the host.
+
 - **Precedence:** command-line flags win over the config file.
   - A positional `host` (both mode; `--no-listen` = dial only; `--listen PORT` sets the port it
-    listens on), then `--listen [PORT]` alone (listen only), then the config's `host` (both mode
-    unless `"accept_incoming": false`), then listening on `listen_port`. `--connection NAME`
+    listens on), then `--listen [PORT]` alone (listen only), then the config's `host` (dial only
+    unless `"accept_incoming": true`), then listening on `listen_port`. `--connection NAME`
     first makes that saved connection the config's `host`.
   - `--mode` wins over `"mode"`, which wins over auto.
   - `--no-ctrl-as-cmd` / `--ctrl-as-cmd` win over `"ctrl_as_cmd"`.
@@ -334,7 +343,7 @@ is created on first run and rewritten when settings change. Most of it is in the
 - **The viewer survives disconnects.** The window opens right away and shows a centered status line, for example
   "Waiting for host on port 7420…".
   - In `--listen` mode it goes back to listening after every disconnect. In connect mode it retries every 2 s.
-  - **Both mode** (the Mac's address is known and `accept_incoming` is on, the default): one loop,
+  - **Both mode** (a positional host or a saved address with `accept_incoming` on): one loop,
     one connection at a time. Each round it first takes a Mac connection that arrived while it was
     busy (it waits in the kernel backlog), else dials the Mac with a 1.5 s connect timeout, else waits
     up to 2 s for the Mac to dial in. Whichever direction the network allows connects; the status

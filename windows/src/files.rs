@@ -223,6 +223,10 @@ impl Default for Limits {
 }
 
 impl Limits {
+    /// Upper bounds for local settings. A config file can specify an exact byte count,
+    /// including a smaller transfer than the Settings window can express in GB.
+    pub const MAX_CONFIGURED: Self = Self { max_total_bytes: 16_384 << 30, max_files: 1_000_000 };
+
     pub fn min(self, o: Limits) -> Limits {
         Limits { max_total_bytes: self.max_total_bytes.min(o.max_total_bytes), max_files: self.max_files.min(o.max_files) }
     }

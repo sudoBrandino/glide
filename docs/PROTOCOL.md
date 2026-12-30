@@ -24,8 +24,8 @@ of §2 as "legacy, removed".
 
 ## 0. Connection direction
 
-Either side may open the TCP connection; the protocol after connect is identical. Both sides
-listen and dial at the same time, and whichever direction the network allows connects:
+Either side may open the TCP connection. The protocol after connect is identical.
+When both sides listen and dial, whichever direction the network allows connects.
 
 - The **host** listens (port 7420). Once it knows the viewer's address
   (`glide-host --connect VIEWER[:PORT]`, `connect` in host.json, or its setup window) it also
@@ -35,9 +35,10 @@ listen and dial at the same time, and whichever direction the network allows con
   once).
   `"listen": false` (or `--no-listen`) with a viewer address turns listening off. (The Windows
   host only listens, on 7421; it doesn't dial yet.)
-- The **viewer** given the host's address (command line or config `host`) dials it and also
-  listens (config `accept_incoming`, default on; `--no-listen` = dial only). Without an address
-  (`--listen [PORT]`, or no `host` in the config) it only listens.
+- The **viewer** dials a saved address and also listens if reverse connect is enabled
+  (`accept_incoming`, off for new computers). A positional host on the command line
+  requests both directions. With either kind of address, `--no-listen` means dial only.
+  Without an address (`--listen [PORT]`, or no `host` in the config) it only listens.
 - Dial-only on one side needs listening on the other: for networks that only allow
   host→viewer connections (e.g. a locked-down admin VLAN), the viewer listens and the host dials.
 

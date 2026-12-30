@@ -8,6 +8,7 @@
 //! `password.dpapi` file is left alone (so the v1 viewer still works after a rollback) but no
 //! longer read, and a plaintext `"password"` key is dropped from the file.
 
+use crate::files::Limits;
 use crate::protocol::{Mode, DEFAULT_PORT};
 use crate::view_size::StreamResolution;
 use serde::{Deserialize, Serialize};
@@ -211,11 +212,12 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
+        let limits = Limits::default();
         Config {
             version: CONFIG_VERSION,
             listen_port: DEFAULT_PORT,
             host: None,
-            accept_incoming: true,
+            accept_incoming: false,
             portable_exe: None,
             connect_at_signin: false,
             connect_on_open: false,
@@ -234,8 +236,8 @@ impl Default for Config {
             file_transfer: true,
             file_receive: true,
             download_dir: None,
-            file_max_total_bytes: 8 << 30,
-            file_max_files: 10_000,
+            file_max_total_bytes: limits.max_total_bytes,
+            file_max_files: limits.max_files,
             allowed_peers: Vec::new(),
             pinned_hosts: BTreeMap::new(),
             last_monitor: None,
@@ -422,6 +424,7 @@ pub fn parse(text: &str) -> Loaded {
     }
     field!(listen_port);
     field!(host);
+    let missing_accept = !obj.contains_key("accept_incoming");
     field!(accept_incoming);
     field!(portable_exe);
     field!(connect_at_signin);
@@ -441,18 +444,85 @@ pub fn parse(text: &str) -> Loaded {
     field!(download_dir);
     field!(file_max_total_bytes);
     field!(file_max_files);
+    // An empty list admits everyone, and a single plain address can roam. Preserve
+    // the number of rows. Settings would drop blanks or split a multi-line entry.
+    let invalid_peer = || Value::from("<invalid address>");
+    match obj.get_mut("allowed_peers") {
+        Some(Value::Array(peers)) => {
+            let mut repaired = false;
+            for peer in peers {
+                if peer.as_str().is_none_or(|s| s.trim().is_empty() || s.contains(['\r', '\n'])) {
+                    *peer = invalid_peer();
+                    repaired = true;
+                }
+            }
+            if repaired {
+                bad.push("allowed_peers");
+            }
+        }
+        Some(value) => {
+            *value = Value::Array(vec![invalid_peer()]);
+            bad.push("allowed_peers");
+        }
+        None => {}
+    }
     field!(allowed_peers);
-    field!(pinned_hosts);
+    // Decode each record separately. One malformed record mustn't unpair or forget
+    // the other computers when the repaired file is saved.
+    match obj.remove("pinned_hosts") {
+        None => out.needs_save = true,
+        Some(Value::Object(pins)) => {
+            let count = pins.len();
+            let mut bad_port = false;
+            for (target, value) in pins {
+                let Value::Object(mut fields) = value else { continue };
+                // A bad cached port shouldn't cost the pairing its key.
+                if fields.get("port").is_some_and(|p| !p.is_null() && !matches!(p.as_u64(), Some(1..=65535))) {
+                    fields.remove("port");
+                    bad_port = true;
+                }
+                let Ok(pin) = serde_json::from_value::<PinnedHost>(Value::Object(fields)) else { continue };
+                if pin.key_bytes().is_some() {
+                    c.pinned_hosts.insert(target, pin);
+                }
+            }
+            if bad_port || c.pinned_hosts.len() != count {
+                bad.push("pinned_hosts");
+            }
+        }
+        Some(_) => bad.push("pinned_hosts"),
+    }
     field!(last_monitor);
     field!(windows);
     field!(last_display);
     field!(all_displays);
-    field!(connections);
+    match obj.remove("connections") {
+        None => out.needs_save = true,
+        Some(Value::Array(entries)) => {
+            let count = entries.len();
+            c.connections = entries.into_iter().filter(Value::is_object)
+                .filter_map(|v| serde_json::from_value::<crate::connections::SavedConnection>(v).ok())
+                .filter(|s| !s.id.trim().is_empty())
+                .collect();
+            if c.connections.len() != count {
+                bad.push("connections");
+            }
+        }
+        Some(_) => bad.push("connections"),
+    }
     field!(active_connection);
     field!(prefer_tailscale);
     if c.listen_port == 0 {
         c.listen_port = d.listen_port;
         bad.push("listen_port");
+    }
+    if c.file_max_total_bytes > Limits::MAX_CONFIGURED.max_total_bytes {
+        c.file_max_total_bytes = d.file_max_total_bytes;
+        bad.push("file_max_total_bytes");
+    }
+    if c.file_max_files > Limits::MAX_CONFIGURED.max_files {
+        c.file_max_files = d.file_max_files;
+        bad.push("file_max_files");
     }
     // Optional (absent = match the window), so a config without it needn't be rewritten.
     match obj.remove("stream_resolution") {
@@ -514,11 +584,6 @@ pub fn parse(text: &str) -> Loaded {
         c.mode = None;
         bad.push("mode");
     }
-    let before = c.pinned_hosts.len();
-    c.pinned_hosts.retain(|_, p| p.key_bytes().is_some());
-    if c.pinned_hosts.len() != before {
-        bad.push("pinned_hosts");
-    }
     if c.host.as_deref().is_some_and(|h| h.trim().is_empty()) {
         c.host = None;
     }
@@ -528,18 +593,20 @@ pub fn parse(text: &str) -> Loaded {
     if c.download_dir.as_deref().is_some_and(|h| h.trim().is_empty()) {
         c.download_dir = None;
     }
-    // Drop entries without an id (hand edits); a later duplicate id is renumbered.
-    let before = c.connections.len();
-    c.connections.retain(|s| !s.id.trim().is_empty());
-    if c.connections.len() != before {
-        bad.push("connections");
-    }
+    // Renumber a later duplicate id.
     let mut seen = std::collections::HashSet::new();
     for i in 0..c.connections.len() {
         if !seen.insert(c.connections[i].id.clone()) {
             c.connections[i].id = crate::connections::next_id(&c);
             seen.insert(c.connections[i].id.clone());
             out.needs_save = true;
+        }
+    }
+    // If only the mirror is missing, keep the active computer's choice. Don't
+    // transfer it to another host when someone edited the address by hand.
+    if let (true, Some(host), Some(active)) = (missing_accept, &c.host, crate::connections::active(&c)) {
+        if active.is_supported() && crate::net::parse_addr(host.trim()).eq_ignore_ascii_case(&crate::net::parse_addr(active.address.trim())) {
+            c.accept_incoming = active.accept_incoming;
         }
     }
     // A `host` from the Set up dialog, a hand edit or an older viewer becomes a saved connection.
@@ -558,9 +625,16 @@ pub fn parse(text: &str) -> Loaded {
     c.version = version.max(u64::from(CONFIG_VERSION)).min(u64::from(u32::MAX)) as u32;
     c.extra = std::mem::take(obj);
     if !bad.is_empty() {
-        out.warning = Some(format!("ignored invalid config value(s): {}", bad.join(", ")));
         out.needs_backup = true;
         out.needs_save = true;
+    }
+    // A malformed address stays visible for correction. Warn without rewriting the
+    // same file and making a fresh backup every time it is opened.
+    if !bad.contains(&"allowed_peers") && c.allowed_peers.iter().any(|s| crate::peers::parse_net(s).is_err()) {
+        bad.push("allowed_peers");
+    }
+    if !bad.is_empty() {
+        out.warning = Some(format!("ignored invalid config value(s): {}", bad.join(", ")));
     }
     if c.version > CONFIG_VERSION {
         out.warning = Some(format!("config version {version} requires a newer Glide viewer; changes will not be saved"));
@@ -937,7 +1011,7 @@ pub enum TargetSpec {
 
 /// CLI wins: a positional host (both mode, listening on `--listen PORT` or the configured port;
 /// dial only with `--no-listen`), then `--listen [PORT]` alone (listen only); else the config's
-/// `host` (both mode unless `accept_incoming` is off); else listen on the configured port. So
+/// `host` (dial only unless `accept_incoming` is on); else listen on the configured port. So
 /// `glide-client.exe` with no arguments and no config = listen on 7420.
 pub fn resolve_target(cli_host: Option<&str>, cli_listen: Option<u16>, no_listen: bool, c: &Config) -> TargetSpec {
     let both = |h: &str, accept: bool| {
@@ -1291,6 +1365,139 @@ mod tests {
         assert_eq!(l.config.version, 7);
         assert_eq!(l.config.extra["new_thing"]["a"], 1);
         assert!(l.config.hud);
+    }
+
+    #[test]
+    fn transfer_limits_are_checked_independently() {
+        let max = Limits::MAX_CONFIGURED;
+        for (size, count) in [(0, 0), (1, 1), (max.max_total_bytes, max.max_files)] {
+            let c = Config { file_max_total_bytes: size, file_max_files: count, ..Config::default() };
+            let loaded = parse(&to_json(&c));
+            assert_eq!(loaded.config, c);
+            assert!(!loaded.needs_save && loaded.warning.is_none());
+        }
+        for (field, invalid) in [
+            ("file_max_total_bytes", max.max_total_bytes + 1),
+            ("file_max_files", u64::from(max.max_files) + 1),
+        ] {
+            let mut c = Config { file_max_total_bytes: 42, file_max_files: 3, hud: true, ..Config::default() };
+            let mut json = serde_json::to_value(&c).unwrap();
+            json[field] = invalid.into();
+            let loaded = parse(&json.to_string());
+            assert!(loaded.needs_save && loaded.needs_backup);
+            assert!(loaded.warning.unwrap().contains(field));
+            if field == "file_max_files" {
+                c.file_max_files = Limits::default().max_files;
+            } else {
+                c.file_max_total_bytes = Limits::default().max_total_bytes;
+            }
+            assert_eq!(loaded.config, c);
+            assert!(!parse(&to_json(&loaded.config)).needs_save);
+        }
+    }
+
+    #[test]
+    fn a_bad_peer_never_opens_the_allowlist() {
+        use crate::peers::{is_allowed, is_roamable};
+        let other = "192.168.1.51".parse().unwrap();
+        for peers in [r#""private""#, "null", "[42]", r#"[" "]"#, r#"["192.168.1.50\n192.168.1.51"]"#, r#"["192.168.1.50/33"]"#] {
+            let loaded = parse(&format!(r#"{{"allowed_peers":{peers}}}"#));
+            assert!(loaded.warning.unwrap().contains("allowed_peers"));
+            let allowed = &loaded.config.allowed_peers;
+            assert!(!is_allowed(allowed, other) && !is_roamable(allowed));
+            let settings = crate::settings::Settings::from_config(&loaded.config, false);
+            let draft = crate::settings::Draft::from_settings(&settings);
+            assert_eq!(crate::settings::validate(&draft).unwrap_err().0, crate::settings::Field::AllowedPeers);
+            let again = parse(&to_json(&loaded.config));
+            assert_eq!(&again.config.allowed_peers, allowed);
+            assert!(!again.needs_save && !again.needs_backup);
+        }
+        let mixed = parse(r#"{"allowed_peers":["192.168.1.50",false]}"#);
+        let allowed = &mixed.config.allowed_peers;
+        assert!(is_allowed(allowed, "192.168.1.50".parse().unwrap()));
+        assert!(!is_allowed(allowed, other) && !is_roamable(allowed));
+        let empty = parse(r#"{"allowed_peers":[]}"#);
+        assert!(empty.warning.is_none() && empty.config.allowed_peers.is_empty());
+    }
+
+    #[test]
+    fn malformed_records_leave_other_computers_and_pairings_intact() {
+        let loaded = parse(&serde_json::json!({
+            "version": 1, "reverse_connect_reviewed": true,
+            "connections": [{"id":"c1","address":42}, {"id":"c2","address":"studio.local"}],
+            "pinned_hosts": {
+                "bad": {"key":false},
+                "studio.local:7420": {"key":"ab".repeat(32), "port":0},
+                "other.local:7420": {"key":"cd".repeat(32), "port":7421}
+            }
+        }).to_string());
+        let warning = loaded.warning.unwrap();
+        assert!(warning.contains("connections") && warning.contains("pinned_hosts"));
+        assert!(loaded.needs_save && loaded.needs_backup);
+        let c = loaded.config;
+        assert_eq!(c.connections.len(), 1);
+        assert_eq!(c.connections[0].id, "c2");
+        assert!(!c.connections[0].accept_incoming);
+        assert_eq!(c.pinned_hosts.len(), 2);
+        assert_eq!(c.pinned_key("studio.local:7420"), Some([0xab; 32]));
+        assert_eq!(c.dial_port("studio.local:7420"), DEFAULT_PORT);
+        assert_eq!(c.dial_port("other.local:7420"), 7421);
+        let again = parse(&to_json(&c));
+        assert_eq!(again.config, c);
+        assert!(again.warning.is_none() && !again.needs_save);
+    }
+
+    #[test]
+    fn repair_backs_up_a_bad_allowlist_and_leaves_newer_files_untouched() {
+        let dir = crate::cloud::store::temp_dir("repair-peers");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(CONFIG_FILE);
+        let original = r#"{"version":1,"allowed_peers":[null],"hud":true}"#;
+        fs::write(&path, original).unwrap();
+        let (store, warnings) = Store::open(Some(dir.clone()));
+        assert!(!store.read_only() && store.config.hud);
+        assert!(warnings.iter().any(|w| w.contains("backed up")));
+        let backup = fs::read_dir(&dir).unwrap().flatten()
+            .find(|entry| entry.file_name().to_string_lossy().starts_with("config.json.bad.")).unwrap();
+        assert_eq!(fs::read_to_string(backup.path()).unwrap(), original);
+        let repaired = load(&path);
+        assert!(!repaired.needs_save && !repaired.needs_backup);
+        assert!(!crate::peers::is_allowed(&repaired.config.allowed_peers, "192.0.2.1".parse().unwrap()));
+
+        let future = original.replace("version\":1", "version\":999");
+        fs::write(&path, &future).unwrap();
+        let (newer, _) = Store::open(Some(dir.clone()));
+        assert!(newer.read_only());
+        assert_eq!(fs::read_to_string(&path).unwrap(), future);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn duplicate_ids_at_the_counter_limit_are_repaired_once() {
+        let loaded = parse(r#"{"connections":[{"id":"c1"},{"id":"c18446744073709551615"},{"id":"c1"}]}"#);
+        assert_eq!(loaded.config.connections[2].id, "c2");
+        assert_eq!(crate::connections::next_id(&loaded.config), "c3");
+        assert!(!parse(&to_json(&loaded.config)).needs_save);
+    }
+
+    #[test]
+    fn a_saved_address_needs_an_explicit_reverse_connect_choice() {
+        let mut json = serde_json::json!({"version":1, "host":"studio.local", "reverse_connect_reviewed":true});
+        assert!(!parse(&json.to_string()).config.accept_incoming);
+        for (value, accept, invalid) in [(Value::from("yes"), false, true), (false.into(), false, false), (true.into(), true, false)] {
+            json["accept_incoming"] = value;
+            let loaded = parse(&json.to_string());
+            assert_eq!(loaded.warning.is_some(), invalid);
+            let c = loaded.config;
+            assert_eq!(c.accept_incoming, accept);
+            assert_eq!(crate::connections::active(&c).unwrap().accept_incoming, accept);
+        }
+        let mut saved = serde_json::to_value(parse(&json.to_string()).config).unwrap();
+        saved.as_object_mut().unwrap().remove("accept_incoming");
+        saved["host"] = "Studio.local:7420".into();
+        assert!(parse(&saved.to_string()).config.accept_incoming);
+        saved["host"] = "other.local".into();
+        assert!(!parse(&saved.to_string()).config.accept_incoming);
     }
 
     #[test]
@@ -1718,6 +1925,8 @@ mod tests {
         c.listen_port = 7500;
         assert_eq!(resolve_target(None, None, false, &c), TargetSpec::Listen(7500));
         c.host = Some("mac:7420".into());
+        assert_eq!(resolve_target(None, None, false, &c), TargetSpec::Connect("mac:7420".into()));
+        c.accept_incoming = true;
         assert_eq!(resolve_target(None, None, false, &c), TargetSpec::Both { host: "mac:7420".into(), port: 7500 });
         assert_eq!(resolve_target(None, None, true, &c), TargetSpec::Connect("mac:7420".into()));
         c.accept_incoming = false;
