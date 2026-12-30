@@ -143,6 +143,10 @@ the 7420 rule, that upgrade adds **Glide (reverse connect)** too, unless you pas
 msiexec /i Glide-<version>-windows-x64.msi CLOUDURL=https://glide.example.com ENROLLMENTTOKEN=<token> HOSTAUTOSTART=1 /qn /l*v "%TEMP%\glide-msi.log"
 ```
 
+Use `0` or `1` for `DISABLELANMODE`, `ALLOWCONTROL`, `AUTOSTART`, `HOSTAUTOSTART` and
+`REVERSECONNECT`. Other nonempty values stop setup before it removes the previous version.
+The error names the property to correct. For a silent install, look in the MSI log.
+
 Values given at install are kept across upgrades (an upgrade without the properties keeps them)
 and removed on uninstall. Values set by Group Policy or Intune (ADMX) take the same registry
 places; prefer one channel per value. The MSI only carries over and removes values it wrote

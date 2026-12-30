@@ -12,10 +12,11 @@ Pushing a tag `vX.Y.Z` runs [`.github/workflows/release.yml`](../.github/workflo
 | Job | Runner | Produces |
 |---|---|---|
 | `check` | Ubuntu | tag = `VERSION`, tag on `main`, changelog entry, test vectors |
-| `windows-build` | Ubuntu | `Glide.exe`, `glide-client.exe`, `glide-host.exe` (cargo test, MinGW cross-build) |
+| `rust-test` | Ubuntu | Runs `cargo test --locked` in parallel with `windows-build` |
+| `windows-build` | Ubuntu | `Glide.exe`, `glide-client.exe`, `glide-host.exe` (MinGW cross-build) |
 | `mac` | macOS, `release` environment | `Glide-X.Y.Z-macos-universal.{zip,dmg,pkg}` (one app, `Glide.app`, for Apple silicon and Intel; up to 0.7 these were `Glide-Host-*` and `Glide-Viewer-*`): the app signed with the Developer ID Application certificate (hardened runtime, secure timestamp), the pkg signed with the Developer ID Installer certificate, app, DMG and pkg notarized and stapled |
-| `windows` | Windows, `release` environment | `Glide-X.Y.Z-windows-x64.zip` with the three exes and `Glide-X.Y.Z-windows-x64.msi`, signed when a Windows signer is set up (none is today) |
-| `windows-files` | Windows | nothing: unpacks the finished zip and MSI and checks that nothing unreleased is in them and no program was built for tests (`windows/tests/release-files.ps1`; `windows-msix` does the same for its package). `publish` waits for it |
+| `windows` | Windows, `release` environment | `Glide-X.Y.Z-windows-x64.zip` with the three exes and `Glide-X.Y.Z-windows-x64.msi` (strict ICE validation before signing the MSI) |
+| `windows-files` | Windows | unpacks the finished zip and MSI and checks that nothing unreleased is in them and no program was built for tests (`windows/tests/release-files.ps1`; `windows-msix` does the same for its package). `publish` waits for it |
 | `windows-msix` | Windows | `Glide_x64.msix` for the Microsoft Store, unsigned, as the separate workflow artifact `release-windows-msix`; not part of the GitHub Release ([Microsoft Store](#microsoft-store-msix)) |
 | `linux` | Ubuntu, Arch container | `Glide-X.Y.Z-arch-linux-x64.pkg.tar.zst` ([the Linux packages](#the-linux-packages)): no secrets, not signed |
 | `linux-any`, `linux-any-test` | Ubuntu, containers | `Glide-X.Y.Z-linux-x64.deb` and `.rpm`, then installs, starts and removes them on each of the systems they are for: no secrets, not signed |
@@ -24,7 +25,7 @@ Pushing a tag `vX.Y.Z` runs [`.github/workflows/release.yml`](../.github/workflo
 | `update-list` | Ubuntu | starts [`update-list.yml`](../.github/workflows/update-list.yml), which signs `glide-update.txt` and adds it to the draft. Skipped unless the key is on GitHub: normally the maintainer signs on their own computer ([The update key](#the-update-key)). Never for release candidates |
 
 **Each tag release waits for the maintainer's approval.** `mac` and `windows` run in the protected
-`release` environment, which holds the signing secrets. Both wait for `check` and `windows-build`,
+`release` environment, which holds the signing secrets. Both wait for `check`, `rust-test` and `windows-build`,
 so they reach the environment together and the run pauses once, with *Review deployments* listing
 both jobs to approve together. Nothing is signed before that, and nothing outside those two jobs
 can read the signing secrets.
@@ -167,11 +168,24 @@ required (for Windows, Azure or SignPath).
 |---|---|---|
 | `MACOS_CERT_P12` | base64 of a `.p12` holding the **Developer ID Application** certificate and its private key | imported into a temporary keychain; `tools/mac-sign.sh` signs Glide.app (whose `glide-host` and `glide-viewer` are links to its one executable) with `--options runtime --timestamp`; `tools/release.sh dmg` signs the DMG |
 | `MACOS_CERT_PASSWORD` | the `.p12`'s export password | `security import` |
-| `MACOS_INSTALLER_P12` | base64 of a `.p12` holding the **Developer ID Installer** certificate and its private key | same keychain; `tools/release.sh pkg` signs both pkgs (`productbuild --sign`) |
+| `MACOS_INSTALLER_P12` | base64 of a `.p12` holding the **Developer ID Installer** certificate and its private key | same keychain; `tools/release.sh pkg` signs the installer with `productbuild --sign` |
 | `MACOS_INSTALLER_PASSWORD` | its export password | `security import` |
 | `APPLE_API_KEY_P8` | the App Store Connect API key: the full text of the downloaded `AuthKey_XXXXXXXXXX.p8` | `tools/notarize.sh` writes it to a 0600 temporary file for `xcrun notarytool submit --wait`, then staples |
 | `APPLE_API_KEY_ID` | the key's Key ID (10 characters) | `notarytool --key-id` |
 | `APPLE_API_ISSUER` | the Issuer ID shown above the keys list (a UUID) | `notarytool --issuer` |
+
+The Mac release build runs the native selftest before signing the app. The DMG and installer
+build in parallel from the same final zip. Both must succeed before their notarization begins.
+
+The Mac packaging commands check the zip against the in-app updater's rules before unpacking
+it. They verify the app signature, command links, version, bundle ID and architecture before
+replacing a download. Use the same `GLIDE_BUNDLE_ID` for `host`, `dmg` and `pkg` on custom builds.
+
+`tools/notarize.sh` stages each download beside the original. It replaces that file only after
+Apple accepts the submission, the ticket validates and Gatekeeper accepts the result. For a zip,
+these checks run on the app extracted from the rebuilt archive. If a later file fails, earlier
+successful files stay stapled. Run `python3 tools/test_mac_packaging.py` for offline checks with
+stand-ins, or `tools/test-mac-sign.sh` on macOS for those checks plus real ad hoc signing and archiving.
 
 Optional, with the Developer ID only:
 

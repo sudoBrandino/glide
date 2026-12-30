@@ -67,6 +67,8 @@ on:
     paths:
       - VERSION
       - tools/release.sh
+      - tools/glide_update.py
+      - tools/test_mac_packaging.py
       - tools/disk_image.py
       - mac/Resources/disk-image/**
       - tools/linux-repos.sh
@@ -157,6 +159,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+      - name: Mac archive and notarization failure tests (offline)
+        run: python3 tools/test_mac_packaging.py
       - name: Test vectors (Python reference)
         run: |
           python -m pip install --only-binary=:all: --require-hashes -r tools/requirements.txt
@@ -172,20 +176,20 @@ jobs:
   # tag-only deployment policy. (Separate jobs rather than `environment: ${{ cond && 'release' ||
   # '' }}`, whose empty-name behavior GitHub doesn't document.)
   #
-  # `mac` waits for `windows-build` too, so both tag jobs reach the environment together and one
-  # approval releases both, and the Rust tests pass before anything is signed or notarized.
+  # Both tag jobs wait for the Rust tests and the cross-build, so one approval releases both
+  # and the tests pass before anything is signed or notarized.
   mac:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     environment: release
     permissions: &mac-permissions
       contents: read
     name: Mac (Glide.app, DMG, pkg)
-    needs: [check, windows-build]
+    needs: [check, rust-test, windows-build]
     # First attempt uses Apple silicon (macos-latest); if GitHub cancels it waiting for a runner,
     # a retry builds the same universal binary (arm64 + x86_64 via lipo) on Intel, where runners
     # are much easier to acquire (same pattern as ci.yml).
     runs-on: ${{ github.run_attempt > 1 && 'macos-26-intel' || 'macos-latest' }}
-    # Three submissions to Apple, one after another, on top of the build.
+    # The app goes to Apple first, then the DMG and installer together.
     timeout-minutes: 150
     outputs: &mac-outputs
       notarized: ${{ steps.notarize.outputs.notarized }}
@@ -334,46 +338,52 @@ jobs:
         run: |
           source tools/mac-sign.sh
           D="$(mktemp -d)"
-          ditto -x -k "$(ls "$GLIDE_RELEASE_OUT"/Glide-*-macos-*.zip | head -1)" "$D"
+          trap 'rm -rf "$D"' EXIT
+          glide_unpack_app "$GLIDE_RELEASE_OUT"/Glide-*-macos-*.zip "$D"
           glide_smoke_launch "$D/Glide.app"
-          rm -rf "$D"
       # Apple requires a Developer ID, the hardened runtime and a secure timestamp
       # (GLIDE_HARDENED_RUNTIME=1, set with the Developer ID above).
       - name: Notarize and staple the app
         id: notarize
         if: env.GLIDE_HARDENED_RUNTIME == '1' && env.HAS_NOTARY_KEY == 'true'
-        env:
+        env: &notary-env
           APPLE_API_KEY_P8: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_API_KEY_P8 || '' }}
           APPLE_API_KEY_ID: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_API_KEY_ID || '' }}
           APPLE_API_ISSUER: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_API_ISSUER || '' }}
         run: |
           tools/notarize.sh "$GLIDE_RELEASE_OUT"/Glide-*-macos-*.zip
           echo "notarized=1" >> "$GITHUB_OUTPUT"
-      - name: DMG (from the final, possibly stapled, app)
-        run: tools/release.sh dmg
-      - name: Notarize and staple the DMG
-        if: env.GLIDE_HARDENED_RUNTIME == '1' && env.HAS_NOTARY_KEY == 'true'
-        env:
-          APPLE_API_KEY_P8: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_API_KEY_P8 || '' }}
-          APPLE_API_KEY_ID: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_API_KEY_ID || '' }}
-          APPLE_API_ISSUER: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_API_ISSUER || '' }}
-        run: tools/notarize.sh "$GLIDE_RELEASE_OUT"/Glide-*-macos-*.dmg
-      - name: Installer package (from the final app; signed with the Installer identity if any)
-        run: tools/release.sh pkg
-      - name: Notarize and staple the pkgs
-        id: notarize-pkgs
-        if: env.GLIDE_INSTALLER_SIGN_ID != '' && env.GLIDE_HARDENED_RUNTIME == '1' && env.HAS_NOTARY_KEY == 'true'
-        env:
-          APPLE_API_KEY_P8: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_API_KEY_P8 || '' }}
-          APPLE_API_KEY_ID: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_API_KEY_ID || '' }}
-          APPLE_API_ISSUER: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_API_ISSUER || '' }}
+      # Both read the final zip into separate temporary directories. Wait for both even on failure.
+      - name: Build the DMG and installer from the final app
         run: |
-          tools/notarize.sh "$GLIDE_RELEASE_OUT"/Glide-*-macos-*.pkg
+          tools/release.sh dmg &
+          dmg_pid=$!
+          status=0
+          tools/release.sh pkg || status=$?
+          wait "$dmg_pid" || status=$?
+          exit "$status"
+      - name: Notarize and staple the DMG and signed installer
+        id: notarize-pkgs
+        if: steps.notarize.outputs.notarized == '1'
+        env: *notary-env
+        run: |
+          # Under the Mac override the DMG can be signed even when the installer isn't.
+          if [[ -z "${GLIDE_INSTALLER_SIGN_ID:-}" ]]; then
+            exec tools/notarize.sh "$GLIDE_RELEASE_OUT"/Glide-*-macos-*.dmg
+          fi
+          tools/notarize.sh "$GLIDE_RELEASE_OUT"/Glide-*-macos-*.dmg &
+          dmg_pid=$!
+          status=0
+          tools/notarize.sh "$GLIDE_RELEASE_OUT"/Glide-*-macos-*.pkg || status=$?
+          wait "$dmg_pid" || status=$?
+          if (( status != 0 )); then exit "$status"; fi
           echo "notarized=1" >> "$GITHUB_OUTPUT"
       - name: Signatures
         run: |
+          source tools/mac-sign.sh
           for z in "$GLIDE_RELEASE_OUT"/Glide-*-macos-*.zip; do
-            d="$(mktemp -d)"; ditto -x -k "$z" "$d"
+            d="$(mktemp -d)"
+            glide_unpack_app "$z" "$d"
             for app in "$d"/*.app; do
               codesign --verify --strict --deep --verbose=1 "$app"
               codesign -dv "$app" 2>&1 | grep -E '^(Authority|TeamIdentifier|Timestamp|Runtime|Identifier)' || true
@@ -400,6 +410,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-mac
+          compression-level: 0  # The packages are already compressed.
           path: |
             out/Glide-*-macos-*.zip
             out/Glide-*-macos-*.dmg
@@ -411,7 +422,7 @@ jobs:
     if: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) && needs.check.outputs.mac != 'false' }}
     permissions: *mac-permissions
     name: Mac dry run (unsigned)
-    needs: check
+    needs: [check, rust-test]
     # Pull request and manual dry runs use Intel so they don't compete for scarce arm64 runners
     # (builds the same universal arm64 + x86_64 app).
     runs-on: macos-26-intel
@@ -420,12 +431,36 @@ jobs:
     env: *signing-env
     steps: *mac-steps
 
+  # Native tests and the MinGW release build use different targets and profiles. Run them
+  # side by side on clean runners, and require both before using the exes.
+  rust-test:
+    permissions:
+      contents: read
+    name: Rust tests (Linux)
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - &rust-toolchain
+        name: Install Rust (the version in windows/rust-toolchain.toml)
+        working-directory: windows
+        run: rustup toolchain install
+      - name: cargo test
+        working-directory: windows
+        run: |
+          export GLIDE_FUZZ_SEED="${GLIDE_FUZZ_SEED:-$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')}"
+          echo "GLIDE_FUZZ_SEED=$GLIDE_FUZZ_SEED"
+          cargo test --locked
+
   # Cross-build on Linux (the same MinGW build as tools/release.sh viewer); the windows job signs
   # the exes, zips them and builds the MSI.
   windows-build:
     permissions:
       contents: read
-    name: Windows exes (cargo test + cross-build)
+    name: Windows exes (MinGW cross-build)
     needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -440,14 +475,9 @@ jobs:
           persist-credentials: false
       - name: Install MinGW-w64
         run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc-mingw-w64-x86-64
-      - name: Install Rust (the version in windows/rust-toolchain.toml)
-        working-directory: windows
-        run: rustup toolchain install
-      - name: Test and cross-build
-        run: |
-          export GLIDE_FUZZ_SEED="${GLIDE_FUZZ_SEED:-$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')}"
-          echo "GLIDE_FUZZ_SEED=$GLIDE_FUZZ_SEED"
-          tools/release.sh viewer-build
+      - *rust-toolchain
+      - name: Cross-build (tests run in rust-test)
+        run: GLIDE_SKIP_TESTS=1 tools/release.sh viewer-build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: exes
         with:
@@ -464,7 +494,7 @@ jobs:
       contents: read
       actions: read        # SignPath reads this run's artifacts and job details
     name: Windows (sign, zip, MSI)
-    needs: windows-build
+    needs: [check, rust-test, windows-build]
     runs-on: windows-latest
     # Two SignPath requests, each waiting up to an hour for approval, plus packaging.
     timeout-minutes: 150
@@ -529,7 +559,7 @@ jobs:
       # pinned there).
       - name: Build the MSI
         shell: pwsh
-        run: packaging/windows/build-msi.ps1
+        run: packaging/windows/build-msi.ps1 -StrictIce
       - name: Upload the MSI for SignPath
         id: msi-unsigned
         if: env.HAS_SIGNPATH_SIGNING == 'true'
@@ -586,6 +616,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-windows
+          compression-level: 0
           path: |
             out/Glide-*-windows-x64.zip
             out/Glide-*-windows-x64.msi
@@ -596,7 +627,7 @@ jobs:
     if: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) }}
     permissions: *windows-permissions
     name: Windows dry run (unsigned zip, MSI)
-    needs: windows-build
+    needs: [rust-test, windows-build]
     runs-on: windows-latest
     timeout-minutes: 30
     outputs: *windows-outputs
@@ -653,7 +684,7 @@ jobs:
     permissions:
       contents: read
     name: Windows MSIX (Microsoft Store, unsigned)
-    needs: [check, windows-build]
+    needs: [check, rust-test, windows-build]
     runs-on: windows-latest
     timeout-minutes: 20
     env:
@@ -695,6 +726,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-windows-msix
+          compression-level: 0
           path: out/Glide_x64.msix
           if-no-files-found: error
           retention-days: 30
@@ -743,6 +775,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-linux
+          compression-level: 0
           path: out/Glide-*-arch-linux-x64.pkg.tar.zst
           if-no-files-found: error
           retention-days: 14
@@ -782,6 +815,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-linux-any
+          compression-level: 0
           path: |
             out/Glide-*-linux-x64.deb
             out/Glide-*-linux-x64.rpm
@@ -827,7 +861,7 @@ jobs:
   # releases while executing branch scripts.
   publish:
     name: Checksums, notes and draft release
-    needs: [check, mac, windows, windows-files, linux, linux-any, linux-any-test]
+    needs: [check, rust-test, mac, windows, windows-files, linux, linux-any, linux-any-test]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -876,6 +910,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: glide-${{ needs.check.outputs.version }}
+          compression-level: 0
           path: out/
           if-no-files-found: error
           retention-days: 30
@@ -917,7 +952,7 @@ jobs:
   # environment (update-list.yml), which waits for its own approval.
   update-list:
     name: Start the update list
-    needs: [check, publish]
+    needs: [check, rust-test, publish]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') && vars.GLIDE_UPDATE_SIGNING == 'on'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -933,11 +968,12 @@ jobs:
 
   publish-dry-run:
     name: Checksums and notes (dry run)
-    needs: [check, mac-dry-run, windows-dry-run, windows-files-dry-run, linux, linux-any, linux-any-test]
+    needs: [check, rust-test, mac-dry-run, windows-dry-run, windows-files-dry-run, linux, linux-any, linux-any-test]
     # Also when the Mac dry run wasn't needed (job `check`), but never when it or another job failed.
     if: >-
       ${{ !cancelled() && !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
-      && needs.check.result == 'success' && needs.windows-dry-run.result == 'success'
+      && needs.check.result == 'success' && needs.rust-test.result == 'success'
+      && needs.windows-dry-run.result == 'success'
       && needs.windows-files-dry-run.result == 'success' && needs.linux.result == 'success'
       && needs.linux-any.result == 'success' && needs.linux-any-test.result == 'success'
       && (needs.mac-dry-run.result == 'success'
@@ -997,6 +1033,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: glide-${{ needs.check.outputs.version }}
+          compression-level: 0
           path: out/
           if-no-files-found: error
           retention-days: 30

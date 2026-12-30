@@ -18,33 +18,80 @@ glide_find_identity() {
   [[ -n "$kc" ]] && where=("$kc")  # empty: the keychain search list
   security find-identity -p "$policy" ${where[@]+"${where[@]}"} \
     | awk -v name="\"$want\"" -v id="$(printf '%s' "$want" | tr '[:lower:]' '[:upper:]')" \
-        'index($0, name) || toupper($2) == id { print $2; exit }'
+        'index($0, name) || toupper($2) == id {
+           if (found && found != $2) {
+             print "multiple signing identities named " name > "/dev/stderr"
+             bad = 1
+             exit
+           }
+           found = $2
+         }
+         END { if (bad) exit 1; if (found) print found }'
+}
+
+# Each packaging step runs in a new process, possibly after a long notarization wait.
+# Reopen the selected keychain and require an exact match before invoking the signer.
+glide_signing_identity() {
+  local id="$1" policy="${2:-codesigning}" kc="${GLIDE_SIGN_KEYCHAIN:-}" password hash
+  if [[ -z "$kc" || "$id" == - ]]; then
+    printf '%s\n' "$id"
+    return
+  fi
+  [[ -f "$kc" ]] || { echo "GLIDE_SIGN_KEYCHAIN: no such keychain: $kc" >&2; return 1; }
+  if [[ -n "${GLIDE_SIGN_KEYCHAIN_PASSWORD_FILE:-}" ]]; then
+    password="$(cat "$GLIDE_SIGN_KEYCHAIN_PASSWORD_FILE")" || return 1
+    security unlock-keychain -p "$password" "$kc" >&2 || return 1
+  fi
+  hash="$(glide_find_identity "$kc" "$id" "$policy")" || return 1
+  [[ -n "$hash" ]] || { echo "no signing identity \"$id\" in $kc" >&2; return 1; }
+  printf '%s\n' "$hash"
 }
 
 # glide_sign_app PATH IDENTIFIER [ENTITLEMENTS]: sign PATH (an app or a bare executable) and print
 # its designated requirement. Sign nested code first: the outer signature seals it.
 glide_sign_app() {
-  local app="$1" ident="$2" ent="${3:-}" id="$GLIDE_SIGN_ID" hash=""
+  local app="$1" ident="$2" ent="${3:-}" id
   local flags=(--timestamp=none)
+  id="$(glide_signing_identity "$GLIDE_SIGN_ID")" || return 1
   [[ "${GLIDE_HARDENED_RUNTIME:-0}" == 1 ]] && flags=(--options runtime --timestamp)
   [[ -n "$ent" ]] && flags+=(--entitlements "$ent")
-  if [[ -n "${GLIDE_SIGN_KEYCHAIN:-}" ]]; then
-    [[ -f "$GLIDE_SIGN_KEYCHAIN" ]] || { echo "GLIDE_SIGN_KEYCHAIN: no such keychain: $GLIDE_SIGN_KEYCHAIN" >&2; return 1; }
-    if [[ -n "${GLIDE_SIGN_KEYCHAIN_PASSWORD_FILE:-}" ]]; then
-      security unlock-keychain -p "$(cat "$GLIDE_SIGN_KEYCHAIN_PASSWORD_FILE")" "$GLIDE_SIGN_KEYCHAIN"
-    fi
+  if [[ -n "${GLIDE_SIGN_KEYCHAIN:-}" && "$id" != - ]]; then
     flags+=(--keychain "$GLIDE_SIGN_KEYCHAIN")
-    hash="$(glide_find_identity "$GLIDE_SIGN_KEYCHAIN" "$id")"
-    if [[ -z "$hash" ]]; then
-      echo "no signing identity \"$id\" in $GLIDE_SIGN_KEYCHAIN; it holds:" >&2
-      security find-identity -p codesigning "$GLIDE_SIGN_KEYCHAIN" >&2
-      return 1
-    fi
-    id="$hash"
   fi
-  codesign --force "${flags[@]}" --sign "$id" --identifier "$ident" "$app"
-  codesign --verify --strict --verbose=1 "$app" 2>&1 | tail -1
+  codesign --force "${flags[@]}" --sign "$id" --identifier "$ident" "$app" || return 1
+  codesign --verify --strict --verbose=1 "$app" || return 1
   codesign -dr - "$app" 2>&1 | grep designated
+}
+
+# Keep the release and the stapled zip compatible with the in-app updater. ditto preserves
+# the command symlinks, and omitting metadata avoids extra AppleDouble entries.
+glide_pack_app() {
+  ditto -c -k --norsrc --noextattr --keepParent "$1" "$2"
+}
+
+# Apply the updater's archive rules *before* extraction. The DMG and pkg builders ship
+# everything in the destination directory, so a valid signature on Glide.app alone isn't enough.
+glide_unpack_app() {
+  [[ $# == 2 ]] || { echo "expected one app archive and a destination" >&2; return 1; }
+  local zip="$1" dest="$2" bin="$2/Glide.app/Contents/MacOS" name
+  python3 -IB - "$(dirname "${BASH_SOURCE[0]}")" "$zip" <<'PY' || return 1
+import os, sys
+sys.path.insert(0, sys.argv[1])
+from glide_update import MAX_DOWNLOAD, mac_zip
+path = sys.argv[2]
+if os.path.getsize(path) > MAX_DOWNLOAD:
+    sys.exit(f"{path}: too large for the Mac updater")
+with open(path, "rb") as archive:
+    problem = mac_zip(archive.read())
+if problem:
+    sys.exit(f"{path}: {problem}")
+PY
+  ditto -x -k "$zip" "$dest" || return 1
+  [[ -f "$bin/Glide" && -x "$bin/Glide" ]] || { echo "$zip: missing Glide executable" >&2; return 1; }
+  for name in glide-host glide-viewer; do
+    [[ "$(readlink "$bin/$name")" == Glide ]] || { echo "$zip: $name must link to Glide" >&2; return 1; }
+  done
+  codesign --verify --strict --deep "$dest/Glide.app"
 }
 
 # A provisioning profile, for restricted entitlements (com.apple.developer.*, which a Developer ID
@@ -64,14 +111,18 @@ glide_plist_get() { /usr/libexec/PlistBuddy -c "Print $2" "$1" 2>/dev/null; }
 # glide_sign_cert_sha1: the SHA-1 of the certificate GLIDE_SIGN_ID names (upper case), or nothing.
 glide_sign_cert_sha1() {
   if [[ -n "${GLIDE_SIGN_CERT_SHA1:-}" ]]; then printf '%s\n' "$GLIDE_SIGN_CERT_SHA1" | tr '[:lower:]' '[:upper:]'; return; fi
-  glide_find_identity "${GLIDE_SIGN_KEYCHAIN:-}" "${GLIDE_SIGN_ID:-}" 2>/dev/null | tr '[:lower:]' '[:upper:]'
+  if [[ -n "${GLIDE_SIGN_KEYCHAIN:-}" ]]; then
+    glide_signing_identity "$GLIDE_SIGN_ID"
+  else
+    glide_find_identity "" "$GLIDE_SIGN_ID"
+  fi | tr '[:lower:]' '[:upper:]'
 }
 
 # glide_profile_entitlements PROFILE BUNDLE_ID BASE EXTRA OUT: check PROFILE, then write to OUT the
 # entitlements to sign with: BASE, EXTRA's keys (each must be granted by the profile) and the
 # application and team identifiers the profile binds the app to. The profile must list the signing
 # certificate among its DeveloperCertificates: otherwise AMFI refuses to launch the app.
-glide_profile_entitlements() {
+glide_profile_entitlements() (
   local profile="$1" bundle="$2" base="$3" extra="$4" out="$5" decoded team appid expires now key keys cert certs
   [[ -f "$profile" ]] || { echo "GLIDE_PROVISIONING_PROFILE: no such file: $profile" >&2; return 1; }
   if [[ "${GLIDE_HARDENED_RUNTIME:-0}" != 1 || "${GLIDE_SIGN_ID:-}" != "Developer ID Application:"* ]]; then
@@ -79,9 +130,10 @@ glide_profile_entitlements() {
     echo "  the profile's entitlements are only honored on a Developer ID signature" >&2
     return 1
   fi
-  decoded="$(mktemp)"
+  decoded="$(mktemp)" || return 1
+  trap 'rm -f "$decoded"' EXIT
   if ! security cms -D -i "$profile" > "$decoded" 2>/dev/null || ! plutil -lint "$decoded" >/dev/null 2>&1; then
-    echo "GLIDE_PROVISIONING_PROFILE: not a provisioning profile: $profile" >&2; rm -f "$decoded"; return 1
+    echo "GLIDE_PROVISIONING_PROFILE: not a provisioning profile: $profile" >&2; return 1
   fi
   team="$(glide_plist_get "$decoded" ":TeamIdentifier:0")"
   appid="$(glide_plist_get "$decoded" ":Entitlements:com.apple.application-identifier")"
@@ -94,12 +146,12 @@ glide_profile_entitlements() {
   elif [[ "$(glide_plist_get "$decoded" ":ProvisionsAllDevices")" != true ]]; then problem="it isn't a Developer ID profile (ProvisionsAllDevices)"
   fi
   if [[ -z "$problem" ]]; then
-    cert="$(glide_sign_cert_sha1)"
+    cert="$(glide_sign_cert_sha1)" || cert=""
     certs="$(python3 -c 'import hashlib, plistlib, sys
 for c in plistlib.load(open(sys.argv[1], "rb")).get("DeveloperCertificates", []): print(hashlib.sha1(c).hexdigest().upper())' "$decoded")" \
       || problem="its DeveloperCertificates can't be read"
     if [[ -z "$problem" && -z "$cert" ]]; then problem="the certificate of GLIDE_SIGN_ID '${GLIDE_SIGN_ID:-}' wasn't found"
-    elif [[ -z "$problem" ]] && ! grep -qx "$cert" <<< "$certs"; then problem="it doesn't list the signing certificate ($cert) among its DeveloperCertificates"
+    elif [[ -z "$problem" ]] && ! grep -Fqx -- "$cert" <<< "$certs"; then problem="it doesn't list the signing certificate ($cert) among its DeveloperCertificates"
     fi
   fi
   keys="$(plutil -convert json -o - "$extra" | python3 -c 'import json,sys; print("\n".join(sorted(json.load(sys.stdin))))')"
@@ -109,7 +161,6 @@ for c in plistlib.load(open(sys.argv[1], "rb")).get("DeveloperCertificates", [])
       [[ "$(glide_plist_get "$decoded" ":Entitlements:$key")" == true ]] || { problem="it doesn't grant $key"; break; }
     done <<< "$keys"
   fi
-  rm -f "$decoded"
   if [[ -n "$problem" ]]; then echo "GLIDE_PROVISIONING_PROFILE: $problem ($profile)" >&2; return 1; fi
   cp "$base" "$out"
   while IFS= read -r key; do
@@ -119,7 +170,7 @@ for c in plistlib.load(open(sys.argv[1], "rb")).get("DeveloperCertificates", [])
   /usr/libexec/PlistBuddy -c "Add :com.apple.application-identifier string $team.$bundle" \
     -c "Add :com.apple.developer.team-identifier string $team" "$out" >/dev/null
   plutil -lint "$out" >/dev/null
-}
+)
 
 # glide_check_entitlements APP: fail if APP's signature claims a restricted entitlement without a
 # profile embedded (AMFI would kill it at launch), or embeds a profile it claims nothing from.

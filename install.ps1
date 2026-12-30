@@ -31,7 +31,7 @@ SOFTWARE\Policies\Glide) Glide doesn't listen and no firewall rules are offered.
 Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in one line:
   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/sudoBrandino/glide/main/install.ps1))) -Mac 192.168.1.50
   -Version X.Y.Z   install that release instead of the latest one
-  -Zip PATH        install from a downloaded Glide zip instead of downloading
+  -Zip PATH        install a trusted Glide release zip (no online checksum check)
   -Dir PATH        install folder (default: the current Glide folder, else %LOCALAPPDATA%\Glide)
   -Mac ADDRESS     the Mac's address: Glide dials it
   -Reverse         with -Mac: also let the Mac connect to this PC (reverse connect, TCP 7420)
@@ -101,7 +101,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
     $ConfigDir = Join-Path $env:APPDATA 'Glide'
     $ConfigFile = Join-Path $ConfigDir 'config.json'
     $HostConfigFile = Join-Path $ConfigDir 'host.json'
-    $state = @{ Step = 0 }
+    $state = @{ Step = 0; GlideWasRunning = $false; InstallLock = $null; EmptyFolder = $null }
     # No prompts without someone to answer them: -Yes, a session with no user (services, Intune's
     # system context), redirected input or powershell -NonInteractive all mean unattended.
     $Interactive = -not $Yes -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected -and
@@ -138,7 +138,36 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
     }
 
     function Get-Download([string]$Url, [string]$OutFile) {
-        Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing -UserAgent 'glide-installer'
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+                if (-not $OutFile) {
+                    return Invoke-RestMethod -Uri $Url -UserAgent 'glide-installer' -TimeoutSec 30
+                }
+                Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing -UserAgent 'glide-installer' -TimeoutSec 180
+                return
+            } catch {
+                $status = 0
+                if ($_.Exception.PSObject.Properties['Response'] -and $_.Exception.Response) {
+                    $status = [int]$_.Exception.Response.StatusCode
+                }
+                if ($attempt -eq 3 -or ($status -ge 400 -and $status -lt 500 -and $status -notin 408, 429)) {
+                    throw "could not download $Url ($($_.Exception.Message)). Check the release and your connection, or use -Zip with a trusted release zip."
+                }
+                Warn "download failed for $Url. Retrying..."
+                Start-Sleep -Seconds $attempt
+            }
+        }
+    }
+
+    function Get-ReleaseHash([string]$Manifest, [string]$Name) {
+        $hashes = @(foreach ($line in [IO.File]::ReadLines($Manifest)) {
+            $parts = $line.Trim() -split '\s+', 2
+            if ($parts.Count -eq 2 -and $parts[1].TrimStart('*') -ceq $Name) { $parts[0] }
+        })
+        if ($hashes.Count -ne 1 -or $hashes[0] -notmatch '^[0-9a-f]{64}$') {
+            throw "expected exactly one SHA-256 checksum for $Name in SHA256SUMS. Check the release or try again later."
+        }
+        return $hashes[0]
     }
 
     function Test-Port([string]$HostName, [int]$PortNumber) {
@@ -189,22 +218,14 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         return $full
     }
 
-    # First line of `exe --version`, or $null. Started directly rather than with & so a [ in the
-    # folder name isn't taken for a wildcard.
+    # Read the resources embedded by windows/build.rs without starting a program that
+    # happens to be in the chosen folder.
     function Get-ExeVersion([string]$Exe) {
-        if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { return $null }
-        try {
-            $psi = New-Object Diagnostics.ProcessStartInfo
-            $psi.FileName = $Exe
-            $psi.Arguments = '--version'
-            $psi.UseShellExecute = $false
-            $psi.CreateNoWindow = $true
-            $psi.RedirectStandardOutput = $true
-            $p = [Diagnostics.Process]::Start($psi)
-            $out = $p.StandardOutput.ReadToEnd()
-            [void]$p.WaitForExit(10000)
-            return ($out -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
-        } catch { return $null }
+        if (-not [IO.File]::Exists($Exe)) { return $null }
+        $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($Exe)
+        if ($info.ProductName -eq 'Glide' -and $info.OriginalFilename -eq [IO.Path]::GetFileName($Exe)) {
+            return $info.ProductVersion
+        }
     }
 
     function Start-Exe([string]$Exe, [string]$Arguments = '') {
@@ -320,16 +341,18 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         }
     }
 
-    # The viewer's settings. Unknown keys are kept as they are; a file that isn't a JSON object is
-    # moved to config.json.bad, as the viewer itself does.
+    # Remember the snapshot while questions are asked. Never reset an unreadable
+    # settings file (it may hold pairings that this PowerShell cannot parse).
     function Read-ViewerConfig {
+        $state.ConfigText = $null
         if (-not (Test-Path -LiteralPath $ConfigFile)) { return [pscustomobject]@{ version = 1 } }
-        $obj = $null
-        try { $obj = ConvertFrom-JsonText ([IO.File]::ReadAllText($ConfigFile)) } catch { $obj = $null }
-        if ($obj -is [Management.Automation.PSCustomObject]) { return $obj }
-        Move-Item -LiteralPath $ConfigFile -Destination "$ConfigFile.bad" -Force
-        Warn "$ConfigFile was not valid; moved it to config.json.bad"
-        return [pscustomobject]@{ version = 1 }
+        try {
+            $state.ConfigText = [IO.File]::ReadAllText($ConfigFile)
+            if (-not $state.ConfigText.TrimStart().StartsWith('{')) { throw 'expected a JSON object' }
+            $obj = ConvertFrom-JsonText $state.ConfigText
+            if ($obj -isnot [Management.Automation.PSCustomObject]) { throw 'expected a JSON object' }
+            return $obj
+        } catch { throw "cannot read $ConfigFile. Settings were left in place. $($_.Exception.Message)" }
     }
 
     function Get-ConfigValue($Config, [string]$Name) {
@@ -373,12 +396,13 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         [void][IO.Directory]::CreateDirectory($ConfigDir)
         $json = (ConvertTo-Json -InputObject $Config -Depth 32) -replace "`r`n", "`n"
         $lock = $null
-        try { $lock = Lock-ViewerConfig } catch { Warn "could not lock config.lock ($($_.Exception.Message)); saving config.json anyway" }
+        try { $lock = Lock-ViewerConfig } catch { throw "cannot lock $ConfigFile. Close Glide and retry. $($_.Exception.Message)" }
         try {
             $oldText = $null
             if (Test-Path -LiteralPath $ConfigFile) {
-                try { $oldText = [IO.File]::ReadAllText($ConfigFile) } catch { $oldText = $null }
+                $oldText = [IO.File]::ReadAllText($ConfigFile)
             }
+            if ($oldText -cne $state.ConfigText) { throw "$ConfigFile changed during setup. Kept the newer settings. Run setup again." }
             if ($null -ne $oldText) {
                 $same = $false
                 try {
@@ -389,9 +413,13 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
                 if ($oldText.Contains("`r`n")) { $json = $json -replace "`n", "`r`n" }
             }
             $newline = if ($json.Contains("`r`n")) { "`r`n" } else { "`n" }
-            $tmpFile = "$ConfigFile.tmp"
-            [IO.File]::WriteAllText($tmpFile, $json + $newline, (New-Object Text.UTF8Encoding $false))
-            Move-Item -LiteralPath $tmpFile -Destination $ConfigFile -Force
+            $tmpFile = "$ConfigFile.$([Guid]::NewGuid().ToString('N')).tmp"
+            try {
+                [IO.File]::WriteAllText($tmpFile, $json + $newline, (New-Object Text.UTF8Encoding $false))
+                if ($null -eq $oldText) { [IO.File]::Move($tmpFile, $ConfigFile) }
+                else { [IO.File]::Replace($tmpFile, $ConfigFile, [NullString]::Value) }
+                $state.ConfigText = $json + $newline
+            } finally { [IO.File]::Delete($tmpFile) }
             return $true
         } finally {
             if ($lock) {
@@ -488,26 +516,28 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         return $false
     }
 
-    # Folder of a per-machine MSI install (packaging/windows/wix/Glide.wxs writes
-    # HKLM\SOFTWARE\Glide\Installer InstallDir), if its viewer is there; else $null. Read from the
+    # The MSI owns this folder even if a file is missing or being replaced. Read the
     # 64-bit registry view even in a 32-bit PowerShell.
     function Get-MsiInstallDir {
+        $base = $key = $null
         try {
             $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
             $key = $base.OpenSubKey('SOFTWARE\Glide\Installer')
             if (-not $key) { return $null }
             $dir = [string]$key.GetValue('InstallDir')
-            $key.Close()
-            # Glide.exe, or an MSI from before it (glide-client.exe).
-            if ($dir -and ((Test-Path -LiteralPath (Join-Path $dir $ExeName)) -or (Test-Path -LiteralPath (Join-Path $dir $LegacyExeNames[0])))) { return $dir.TrimEnd('\') }
-        } catch { }
-        return $null
+            if ($dir) { return $dir.TrimEnd('\') }
+        } catch {
+            throw "cannot check for an all-users Glide installation: $($_.Exception.Message)"
+        } finally {
+            if ($key) { $key.Dispose() }
+            if ($base) { $base.Dispose() }
+        }
     }
 
     function Show-MsiInstall([string]$MsiDir) {
         Info "Glide is installed for all users in $MsiDir (the Glide MSI, usually deployed by your"
         Info 'organization). This script leaves that installation alone and does not add a second copy.'
-        Info 'Start it from the Start menu (Glide). Update it with a newer MSI; remove it in'
+        Info 'Repair it with the original MSI or update it with a newer MSI. Remove it in'
         Info 'Settings -> Apps -> Glide, or ask your IT department.'
     }
 
@@ -560,16 +590,15 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         })
     }
 
-    # Asks the running Glide app for live sessions via `Glide.exe --sessions` (over its per-user
-    # named pipe, catching Glide Cloud relayed sessions too). Returns @{ Host; Viewers } when
-    # Glide 0.8.8+ answered, else $null (caller falls back to the TCP/process heuristic).
-    function Query-LiveSessions([string]$Folder) {
-        $exe = Join-Path $Folder 'Glide.exe'
-        if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { return $null }
+    # Drain both pipes while waiting. A stalled program or inherited pipe must not
+    # hang the installer before it can report a failure or roll back.
+    function Invoke-GlideProbe([string]$Exe, [string]$Argument) {
+        $p = $null
         try {
             $psi = New-Object Diagnostics.ProcessStartInfo
-            $psi.FileName = $exe
-            $psi.Arguments = '--sessions'
+            $psi.FileName = $Exe
+            $psi.WorkingDirectory = [IO.Path]::GetDirectoryName($Exe)
+            $psi.Arguments = $Argument
             $psi.UseShellExecute = $false
             $psi.CreateNoWindow = $true
             $psi.RedirectStandardOutput = $true
@@ -577,15 +606,27 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             $psi.EnvironmentVariables['GLIDE_NO_PARENT_CONSOLE'] = '1'
             $p = [Diagnostics.Process]::Start($psi)
             $outTask = $p.StandardOutput.ReadToEndAsync()
-            $errTask = $p.StandardError.ReadToEndAsync()
+            $null = $p.StandardError.ReadToEndAsync()
             if (-not $p.WaitForExit(6000)) {
                 try { $p.Kill() } catch { }
-                return $null
+                throw "$Exe $Argument timed out"
             }
-            $out = $outTask.GetAwaiter().GetResult()
-            $null = $errTask.GetAwaiter().GetResult()
-            if ($p.ExitCode -ne 0) { return $null }
-            $line = ($out -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+            if ($p.ExitCode -ne 0) { throw "$Exe $Argument failed (exit $($p.ExitCode))" }
+            if (-not $outTask.Wait(1000)) { throw "timed out reading $Exe $Argument" }
+            return ($outTask.Result -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+        } finally {
+            if ($p) { $p.Dispose() }
+        }
+    }
+
+    # Asks the running Glide app for live sessions via `Glide.exe --sessions` (over its per-user
+    # named pipe, catching Glide Cloud relayed sessions too). Returns @{ Host; Viewers } when
+    # Glide 0.8.8+ answered, else $null (caller falls back to the TCP/process heuristic).
+    function Query-LiveSessions([string]$Folder) {
+        $exe = Join-Path $Folder 'Glide.exe'
+        if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { return $null }
+        try {
+            $line = Invoke-GlideProbe $exe '--sessions'
             if ($line -and $line.Trim() -match '^sessions host=(none|direct|cloud) viewers=(\d+)$') {
                 return @{ Host = $Matches[1]; Viewers = [int]$Matches[2] }
             }
@@ -643,7 +684,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         # Glide.exe (the app, its windows, the host agent) and the 0.7 programs.
         $procs = @(Get-GlideProcesses $Folder)
         # Started again after the update, so a Mac can still reach this PC.
-        $script:GlideWasRunning = $procs.Count -gt 0
+        $state.GlideWasRunning = $procs.Count -gt 0
         if ($procs.Count -eq 0) { return $true }
         $live = @()
         if ($CheckSessions) { $live = @(Get-LiveSessions $procs $Folder | Select-Object -Unique) }
@@ -681,29 +722,27 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
     # its folder .update, and goes on at the next sign-in if it is stopped. What this script does counts
     # from now on, so nothing may put other files back later. After Stop-Viewer.
     function Stop-OwnUpdate([string]$Folder) {
-        $helper = Join-Path $Folder ".update\run\$ExeName"
+        $run = Join-Path $Folder '.update\run'
         for ($i = 0; $i -lt 5; $i++) {
-            $work = @(Get-Process -Name $ProcessNames -ErrorAction SilentlyContinue | Where-Object {
-                $path = $null
-                try { $path = $_.Path } catch { }
-                $path -and (Test-SamePath $path $helper)
-            })
+            $work = @(Get-GlideProcesses $run)
             if ($work.Count -eq 0) { break }
             # It had closed Glide, or was about to start it.
-            $script:GlideWasRunning = $true
+            $state.GlideWasRunning = $true
             foreach ($proc in $work + @(Get-GlideProcesses $Folder)) {
                 try { $proc.Kill() } catch { }
                 try { [void]$proc.WaitForExit(10000) } catch { }
             }
         }
-        # In quotes: [string]() of a pipeline that gives nothing is $null, and there is usually no such value.
-        $command = "$(Get-ItemProperty -Path $RunOnceKey -Name $RunOnceValue -ErrorAction SilentlyContinue | ForEach-Object { $_.$RunOnceValue })"
-        if ($command.IndexOf($helper, [StringComparison]::OrdinalIgnoreCase) -ge 0) { Remove-ItemProperty -Path $RunOnceKey -Name $RunOnceValue }
+        if (@(Get-GlideProcesses $run).Count -gt 0) { throw 'Glide is still updating. Wait for the update to finish and run this again.' }
         if (@(Get-GlideProcesses $Folder).Count -gt 0) { throw 'Glide is still running; quit it (notification area) and run this again' }
     }
 
-    # What that update left behind.
+    # Preserve the pending update and its RunOnce entry until the replacement works.
     function Remove-OwnUpdate([string]$Folder) {
+        $helper = Join-Path $Folder ".update\run\$ExeName"
+        # In quotes: [string]() of a pipeline that gives nothing is $null, and there is usually no such value.
+        $command = "$(Get-ItemProperty -Path $RunOnceKey -Name $RunOnceValue -ErrorAction SilentlyContinue | ForEach-Object { $_.$RunOnceValue })"
+        if ($command.IndexOf($helper, [StringComparison]::OrdinalIgnoreCase) -ge 0) { Remove-ItemProperty -Path $RunOnceKey -Name $RunOnceValue }
         $work = Join-Path $Folder '.update'
         if (-not (Test-Path -LiteralPath $work)) { return }
         try {
@@ -921,6 +960,131 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         }
     }
 
+    # Keep two installers from interleaving a replacement and its rollback. Windows
+    # closes and removes the lock file even if PowerShell is interrupted.
+    function Lock-InstallFolder([string]$Folder) {
+        try {
+            [void][IO.Directory]::CreateDirectory($Folder)
+            return [IO.FileStream]::new((Join-Path $Folder '.glide-install.lock'), [IO.FileMode]::CreateNew,
+                [IO.FileAccess]::Write, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+        } catch {
+            throw "cannot lock $Folder. Check that the folder is writable and another Glide installer isn't running. $($_.Exception.Message)"
+        }
+    }
+
+    # tools/release.sh viewer-zip writes a flat archive. Extract only to names we
+    # supply, never paths from the zip. Releases before the notices file still work.
+    function Expand-GlideRelease([string]$Archive, [string]$Stage, [string]$ExpectedVersion) {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $programs = @($ExeName) + $LegacyExeNames
+        $allowed = $programs + @('README.txt', 'LICENSE.txt', 'THIRD_PARTY_NOTICES.txt')
+        $entries = @{}
+        $package = [IO.Compression.ZipFile]::OpenRead($Archive)
+        try {
+            foreach ($entry in $package.Entries) {
+                $name = $entry.FullName
+                if ($name -notin $allowed) { throw "unexpected file '$name' in the Glide zip" }
+                if ($entries.ContainsKey($name)) { throw "duplicate file '$name' in the Glide zip" }
+                if ($entry.Length -lt 1 -or $entry.Length -gt 200MB) { throw "invalid size for $name in the Glide zip" }
+                $entries[$name] = $entry
+            }
+            foreach ($name in $allowed) {
+                if (-not $entries.ContainsKey($name)) {
+                    if ($name -in $programs) { throw "missing $name. Use the Windows x64 release zip from Glide 0.8 or later." }
+                    continue
+                }
+                $path = Join-Path $Stage $name
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($entries[$name], $path)
+                if ((Get-Item -LiteralPath $path).Length -ne $entries[$name].Length) { throw "incomplete file $name" }
+                if ($name -in $programs) {
+                    $v = Get-ExeVersion $path
+                    if (-not $v -or $v -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') { throw "$name has no valid Glide version" }
+                    if (-not $ExpectedVersion) { $ExpectedVersion = $v }
+                    if ($v -cne $ExpectedVersion) { throw "$name is version $v, expected $ExpectedVersion" }
+                }
+            }
+        } finally { $package.Dispose() }
+        $names = @($allowed | Where-Object { $_ -ne $ExeName -and $entries.ContainsKey($_) }) + $ExeName
+        return @{ Version = $ExpectedVersion; Names = $names }
+    }
+
+    # Stage on the destination volume so each replacement can save the original
+    # and publish the new file in one operation. Replace Glide.exe last.
+    function Install-GlideFiles([string]$Archive, [string]$Target, [string]$ExpectedVersion) {
+        $stage = Join-Path $Target ('.install-' + [Guid]::NewGuid().ToString('N'))
+        $backup = Join-Path $stage 'old'
+        $keepBackup = $false
+        try {
+            [void][IO.Directory]::CreateDirectory($backup)
+            try { $release = Expand-GlideRelease $Archive $stage $ExpectedVersion }
+            catch { throw "cannot prepare $Archive in $Target. $($_.Exception.Message)" }
+            $version = $release.Version
+            foreach ($name in $release.Names) {
+                $dest = Join-Path $Target $name
+                if ((Test-Path -LiteralPath $dest) -and ([IO.File]::GetAttributes($dest) -band
+                        ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::ReadOnly))) {
+                    throw "cannot replace $dest. Choose a writable installation folder without links or read-only files."
+                }
+            }
+            if (-not (Stop-Viewer $Target -CheckSessions)) { throw 'Glide is still running. Quit it in the notification area and run this again.' }
+            Stop-OwnUpdate $Target
+            $changed = @()
+            $added = @()
+            $keepBackup = $true
+            try {
+                foreach ($name in $release.Names) {
+                    $src = Join-Path $stage $name
+                    $dest = Join-Path $Target $name
+                    if ([IO.File]::Exists($dest)) {
+                        [IO.File]::Replace($src, $dest, (Join-Path $backup $name))
+                    } else {
+                        [IO.File]::Move($src, $dest)
+                        $added += $name
+                    }
+                    $changed = @($name) + $changed
+                    # Replace can preserve the old file's Zone.Identifier stream.
+                    Unblock-File -LiteralPath $dest
+                }
+                $banner = Invoke-GlideProbe (Join-Path $Target $ExeName) '--version'
+                if (-not $banner -or $banner -cnotmatch ('^Glide ' + [regex]::Escape($version) + '(?: |,)')) {
+                    throw "Glide.exe did not report version $version"
+                }
+                Remove-OwnUpdate $Target
+            } catch {
+                $failure = "could not install $dest. $($_.Exception.Message)"
+                $errors = @()
+                # ReplaceFile can fail after moving the original to the backup.
+                if ($name -notin $changed -and [IO.File]::Exists((Join-Path $backup $name))) {
+                    $changed = @($name) + $changed
+                }
+                foreach ($name in $changed) {
+                    try {
+                        $dest = Join-Path $Target $name
+                        $old = Join-Path $backup $name
+                        if ($name -in $added) {
+                            [IO.File]::Delete($dest)
+                        } elseif ([IO.File]::Exists($dest)) {
+                            [IO.File]::Replace($old, $dest, [NullString]::Value)
+                        } else {
+                            [IO.File]::Move($old, $dest)
+                        }
+                    } catch { $errors += "$name ($($_.Exception.Message))" }
+                }
+                if ($errors) { throw "$failure Could not restore $($errors -join ', '). Recovery files are in $stage." }
+                $keepBackup = $false
+                $exe = Join-Path $Target $ExeName
+                if ($state.GlideWasRunning -and -not $NoLaunch -and [IO.File]::Exists($exe)) { [void](Start-Background $exe) }
+                throw "$failure Rolled back the file changes. Close Glide and any programs using its files, then retry."
+            }
+            $keepBackup = $false
+            return $version
+        } finally {
+            if (-not $keepBackup -and [IO.Directory]::Exists($stage)) {
+                try { [IO.Directory]::Delete($stage, $true) } catch { Warn "could not clean up ${stage}: $($_.Exception.Message)" }
+            }
+        }
+    }
+
     function Install-Viewer {
         Write-Host 'Glide setup' -NoNewline; Write-Host " ($Repo)" -ForegroundColor DarkGray
 
@@ -942,6 +1106,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             [Net.ServicePointManager]::SecurityProtocol = $savedProtocol -bor [Net.SecurityProtocolType]::Tls12
             [void][IO.Directory]::CreateDirectory($tmp)
             # 1. Get the zip.
+            $ver = $null
             if ($Zip) {
                 $zipPath = Resolve-InstallPath $Zip
                 Step "Using $zipPath"
@@ -951,20 +1116,19 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
                 Step 'Downloading Glide'
                 $ver = $Version
                 if (-not $ver) {
-                    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -UserAgent 'glide-installer'
+                    $release = Get-Download "https://api.github.com/repos/$Repo/releases/latest"
                     $ver = $release.tag_name
                 }
-                $ver = $ver.TrimStart('v')
+                if (-not $ver -or $ver -cnotmatch '^v?([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)\z') {
+                    throw "invalid Glide release '$ver'. Expected a version such as 1.0.0 or 1.0.0-rc.1."
+                }
+                $ver = $Matches[1]
                 # Glide-<ver>-windows-x64.zip from 0.8 on (Glide.exe); 0.7's was Glide-Viewer-<ver>-…,
                 # which this script can't install (use install.ps1 from that release's tag).
                 $name = "Glide-$ver-windows-x64.zip"
                 $base = "https://github.com/$Repo/releases/download/v$ver"
                 Get-Download "$base/SHA256SUMS" (Join-Path $tmp 'SHA256SUMS')
-                $want = Get-Content -LiteralPath (Join-Path $tmp 'SHA256SUMS') | ForEach-Object {
-                    $parts = $_ -split '\s+', 2
-                    if ($parts.Count -eq 2 -and $parts[1].TrimStart('*') -eq $name) { $parts[0] }
-                } | Select-Object -First 1
-                if (-not $want) { throw "release v$ver has no $name" }
+                $want = Get-ReleaseHash (Join-Path $tmp 'SHA256SUMS') $name
                 Info "release v${ver}: $name"
                 $zipPath = Join-Path $tmp $name
                 Get-Download "$base/$name" $zipPath
@@ -973,9 +1137,6 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
                 Ok 'checksum matches SHA256SUMS'
                 $source = "release v$ver"
             }
-            Expand-Archive -LiteralPath $zipPath -DestinationPath (Join-Path $tmp 'unzip') -Force
-            $newExe = Get-ChildItem -LiteralPath (Join-Path $tmp 'unzip') -Recurse -Filter $ExeName | Select-Object -First 1
-            if (-not $newExe) { throw "the zip holds no $ExeName (a release before 0.8? Use install.ps1 from that release's tag)" }
 
             # 2. Where to put it.
             Step 'Installing'
@@ -994,20 +1155,20 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             }
             $exe = Join-Path $target $ExeName
             $legacyExes = @($LegacyExeNames | ForEach-Object { Join-Path $target $_ })
+            $state.InstallLock = Lock-InstallFolder $target
             $old = Get-ExeVersion $exe
             if (-not $old) { $old = Get-ExeVersion $legacyExes[0] }
-            if (-not (Stop-Viewer $target -CheckSessions)) { throw 'Glide is still running; quit it (notification area) and run this again' }
-            Stop-OwnUpdate $target
-            [void][IO.Directory]::CreateDirectory($target)
-            $files = @(Get-ChildItem -LiteralPath $newExe.DirectoryName -File)
-            foreach ($f in $files) {
-                $dest = Join-Path $target $f.Name
-                [IO.File]::Copy($f.FullName, $dest, $true)
-                # Only the files just copied: no "Windows protected your PC" prompt for them.
-                Unblock-File -LiteralPath $dest
+            if ($old -and -not $Zip -and -not $Version) {
+                # The latest public release can lag a preview or a managed rollout.
+                $installed = $old.Split('-')[0] -as [version]
+                if ($installed -and $installed -gt [version]$ver.Split('-')[0]) {
+                    throw "Glide $old is newer than the latest release ($ver). To install that older release explicitly, use -Version $ver."
+                }
             }
-            Remove-OwnUpdate $target
-            $new = Get-ExeVersion $exe
+            # Detect unreadable settings before closing Glide. Read them again after
+            # it closes in case it saved changes in the meantime.
+            $null = Read-ViewerConfig
+            $new = Install-GlideFiles $zipPath $target $ver
             if ($old) { Ok "updated $old -> $new" } else { Ok "installed $new ($source)" }
             Info $exe
 
@@ -1141,7 +1302,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
                 # With "Open Glide when I sign in" on, that start opens its window, too.
                 $opens = Get-Autostart (Read-ViewerConfig)
                 $started = Start-Background $exe
-                if ($started -and $script:GlideWasRunning) { Ok 'started Glide again (it was running)' }
+                if ($started -and $state.GlideWasRunning) { Ok 'started Glide again (it was running)' }
                 if ($started -and $Interactive -and ($opens -or (Confirm 'Open Glide now?' $true))) {
                     Start-Sleep -Milliseconds 800
                     Start-Exe $exe
@@ -1173,6 +1334,7 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
             Show-MsiInstall $msiDir
             return
         }
+        if ([IO.Directory]::Exists($target)) { $state.InstallLock = Lock-InstallFolder $target }
         if (-not (Stop-Viewer $target -CheckSessions -Action 'uninstall')) { throw 'Glide is still running' }
         Stop-OwnUpdate $target
         Remove-OwnUpdate $target
@@ -1180,14 +1342,14 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         $legacyExes = @($LegacyExeNames | ForEach-Object { Join-Path $target $_ })
         $programs = @($exe) + $legacyExes
         if (@($programs | Where-Object { Test-Path -LiteralPath $_ }).Count -gt 0) {
-            foreach ($p in $programs) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
+            foreach ($p in $programs) { [IO.File]::Delete($p) }
             # The zip's text files, but only if they are ours (the folder may hold other files).
             $readme = Join-Path $target 'README.txt'
             if ((Test-Path -LiteralPath $readme) -and ((Get-Content -LiteralPath $readme -TotalCount 1) -like 'Glide*')) {
                 Remove-Item -LiteralPath $readme -Force
                 foreach ($f in 'LICENSE.txt', 'THIRD_PARTY_NOTICES.txt') { Remove-Item -LiteralPath (Join-Path $target $f) -Force -ErrorAction SilentlyContinue }
             }
-            if (-not (Get-ChildItem -LiteralPath $target -Force)) { Remove-Item -LiteralPath $target -Force }
+            $state.EmptyFolder = $target
             Ok "removed $exe"
         } else {
             Info "no Glide in $target"
@@ -1230,6 +1392,10 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
     }
 
     try {
+        if ($args.Count) { throw "unexpected argument '$($args[0])'. See the options at the top of install.ps1." }
+        if ($Zip -and $Version) { throw '-Zip and -Version exclude each other' }
+        if ($Purge -and -not $Uninstall) { throw '-Purge requires -Uninstall' }
+        if ($Mac -and (-not $Mac.Trim() -or $Mac.Trim() -match '[\s/\\]')) { throw 'use a computer name or IP address for -Mac, for example 192.168.1.50' }
         if ($Mac -and $Listen) { throw '-Mac and -Listen exclude each other' }
         if ($Reverse -and ($Listen -or $NoListen)) { throw '-Reverse excludes -Listen and -NoListen' }
         if ($NoListen -and $Listen) { throw '-NoListen and -Listen exclude each other' }
@@ -1241,5 +1407,11 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
         # file knows that file; with `irm | iex` or [scriptblock]::Create it has none, and `exit`
         # would close the caller's window.
         if ({ }.File) { exit 1 }
+    } finally {
+        if ($state.InstallLock) { $state.InstallLock.Dispose() }
+        if ($state.EmptyFolder) {
+            # Remove only an empty folder. A log or an unrelated file can stay.
+            try { [IO.Directory]::Delete($state.EmptyFolder, $false) } catch { }
+        }
     }
 } @args

@@ -2,7 +2,7 @@
 """CI: the releases that tests/update.ps1 installs, made of one Glide.exe built with `test-hooks`, and
 signed with keys that are made here and forgotten.
 
-  python update_files.py Glide.exe OUTDIR
+  python update_files.py Glide.exe OUTDIR  (build glide-client.exe and glide-host.exe alongside Glide.exe)
 
 Every release is a folder of OUTDIR with what GitHub would serve: the zip and glide-update.txt. `old` has
 the installed files, and keys.txt the public keys.
@@ -98,7 +98,13 @@ def main(exe, out):
     # What somebody copies there by hand meanwhile, and installs with install.ps1.
     release("by-hand", "91.0.0", now + 17, files("91.0.0"))
     release("left-too", "91.0.1", now + 18, files("91.0.1"))
-    release("by-installer", "91.1.0", now + 19, files("91.1.0"))
+    # install.ps1 checks all three PE resources and probes the real --version banner.
+    # Only the updater sees the simulated version appended to Glide.exe.
+    installer = files("91.1.0")
+    for name in ("glide-client.exe", "glide-host.exe"):
+        with open(os.path.join(os.path.dirname(exe), name), "rb") as f:
+            installer[name] = f.read()
+    release("by-installer", "91.1.0", now + 19, installer)
     release("no-room", "91.2.0", now + 20, files("91.2.0"))
 
 

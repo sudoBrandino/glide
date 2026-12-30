@@ -552,7 +552,19 @@ the installer says who is connected and asks before it goes on. On a Mac, files 
 copied count as well, also without a session; a window with another computer's files that is only
 open doesn't. Unattended (`install.sh --yes`, `install.ps1 -Yes`) it stops with an error instead
 (exit code 1; for `install.ps1`, when it runs as a file); add `--force` (Mac) or `-Force` (PC) to
-update anyway and end the session. By hand:
+update anyway and end the session.
+
+On Windows, `install.ps1` checks the ZIP and the versions of all three programs before closing
+Glide. If the latest release has a lower version number than your copy, setup stops. Use
+`-Version X.Y.Z` to choose an older release explicitly. For an offline install, use `-Zip PATH`
+with a trusted, unmodified Windows release ZIP. This skips the online checksum check.
+
+If setup cannot replace a file or the new `Glide.exe` fails its version check, the script tries
+to restore the previous files. If Windows blocks a restore, the error names the recovery folder.
+Keep that folder until you recover your files. Close any programs using the files and retry.
+If setup reports that settings changed during installation, it kept the newer settings.
+
+**Manual updates**
 
 1. Mac: unzip the new app and clear its quarantine flag ([2.1](#21-unzip-and-clear-the-quarantine-flag)).
    Quit Glide (menu bar → **Quit Glide**, which unloads the LaunchAgent until the next login),

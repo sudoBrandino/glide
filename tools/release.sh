@@ -149,65 +149,49 @@ arch_name() {
   case "$archs" in
     arm64) echo arm64 ;;
     x86_64) echo x86_64 ;;
-    *arm64*x86_64*|*x86_64*arm64*) echo universal ;;
+    "arm64 x86_64"|"x86_64 arm64") echo universal ;;
     *) die "unexpected architectures in $1: $archs" ;;
   esac
 }
 
-cmd_host() {
+cmd_host() (
   [[ "$(uname -s)" == Darwin ]] || die "the host app can only be built on macOS"
   check_release_identity GLIDE_BUNDLE_ID "$GLIDE_BUNDLE_ID" "$DEFAULT_BUNDLE_ID"
   mkdir -p "$OUT"
   export GLIDE_HOST_ARCHS="${GLIDE_HOST_ARCHS:-arm64 x86_64}"
-  local stage; stage="$(mktemp -d)"
+  local stage; stage="$(mktemp -d "$OUT/.host.XXXXXX")"
+  trap 'rm -rf "$stage"' EXIT
   say "mac: $MAC_APP (sign id: $GLIDE_SIGN_ID, bundle id: $GLIDE_BUNDLE_ID)"
-  GLIDE_APP_OUT="$stage/$MAC_APP" "$ROOT/tools/make-host-app.sh"
-  if [[ "${GLIDE_SKIP_TESTS:-0}" != 1 ]]; then
-    local selftest=""
-    local host_arch; host_arch="$(uname -m)"
-    if [[ " $GLIDE_HOST_ARCHS " == *" $host_arch "* && -x "$ROOT/mac/.build/$host_arch-apple-macosx/release/glide-selftest" ]]; then
-      selftest="$ROOT/mac/.build/$host_arch-apple-macosx/release/glide-selftest"
-    else
-      (cd "$ROOT/mac" && swift build -c release --build-system native >/dev/null)
-      selftest="$ROOT/mac/.build/release/glide-selftest"
-    fi
-    say "host: selftest"
-    local log; log="$(mktemp)"
-    if "$selftest" "$ROOT/docs/test-vectors.json" > "$log" 2>&1; then
-      grep -m1 '^GLIDE_FUZZ_SEED=' "$log" || true
-      tail -1 "$log"
-      rm -f "$log"
-    else
-      # All of it: the FAIL lines and the fuzz seed that reproduces them.
-      cat "$log" >&2
-      rm -rf "$stage" "$log"
-      die "glide-selftest failed (output above)"
-    fi
-  fi
-  local app="$stage/$MAC_APP" bin arch_name name
+  local tests=()
+  if [[ "${GLIDE_SKIP_TESTS:-0}" != 1 ]]; then tests=(--selftest); fi
+  GLIDE_APP_OUT="$stage/$MAC_APP" "$ROOT/tools/make-host-app.sh" ${tests[@]+"${tests[@]}"}
+  local app="$stage/$MAC_APP" bin arch_name
   bin="$app/Contents/MacOS/Glide"
   arch_name="$(arch_name "$bin")"
-  # The command names are symlinks to the one binary, which reads its argv[0].
-  for name in glide-host glide-viewer; do
-    [[ "$(readlink "$app/Contents/MacOS/$name")" == Glide ]] || die "$MAC_APP: Contents/MacOS/$name is not a link to Glide"
-  done
+  local zip="$OUT/$MAC_PREFIX-$arch_name.zip" old
+  glide_pack_app "$app" "$stage/Glide.zip"
+  unpack_release_app "$stage/Glide.zip" "$stage/check" "$arch_name"
+  app="$stage/check/$MAC_APP"
   local got; got="$("$app/Contents/MacOS/glide-host" --version)"
   [[ "$got" == "glide-host $VERSION ("*")"* ]] || die "glide-host --version says '$got', expected $VERSION"
   echo "$got"
   got="$("$app/Contents/MacOS/glide-viewer" --version)"
   [[ "$got" == "glide-viewer $VERSION ("*")"* ]] || die "glide-viewer --version says '$got', expected $VERSION"
-  [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" == "$VERSION" ]] \
-    || die "Info.plist CFBundleShortVersionString != $VERSION"
-  [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")" == Glide ]] \
-    || die "Info.plist CFBundleExecutable != Glide"
-  local zip="$OUT/$MAC_PREFIX-$arch_name.zip"
-  rm -f "$OUT"/"$MAC_PREFIX"-*.zip
-  # ditto keeps the bundle's symlinks. Without extended attributes, which newer versions of macOS put on
-  # every file: they'd be entries of their own (._Glide), and an app that updates itself takes only a zip
-  # with Glide.app's files (docs/design/UPDATES.md). The signature is in the files themselves.
-  ditto -c -k --norsrc --noextattr --keepParent "$app" "$zip"
-  rm -rf "$stage"
+  mv -f "$stage/Glide.zip" "$zip"
+  for old in "$OUT"/"$MAC_PREFIX"-*.zip; do
+    [[ "$old" == "$zip" ]] || rm -f "$old"
+  done
   echo "wrote $zip"
+)
+
+# Check what will actually ship, including when dmg/pkg are run separately on an existing zip.
+unpack_release_app() {
+  local zip="$1" dest="$2" arch="$3" app="$2/$MAC_APP" plist="$2/$MAC_APP/Contents/Info.plist"
+  glide_unpack_app "$zip" "$dest"
+  [[ "$(glide_plist_get "$plist" :CFBundleShortVersionString)" == "$VERSION" ]] || die "$zip: expected version $VERSION"
+  [[ "$(glide_plist_get "$plist" :CFBundleExecutable)" == Glide ]] || die "$zip: expected executable Glide"
+  [[ "$(glide_plist_get "$plist" :CFBundleIdentifier)" == "$GLIDE_BUNDLE_ID" ]] || die "$zip: expected bundle id $GLIDE_BUNDLE_ID"
+  [[ "$(arch_name "$app/Contents/MacOS/Glide")" == "$arch" ]] || die "$zip: expected architecture $arch"
 }
 
 # The installer package for MDM (docs/DEPLOYMENT.md), from the (notarized, stapled) zip: Glide.app
@@ -228,7 +212,7 @@ cmd_pkg() {
   [[ $found == 1 ]] || die "no $MAC_PREFIX-*.zip in $OUT (run: tools/release.sh host)"
 }
 
-build_pkg() {
+build_pkg() (
   local zip="$1" arch="" archs="" stage="" root="" app="" id="" pkg="" label=""
   arch="${zip##*-macos-}"; arch="${arch%.zip}"
   case "$arch" in
@@ -237,13 +221,12 @@ build_pkg() {
     universal) archs="arm64,x86_64" ;;
     *) die "unexpected architecture in $zip" ;;
   esac
-  stage="$(mktemp -d)"; root="$stage/root"
+  stage="$(mktemp -d "$OUT/.pkg.XXXXXX")"; root="$stage/root"
+  trap 'rm -rf "$stage"' EXIT
   mkdir -p "$root/Applications" "$stage/pkgs"
-  ditto -x -k "$zip" "$root/Applications"
+  unpack_release_app "$zip" "$root/Applications" "$arch"
   app="$root/Applications/$MAC_APP"
-  [[ -d "$app" ]] || die "$zip holds no $MAC_APP"
-  codesign --verify --strict "$app" || die "$MAC_APP in $zip has a broken signature"
-  id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")"
+  id="$GLIDE_BUNDLE_ID"
   local scripts=()
   # No extended attributes (quarantine, Finder info) in the payload: pkgbuild ships them as ._
   # AppleDouble entries. The signature and a stapled ticket live in files, not xattrs. (A developer
@@ -276,22 +259,22 @@ build_pkg() {
     --identifier "$id.pkg" --version "$VERSION" ${scripts[@]+"${scripts[@]}"} "$stage/pkgs/component.pkg"
   sed -e "s/@TITLE@/Glide $VERSION/" -e "s/@PKG_ID@/$id.pkg/g" -e "s/@VERSION@/$VERSION/" \
       -e "s/@ARCHS@/$archs/" "$ROOT/packaging/macos/distribution.xml.in" > "$stage/distribution.xml"
-  pkg="$OUT/$MAC_PREFIX-$arch.pkg"
-  rm -f "$pkg"
+  pkg="$stage/$MAC_PREFIX-$arch.pkg"
   local sign=()
   if [[ -n "${GLIDE_INSTALLER_SIGN_ID:-}" ]]; then
+    glide_signing_identity "$GLIDE_INSTALLER_SIGN_ID" basic >/dev/null
     sign=(--sign "$GLIDE_INSTALLER_SIGN_ID" --timestamp)
     [[ -n "${GLIDE_SIGN_KEYCHAIN:-}" ]] && sign+=(--keychain "$GLIDE_SIGN_KEYCHAIN")
   fi
   productbuild --quiet --distribution "$stage/distribution.xml" --package-path "$stage/pkgs" ${sign[@]+"${sign[@]}"} "$pkg"
-  rm -rf "$stage"
   if [[ ${#sign[@]} -gt 0 ]]; then
     pkgutil --check-signature "$pkg" | sed -n '1,4p'
   else
-    echo "note: $pkg is not signed (no GLIDE_INSTALLER_SIGN_ID); MDMs such as Intune require a signed pkg" >&2
+    echo "note: ${pkg##*/} is not signed (no GLIDE_INSTALLER_SIGN_ID); MDMs such as Intune require a signed pkg" >&2
   fi
-  echo "wrote $pkg"
-}
+  mv -f "$pkg" "$OUT/"
+  echo "wrote $OUT/${pkg##*/}"
+)
 
 # Spotlight or a virus scanner may still look at an image that was just mounted.
 detach_image() {
@@ -308,26 +291,30 @@ detach_image() {
 # this Mac be controlled. tools/disk_image.py makes the window what it is, without a Finder.
 cmd_dmg() {
   [[ "$(uname)" == Darwin ]] || die "dmg needs macOS (hdiutil)"
-  local zip="" dmg="" stage="" at="" look="$ROOT/mac/Resources/disk-image"
-  for zip in "$OUT"/"$MAC_PREFIX"-*.zip; do
+  local zip="" dmg="" stage="" at="" arch="" look="$ROOT/mac/Resources/disk-image"
+  for zip in "$OUT"/"$MAC_PREFIX"-*.zip; do (
     [[ -e "$zip" ]] || die "no $MAC_PREFIX-*.zip in $OUT (run: tools/release.sh host)"
-    dmg="${zip%.zip}.dmg"
-    stage="$(mktemp -d)"
+    arch="${zip##*-macos-}"; arch="${arch%.zip}"
+    stage="$(mktemp -d "$OUT/.dmg.XXXXXX")"
+    dmg="$stage/$MAC_PREFIX-$arch.dmg"
     at="$stage/mounted"
+    # Never recursively clean up through a mount if detach fails.
+    trap 'if [[ ! -d "$at" ]] || rmdir "$at" 2>/dev/null || detach_image "$at"; then
+            rm -rf "$stage"
+          else
+            echo "could not detach $at; leaving $stage in place" >&2
+          fi' EXIT
     mkdir "$stage/files" "$at"
-    ditto -x -k "$zip" "$stage/files"
-    [[ -d "$stage/files/$MAC_APP" ]] || die "$zip holds no $MAC_APP"
+    unpack_release_app "$zip" "$stage/files" "$arch"
     ln -s /Applications "$stage/files/Applications"
     cp "$ROOT/mac/Resources/AppIcon.icns" "$stage/files/.VolumeIcon.icns"
     # One picture for sharp and for ordinary screens.
     tiffutil -cathidpicheck "$look/background.png" "$look/background@2x.png" -out "$stage/files/.background.tiff"
-    rm -f "$dmg"
     hdiutil create -quiet -volname Glide -srcfolder "$stage/files" -fs HFS+ -format UDRW "$stage/new.dmg"
     hdiutil attach -quiet -readwrite -noverify -nobrowse -noautoopen -mountpoint "$at" "$stage/new.dmg"
     # FinderInfo's bit for "has its own icon" (.VolumeIcon.icns).
     if ! { "$ROOT/tools/disk_image.py" "$at" Glide \
         && xattr -wx com.apple.FinderInfo 0000000000000000040000000000000000000000000000000000000000000000 "$at"; }; then
-      hdiutil detach -quiet -force "$at"
       die "couldn't lay out $dmg"
     fi
     detach_image "$at"
@@ -337,22 +324,20 @@ cmd_dmg() {
     hdiutil attach -quiet -readonly -noverify -nobrowse -noautoopen -mountpoint "$at" "$dmg"
     if ! { diff -r "$stage/files/$MAC_APP" "$at/$MAC_APP" && codesign --verify --strict --deep "$at/$MAC_APP" \
         && [[ -s "$at/.DS_Store" && -s "$at/.background.tiff" ]]; }; then
-      hdiutil detach -quiet -force "$at"
       die "$dmg doesn't hold the app of $zip"
     fi
     detach_image "$at"
-    rm -rf "$stage"
     # With a Developer ID the DMG is signed too, so it can be notarized and stapled itself.
     if [[ "$GLIDE_SIGN_ID" == "Developer ID Application:"* ]]; then
-      local id="$GLIDE_SIGN_ID" kc=()
-      if [[ -n "${GLIDE_SIGN_KEYCHAIN:-}" ]]; then
-        id="$(glide_find_identity "$GLIDE_SIGN_KEYCHAIN" "$GLIDE_SIGN_ID")"
-        kc=(--keychain "$GLIDE_SIGN_KEYCHAIN")
-      fi
+      local id kc=()
+      id="$(glide_signing_identity "$GLIDE_SIGN_ID")"
+      [[ -z "${GLIDE_SIGN_KEYCHAIN:-}" ]] || kc=(--keychain "$GLIDE_SIGN_KEYCHAIN")
       codesign --force --timestamp --sign "$id" ${kc[@]+"${kc[@]}"} "$dmg"
+      codesign --verify --strict "$dmg"
     fi
-    echo "wrote $dmg"
-  done
+    mv -f "$dmg" "$OUT/"
+    echo "wrote $OUT/${dmg##*/}"
+  ); done
 }
 
 cmd_viewer() {

@@ -76,8 +76,9 @@ RUNS = {
                "windows/src/noise.rs", "windows/src/util.rs"],
     # Secure screens on the older Windows too, the only machine with a mouse pointer
     "secure_both": [*SECURE, "windows/assets/fonts/"],
-    "msix": ["packaging/windows/msix/", "packaging/windows/build-msix.ps1", "tools/make_icon.py", ".github/workflows/release.yml",
-             "windows/src/packaged.rs", "windows/src/win/packaged.rs", "windows/tests/release-files.ps1", "windows/tests/offered_caps.py"],
+    "msix": ["packaging/windows/msix/", "packaging/windows/package.ps1", "packaging/windows/build-msix.ps1", "tools/make_icon.py",
+             ".github/workflows/release.yml", "windows/src/packaged.rs", "windows/src/win/packaged.rs",
+             "windows/tests/release-files.ps1", "windows/tests/offered_caps.py"],
 }
 JOBS = {
     "mac": ["mac", "mac-tests"], "rust": ["rust"], "linux": ["linux", "linux-package"], "windows": ["windows"],
@@ -158,6 +159,7 @@ def selftest():
         ("rust windows secure secure_both", "windows/src/secure/win/hands.rs"),
         ("rust linux windows secure secure_both", "windows/src/secure/broker.rs"),
         ("rust windows exes msix", "windows/tests/release-files.ps1"),
+        ("rust windows exes msix", "packaging/windows/package.ps1"),
         ("rust secure secure_both", "windows/tests/secure-services.ps1"),
         ("rust linux windows exes secure", "windows/src/noise.rs"),
         ("rust linux windows exes secure", "windows/Cargo.lock"),

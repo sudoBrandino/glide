@@ -172,8 +172,8 @@ jobs:
           tools/test-install-linux.sh   # install.sh on Linux, with stand-ins for pacman, apt and dnf
           tools/test-linux-firewall.sh  # what may run as administrator on Linux, with stand-ins for the firewalls
           # shellcheck disable=SC2016  # the PowerShell is single-quoted on purpose
-          for PS_FILE in install.ps1 packaging/windows/build-msi.ps1 packaging/windows/build-msix.ps1 \
-              windows/tests/install-address.ps1 windows/tests/planted-dlls.ps1 windows/tests/repair-unelevated.ps1 windows/tests/release-files.ps1 \
+          for PS_FILE in install.ps1 packaging/windows/package.ps1 packaging/windows/build-msi.ps1 packaging/windows/build-msix.ps1 \
+              windows/tests/install-address.ps1 windows/tests/install-upgrade.ps1 windows/tests/planted-dlls.ps1 windows/tests/repair-unelevated.ps1 windows/tests/release-files.ps1 \
               windows/tests/secure-services.ps1 windows/tests/started-hidden.ps1 windows/tests/update.ps1 windows/tests/update-user.ps1; do
             PS_FILE="$PS_FILE" pwsh -NoProfile -Command '$e = $null; [void][Management.Automation.Language.Parser]::ParseFile("$PWD/$env:PS_FILE", [ref]$null, [ref]$e); if ($e) { $e | ForEach-Object { "{0}: {1}" -f $_.Extent.StartLineNumber, $_.Message }; exit 1 }'
           done
@@ -601,11 +601,14 @@ jobs:
           workspaces: windows
           shared-key: cross  # the same dependencies as the job `cross`, which saves them
           save-if: false
-      - run: cargo build --locked --release --target x86_64-pc-windows-gnu --features test-hooks --bin Glide
+      - run: cargo build --locked --release --target x86_64-pc-windows-gnu --features test-hooks --bin Glide --bin glide-client --bin glide-host
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: update-test
-          path: windows/target/x86_64-pc-windows-gnu/release/Glide.exe
+          path: |
+            windows/target/x86_64-pc-windows-gnu/release/Glide.exe
+            windows/target/x86_64-pc-windows-gnu/release/glide-client.exe
+            windows/target/x86_64-pc-windows-gnu/release/glide-host.exe
           if-no-files-found: error
           retention-days: 3
 
@@ -664,11 +667,16 @@ jobs:
         with:
           workspaces: windows
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: How install.ps1 reads an address, in the PowerShell that Windows has
+      - name: Installer addresses and upgrade rollback in Windows PowerShell
         shell: powershell
-        run: .\tests\install-address.ps1
+        run: |
+          .\tests\install-address.ps1
+          .\tests\install-upgrade.ps1
       - name: Build (release, MSVC)
         run: GLIDE_BUILD_COMMIT="${GITHUB_SHA:0:12}" cargo build --locked --release
+      - name: Check the installer with the built Windows programs
+        shell: pwsh
+        run: .\tests\install-upgrade.ps1 -ExeDir target\release
       - name: Version line (Glide.exe and through the glide-client.exe forwarder)
         shell: pwsh
         run: |
@@ -856,7 +864,7 @@ jobs:
       # The finished programs and the MSI made of them have nothing that isn't released yet. The release
       # workflow asks the same of the files it publishes.
       - name: Build the MSI
-        run: packaging/windows/build-msi.ps1 -OutDir out -ExeDir out/windows
+        run: packaging/windows/build-msi.ps1 -StrictIce -OutDir out -ExeDir out/windows
       - name: Nothing unreleased in the programs or the MSI
         run: windows/tests/release-files.ps1 -Exe (Get-ChildItem out/windows/*.exe).FullName -Msi (Get-Item out/Glide-*.msi).FullName
       # Microsoft Store MSIX: pack Glide.exe from the MinGW cross-build (same binary as release.yml),
