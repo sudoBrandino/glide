@@ -3,7 +3,7 @@
 # win::usb_setup::setup_main promise, on the exes releases ship:
 #
 # - glide-client.exe and glide-host.exe load none.
-# - Glide.exe, the elevated USB setup step included, loads only the ones in $known: Windows' own
+# - Glide.exe, including the USB setup entry point, loads only the ones in $known: Windows' own
 #   libraries ask for those while it starts, before any code of Glide's runs. Any other one fails:
 #   a library Glide.exe is linked to is a bug; one that a new Windows image adds is for someone to
 #   look at (docs/THREAT_MODEL.md, "Administrator approval on Windows").
@@ -18,14 +18,15 @@
 #   under the name of every one in System32. That library writes down who loaded it.
 #   With dxgi.dll that found it in 8 jobs of 9; the first way in all of them.
 #
-# For a throwaway Windows machine without usbipd-win, run as administrator: a stand-in for
-# usbipd-win lets the USB setup step go all the way, adding its firewall rule for real.
+# For a throwaway Windows machine. The temporary copy must refuse USB setup before it
+# reaches usbipd or Windows Firewall.
 #
 #   planted-dlls.ps1 -Dir folder\with\the\three\exes
 param([Parameter(Mandatory)][string]$Dir)
 $programs = 'Glide', 'glide-client', 'glide-host'
 $known = @{ 'Glide' = 'rtworkq.dll', 'umpdc.dll'; 'glide-client' = @(); 'glide-host' = @() }
 $ErrorActionPreference = 'Stop'
+& (Join-Path $PSScriptRoot 'usb-setup-msi.ps1')
 $from = (Resolve-Path $Dir).Path
 $work = Join-Path ([IO.Path]::GetTempPath()) "glide-planted-$PID"
 New-Item -ItemType Directory $work, "$work\app" | Out-Null
@@ -196,16 +197,12 @@ try {
     Test-Program 'Glide' 'planted, --version' '--version' -Runs 1000
     foreach ($p in 'glide-client', 'glide-host') { Test-Program $p 'planted, --version' '--version' -Runs 100 }
 
-    # Where the installer puts usbipd.exe, and the service that names it (never started).
-    $usbipd = "$env:ProgramFiles\usbipd-win\usbipd.exe"
-    if ((Test-Path $usbipd) -or (Get-Service usbipd -ErrorAction SilentlyContinue)) { throw 'usbipd-win is installed here' }
-    New-Item -ItemType Directory (Split-Path $usbipd) | Out-Null
-    Copy-Item "$env:SystemRoot\System32\where.exe" $usbipd
-    New-Service usbipd -BinaryPathName "`"$usbipd`" server" -StartupType Manual | Out-Null
-    Test-Program 'Glide' 'planted, the USB setup step (rule)' '--usb-setup', '--rule', 'block'
-    if (@(Get-NetFirewallRule -DisplayName 'Glide: keep usbipd local').Count -ne 1) { throw 'the USB setup step added no rule' }
-    # 7: the stand-in turns "unbind" down (usb::setup::EXIT_UNBIND_FAILED), so it was run.
-    Test-Program 'Glide' 'planted, the USB setup step (unbind)' '--usb-setup', '--unbind-all' -Want 7
+    # EXIT_NEEDS_MSI, even for a direct invocation. Normal rule-only repair never
+    # starts another Glide process (see repair-unelevated.ps1).
+    if (Get-Service usbipd -ErrorAction SilentlyContinue) { throw 'Use a test machine without usbipd-win.' }
+    Test-Program 'Glide' 'temporary copy, USB rule' '--usb-setup', '--rule', 'block' -Want 14
+    Test-Program 'Glide' 'temporary copy, USB share' '--usb-setup', '--rule', 'block', '--bind', '1-1', '1234:abcd' -Want 14
+    Test-Program 'Glide' 'temporary copy, USB stop sharing' '--usb-setup', '--unbind-guid', '12345678-1234-1234-1234-123456789abc' -Want 14
 } finally {
     $env:GLIDE_PLANTED_MARK = $null
 }

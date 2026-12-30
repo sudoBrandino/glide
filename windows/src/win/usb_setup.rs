@@ -5,7 +5,7 @@
 //! That step runs one of two ways, each with one UAC prompt (`elevate`). Adding or repairing the
 //! rule alone goes through Windows' own elevated firewall object, with no Glide code running as
 //! administrator (`firewall::elevated_policy`). Sharing or unsharing a device needs usbipd.exe as
-//! administrator, so that runs `Glide.exe --usb-setup …` elevated (`setup_main`).
+//! administrator, so only the checked MSI copy runs `Glide.exe --usb-setup …` elevated (`setup_main`).
 //!
 //! Everything else here runs unelevated: reading the rules, the firewall state, the adapters and
 //! `usbipd state` needs no administrator rights.
@@ -16,6 +16,7 @@
 //! it and the folders above it belong to administrators and only they may change them.
 
 use std::net::Ipv4Addr;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 
@@ -24,7 +25,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::NetworkManagement::WindowsFirewall::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Ole::IEnumVARIANT;
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_NOEXPAND, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY};
 use windows::Win32::System::Variant::{VariantClear, VARIANT, VT_DISPATCH, VT_EMPTY, VT_NULL};
 
 use super::firewall::{elevated_policy, expand, Com};
@@ -35,20 +36,27 @@ use crate::usb::usbipd;
 /// No console window for usbipd.exe.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// A literal installer path in the machine's 64-bit view. Never expand the user's variables.
+fn install_dir(key: &str, name: PCWSTR) -> Option<String> {
+    let key: Vec<u16> = key.encode_utf16().chain([0]).collect();
+    let mut buf = vec![0u16; 1024];
+    let mut len = (buf.len() * 2) as u32;
+    let flags = RRF_RT_REG_SZ | RRF_NOEXPAND | RRF_SUBKEY_WOW6464KEY;
+    // SAFETY: both names are NUL-terminated and `buf` holds `len` bytes.
+    let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, PCWSTR(key.as_ptr()), name, flags, None, Some(buf.as_mut_ptr().cast()), Some(&mut len)) };
+    if r != ERROR_SUCCESS || !len.is_multiple_of(2) {
+        return None;
+    }
+    let s = String::from_utf16(buf.get(..len as usize / 2)?.strip_suffix(&[0])?).ok()?;
+    (!s.contains('\0')).then_some(s)
+}
+
 /// usbipd.exe as its installer recorded it (`HKLM\SOFTWARE\usbipd-win`, `APPLICATIONFOLDER`),
 /// else in `usbipd-win` under the Program Files known folder. None: usbipd-win isn't installed.
 pub fn usbipd_exe() -> Option<PathBuf> {
-    let key: Vec<u16> = usbipd::INSTALL_KEY.encode_utf16().chain([0]).collect();
-    let mut buf = vec![0u16; 1024];
-    let mut len = (buf.len() * 2) as u32;
-    // SAFETY: `key` is NUL-terminated; `buf` holds `len` bytes.
-    let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, PCWSTR(key.as_ptr()), w!("APPLICATIONFOLDER"), RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, None, Some(buf.as_mut_ptr().cast()), Some(&mut len)) };
-    let from_registry = (r == ERROR_SUCCESS).then(|| {
-        let s = String::from_utf16_lossy(&buf[..(len as usize / 2).min(buf.len())]);
-        PathBuf::from(s.trim_end_matches('\0')).join("usbipd.exe")
-    });
+    let from_registry = install_dir(usbipd::INSTALL_KEY, w!("APPLICATIONFOLDER")).map(|s| PathBuf::from(s).join("usbipd.exe"));
     let default = program_files().map(|p| p.join("usbipd-win").join("usbipd.exe"));
-    [from_registry, default].into_iter().flatten().find(|p| p.is_absolute() && p.is_file())
+    [from_registry, default].into_iter().flatten().find(|p| p.to_str().is_some_and(logic::install::local_path) && p.is_file())
 }
 
 /// The Program Files known folder (from HKLM, not `%ProgramFiles%`).
@@ -65,13 +73,13 @@ fn program_files() -> Option<PathBuf> {
 }
 
 /// The owner and DACL of a file or folder, as string SIDs (`usb::setup::untrusted_writer`).
-fn security(path: &Path) -> Result<(String, Option<Vec<logic::Ace>>), String> {
+fn security(file: &std::fs::File) -> Result<(String, Option<Vec<logic::Ace>>), String> {
+    use std::os::windows::io::AsRawHandle;
     use windows::core::PWSTR;
     use windows::Win32::Foundation::{LocalFree, HLOCAL};
-    use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT};
     use windows::Win32::Security::{GetAce, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
     const INHERIT_ONLY_ACE: u8 = 0x08;
-    let wide: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain([0]).collect();
     let sid_string = |sid: PSID| -> String {
         let mut out = PWSTR::null();
         // SAFETY: `sid` points into the descriptor; the string is freed with LocalFree.
@@ -85,10 +93,10 @@ fn security(path: &Path) -> Result<(String, Option<Vec<logic::Ace>>), String> {
         }
     };
     let (mut owner, mut dacl, mut sd) = (PSID::default(), std::ptr::null_mut::<ACL>(), PSECURITY_DESCRIPTOR::default());
-    // SAFETY: out-pointers to locals; the descriptor is freed with LocalFree below.
-    let r = unsafe { GetNamedSecurityInfoW(PCWSTR(wide.as_ptr()), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, Some(&mut owner), None, Some(&mut dacl), None, &mut sd) };
+    // SAFETY: the file stays open, out-pointers are to locals and the descriptor is freed below.
+    let r = unsafe { GetSecurityInfo(HANDLE(file.as_raw_handle()), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, Some(&mut owner), None, Some(&mut dacl), None, Some(&mut sd)) };
     if r != ERROR_SUCCESS {
-        return Err(format!("can't read the permissions of {}: error {}", path.display(), r.0));
+        return Err(format!("can't read permissions: error {}", r.0));
     }
     let owner_s = sid_string(owner);
     let aces = std::ptr::NonNull::new(dacl).map(|dacl_nn| {
@@ -120,36 +128,60 @@ fn security(path: &Path) -> Result<(String, Option<Vec<logic::Ace>>), String> {
             })
             .collect()
     });
-    // SAFETY: allocated by GetNamedSecurityInfoW.
+    // SAFETY: allocated by GetSecurityInfo.
     unsafe {
         let _ = LocalFree(Some(HLOCAL(sd.0)));
     }
     Ok((owner_s, aces))
 }
 
-/// At most this many files and folders in usbipd's folder are checked (an install has about a
-/// hundred); more is refused.
+/// The limit per installation (usbipd has about a hundred files).
 const CHECK_MAX: usize = 4000;
 
-/// usbipd.exe, everything in its folder (the DLLs it loads, its runtime files) and the folder
-/// itself may be changed only by administrators, and no folder above it up to the volume's root
-/// may be moved or replaced by anyone else (else they could get their program run by the
-/// elevated step). Returns usbipd.exe opened without write or delete sharing: while the handle is
-/// held, nobody can change or replace the file that was checked.
+/// Read the attributes and permissions of the very same object, without following even
+/// a junction. Only the executable needs to stay open for reading through launch.
+fn checked_file(path: &Path, rights: u32, executable: bool) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, READ_CONTROL};
+    let mut open = std::fs::File::options();
+    if executable {
+        open.read(true).share_mode(FILE_SHARE_READ.0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+    } else {
+        open.access_mode(READ_CONTROL.0 | FILE_READ_ATTRIBUTES.0)
+            .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0);
+    }
+    let file = open.open(path).map_err(|e| format!("can't open {}: {e}", path.display()))?;
+    let meta = file.metadata().map_err(|e| format!("can't inspect {}: {e}", path.display()))?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(format!("{}: a reparse point", path.display()));
+    }
+    let (owner, dacl) = security(&file)?;
+    if let Some(why) = logic::untrusted_writer(&owner, dacl.as_deref(), rights) {
+        return Err(format!("{}: {why}", path.display()));
+    }
+    Ok(file)
+}
+
+/// Check Glide or usbipd from the volume root down, including the whole folder Windows could
+/// load libraries from. Keep the executable open without write or delete sharing.
 pub fn check_safe(exe: &Path) -> Result<std::fs::File, String> {
-    use std::os::windows::fs::OpenOptionsExt;
-    const FILE_SHARE_READ: u32 = 1;
-    let locked = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(exe).map_err(|e| format!("can't open {}: {e}", exe.display()))?;
-    let dir = exe.parent().ok_or("usbipd.exe has no folder")?;
-    let check = |p: &Path, rights: u32| -> Result<(), String> {
-        let (owner, dacl) = security(p)?;
-        match logic::untrusted_writer(&owner, dacl.as_deref(), rights) {
-            Some(why) => Err(format!("{}: {why}", p.display())),
-            None => Ok(()),
-        }
-    };
-    check(exe, logic::WRITE_RIGHTS)?;
-    check(dir, logic::WRITE_RIGHTS)?;
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    use windows::Win32::System::WindowsProgramming::DRIVE_FIXED;
+
+    if !exe.to_str().is_some_and(logic::install::local_path) {
+        return Err("expected an absolute path on a local drive".into());
+    }
+    let dir = exe.parent().ok_or("missing installation folder")?;
+    let ancestors: Vec<_> = dir.ancestors().collect();
+    let root: Vec<u16> = ancestors.last().ok_or("missing drive root")?.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: `root` holds the NUL-terminated drive root.
+    if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } != DRIVE_FIXED {
+        return Err("the installation needs a fixed local drive".into());
+    }
+    for &p in ancestors.iter().rev() {
+        checked_file(p, if p == dir { logic::WRITE_RIGHTS } else { logic::ANCESTOR_RIGHTS }, false)?;
+    }
+    let locked = checked_file(exe, logic::WRITE_RIGHTS, true)?;
     let mut todo = vec![dir.to_path_buf()];
     let mut seen = 0usize;
     while let Some(d) = todo.pop() {
@@ -160,21 +192,11 @@ pub fn check_safe(exe: &Path) -> Result<std::fs::File, String> {
                 return Err(format!("{} holds too many files to check", dir.display()));
             }
             let p = e.path();
-            check(&p, logic::WRITE_RIGHTS)?;
-            // A link inside the folder isn't followed (its target could be anywhere).
-            let t = e.file_type().map_err(|e| e.to_string())?;
-            if t.is_symlink() {
-                return Err(format!("{}: a link", p.display()));
-            }
-            if t.is_dir() {
+            checked_file(&p, logic::WRITE_RIGHTS, false)?;
+            if e.file_type().map_err(|e| e.to_string())?.is_dir() {
                 todo.push(p);
             }
         }
-    }
-    let mut up = dir.parent();
-    while let Some(p) = up {
-        check(p, logic::ANCESTOR_RIGHTS)?;
-        up = p.parent();
     }
     Ok(locked)
 }
@@ -677,6 +699,27 @@ pub fn tcp_rows() -> Vec<usbipd::TcpRow> {
     rows
 }
 
+/// Only this module can supply the program for the USB administrator prompt. Keep the
+/// checked file open across approval and launch, and check it again in the child.
+pub(super) struct SetupProgram {
+    exe: PathBuf,
+    _locked: std::fs::File,
+}
+
+impl SetupProgram {
+    fn installed() -> Option<Self> {
+        let root = program_files()?;
+        let dir = install_dir(r"SOFTWARE\Glide\Installer", w!("InstallDir"))?;
+        let exe = PathBuf::from(logic::install::glide_exe(root.to_str()?, &dir)?);
+        let locked = check_safe(&exe).ok()?;
+        Some(Self { exe, _locked: locked })
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.exe
+    }
+}
+
 /// `Glide.exe --usb-setup …` (elevated). Returns the exit code (`usb::setup::EXIT_*`).
 ///
 /// It writes no log file: as administrator, opening or rotating a file in the user's own
@@ -684,10 +727,8 @@ pub fn tcp_rows() -> Vec<usbipd::TcpRow> {
 /// unless the caller redirected it (`dispatch::main` returns before `console::attach_parent`, so
 /// even a terminal shows nothing), and the unelevated side reports the exit code.
 ///
-/// The first thing it does is keep the libraries Windows loads for it by name to System32: this
-/// exe's folder may be the user's to write to. The ones it is linked to load before any of this
-/// runs: `system32_imports!` keeps those to System32, but not what they load in turn
-/// (docs/THREAT_MODEL.md).
+/// Restrict libraries loaded by name to System32 first. Windows loads some libraries before
+/// this code runs, which is why the caller checks the whole installation before elevation.
 pub fn setup_main(argv: &[String]) -> i32 {
     use windows::Win32::System::LibraryLoader::{SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32};
     // SAFETY: sets this process's library search path.
@@ -705,6 +746,12 @@ pub fn setup_main(argv: &[String]) -> i32 {
             crate::viewer_log!("usb setup: {e}");
             return logic::EXIT_USAGE;
         }
+    };
+    let Some(_program) = SetupProgram::installed().filter(|p| {
+        std::env::current_exe().is_ok_and(|exe| exe.as_os_str().eq_ignore_ascii_case(p.path().as_os_str()))
+    }) else {
+        crate::viewer_log!("usb setup: {}", logic::exit_text(Some(logic::EXIT_NEEDS_MSI)));
+        return logic::EXIT_NEEDS_MSI;
     };
     let _com = Com::init();
     run_steps(&args, policy)
@@ -771,13 +818,14 @@ fn do_steps(args: &SetupArgs, exe: &Path, policy: impl Fn() -> Result<INetFwPoli
 /// (`logic::is_caveat`), else what to tell the user. The Store package says why at once, with no prompt.
 /// While this PC is controlled through Glide, asks first (`approval::confirm`).
 pub fn elevate(owner: HWND, args: &SetupArgs) -> Result<Option<String>, String> {
-    if super::packaged::is_packaged() {
-        return Err(logic::exit_text(Some(logic::EXIT_PACKAGED)).to_string());
-    }
+    let program = args.elevation_program(super::packaged::is_packaged(), SetupProgram::installed)
+        .map_err(|code| logic::exit_text(Some(code)))?;
     if !super::approval::confirm(owner) {
         return Err("Cancelled. No changes made.".into());
     }
-    let code = if args.rule_only() {
+    let code = if let Some(program) = program {
+        super::firewall::elevate(owner, &program, &args.command_line())?.wait()
+    } else {
         let _com = Com::init();
         // Refused (or cancelled): nothing changed, and that is what to say.
         let refused = std::cell::Cell::new(None);
@@ -791,8 +839,6 @@ pub fn elevate(owner: HWND, args: &SetupArgs) -> Result<Option<String>, String> 
             return Err(e.into());
         }
         Some(code)
-    } else {
-        super::firewall::elevate(owner, &args.command_line())?.wait()
     };
     match code {
         Some(logic::EXIT_OK) => Ok(None),
@@ -800,6 +846,10 @@ pub fn elevate(owner: HWND, args: &SetupArgs) -> Result<Option<String>, String> 
         code => Err(logic::exit_text(code).to_string()),
     }
 }
+
+#[cfg(test)]
+#[path = "usb_setup/usb_program_tests.rs"]
+mod usb_program_tests;
 
 #[cfg(test)]
 mod tests {

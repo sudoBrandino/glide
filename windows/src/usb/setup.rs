@@ -19,6 +19,9 @@
 use super::fwrule::{WslChoice, WslExempt};
 use super::usbipd::valid_busid;
 
+#[cfg(any(windows, test))]
+pub(crate) mod install;
+
 pub const SETUP_FLAG: &str = "--usb-setup";
 
 pub const EXIT_OK: i32 = 0;
@@ -51,6 +54,8 @@ pub const EXIT_OTHER_SERVICE: i32 = 11;
 pub const EXIT_WSL_OVERLAPS: i32 = 12;
 /// Done, but an old rule of Glide's couldn't be removed: it still blocks, WSL perhaps too.
 pub const EXIT_OLD_RULE_LEFT: i32 = 13;
+/// No protected all-users copy of Glide for sharing or unsharing.
+pub const EXIT_NEEDS_MSI: i32 = 14;
 
 /// At most this many devices per step.
 pub const MAX_DEVICES: usize = 16;
@@ -155,6 +160,18 @@ impl SetupArgs {
     /// nothing of Glide's has to run as administrator (#129).
     pub fn rule_only(&self) -> bool {
         self.rule.is_some() && self.bind.is_empty() && self.unbind.is_empty() && self.unbind_guid.is_empty() && !self.unbind_all
+    }
+
+    /// Select the operation before asking for approval. Only rule-only repair uses the
+    /// Windows firewall object (None). A failed install check must never take that route.
+    pub fn elevation_program<T>(&self, packaged: bool, installed: impl FnOnce() -> Option<T>) -> Result<Option<T>, i32> {
+        if packaged {
+            Err(EXIT_PACKAGED)
+        } else if self.rule_only() {
+            Ok(None)
+        } else {
+            installed().map(Some).ok_or(EXIT_NEEDS_MSI)
+        }
     }
 
     /// The command line for `win::firewall::elevate` (bus ids are digits and a dash: no quoting).
@@ -281,6 +298,7 @@ pub fn exit_text(code: Option<i32>) -> &'static str {
         Some(EXIT_NO_RULE) => "Glide couldn't put its firewall rule for usbipd in place, so it shared nothing new. A device you shared before is still shared, and other computers on the network may be able to use it: try Repair again, or stop sharing it.",
         Some(EXIT_NO_USBIPD) => "usbipd-win isn't installed.",
         Some(EXIT_PACKAGED) => "The Microsoft Store version of Glide can't change Windows Firewall or share devices yet. Use the installer (MSI) version for USB devices.",
+        Some(EXIT_NEEDS_MSI) => "To share or stop sharing USB devices, install or repair Glide for all users with the Windows MSI in Program Files, then try again. Devices already shared are still shared.",
         Some(EXIT_USAGE) => "Glide's USB setup step didn't understand its options.",
         Some(EXIT_UNSAFE) => "usbipd-win's files or folders can be changed without administrator rights, so Glide won't run it as administrator. Reinstall usbipd-win in Program Files.",
         Some(EXIT_UNBIND_FAILED) => "usbipd-win couldn't stop sharing a device, so it may still be shared. Try again, or run usbipd unbind as administrator.",
@@ -308,16 +326,15 @@ pub struct Ace {
 }
 
 /// Rights that let an account replace or change a file, or what a folder holds: write and
-/// append data (add file, add subfolder), delete, delete child, write DAC, write owner, generic
-/// write and generic all.
-pub const WRITE_RIGHTS: u32 = 0x0002 | 0x0004 | 0x0040 | 0x0001_0000 | 0x0004_0000 | 0x0008_0000 | 0x4000_0000 | 0x1000_0000;
+/// append data (add file, add subfolder), write extended attributes, delete child, write
+/// attributes, delete, write DAC, write owner, generic write and generic all.
+pub const WRITE_RIGHTS: u32 = 0x0002 | 0x0004 | 0x0010 | 0x0040 | 0x0100 | 0x0001_0000 | 0x0004_0000 | 0x0008_0000 | 0x4000_0000 | 0x1000_0000;
 
-/// Rights over a folder above usbipd's that would let an account move or replace what it holds:
-/// delete, delete child, write DAC, write owner, generic all. (Adding files or folders to one
-/// changes nothing on usbipd's path: `C:\` lets users add folders.)
-pub const ANCESTOR_RIGHTS: u32 = 0x0040 | 0x0001_0000 | 0x0004_0000 | 0x0008_0000 | 0x1000_0000;
+/// An existing ancestor must be protected too. Users may add unrelated files or folders
+/// there (for instance at the volume root).
+pub const ANCESTOR_RIGHTS: u32 = WRITE_RIGHTS & !(0x0002 | 0x0004);
 
-/// Accounts that may change usbipd.exe and its folders: SYSTEM, Administrators and
+/// Accounts that may change Glide, usbipd and their folders: SYSTEM, Administrators and
 /// TrustedInstaller (an administrator could change them anyway).
 pub const TRUSTED_SIDS: [&str; 3] = ["S-1-5-18", "S-1-5-32-544", "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"];
 
@@ -331,6 +348,10 @@ pub fn untrusted_writer(owner: &str, dacl: Option<&[Ace]>, rights: u32) -> Optio
     let Some(dacl) = dacl else { return Some("no access control list".into()) };
     dacl.iter().find(|a| a.allow && !a.inherit_only && a.mask & rights != 0 && !TRUSTED_SIDS.contains(&a.sid.as_str())).map(|a| format!("{} may change it", a.sid))
 }
+
+#[cfg(test)]
+#[path = "setup/usb_elevation_tests.rs"]
+mod usb_elevation_tests;
 
 #[cfg(test)]
 mod tests {

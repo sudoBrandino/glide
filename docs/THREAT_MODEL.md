@@ -507,8 +507,16 @@ because the user approved something of Glide's.
   no code in that process. What approving it grants is limited to changing firewall rules and
   settings: malware that has already taken over the running Glide could ask for other firewall
   changes with it, but can't run a program as administrator through it.
-- **Sharing and unsharing a USB device** needs `usbipd.exe` as administrator, and runs `Glide.exe
-  --usb-setup` elevated. In that process, the libraries `Glide.exe` is linked to, and every library
+- **Sharing and unsharing a USB device** needs `usbipd.exe` as administrator. For this step Glide
+  starts only `Glide\Glide.exe` under the Program Files known folder, with that installation as
+  its working directory. The MSI's machine-wide `InstallDir` must agree. Before the prompt Glide
+  checks the local drive, the path up to its root and all files and folders in the installation.
+  It rejects reparse points, untrusted owners and permissions that let ordinary users replace the
+  program or change its folder or contents. It holds the executable open without write or delete
+  sharing through launch. The `--usb-setup` process checks its own path and the installation again
+  before making changes. A missing or unverified MSI stops setup. The Store package never elevates.
+
+  In that process, the libraries `Glide.exe` is linked to, and every library
   looked up by name once its own code runs, come from System32 only. Paths in firewall rules and
   services are expanded with the machine's environment variables only, never the user's.
   For the linked ones, `Glide.exe`'s own setting isn't enough: if one of Windows' libraries needs
@@ -517,24 +525,12 @@ because the user approved something of Glide's.
   `sspicli.dll` in every start. So Glide isn't linked to either and loads them when it needs them:
   for a graphics device, and to tell which secure screen is up. CI checks the released programs for this on Windows
   Server; Windows' libraries on other versions may need different ones, and aren't checked.
-- **Residual: a replaced `Glide.exe` in the USB step.** In a per-user install
-  (`%LOCALAPPDATA%\Glide`) a program of the same user can replace `Glide.exe` before the USB prompt,
-  and the user would then approve that program. The prompt can't tell them: Glide's Windows
-  releases aren't signed yet, so it says "Unknown publisher" either way. A check inside the
-  replaced program, or a copy made by an unelevated one, would prove nothing. It closes once
-  releases are signed ([CODE_SIGNING.md](CODE_SIGNING.md)) and the prompt names the publisher. The
-  MSI installs to Program Files, where only administrators can replace the file, and isn't
-  affected; the Microsoft Store package never elevates.
-- **Residual: libraries that Windows' own libraries load while `Glide.exe` starts.** The System32
-  setting covers what `Glide.exe` itself is linked to, not what those libraries load in turn. Some
-  of them look in the program's folder first, before any code of Glide's runs: for `RTWorkQ.dll`
-  and `umpdc.dll` on the Windows Server that CI uses, possibly for others elsewhere. One planted in a
-  per-user install runs as administrator in the USB step. In the default per-user install that
-  needs the same access as replacing `Glide.exe`, and gives an attacker no more; a folder whose
-  existing files are protected but where the user can add new ones is open to this alone. Signing
-  the releases, or checking `Glide.exe`'s signature, won't close it: that step then also has to
-  start from a program linked only to libraries Windows never takes from a program's folder, as the
-  two forwarders are.
+- **Limits of these checks.** They rely on administrators protecting the MSI installation.
+  Windows releases are still [unsigned](CODE_SIGNING.md). A program already running as the user
+  could show its own approval prompt, and Windows can't identify Glide's publisher yet.
+  Some Windows libraries look in the program's folder for other libraries before Glide runs
+  (`RTWorkQ.dll` and `umpdc.dll` on the Windows Server image used by CI). This is why Glide checks
+  the installation folder and its contents before starting USB setup, even with a locked executable.
 - **Unelevated, the protection is narrower.** All three programs (`Glide.exe`, `glide-client.exe`,
   `glide-host.exe`) load the libraries they are linked to from System32 only, as far as CI can
   check (above), and Glide loads the ones it asks for by name (`uxtheme.dll`, `d3d11.dll`,

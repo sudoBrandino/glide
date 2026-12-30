@@ -90,6 +90,10 @@ its release tells us about the entitlement.
 
 ### 2.1 One-time setup on the PC
 
+To start or stop sharing a device through Glide, install **Glide for all users** with the
+Windows MSI in Program Files. This is separate from installing usbipd-win. If you use a
+per-user or portable copy, it can use the installed MSI copy for this step. See [§5](#5-binding-bind-not-policy-rules).
+
 1. **Turn it on.** Settings → *USB devices* → *Let the Mac use USB devices plugged into this PC*
    (config `"usb_redirection": true`, off by default).
 2. **Install usbipd-win**, once. If the `usbipd` service isn't installed, the viewer explains what it
@@ -586,8 +590,14 @@ following commands with administrator privileges"). usbipd offers two ways:
 | Visible | `usbipd list` shows it "Shared" | Shows up only when it is used |
 | Undo | `usbipd unbind` | `usbipd policy remove` |
 
-**Decision: Glide uses `bind`, for the device the user picked, in one UAC prompt naming Glide.**
-The prompt runs `Glide.exe --usb-setup --bind <busid>`, which adds or repairs the firewall rule of
+**Glide uses `bind` for the device the user picked, with one UAC prompt naming Glide.**
+Only the protected MSI copy in Program Files runs as administrator. If Glide can't confirm
+that installation, it asks you to install or repair the Windows MSI for all users and try
+again. No administrator prompt opens and devices already shared stay shared. Attaching a device that
+is already shared and repairing just the firewall rule don't require the Glide MSI.
+The [Store package](#open-questions) still can't request administrator approval.
+
+The prompt runs `Glide.exe --usb-setup --rule <choice> --bind <busid> <vid:pid>`, which adds or repairs the firewall rule of
 [§4.2](#42-on-the-pc-usbipd-and-its-port) and then, only if the rule is in place, binds that device,
 in the same step. Reasons:
 
