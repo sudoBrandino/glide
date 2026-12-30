@@ -300,8 +300,7 @@ public final class SessionLink: @unchecked Sendable {
     private var matchTimeout: DispatchWorkItem?
     private var previousDisplay: UInt32?
     private var sentSize: (w: Int, h: Int)?
-    private var cursors: [UInt32: Cursor] = [:]
-    private var cursorBytes = 0
+    private var cursors = ViewerCursorCache()
     private var lastKeyframeRequest = -Double.infinity
     /// The displays beside the main one (§13).
     private let streams: LinkStreams
@@ -1510,13 +1509,9 @@ public final class SessionLink: @unchecked Sendable {
             if now - streamStart >= 10 { backoff.reset() }
             if state.silence != nil { state.silence = nil; publish() }
         case let .cursorShape(id, w, h, hx, hy, bgra):
-            guard w > 0, h > 0, w <= 256, h <= 256, bgra.count == Int(w) * Int(h) * 4 else { return }
-            if cursors.count >= 1024 || cursorBytes + bgra.count > 64 << 20 { cursors = [:]; cursorBytes = 0 }
-            let c = Cursor.shape(w: Int(w), h: Int(h), hotX: Int(hx), hotY: Int(hy), bgra: bgra)
-            cursors[id] = c
-            cursorBytes += bgra.count
-            streams.cursor(c)
-        case let .cursorShapeRef(id): streams.cursor(cursors[id] ?? .standard)
+            if let s = cursors.define(id, w: w, h: h, hotX: hx, hotY: hy, bgra: bgra) { streams.cursor(s) }
+        case let .cursorShapeRef(id):
+            if let s = cursors.select(id) { streams.cursor(s) }
         case let .cursorPos(x, y, visible):
             let p = x.isFinite && y.isFinite ? CGPoint(x: CGFloat(x), y: CGFloat(y)) : nil
             streams.hostPointer(p, visible: visible)
@@ -1675,8 +1670,7 @@ public final class SessionLink: @unchecked Sendable {
         input = ViewerInput()
         pads.host = state.host
         scroll.reset()
-        cursors = [:]
-        cursorBytes = 0
+        cursors = ViewerCursorCache()
         clipSeq = 0
         clipOn = false
         if let channel, let hostKey { makeFiles(channel, key: hostKey) }

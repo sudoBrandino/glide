@@ -13,8 +13,7 @@ pub const MAX_ENCODE_HEIGHT: u32 = 4096;
 pub const VIEW_MIN_W: u32 = 320;
 pub const VIEW_MIN_H: u32 = 200;
 pub const VIEW_MAX: u32 = 16384;
-/// Largest cursor shape sent (§3).
-pub const MAX_CURSOR: u32 = 256;
+pub use crate::cursor::{CursorImage, MAX_CURSOR};
 
 /// The view size to use for a reported `w` x `h`: None when unknown (either is 0), else clamped.
 pub fn clamp_view(w: u16, h: u16) -> Option<(u32, u32)> {
@@ -364,16 +363,6 @@ pub fn plan_partial_copy(changed: &[(i32, i32, i32, i32)], w: u32, h: u32) -> Op
 
 // ---------------------------------------------------------------- cursor bitmaps
 
-/// A cursor shape ready to send: BGRA, straight alpha, top-down.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CursorImage {
-    pub w: u32,
-    pub h: u32,
-    pub hot_x: u32,
-    pub hot_y: u32,
-    pub bgra: Vec<u8>,
-}
-
 fn px(b: &[u8], i: usize) -> u32 {
     u32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]])
 }
@@ -555,7 +544,13 @@ pub fn dxgi_masked_color_cursor(data: &[u8], w: u32, h: u32, pitch: u32) -> Opti
 /// Fits a shape for sending: scales by `scale` (encoded / native pixels, ≤ 1 shrinks with an
 /// area filter in premultiplied space) and crops to at most 256 x 256 around the hotspot.
 pub fn fit_cursor(img: CursorImage, scale: f32) -> CursorImage {
-    let img = if scale.is_finite() && scale > 0.0 && scale < 0.99 { downscale(&img, scale) } else { img };
+    let img = if scale.is_finite() && scale > 0.0 && scale < 1.0 {
+        let side = |n| ((n as f32 * scale).round() as u32).max(1);
+        let (w, h) = (side(img.w), side(img.h));
+        if (w, h) == (img.w, img.h) { img } else { img.resized(w, h) }
+    } else {
+        img
+    };
     if img.w <= MAX_CURSOR && img.h <= MAX_CURSOR {
         return img;
     }
@@ -569,43 +564,6 @@ pub fn fit_cursor(img: CursorImage, scale: f32) -> CursorImage {
         bgra.extend_from_slice(&img.bgra[s..s + (cw * 4) as usize]);
     }
     CursorImage { w: cw, h: ch, hot_x: (img.hot_x - x0).min(cw - 1), hot_y: (img.hot_y - y0).min(ch - 1), bgra }
-}
-
-fn downscale(img: &CursorImage, scale: f32) -> CursorImage {
-    let nw = ((img.w as f32 * scale).round() as u32).max(1);
-    let nh = ((img.h as f32 * scale).round() as u32).max(1);
-    let mut bgra = vec![0u8; (nw * nh * 4) as usize];
-    let (fx, fy) = (img.w as f32 / nw as f32, img.h as f32 / nh as f32);
-    for y in 0..nh {
-        let (sy0, sy1) = ((y as f32 * fy) as u32, (((y + 1) as f32 * fy).ceil() as u32).min(img.h));
-        for x in 0..nw {
-            let (sx0, sx1) = ((x as f32 * fx) as u32, (((x + 1) as f32 * fx).ceil() as u32).min(img.w));
-            let mut acc = [0f32; 4];
-            let mut n = 0f32;
-            for sy in sy0..sy1.max(sy0 + 1) {
-                for sx in sx0..sx1.max(sx0 + 1) {
-                    let i = ((sy * img.w + sx) * 4) as usize;
-                    let a = img.bgra[i + 3] as f32 / 255.0;
-                    for (c, v) in acc.iter_mut().take(3).enumerate() {
-                        *v += img.bgra[i + c] as f32 * a;
-                    }
-                    acc[3] += a;
-                    n += 1.0;
-                }
-            }
-            let o = ((y * nw + x) * 4) as usize;
-            let a = acc[3] / n;
-            if a > 0.0 {
-                for (c, v) in acc.iter().take(3).enumerate() {
-                    bgra[o + c] = (v / acc[3]).round().clamp(0.0, 255.0) as u8;
-                }
-            }
-            bgra[o + 3] = (a * 255.0).round() as u8;
-        }
-    }
-    let hx = ((img.hot_x as f32 * scale) as u32).min(nw - 1);
-    let hy = ((img.hot_y as f32 * scale) as u32).min(nh - 1);
-    CursorImage { w: nw, h: nh, hot_x: hx, hot_y: hy, bgra }
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ use crate::protocol::Codec;
 use crate::render_queue::RenderReceiver;
 use crate::session_log::Decoded;
 use crate::ui::session::{turn, Bar, Panels, Picture, SPINS, SPIN_STEP};
-use crate::util::now_us;
+use crate::util::{letterbox, now_us, whole_video_size};
 use crate::viewer::panes::Pane;
 use crate::viewer::session::{RenderCmd, Source};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,14 +68,33 @@ impl Place {
             let ((w, sw), (h, sh)) = (whole(ww, vw), whole(wh, vh));
             return Place { x: 0, y: 0, w, h, src: (sw, sh) };
         }
-        // Compared as fractions, so equal shapes fill the window without a rounding edge.
-        let wide = ww as u64 * vh as u64 >= wh as u64 * vw as u64;
-        let (w, h) = if wide {
-            (((wh as f64 * vw as f64 / vh as f64).round() as i32).clamp(1, ww), wh)
-        } else {
-            (ww, ((ww as f64 * vh as f64 / vw as f64).round() as i32).clamp(1, wh))
-        };
-        Place { x: (ww - w) / 2, y: (wh - h) / 2, w, h, src: (vw as f64, vh as f64) }
+        let src = (vw as f64, vh as f64);
+        if let Some((w, h)) = whole_video_size(pw, ph, vw, vh) {
+            // Wayland sizes are integral logical units. Only snap when we can express
+            // the full picture at that size without losing a strip along either edge.
+            let (logical, physical) = steps(scale);
+            let axis = |room: i32, pixels: u32| {
+                if !pixels.is_multiple_of(physical) {
+                    return None;
+                }
+                let size = (pixels / physical * logical) as i32;
+                let spare = room - size;
+                if spare < 0 {
+                    return None;
+                }
+                let step = logical as i32;
+                // Prefer a whole-pixel origin within one logical unit of center. Keep
+                // the same zoom as the window grows through the gaps between steps.
+                let aligned = (spare + step - 1) / (2 * step) * step;
+                let start = if (2 * aligned - spare).abs() <= 2 { aligned } else { spare / 2 };
+                Some((start, size))
+            };
+            if let (Some((x, w)), Some((y, h))) = (axis(ww, w), axis(wh, h)) {
+                return Place { x, y, w, h, src };
+            }
+        }
+        let (x, y, w, h) = letterbox(ww as u32, wh as u32, vw, vh);
+        Place { x, y, w, h, src }
     }
 
     /// A pointer position in the window as the protocol's 0..1 over the video. Outside it: its edge.
@@ -754,6 +773,25 @@ mod tests {
                 assert!((p.src.0 / p.w as f64 - f).abs() < 1e-9 && (p.src.1 / p.h as f64 - f).abs() < 1e-9, "{p:?} at {scale}");
                 assert!(p.w >= w - 2 && p.h >= w - 102, "{p:?}");
             }
+        }
+    }
+
+    #[test]
+    fn letterboxed_video_stays_on_physical_pixels() {
+        let video = (1920, 1080);
+        let p = Place::fit((1800, 750), 180, video);
+        assert_eq!(p, Place { x: 260, y: 14, w: 1280, h: 720, src: (1920.0, 1080.0) });
+        assert_eq!(p.position(video, 900.0, 374.0), (0.5, 0.5));
+        assert_eq!(p.position(video, 1600.0, 0.0), (1.0, 0.0));
+        assert_eq!(Place::fit((2600, 1600), 120, (1280, 720)), Place { x: 20, y: 80, w: 2560, h: 1440, src: (1280.0, 720.0) });
+        // At 150%, 1918 pixels cannot be expressed in whole logical units. Keep the full frame.
+        let p = Place::fit((1800, 750), 180, (1918, 1080));
+        assert_eq!(p, Place { x: 234, y: 0, w: 1332, h: 750, src: (1918.0, 1080.0) });
+        // At 125%, whole-pixel origins are four logical units apart.
+        for width in 1540..1560 {
+            let p = Place::fit((width, 1000), 150, video);
+            assert_eq!((p.w, p.h), (1536, 864));
+            assert!((width - p.w - 2 * p.x).abs() <= 2);
         }
     }
 

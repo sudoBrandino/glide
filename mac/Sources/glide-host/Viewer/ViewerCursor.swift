@@ -1,11 +1,7 @@
 import Foundation
+import GlideCore
 
-/// One cursor image from the host (CursorShape, PROTOCOL.md §3), kept so it can be rebuilt at
-/// another scale.
-struct HostCursorShape {
-    let w: Int, h: Int, hotX: Int, hotY: Int
-    let bgra: Data
-
+private extension ViewerCursorCache.Shape {
     /// A PC can hide the pointer with an empty image even while reporting it as visible.
     var transparent: Bool {
         bgra.withUnsafeBytes { (pixels: UnsafeRawBufferPointer) in
@@ -14,32 +10,25 @@ struct HostCursorShape {
     }
 }
 
-/// The ordinary pointer is shared by all displays. The host sends a shape only when it changes.
+/// One ordinary pointer for all displays. Recovery is local to the Mac viewer.
 struct ViewerCursor {
-    private var shapes: [UInt32: HostCursorShape] = [:]
-    private var bytes = 0
-    private(set) var shape: HostCursorShape?
-    var visible = true
+    var shapes = ViewerCursorCache()
+    private var hostVisible = true
+    private var recovered = false
+    var visible: Bool { recovered || hostVisible }
 
-    mutating func receive(_ s: HostCursorShape, id: UInt32) {
-        if let old = shapes.removeValue(forKey: id) { bytes -= old.bgra.count }
-        if shapes.count >= 1024 || bytes + s.bgra.count > 64 << 20 { shapes.removeAll(); bytes = 0 }
-        shapes[id] = s
-        bytes += s.bgra.count
-        shape = s
+    /// Even a repeat of the last host value supersedes the local override.
+    mutating func move(visible: Bool) -> Bool {
+        let previous = self.visible
+        recovered = false
+        hostVisible = visible
+        return previous != visible
     }
 
-    mutating func reference(_ id: UInt32) {
-        shape = shapes[id]
-        if shape == nil { visible = true }
-    }
-
-    /// Only on returning to the ordinary desktop. A new position, shape or reference takes
-    /// effect as usual, including a game hiding the mouse again. Keep every cached reference.
     mutating func recover(relative: Bool, blocked: Bool) -> Bool {
-        guard !relative, !blocked, !visible || shape?.transparent == true else { return false }
-        shape = nil
-        visible = true
+        guard !relative, !blocked, !visible || shapes.current?.transparent == true else { return false }
+        shapes.clearSelection()
+        recovered = true
         return true
     }
 }

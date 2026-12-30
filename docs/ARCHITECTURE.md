@@ -338,8 +338,9 @@ mode) only if the 4:4:4 clip actually decodes.
 
 ### Canvas model (hybrid mode, viewer side)
 
-The renderer keeps a **canvas**, an RGB10A2 texture the size of the encoded video. Every present
-draws the canvas, never a decoder output directly.
+The Windows renderer can present a full frame directly from its decoded texture. When it needs
+to combine patches, dim the picture or read pixels for a latency test, it first copies the
+latest frame into a **canvas**, an RGB10A2 texture the size of the encoded video.
 
 - **Base-layer frames** go to decoder #1 and are always decoded, in order.
   - A non-keyframe with patch rects is converted (BT.709 limited → RGB) into the canvas through
@@ -351,10 +352,13 @@ draws the canvas, never a decoder output directly.
 - **`VideoConfig`** resets the base decoder and the canvas and invalidates the sharp layer. A new
   `SharpLayerConfig` follows it in hybrid mode.
 
-Because the canvas persists, resizing or exposing the window re-presents it without waiting for a
-new frame. The canvas is drawn aspect-fit into a waitable flip-model swap chain (maximum frame
-latency 1). If the video matches the window, or fits within about 6% of it, it is drawn 1:1 and
-centered rather than resampled.
+Resizing or exposing the window re-presents the last picture without waiting for a new frame.
+The picture is drawn aspect-fit into a waitable flip-model swap chain (maximum frame
+latency 1). The desktop viewers center the picture at native size or a whole multiple when
+that fills at least 15/16 of the limiting dimension. Bars on the other axis don't count.
+Wayland also needs to be able to express that placement in logical units. Windows uses the
+same filter for direct frames and the canvas. When enlarging, it blends only where an output
+pixel straddles a source pixel boundary, so whole multiples repeat the original pixels.
 
 ### The Mac viewer's picture
 
@@ -381,8 +385,8 @@ of the fast layer:
   which slows the host down. If the decoder has finished nothing for 0.25 s, the queue goes on: 30 pictures wait at
   most, further ones are left out, and a keyframe is asked for once the decoder has caught up. Time in which the
   viewer itself stood still doesn't count as the host's silence either (`SilenceClock`).
-- **On whole pixels:** `PointerMath.videoRect` places the video 1:1, or at a whole multiple (which
-  macOS smooths), wherever it fills the window to within about 6%, and resizes it only otherwise.
+- **On whole pixels:** `PointerMath.videoRect` applies the same placement rule in backing pixels.
+  The display layer fills that rectangle exactly, and pointer events use the same rectangle.
 
 ### View size
 

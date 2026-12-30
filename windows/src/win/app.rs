@@ -11,7 +11,7 @@
 use super::clipboard;
 use super::files;
 use super::audio::Audio;
-use super::cursor::{create_cursor, destroy_cursor, scale_image};
+use super::cursor::{create_cursor, destroy_cursor};
 use super::d3d::Gpu;
 use super::decoder::Decoder;
 use super::prompt::{Kind, Mark, Middle, Prompt};
@@ -217,7 +217,8 @@ struct UiState {
     /// Last LockState sent (None: not since connect / focus gain).
     sent_locks: Option<u8>,
     buttons_down: u8,
-    cursor_cache: HashMap<(u32, u32), HCURSOR>,
+    /// Local shape revision and the actual raster dimensions.
+    cursor_cache: HashMap<(u64, u32, u32), HCURSOR>,
     /// The window with the keyboard.
     focused: Option<HWND>,
     /// The tray icon's text.
@@ -1293,6 +1294,9 @@ pub(super) fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, sour
                         sync_canvas(&mut renderer, &mut direct_src, &dec, &sdec);
                     }
                     let keep = held.begin(restart, renderer.has_canvas(), Instant::now());
+                    if (c.width, c.height) != (cfg.width, cfg.height) {
+                        post(hwnd_raw, WM_APP_CURSOR);
+                    }
                     cfg = c;
                     direct_src = None;
                     drop(dec.take()); // release the old MFT before creating a new one
@@ -1661,7 +1665,7 @@ pub(super) fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, sour
             renderer.wait_ready(100);
             let (bw, bh) = renderer.size;
             let (vw, vh) = renderer.canvas_size().unwrap_or((cfg.width as u32, cfg.height as u32));
-            // 1:1 when the video matches the window/monitor (no resample blur), else filtered fit.
+            // Match input mapping, including any border around a whole-pixel enlargement.
             let rect = present_rect(bw, bh, vw, vh);
             let direct_frame = if dim == 1.0 && !latency_test_on {
                 match direct_src {
@@ -2463,33 +2467,40 @@ fn button(hwnd: HWND, lparam: LPARAM, b: u8, down: bool) {
 
 // ------------------------------------------------------------------ cursor
 
-fn current_cursor(hwnd: HWND) -> Option<HCURSOR> {
-    let ctx = ui();
-    if !connected() || !host_takes_input() {
-        return unsafe { LoadCursorW(None, IDC_ARROW).ok() };
-    }
-    let (id, img, visible) = {
-        let c = ctx.shared.cursor.lock().unwrap();
-        match c.current {
-            Some(id) => (id, c.shapes.get(&id).cloned(), c.visible),
-            None => return unsafe { LoadCursorW(None, IDC_ARROW).ok() },
-        }
-    };
-    if !visible {
+/// Use the same rules on mouse movement, shape changes and resizes of a stationary pointer.
+fn client_cursor(hwnd: HWND, pt: POINT) -> Option<HCURSOR> {
+    let arrow = || unsafe { LoadCursorW(None, IDC_ARROW).ok() };
+    if pointer_locked() {
         return None;
     }
-    let img = img?;
-    let (_, _, rw, _) = video_rect(hwnd);
-    let vw = views::source(hwnd)?.feed().config.lock().unwrap().width.max(1) as f32;
-    let scale = (rw as f32 / vw).clamp(0.25, 4.0);
-    let key = (id, (scale * 1000.0) as u32);
+    let Some(source) = views::source(hwnd) else { return arrow() };
+    let cfg = *source.feed().config.lock().unwrap();
+    let (cw, ch) = client_size(hwnd);
+    let (x, y, w, h) = present_rect(cw, ch, cfg.width.into(), cfg.height.into());
+    if pt.x < x || pt.x >= x + w || pt.y < y || pt.y >= y + h || cbar::hit(hwnd, pt.x, pt.y) || !connected() || !host_takes_input() {
+        return arrow();
+    }
+    let image = {
+        let c = ui().shared.cursor.lock().unwrap();
+        if !c.visible {
+            return None;
+        }
+        c.image()
+    };
+    let Some((revision, img)) = image else { return arrow() };
+    let vw = cfg.width.max(1) as f32;
+    let (nw, nh) = img.view_size((w as f32 / vw).clamp(0.25, 4.0));
+    let key = (revision, nw, nh);
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         if let Some(c) = s.cursor_cache.get(&key) {
             return Some(*c);
         }
-        let c = create_cursor(&scale_image(&img, scale))?;
-        if s.cursor_cache.len() > 64 {
+        let made = if (nw, nh) == (img.w, img.h) { create_cursor(&img) } else { create_cursor(&img.resized(nw, nh)) };
+        let Some(c) = made else { return arrow() };
+        if s.cursor_cache.len() >= 64 {
+            // Deselect the previous cursor before destroying its handle.
+            unsafe { SetCursor(Some(c)) };
             for (_, old) in s.cursor_cache.drain() {
                 destroy_cursor(old);
             }
@@ -2499,7 +2510,6 @@ fn current_cursor(hwnd: HWND) -> Option<HCURSOR> {
     })
 }
 
-/// The pointer's look changed: at once, if it is on one of the pictures.
 fn apply_cursor() {
     unsafe {
         let mut pt = POINT::default();
@@ -2507,13 +2517,12 @@ fn apply_cursor() {
             return;
         }
         let hwnd = WindowFromPoint(pt);
-        if !views::is_one(hwnd) {
+        if !views::is_one(hwnd) || !ScreenToClient(hwnd, &mut pt).as_bool() {
             return;
         }
-        let _ = ScreenToClient(hwnd, &mut pt);
-        let (x, y, w, h) = video_rect(hwnd);
-        if pt.x >= x && pt.x < x + w && pt.y >= y && pt.y < y + h {
-            SetCursor(current_cursor(hwnd));
+        let (w, h) = client_size(hwnd);
+        if (0..w as i32).contains(&pt.x) && (0..h as i32).contains(&pt.y) {
+            SetCursor(client_cursor(hwnd, pt));
         }
     }
 }
@@ -3582,6 +3591,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER if wparam.0 == VIEW_TIMER => {
             let _ = KillTimer(Some(hwnd), VIEW_TIMER);
             check_view(hwnd);
+            apply_cursor();
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == LOCK_TIMER => {
@@ -3816,15 +3826,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
                 let _ = ScreenToClient(hwnd, &mut pt);
-                let (x, y, w, h) = video_rect(hwnd);
-                let inside = pt.x >= x && pt.x < x + w && pt.y >= y && pt.y < y + h;
-                if pointer_locked() {
-                    SetCursor(None);
-                } else if inside && !cbar::hit(hwnd, pt.x, pt.y) {
-                    SetCursor(current_cursor(hwnd));
-                } else {
-                    SetCursor(LoadCursorW(None, IDC_ARROW).ok());
-                }
+                SetCursor(client_cursor(hwnd, pt));
                 return LRESULT(1);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -3995,10 +3997,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             release_all();
             refresh_bar_labels();
-            {
-                let mut c = ui().shared.cursor.lock().unwrap();
-                c.visible = true;
-            }
             apply_cursor();
             update_titles();
             LRESULT(0)
@@ -4060,12 +4058,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_APP_CONNECTED => {
-            // A new host process may reuse cursor shape ids: drop cached HCURSORs.
             STATE.with(|s| {
                 let mut s = s.borrow_mut();
-                for (_, c) in s.cursor_cache.drain() {
-                    destroy_cursor(c);
-                }
                 s.keys.reset();
                 s.sent_locks = None;
             });

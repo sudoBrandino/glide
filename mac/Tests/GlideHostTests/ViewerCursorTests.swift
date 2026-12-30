@@ -1,42 +1,57 @@
 import Foundation
+import GlideCore
 @testable import glide_host
 import Testing
 
 @Suite struct ViewerCursorTests {
-    private let ink = HostCursorShape(w: 2, h: 1, hotX: 1, hotY: 0, bgra: Data([0, 0, 0, 0, 0, 0, 0, 1]))
-    private let clear = HostCursorShape(w: 2, h: 1, hotX: 1, hotY: 0, bgra: Data([1, 2, 3, 0, 4, 5, 6, 0]))
+    private let ink = Data([0, 0, 0, 0, 0, 0, 0, 1])
+    private let clear = Data([1, 2, 3, 0, 4, 5, 6, 0])
 
     @Test func returnRestoresTheArrowWithoutForgettingReferences() {
         var c = ViewerCursor()
-        c.receive(ink, id: 4)
+        let first = c.shapes.define(4, w: 2, h: 1, hotX: 1, hotY: 0, bgra: ink)
+        #expect(first?.bgra == ink)
         #expect(c.recover(relative: false, blocked: false) == false)
-        #expect(c.shape?.bgra == ink.bgra)
-        c.visible = false
-        #expect(c.recover(relative: false, blocked: false) == true)
-        #expect(c.visible && c.shape == nil)
-        c.receive(clear, id: 5)
-        #expect(c.shape?.bgra == clear.bgra)
-        #expect(c.recover(relative: false, blocked: false) == true)
-        #expect(c.visible && c.shape == nil)
-        c.reference(4)
-        #expect(c.shape?.bgra == ink.bgra)
-        c.reference(5)
-        #expect(c.shape?.bgra == clear.bgra)
-        c.visible = false
-        c.reference(4)
-        #expect(!c.visible && c.shape?.bgra == ink.bgra)
-        c.reference(99)
-        #expect(c.visible && c.shape == nil)
+        #expect(c.move(visible: false))
+        #expect(c.recover(relative: false, blocked: false))
+        #expect(c.visible && c.shapes.current == nil)
+        #expect(c.shapes.select(4) == first)
+        #expect(c.visible && c.shapes.current == first)
+        // A second hidden position must win even though the host never sent "visible".
+        #expect(c.move(visible: false))
+        let second = c.shapes.define(5, w: 2, h: 1, hotX: 1, hotY: 0, bgra: clear)
+        #expect(second?.bgra == Data(repeating: 0, count: 8))
+        #expect(!c.visible && c.shapes.current == second)
+        #expect(c.move(visible: true))
+        #expect(c.recover(relative: false, blocked: false))
+        #expect(c.visible && c.shapes.current == nil)
+        #expect(c.shapes.select(5) == second)
+        #expect(c.shapes.select(4) == first)
+        #expect(c.move(visible: false))
+        #expect(c.shapes.select(99) == nil)
+        #expect(!c.visible && c.shapes.current == first)
     }
 
     @Test func noRecoveryWhileLockedOrOnAProtectedScreen() {
         var c = ViewerCursor()
-        c.receive(clear, id: 6)
-        c.visible = false
+        let shape = c.shapes.define(6, w: 2, h: 1, hotX: 1, hotY: 0, bgra: clear)
+        #expect(c.move(visible: false))
         #expect(c.recover(relative: true, blocked: false) == false)
         #expect(c.recover(relative: false, blocked: true) == false)
-        #expect(!c.visible && c.shape?.bgra == clear.bgra)
-        #expect(c.recover(relative: false, blocked: false) == true)
+        #expect(!c.visible && c.shapes.current == shape)
+        #expect(c.recover(relative: false, blocked: false))
         #expect(c.recover(relative: false, blocked: false) == false)
+    }
+
+    @Test func replacingAtCapacityKeepsOtherReferencesUntilEviction() {
+        var c = ViewerCursor()
+        for id in 0..<UInt32(ViewerCursorCache.maxShapes) {
+            _ = c.shapes.define(id, w: 2, h: 1, hotX: 0, hotY: 0, bgra: ink)
+        }
+        _ = c.shapes.define(0, w: 2, h: 1, hotX: 1, hotY: 0, bgra: ink)
+        #expect(c.shapes.select(1) != nil)
+        _ = c.shapes.define(.max, w: 2, h: 1, hotX: 0, hotY: 0, bgra: ink)
+        #expect(c.shapes.select(1) == nil)
+        #expect(c.shapes.current?.bgra == ink)
     }
 }

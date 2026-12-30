@@ -49,7 +49,7 @@ final class VideoView: NSView {
 
     /// The files being dragged over the video can be dropped.
     private var dropAllowed = false
-    private var hostShape: HostCursorShape?
+    private var hostShape: ViewerCursorCache.Shape?
     /// The button whose down took the keyboard back: its up isn't sent either.
     private var captureClickButton: Int?
     private var hostCursorVisible = true
@@ -61,7 +61,9 @@ final class VideoView: NSView {
 
     private let sampleLayer: AVSampleBufferDisplayLayer = {
         let l = AVSampleBufferDisplayLayer()
-        l.videoGravity = .resizeAspect
+        // videoRect already fits the aspect ratio to whole pixels. A second fit can
+        // inset the image by a fraction of a pixel relative to the pointer.
+        l.videoGravity = .resize
         return l
     }()
     private let formatLock = NSLock()
@@ -458,8 +460,11 @@ final class VideoView: NSView {
 
     // MARK: Cursor
 
-    func setHostCursor(_ shape: HostCursorShape?) {
+    func setHostCursor(_ shape: ViewerCursorCache.Shape?, visible: Bool) {
+        guard visible != hostCursorVisible || shape != hostShape else { return }
         hostShape = shape
+        guard visible || hostCursorVisible else { return }
+        hostCursorVisible = visible
         updateCursorImage()
     }
 
@@ -517,11 +522,11 @@ final class VideoView: NSView {
         if input?.isOverControls(convert(event.locationInWindow, from: nil)) == true { NSCursor.arrow.set() } else { cursor.set() }
     }
 
-    /// CursorShape pixels (BGRA, straight alpha, top-down rows) -> NSCursor.
-    static func makeCursor(_ s: HostCursorShape, pointsPerPixel k: CGFloat) -> NSCursor? {
+    /// Cached pixels (BGRA, premultiplied alpha, top-down rows) -> NSCursor.
+    static func makeCursor(_ s: ViewerCursorCache.Shape, pointsPerPixel k: CGFloat) -> NSCursor? {
         guard s.w > 0, s.h > 0, s.w <= 256, s.h <= 256, s.bgra.count >= s.w * s.h * 4, k > 0 else { return nil }
         guard let provider = CGDataProvider(data: s.bgra as CFData), let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.first.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
         guard let cg = CGImage(width: s.w, height: s.h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: s.w * 4, space: space, bitmapInfo: info,
                                provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent) else { return nil }
         let img = NSImage(cgImage: cg, size: NSSize(width: CGFloat(s.w) * k, height: CGFloat(s.h) * k))

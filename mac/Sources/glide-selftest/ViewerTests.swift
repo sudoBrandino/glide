@@ -17,6 +17,7 @@ func viewerTests() throws {
     macKeymapTests()
     viewerShortcutTests()
     try viewerMessageTests()
+    viewerCursorTests()
     viewerPointerTests()
     videoRectTests()
     viewerScrollTests()
@@ -288,6 +289,19 @@ private func viewerMessageTests() throws {
 
 private func near(_ a: Float, _ b: Float) -> Bool { abs(a - b) < 1e-6 }
 
+private func viewerCursorTests() {
+    var cache = ViewerCursorCache()
+    let pixels = Data([255, 127, 0, 128, 88, 99, 66, 0])
+    let first = cache.define(7, w: 2, h: 1, hotX: 0, hotY: 0, bgra: pixels)
+    check(first?.bgra == Data([128, 64, 0, 128, 0, 0, 0, 0]), "cursor: premultiply once")
+    check(cache.select(7) == nil && cache.select(99) == nil && cache.current == first, "cursor: repeated and missing references")
+    check(cache.define(7, w: 0, h: 1, hotX: 0, hotY: 0, bgra: Data()) == nil && cache.current == first, "cursor: ignore empty replacement")
+    let next = cache.define(7, w: 2, h: 1, hotX: 3, hotY: 2, bgra: pixels)
+    check(next?.hotX == 1 && next?.hotY == 0, "cursor: hotspot-only update stays inside")
+    _ = cache.define(8, w: 1, h: 1, hotX: 0, hotY: 0, bgra: Data([1, 2, 3, 255]))
+    check(cache.select(7) == next, "cursor: reference restores the replacement")
+}
+
 private func viewerPointerTests() {
     // Window 960x540 pt on a 2x screen showing a 1920x1080 stream 1:1.
     let r = PointerMath.fitRect(content: CGSize(width: 1920, height: 1080), in: CGRect(x: 0, y: 0, width: 960, height: 540))
@@ -328,6 +342,11 @@ func videoRectTests() {
     check(px(2000, 1000, 1280, 720, 2) == (0, 80, 2560, 1280, 0), "video rect: much smaller, so resized to fit")
     check(px(3840, 2160, 1512, 945, 2) == (0, 94, 3024, 1701, 0), "video rect: larger than the screen")
     check(px(1512, 945, 1512, 945, 2) == (0, 0, 3024, 1890, 2), "video rect: twice as large, pixel for pixel")
+    check(px(1920, 1080, 2560, 1100, 1) == (320, 10, 1920, 1080, 1), "video rect: side bars still allow native pixels")
+    check(px(1280, 720, 1300.5, 800, 2) == (20, 80, 2560, 1440, 2), "video rect: twice as large with bars above and below")
+    check(px(1920, 1080, 2048, 1600, 1) == (64, 260, 1920, 1080, 1), "video rect: at the native size threshold")
+    check(px(1920, 1080, 2049, 1600, 1) == (0, 223, 2049, 1153, 0), "video rect: past the native size threshold")
+    check(px(16384, 2, 1, 4000, 1) == (0, 1999, 1, 1, 0), "video rect: narrow window still has a pointer target")
     check(PointerMath.videoRect(content: .zero, in: CGRect(x: 0, y: 0, width: 5, height: 5), scale: 2).rect.width == 5, "video rect: no video yet")
 }
 

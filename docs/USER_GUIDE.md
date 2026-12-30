@@ -535,8 +535,9 @@ The host's key is `host-key` in the same folder (0600; created on first start). 
   - **NVIDIA DSR/DLDSR:** with DSR on, Windows reports the DSR desktop size (for example
     3072×1728), so the host captures at that size and the GPU scales it down again. Turn DSR off
     for the Glide monitor, or pin the reported size with `GLIDE_VIEW=2560x1440`.
-  - Keep Windows display scaling for the viewer monitor at whatever you like. The viewer is
-    DPI-aware and draws video 1:1 whenever it fits.
+  - Keep Windows display scaling for the viewer monitor at whatever you like. Glide fits the
+    whole desktop in the window and centers it. When the picture is close to native size or
+    a whole multiple, Glide leaves a small border to keep text sharp.
 - **Switching HiDPI modes from the command line.** `tools/display-mode.swift` lists and sets
   display modes, including the HiDPI duplicates that System Settings hides:
 

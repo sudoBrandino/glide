@@ -432,9 +432,10 @@ final class ViewerSession: NSObject, KeySink {
                 let t = SecureScreensText.elsewhere(pc: hostName.isEmpty ? label : hostName)
                 trouble = .hostScreen(title: t.title, detail: t.detail)
             }
+            let wasActive = w.video.active
             w.draw(overlay, trouble: trouble, live: panes.stream(of: w.pane) != nil, blocked: secureScreenShown, late: late)
             // The other computer says how its pointer looks only when that changes.
-            if !panes.single, w.video.active { showCursor(in: w) }
+            if w.video.active && (!wasActive || !panes.single) { showCursor(in: w) }
         }
         renderControls()
         updatePointerLock()
@@ -1912,12 +1913,10 @@ final class ViewerSession: NSObject, KeySink {
             }
             updateTitle()
         case let .cursorShape(id, w, h, hx, hy, bgra):
-            guard w <= 256, h <= 256 else { return }
-            let s = HostCursorShape(w: Int(w), h: Int(h), hotX: Int(hx), hotY: Int(hy), bgra: bgra)
-            cursor.receive(s, id: id)
+            guard cursor.shapes.define(id, w: w, h: h, hotX: hx, hotY: hy, bgra: bgra) != nil else { return }
             for w in windows { showCursor(in: w) }
         case let .cursorShapeRef(id):
-            cursor.reference(id)
+            guard cursor.shapes.select(id) != nil else { return }
             for w in windows { showCursor(in: w) }
         case let .cursorPos(_, _, visible):
             cursorMoved(visible: visible)
@@ -2023,8 +2022,7 @@ final class ViewerSession: NSObject, KeySink {
     }
 
     private func showCursor(in w: SessionWindow) {
-        w.video.setHostCursor(cursor.shape)
-        w.video.setHostCursorVisible(cursor.visible)
+        w.video.setHostCursor(cursor.shapes.current, visible: cursor.visible)
     }
 
     private func resetCursor() {
@@ -2041,7 +2039,7 @@ final class ViewerSession: NSObject, KeySink {
 
     /// The newest one counts, whichever display it is for (§13).
     private func cursorMoved(visible: Bool) {
-        cursor.visible = visible
+        guard cursor.move(visible: visible) else { return }
         for w in windows { w.video.setHostCursorVisible(visible) }
     }
 

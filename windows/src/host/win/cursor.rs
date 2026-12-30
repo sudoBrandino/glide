@@ -14,15 +14,14 @@
 //! While the viewer has several displays at once (PROTOCOL.md §13), each duplication would report
 //! its part of the pointer on a thread of its own: this one then polls instead, for all of them.
 
+use crate::host::cursor::{image_key, Shapes};
 use crate::host::input::{normalize, PxRect};
 use crate::host::log;
 use crate::host::session::{CursorTask, OutputInfo};
-use crate::host::video::{color_cursor, fit_cursor, mono_cursor, CursorImage};
+use crate::host::video::{color_cursor, mono_cursor, CursorImage};
 use crate::net::Sender;
 use crate::protocol::HostMsg;
-use std::collections::HashMap;
 use std::ffi::c_void;
-use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -114,7 +113,6 @@ impl CursorShared {
     }
 }
 
-const MAX_CACHE: usize = 512;
 /// GetCursorInfo polling interval when it is the source.
 const POLL: Duration = Duration::from_millis(8);
 /// With DXGI as the source: longest wait between checks (scale changes, the fallback below).
@@ -129,18 +127,10 @@ enum ShapeKey {
     Image(u64),
 }
 
-fn image_key(img: &CursorImage) -> ShapeKey {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    (img.w, img.h, img.hot_x, img.hot_y, &img.bgra).hash(&mut h);
-    ShapeKey::Image(h.finish())
-}
-
 /// What the viewer was last told, and the shape cache.
 struct Viewer {
     tx: Sender,
-    cache: HashMap<(ShapeKey, u32), u32>,
-    next_id: u32,
-    last_shape: Option<(ShapeKey, u32)>,
+    shapes: Shapes<ShapeKey>,
     last_pos: Option<(u8, f32, f32, bool)>,
     /// When the last CursorPos was sent.
     last_pos_at: Option<Instant>,
@@ -151,26 +141,10 @@ impl Viewer {
     /// it when it isn't cached. Err = the connection is gone. A shape that can't be read now is
     /// retried with the next update (the last shape isn't recorded).
     fn shape(&mut self, key: ShapeKey, scale_bits: u32, image: impl FnOnce() -> Option<CursorImage>) -> Result<(), ()> {
-        let k = (key, scale_bits);
-        if self.last_shape == Some(k) {
-            return Ok(());
+        if let Some(msg) = self.shapes.update(key, f32::from_bits(scale_bits), image) {
+            self.tx.send_plaintext(&msg.encode()).map_err(|_| ())?;
         }
-        let msg = match self.cache.get(&k) {
-            Some(&id) => HostMsg::CursorShapeRef { shape_id: id },
-            None => {
-                let Some(img) = image() else { return Ok(()) };
-                let img = fit_cursor(img, f32::from_bits(scale_bits));
-                if self.cache.len() >= MAX_CACHE {
-                    self.cache.clear();
-                }
-                let id = self.next_id;
-                self.next_id = self.next_id.wrapping_add(1).max(1);
-                self.cache.insert(k, id);
-                HostMsg::CursorShape { shape_id: id, w: img.w as u16, h: img.h as u16, hot_x: img.hot_x as u16, hot_y: img.hot_y as u16, bgra: img.bgra }
-            }
-        };
-        self.last_shape = Some(k);
-        self.tx.send_plaintext(&msg.encode()).map_err(|_| ())
+        Ok(())
     }
 
     /// Sends the position (virtual-desktop pixels) if it changed. Err = the connection is gone.
@@ -225,6 +199,7 @@ impl CursorTask for Cursor {
     }
     fn set_scale(&self, scale: f32) {
         self.shared.scale_bits.store(scale.to_bits(), Ordering::SeqCst);
+        self.shared.wake.notify_all();
     }
     fn set_others(&self, main: bool, others: Vec<(u8, OutputInfo, f32)>) {
         *self.shared.others.lock().unwrap() = Others { alone: !main, at: others.into_iter().map(|(s, o, scale)| (s, o.rect, scale.to_bits())).collect() };
@@ -242,7 +217,7 @@ impl Drop for Cursor {
 }
 
 fn run(tx: Sender, shared: Arc<CursorShared>) {
-    let mut v = Viewer { tx, cache: HashMap::new(), next_id: 1, last_shape: None, last_pos: None, last_pos_at: None };
+    let mut v = Viewer { tx, shapes: Shapes::new(), last_pos: None, last_pos_at: None };
     // The last DXGI shape, kept to re-send it when the encoded scale changes.
     let mut dxgi_shape: Option<(ShapeKey, CursorImage)> = None;
     let mut last_xy = (0, 0);
@@ -276,7 +251,7 @@ fn run(tx: Sender, shared: Arc<CursorShared>) {
         let r = if !active || !seen {
             dxgi_shape = match shape {
                 // For when there is one display again.
-                Some(img) if several => Some((image_key(&img), img)),
+                Some(img) if several => Some((ShapeKey::Image(image_key(&img)), img)),
                 _ if several => dxgi_shape,
                 _ => None,
             };
@@ -285,7 +260,7 @@ fn run(tx: Sender, shared: Arc<CursorShared>) {
             (|| {
                 let scale_bits = shared.scale_bits.load(Ordering::SeqCst);
                 if let Some(img) = shape {
-                    dxgi_shape = Some((image_key(&img), img));
+                    dxgi_shape = Some((ShapeKey::Image(image_key(&img)), img));
                 }
                 if let Some((key, img)) = &dxgi_shape {
                     // Also re-sends (re-scaled) after a scale change.

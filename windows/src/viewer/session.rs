@@ -23,7 +23,8 @@ use crate::viewer::panes::{Pane, Panes};
 use crate::viewer::power::{self, Ended, HostPower, Phase, Waker};
 use crate::audio::limit::Allowance;
 use crate::viewer::microphone::Microphone;
-use std::collections::HashMap;
+pub use crate::cursor::CursorImage;
+use super::cursor::CursorState;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -223,38 +224,6 @@ pub(crate) enum RenderCmd {
 
 /// The sound's codec is thought about once a second (`audio::choice`).
 const CODEC_EVERY_US: u64 = 900_000;
-
-/// Largest cursor side accepted from the host (the Mac host never sends more, §3).
-const CURSOR_MAX_SIDE: u16 = 256;
-/// Cursor cache bounds: far above any real session, low enough that a hostile host can't
-/// exhaust memory with an endless stream of new shape ids.
-const CURSOR_CACHE_SHAPES: usize = 1024;
-const CURSOR_CACHE_BYTES: usize = 64 << 20;
-
-/// A cursor shape from the host.
-#[derive(Clone)]
-pub struct CursorImage {
-    pub w: u32,
-    pub h: u32,
-    pub hot_x: u32,
-    pub hot_y: u32,
-    /// BGRA, straight alpha, top-down.
-    pub bgra: Vec<u8>,
-}
-
-#[derive(Default)]
-pub(crate) struct CursorState {
-    pub(crate) shapes: HashMap<u32, CursorImage>,
-    pub(crate) current: Option<u32>,
-    pub(crate) visible: bool,
-}
-
-impl CursorState {
-    /// Whether that is a change. The newest word counts, whichever display it is about (§13).
-    fn show(&mut self, visible: bool) -> bool {
-        std::mem::replace(&mut self.visible, visible) != visible
-    }
-}
 
 #[derive(Default)]
 pub(crate) struct Stats {
@@ -539,7 +508,7 @@ impl Shared {
             screen: Mutex::default(),
             sent_screen: Mutex::default(),
             view_override: start.view_override,
-            cursor: Mutex::new(CursorState { visible: true, ..Default::default() }),
+            cursor: Mutex::new(CursorState::new()),
             latency: Mutex::new(Tracker::new(true)),
             hud_on: AtomicBool::new(false),
             latency_test: AtomicBool::new(false),
@@ -1920,13 +1889,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     shared.set_host_screen(None, tx);
     shared.power.lock().unwrap().connected();
     *shared.clock.lock().unwrap() = Some(conn.clock.clone());
-    {
-        // Fresh cursor state for the new host session.
-        let mut c = shared.cursor.lock().unwrap();
-        c.shapes.clear();
-        c.current = None;
-        c.visible = true;
-    }
+    shared.cursor.lock().unwrap().reset();
     // New configuration: resets the base decoder and canvas (sharp layer follows via SharpLayerConfig).
     // Frames carry this connection's generation: a late callback from the last one is ignored.
     let generation = tx.reset_keyframe_requests();
@@ -2028,32 +1991,15 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
                 tx.send(RenderCmd::Config { cfg: c, restart: true });
             }
             NetEvent::Msg(HostMsg::CursorShape { shape_id, w, h, hot_x, hot_y, bgra }) => {
-                // Untrusted: hosts send at most 256x256 (PROTOCOL.md §3); keep the cache bounded.
-                if w > CURSOR_MAX_SIDE || h > CURSOR_MAX_SIDE {
-                    return;
+                let image = CursorImage { w: w.into(), h: h.into(), hot_x: hot_x.into(), hot_y: hot_y.into(), bgra };
+                if shared.cursor.lock().unwrap().define(shape_id, image) {
+                    platform.post(Event::Cursor);
                 }
-                let mut c = shared.cursor.lock().unwrap();
-                if !c.shapes.contains_key(&shape_id)
-                    && (c.shapes.len() >= CURSOR_CACHE_SHAPES
-                        || c.shapes.values().map(|s| s.bgra.len()).sum::<usize>() + bgra.len() > CURSOR_CACHE_BYTES)
-                {
-                    c.shapes.clear();
-                }
-                c.shapes.insert(
-                    shape_id,
-                    CursorImage { w: w as u32, h: h as u32, hot_x: hot_x as u32, hot_y: hot_y as u32, bgra },
-                );
-                c.current = Some(shape_id);
-                drop(c);
-                platform.post(Event::Cursor);
             }
             NetEvent::Msg(HostMsg::CursorShapeRef { shape_id }) => {
-                let mut c = shared.cursor.lock().unwrap();
-                if c.shapes.contains_key(&shape_id) {
-                    c.current = Some(shape_id);
+                if shared.cursor.lock().unwrap().select(shape_id) {
+                    platform.post(Event::Cursor);
                 }
-                drop(c);
-                platform.post(Event::Cursor);
             }
             NetEvent::Msg(HostMsg::AudioConfig(mut c)) => {
                 let more = sounds.take(now_us());
@@ -2849,6 +2795,8 @@ mod tests {
                     HostMsg::HostType(protocol::HostType::Linux),
                     HostMsg::InputCaps { flags: 5 },
                     HostMsg::CursorShape { shape_id: 7, w: 1, h: 1, hot_x: 0, hot_y: 0, bgra: vec![1, 2, 3, 4] },
+                    HostMsg::CursorShapeRef { shape_id: 7 },
+                    HostMsg::CursorShapeRef { shape_id: 99 },
                     // Larger than a host may send: ignored.
                     HostMsg::CursorShape { shape_id: 8, w: 257, h: 1, hot_x: 0, hot_y: 0, bgra: vec![0; 257 * 4] },
                     HostMsg::ClipboardCaps { formats: 1, max_bytes: 1000 },
@@ -2857,8 +2805,7 @@ mod tests {
             r.until("the messages arrive", |r| r.seen().len() == 6);
             assert_eq!(*r.shared.host_type.lock().unwrap(), Some(protocol::HostType::Linux));
             assert_eq!(r.shared.input_caps.load(Ordering::Relaxed), 5);
-            assert_eq!(r.shared.cursor.lock().unwrap().current, Some(7));
-            assert_eq!(r.shared.cursor.lock().unwrap().shapes.len(), 1);
+            assert_eq!(r.shared.cursor.lock().unwrap().image().unwrap().1.bgra, [1, 2, 3, 4]);
             assert_eq!(r.shared.config.lock().unwrap().width, 64);
             assert_eq!(*r.shared.host_name.lock().unwrap(), "fake");
             assert_eq!(r.status(), None);
@@ -2881,7 +2828,7 @@ mod tests {
             r.until("it is back", |r| r.seen().last().is_some_and(|s| s == "connected"));
             assert_eq!(*r.shared.host_type.lock().unwrap(), None);
             assert_eq!(r.shared.input_caps.load(Ordering::Relaxed), 0);
-            assert!(r.shared.cursor.lock().unwrap().shapes.is_empty());
+            assert!(r.shared.cursor.lock().unwrap().image().is_none());
             s.shutdown(Shutdown::Write).unwrap();
             drop(std::io::copy(&mut s, &mut std::io::sink()));
         });

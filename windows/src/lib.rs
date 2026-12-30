@@ -50,6 +50,7 @@ pub mod connbar;
 pub mod connections;
 pub mod copied;
 pub mod crypto;
+mod cursor;
 pub mod dates;
 pub mod decoding;
 pub mod direct_way;

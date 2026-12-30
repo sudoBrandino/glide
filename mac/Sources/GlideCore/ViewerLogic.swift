@@ -5,6 +5,59 @@ import Foundation
 // USB HID usages with the modifier remap, pointer normalization over the drawn video, scroll
 // conversion, ClientHello contents, reconnect timing and status texts.
 
+/// CursorShape and CursorShapeRef (§3). Visibility is independent of the selected shape.
+public struct ViewerCursorCache {
+    // The host forgets the same definitions when the viewer has to start over.
+    public static let maxShapes = 1024
+    public static let maxBytes = 64 << 20
+
+    public struct Shape: Equatable, Sendable {
+        public let w: Int, h: Int, hotX: Int, hotY: Int
+        /// Top-down BGRA, premultiplied once for Core Graphics.
+        public let bgra: Data
+    }
+
+    private var shapes: [UInt32: Shape] = [:]
+    private var bytes = 0
+    private var selected: UInt32?
+    public var current: Shape? { selected.flatMap { shapes[$0] } }
+
+    public init() {}
+
+    /// Return to the system arrow without forgetting definitions the host can still reference.
+    public mutating func clearSelection() { selected = nil }
+
+    /// Both operations return a shape only when the displayed image or hotspot changes.
+    public mutating func select(_ id: UInt32) -> Shape? {
+        guard selected != id, let shape = shapes[id] else { return nil }
+        selected = id
+        return shape
+    }
+
+    public mutating func define(_ id: UInt32, w: UInt16, h: UInt16, hotX: UInt16, hotY: UInt16, bgra: Data) -> Shape? {
+        guard (1...256).contains(w), (1...256).contains(h), bgra.count == Int(w) * Int(h) * 4 else { return nil }
+        var pixels = bgra
+        pixels.withUnsafeMutableBytes { (p: UnsafeMutableRawBufferPointer) in
+            for i in stride(from: 0, to: p.count, by: 4) {
+                let a = Int(p[i + 3])
+                if a == 255 { continue }
+                for c in i..<(i + 3) { p[c] = UInt8((Int(p[c]) * a + 127) / 255) }
+            }
+        }
+        let shape = Shape(w: Int(w), h: Int(h), hotX: Int(min(hotX, w - 1)), hotY: Int(min(hotY, h - 1)), bgra: pixels)
+        if shapes[id] == shape { return select(id) }
+        if let old = shapes.removeValue(forKey: id) { bytes -= old.bgra.count }
+        if shapes.count >= Self.maxShapes || bytes + pixels.count > Self.maxBytes {
+            shapes.removeAll()
+            bytes = 0
+        }
+        shapes[id] = shape
+        bytes += pixels.count
+        selected = id
+        return shape
+    }
+}
+
 /// macOS virtual key code (kVK_*) -> USB HID Keyboard page (0x07) usage: the inverse of
 /// `HIDKeymap`, so a key typed here lands on the same key at the host.
 public enum MacKeymap {
@@ -115,20 +168,19 @@ public enum PointerMath {
     }
 
     /// Where to draw a video of `content` pixels in `bounds` (points) on a screen with `scale` pixels per
-    /// point, on whole pixels, and how many of them a video pixel gets each way. A video that nearly
-    /// fills the view, once or as a whole multiple, is drawn exactly so, with a thin black border: that
-    /// beats text blurred by a 1.01x resize (as in the Windows viewer). A multiple is smoothed by macOS, but
-    /// evenly. `times` 0: resized to fit.
+    /// point, on whole pixels, and how many of them a video pixel gets each way. Use a whole
+    /// multiple when it fills at least 15/16 of the limiting axis. Ignore the bars on the other
+    /// axis, as in the Windows viewer. `times` 0: resized to fit.
     public static func videoRect(content: CGSize, in bounds: CGRect, scale: CGFloat) -> (rect: CGRect, times: Int) {
         let bw = (bounds.width * scale).rounded(), bh = (bounds.height * scale).rounded()
         guard content.width > 0, content.height > 0, bw >= 1, bh >= 1, scale > 0 else { return (bounds, 0) }
         var times = Int(min(bw / content.width, bh / content.height))
         var w = content.width * CGFloat(times), h = content.height * CGFloat(times)
-        if times == 0 || bw - w > (bw / 16).rounded(.down) || bh - h > (bh / 16).rounded(.down) {
+        if times == 0 || (bw - w > (bw / 16).rounded(.down) && bh - h > (bh / 16).rounded(.down)) {
             times = 0
             let k = min(bw / content.width, bh / content.height)
-            w = min((content.width * k).rounded(), bw)
-            h = min((content.height * k).rounded(), bh)
+            w = max(1, min((content.width * k).rounded(), bw))
+            h = max(1, min((content.height * k).rounded(), bh))
         }
         let x = ((bw - w) / 2).rounded(.down), y = ((bh - h) / 2).rounded(.down)
         return (CGRect(x: bounds.minX + x / scale, y: bounds.minY + y / scale, width: w / scale, height: h / scale), times)

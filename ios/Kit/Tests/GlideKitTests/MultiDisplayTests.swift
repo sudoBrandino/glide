@@ -102,6 +102,19 @@ final class MultiDisplayTests: XCTestCase {
 
     // MARK: One more display
 
+    func testCursorChangesWithoutMotion() throws {
+        let streams = LinkStreams(queue: .main)
+        var updates: [SessionLink.Cursor] = []
+        streams.onMainCursor = { updates.append($0) }
+        var cache = ViewerCursorCache()
+        let shape = try XCTUnwrap(cache.define(1, w: 1, h: 1, hotX: 4, hotY: 5, bgra: Data([255, 100, 0, 128])))
+        streams.hostPointer(.zero, visible: false)
+        streams.cursor(shape)
+        streams.hostPointer(CGPoint(x: 0.5, y: 0.5), visible: false)
+        streams.hostPointer(nil, visible: true)
+        XCTAssertEqual(updates, [.visible(false), .shape(w: 1, h: 1, hotX: 0, hotY: 0, bgra: Data([128, 50, 0, 128])), .visible(true)])
+    }
+
     func testShowsAnotherDisplay() throws {
         let (host, c) = try session()
         let s = Screen(), id = open(c, 5, s), was = c.frames
@@ -113,6 +126,7 @@ final class MultiDisplayTests: XCTestCase {
         XCTAssertNil(c.state.extra(showing: 6))
         XCTAssertTrue(until(5) { c.frames > was + 5 }, "the main one goes on")
         XCTAssertTrue(s.cursors.contains { if case .shape = $0 { true } else { false } }, "the shape from before")
+        XCTAssertTrue(s.cursors.contains(.visible(false)), "the pointer starts on the main display")
         // As many pixels as the window has, which is less than the display.
         hears(host, "StreamOpen {'stream': 1, 'display_id': 5, 'view_w': 1600, 'view_h': 1000}")
         XCTAssertEqual(s.decoders, 1)

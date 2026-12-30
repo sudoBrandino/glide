@@ -190,16 +190,23 @@ pub fn letterbox(cw: u32, ch: u32, vw: u32, vh: u32) -> (i32, i32, i32, i32) {
     } else {
         (((ch as u64 * vw as u64 + vh as u64 / 2) / vh as u64) as u32, ch)
     };
-    let (w, h) = (w.min(cw), h.min(ch));
+    // Even an extremely narrow window needs a nonempty viewport and pointer target.
+    let (w, h) = (w.clamp(1, cw), h.clamp(1, ch));
     (((cw - w) / 2) as i32, ((ch - h) / 2) as i32, w as i32, h as i32)
 }
 
-/// Where to draw a `vw x vh` video in a `bw x bh` back buffer. Same as `letterbox`, except that
-/// when the video already fits and is within ~6% of the buffer size it is drawn 1:1, centered
-/// (a thin black border beats a blurry 1.01x resample of text).
+/// Prefer native pixels or an integer enlargement if it uses at least 15/16 of the
+/// limiting dimension. Spare room on the other axis is unavoidable letterboxing.
+pub fn whole_video_size(bw: u32, bh: u32, vw: u32, vh: u32) -> Option<(u32, u32)> {
+    let times = bw.checked_div(vw)?.min(bh.checked_div(vh)?);
+    let (w, h) = (vw * times, vh * times);
+    (times > 0 && (bw - w <= bw / 16 || bh - h <= bh / 16)).then_some((w, h))
+}
+
+/// Shared by the renderer and input mapping, in physical client pixels.
 pub fn present_rect(bw: u32, bh: u32, vw: u32, vh: u32) -> (i32, i32, i32, i32) {
-    if vw > 0 && vh > 0 && vw <= bw && vh <= bh && (bw - vw) <= bw / 16 && (bh - vh) <= bh / 16 {
-        return (((bw - vw) / 2) as i32, ((bh - vh) / 2) as i32, vw as i32, vh as i32);
+    if let Some((w, h)) = whole_video_size(bw, bh, vw, vh) {
+        return (((bw - w) / 2) as i32, ((bh - h) / 2) as i32, w as i32, h as i32);
     }
     letterbox(bw, bh, vw, vh)
 }
@@ -333,6 +340,21 @@ mod tests {
         // big differences scale as before
         assert_eq!(present_rect(3072, 1728, 3840, 2160), (0, 0, 3072, 1728));
         assert_eq!(present_rect(3840, 2160, 2560, 1440), (0, 0, 3840, 2160));
+    }
+
+    #[test]
+    fn unavoidable_bars_do_not_force_a_fractional_zoom() {
+        assert_eq!(present_rect(2560, 1100, 1920, 1080), (320, 10, 1920, 1080));
+        assert_eq!(present_rect(1941, 1441, 1920, 1080), (10, 180, 1920, 1080));
+        assert_eq!(present_rect(2601, 1600, 1280, 720), (20, 80, 2560, 1440));
+        assert_eq!(present_rect(1200, 2000, 360, 640), (60, 40, 1080, 1920));
+        // At the threshold and one pixel past it. A smaller window must never crop.
+        assert_eq!(present_rect(2048, 1600, 1920, 1080), (64, 260, 1920, 1080));
+        assert_eq!(present_rect(2049, 1600, 1920, 1080), (0, 223, 2049, 1153));
+        assert_eq!(present_rect(1919, 1080, 1920, 1080), (0, 0, 1919, 1079));
+        assert_eq!(present_rect(1, 4000, 16384, 2), (0, 1999, 1, 1));
+        assert_eq!(present_rect(4000, 1, 2, 16384), (1999, 0, 1, 1));
+        assert_eq!(present_rect(800, 600, 0, 0), (0, 0, 800, 600));
     }
 
     #[test]

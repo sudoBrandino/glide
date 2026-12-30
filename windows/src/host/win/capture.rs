@@ -437,7 +437,10 @@ impl Duplicator {
         if unrotated {
             if info.PointerShapeBufferSize > 0 {
                 pointer_shape = self.read_pointer_shape(info.PointerShapeBufferSize);
-                self.pointer_hotspot = pointer_shape.as_ref().map_or((0, 0), |img| (img.hot_x as i32, img.hot_y as i32));
+                // A failed read leaves the viewer using the preceding shape and its hotspot.
+                if let Some(img) = &pointer_shape {
+                    self.pointer_hotspot = (img.hot_x as i32, img.hot_y as i32);
+                }
             }
             if info.LastMouseUpdateTime != 0 {
                 // Position is the shape's top-left corner; report the hotspot.

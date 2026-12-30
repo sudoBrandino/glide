@@ -1381,12 +1381,15 @@ impl View {
     }
 
     fn show_pointer(&self, w: &mut Win) -> Result<(), String> {
-        let cursor = self.shared.cursor.lock().unwrap();
-        let look = match cursor.current.and_then(|id| cursor.shapes.get(&id)) {
+        let (image, visible) = {
+            let cursor = self.shared.cursor.lock().unwrap();
+            (cursor.image(), cursor.visible)
+        };
+        let look = match &image {
             // While there is no connection, or nothing to point at, it is this computer's own.
             _ if !self.live() || w.taken() || w.on_bar || !self.shared.host_screen.lock().unwrap().input => Pointer::Arrow,
-            _ if !cursor.visible => Pointer::Hidden,
-            Some(c) => {
+            _ if !visible => Pointer::Hidden,
+            Some((_, c)) => {
                 let stage = w.window.stage();
                 let s = stage.lock().unwrap();
                 // As big as in the video.
