@@ -2,17 +2,18 @@ import CryptoKit
 import Foundation
 
 /// Whether this build offers a PC to show its administrator prompts and lock screen (caps bit 23).
-/// **Not in any release yet** (docs/design/SECURE_DESKTOP.md): the PC's side, which has to check
-/// its screen itself, isn't finished. glide-selftest and CI check that it is off.
+/// Packaged Mac viewers advertise support. Access still requires separate setup with the PC's broker.
+/// GlideKit shares this file with the Mac. Never enable the offer for iOS.
 public enum SecureScreensRelease {
-    #if GLIDE_SECURE_SCREENS
+    #if os(macOS) && GLIDE_SECURE_SCREENS
     public static let offered = true
+    public static let checkArgument = "--check-secure-screens"
     #else
     public static let offered = false
     #endif
 
-    /// What a session tells the PC. Never in a managed session (§10.1).
-    public static func offers(managed: Bool) -> Bool { offered && !managed }
+    /// An Away tunnel can switch between a direct path and a relay during the session.
+    public static func offers(managed: Bool, away: Bool) -> Bool { offered && !managed && !away }
 }
 
 /// Failed pairings with one PC's broker (docs/PROTOCOL.md §10.3 rule 5). Kept with the PC's normal

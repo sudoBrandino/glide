@@ -35,17 +35,25 @@ if [[ -z "${GLIDE_BUILD_COMMIT:-}" ]]; then
   [[ -z "$(git -C "$ROOT" status --porcelain --untracked-files=no 2>/dev/null)" ]] || GLIDE_BUILD_COMMIT+="-dirty"
 fi
 
+# Only packaged Mac viewers offer Secure Screens. Plain SwiftPM and GlideKit builds
+# stay off. The offer doesn't grant access or start pairing with a broker.
+"$ROOT/tools/check-xcode.sh"
+build_args=(-c release --build-system native -Xswiftc -DGLIDE_SECURE_SCREENS)
+host_arch="$(uname -m)"
+native_bin=""
 BINS=()
 # The SwiftPM product is still called glide-host; in the app it is Contents/MacOS/Glide.
 if [[ -z "${GLIDE_HOST_ARCHS:-}" ]]; then
-  (cd "$ROOT/mac" && swift build -c release --build-system native >/dev/null)
-  BINS+=("$ROOT/mac/.build/release/glide-host")
+  (cd "$ROOT/mac" && swift build "${build_args[@]}" >/dev/null)
+  native_bin="$ROOT/mac/.build/release"
+  BINS+=("$native_bin/glide-host")
 else
-  host_arch="$(uname -m)"
   for arch in $GLIDE_HOST_ARCHS; do
     # The selftest runs natively. Only glide-host goes into lipo.
-    args=(-c release --build-system native --triple "$arch-apple-macosx15.0")
-    if [[ "$arch" != "$host_arch" ]]; then
+    args=("${build_args[@]}" --triple "$arch-apple-macosx15.0")
+    if [[ "$arch" == "$host_arch" ]]; then
+      native_bin="$ROOT/mac/.build/$arch-apple-macosx/release"
+    else
       args+=(--product glide-host)
     fi
     (cd "$ROOT/mac" && swift build "${args[@]}" >/dev/null)
@@ -55,17 +63,20 @@ fi
 # Release builds must pass the native selftest before the app is signed. A single
 # cross-architecture build may not include a binary that can run on this machine.
 if [[ "${1:-}" == --selftest ]]; then
-  host_arch="$(uname -m)"
-  if [[ " ${GLIDE_HOST_ARCHS:-} " == *" $host_arch "* ]]; then
-    selftest="$ROOT/mac/.build/$host_arch-apple-macosx/release/glide-selftest"
+  if [[ -n "$native_bin" ]]; then
+    selftest="$native_bin/glide-selftest"
   else
-    (cd "$ROOT/mac" && swift build -c release --build-system native --product glide-selftest >/dev/null)
+    (cd "$ROOT/mac" && swift build "${build_args[@]}" --product glide-selftest >/dev/null)
     selftest="$ROOT/mac/.build/release/glide-selftest"
   fi
   echo "host: selftest"
   log="$(mktemp)"
   trap 'rm -f "$log"' EXIT
   if "$selftest" "$ROOT/docs/test-vectors.json" > "$log" 2>&1; then
+    grep -Fxq '  ok   secure screens: offered on a direct Mac session' "$log" || {
+      echo "glide-selftest did not verify the Secure Screens offer" >&2
+      exit 1
+    }
     grep -m1 '^GLIDE_FUZZ_SEED=' "$log" || true
     tail -1 "$log"
   else
@@ -76,6 +87,14 @@ if [[ "${1:-}" == --selftest ]]; then
   rm -f "$log"
   trap - EXIT
 fi
+# Check each thin executable before combining them. The diagnostic argument is
+# compiled only into enabled viewers. A cross-built slice may not run here.
+for bin in "${BINS[@]}"; do
+  LC_ALL=C grep -aFq -- '--check-secure-screens' "$bin" || {
+    echo "Missing Secure Screens viewer in $bin" >&2
+    exit 1
+  }
+done
 rm -rf "$OUT"
 mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources"
 if [[ ${#BINS[@]} -gt 1 ]]; then
@@ -165,4 +184,13 @@ if [[ -n "${GLIDE_PROVISIONING_PROFILE:-}" ]]; then
 fi
 glide_sign_app "$OUT" "$GLIDE_BUNDLE_ID" "$ENTITLEMENTS"
 glide_check_entitlements "$OUT"
+if [[ -n "$native_bin" ]]; then
+  # Check the signed viewer itself, including when GLIDE_SKIP_TESTS skips the full suite.
+  if ! offer="$("$OUT/Contents/MacOS/glide-viewer" --check-secure-screens)" ||
+      [[ "$offer" != "direct=1 managed=0 away=0" ]]; then
+    echo "Unexpected Secure Screens viewer capability: $offer" >&2
+    exit 1
+  fi
+  echo "Secure Screens viewer: $offer"
+fi
 echo "built $OUT ($VERSION, $GLIDE_BUILD_COMMIT, $(lipo -archs "$OUT/Contents/MacOS/Glide"), $GLIDE_BUNDLE_ID)"

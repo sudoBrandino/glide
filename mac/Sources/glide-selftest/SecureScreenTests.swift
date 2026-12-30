@@ -21,16 +21,20 @@ func secureScreenTests(vectors path: String) {
     secureLateTests()
     secureShownTests()
     // What the viewer really sends.
-    func offers(managed: Bool) -> Bool? {
-        guard case let .hello(_, caps, _, _, _, _, _) = ViewerHello.message(viewW: 1920, viewH: 1080, maxFps: 60, name: "test", clipboard: true, files: true, udp: true, managed: managed) else { return nil }
+    func offers(managed: Bool, away: Bool = false) -> Bool? {
+        let hello = ViewerHello.message(viewW: 1920, viewH: 1080, maxFps: 60, name: "test", clipboard: true, files: true, udp: true, managed: managed, away: away)
+        guard case let .hello(_, caps, _, _, _, _, _)? = try? ClientMessage.decode(hello.encoded) else { return nil }
         return caps.rawValue & (1 << 23) != 0
     }
-    #if GLIDE_SECURE_SCREENS
-    check(offers(managed: false) == true, "secure screens: offered in a build for tests")
+    #if os(macOS) && GLIDE_SECURE_SCREENS
+    check(offers(managed: false) == true, "secure screens: offered on a direct Mac session")
     #else
     check(!SecureScreensRelease.offered && offers(managed: false) == false, "secure screens: not offered in this build")
     #endif
     check(offers(managed: true) == false, "secure screens: never in a managed session")
+    check(offers(managed: false, away: true) == false, "secure screens: never through an Away tunnel")
+    check(ManagedPermissions.viewerCaps([.h264, .secureScreens], .full) == [.h264], "secure screens: even a full cloud grant strips the bit")
+    check(!ViewerHello.caps(clipboard: false, files: true, udp: true).contains(.secureScreens), "secure screens: absent from the shared iOS capability set")
 }
 
 // MARK: - Outer messages

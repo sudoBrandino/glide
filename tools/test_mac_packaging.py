@@ -18,12 +18,49 @@ from pathlib import Path
 
 cmd, args = Path(sys.argv[0]).name, sys.argv[1:]
 fail = os.environ.get("FAIL")
-with open("calls", "a") as log:
+with (Path(__file__).parent / "calls").open("a") as log:
     print(cmd, *args, file=log)
 if cmd == "xcrun":
     assert "APPLE_API_KEY_P8" not in os.environ
 if cmd == "uname":
-    print("Darwin")
+    print("arm64" if args == ["-m"] else "Darwin")
+elif cmd == "swift":
+    assert args[:5] == ["build", "-c", "release", "--build-system", "native"]
+    assert args[5:7] == ["-Xswiftc", "-DGLIDE_SECURE_SCREENS"]
+    out = Path(".build")
+    if "--triple" in args:
+        triple = args[args.index("--triple") + 1]
+        assert triple.endswith("-apple-macosx15.0")
+        out /= triple[:-4]
+    out /= "release"
+    out.mkdir(parents=True, exist_ok=True)
+    product = args[args.index("--product") + 1] if "--product" in args else None
+    def executable(name, body):
+        path = out / name
+        path.write_text("#!/bin/sh\n" + body + "\n")
+        path.chmod(0o755)
+    if product != "glide-host":
+        executable("glide-selftest", """
+echo selftest >> calls
+case "$FAIL" in
+    selftest) echo 'failed selftest fixture'; exit 1 ;;
+    disabled) echo 'ALL TESTS PASSED' ;;
+    *) echo '  ok   secure screens: offered on a direct Mac session' ;;
+esac""")
+    if product != "glide-selftest":
+        executable("glide-host", "exit 1" if fail == "intel" and "x86_64" in str(out) else """
+echo "${0##*/} $1" >> calls
+case "$1" in
+    --version) echo "${0##*/} $TEST_VERSION (test)" ;;
+    --check-secure-screens)
+        case "$FAIL" in
+            direct) echo 'direct=0 managed=0 away=0' ;;
+            managed) echo 'direct=1 managed=1 away=0' ;;
+            away) echo 'direct=1 managed=0 away=1' ;;
+            *) echo 'direct=1 managed=0 away=0' ;;
+        esac ;;
+    *) exit 1 ;;
+esac""")
 elif cmd == "xcodebuild":
     assert args == ["-version"]
     print("Xcode 27.3")
@@ -31,8 +68,14 @@ elif cmd == "xcodebuild":
 elif cmd == "file":
     print("Mach-O" if Path(args[-1]).suffix == ".dylib" else "data")
 elif cmd == "lipo":
-    assert args[1:] == ["-verify_arch", "arm64"]
-    sys.exit(fail == Path(args[0]).name)
+    if args[0] == "-create":
+        import shutil
+        shutil.copy(args[3], args[2])
+    elif args[0] == "-archs":
+        print(os.environ.get("GLIDE_HOST_ARCHS", "arm64"))
+    else:
+        assert args[1:] == ["-verify_arch", "arm64"]
+        sys.exit(fail == Path(args[0]).name)
 elif cmd == "security":
     if args[0] == "unlock-keychain":
         sys.exit(fail == "unlock")
@@ -43,7 +86,8 @@ elif cmd == "codesign":
         print("designated")
     sys.exit(fail == args[0])
 elif cmd == "plutil":
-    print(json.loads(Path(args[-1]).read_text())[args[1]])
+    if args[0] != "-lint":
+        print(json.loads(Path(args[-1]).read_text())[args[1]])
 elif cmd == "ditto":
     src, dest = map(Path, args[-2:])
     if args[0] == "-x":
@@ -147,24 +191,69 @@ class Packaging(unittest.TestCase):
         for f in [exe, lib]:
             self.run_script(check, app, fail=f.name, diagnostic="Missing native Apple silicon code")
 
-    def test_failed_native_selftest_stops_before_signing(self):
-        # Use a private build tree so this test never invokes Swift or modifies a real build.
+    def build_tree(self):
+        # The real scripts build only in a private tree, with a stand-in Swift compiler.
         tools = self.root / "tools"
         tools.mkdir()
-        for name in ("version.sh", "build-env.sh", "release.sh", "check-xcode.sh", "make-host-app.sh", "mac-sign.sh"):
+        for name in ("version.sh", "build-env.sh", "release.sh", "check-xcode.sh", "make-host-app.sh",
+                     "mac-sign.sh", "glide_update.py", "check-mac-native.sh"):
             shutil.copy(TOOLS / name, tools)
+        # mac-sign.sh calls PlistBuddy by absolute path on macOS.
+        with (tools / "mac-sign.sh").open("a") as f:
+            f.write("""
+glide_plist_get() {
+    python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1], "rb"))[sys.argv[2][1:]])' "$@"
+}
+""")
         (self.root / "VERSION").write_text(VERSION)
-        binary = self.root / "mac/.build/arm64-apple-macosx/release/glide-selftest"
-        binary.parent.mkdir(parents=True)
-        for path, body in [(self.root / "swift", "exit 0"),
-                           (self.root / "uname", 'if [ "$1" = -m ]; then echo arm64; else echo Darwin; fi'),
-                           (binary, "echo 'failed selftest fixture'; exit 1")]:
-            path.write_text("#!/bin/sh\n" + body + "\n")
-            path.chmod(0o755)
+        for name in ("install.sh", "packaging/macos/uninstall.sh", "mac/Resources/AppIcon.icns",
+                     "THIRD_PARTY_NOTICES.txt", "packaging/update-keys.txt"):
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        shutil.copy(self.root / "uname", self.root / "swift")
+        (self.root / "dist").mkdir()
+        self.env["TEST_VERSION"] = VERSION
+        return tools
+
+    def test_release_viewer_and_native_selftest(self):
+        tools = self.build_tree()
+        calls = self.run_script(tools / "release.sh", "host", success=True)
+        self.assertIn("--triple arm64-apple-macosx15.0\n", calls)
+        self.assertIn("--triple x86_64-apple-macosx15.0 --product glide-host", calls)
+        self.assertEqual(calls.count("-Xswiftc -DGLIDE_SECURE_SCREENS"), 2)
+        self.assertLess(calls.index("selftest\n"), calls.index("codesign --force"))
+        self.assertLess(calls.index("codesign --verify"), calls.index("glide-viewer --check-secure-screens"))
+        self.assertLess(calls.index("glide-viewer --check-secure-screens"), calls.index("ditto -c"))
+
+    def test_native_and_cross_only_builds(self):
+        make = self.build_tree() / "make-host-app.sh"
+        self.run_script(make, fail="beta", diagnostic="27C47")
+        calls = self.run_script(make, "--selftest", success=True)
+        self.assertIn("glide-viewer --check-secure-screens", calls)
+        self.assertEqual(calls.count("swift build"), 1)
+        self.assertIn("selftest\n", calls)
+        self.env["GLIDE_HOST_ARCHS"] = "x86_64"
+        calls = self.run_script(make, "--selftest", success=True)
+        self.assertIn("--triple x86_64-apple-macosx15.0 --product glide-host", calls)
+        self.assertIn("--build-system native -Xswiftc -DGLIDE_SECURE_SCREENS --product glide-selftest", calls)
+        self.assertNotIn("glide-viewer --check-secure-screens", calls)
+
+    def test_failed_viewer_or_selftest_preserves_archive(self):
+        tools = self.build_tree()
         original = self.zip.read_bytes()
-        calls = self.run_script(tools / "release.sh", "host", diagnostic="failed selftest fixture")
-        self.assertNotIn("codesign", calls)
-        self.assertEqual(self.zip.read_bytes(), original)
+        for fail, diagnostic in [("selftest", "failed selftest fixture"), ("disabled", "did not verify"),
+                                 ("intel", "Missing Secure Screens viewer")]:
+            with self.subTest(fail=fail):
+                calls = self.run_script(tools / "release.sh", "host", fail=fail, diagnostic=diagnostic)
+                self.assertNotIn("codesign", calls)
+                self.assertEqual(self.zip.read_bytes(), original)
+        self.env["GLIDE_SKIP_TESTS"] = "1"
+        for fail in ("direct", "managed", "away"):
+            with self.subTest(fail=fail):
+                calls = self.run_script(tools / "release.sh", "host", fail=fail, diagnostic="Unexpected Secure Screens")
+                self.assertNotIn("ditto", calls)
+                self.assertEqual(self.zip.read_bytes(), original)
 
     def test_stapled_downloads(self):
         calls = self.run_script(TOOLS / "notarize.sh", self.zip, self.dmg.name, self.pkg, success=True)
