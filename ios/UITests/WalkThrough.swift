@@ -236,9 +236,12 @@ final class WalkThrough: XCTestCase {
             XCTAssertEqual(address.label, "Computer address")
             audit("add a computer")
             if isPad {
-                let near = app.buttons.matching(identifier: "nearby").matching(NSPredicate(format: "label CONTAINS %@", "Studio Mac")).allElementsBoundByIndex.last { $0.isHittable }
-                guard let near else { throw Missing(what: "the computer nearby") }
-                near.tap()
+                // The start page behind the sheet also has a Studio Mac button.
+                // Find the one beside the address field, even on a slow accessibility snapshot.
+                let sheet = app.scrollViews.containing(.textField, identifier: "address").firstMatch
+                let near = sheet.buttons.matching(identifier: "nearby")
+                    .matching(NSPredicate(format: "label == %@", "Pair with Studio Mac")).firstMatch
+                try tap(near, "the computer nearby in Add a Computer", within: 15)
                 return
             }
             address.tap()
