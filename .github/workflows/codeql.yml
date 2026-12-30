@@ -1,12 +1,9 @@
 name: CodeQL
 
-# Advanced setup replacing GitHub's default setup so superseded runs cancel and runs skip
-# what they don't need. The weekly schedule and manual runs analyze all four languages
-# (actions, python, rust, swift). A PR analyzes Rust (~6 min) only when it changes Rust, and
-# never Swift: that takes a Mac for ~21 min, and there are five. Pushes to main analyze Swift
-# only when mac/ or ios/ (or this workflow / .github/codeql/) changed, so non-Apple merges
-# don't tie up a Mac runner. Only a PR that changes this workflow or .github/codeql/ runs all
-# four, so that a broken setup shows before the merge.
+# Actions and Python always run. PRs add Rust for Rust changes. Pushes to main
+# always add Rust, and add Swift for mac/ or ios/ changes to conserve Mac runners.
+# Changes to this workflow or .github/codeql/ run all four languages, as do
+# weekly and manual runs.
 # Third-party actions are pinned to commit SHAs; Dependabot keeps them current.
 on:
   push:
@@ -27,10 +24,11 @@ permissions:
   contents: read
 
 jobs:
-  # Which languages this PR needs. Fails open: every non-PR event, an unexpected
-  # checkout, any git error, or any change to this workflow or CodeQL's configuration runs them all.
+  # Only PRs and pushes need a diff. Missing outputs (skipped or failed job)
+  # default to all four languages in the analysis jobs.
   changes:
     name: CodeQL scope
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -41,7 +39,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          # A PR needs just the merge and its parents. A push can span many commits.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
+          # Compare commit trees across the whole repo without checking out all the files.
+          sparse-checkout: .github/workflows/codeql.yml
+          sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Check which languages changed
         id: scope
@@ -64,16 +66,15 @@ jobs:
             if git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then base="$BEFORE_SHA"; fi
           fi
           unchanged() {
-            [ -n "$base" ] && git diff --quiet "$base" HEAD -- "$@" .github/workflows/codeql.yml .github/codeql/
+            # Compare tree entries only. Rename detection could fetch missing blobs.
+            [ -n "$base" ] && git diff-tree -r --no-renames --quiet "$base" HEAD -- "$@" .github/workflows/codeql.yml .github/codeql/
           }
           swift=true others='"actions", "python"'
           if [ "$EVENT" = pull_request ]; then
             if unchanged; then swift=false; fi  # only this workflow and its configuration
             if ! unchanged '*.rs' '*Cargo.toml' '*Cargo.lock' '*rust-toolchain.toml' '*.cargo/*'; then others+=', "rust"'; fi
-          elif [ "$EVENT" = push ]; then
-            if unchanged 'mac/' 'ios/'; then swift=false; fi
-            others+=', "rust"'
           else
+            if unchanged 'mac/' 'ios/'; then swift=false; fi
             others+=', "rust"'
           fi
           echo "swift=$swift others=[$others]"
@@ -92,7 +93,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Not known: `changes` failed, and then everything runs.
         language: ${{ fromJSON(needs.changes.outputs.others || '["actions", "python", "rust"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

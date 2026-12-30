@@ -6,6 +6,9 @@ name: Typed text
 on:
   pull_request:
     paths:
+      # Each line ends with a Return sent through the host's key mapping.
+      - "windows/src/hid.rs"
+      - "windows/src/host/input.rs"
       - "windows/src/host/typist.rs"
       - "windows/src/host/win/inject.rs"
       - "windows/tests/notepad-ready.ps1"
@@ -22,6 +25,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  NOTEPAD_TEST: host::win::inject::tests::typed_text_reaches_notepad
 
 jobs:
   notepad:
@@ -36,12 +41,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build the test
-        run: cargo test --locked --lib --no-run
+      - name: Build and find the ignored Notepad test
+        run: |
+          # Cargo succeeds even when the filter matches no tests. Check before clearing the desktop.
+          $tests = cargo test --locked --lib $env:NOTEPAD_TEST -- --exact --ignored --list
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($tests -cnotcontains "$($env:NOTEPAD_TEST): test") { throw "Missing ignored test $env:NOTEPAD_TEST" }
       - name: Clear the desktop
         run: tests/notepad-ready.ps1
       - name: Typed text reaches it complete and in order
         timeout-minutes: 5
         env:
           GLIDE_TEST_NOTEPAD: store
-        run: cargo test --locked --lib typed_text_reaches_notepad -- --ignored --nocapture
+        run: cargo test --locked --lib $env:NOTEPAD_TEST -- --exact --ignored --nocapture

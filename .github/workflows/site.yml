@@ -3,7 +3,17 @@ name: Site
 on:
   pull_request:
     # The tests also check the page's links into the rest of the repository.
-    paths: ["site/**", "brand/**", ".github/workflows/site.yml", "docs/**", "install.*", "CHANGELOG.md", "SECURITY.md", "tools/test-release-verify.sh"]
+    paths:
+      - "site/**"
+      - "brand/**"
+      - ".github/workflows/site.yml"
+      - "docs/**"
+      - "install.*"
+      - "CHANGELOG.md"
+      - "README.md"
+      - "meet/README.md"
+      - "SECURITY.md"
+      - "tools/test-release-verify.sh"
   push:
     branches: [main]
     paths: ["site/**", "brand/**", ".github/workflows/site.yml"]
@@ -16,6 +26,17 @@ concurrency:
   group: site-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# Keep both builds on the same inputs without fetching the apps or the full brand kit.
+env:
+  SITE_INPUTS: |-
+    /site/
+    /brand/tokens.css
+    /brand/favicons/
+    /brand/fonts/web/
+    /brand/fonts/*-OFL.txt
+    /brand/readme/app-windows-*.webp
+    /brand/social/og-card-1200x630.png
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -24,10 +45,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            ${{ env.SITE_INPUTS }}
+            /*.md
+            /docs/
+            /install.*
+            /meet/README.md
+            /tools/test-release-verify.sh
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-      - run: node --test site/test/*.test.mjs
+      - name: Build and test the site
+        run: |
+          node --test site/test/*.test.mjs
+          grep -Fq '<title>Glide' site/dist/index.html
 
   deploy:
     needs: test
@@ -44,6 +76,12 @@ jobs:
         if: env.HAS_TOKEN == 'true'
         with:
           persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: ${{ env.SITE_INPUTS }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: env.HAS_TOKEN == 'true'
+        with:
+          node-version: 24
       - uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
         if: env.HAS_TOKEN == 'true'
         with:
@@ -51,12 +89,44 @@ jobs:
           wranglerVersion: "4.176.2"
           workingDirectory: site
           command: deploy
-          postCommands: npx wrangler deploy -c www.jsonc
+      - uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+        if: env.HAS_TOKEN == 'true'
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          wranglerVersion: "4.176.2"
+          workingDirectory: site
+          command: deploy -c www.jsonc
       - name: Check the live site
         if: env.HAS_TOKEN == 'true'
         run: |
-          sleep 10
-          get() { curl -fsS --retry 10 --retry-delay 15 --retry-all-errors "$@"; }
-          get https://getglide.dev/ | grep -q '<title>Glide'
-          get -I https://www.getglide.dev/ | grep -qi '^location: https://getglide.dev/'
-          get -I https://getglide.dev/download/mac | grep -qi '^location: https://github.com/sudoBrandino/glide/releases/'
+          node --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs';
+          import { setTimeout as sleep } from 'node:timers/promises';
+
+          const home = 'https://getglide.dev/';
+          const title = readFileSync('site/dist/index.html', 'utf8').match(/<title>Glide[^<]*<\/title>/)?.[0];
+          if (!title) throw new Error('Missing Glide title in built page');
+
+          // Cloudflare can rewrite the page, for example to protect email addresses.
+          async function check(url, method, matches) {
+            for (const delay of [0, 2, 4, 8, 15, 30, 30]) {
+              if (delay) await sleep(delay * 1000);
+              try {
+                const res = await fetch(url, { method, redirect: 'manual', signal: AbortSignal.timeout(20000) });
+                if (await matches(res)) return;
+                const detail = method === 'GET' ? 'expected the built page title' : `Location: ${res.headers.get('location')}`;
+                console.warn(url, 'unexpected response', res.status, detail);
+              } catch (error) {
+                console.warn(url, error.message);
+              }
+            }
+            throw new Error(`Live check failed for ${url}`);
+          }
+
+          await Promise.all([
+            check(home, 'GET', async res => res.status === 200 && (await res.text()).includes(title)),
+            check('https://www.getglide.dev/', 'HEAD', res => res.status === 301 && res.headers.get('location') === home),
+            check(home + 'download/mac', 'HEAD', res => res.status === 302 &&
+              res.headers.get('location')?.startsWith('https://github.com/sudoBrandino/glide/releases/')),
+          ]);
+          JS
