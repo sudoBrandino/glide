@@ -5055,6 +5055,21 @@ class Session:
             time.sleep(.2)
             raise EOFError("played a power command")
 
+    def end_privacy(self, reason):
+        # The simulator can take longer to open a sheet than any fixed delay.
+        # Keep servicing input and pings while the UI test gets there.
+        gate = self.args.privacy_ends_when
+        if gate:
+            deadline = time.monotonic() + 90
+            while not os.path.isfile(gate):
+                if not self.alive or time.monotonic() >= deadline:
+                    return
+                time.sleep(0.1)
+        if self.alive:
+            self.send_msg(glide_power.privacy_state(0, reason))
+            if gate:
+                open(f"{gate}.sent-{reason}", "x").close()
+
     def input_loop(self):
         def input_ok(vals, limit):
             # PROTOCOL.md §3: NaN/inf, |coordinate| > 1000 or |wheel| > 10000 notches is malformed.
@@ -5106,7 +5121,9 @@ class Session:
                 if self.args.lock_on_key and m[3] and u in (0x14, 0x28):  # Q locks, Enter unlocks
                     self.send_msg(host_state(SCREEN_LOCK if u == 0x14 else SCREEN_DESKTOP, ACCESS_SHOWN | ACCESS_INPUT))
                 if self.args.privacy and m[3] and 0x1E <= u <= 0x25:  # 1 to 8: the privacy screen ends for that reason
-                    threading.Timer(self.args.privacy_ends_after, self.send_msg, [glide_power.privacy_state(0, u - 0x1D)]).start()
+                    timer = threading.Timer(self.args.privacy_ends_after, self.end_privacy, [u - 0x1D])
+                    timer.daemon = True
+                    timer.start()
             elif t in (0x17, 0x18, 0x19):
                 try:
                     kind, f = input_decode(m)
@@ -5362,6 +5379,7 @@ def main():
                     help="what the first power commands are answered with (§12.2), one after the other; then 0")
     ap.add_argument("--privacy", type=int, default=0, metavar="BITS", help="the privacy screen in PowerCaps (§12.1), 19 = as a Mac; the keys 1 to 8 end it for that reason (§12.4)")
     ap.add_argument("--privacy-ends-after", type=float, default=0, metavar="SECS", help="so long after such a key")
+    ap.add_argument("--privacy-ends-when", metavar="FILE", help="also wait for FILE after the key, then create FILE.sent-REASON")
     ap.add_argument("--away", metavar="LINK|none|off", help="where this host says it can be reached from anywhere (AwayServer, §3.9); without it, nothing, like an older host")
     ap.add_argument("--glide-version", metavar="X.Y.Z", help="say this is the host's Glide (§3.11); without it, nothing, like an older host")
     ap.add_argument("--updated-by", choices=[*glide_update.HOW], default="itself", help="who updates it there")

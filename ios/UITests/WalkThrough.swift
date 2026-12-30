@@ -6,6 +6,7 @@ import XCTest
 final class WalkThrough: XCTestCase {
     private let app = XCUIApplication()
     private var number = 0, failures = 0
+    private var takingShot = false
     private static let env = ProcessInfo.processInfo.environment
 
     /// Every stop says what is wrong there; only without a connection there is nothing more to see.
@@ -16,7 +17,7 @@ final class WalkThrough: XCTestCase {
         failures += 1
         guard failures <= 12 else { return }
         MainActor.assumeIsolated {
-            shot("failed-\(failures)")
+            if !takingShot { shot("failed-\(failures)") }
             if failures <= 6 { print("AT FAILURE \(failures): \(app.debugDescription)") }
         }
     }
@@ -66,10 +67,18 @@ final class WalkThrough: XCTestCase {
     }
 
     @MainActor
-    private func bar() throws {
+    private func bar(allowRetry: Bool = true) throws {
         try session()
         try tap(controls, "the handle")
-        guard app.buttons["disconnect"].waitForExistence(timeout: 5) else { throw Missing(what: "the bar") }
+        let leave = app.buttons["disconnect"]
+        if !leave.waitForExistence(timeout: 5) {
+            // A busy simulator can lose a tap. Only retry on the same plain session, never on the bar itself.
+            guard allowRetry, controls.exists, controls.isHittable, !app.keyboards.firstMatch.exists,
+                  !app.alerts.firstMatch.exists, !leave.exists else { throw Missing(what: "the bar") }
+            print("SECOND TAP NEEDED: the session handle opened nothing within 5 s")
+            controls.tap()
+            guard leave.waitForExistence(timeout: 5) else { throw Missing(what: "the bar") }
+        }
         pause(0.5)
     }
 
@@ -178,7 +187,7 @@ final class WalkThrough: XCTestCase {
         let host = Self.env["HOST"] ?? "127.0.0.1:7520"
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
         XCUIDevice.shared.orientation = isPad ? .landscapeLeft : .portrait
-        appearance("light")
+        try appearance("light")
         app.launch()
         let address = app.textFields["address"]
         let surface = app.descendants(matching: .any)["surface"].firstMatch
@@ -197,7 +206,7 @@ final class WalkThrough: XCTestCase {
             XCTAssert(nearby.waitForExistence(timeout: 30), "the computer that announces itself")
             shot("first-start-found")
             audit("first start")
-            appearance("dark")
+            try appearance("dark")
             shot("first-start-dark")
             spoken("first start", ["Pair with Studio Mac", "Type its address", "Settings"])
         }
@@ -284,7 +293,7 @@ final class WalkThrough: XCTestCase {
         }
 
         step("bar") {
-            try bar()
+            try bar(allowRetry: false) // This step checks that one tap opens it.
             shot("bar")
             spoken("bar", ["Keyboard", "Displays", "More", "Leave Studio Mac"])
             audit("bar")
@@ -308,7 +317,7 @@ final class WalkThrough: XCTestCase {
 
         // Pulled along the edge and across: it keeps to the nearer side.
         step("handle") {
-            appearance("light")
+            try appearance("light")
             try session()
             let left = controls.frame.midX < app.frame.midX
             controls.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: left ? 0.03 : 0.97, dy: 0.995)))
@@ -356,6 +365,7 @@ final class WalkThrough: XCTestCase {
             }
             try checkKeyboardFavorites(in: app, shot: shot)
             try tap(app.buttons["hide-keys"], "Hide keyboard")
+            XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), "the keyboard closes")
         }
 
         // Shortcuts belong to the other computer, also those that this app has itself.
@@ -371,7 +381,7 @@ final class WalkThrough: XCTestCase {
 
         // It locks itself (the mock host does so after a Q), and takes the password from here.
         step("locked") {
-            appearance("dark")
+            try appearance("dark")
             try more("Send keys")
             let lock = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Lock screen'")).firstMatch
             guard lock.waitForExistence(timeout: 5) else { throw Missing(what: "Lock screen") }
@@ -391,7 +401,7 @@ final class WalkThrough: XCTestCase {
 
         // The other way round.
         step("turned") {
-            appearance("light")
+            try appearance("light")
             try session()
             XCUIDevice.shared.orientation = isPad ? .portrait : .landscapeLeft
             pause(2)
@@ -517,7 +527,7 @@ final class WalkThrough: XCTestCase {
         // A Linux desktop that asks somebody there first, and takes only keys (ASKS: a mock host like that).
         step("asks there") {
             guard let asks = Self.env["ASKS"] else { return }
-            appearance("dark")
+            try appearance("dark")
             try openSheet(app.buttons["Add a Computer"], "Add a Computer")
             address.tap()
             address.typeText(asks)
@@ -547,7 +557,7 @@ final class WalkThrough: XCTestCase {
         step("three computers") {
             guard let windows = Self.env["WINDOWS"] else { return }
             if !app.buttons["Add a Computer"].exists { try leave() }
-            appearance("light")
+            try appearance("light")
             try openSheet(app.buttons["Add a Computer"], "Add a Computer")
             address.tap()
             address.typeText(windows)
@@ -577,7 +587,7 @@ final class WalkThrough: XCTestCase {
                 pause(1)
             }
             shot("list-five")
-            appearance("dark")
+            try appearance("dark")
             pause(1)
             shot("list-five-dark")
             audit("list in the dark")
@@ -638,7 +648,7 @@ final class WalkThrough: XCTestCase {
         shot("large-list")
     }
 
-    /// Power commands and the privacy screen, with a mock host that has `--power 31 --privacy 55 --privacy-ends-after 8`.
+    /// Power commands and the privacy screen, with a mock host that has `--power 31 --privacy 55 --privacy-ends-when "$PRIVACY_GATE"`.
     @MainActor
     func testPower() throws {
         app.launch()
@@ -668,6 +678,15 @@ final class WalkThrough: XCTestCase {
             app.typeKey("4", modifierFlags: [])
             try more("Gestures")
             guard app.buttons["close"].waitForExistence(timeout: 5) else { throw Missing(what: "the sheet") }
+            // The sheet owns the keyboard. Send the key first, then let the mock reply only once the sheet is up.
+            if let gate = Self.env["PRIVACY_GATE"] {
+                let ack = gate + ".sent-4"
+                guard !FileManager.default.fileExists(atPath: gate), !FileManager.default.fileExists(atPath: ack) else {
+                    return XCTFail("stale privacy signal")
+                }
+                try "ready".write(toFile: gate, atomically: true, encoding: .utf8)
+                try waitForFile(ack, present: true, within: 10, "the mock's not-locked event")
+            }
             XCTAssertFalse(alert.waitForExistence(timeout: 9), "it waits for the sheet")
             app.buttons["close"].firstMatch.tap()
             guard alert.waitForExistence(timeout: 5) else { throw Missing(what: "the offer to lock it") }
@@ -732,18 +751,36 @@ final class WalkThrough: XCTestCase {
 
     private func pause(_ seconds: Double) { RunLoop.current.run(until: Date().addingTimeInterval(seconds)) }
 
+    private func waitForFile(_ path: String, present: Bool, within seconds: Double, _ what: String) throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + seconds
+        while FileManager.default.fileExists(atPath: path) != present {
+            guard ProcessInfo.processInfo.systemUptime < deadline else { throw Missing(what: what) }
+            pause(0.1)
+        }
+    }
+
     /// Light or dark: ios/walk.sh reads the file and tells the simulator.
-    private func appearance(_ name: String) {
+    private func appearance(_ name: String) throws {
         guard let dir = Self.env["SHOTS"] else { return }
         let file = dir + "/../appearance"
-        try? name.write(toFile: file, atomically: true, encoding: .utf8)
-        // It is gone when the simulator has switched.
-        for _ in 0..<60 where FileManager.default.fileExists(atPath: file) { pause(0.5) }
+        print("APPEARANCE requesting \(name)")
+        // Don't race the next screenshot against simctl on a busy runner.
+        guard !FileManager.default.fileExists(atPath: file) else { throw Missing(what: "the previous appearance change") }
+        try name.write(toFile: file, atomically: true, encoding: .utf8)
+        try waitForFile(file, present: false, within: 90, "the \(name) appearance after 90 s")
+        if FileManager.default.fileExists(atPath: file + "-failed") {
+            try FileManager.default.removeItem(atPath: file + "-failed")
+            throw Missing(what: "the \(name) appearance (simctl failed)")
+        }
+        print("APPEARANCE switched to \(name)")
         pause(2)
     }
 
     @MainActor
     private func shot(_ name: String) {
+        takingShot = true
+        defer { takingShot = false }
+        print("SHOT \(name)")
         number += 1
         pause(0.8)
         // Drawn again, so that a picture of a turned device is upright.
