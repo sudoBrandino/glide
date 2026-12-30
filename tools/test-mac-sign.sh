@@ -6,6 +6,7 @@
 # (shell scripts and /usr/bin/false, never Glide). macOS only; signs ad hoc.
 set -Euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+python3 "$ROOT/tools/test_mac_packaging.py" || exit 1
 # shellcheck source=tools/mac-sign.sh
 source "$ROOT/tools/mac-sign.sh"
 T="$(mktemp -d)"
@@ -110,6 +111,14 @@ glide_sign_app "$T/stray.app" "$BUNDLE" "$BASE" >/dev/null 2>&1
 expect fail "a profile embedded but nothing claimed from it" glide_check_entitlements "$T/stray.app"
 app unsigned; cp /usr/bin/true "$T/unsigned.app/Contents/MacOS/unsigned"; codesign --remove-signature "$T/unsigned.app/Contents/MacOS/unsigned"
 expect fail "a bundle without a signature (fails closed)" glide_check_entitlements "$T/unsigned.app"
+
+# Exercise real ditto output against the updater and verify the extracted signature and links.
+app Glide
+ln -s Glide "$T/Glide.app/Contents/MacOS/glide-host"
+ln -s Glide "$T/Glide.app/Contents/MacOS/glide-viewer"
+expect ok "sign a stand-in with both command links" glide_sign_app "$T/Glide.app" "$BUNDLE" "$BASE"
+expect ok "pack the signed app" glide_pack_app "$T/Glide.app" "$T/Glide.zip"
+expect ok "the updater accepts the archive and its signature survives" glide_unpack_app "$T/Glide.zip" "$T/unpacked"
 
 # The launch check: a stand-in that prints a banner, one that fails, one that prints nothing.
 script_app() {  # script_app NAME BODY: a bundle whose executable is a shell script

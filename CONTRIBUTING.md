@@ -34,8 +34,12 @@ protocol (see [`windows/README.md`](windows/README.md)).
 
 ## Checks to run before a pull request
 
-CI runs all of these on every pull request. Run the ones that cover what you changed.
-Without a pull request, `gh workflow run ci.yml --ref <branch> -f without_mac=true` runs everything but the Mac job
+On pull requests and pushes to `main`, CI always runs the vector checks and reports `CI OK`.
+It selects platform jobs with [`tools/ci_jobs.py`](tools/ci_jobs.py) using all the files changed
+in the pull request or push. Weekly runs and runs without a reliable comparison cover every platform.
+Locally, run the checks that cover what you changed.
+
+Without a pull request, `gh workflow run ci.yml --ref <branch> -f without_mac=true` runs everything but the Mac jobs
 on a pushed branch; it doesn't count as `CI OK`. Use it for a branch that is finished, not for every push: the
 machines are shared, so start one run at a time, and none while a pull request waits for them.
 

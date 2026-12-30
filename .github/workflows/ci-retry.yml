@@ -35,49 +35,61 @@ jobs:
           RUN_ID: ${{ github.event.workflow_run.id }}
           ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          WORKFLOW: ${{ github.event.workflow_run.name }}
           EVENT: ${{ github.event.workflow_run.event }}
           CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           # Fork-controlled for pull requests: only ever passed as a query parameter.
           BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
           set -euo pipefail
-          gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" \
-            | jq -s '{jobs: [.[].jobs[]]}' > jobs.json
-          # Every job that didn't pass is one of these. `CI OK` only reports the others.
-          # - unacquired: cancelled with no runner and no steps. In a cancelled run that is any job
-          #   that was still queued, so there it doesn't count.
-          # - lost: a Mac that stopped reporting, which leaves a step without an end. GitHub calls the
-          #   job failed when it notices, or cancelled at the time limit (30 minutes or more; a job
-          #   cancelled earlier was cancelled by somebody or by a newer push).
-          read -r unacquired lost other < <(jq -r --arg run "$CONCLUSION" '
-            def ran: (.completed_at | fromdateiso8601) - (.started_at | fromdateiso8601);
+          # Classify the whole attempt before rerunning anything. A failed test can leave
+          # queued steps or a background step in progress, even on a healthy runner.
+          counts=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" \
+            | jq -ers --arg run "$CONCLUSION" --arg workflow "$WORKFLOW" '
+            def passed: .conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral";
+            def interrupted: .status == "in_progress" and .completed_at == null and .conclusion == null;
+            # Only the failure of the reporting step in ci.yml reflects the other jobs.
+            def report:
+              $workflow == "CI" and (.name == "CI OK" or .name == "CI without a Mac (not enough to merge)")
+              and .conclusion == "failure"
+              and ([.steps[]? | select(passed | not) | [.name, .conclusion]]
+                   == [["Check required and platform results", "failure"]]);
+            # A cancellation before the Mac job limit is never evidence of a lost runner.
+            def reached_limit:
+              ({"CI": 40, "CodeQL": 60, "Release": 90}[$workflow]) as $minutes
+              | $minutes != null and
+                ((.completed_at | fromdateiso8601) - (.started_at | fromdateiso8601) >= 60 * $minutes);
             def kind:
-              if .conclusion == "cancelled" and (.runner_name // "") == "" and ((.steps // []) | length) == 0
-              then (if $run == "failure" then "unacquired" else "other" end)
-              elif (.runner_name // "") != "" and any(.labels[]; startswith("macos"))
-                and any((.steps // [])[]; .status != "completed")
-                and (.conclusion == "failure" or (.conclusion == "cancelled" and ran >= 1800))
+              if $workflow == "CI" and (.conclusion == "skipped" or .conclusion == "neutral") and
+                (.name == "Changed areas" or .name == "Test vectors (Python reference)") then "other"
+              elif passed or report then empty
+              # In a cancelled run this could be any job still in the queue.
+              elif $run == "failure" and .conclusion == "cancelled"
+                and (.runner_name // "") == "" and (.runner_id // 0) == 0 and .steps == []
+              then "unacquired"
+              elif (.runner_name // "") != "" and any(.labels[]?; startswith("macos-"))
+                and any(.steps[]?; interrupted)
+                and all(.steps[]; passed or interrupted or (.status == "queued" and .conclusion == null))
+                and (($run == "failure" and .conclusion == "failure") or (.conclusion == "cancelled" and reached_limit))
               then "lost" else "other" end;
-            [.jobs[] | select(.name != "CI OK")
-                     | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral")
-                     | kind] as $k
-            | [("unacquired", "lost", "other") as $n | [$k[] | select(. == $n)] | length] | join(" ")' jobs.json)
+            [.[].jobs[]] as $jobs
+            | if ($jobs | length) != .[0].total_count then error("incomplete job list") else . end
+            | [$jobs[] | kind] as $k
+            | [("unacquired", "lost", "other") as $n | [$k[] | select(. == $n)] | length] | join(" ")')
+          read -r unacquired lost other <<< "$counts"
           echo "run $RUN_ID attempt $ATTEMPT ($CONCLUSION): $unacquired never acquired a runner, $lost lost it, $other failed otherwise"
           if [ $((unacquired + lost)) -eq 0 ] || [ "$other" -ne 0 ]; then
             exit 0
           fi
           # Rerunning a superseded run would join its concurrency group and, on pull requests,
           # cancel the newer run for the current head. Only rerun the newest run of this workflow
-          # for this branch and event.
+          # for this branch and event, and only if a manual rerun has not replaced this attempt.
           newest=$(gh api -X GET "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs" \
-            -f branch="$BRANCH" -f event="$EVENT" -F per_page=1 --jq '.workflow_runs[0].id // empty')
-          if [ "$newest" != "$RUN_ID" ]; then
-            echo "Run $RUN_ID is superseded by ${newest:-nothing}; not rerunning."
+            -f branch="$BRANCH" -f event="$EVENT" -F per_page=1 \
+            | jq -r '.workflow_runs[0] | [.id, .run_attempt, .status, .conclusion] | join(" ")')
+          if [ "$newest" != "$RUN_ID $ATTEMPT completed $CONCLUSION" ]; then
+            echo "Run $RUN_ID attempt $ATTEMPT is no longer current. Skipping rerun."
             exit 0
           fi
-          # A manual rerun may have started in the meantime; that is fine, not an error.
-          if gh run rerun "$RUN_ID" --failed --repo "$REPO"; then
-            echo "Rerun requested."
-          else
-            echo "::warning::Rerun of $RUN_ID was refused (already rerunning?)."
-          fi
+          gh run rerun "$RUN_ID" --failed --repo "$REPO"
+          echo "Rerun requested."

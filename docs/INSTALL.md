@@ -90,9 +90,9 @@ window lists your computers.
 2. Open Glide from Applications. macOS asks once whether to open an app from the internet. Only before 1.0,
    which wasn't notarized, it says it can't check it: open **System Settings → Privacy &
    Security**, scroll down and click **Open Anyway**.
-3. Glide opens to your list of computers. To control this Mac from the PC, open **Glide →
-   Settings… → This Computer** and turn on **Allow this computer to be controlled**. Glide then
-   starts at login, keeps running in the menu bar when its windows are closed, and asks for:
+3. Glide opens to your list of computers. To control this Mac from the PC, choose **Set Up This Mac…** or open
+   **Glide → Settings… → This Computer** and turn on **Allow this computer to be controlled**. Glide then
+   starts at login and keeps running in the menu bar when its windows are closed. Grant each missing permission separately.
    - **Screen Recording → Allow…**, switch on Glide, then **Restart Glide** when it offers it.
    - **Accessibility → Allow…**, switch on Glide. On macOS 27 this has another name, and more steps from 27.3 on:
      Glide shows them beside System Settings (see [2.3](#23-grant-screen-recording-and-accessibility)).
@@ -128,10 +128,11 @@ registers it again (replacing it from inside Glide does this for you).
      adds the Start menu entry and the firewall rule, and asks for the address of the computer you want to control.
 
    Organizations use the `.msi` ([DEPLOYMENT.md](DEPLOYMENT.md)).
-2. In the Glide window, choose **Add computer** and enter the other computer's address. Your Tailscale devices are in the
-   list already.
-3. Start pairing on the other computer, then click **Pair** next to it here. Glide shows six digits:
-   [what to do with them](#41-pair-once). After that the button says **Connect**. Each computer opens in a window of its own.
+2. Choose what you want to do on this PC.
+   - **Use this PC from elsewhere.** Choose **Set up this computer** and follow [the Windows host steps](WINDOWS_HOST.md#set-up-both-directions).
+   - **Control another computer from here.** Start pairing on that computer first. Choose **Add computer** here,
+     select the nearby computer or type its address, then choose **Add and connect**. If it's already in the list,
+     choose **Pair**. [Check the six digits](#41-pair-once). After that the button says **Connect**.
 
 Glide stays in the notification area: its icon opens the window and lists your computers. To
 have the window open when you sign in, turn on **Open Glide when I sign in** (Settings →
@@ -158,8 +159,8 @@ this computer to be controlled*, walks through the permissions, the
 connection (the PC's address is optional: the Mac listens either way) and pairing; `--help` lists
 its options. It updates the copy that is already installed, in `/Applications` or
 `~/Applications`, else installs to `~/Applications`; if that copy started at login as a login item,
-the LaunchAgent takes over from it. With Homebrew, run `glide-setup`
-again after each `brew upgrade`: Homebrew stops Glide and removes its start at login then. `install.ps1` downloads
+the LaunchAgent takes over from it. If other computers control this Mac, run `glide-setup`
+again after each Homebrew upgrade to restore hosting and start at login. `install.ps1` downloads
 `Glide-<version>-windows-x64.zip`, checks it against `SHA256SUMS`, installs `Glide.exe` where an
 existing Glide lives (a 0.7 viewer's folder included), saves the address of a computer to control (optional) in
 Glide's settings, adds the **Glide** firewall rule (TCP 7421) and, with `-Reverse` (the Mac
@@ -280,12 +281,15 @@ Run only one host at a time: a second `glide-host` interrupts the first one's sc
 The host needs **Screen Recording** to capture the screen and **Accessibility** to inject the
 keyboard and mouse. Both must be granted to *Glide* itself, not to Terminal.
 
-The host started by the LaunchAgent (section 2.2) asks for both the first time it runs: answer
-the system prompts, then turn **Glide** on in **System Settings → Privacy & Security →
-Screen Recording** and **→ Accessibility**. If it isn't listed, drag Glide's icon from the
-panel Glide shows next to System Settings into the list (up to macOS 26), or add it with the **+**
-button (choose `Glide.app` in Applications). **Settings → This Computer** shows both
-permissions, with an **Allow…** button for each that is missing.
+Open **Glide → Settings → This Computer** and turn on **Allow this computer to be controlled**.
+Click **Allow…** beside the missing permission. Start with **Screen Recording**, then return to
+the same page for the mouse and keyboard. You can also click **Fix Permissions…** in the menu bar.
+
+If you dismissed a prompt or macOS skips it, **Allow…** opens the corresponding page in **System Settings →
+Privacy & Security**. Switch on **Glide**. If it isn't listed, drag Glide's icon from the panel beside
+System Settings into the list (through macOS 26), or click **+** and choose `Glide.app` in Applications.
+If you picked **Later** when macOS asked to reopen Glide, click **Restart Glide** once you can end
+your sessions. When using the install script, choose **Later** and let the installer restart Glide.
 
 If Glide is already switched on in the list and Glide still says it's missing, that was allowed for an earlier Glide with
 another signature. Switching it off and on doesn't help: click on the name **Glide**, click **−** below the list, then **+**,
@@ -320,7 +324,13 @@ nothing else, to notice when only some apps were allowed.
 What you
 allowed before an update of macOS stays allowed. While Glide uses it, macOS shows that in the menu bar.
 
-To bring the prompts back later, launch the app through Launch Services so macOS attributes the
+**Controlling another computer from this Mac.** Open **Glide → Settings → General → Keyboard permissions**
+if ⌘Tab or ⌘Space stays on this Mac. Allow the mouse and keyboard permission described above, then
+switch back to your session to retry. If macOS asks about **Input Monitoring** for detecting held keys,
+use its own **Allow…** button there. Follow any restart prompt. Both permissions are optional for
+ordinary typing in the viewer. Input Monitoring is never required to share this Mac.
+
+To bring the host prompts back from Terminal, launch the app through Launch Services so macOS attributes the
 request to Glide:
 
 ```sh
@@ -421,8 +431,9 @@ There are no passwords. Two computers are paired once, with a 6-digit code:
      menu bar, for example over SSH: `~/Applications/Glide.app/Contents/MacOS/glide-host --pair`.)
    - **Windows:** **This computer → Pair a computer**.
    - **Linux:** **This computer → Pair a computer**, or `glide host pair` in a terminal.
-2. On the computer you sit at, click **Pair** next to the other one (on a Mac, **Connect**), or let it reconnect (see
-   [4.2](#42-choose-who-connects)). It shows six digits.
+2. On the computer you sit at, choose **Add computer**, select the other computer or enter its address, then choose
+   **Add and connect**. **Add only** saves it for later. For a computer already in the list, choose **Pair** (on a Mac,
+   **Connect**) or let it reconnect (see [4.2](#42-choose-who-connects)). It shows six digits.
 3. **A Mac you want to control shows six digits too:** compare them, and confirm on both sides if they are the same.
    **A Windows or Linux PC asks for them:** type them there, then confirm on the computer you sit at. If they don't match, or the
    PC refuses them, cancel: something else answered.
@@ -524,6 +535,15 @@ same under **Updates**, with **Look now**. It waits until nobody uses Glide on t
 doesn't run well, the old one comes back by itself. That version is offered again after three days, and
 Settings lets you try it before. Pairings, settings and "open at login" stay.
 
+On a Mac, choose **Glide → Check for Updates…** or use the same command under Glide’s menu bar icon.
+This checks once, even if daily checks are off. If the menu already shows a version, select it to read
+the release notes and choose **Update** or **Check Again**. During an update, the menu shows progress.
+
+**With Homebrew on a Mac.** Choose **Update with Homebrew…** in either menu, then **Copy Command**.
+Finish sessions and file transfers and quit Glide. In Terminal, run `brew upgrade --cask glide-host`.
+If this Mac allows remote control, the copied command adds `&& glide-setup` to restore the login item
+and restart hosting after a successful upgrade. On a viewer-only Mac, just reopen Glide.
+
 **The other computer, from here.** If the computer you control has an older Glide, the session's menu has
 **Update Glide There**. It gets the new version itself, restarts Glide, and you are connected again. It doesn't
 work while somebody there uses Glide to control another computer, while files are on their way, or in a session
@@ -545,14 +565,26 @@ you restart:** macOS doesn't start the new app at login until it has run once.
 place, with **Install** and its version. If you would rather drag it to Applications, quit Glide first (menu bar → **Quit
 Glide**). Otherwise macOS refuses, because the item "Glide" is in use.
 
-**With the installer.** Run the installer again (`install.sh` or `install.ps1`, see [Quick install](#quick-install)), or
-`brew upgrade glide-host && glide-setup`. An update restarts Glide, which ends any session it
+**With the installer.** Run the installer again (`install.sh` or `install.ps1`, see [Quick install](#quick-install)).
+An update restarts Glide, which ends any session it
 runs: a computer controlling this one, or this one controlling another. If a session is live,
 the installer says who is connected and asks before it goes on. On a Mac, files that are being
 copied count as well, also without a session; a window with another computer's files that is only
 open doesn't. Unattended (`install.sh --yes`, `install.ps1 -Yes`) it stops with an error instead
 (exit code 1; for `install.ps1`, when it runs as a file); add `--force` (Mac) or `-Force` (PC) to
-update anyway and end the session. By hand:
+update anyway and end the session.
+
+On Windows, `install.ps1` checks the ZIP and the versions of all three programs before closing
+Glide. If the latest release has a lower version number than your copy, setup stops. Use
+`-Version X.Y.Z` to choose an older release explicitly. For an offline install, use `-Zip PATH`
+with a trusted, unmodified Windows release ZIP. This skips the online checksum check.
+
+If setup cannot replace a file or the new `Glide.exe` fails its version check, the script tries
+to restore the previous files. If Windows blocks a restore, the error names the recovery folder.
+Keep that folder until you recover your files. Close any programs using the files and retry.
+If setup reports that settings changed during installation, it kept the newer settings.
+
+**Manual updates**
 
 1. Mac: unzip the new app and clear its quarantine flag ([2.1](#21-unzip-and-clear-the-quarantine-flag)).
    Quit Glide (menu bar → **Quit Glide**, which unloads the LaunchAgent until the next login),
@@ -635,6 +667,13 @@ key, a managed-mode enrollment).
 Look at the logs first: on the Mac, menu bar → **Open Log** (`~/Library/Logs/glide-host.log`; the
 host rotates it at 10 MiB and keeps the previous one as `glide-host.log.1`); on the PC,
 `%LOCALAPPDATA%\Glide\app.log`, `viewer.log` (connections) and `host.log` (control of this PC).
+
+To follow one window across retries, search for its `viewer` label. Attempt lines show elapsed
+time and when Glide will retry. The label is local to the viewer. Match it to the other
+computer's host log by time. If a session opened but the picture stayed blank, look for
+`frames received` and `shown` in the session total. Zero received means no video reached
+the viewer. Frames received with zero shown point to the viewer's decode or display path.
+Review logs before sharing them. They can include computer names and network addresses.
 
 | Symptom | What to do |
 |---|---|

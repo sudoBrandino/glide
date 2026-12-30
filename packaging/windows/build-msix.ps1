@@ -9,8 +9,8 @@ SDK's makepri and makeappx. Runs on Windows (CI's msix job; the Store submission
   -OutDir   where the MSIX goes (default: $env:GLIDE_RELEASE_OUT, else dist\release\<version>,
             like tools/release.sh)
   -ExeDir   folder with Glide.exe (default: <OutDir>\windows, where tools/release.sh
-            viewer-build puts it). Only Glide.exe is packed: never glide-client.exe or
-            glide-host.exe.
+            viewer-build puts it). Only Glide.exe is packed. Its architecture must match
+            -Arch and its product version must match VERSION, even with -StoreVersion.
   -IdentityName, -Publisher, -PublisherDisplayName
             the package identity from Partner Center (Product identity). Defaults:
             $env:MSIX_IDENTITY_NAME, $env:MSIX_PUBLISHER, $env:MSIX_PUBLISHER_DISPLAY_NAME, else
@@ -21,7 +21,7 @@ SDK's makepri and makeappx. Runs on Windows (CI's msix job; the Store submission
             X.Y.Z -> (X+1).Y.(Z*100+99).0 and X.Y.Z-rc.N -> (X+1).Y.(Z*100+N).0 (N 1-98). The
             Store rejects Major 0 and keeps Revision (the fourth part) for itself, X+1 keeps
             versions rising past Glide 1.0.0, and a release candidate sorts before its release,
-            which installs over it.
+            which installs over it. An override must have Major >= 1 and Revision 0.
   -TestStoreVersions  check ConvertTo-StoreVersion against its table and exit (CI runs it; needs
             nothing but PowerShell 7, on any OS).
   -SideloadTest  CI only (needs an administrator): install a copy, signed with a throwaway
@@ -48,8 +48,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot 'package.ps1')
 
-$Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+$Root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
 $MsixDir = Join-Path $PSScriptRoot 'msix'
 $ManifestTemplate = Join-Path $MsixDir 'AppxManifest.xml.in'
 $PriConfig = Join-Path $MsixDir 'priconfig.xml'
@@ -64,8 +65,9 @@ $PlaceholderPublisherDisplayName = 'Glide (Placeholder Publisher)'
 # into Build, since the Store keeps Revision: N for -rc.N, 99 for the release itself, so
 # 0.9.0-rc.1 < 0.9.0-rc.2 < 0.9.0 < 0.9.1-rc.1, and no two VERSIONs share a package version.
 function ConvertTo-StoreVersion([string]$v) {
-    if ($v -cnotmatch '^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$') { throw "VERSION '$v' is not X.Y.Z[-rc.N]" }
+    if ($v -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z.-]+))?\z') { throw "VERSION '$v' is not X.Y.Z[-rc.N]" }
     $x, $y, $z, $pre = [int]$Matches[1], [int]$Matches[2], [int]$Matches[3], $Matches[4]
+    if ($x -gt 65534 -or $y -gt 65535) { throw "VERSION '$v': MAJOR+1 or MINOR over 65535" }
     $n = 99
     if ($pre) {
         # Exactly rc.N, lower case, N 1-98 without a leading zero (99 is the release itself).
@@ -78,14 +80,27 @@ function ConvertTo-StoreVersion([string]$v) {
     '{0}.{1}.{2}.0' -f ($x + 1), $y, ($z * 100 + $n)
 }
 
+function Get-StoreVersion([string]$Version, [string]$Override) {
+    if (-not $Override) { return ConvertTo-StoreVersion $Version }
+    if ($Override -cnotmatch '^[0-9]{1,5}(?:\.[0-9]{1,5}){3}\z') {
+        throw "package version '$Override' is not A.B.C.0"
+    }
+    $parts = [int[]]$Override.Split('.')
+    if ($parts -gt 65535) { throw "package version $Override has a part over 65535" }
+    if ($parts[0] -eq 0) { throw "package version $Override has Major 0, which the Store rejects" }
+    if ($parts[3] -ne 0) { throw "package version $Override must have Revision 0 for the Store" }
+    $parts -join '.'
+}
+
 if ($TestStoreVersions) {
     $ok = @{
         '0.8.5' = '1.8.599.0'; '0.9.0-rc.1' = '1.9.1.0'; '0.9.0-rc.2' = '1.9.2.0'; '0.9.0-rc.10' = '1.9.10.0'
         '0.9.0-rc.98' = '1.9.98.0'; '0.9.0' = '1.9.99.0'; '0.9.1-rc.1' = '1.9.101.0'; '1.0.0' = '2.0.99.0'
-        '1.2.3' = '2.2.399.0'; '0.10.654' = '1.10.65499.0'
+        '1.2.3' = '2.2.399.0'; '0.10.654' = '1.10.65499.0'; '65534.65535.654' = '65535.65535.65499.0'
     }
     $bad = @('0.9.0-rc.0', '0.9.0-rc.99', '0.9.0-rc.01', '0.9.0-rc1', '0.9.0-RC.1', '0.9.0-Rc.1', '0.9.0-beta.1',
-        '0.9.0-rc.1.1', '0.9.0-rc.', '0.9.655', '0.9', 'v0.9.0', '0.9.0 ', '')
+        '0.9.0-rc.1.1', '0.9.0-rc.', '0.9.655', '0.9', 'v0.9.0', '0.9.0 ', '',
+        '65535.0.0', '1.65536.0', '01.0.0', '1.00.0', '1.0.01')
     $fail = 0
     foreach ($k in $ok.Keys) {
         $got = try { ConvertTo-StoreVersion $k } catch { "throws: $_" }
@@ -96,6 +111,11 @@ if ($TestStoreVersions) {
         try { [void](ConvertTo-StoreVersion $k) } catch { $threw = $true }
         if (-not $threw) { Write-Host "FAIL '$k' should be refused"; $fail++ }
     }
+    if ((Get-StoreVersion '0.9.0' '00001.02.65535.0') -cne '1.2.65535.0') { throw 'wrong Store version override' }
+    foreach ($v in '0.1.2.0', '1.2.3.1', '65536.0.0.0', '1.65536.0.0', '1.0.65536.0', '1.2.3', '1.2.3.0-rc.1') {
+        try { [void](Get-StoreVersion '0.9.0' $v) } catch { continue }
+        throw "Store version override '$v' should be refused"
+    }
     # Each RC below its release, the release below the next patch's first RC.
     $order = '0.9.0-rc.1', '0.9.0-rc.2', '0.9.0-rc.98', '0.9.0', '0.9.1-rc.1', '0.9.1', '0.10.0-rc.1', '1.0.0-rc.1', '1.0.0'
     for ($i = 1; $i -lt $order.Count; $i++) {
@@ -104,22 +124,13 @@ if ($TestStoreVersions) {
         }
     }
     if ($fail) { exit 1 }
-    Write-Host "ConvertTo-StoreVersion: $($ok.Count + $bad.Count) cases and the order ok"
+    Write-Host "ConvertTo-StoreVersion: $($ok.Count + $bad.Count) cases, overrides and order ok"
     exit 0
 }
 
-$Version = (Get-Content (Join-Path $Root 'VERSION') -Raw).Trim()
-if (-not $StoreVersion) {
-    $StoreVersion = ConvertTo-StoreVersion $Version
-}
-if ($StoreVersion -notmatch '^(\d+)\.(\d+)\.(\d+)\.(\d+)$') { throw "package version '$StoreVersion' is not A.B.C.D" }
-$parts = @($Matches[1], $Matches[2], $Matches[3], $Matches[4])
-foreach ($p in $parts) {
-    if ($p.Length -gt 5 -or [int]$p -gt 65535) { throw "package version $StoreVersion has a part over 65535" }
-}
-if ([int]$parts[0] -lt 1) { throw "package version $StoreVersion has Major 0, which the Store rejects" }
-$StoreVersion = ($parts | ForEach-Object { [int]$_ }) -join '.'   # no leading zeros
-if ([int]$parts[3] -ne 0) { Write-Warning "package version $StoreVersion has a Revision (fourth part): the Store requires 0" }
+$Version = (Get-Content -LiteralPath (Join-Path $Root 'VERSION') -Raw).Trim()
+$StoreVersion = Get-StoreVersion $Version $StoreVersion
+$Arch = $Arch.ToLowerInvariant()
 
 if (-not $IdentityName) { $IdentityName = if ($env:MSIX_IDENTITY_NAME) { $env:MSIX_IDENTITY_NAME } else { $PlaceholderIdentityName } }
 if (-not $Publisher) { $Publisher = if ($env:MSIX_PUBLISHER) { $env:MSIX_PUBLISHER } else { $PlaceholderPublisher } }
@@ -148,14 +159,25 @@ if (-not $OutDir) {
     $OutDir = if ($env:GLIDE_RELEASE_OUT) { $env:GLIDE_RELEASE_OUT } else { Join-Path $Root "dist\release\$Version" }
 }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-$OutDir = (Resolve-Path $OutDir).Path
+$OutDir = (Resolve-Path -LiteralPath $OutDir).Path
 if (-not $ExeDir) { $ExeDir = Join-Path $OutDir 'windows' }
-if (-not (Test-Path -LiteralPath (Join-Path $ExeDir 'Glide.exe'))) { throw "no Glide.exe in $ExeDir (run: tools/release.sh viewer-build)" }
-$ExeDir = (Resolve-Path $ExeDir).Path
+Assert-GlideExecutable (Join-Path $ExeDir 'Glide.exe') $Arch $Version
+$ExeDir = (Resolve-Path -LiteralPath $ExeDir).Path
 $GlideExe = Join-Path $ExeDir 'Glide.exe'
-$Assets = @(Get-ChildItem -LiteralPath $AssetsDir -Filter '*.png' -File -ErrorAction SilentlyContinue)
-foreach ($logo in 'StoreLogo', 'Square44x44Logo', 'Square71x71Logo', 'Square150x150Logo', 'Square310x310Logo', 'Wide310x150Logo') {
-    if (-not ($Assets | Where-Object Name -eq "$logo.scale-100.png")) { throw "no $logo.scale-100.png in $AssetsDir (run: python3 tools/make_icon.py --msix-only)" }
+
+# The full set generated by brand/scripts/build.mjs. Do not silently lose a
+# scale or ship unrelated PNGs from a developer's Assets directory.
+$Assets = @(
+    foreach ($logo in 'StoreLogo', 'Square44x44Logo', 'Square71x71Logo', 'Square150x150Logo', 'Square310x310Logo', 'Wide310x150Logo') {
+        foreach ($scale in 100, 125, 150, 200, 400) { "$logo.scale-$scale.png" }
+    }
+    foreach ($size in 16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 256) {
+        foreach ($suffix in '', '_altform-unplated', '_altform-lightunplated') { "Square44x44Logo.targetsize-$size$suffix.png" }
+    }
+)
+foreach ($name in $Assets) {
+    $file = Join-Path $AssetsDir $name
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "no $file (run: python3 tools/make_icon.py --msix-only)" }
 }
 
 # A Windows SDK tool: the newest SDK's x64 build, else one on PATH.
@@ -183,15 +205,16 @@ $MakePri = Find-SdkTool 'makepri.exe'
 Write-Host "makeappx: $MakeAppx"
 Write-Host "makepri:  $MakePri"
 
-$Msix = Join-Path $OutDir "Glide_$Arch.msix"
-$Work = Join-Path ([IO.Path]::GetTempPath()) ("glide-msix-" + [Guid]::NewGuid().ToString('N'))
-try {
+function New-UnsignedMsix([string]$Msix, [string]$Work) {
     # The package's files: Glide.exe, the licenses, the filled manifest, the logos (then resources.pri).
     $Stage = Join-Path $Work 'stage'
     New-Item -ItemType Directory -Force -Path (Join-Path $Stage 'Assets') | Out-Null
-    Copy-Item -LiteralPath $GlideExe -Destination (Join-Path $Stage 'Glide.exe')
-    Copy-Item -LiteralPath (Join-Path $Root 'THIRD_PARTY_NOTICES.txt') -Destination $Stage
-    foreach ($a in $Assets) { Copy-Item -LiteralPath $a.FullName -Destination (Join-Path $Stage "Assets\$($a.Name)") }
+    $payload = @{
+        'Glide.exe' = $GlideExe
+        'THIRD_PARTY_NOTICES.txt' = Join-Path $Root 'THIRD_PARTY_NOTICES.txt'
+    }
+    foreach ($name in $Assets) { $payload["Assets\$name"] = Join-Path $AssetsDir $name }
+    foreach ($name in $payload.Keys) { Copy-Item -LiteralPath $payload[$name] -Destination (Join-Path $Stage $name) }
 
     $fill = [ordered]@{
         '@IDENTITY_NAME@'          = $IdentityName
@@ -204,9 +227,13 @@ try {
     $manifest = Get-Content -LiteralPath $ManifestTemplate -Raw
     foreach ($key in $fill.Keys) {
         if (-not $manifest.Contains($key)) { throw "AppxManifest.xml.in has no $key" }
-        $manifest = $manifest.Replace($key, [Security.SecurityElement]::Escape($fill[$key]))
     }
-    if ($manifest -match '@[A-Z_]+@') { throw "AppxManifest.xml.in has an unfilled placeholder: $($Matches[0])" }
+    # Only substitute tokens in the template, never in a Partner Center value.
+    $manifest = $manifest -creplace '@[A-Z_]+@', {
+        $key = $_.Value
+        if (-not $fill.Contains($key)) { throw "unknown placeholder $key in AppxManifest.xml.in" }
+        [Security.SecurityElement]::Escape($fill[$key])
+    }
     $StageManifest = Join-Path $Stage 'AppxManifest.xml'
     [IO.File]::WriteAllText($StageManifest, $manifest, [Text.UTF8Encoding]::new($false))   # UTF-8, no BOM
     [void][xml](Get-Content -LiteralPath $StageManifest -Raw)   # well-formed after filling
@@ -215,7 +242,7 @@ try {
     & $MakePri new /pr $Stage /cf $PriConfig /mn $StageManifest /of (Join-Path $Stage 'resources.pri') /o
     if ($LASTEXITCODE -ne 0) { throw "makepri failed (exit $LASTEXITCODE)" }
 
-    Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath $Msix
+    $payload['resources.pri'] = Join-Path $Stage 'resources.pri'
     Write-Host "==> MSIX $StoreVersion ($Arch) from $ExeDir"
     & $MakeAppx pack /o /h SHA256 /d $Stage /p $Msix
     if ($LASTEXITCODE -ne 0) { throw "makeappx pack failed (exit $LASTEXITCODE)" }
@@ -225,34 +252,37 @@ try {
     & $MakeAppx unpack /o /p $Msix /d $Verify
     if ($LASTEXITCODE -ne 0) { throw "makeappx unpack failed (exit $LASTEXITCODE)" }
     $problems = @()
-    $packedExe = Join-Path $Verify 'Glide.exe'
-    if (-not (Test-Path -LiteralPath $packedExe)) { $problems += 'no Glide.exe' }
-    elseif ((Get-Sha256 $packedExe) -ne (Get-Sha256 $GlideExe)) { $problems += "Glide.exe differs from $GlideExe" }
-    foreach ($f in 'glide-client.exe', 'glide-host.exe') {
-        if (@(Get-ChildItem -LiteralPath $Verify -Recurse -File -Filter $f).Count) { $problems += "has $f" }
+    foreach ($name in $payload.Keys) {
+        $file = Join-Path $Verify $name
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { $problems += "no $name" }
+        elseif ((Get-Sha256 $file) -ne (Get-Sha256 $payload[$name])) { $problems += "$name differs from $($payload[$name])" }
     }
-    if (Test-Path -LiteralPath (Join-Path $Verify 'AppxSignature.p7x')) { $problems += 'is signed (AppxSignature.p7x)' }
-    foreach ($f in 'THIRD_PARTY_NOTICES.txt', 'resources.pri', 'AppxManifest.xml', 'AppxBlockMap.xml', 'Assets\StoreLogo.scale-100.png', 'Assets\Square44x44Logo.targetsize-256_altform-unplated.png') {
-        if (-not (Test-Path -LiteralPath (Join-Path $Verify $f))) { $problems += "no $f" }
-    }
-    if (Test-Path -LiteralPath (Join-Path $Verify 'AppxManifest.xml')) {
-        $id = ([xml](Get-Content -LiteralPath (Join-Path $Verify 'AppxManifest.xml') -Raw)).Package.Identity
-        $want = [ordered]@{ Name = $IdentityName; Publisher = $Publisher; Version = $StoreVersion; ProcessorArchitecture = $Arch }
-        foreach ($k in $want.Keys) {
-            if ($id.GetAttribute($k) -cne $want[$k]) { $problems += "Identity $k is '$($id.GetAttribute($k))', expected '$($want[$k])'" }
+    # Only package metadata may accompany the payload. This also rules out
+    # AppxSignature.p7x, the MSI forwarders and any nested helper executables.
+    foreach ($file in Get-ChildItem -LiteralPath $Verify -Recurse -File -Force) {
+        $name = [IO.Path]::GetRelativePath($Verify, $file.FullName)
+        if (-not $payload.ContainsKey($name) -and $name -notin 'AppxManifest.xml', 'AppxBlockMap.xml', '[Content_Types].xml') {
+            $problems += "unexpected file $name"
         }
     }
-    if ($problems) {
-        Remove-Item -Force -ErrorAction SilentlyContinue -LiteralPath $Msix
-        throw "the packed MSIX is wrong: $($problems -join '; ') (deleted)"
+    if (-not (Test-Path -LiteralPath (Join-Path $Verify 'AppxBlockMap.xml') -PathType Leaf)) { $problems += 'no AppxBlockMap.xml' }
+    $package = ([xml](Get-Content -LiteralPath (Join-Path $Verify 'AppxManifest.xml') -Raw)).Package
+    $id = $package.Identity
+    $want = [ordered]@{ Name = $IdentityName; Publisher = $Publisher; Version = $StoreVersion; ProcessorArchitecture = $Arch }
+    foreach ($k in $want.Keys) {
+        if ($id.GetAttribute($k) -cne $want[$k]) { $problems += "Identity $k is '$($id.GetAttribute($k))', expected '$($want[$k])'" }
     }
+    if ($package.Properties.PublisherDisplayName -cne $PublisherDisplayName -or
+        $package.Properties.DisplayName -cne $DisplayName -or
+        $package.Applications.Application.VisualElements.DisplayName -cne $DisplayName) {
+        $problems += 'app or publisher display name differs from the requested value'
+    }
+    if ($problems) { throw "the packed MSIX is wrong: $($problems -join '; ')" }
     Write-Host "verified: Glide.exe (SHA-256 $(Get-Sha256 $GlideExe)), resources.pri, $($Assets.Count) logos, identity, unsigned"
     $global:LASTEXITCODE = 0
-} finally {
-    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue -LiteralPath $Work
 }
 
-if ($SideloadTest) {
+function Test-Sideload([string]$Msix) {
     # Install a signed copy and take everything away again. Needs an administrator (the
     # certificate goes in LocalMachine\TrustedPeople). The MSIX in $OutDir is not touched.
     $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -358,5 +388,15 @@ if ($SideloadTest) {
     $global:LASTEXITCODE = 0
 }
 
+$Msix = Join-Path $OutDir "Glide_$Arch.msix"
+$Work = Join-Path ([IO.Path]::GetTempPath()) ("glide-msix-" + [Guid]::NewGuid().ToString('N'))
+try {
+    $candidate = Join-Path $Work "Glide_$Arch.msix"
+    New-UnsignedMsix $candidate $Work
+    if ($SideloadTest) { Test-Sideload $candidate }
+    Publish-GlidePackage $candidate $Msix
+} finally {
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue -LiteralPath $Work
+}
 Get-Item -LiteralPath $Msix | Format-Table Name, Length -AutoSize
 Write-Host "wrote $Msix (unsigned; SHA-256 $(Get-Sha256 $Msix))"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Which jobs of ci.yml a pull request needs (its job `changes`).
+"""Which jobs of ci.yml a pull request or push needs (its job `changes`).
 
   ci_jobs.py BASE              compares BASE with HEAD; prints `name=true|false` for each group of jobs
   ci_jobs.py --in GROUP        reads paths on stdin; fails when one of them wouldn't run GROUP
@@ -13,7 +13,7 @@ compares the list with the source files that are really in them.
 What a change to ci.yml runs: the jobs whose own text differs, and those that need them. A change of the
 job `changes`, of what stands above the jobs, or of this file runs everything.
 
-An error is for the caller to turn into "run everything". Pushes to main never ask.
+An error is for the caller to turn into "run everything".
 """
 import json, subprocess, sys
 
@@ -35,8 +35,12 @@ def under(path, places):
 NOBODY = ["*.md", "brand/", "site/", "ios/", ".github/ISSUE_TEMPLATE/", ".github/DISCUSSION_TEMPLATE/", ".github/codeql/",
           ".github/dependabot.yml", ".github/release.yml", ".github/CODEOWNERS", ".gitleaks.toml",
           "tools/changelog.py", "tools/third_party.py", "tools/licenses/"]
-# Built, run or read on a Mac only.
-MAC = ["mac/", "packaging/macos/", "packaging/mdm/", "packaging/homebrew/", "install.sh"]
+# Mac tools and packaging. The unit tests also read install.sh.
+MAC_TOOLS = ["packaging/macos/", "packaging/mdm/", "packaging/homebrew/", "tools/compare.swift", "tools/display-mode.swift",
+             "tools/disk_image.py", "tools/fill-mdm-profiles.sh", "tools/install-host.sh", "tools/mac-sign.sh",
+             "tools/make-host-app.sh", "tools/notarize.sh", "tools/test-install.sh", "tools/test-login-item.sh",
+             "tools/test-mac-sign.sh", "tools/test_mac_packaging.py"]
+MAC = ["mac/", "install.sh", *MAC_TOOLS]
 # On Linux only: the modules are `cfg(target_os = "linux")`.
 LINUX = ["windows/src/linux/", "windows/src/host/linux/", "windows/src/host/uinput.rs", "windows/src/viewer/joysticks.rs",
          "packaging/linux/", "tools/test_gnome.py"]
@@ -45,29 +49,38 @@ LINUX_SCRIPTS = ["tools/build-linux-packages.sh", "tools/linux-repos.sh", "tools
 # On Windows only: the modules are `cfg(windows)`. The job `rust` checks them for that target.
 WINDOWS = ["windows/src/win/", "windows/src/host/win/", "windows/src/cloud/winhttp.rs", "windows/res/", "packaging/windows/",
            "install.ps1", "windows/tests/*.ps1", "windows/tests/*.py"]
+# Inputs to the Windows release, update and package jobs. Rust tests also inspect the WiX sources.
+WINDOWS_PACKAGING = ["packaging/windows/", "install.ps1", "windows/tests/install-address.ps1", "windows/tests/install-upgrade.ps1",
+                     "windows/tests/offered_caps.py",
+                     "windows/tests/planted-dlls.ps1", "windows/tests/release-files.ps1", "windows/tests/started-hidden.ps1",
+                     "windows/tests/update.ps1", "windows/tests/update-user.ps1", "windows/tests/update_files.py", "windows/tests/usb-setup-msi.ps1"]
+WINDOWS_NATIVE = ["windows/tests/run_ignored.py", "windows/tests/any_pc.py", "windows/tests/pc_to_pc.py", "windows/tests/repair-unelevated.ps1"]
 # Secure screens are in no program but their own (`cfg(any(test, feature = "secure-screens"))`).
 SECURE_TESTS = ["windows/src/bin/glide-secure.rs", "windows/examples/secure-probe.rs", "windows/tests/secure-services.ps1"]
 SECURE = ["windows/src/secure/", *SECURE_TESTS]
 SERVER = ["meet/"]  # the job `rust` tests it
+NON_MAC = [*NOBODY, *LINUX, *SERVER, "windows/", "packaging/windows/", "install.ps1", "THIRD_PARTY_NOTICES.txt", "tools/probe_viewer.py"]
 
 SKIPS = {
     # Mac host. It parses all of tools/*.sh with the Mac's old bash.
-    "mac": [*NOBODY, *LINUX, *SERVER, "windows/", "packaging/windows/", "install.ps1", "THIRD_PARTY_NOTICES.txt", "tools/probe_viewer.py"],
+    "mac": [*NON_MAC, "mac/Tests/"],
+    "mac_tests": [*NON_MAC, *MAC_TOOLS, *LINUX_SCRIPTS],
     # Viewer (cargo test + clippy): all of the Rust code, for Linux and Windows
-    "rust": [*NOBODY, *MAC],
+    "rust": [*NOBODY, *MAC, *LINUX_SCRIPTS, "tools/test_gnome.py", "tools/probe_viewer.py", *WINDOWS_PACKAGING, *WINDOWS_NATIVE,
+             "windows/tests/secure-services.ps1"],
     # Linux host. It lints src/secure too, with Arch's Rust, which is newer than that of `rust`.
     "linux": [*NOBODY, *MAC, *WINDOWS, *SECURE_TESTS, "windows/src/secure/win/", *SERVER],
     # Viewer (native Windows tests)
-    "windows": [*NOBODY, *MAC, *LINUX, *LINUX_SCRIPTS, *SERVER, *SECURE_TESTS, "tools/probe_viewer.py"],
+    "windows": [*NOBODY, *MAC, *LINUX, *LINUX_SCRIPTS, *SERVER, *SECURE_TESTS, *WINDOWS_PACKAGING, "tools/probe_viewer.py"],
     # The Windows programs as they are released: both builds, updates, planted libraries, MSI
-    "exes": [*NOBODY, *MAC, *LINUX, *LINUX_SCRIPTS, *SERVER, *SECURE, "windows/tests/any_pc.py", "windows/tests/pc_to_pc.py",
-             "windows/tests/repair-unelevated.ps1", "windows/tests/host_encoder.rs"],
+    "exes": [*NOBODY, *MAC, *LINUX, *LINUX_SCRIPTS, *SERVER, *SECURE, *WINDOWS_NATIVE, "windows/tests/host_encoder.rs"],
 }
 # Read after all, by a test in the job named.
 READS = {
-    "rust": ["brand/tokens.json", "mac/Package.swift"],  # ui/theme.rs, secure/mod.rs
-    "linux": ["brand/app-icons/glide-app-icon-windows.svg"],  # packaging/linux/arch/PKGBUILD
-    "windows": ["mac/Tests/GlideHostTests/Streams/"],  # host/win/sharp_tests.rs
+    "rust": ["brand/tokens.json", "mac/Package.swift", "packaging/windows/wix/"],  # ui/theme.rs, secure/mod.rs, secure/rights.rs
+    "linux": ["brand/app-icons/glide-app-icon-windows.svg",  # packaging/linux/arch/PKGBUILD
+              "windows/src/host/win/encoder_state.rs", "windows/src/win/usb_setup.rs"],  # clippy: tests/host_encoder.rs, firewall.rs
+    "windows": ["mac/Tests/GlideHostTests/Streams/", "packaging/windows/wix/"],  # host/win/sharp_tests.rs, secure/rights.rs
 }
 RUNS = {
     "secure": [*SECURE, "windows/Cargo.toml", "windows/Cargo.lock", "windows/build.rs", "windows/rust-toolchain.toml",
@@ -76,11 +89,12 @@ RUNS = {
                "windows/src/noise.rs", "windows/src/util.rs"],
     # Secure screens on the older Windows too, the only machine with a mouse pointer
     "secure_both": [*SECURE, "windows/assets/fonts/"],
-    "msix": ["packaging/windows/msix/", "packaging/windows/build-msix.ps1", "tools/make_icon.py", ".github/workflows/release.yml",
-             "windows/src/packaged.rs", "windows/src/win/packaged.rs", "windows/tests/release-files.ps1", "windows/tests/offered_caps.py"],
+    "msix": ["packaging/windows/msix/", "packaging/windows/package.ps1", "packaging/windows/build-msix.ps1", "tools/make_icon.py",
+             ".github/workflows/release.yml", "windows/src/packaged.rs", "windows/src/win/packaged.rs",
+             "windows/tests/release-files.ps1", "windows/tests/offered_caps.py"],
 }
 JOBS = {
-    "mac": ["mac", "mac-tests"], "rust": ["rust"], "linux": ["linux", "linux-package"], "windows": ["windows"],
+    "mac": ["mac"], "mac_tests": ["mac-tests"], "rust": ["rust"], "linux": ["linux", "linux-package"], "windows": ["windows"],
     "exes": ["cross", "windows-release", "cross-update", "update", "packages"],
     "secure": ["cross-secure", "secure"], "secure_both": ["cross-secure", "secure"], "msix": ["packages"],
 }
@@ -102,7 +116,7 @@ def rewritten(old, new):
     import yaml
     a, b = (yaml.load(t, Loader=yaml.BaseLoader) for t in (old, new))
     a_jobs, b_jobs = a.pop("jobs"), b.pop("jobs")
-    if a != b or a_jobs["changes"] != b_jobs["changes"]:
+    if a != b or a_jobs.get("changes") != b_jobs.get("changes"):
         return set(GROUPS)
 
     def differs(job):
@@ -110,7 +124,7 @@ def rewritten(old, new):
         return a_jobs.get(job) != b_jobs.get(job) or any(differs(j) for j in ([n] if isinstance(n, str) else n))
 
     known = {"changes", "vectors", "ci-ok", *(j for jobs in JOBS.values() for j in jobs)}
-    if set(a_jobs) | set(b_jobs) != known:
+    if set(a_jobs) != known or set(b_jobs) != known:
         return set(GROUPS)
     return {g for g in GROUPS if any(differs(j) for j in JOBS[g])}
 
@@ -136,7 +150,7 @@ def selftest():
         return " ".join(g for g, on in decide(list(paths)).items() if on)
 
     everything = " ".join(GROUPS)
-    host = "mac rust linux windows exes"
+    host = "mac mac_tests rust linux windows exes"
     for want, *paths in [
         (everything,),
         (everything, "README.md", THIS),
@@ -145,25 +159,42 @@ def selftest():
         (host, "tools/mock_host.py"),
         (host, "VERSION"),
         ("", "CHANGELOG.md", "docs/PROTOCOL.md", "changelog.d/x.md", "windows/README.md", ".github/workflows/codeql.yml"),
-        ("mac", "mac/Sources/glide-host/App.swift", "changelog.d/x.md"),
-        ("mac rust", "mac/Package.swift"),
+        ("", "ios/Kit/Package.swift", "site/index.html"),
+        ("mac mac_tests", "mac/Sources/glide-host/App.swift", "changelog.d/x.md"),
+        ("mac mac_tests", "install.sh"),
+        ("mac mac_tests rust", "mac/Package.swift"),
+        ("mac_tests", "mac/Tests/GlideHostTests/StartAtLoginTests.swift"),
+        ("mac_tests windows", "mac/Tests/GlideHostTests/Streams/clip.h265"),
+        ("mac", "tools/mac-sign.sh", "tools/compare.swift", "packaging/macos/uninstall.sh"),
+        ("mac", "tools/test_mac_packaging.py"),
+        ("mac mac_tests rust linux", "mac/Sources/GlideCore/File.swift", "windows/src/linux/decode.rs"),
         ("rust", "brand/tokens.json"),
         ("rust exes msix", ".github/workflows/release.yml"),
         ("rust linux", "windows/src/host/linux/kde.rs", "packaging/linux/glide-host.service"),
         ("rust linux windows exes", "windows/src/linux.rs"),
         ("rust windows exes", "windows/src/win/app.rs"),
+        ("rust linux windows exes", "windows/src/host/win/encoder_state.rs"),
+        ("rust linux windows exes", "windows/src/win/usb_setup.rs"),
         ("rust windows exes msix", "windows/src/win/packaged.rs"),
         ("linux", "brand/app-icons/glide-app-icon-windows.svg"),
-        ("mac rust linux", "tools/linux-repos.sh"),
+        ("mac linux", "tools/linux-repos.sh"),
+        ("linux", "tools/test_gnome.py"),
+        ("linux exes", "tools/probe_viewer.py"),  # test_gnome.py and windows/tests/offered_caps.py
         ("rust windows secure secure_both", "windows/src/secure/win/hands.rs"),
         ("rust linux windows secure secure_both", "windows/src/secure/broker.rs"),
-        ("rust windows exes msix", "windows/tests/release-files.ps1"),
-        ("rust secure secure_both", "windows/tests/secure-services.ps1"),
+        ("exes msix", "windows/tests/release-files.ps1"),
+        ("exes msix", "packaging/windows/package.ps1"),
+        ("exes msix", "packaging/windows/msix/priconfig.xml"),
+        ("rust windows exes", "packaging/windows/wix/Glide.wxs"),
+        ("secure secure_both", "windows/tests/secure-services.ps1"),
         ("rust linux windows exes secure", "windows/src/noise.rs"),
         ("rust linux windows exes secure", "windows/Cargo.lock"),
         ("rust linux windows exes", "windows/src/viewer/session.rs"),
-        ("rust windows", "windows/tests/any_pc.py"),
-        ("rust windows exes", "install.ps1"),
+        ("windows", "windows/tests/any_pc.py"),
+        ("windows", "windows/tests/run_ignored.py"),
+        ("exes", "windows/tests/update_files.py"),
+        ("exes", "windows/tests/install-upgrade.ps1"),
+        ("exes", "install.ps1"),
         ("rust", "meet/src/main.rs"),
     ]:
         got = runs(*paths)
@@ -171,13 +202,25 @@ def selftest():
     with open(CI, encoding="utf-8") as f:
         ci = f.read()
     import yaml
-    jobs = yaml.load(ci, Loader=yaml.BaseLoader)["jobs"]
+    workflow = yaml.load(ci, Loader=yaml.BaseLoader)
+    jobs = workflow["jobs"]
+    for event in ("push", "pull_request"):
+        assert not {"paths", "paths-ignore"}.intersection(workflow["on"][event] or {}), "CI OK must always report"
+    assert "if" not in jobs["changes"] and "if" not in jobs["vectors"]
+    assert jobs["ci-ok"]["if"] == "always()"
+    for job in ("mac", "mac-tests"):
+        assert "!inputs.without_mac" in jobs[job]["if"]
     assert rewritten(ci, ci) == set(), "ci.yml has a job that JOBS doesn't know"
     assert set(jobs["ci-ok"]["needs"]) == set(jobs) - {"ci-ok"}, "CI OK doesn't wait for every job"
     assert rewritten(ci, ci.replace("CARGO_TERM_COLOR: always", "CARGO_TERM_COLOR: never")) == set(GROUPS)
     assert rewritten(ci, ci.replace("name: Changed areas", "name: Other")) == set(GROUPS)
+    assert rewritten(ci.replace("\n  changes:\n", "\n  old_changes:\n"), ci) == set(GROUPS)
     assert rewritten(ci, ci.replace("\n  mac:\n", "\n  mac2:\n")) == set(GROUPS)
-    for name, want in [("Mac host", "mac"), ("Windows exes", "exes msix"), ("Windows packages", "exes msix"), ("Secure screens (services", "secure secure_both")]:
+    # Even a previously missing job must force a full run. A union hides that change.
+    without_summary = ci.split("\n  ci-ok:\n")[0]
+    assert rewritten(without_summary, ci) == rewritten(ci, without_summary) == set(GROUPS)
+    for name, want in [("Mac host (Swift", "mac"), ("Mac host (unit tests)", "mac_tests"), ("Mac host", "mac mac_tests"),
+                       ("Windows exes", "exes msix"), ("Windows packages", "exes msix"), ("Secure screens (services", "secure secure_both")]:
         assert name in ci
         assert rewritten(ci, ci.replace(f"name: {name}", "name: X")) == set(want.split()), name
     for g in GROUPS:
