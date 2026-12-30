@@ -149,7 +149,7 @@ public enum ClipboardPasteboard {
             guard FormattedText.isWanted(f.text, formats: formats) else { return .text(f.text) }
             if formats & ClipboardData.capsHTML != 0 { f.html = pb.data(forType: .html) }
             if formats & ClipboardData.capsRTF != 0 { f.rtf = pb.data(forType: .rtf) }
-            if f.look == nil { return .text(f.text) }
+            if f.html == nil, f.rtf == nil { return .text(f.text) }
             if formats & ClipboardData.capsPNG != 0, types.contains(.png) { f.png = pb.data(forType: .png) }
             return .formatted(f)
         }

@@ -44,6 +44,8 @@ public final class AwayTunnel {
         let told: Bool
         /// Pinged since, for the rhythm of §4.3.
         var since: Us
+        /// First found or last advertised. Restarting probes doesn't make a stale address new.
+        var listed: Us
         /// The last answer to a ping. Other packets don't count: their source can be forged.
         var heard: Us
         /// Full packets pass both ways. Always true for the server.
@@ -176,7 +178,7 @@ public final class AwayTunnel {
     private func addPath(_ now: Us, _ way: Way, told: Bool, limit: Double?) -> UInt32 {
         let id = pathIds
         pathIds += 1
-        paths.append(Path(id: id, way: way, flow: AwayFlow(now, rtt: nil, limit: limit), told: told, since: now, heard: now, proven: way == .relay, nextPing: now))
+        paths.append(Path(id: id, way: way, flow: AwayFlow(now, rtt: nil, limit: limit), told: told, since: now, listed: now, heard: now, proven: way == .relay, nextPing: now))
         return id
     }
 
@@ -237,8 +239,10 @@ public final class AwayTunnel {
     }
     /// The connection to the server is gone.
     public func relayGone() {
-        paths.removeAll { !$0.isDirect }
-        if activeIndex == nil { active = nil }
+        guard let i = paths.firstIndex(where: { !$0.isDirect }) else { return }
+        let relay = paths.remove(at: i).id
+        if active == relay { active = nil }
+        retryPath(relay)
     }
     /// The address that packets go to when they don't go through the server.
     public var direct: AwayAddress? {
@@ -319,7 +323,7 @@ public final class AwayTunnel {
     private func makeRoom(_ now: Us, told: Bool, _ most: Int) -> Bool {
         let same = paths.indices.filter { paths[$0].told == told && paths[$0].isDirect }
         if same.count < most { return true }
-        guard let old = same.first(where: { !paths[$0].proven && now > paths[$0].since + Self.silence }) else { return false }
+        guard let old = same.first(where: { !paths[$0].proven && now > max(paths[$0].listed, paths[$0].heard) + Self.silence }) else { return false }
         paths.remove(at: old)
         return true
     }
@@ -327,6 +331,7 @@ public final class AwayTunnel {
     private func told(_ now: Us, _ a: AwayAddress) {
         guard a.maySend, toldCount < Self.maxTold else { return }
         if let i = paths.firstIndex(where: { $0.way == .direct(a) }) {
+            paths[i].listed = now
             // Said again: it may work now.
             if now > paths[i].since + Self.silence {
                 (paths[i].since, paths[i].nextPing) = (now, now)
@@ -339,7 +344,10 @@ public final class AwayTunnel {
     }
 
     private func pong(_ now: Us, _ path: UInt32?, _ id: UInt64) {
-        guard let path, let i = index(path), let n = paths[i].pings.firstIndex(where: { $0.id == id }) else { return }
+        guard let path, let i = index(path) else { return }
+        // Lost full probes would stay forever if every subsequent small ping got an answer.
+        while let first = paths[i].pings.first, now >= first.at + Self.deadPath { paths[i].pings.removeFirst() }
+        guard let n = paths[i].pings.firstIndex(where: { $0.id == id }) else { return }
         let ping = paths[i].pings.remove(at: n)
         let rtt = max(now > ping.at ? now - ping.at : 0, 1)
         paths[i].heard = now
@@ -429,6 +437,21 @@ public final class AwayTunnel {
         if s.addresses == mineVersion { mineDue = true }
     }
 
+    /// A path disappeared. Don't wait for a timeout or another ACK to resend its outstanding data.
+    private func retryPath(_ path: UInt32) {
+        var stuck: [UInt64] = []
+        sent.forEach { n, s in
+            if s.path == path { stuck.append(n) }
+            return true
+        }
+        for n in stuck {
+            guard let s = sent.remove(n) else { continue }
+            if let i = index(path) { paths[i].flow.dropped(s.size) }
+            self.repeat(s)
+        }
+        tries = 0
+    }
+
     private func findLost(_ now: Us) {
         lossTimer = .max
         var lost: [UInt64] = []
@@ -510,17 +533,7 @@ public final class AwayTunnel {
             if active != old {
                 // Look everywhere again; what was on its way there isn't coming.
                 for i in paths.indices where paths[i].isDirect { (paths[i].since, paths[i].nextPing) = (now, now) }
-                var stuck: [UInt64] = []
-                sent.forEach { n, s in
-                    if s.path == old { stuck.append(n) }
-                    return true
-                }
-                for n in stuck {
-                    guard let s = sent.remove(n) else { continue }
-                    if let i = index(s.path) { paths[i].flow.dropped(s.size) }
-                    self.repeat(s)
-                }
-                tries = 0
+                if let old { retryPath(old) }
             }
         }
         if now >= lossTimer { findLost(now) }
@@ -643,12 +656,16 @@ public final class AwayTunnel {
         if over != nil { return .max }
         var at = min(heard, waySeen) + Self.silence
         if !awake && !viewer { return at }
-        at = min(at, lossTimer, patienceEnds, ackBy)
+        at = min(at, lossTimer, patienceEnds)
         for p in paths {
             at = min(at, p.nextPing)
             if p.proven && p.isDirect { at = min(at, p.heard + (p.id == active ? Self.deadPath : Self.deadStandby)) }
         }
-        if let i = activeIndex, hasSomething(relays || paths[i].isDirect) { at = min(at, paths[i].flow.wait(now) ?? now) }
+        if let i = activeIndex {
+            // A pending ACK can't go anywhere between losing the relay and proving a direct path.
+            at = min(at, ackBy)
+            if hasSomething(relays || paths[i].isDirect) { at = min(at, paths[i].flow.wait(now) ?? now) }
+        }
         return at
     }
 }

@@ -43,7 +43,23 @@ func runSelfTestUI(outDir: String?) -> Never {
           && StatusMenu.automaticDescription == "Keep physical displays untouched; size virtual displays to the viewer.",
           "menu and Settings describe the physical-display choices and Automatic")
 
-    let menu = StatusMenu(actions: .init(), showStatusItem: false)
+    var invoked = ""
+    let menu = StatusMenu(actions: .init(
+        disconnect: { invoked = "disconnect \($0)" },
+        setPaused: { invoked = $0 ? "pause" : "resume" },
+        openPairing: { invoked = "pair" },
+        cancelPairing: { invoked = "cancel pairing" },
+        endFiles: { invoked = "end files \($0)" },
+        connectNow: { invoked = "connect \($0)" },
+        stopDialing: { invoked = "stop" }), showStatusItem: false)
+    menu.savedConnect = { "desktop.local" }
+    func choose(_ title: String, _ expected: String) {
+        invoked = ""
+        if let index = menu.menu.items.firstIndex(where: { !$0.isHidden && $0.isEnabled && $0.title == title }) {
+            menu.menu.performActionForItem(at: index)
+        }
+        check(invoked == expected, "\(title) invokes \(expected)")
+    }
     let dir = outDir.map { URL(fileURLWithPath: $0, isDirectory: true) }
     if let dir { try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
 
@@ -70,13 +86,16 @@ func runSelfTestUI(outDir: String?) -> Never {
                             .init(incoming: false, files: 0, bytes: 0, items: [], ok: false, text: "Files not sent: the viewer declined (too large)", date: Date())] }, .connected),
         ("error", { $0 = .init(); $0.dialTarget = "192.168.10.20:7420"; var v = viewer; v.captureError = "Screen Recording not granted"; v.video = nil; v.fps = nil; $0.viewer = v }, .error),
         ("paused", { $0 = .init(); $0.dialTarget = "192.168.10.20:7420"; $0.paused = true }, .paused),
+        ("files", { $0 = .init(); $0.filesOpen = [.init(id: 8, key: Data(), name: "LAPTOP")] }, .connected),
+        ("managed", { $0 = .init(); $0.managed = .init(summary: "Managed by Example", lanAllowed: false, pairingAllowed: false)
+            var v = viewer; v.cloudUser = .init(id: "1", email: "", name: "Sam"); v.permissions = .some(.none); $0.viewer = v }, .connected),
         ("pairing-open", { $0 = .init(); $0.dialTarget = "192.168.10.20:7420"; $0.pairingUntil = Date().addingTimeInterval(100); $0.hostFingerprint = "eed3 85a2 4ef7 976a" }, .dialing),
         ("pairing-code", { $0 = .init(); $0.dialTarget = "192.168.10.20:7420"; $0.pairingUntil = Date().addingTimeInterval(80); $0.pairingWith = "DESKTOP-NEW" }, .dialing),
         ("rejected", { $0 = .init(); $0.listenPort = 7420; $0.pairedViewers = paired; $0.hostFingerprint = "eed3 85a2 4ef7 976a"
             $0.note = .init(text: "Rejected unknown viewer “EVIL” (192.168.10.9)", at: Date(), warning: true, count: 3) }, .idle),
     ]
     for (name, set, phase) in states {
-        HostStatus.shared.update(set)
+        HostStatus.shared.update { set(&$0); $0.hostingOn = true }
         menu.refresh(force: true)
         print("\n[\(name)]")
         print(menu.dump())
@@ -91,8 +110,21 @@ func runSelfTestUI(outDir: String?) -> Never {
         check(titles.contains { $0.hasPrefix("Display Mode") } && titles.contains("Open Log") && titles.contains { $0.hasPrefix("Paired Viewers") }, "\(name): core items present")
         check(!titles.contains { $0.localizedCaseInsensitiveContains("password") }, "\(name): no password items (security v2)")
         check(titles.contains("Open Glide") && titles.contains("Allow This Computer to Be Controlled") && titles.contains("Quit Glide"), "\(name): one-app items (Open Glide, the switch, Quit Glide)")
-        if name == "idle" { check(titles.contains("Pair New Viewer…"), "idle: pair item") }
-        if name == "pairing-open" { check(titles.contains { $0.hasPrefix("Pairing Open — 1:") && $0.hasSuffix("(Cancel)") }, "pairing-open: countdown + cancel") }
+        if name == "idle" {
+            check(!titles.contains("Connection Details") && !titles.contains("Send Files to Viewer…")
+                  && !titles.contains { $0.hasPrefix("Disconnect") }, "idle: no viewer controls")
+            choose("Connect to desktop.local", "connect desktop.local")
+            choose("Pause Hosting", "pause")
+            choose("Pair New Viewer…", "pair")
+        }
+        if name == "dialing" { choose("Stop Connecting to 192.168.10.20:7420", "stop") }
+        if name == "pairing-open" {
+            let cancel = titles.first { $0.hasPrefix("Cancel Pairing (1:") && $0.hasSuffix(" left)") }
+            check(cancel != nil, "pairing-open: countdown + cancel")
+            // A click just as the window expires must never start a new pairing window.
+            HostStatus.shared.update { $0.pairingUntil = nil }
+            if let cancel { choose(cancel, "cancel pairing") }
+        }
         if name == "pairing-code" { check(titles.contains("Pairing with “DESKTOP-NEW” — compare the code…"), "pairing-code: waiting for confirmation") }
         if name == "rejected" {
             check(titles.contains { $0.hasPrefix("⚠︎ Rejected unknown viewer “EVIL” (192.168.10.9) (×3)") }, "rejected: note row")
@@ -102,17 +134,38 @@ func runSelfTestUI(outDir: String?) -> Never {
             check(sub?.items.first?.submenu?.items.contains { $0.title == "Unpair…" } == true, "rejected: unpair item")
             check(sub?.items.last?.title == "This Mac's key: eed3 85a2 4ef7 976a", "rejected: host key row")
         }
+        let details = menu.menu.items.first { !$0.isHidden && $0.title == "Connection Details" }?.submenu?.items.filter { !$0.isHidden }.map(\.title) ?? []
         if name == "connected" {
-            check(titles.contains("Viewer: DESKTOP-TEST (192.168.10.20)"), "connected: viewer row")
-            check(titles.contains { $0.contains("58 fps") && $0.contains("12.3 Mbps") && $0.contains("encode 7.9 ms") }, "connected: stats row")
-            check(menu.menu.items.first { $0.title == "Disconnect Viewer" }?.isEnabled == true, "connected: disconnect enabled")
-            check(menu.menu.items.first { $0.title == "Send Files to Viewer…" }?.isEnabled == true, "connected: send files enabled")
+            check(titles.first == "DESKTOP-TEST is connected" && titles.contains("192.168.10.20"), "connected: viewer and address")
+            check(details.contains { $0.contains("58 fps") && $0.contains("12.3 Mbps") && $0.contains("encode 7.9 ms") }, "connected: stats row")
+            choose("Disconnect “DESKTOP-TEST”", "disconnect 7")
+            choose("Stop Auto-Connect to 192.168.10.20:7420", "stop")
+            choose("Disconnect All and Pause Hosting", "pause")
+            check(titles.contains("Send Files to Viewer…"), "connected: send files available")
             let recent = menu.menu.items.first { $0.title == "Recent Transfers" }?.submenu?.items.map(\.title) ?? []
             check(recent.first?.hasPrefix("Received 3 files · 12 MB") == true && recent.contains("Open Received Files Folder"), "connected: recent transfers \(recent)")
-            check(titles.contains("Latency: capture→callback 4.2 · encode 7.9 · glass ~27 ms"), "connected: latency row")
+            check(details.contains("Latency: capture→callback 4.2 · encode 7.9 · glass ~27 ms"), "connected: latency row")
         }
-        if name == "paused" { check(titles.contains("Resume Dialing"), "paused: resume item") }
-        if name == "idle" { check(menu.menu.items.first { $0.title == "Send Files to Viewer…" }?.isEnabled == false, "idle: send files disabled") }
+        if name == "error" {
+            check(titles.contains("Capture: Screen Recording not granted") && details.contains("Screen capture unavailable")
+                  && !details.contains { $0.hasPrefix("Latency:") }, "capture failure: show reason and hide stale readings")
+            choose("Disconnect “DESKTOP-TEST”", "disconnect 7")
+        }
+        if name == "paused" {
+            choose("Resume Hosting", "resume")
+            choose("Stop Auto-Connect to 192.168.10.20:7420", "stop")
+            check(menu.menu.items.first { $0.title == "Pair New Viewer…" }?.isEnabled == false, "paused: pairing disabled")
+        }
+        if name == "files" {
+            check(titles.contains("LAPTOP is looking at files on this computer") && !titles.contains("Connection Details"), "files: sign without screen controls")
+            choose("Disconnect “LAPTOP” from Files", "end files 8")
+        }
+        if name == "managed" {
+            check(titles.first == "Sam is connected" && titles.contains("Via Glide Cloud: View only"), "managed: identity and permissions")
+            check(!titles.contains("Connect to desktop.local") && !titles.contains("Send Files to Viewer…"), "managed: restricted controls absent")
+            check(menu.menu.items.first { $0.title.hasPrefix("Pair New Viewer…") }?.isEnabled == false, "managed: pairing disabled by policy")
+            choose("End Session", "disconnect 7")
+        }
     }
     // The pairing alert (built, not shown).
     let alert = PairingController.makeAlert(name: "DESKTOP-NEW", fingerprint: "aaa8 fff7 03b5 0b22", address: "192.168.10.20", code: 973_429)

@@ -263,8 +263,10 @@ func clipboardTests(vectorsDir: URL) throws {
     check(!g.changed(marker: 14), "guard: recheck never echoes our own write")
     // The same text with a new look is news once (§5.1).
     var l = ClipboardEchoGuard()
+    check(l.wouldSend(hash: 1, look: 7) && l.lastHash == nil, "guard: a copy waiting for conversion isn't a send")
     check(l.shouldSend(hash: 1, marker: 5) && l.shouldSend(hash: 1, look: 7, marker: 6) && !l.shouldSend(hash: 1, look: 7, marker: 7)
-          && l.shouldSend(hash: 1, look: 8, marker: 8) && !l.shouldSend(hash: 1, marker: 9), "guard: a new look of the same text is sent once")
+          && l.wouldSend(hash: 1, look: 8) && !l.wouldSend(hash: 1, look: 7), "guard: a cancelled copy leaves the last formatting intact")
+    check(l.shouldSend(hash: 1, look: 8, marker: 8) && !l.shouldSend(hash: 1, marker: 9), "guard: a new look of the same text is sent once")
     check(!l.shouldApply(hash: 1, formatted: true, marker: 8), "guard: what is there is formatted as well")
     l.didApply(hash: 2, formatted: true, marker: 10)
     check(!l.shouldSend(hash: 2, look: 9, marker: 11) && !l.shouldSend(hash: 2, marker: 12), "guard: received formatted text is never sent back")
@@ -512,7 +514,7 @@ func makeAudioBuffer(channels ch: [[Float]], rate: Double, ptsUs: Int64, planar:
     }
     // Raw bytes per buffer.
     func bytes(_ values: [Float]) -> [UInt8] {
-        if s16 { return values.flatMap { v in withUnsafeBytes(of: Int16(v * 32767).littleEndian) { Array($0) } } }
+        if s16 { return values.flatMap { v in withUnsafeBytes(of: (v == -1 ? Int16.min : Int16(v * 32767)).littleEndian) { Array($0) } } }
         return values.flatMap { v in withUnsafeBytes(of: v) { Array($0) } }
     }
     let buffers: [[UInt8]] = planar ? ch.map(bytes) : [bytes((0..<n).flatMap { f in ch.map { $0[f] } })]
@@ -578,16 +580,20 @@ func audioTests() throws {
         check(packets.map(\.frames) == [342, 341, 341], "packetize split (\(what))")
         check(packets.map(\.captureUs) == [5_000_000, 5_007_125, 5_014_229], "packetize timestamps (\(what)) \(packets.map(\.captureUs))")
         let all = packets.flatMap { s16le($0.pcm) }
-        let tol: Int = s16 ? 1 : 0
         var maxErr = 0
         for f in 0..<n {
             let l = s16 ? Int(Int16(left[f] * 32767)) : Int(AudioPCM.s16(left[f]))
             let r = s16 ? Int(Int16(right[f] * 32767)) : Int(AudioPCM.s16(right[f]))
             maxErr = max(maxErr, abs(Int(all[2 * f]) - l), abs(Int(all[2 * f + 1]) - r))
         }
-        check(all.count == 2 * n && maxErr <= tol, "packetize samples interleaved L,R (\(what), max err \(maxErr))")
+        check(all.count == 2 * n && maxErr == 0, "packetize samples interleaved L,R (\(what), max err \(maxErr))")
     }
-    // Mono and an unsupported format.
+    for planar in [true, false] {
+        let sb = try makeAudioBuffer(channels: [[-1, 1], [1, -1]], rate: 48000, ptsUs: 0, planar: planar, s16: true)
+        let (_, packets) = try AudioPCM.packetize(sb)
+        check(packets.flatMap { s16le($0.pcm) } == [.min, .max, .max, .min], "s16 capture preserves both extremes")
+    }
+    // Mono at another rate.
     let mono = try makeAudioBuffer(channels: [Array(left[0..<100])], rate: 44100, ptsUs: 0, planar: true, s16: false)
     let (mc, mp) = try AudioPCM.packetize(mono)
     check(mc.channels == 1 && mc.sampleRate == 44100 && mc.frameSamples == 441 && mp.count == 1 && mp[0].pcm.count == 200, "packetize mono 44.1k")

@@ -37,7 +37,7 @@ public enum UpdateWords {
     public static func owner(_ by: UpdatedBy) -> String? {
         switch by {
         case .itself, .notFromViewers: return nil
-        case .homebrew: return "Homebrew updates Glide: brew upgrade --cask glide-host"
+        case .homebrew: return "Homebrew updates Glide. Finish any sessions and file transfers, then quit Glide and run this command in Terminal."
         case .store: return "The Microsoft Store updates Glide."
         case .organization: return "Your organization updates Glide."
         case .packages: return "Your package manager updates Glide."
@@ -89,8 +89,8 @@ public enum UpdateChoice: Hashable, Sendable {
     case dismiss
     /// Not now: hidden until Glide starts again.
     case later
-    /// Settings has the whole list.
-    case whatsNew
+    /// Open the Updates section in Settings.
+    case showUpdates
     /// Open Glide’s page.
     case site
 }
@@ -126,6 +126,15 @@ public struct UpdateCard: Equatable, Sendable {
     public var notes: [String] = []
     /// The daily look. nil: Glide isn't the one who updates.
     public var daily: Bool?
+    fileprivate var homebrew = false
+
+    /// The cask removes the login agent on upgrade. Running glide-setup turns on hosting,
+    /// so never suggest it to somebody who only uses Glide as a viewer.
+    public func brewCommand(hosting: Bool) -> String? {
+        guard homebrew else { return nil }
+        return "brew upgrade --cask glide-host" + (hosting ? " && glide-setup" : "")
+    }
+
     public init(state: UpdateShown, daily: Bool? = nil) { self.state = state; self.daily = daily }
 }
 
@@ -145,6 +154,15 @@ public struct UpdateKnown {
     public var clock: (UInt64) -> String
 
     public init(by: UpdatedBy, running: String, clock: @escaping (UInt64) -> String) { self.by = by; self.running = running; self.clock = clock }
+
+    /// Both Mac menus open Settings. Only an explicit check also asks GitHub.
+    public var menu: UpdateShown.Button {
+        if doing.isBusy { return .init(.showUpdates, "Show Update Progress…") }
+        if by == .homebrew { return .init(.showUpdates, "Update with Homebrew…") }
+        guard by.isGlide else { return .init(.showUpdates, "How to Update Glide…") }
+        if let l = newer, !failed, doing.step?.failed != true { return .init(.showUpdates, "Update to Glide \(l.version)…") }
+        return .init(.look, "Check for Updates…")
+    }
 
     private var working: UpdateShown? {
         guard doing.isBusy, let step = doing.step else { return nil }
@@ -166,24 +184,28 @@ public struct UpdateKnown {
 
     private var failure: UpdateShown? {
         guard let step = doing.step, step.failed else { return nil }
-        return UpdateShown(title: UpdateWords.here(step), text: doing.why, problem: true, buttons: [.init(.install, "Try again")], close: .dismiss)
+        let retry = doing.checkOnly || newer == nil ? UpdateShown.Button(.look, "Check Again") : .init(.install, "Retry Update")
+        return UpdateShown(title: UpdateWords.here(doing.checkOnly ? .unchecked : step), text: doing.why, problem: true, buttons: [retry], close: .dismiss)
     }
 
     public var card: UpdateCard {
         let title = "Glide \(running)"
-        guard by.isGlide else { return UpdateCard(state: UpdateShown(title: title, text: UpdateWords.owner(by) ?? "", buttons: by == .byHand ? [.site] : [])) }
+        guard by.isGlide else {
+            var c = UpdateCard(state: UpdateShown(title: title, text: UpdateWords.owner(by) ?? "", buttons: by == .byHand ? [.site] : []))
+            c.homebrew = by == .homebrew
+            return c
+        }
         let look = [UpdateShown.Button(.look, "Look now")]
         var state: UpdateShown
         if let w = working {
             state = w
         } else if var f = failure {
             f.close = nil
-            if newer == nil { f.buttons = look }
             state = f
         } else if let l = newer {
             let again = memory.failed?.version == l.version
             state = UpdateShown(title: "Glide \(l.version) is here", text: again ? UpdateWords.failedBefore : "You have \(running).",
-                                buttons: [.init(.install, again ? "Try again" : "Update")])
+                                buttons: [.init(.install, again ? "Try again" : "Update"), .init(.look, "Check Again")])
         } else {
             state = UpdateShown(title: title, text: memory.looked == 0 ? "" : "Up to date. Last looked: \(clock(memory.looked)).", buttons: look)
         }
@@ -204,7 +226,7 @@ public struct UpdateKnown {
         if let f = failure { return f }
         if let l = newer, !later, !failed {
             return UpdateShown(title: "Glide \(l.version) is here", text: l.notes.first?.text ?? "You have \(running).",
-                               buttons: [.init(.install, "Update"), .init(.whatsNew, "What’s new")], close: .later)
+                               buttons: [.init(.install, "Update"), .init(.showUpdates, "What’s new")], close: .later)
         }
         guard memory.look == nil else { return nil }
         return UpdateShown(title: "Let Glide look for new versions?", text: "Once a day. \(UpdateWords.daily) You can change this in Settings.",

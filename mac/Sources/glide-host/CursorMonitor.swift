@@ -12,6 +12,7 @@ final class CursorMonitor {
     private let workQueue = DispatchQueue(label: "glide.cursor", qos: .userInitiated)
     private var known: [UInt64: UInt32] = [:]   // FNV-1a 64-bit hash -> id (main thread)
     private var shapes: [UInt32: Shape] = [:]
+    private var shapeBytes = 0
     private var current: UInt32?
     private var nextId: UInt32 = 1
     private var sessionGen: UInt64 = 0
@@ -70,6 +71,7 @@ final class CursorMonitor {
         current = nil
         known.removeAll()
         shapes.removeAll()
+        shapeBytes = 0
         lastSeed = nil
         lastScale = 0
         lastCursor = nil
@@ -96,7 +98,7 @@ final class CursorMonitor {
 
         var fallbackCGImage: CGImage?
         if seed == nil {
-            if cursor === lastCursor && lastScale == currentScale { return }
+            if cursor === lastCursor && lastScale == currentScale && hot == lastHot && size == lastSize { return }
             let cgImg = img.cgImage(forProposedRect: nil, context: nil, hints: nil)
             if lastScale == currentScale && hot == lastHot && size == lastSize,
                let cgImg, let prevImg = lastCGImage, cgImg === prevImg {
@@ -139,8 +141,6 @@ final class CursorMonitor {
         let gen = sessionGen
         let hotX = max(0, min(w - 1, Int((hot.x * currentScale).rounded())))
         let hotY = max(0, min(h - 1, Int((hot.y * currentScale).rounded())))
-        let hotKeyX = Int(hot.x * 100)
-        let hotKeyY = Int(hot.y * 100)
 
         // Move un-premultiplication and hashing off the main thread.
         // The box takes the only reference to the bitmap (`buf` is emptied), so the conversion
@@ -148,7 +148,7 @@ final class CursorMonitor {
         let box = PixelBox(buf)
         buf = Data()
         workQueue.async { [weak self] in
-            let hash = Self.unpremultiplyAndHash(&box.data, w: w, h: h, hotKeyX: hotKeyX, hotKeyY: hotKeyY)
+            let hash = Self.unpremultiplyAndHash(&box.data, w: w, h: h, hotKeyX: hotX, hotKeyY: hotY)
             guard let self else { return }
             DispatchQueue.main.async {
                 self.finishProcessed(gen: gen, hash: hash, w: w, h: h, hotX: hotX, hotY: hotY, buf: box.data)
@@ -162,10 +162,16 @@ final class CursorMonitor {
             if id != current { current = id; onShape?(shapes[id]!, false) }
             return
         }
-        let id = nextId; nextId += 1
+        if shapes.count >= ViewerCursorCache.maxShapes || shapeBytes + buf.count > ViewerCursorCache.maxBytes {
+            known.removeAll()
+            shapes.removeAll()
+            shapeBytes = 0
+        }
+        let id = nextId; nextId &+= 1
         let shape = Shape(id: id, w: w, h: h, hotX: hotX, hotY: hotY, bgra: buf)
         known[hash] = id
         shapes[id] = shape
+        shapeBytes += buf.count
         current = id
         onShape?(shape, true)
     }

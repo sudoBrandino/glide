@@ -6,29 +6,17 @@ public enum AnnexB {
     /// Calls `body` with the byte range of each NAL unit in `base[0..<count]`, in order, without
     /// copying. Empty NALs (back-to-back start codes) are skipped.
     public static func forEachNAL(in base: UnsafePointer<UInt8>, count: Int, _ body: (Range<Int>) -> Void) {
-        var i = 0
+        // Both start codes end in 01. Let memchr skip the long stretches of compressed
+        // picture between candidates. Two start-code endings are at least three bytes apart.
+        var search = 2
         var start = -1
-        while i + 3 <= count {
-            let b2 = base[i + 2]
-            // No start code can begin at i, i+1 or i+2 when base[i+2] > 1.
-            if b2 > 1 {
-                i += 3
-                continue
-            }
-            if base[i] == 0, base[i + 1] == 0 {
-                if b2 == 1 {
-                    if start >= 0, start < i { body(start ..< i) }
-                    i += 3
-                    start = i
-                    continue
-                } else if i + 3 < count, base[i + 3] == 1 {
-                    if start >= 0, start < i { body(start ..< i) }
-                    i += 4
-                    start = i
-                    continue
-                }
-            }
-            i += 1
+        while search < count, let found = memchr(base + search, 1, count - search) {
+            let end = UnsafeRawPointer(base).distance(to: found)
+            search = end + 3
+            guard base[end - 1] == 0, base[end - 2] == 0 else { continue }
+            let prefix = end >= 3 && base[end - 3] == 0 ? end - 3 : end - 2
+            if start >= 0, start < prefix { body(start ..< prefix) }
+            start = end + 1
         }
         if start >= 0, start < count { body(start ..< count) }
     }

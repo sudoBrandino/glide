@@ -70,6 +70,29 @@ import Testing
         #expect(SessionLog.duration(33_000 * Self.second) == "9 h 10 min" && SessionLog.duration(400_000) == "0 s")
     }
 
+    @Test func totalsIncludeEarlierMinutesAndStayWithTheirDisplay() {
+        let main = SessionLog(), side = SessionLog()
+        let state = SessionLog.State(bytes: 0, video: Self.video, rttMs: nil, sound: nil)
+        main.start(atUs: 0)
+        Self.play(main, from: Self.second, 3, fps: 60)
+        #expect(main.periodIfDue(atUs: 60 * Self.second, state) != nil)
+        side.start(atUs: 61 * Self.second)
+        Self.play(side, from: 62 * Self.second, 2, fps: 60)
+        _ = side.received(captureUs: 0, refresh: false, nowUs: 63 * Self.second)
+        #expect(side.total(atUs: 64 * Self.second, state).hasSuffix("frames received 3, shown 2"))
+        Self.play(main, from: 65 * Self.second, 1, fps: 60)
+        #expect(main.total(atUs: 66 * Self.second, state).hasSuffix("frames received 4, shown 4"))
+    }
+
+    @Test func aSingleFrameBeforeAStall() {
+        let l = SessionLog()
+        let state = SessionLog.State(bytes: 0, video: Self.video, rttMs: nil, sound: nil)
+        l.start(atUs: 0)
+        #expect(l.total(atUs: Self.second, state).hasSuffix("frames received 0, shown 0"))
+        _ = l.received(captureUs: 0, refresh: false, nowUs: 2 * Self.second)
+        #expect(l.total(atUs: 120 * Self.second, state).hasSuffix("frames received 1, shown 0"))
+    }
+
     @Test func aRefreshHasNoDelay() {
         let l = SessionLog()
         l.start(atUs: 0)

@@ -129,6 +129,7 @@ func usage() -> Never {
            glide-host --permission-status   (print whether both are granted, without prompting; run it
                                              with `open -W -a Glide --stdout F --args …` so
                                              the answer is about Glide, not the terminal)
+           glide-host --input-monitoring-status (check optional viewer input access without prompting)
            glide-host --set-connect HOST[:PORT] (save the PC's address: the host dials it as well as listening;
                                                 "" forgets it)
            glide-host --set-listen on|off      (off: nothing listens while an address to connect to is set; host.json "listen")
@@ -235,6 +236,11 @@ if let i = args.firstIndex(of: "--encode-bench") {  // offline; never captures o
     runEncodeBench(seconds: secs)
 }
 
+// Separate from the two host permissions: install.sh treats any missing grant as a host problem.
+if args.contains("--input-monitoring-status") {
+    print("input-monitoring=\(CGPreflightListenEventAccess() ? "granted" : "missing")")
+    exit(0)
+}
 if args.contains("--permission-status") {
     // Read-only, for install.sh: a fresh process sees a new Screen Recording grant, which the
     // --request-permissions process only sees after a relaunch.
@@ -267,7 +273,12 @@ if args.contains("--request-permissions") {
     app.setActivationPolicy(.accessory)
     let screen0 = CGPreflightScreenCaptureAccess(), ax0 = ControlAccess.settled() == .all
     print("Screen Recording: \(screen0 ? "granted" : "missing"), \(MacPermission.control.name): \(ax0 ? "granted" : "missing")")
-    if !screen0 { CGRequestScreenCaptureAccess() }
+    if !screen0, !CGRequestScreenCaptureAccess() {
+        // After a denial macOS may skip the question. Always give the installer a way back.
+        let page = MacPermission.screen(on: ProcessInfo.processInfo.operatingSystemVersion, installer: Instance.scriptIsAsking())
+        PermissionDragHelper.openPrivacy(page)
+        PermissionDragHelper.shared.show(page) { .missing }  // closed by the fresh check below
+    }
     Thread.detachNewThread {
         var screen = screen0, asked = ax0
         var again = PageAgain(question: !screen0)
@@ -275,7 +286,11 @@ if args.contains("--request-permissions") {
         let deadline = Date().addingTimeInterval(600)
         while Date() < deadline {
             // Only a fresh process sees a new Screen Recording grant.
-            if !screen { screen = Instance.run(Bundle.main.executablePath ?? CommandLine.arguments[0], ["--permission-status"]).output.contains("screen-recording=granted") }
+            if !screen {
+                let r = Instance.run(Bundle.main.executablePath ?? CommandLine.arguments[0], ["--permission-status"])
+                screen = PermissionProbe.answer(r, key: "screen-recording") == true
+                if screen { DispatchQueue.main.async { PermissionDragHelper.shared.close() } }
+            }
             if screen, ControlAccess.all { break }
             if screen, !asked {
                 asked = true; askedAt = Date()
@@ -283,9 +298,9 @@ if args.contains("--request-permissions") {
                     app.setActivationPolicy(.regular)  // for ⌘Tab and VoiceOver: the steps have a button
                     ControlAccess.request()
                 }
-            } else if asked, again.due(at: Date().timeIntervalSince(askedAt), windows: DispatchQueue.main.sync { PermissionDragHelper.settingsWindows().count }),
+            } else if screen, asked, again.due(at: Date().timeIntervalSince(askedAt), windows: DispatchQueue.main.sync { PermissionDragHelper.settingsWindows().count }),
                       ControlAccess.now == .missing {
-                DispatchQueue.main.async { SetupModel.openPrivacy(MacPermission.control.pane) }
+                DispatchQueue.main.async { PermissionDragHelper.openPrivacy(MacPermission.control, retry: true) }
             }
             Thread.sleep(forTimeInterval: 1)
         }
@@ -327,7 +342,7 @@ if let out = takeValue("--settings-preview") {  // offscreen render; never liste
 if args.contains("--drag-helper-preview") {  // opens System Settings' Screen Recording list; never listens or captures
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
-    SetupModel.openPrivacy("Privacy_ScreenCapture")
+    PermissionDragHelper.openPrivacy(MacPermission.screen)
     PermissionDragHelper.shared.show(MacPermission.screen) { .missing }
     DispatchQueue.main.asyncAfter(deadline: .now() + 90) { exit(0) }
     app.run()

@@ -311,6 +311,8 @@ public final class RecordCipher {
     /// `body` is the record body after the length prefix (ciphertext + tag).
     public func open(_ body: Data) throws -> Data {
         guard body.count >= 17 else { throw WireError.truncated }
+        guard body.count <= Self.maxRecord else { throw WireError.recordTooLarge(body.count) }
+        guard counter < UInt64.max else { throw WireError.closed }
         let split = body.endIndex - 16
         let ct = body[body.startIndex ..< split]
         let tag = body[split ..< body.endIndex]

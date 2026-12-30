@@ -168,6 +168,9 @@ public final class JitterBuffer {
     /// no jump.
     private var settling = false
     private var fadeLeft = 0
+    /// A finished sound too short to bridge. Play through its last sample, even
+    /// if the device takes several callbacks to do so.
+    private var shortFade = 0
     private var nextSeq: UInt32?
     /// A new AudioConfig in the same format: its first frames may repeat what is here already.
     private var joining = false
@@ -222,6 +225,7 @@ public final class JitterBuffer {
         }
         (head, count, pos, front, end, endUs, markerHead, markerCount) = (0, 0, 0, 0, 0, nil, 0, 0)
         (isPlaying, correcting, settling, fadeLeft, oldLeft, bridge, gain) = (false, 0, false, 0, 0, 0, 1)
+        shortFade = 0
         (nextSeq, joining) = (nil, false)
         if case .unexplained = dry { stats.underruns -= 1 }  // it ran dry because the old stream ended
         dry = .no
@@ -345,6 +349,7 @@ public final class JitterBuffer {
         }
         count += n
         end += n
+        shortFade = 0
         stats.framesIn += n
         lastPushUs = nowUs
         if levelMs > Self.holdMs { leaveOut(level - frames(targetMs)) }  // the device isn't pulling
@@ -458,7 +463,7 @@ public final class JitterBuffer {
             out.update(repeating: 0, count: n * 2)
             return
         }
-        steer(target, n, nowUs)
+        if shortFade == 0 { steer(target, n, nowUs) }
         var done = 0
         while done < n {
             done += play(out + done * 2, n - done)
@@ -487,9 +492,15 @@ public final class JitterBuffer {
         }
         delayMs = delay
         pos = pos.rounded(.down)
-        if delay > target + 20 { leaveOut(min(frames(delay - target), level - frames(need))) }
-        isPlaying = true
         fadeLeft = Int(frames(Self.fadeMs))
+        if all, level < frames(Self.lagMs.most + Self.spliceMs) {
+            // Reserving the usual splice would cut off the end, or the entire sound.
+            shortFade = max(1, min(fadeLeft, Int(level) / 2))
+            fadeLeft = shortFade
+        } else if delay > target + 20 {
+            leaveOut(min(frames(delay - target), level - frames(need)))
+        }
+        isPlaying = true
         (oldLeft, correcting, settling, bridge, gain) = (0, 0, false, 0, 1)
         // (A leftover played after running dry doesn't tell why it ran dry.)
         if quietMs == nil { dry = .no }
@@ -527,8 +538,9 @@ public final class JitterBuffer {
     /// Plays into `out` until it has `wanted` frames or only the bit is left that a gap is bridged with.
     /// Returns how many frames that were.
     private func play(_ out: UnsafeMutablePointer<Float>, _ wanted: Int) -> Int {
-        let last = count - 1, stop = count - Int(frames(Self.spliceMs))
-        let fade = max(frames(Self.fadeMs), 1), full = frames(Self.bridgeFullMs), whole = frames(Self.bridgeMs)
+        let last = count - 1, stop = shortFade > 0 ? count : count - Int(frames(Self.spliceMs))
+        let fade = shortFade > 0 ? Double(shortFade) : max(frames(Self.fadeMs), 1)
+        let full = frames(Self.bridgeFullMs), whole = frames(Self.bridgeMs)
         var n = 0, counted = 0
         while n < wanted {
             let i = Int(pos)
@@ -558,6 +570,7 @@ public final class JitterBuffer {
                 volume = 1 - Float(fadeLeft - 1) / Float(fade)
                 fadeLeft -= 1
             }
+            if count - i < shortFade { volume = Float(count - i) / Float(shortFade) }
             if bridge > 0 {
                 gain = 1 - Float(min(max((Double(bridge) - full) / (whole - full), 0), 1))
                 bridge += 1

@@ -104,16 +104,18 @@ public enum FindAgain {
         if isLocalName(target.host) {
             let savedHost = target.host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
             var after: [ViewerTarget] = []
-            func add(_ cand: ViewerTarget) {
+            @discardableResult func add(_ cand: ViewerTarget) -> Bool {
                 let h = cand.host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-                guard h != savedHost, !before.contains(cand), !after.contains(cand) else { return }
+                guard h != savedHost || cand.port != target.port, !before.contains(cand), !after.contains(cand) else { return false }
                 after.append(cand)
+                return true
             }
             for n in pin.networkNames ?? [] where !isLocalName(n) { add(ViewerTarget(host: n, port: target.port)) }
-            if let f = pin.foundAt.flatMap({ ViewerTarget.parse($0) }), applies(f.host) { add(f.dialed(target.port)) }
+            if let f = pin.foundAt.flatMap({ ViewerTarget.parse($0) }), applies(f.host) { add(ViewerTarget(host: f.host, port: target.port)) }
+            // A card often repeats the last peer IP. Count only additional routes against the limit.
             var cards = 0
             for c in wakeCards where c.isUsable && applies(c.ip.description) {
-                add(ViewerTarget(host: c.ip.description, port: target.port))
+                guard add(ViewerTarget(host: c.ip.description, port: target.port)) else { continue }
                 cards += 1
                 if cards >= 4 { break }
             }

@@ -136,12 +136,16 @@ public struct ClipboardEchoGuard {
         return marker != ownMarker
     }
 
-    /// Called with the hash of local content about to be sent (`marker`: the clipboard's marker
-    /// when it was read). False if it equals the last content sent or applied (nothing is sent). The same
-    /// text is news once more when it has a new look: `look` is the hash of its formatting, if it has any.
-    public mutating func shouldSend(hash: UInt64, look new: UInt64? = nil, marker: Int) -> Bool {
+    /// Check before conversion, which may fail or be overtaken by another copy. The same text
+    /// is news once more when it has a new look: `look` is the hash of its formatting, if any.
+    public func wouldSend(hash: UInt64, look new: UInt64? = nil) -> Bool {
         let newLook = new.map { look != .applied && look != .sent($0) } ?? false
-        if hash == lastHash, !newLook { return false }
+        return hash != lastHash || newLook
+    }
+
+    /// Check and remember a copy ready to send, with the marker at which it was read.
+    public mutating func shouldSend(hash: UInt64, look new: UInt64? = nil, marker: Int) -> Bool {
+        guard wouldSend(hash: hash, look: new) else { return false }
         lastHash = hash
         look = new.map(Look.sent) ?? .plain
         hashMarker = marker

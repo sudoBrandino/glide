@@ -36,6 +36,45 @@ import Testing
         #expect(hidden.discovered.isEmpty)
     }
 
+    @MainActor @Test func addAndConnectRevealsOnlyTheSavedID() throws {
+        let desk = SavedConnection(name: "Desk", address: "desk.local", favorite: true)
+        let box = SavedConnection(name: "Box", address: "box.local")
+        var config = ViewerConfig(connections: [desk, box])
+        let list = ConnectionListController(load: { config })
+        defer { list.window.setFrameAutosaveName("") }
+        var connected: [String] = []
+        list.onConnect = { connected.append($0.id) }
+        func searchField(in view: NSView) -> NSSearchField? {
+            if let field = view as? NSSearchField { return field }
+            for child in view.subviews {
+                if let field = searchField(in: child) { return field }
+            }
+            return nil
+        }
+        let content = try #require(list.window.contentView)
+        let search = try #require(searchField(in: content))
+        let toggle = try #require(search.nextKeyView as? NSButton)
+        toggle.performClick(nil)
+        search.stringValue = "unrelated"
+        list.reload(select: desk.id, revealAdded: true)
+        #expect(search.stringValue.isEmpty && toggle.state == .on)
+        list.connectAdded(desk.id)
+        #expect(connected == [desk.id])
+
+        list.reload(select: box.id) // Add Only leaves the filter alone.
+        #expect(toggle.state == .on && connected == [desk.id])
+        list.reload(select: box.id, revealAdded: true)
+        #expect(toggle.state == .off)
+        list.connectAdded(box.id)
+        #expect(connected == [desk.id, box.id])
+
+        // The row disappears before the editor closes. Never dial the fallback.
+        config.connections = [desk]
+        list.reload(select: box.id, revealAdded: true)
+        list.connectAdded(box.id)
+        #expect(connected == [desk.id, box.id])
+    }
+
     /// Exercise the controls without showing a window or opening a connection.
     @MainActor @Test func togglingPreservesSearchAndNeverConnects() throws {
         let config = ViewerConfig(connections: [

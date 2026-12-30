@@ -25,12 +25,10 @@ enum TileDiff {
             guard CVPixelBufferGetWidth(prev) == W, CVPixelBufferGetHeight(prev) == H,
                   CVPixelBufferGetPixelFormatType(prev) == CVPixelBufferGetPixelFormatType(cur),
                   CVPixelBufferGetPlaneCount(cur) == 2 else { return nil }
-            CVPixelBufferLockBaseAddress(prev, .readOnly)
-            CVPixelBufferLockBaseAddress(cur, .readOnly)
-            defer {
-                CVPixelBufferUnlockBaseAddress(cur, .readOnly)
-                CVPixelBufferUnlockBaseAddress(prev, .readOnly)
-            }
+            guard CVPixelBufferLockBaseAddress(prev, .readOnly) == kCVReturnSuccess else { return nil }
+            defer { CVPixelBufferUnlockBaseAddress(prev, .readOnly) }
+            guard CVPixelBufferLockBaseAddress(cur, .readOnly) == kCVReturnSuccess else { return nil }
+            defer { CVPixelBufferUnlockBaseAddress(cur, .readOnly) }
             guard let pY = CVPixelBufferGetBaseAddressOfPlane(prev, 0), let cY = CVPixelBufferGetBaseAddressOfPlane(cur, 0),
                   let pC = CVPixelBufferGetBaseAddressOfPlane(prev, 1), let cC = CVPixelBufferGetBaseAddressOfPlane(cur, 1) else { return nil }
             let pYs = CVPixelBufferGetBytesPerRowOfPlane(prev, 0), cYs = CVPixelBufferGetBytesPerRowOfPlane(cur, 0)

@@ -120,6 +120,22 @@ func viewerShortcutTests() {
     _ = g.keyDown(kQ, flags: chord)
     g.reset()
     check(g.heldBack.isEmpty && usages(g.keyUp(kQ), remap: true) == ["-14"], "shortcuts: reset clears held-back and swallowed keys")
+    // The autorepeat of a key pressed in another window can't type here or start a shortcut.
+    _ = g.keyDown(kA, flags: 0)
+    g.reset()
+    _ = g.modifier(lShift, down: true)
+    check(g.keyDown(kA, flags: shift, isRepeat: true).isEmpty && g.keyDown(kQ, flags: chord, isRepeat: true).isEmpty
+          && g.heldBack == [lShift], "shortcuts: repeats across a reset leave the new capture alone")
+    let repeated = g.keyDown(kA, flags: shift) + g.keyDown(kA, flags: shift, isRepeat: true)
+    check(usages(repeated, remap: false) == ["+E1", "+04", "+04"], "shortcuts: a fresh press repeats normally")
+    g.reset()
+    _ = g.modifier(lCtrl, down: true)
+    g.screenChanged()
+    check(g.flush().isEmpty && g.modifier(lCtrl, down: false).isEmpty, "shortcuts: no Control tap on a new screen")
+    _ = g.pointerButton(0, down: true)
+    g.screenChanged()
+    check(g.modifier(lCtrl, down: true).isEmpty, "shortcuts: an interrupted drag doesn't flush modifiers")
+    check(usages(g.modifier(lCtrl, down: false), remap: false) == ["+E0", "-E0"], "shortcuts: the next Control tap works")
     // Duplicate modifier-down events don't double up.
     let dup = run(true) { f in [f.modifier(lShift, down: true), f.modifier(lShift, down: true), f.keyDown(kA, flags: shift)] }
     check(dup == ["+E1", "+04"], "shortcuts: a repeated modifier down is sent once \(dup)")

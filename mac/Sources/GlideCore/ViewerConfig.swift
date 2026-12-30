@@ -225,6 +225,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
     /// Limits on what a session asks the other computer to stream (by default, none).
     public var streamResolution: StreamResolution
     public var maxFrameRate: FrameRateLimit
+    public var bitratePreset: BitratePreset
     /// Keep the connection bar of a full-screen session on screen.
     public var pinConnectionBar: Bool
     /// Sessions start without the other computer's sound: it was muted in the last one.
@@ -249,7 +250,8 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
 
     public init(connections: [SavedConnection] = [], pinnedHosts: [String: PinnedHostEntry] = [:], remapModifiers: Bool = true,
                 startFullScreen: Bool = false, preferTailscale: Bool = true, streamResolution: StreamResolution = .display,
-                maxFrameRate: FrameRateLimit = .display, pinConnectionBar: Bool = false, muteSound: Bool = false,
+                maxFrameRate: FrameRateLimit = .display, bitratePreset: BitratePreset = .automatic,
+                pinConnectionBar: Bool = false, muteSound: Bool = false,
                 clipboard: Bool = true, clipboardSecrets: Bool = false, files: Bool = true, udpVideo: Bool = true,
                 controllers: Bool = true,
                 lastDisplays: [String: DisplayIdentity] = [:], allDisplays: [String: Bool] = [:],
@@ -257,11 +259,12 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         self.connections = connections; self.pinnedHosts = pinnedHosts; self.remapModifiers = remapModifiers
         self.startFullScreen = startFullScreen; self.preferTailscale = preferTailscale
         self.streamResolution = streamResolution; self.maxFrameRate = maxFrameRate; self.pinConnectionBar = pinConnectionBar
+        self.bitratePreset = bitratePreset
         self.muteSound = muteSound; self.clipboard = clipboard; self.clipboardSecrets = clipboardSecrets; self.files = files; self.udpVideo = udpVideo; self.controllers = controllers; self.lastDisplays = lastDisplays; self.allDisplays = allDisplays; self.wake = wake
     }
 
     enum CodingKeys: String, CodingKey, CaseIterable {
-        case connections, pinnedHosts, remapModifiers, startFullScreen, preferTailscale, streamResolution, maxFrameRate, pinConnectionBar, muteSound, clipboard, clipboardSecrets, files, udpVideo, controllers, lastDisplays, allDisplays, wake
+        case connections, pinnedHosts, remapModifiers, startFullScreen, preferTailscale, streamResolution, maxFrameRate, videoBitrateMbps, pinConnectionBar, muteSound, clipboard, clipboardSecrets, files, udpVideo, controllers, lastDisplays, allDisplays, wake
     }
 
     /// Missing keys get defaults; a value of the wrong type throws, so `ConfigFile` refuses to
@@ -276,6 +279,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         // A limit this version doesn't know (written by a newer one) reads as none.
         streamResolution = try c.decodeIfPresent(String.self, forKey: .streamResolution).flatMap(StreamResolution.init) ?? .display
         maxFrameRate = try c.decodeIfPresent(Int.self, forKey: .maxFrameRate).flatMap(FrameRateLimit.init) ?? .display
+        bitratePreset = try c.decodeIfPresent(Int.self, forKey: .videoBitrateMbps).flatMap(BitratePreset.init) ?? .automatic
         pinConnectionBar = try c.decodeIfPresent(Bool.self, forKey: .pinConnectionBar) ?? false
         muteSound = try c.decodeIfPresent(Bool.self, forKey: .muteSound) ?? false
         clipboard = try c.decodeIfPresent(Bool.self, forKey: .clipboard) ?? true
@@ -301,6 +305,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         try c.encode(preferTailscale, forKey: .preferTailscale)
         try c.encode(streamResolution, forKey: .streamResolution)
         try c.encode(maxFrameRate, forKey: .maxFrameRate)
+        try c.encode(bitratePreset, forKey: .videoBitrateMbps)
         try c.encode(pinConnectionBar, forKey: .pinConnectionBar)
         try c.encode(muteSound, forKey: .muteSound)
         try c.encode(clipboard, forKey: .clipboard)

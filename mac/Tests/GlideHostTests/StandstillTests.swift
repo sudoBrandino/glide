@@ -26,6 +26,8 @@ private final class StreamHost: @unchecked Sendable {
     private var n = (connections: 0, keyframes: 0, pings: 0)
     private var keys: [Double] = []
     var connections: Int { lock.withLock { n.connections } }
+    var pings: Int { lock.withLock { n.pings } }
+    let pingArrived = DispatchSemaphore(value: 0)
     var keyframesAsked: Int { lock.withLock { n.keyframes } }
     /// When each key arrived.
     var keysAt: [Double] { lock.withLock { keys } }
@@ -91,7 +93,10 @@ private final class StreamHost: @unchecked Sendable {
             case .requestKeyframe:
                 lock.withLock { n.keyframes += 1 }
                 (at, again) = (0, true)
-            case let .ping(t): ch.send(HostMessage.pong(clientTimeUs: t, hostTimeUs: hostTimeMicros()).encoded)
+            case let .ping(t):
+                lock.withLock { n.pings += 1 }
+                pingArrived.signal()
+                ch.send(HostMessage.pong(clientTimeUs: t, hostTimeUs: hostTimeMicros()).encoded)
             case .key(_, down: true): lock.withLock { keys.append(ProcessInfo.processInfo.systemUptime) }
             default: break
             }
@@ -133,11 +138,11 @@ private final class StreamReader: @unchecked Sendable {
         decoder.onFrame = { [shown] _, _, _ in shown.add() }
         decoder.onError = { _ in ch.send(ClientMessage.requestKeyframe.encoded) }
         ch.onClose = { [weak self] _ in self?.lock.withLock { self?.over = true } }
-        ch.onMessage = { [gate, decoder] d in
+        ch.onMessage = { [gate, decoder, weak ch] d in
             switch try? HostMessage.decode(d) {
             case let .serverHello(_, _, config):
                 decoder.reset(config)
-                _ = gate.acceptServerHello()
+                if gate.acceptServerHello(), let ch { gate.startPinging(ch, udp: nil) }
             case let .videoFrame(_, _, keyframe, _, sharp, rects, data):
                 guard gate.acceptsFrames else { return }
                 decoder.decode(data, sharp: sharp, keyframe: keyframe, rects: keyframe ? nil : rects, FrameArrival(capturedUs: nil, receivedUs: 0))
@@ -158,9 +163,7 @@ private final class StreamReader: @unchecked Sendable {
         t.schedule(deadline: .now(), repeating: SilenceClock.every)
         t.setEventHandler { [unowned self] in
             guard gate.isStreaming else { return }
-            gate.tick(received: nil)
             lock.withLock { quiet = max(quiet, gate.silence) }
-            ch.send(ClientMessage.ping(clientTimeUs: hostTimeMicros()).encoded)
         }
         timer = t
         conn.start(queue: net)
@@ -221,6 +224,7 @@ private final class StreamReader: @unchecked Sendable {
         defer { v.close(); host.stop() }
         try await standstill(host, v.decoder, v.shown) { v.press() }
         #expect(!v.isOver)
+        #expect(host.pings >= 10)
         #expect(v.longestSilence < ConnectionSilence.unsteady, "\(v.longestSilence) s without an answer")
     }
 
@@ -242,6 +246,10 @@ private final class StreamReader: @unchecked Sendable {
         s.start()
         defer { s.close(); host.stop() }
         #expect(try await wait(20) { s.phase == .streaming })
+        // The host must still hear from us while the main run loop is occupied.
+        while host.pingArrived.wait(timeout: .now()) == .success {}
+        #expect(host.pingArrived.wait(timeout: .now() + 2) == .success)
+        #expect(host.pingArrived.wait(timeout: .now() + 2) == .success)
         let decoder = try #require(s.decoder), shown = Counter()
         let show = decoder.onFrame
         decoder.onFrame = { shown.add(); show?($0, $1, $2) }

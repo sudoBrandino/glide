@@ -805,7 +805,10 @@ public enum ClientMessage {
         case 0x53: return .clipboardTakes(formats: try r.u32())
         case 0x49: return .updateHost
         case 0x62: return .audioEnable(try r.u8() != 0)
-        case 0x0A: return .pairConfirm(try r.u8() != 0)
+        case 0x0A:
+            let vote = try r.u8()
+            guard vote <= 1, r.remaining == 0 else { throw WireError.malformed("invalid PairConfirm") }
+            return .pairConfirm(vote == 1)
         case 0x70...0x7F: return .file(try FileMessage.read(type: t, &r))
         case 0x90...0x95: return .securityKey(try SecurityKeyMessage.decode(d))
         case 0xA0...0xA4: return .usb(try USBMessage.decode(d))
@@ -1160,8 +1163,12 @@ public enum HostMessage {
         var r = ByteReader(d)
         let t = try r.u8()
         switch t {
-        case 0x08: return .authResult(AuthCode(rawValue: try r.u8()) ?? .unknownViewer)
-        case 0x09: return .pairReveal(nonce: try r.bytes(32))
+        case 0x08:
+            guard let code = AuthCode(rawValue: try r.u8()), r.remaining == 0 else { throw WireError.malformed("invalid AuthResult") }
+            return .authResult(code)
+        case 0x09:
+            guard r.remaining == 32 else { throw WireError.malformed("invalid PairReveal") }
+            return .pairReveal(nonce: try r.bytes(32))
         case 0x02:
             let v = try r.u16(), name = try r.str()
             return .serverHello(version: v, hostName: name, config: try VideoConfig.read(&r))

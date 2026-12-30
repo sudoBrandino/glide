@@ -62,6 +62,10 @@ final class ClipboardSync: @unchecked Sendable {
     /// something is handed to the connection. Recursive: a send that fails may end this sync.
     private var change: UInt32
     private let switchLock = NSRecursiveLock()
+    /// Last marker observed by the main-thread poller, also protected by switchLock.
+    /// The host receives on the channel queue. A local change that hasn't been polled
+    /// yet wins a race with a remote copy, even if the main queue was busy at receipt.
+    private var polledMarker: Int?
 
     // Main-thread state.
     /// The change that the state below follows.
@@ -132,7 +136,9 @@ final class ClipboardSync: @unchecked Sendable {
                 log("sync: \(peerName) -> this Mac only (this session doesn't allow sending this Mac's clipboard)")
                 return
             }
-            echo.baseline(marker: pasteboard.changeCount)
+            let marker = pasteboard.changeCount
+            switchLock.withLock { polledMarker = marker }
+            echo.baseline(marker: marker)
             let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.poll() }
             t.tolerance = 0.05
             RunLoop.main.add(t, forMode: .common)
@@ -195,7 +201,9 @@ final class ClipboardSync: @unchecked Sendable {
         guard now != follows, !stopped else { return }
         let wasOn = Self.isOn(follows) || now &- follows > 1  // also when it is on again already
         follows = now
-        echo.baseline(marker: pasteboard.changeCount)
+        let marker = pasteboard.changeCount
+        if allowSend { switchLock.withLock { polledMarker = marker } }
+        echo.baseline(marker: marker)
         echo.forget()
         emptyMarker = nil
         copiedFiles = CopiedFilesGate()
@@ -273,6 +281,7 @@ final class ClipboardSync: @unchecked Sendable {
         follow()
         let pb = pasteboard
         let marker = pb.changeCount
+        switchLock.withLock { polledMarker = marker }
         guard Self.isOn(follows) else { return echo.baseline(marker: marker) }  // not even read
         let locked = isLocked()
         if locked == nil, !saidNoAnswer {
@@ -323,14 +332,21 @@ final class ClipboardSync: @unchecked Sendable {
             log("the other computer doesn't take this kind of content, not sent")
             return unsent()
         }
-        guard let hash = content.hash, echo.shouldSend(hash: hash, look: content.look, marker: marker) else { return }
-        let seq = nextSeq(), at = follows
+        guard let hash = content.hash else { return }
+        let look = content.look, at = follows
+        guard echo.wouldSend(hash: hash, look: look) else { return }
         let deliver: (Result<ClipboardData, ClipboardRefusal>) -> Void = { [weak self] result in
-            guard let self, !self.stopped, pb.changeCount == marker else { return }
+            guard let self, !self.stopped, self.follows == at, pb.changeCount == marker else { return }
             switch result {
-            case let .success(c):
+            case var .success(c):
+                guard c.privacy != .concealed || self.syncConcealed else { return self.unsent() }
                 guard self.isLocked() == false else { return self.lockedMeanwhile() }
-                guard self.sending(at: at, { self.sendMessage(c) }) else { return }
+                // Until this point a second copy of the same image or text must still count as new.
+                guard self.echo.shouldSend(hash: hash, look: look, marker: marker) else { return }
+                guard self.sending(at: at, {
+                    c.seq = self.nextSeq()
+                    self.sendMessage(c)
+                }) else { return }
                 self.sentSecret = c.privacy == .concealed ? marker : nil
                 self.log("-> \(self.peerName): \(c.summary)")
                 self.transferred(c, sent: true)
@@ -341,10 +357,10 @@ final class ClipboardSync: @unchecked Sendable {
         }
         if content.needsConversion {
             work.async { [maxBytes, formats] in
-                let result = content.message(seq: seq, maxBytes: maxBytes, formats: formats)
+                let result = content.message(seq: 0, maxBytes: maxBytes, formats: formats)
                 DispatchQueue.main.async { deliver(result) }
             }
-        } else { deliver(content.message(seq: seq, maxBytes: maxBytes)) }
+        } else { deliver(content.message(seq: 0, maxBytes: maxBytes)) }
     }
 
     /// What was copied isn't sent, because this Mac is locked. The other computer still loses a secret or
@@ -360,7 +376,6 @@ final class ClipboardSync: @unchecked Sendable {
     /// The same for what was read already. The next poll looks at it again: if macOS just didn't answer, it
     /// goes then.
     private func lockedMeanwhile() {
-        echo.forget()
         echo.recheck()
     }
 
@@ -372,16 +387,14 @@ final class ClipboardSync: @unchecked Sendable {
 
     // MARK: Files copied on the peer (§6.7, §6.8)
 
-    /// This Mac's pasteboard when files were copied on the peer. What is on it later was copied here and stays, unless
-    /// `ClipboardSync` put it there. One for each such copy; it outlives a connection. Main thread.
+    /// This Mac's pasteboard when a copy arrived from the peer. Later local copies stay.
+    /// For files this can outlive a connection. Main thread.
     final class Since: @unchecked Sendable {
         fileprivate var at: Int
-        /// The files couldn't be pasted for a while (`withdraw`), and somebody may have copied something here meanwhile.
-        fileprivate var withdrawn = false
         fileprivate init(_ at: Int) { self.at = at }
     }
 
-    /// Main thread: files were copied on the peer just now.
+    /// Main thread: a copy arrived from the peer just now.
     func since() -> Since { Since(pasteboard.changeCount) }
 
     /// Main thread: nothing was copied on this Mac since then.
@@ -391,15 +404,15 @@ final class ClipboardSync: @unchecked Sendable {
     }
 
     /// Puts them on this Mac's pasteboard, after everything received until now. `files` is asked then: nil = there are
-    /// none, and the last ones go. `again`: only in the place of the last ones, if they are still there. `since`: after
-    /// `withdraw`, something that the person copied here since then stays. Any thread.
+    /// none, and the last ones go. `again`: only in the place of the last ones, if they are still there.
+    /// A local copy made while the folder was being prepared stays, even on the first try. Any thread.
     func promise(again: Bool = false, since: Since? = nil, _ files: @escaping () -> PastePromise?) {
         work.async { DispatchQueue.main.async { [self] in
             guard !stopped, allowReceive else { return }
             follow()
             guard Self.isOn(follows), let files = files() else { return takeBack() }
             if again, promised?.at != pasteboard.changeCount { return }
-            if let since, since.withdrawn, !isOlder(than: since) { return takeBack() }
+            if let since, !isOlder(than: since) { return takeBack() }
             let marker = files.write(to: pasteboard)
             echo.baseline(marker: marker)
             echo.forget()
@@ -407,7 +420,6 @@ final class ClipboardSync: @unchecked Sendable {
             sentSecret = nil
             promised = (marker, files)
             since?.at = marker
-            since?.withdrawn = false
             step(copiedFiles.replaced())
             if !again { log("<- \(peerName): files were copied there, and can be pasted here") }
         } }
@@ -421,7 +433,6 @@ final class ClipboardSync: @unchecked Sendable {
             guard !stopped, allowReceive, current() else { return }
             follow()
             guard Self.isOn(follows) else { return takeBack() }
-            since.withdrawn = true
             guard isOlder(than: since) else { return takeBack() }
             promised = nil
             if pasteboard.changeCount != cleared {
@@ -458,18 +469,32 @@ final class ClipboardSync: @unchecked Sendable {
     func apply(_ c: ClipboardData) {
         guard allowReceive else { return log("<- \(peerName): dropped (this session doesn't allow the \(peerName)'s clipboard)") }
         guard c.privacy == .ordinary || privacyNegotiated else { return }
-        let at = switchLock.withLock { change }
+        let (at, marker) = switchLock.withLock { (change, polledMarker) }
         guard Self.isOn(at) else { return }
+        if Thread.isMainThread { prepare(c, at: at, received: since()) }
+        else {
+            DispatchQueue.main.async {
+                // Receive-only sessions don't poll the local pasteboard.
+                self.prepare(c, at: at, received: marker.map(Since.init) ?? self.since())
+            }
+        }
+    }
+
+    /// Remember the local copy before queuing any work. An earlier write by this session
+    /// may finish in the meantime, so a burst of incoming copies still applies in order.
+    private func prepare(_ c: ClipboardData, at: UInt32, received: Since) {
+        guard !stopped, switchLock.withLock({ change }) == at else { return }
         work.async { [self] in
             switch ClipboardPasteboard.prepare(c) {
             case let .failure(r): log("\(r.reason) (seq \(c.seq))")
             case let .success((data, tiff)):
+                let hash = ClipboardEchoGuard.hash(data)
                 DispatchQueue.main.async { [self] in
                     guard !stopped, switchLock.withLock({ change }) == at else { return }
                     follow()
                     let pb = pasteboard
+                    guard isOlder(than: received) else { return }
                     if data.privacy == .clear && !echo.owns(marker: pb.changeCount) { return }
-                    let hash = ClipboardEchoGuard.hash(data)
                     guard echo.shouldApply(hash: hash, formatted: data.isFormatted, marker: pb.changeCount) else {
                         return log("<- \(peerName): \(data.summary) already on the pasteboard, kept as is")
                     }

@@ -177,6 +177,12 @@ func wireUnitTests() throws {
     check(combining.encoded.count == 1 + 32 + 2 + 255, "viewer name truncated per scalar (255 bytes)")
     check(GlideHandshake.sasText(7) == "000 007" && GlideHandshake.sasText(123_456) == "123 456", "SAS formatting")
     check(HostMessage.authResult(.unknownViewer).encoded.hex == "0801" && ClientMessage.pairConfirm(true).encoded.hex == "0a01", "AuthResult / PairConfirm bytes")
+    for hex in ["0a", "0a02", "0aff", "0a0100"] {
+        check((try? ClientMessage.decode(Data(hex: hex)!)) == nil, "invalid PairConfirm rejected: \(hex)")
+    }
+    for hex in ["08", "0806", "08ff", "080000", "09" + String(repeating: "00", count: 31), "09" + String(repeating: "00", count: 33)] {
+        check((try? HostMessage.decode(Data(hex: hex)!)) == nil, "invalid pairing reply rejected: \(hex)")
+    }
 }
 
 func pairingLogicTests() {
@@ -383,18 +389,24 @@ func channelTests() throws {
 
     // 1. v2 viewer (SecureChannel client side) ↔ host: pairing request, then records both ways.
     let viewerKey = Curve25519.KeyAgreement.PrivateKey()
-    let vconn = NWConnection(host: "127.0.0.1", port: port, using: SecureChannel.tcpParameters())
-    let vch = SecureChannel(connection: vconn, queue: DispatchQueue(label: "selftest.viewer"))
     var viewerResult: Result<SecureChannel.ViewerConnected, Error>?
     let viewerDone = DispatchSemaphore(value: 0)
-    vconn.stateUpdateHandler = { st in
-        if case .ready = st {
-            vch.performHandshake(identity: viewerKey, name: "loopback-viewer", pinned: nil) { r in viewerResult = r; viewerDone.signal() }
+    func pairingViewer() -> SecureChannel {
+        hostResult = nil
+        viewerResult = nil
+        let conn = NWConnection(host: "127.0.0.1", port: port, using: SecureChannel.tcpParameters())
+        let ch = SecureChannel(connection: conn, queue: DispatchQueue(label: "selftest.viewer"))
+        conn.stateUpdateHandler = { st in
+            if case .ready = st {
+                ch.performHandshake(identity: viewerKey, name: "loopback-viewer", pinned: nil) { r in viewerResult = r; viewerDone.signal() }
+            }
         }
+        conn.start(queue: ch.queue)
+        _ = viewerDone.wait(timeout: .now() + 15)
+        _ = hostDone.wait(timeout: .now() + 15)
+        return ch
     }
-    vconn.start(queue: DispatchQueue(label: "selftest.viewer"))
-    _ = viewerDone.wait(timeout: .now() + 15)
-    _ = hostDone.wait(timeout: .now() + 15)
+    let vch = pairingViewer()
     if case .success(let acc)? = hostResult, case .success(let vc)? = viewerResult {
         check(acc.viewerKey == viewerKey.publicKey.rawRepresentation && acc.info.name == "loopback-viewer" && acc.info.pairRequest, "host learns the viewer's key + pair request")
         check(vc.hostKey == hostKey.publicKey.rawRepresentation && vc.hostInfo.pairingOpen && vc.pairing, "viewer learns the host key + pairing-open flag")
@@ -405,9 +417,14 @@ func channelTests() throws {
         hostChannel?.onMessage = { hostGot = $0; got.signal() }
         vch.onMessage = { viewerGot = $0; got.signal() }
         hostChannel?.startReceiving(); vch.startReceiving()
+        let reveal = HostMessage.pairReveal(nonce: acc.hostNonce).encoded
+        hostChannel?.send(reveal)
+        _ = got.wait(timeout: .now() + 15)
+        check(viewerGot == reveal, "viewer accepts the exact PairReveal record")
         vch.send(ClientMessage.pairConfirm(true).encoded)
+        _ = got.wait(timeout: .now() + 15)
         hostChannel?.send(HostMessage.authResult(.ok).encoded)
-        _ = got.wait(timeout: .now() + 15); _ = got.wait(timeout: .now() + 15)
+        _ = got.wait(timeout: .now() + 15)
         check(hostGot == ClientMessage.pairConfirm(true).encoded && viewerGot == HostMessage.authResult(.ok).encoded, "records flow both ways after the handshake")
         // Concurrent senders (video, audio, cursor, pong share one channel): every record must
         // open in order on the other side, i.e. nonce order == wire order, and arrive intact.
@@ -460,6 +477,36 @@ func channelTests() throws {
         check(false, "loopback handshake: host \(String(describing: hostResult)), viewer \(String(describing: viewerResult))")
     }
     vch.close(); hostChannel?.close()
+
+    // Check the exact failure and which replies reached the viewer before the close.
+    func pairingFailure(_ test: String, afterReveal: Bool, reply: Data, tooLarge: Int? = nil) {
+        let viewer = pairingViewer()
+        defer { viewer.close(); hostChannel?.close() }
+        guard case .success(let acc)? = hostResult, case .success? = viewerResult else { check(false, test); return }
+        let closed = DispatchSemaphore(value: 0)
+        var failure: Error?, delivered: [Data] = []
+        viewer.onClose = { failure = $0; closed.signal() }
+        viewer.onMessage = { delivered.append($0) }
+        viewer.startReceiving()
+        let reveal = HostMessage.pairReveal(nonce: acc.hostNonce).encoded
+        if afterReveal { hostChannel?.send(reveal) }
+        hostChannel?.send(reply)
+        guard closed.wait(timeout: .now() + 5) == .success else { check(false, test); return }
+        let expected = afterReveal ? [reveal] : []
+        let declined = reply == HostMessage.authResult(.declined).encoded
+        switch failure {
+        case WireError.malformed?: check(!declined && tooLarge == nil && delivered == expected, test)
+        case WireError.recordTooLarge(let n)?: check(n == tooLarge && delivered == expected, test)
+        case nil: check(declined && delivered == expected + [reply], test)
+        default: check(false, test)
+        }
+    }
+    let success = HostMessage.authResult(.ok).encoded
+    pairingFailure("success before reveal", afterReveal: false, reply: success)
+    pairingFailure("success before confirmation", afterReveal: true, reply: success)
+    pairingFailure("oversized reveal", afterReveal: false, reply: Data([0x09]) + Data(count: 33), tooLarge: 50)
+    pairingFailure("oversized result", afterReveal: true, reply: success + Data([0]), tooLarge: 19)
+    pairingFailure("host declines while waiting", afterReveal: true, reply: HostMessage.authResult(.declined).encoded)
 
     // 2. A pinned viewer that sees a different host key aborts before msg3.
     hostResult = nil

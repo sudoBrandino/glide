@@ -75,6 +75,29 @@ import Testing
         #expect(texts().contains("Paired with DESK-PC") && texts().contains("Last used just now"))
     }
 
+    @Test func guidanceFollowsTheSelectedComputerWithoutConnecting() throws {
+        let mac = SavedConnection(name: "Office", platform: "mac", address: "office.local")
+        let pc = SavedConnection(name: "Desk", address: "desk.local", system: .windows)
+        let broken = SavedConnection(name: "Old", address: "")
+        var config = ViewerConfig(connections: [mac, pc, broken])
+        let list = ConnectionListController(load: { config })
+        defer { list.window.setFrameAutosaveName("") }
+        list.onConnect = { _ in Issue.record("Changing selection opened a connection") }
+        func shows(_ computer: SavedConnection, _ text: String) -> Bool {
+            list.reload(select: computer.id)
+            return views(NSTextField.self, in: list.window.contentView).contains {
+                $0.stringValue.contains(text) && $0.toolTip == $0.stringValue
+            }
+        }
+        #expect(shows(pc, "type the code there"))
+        #expect(shows(mac, "compare the codes"))
+        #expect(shows(broken, "More → Edit"))
+        let target = try #require(pc.target)
+        config.pin(target, key: Data(repeating: 7, count: 32), name: "Desk", at: Date())
+        #expect(shows(pc, "Paired."))
+        #expect(shows(mac, "compare the codes"))
+    }
+
     /// An update, its progress and an error come and go while the window is open.
     @Test func theWindowKeepsItsSizeWhileNewsComesAndGoes() throws {
         let news = UpdatesModel(card: UpdateCard(state: UpdateShown(title: "Glide")), banner: nil)
@@ -135,6 +158,40 @@ import Testing
         #expect(editor.nearby?.frame.width == address.frame.width)
     }
 
+    @Test func firstRunOpensHostSettingsWithoutConnecting() throws {
+        var config = ViewerConfig()
+        let list = ConnectionListController(load: { config })
+        defer { list.window.setFrameAutosaveName("") }
+        var settings = 0, connections = 0
+        list.onThisComputer = { settings += 1 }
+        list.onConnect = { _ in connections += 1 }
+        let buttons = views(NSButton.self, in: list.window.contentView)
+        let host = try #require(buttons.first { $0.title == "Set Up This Mac…" })
+        let add = try #require(buttons.first { $0.title == "Add Computer…" && $0.keyEquivalent == "\r" })
+        #expect(!host.isHiddenOrHasHiddenAncestor && !add.isHiddenOrHasHiddenAncestor)
+        host.performClick(nil)
+        #expect(settings == 1 && connections == 0)
+        config.connections = [SavedConnection(name: "Desk", address: "desk.local")]
+        list.reload()
+        #expect(host.isHiddenOrHasHiddenAncestor && add.keyEquivalent.isEmpty)
+    }
+
+    @Test func addingCanAlsoConnectButEditingOnlySaves() throws {
+        let draft = ConnectionDraft(address: "desk.local")
+        let editor = ConnectionEditor(title: "Add Computer", saveTitle: "Add", draft: draft, groups: [], looksNearby: true, offerConnect: true)
+        var choices: [Bool] = []
+        editor.onSave = { _, connect in choices.append(connect); return nil }
+        let buttons = views(NSButton.self, in: editor.panel.contentView)
+        let primary = try #require(buttons.first { $0.keyEquivalent == "\r" })
+        #expect(primary.title == "Add and Connect")
+        let only = try #require(buttons.first { $0.title == "Add Only" })
+        only.performClick(nil)
+        primary.performClick(nil)
+        #expect(choices == [false, true])
+        let edit = ConnectionEditor(title: "Edit", saveTitle: "Save", draft: draft, groups: [])
+        #expect(views(NSButton.self, in: edit.panel.contentView).first { $0.keyEquivalent == "\r" }?.title == "Save")
+    }
+
     /// It said "Can't listen on port 7420" for up to half a minute after Glide was listening again.
     @Test func theBottomLineFollowsTheHost() async throws {
         let list = ConnectionListController(load: { ViewerConfig() })
@@ -166,6 +223,17 @@ import Testing
         #expect(!NWError.dns(-65568).nameUnknown && !NWError.posix(.ETIMEDOUT).nameUnknown)
         let text = ViewerStatusText.nameUnknown("nobody.invalid")
         #expect(text.contains("“nobody.invalid” wasn't found") && !text.contains("irewall"))
+    }
+
+    @Test func localNetworkDenialTakesPriorityAcrossPorts() {
+        let failure = DialFailure()
+        failure.record(.posix(.ETIMEDOUT), reason: nil)
+        #expect(failure.hint(for: "studio") == nil)
+        failure.record(.dns(-65554), reason: nil)
+        #expect(failure.hint(for: "studio") == ViewerStatusText.nameUnknown("studio"))
+        failure.record(.posix(.EACCES), reason: .localNetworkDenied)
+        failure.record(.dns(-65554), reason: nil)
+        #expect(failure.hint(for: "studio")?.contains("System Settings → Privacy & Security → Local Network") == true)
     }
 
     @Test func theCardsButtonsAreInItsMiddle() throws {
