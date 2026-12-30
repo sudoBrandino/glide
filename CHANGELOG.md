@@ -17,6 +17,139 @@ Write for testers and users: say what changed for them, not how.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-30
+
+On iPad, choose **More → Match iPad → Resize this Mac display** to see the whole desktop without swiping.
+Install Glide 1.1 on the Mac too. If the display has no matching resolution, Glide keeps the edges visible
+with borders. The Mac switches back when you leave unless you changed the resolution yourself.
+
+To reach a paired computer over your VPN, connect once on home Wi-Fi so Glide can learn its addresses.
+Then open the same saved computer over the VPN. The VPN must have a route to that computer.
+
+Glide 1.1 uses the same protocol version as 1.0 (v2). Linux remains a preview.
+
+### Added
+
+- **Mac, iPhone and iPad:** Longer file transfers now show the speed and about how much time is left. If a transfer stalls or reconnects, the estimate disappears until enough new data arrives.
+- The desktop stats overlay shows how much each window has received. On Mac, each new stream counts its messages and UDP video datagrams. The main stream includes sound and files. Windows and Linux count encoded video only. Totals reset on reconnect and exclude network overhead, so your provider may count more.
+- **Linux host (GNOME):** files copied on the viewer can now be pasted into GNOME apps (such as Files/Nautilus) via Mutter's clipboard session, automatically clearing the promise on session end or permission changes and re-offering after GNOME unlocks.
+- iPhone and iPad: reach your paired computers from anywhere through a [meeting point](docs/USER_GUIDE.md#from-anywhere-with-your-own-server), a small server that you or somebody you know runs. The app learns it from your computer at the next connection, or you paste its link under **Settings → From anywhere**. Glide has no public server, and without a link nothing is contacted. Not yet tried between real home networks.
+- iPhone and iPad: send files and photos to the other computer, look through its folders, download from them and send into them, under **More → Files**. What arrives is under **Received files**, where you can open it, save it or delete it. A transfer goes on after a lost connection if the other computer can do that.
+- iPhone and iPad: **Paste** and **Copy from** the other computer also take pictures.
+- On iPhone and iPad, search by name in the current folder or **Received files**. Use **Select All** to pick the matching files and folders you can download. Changing the search or refreshing the folder clears the selection.
+- On iPhone and iPad, choose **Settings → Frame rate** to limit new connections to 60 or 30 fps. **Automatic** uses the screen’s maximum. **Show the numbers** puts the actual frame rate and resolution next to what Glide requested, with the video transport, round-trip time and decode time.
+- On iPhone and iPad, tap the star above the keyboard to pin up to three shortcuts. Glide remembers your choices separately for Mac, Windows and Linux on this device.
+- On iPhone and iPad, tap Option for a Mac or Ctrl for a PC to reveal shortcuts for moving or deleting a word at a time. You can hide the keyboard from any page of the key row.
+- iPad: see [several displays](docs/USER_GUIDE.md#every-display-at-once) of the other computer at once. Under **Displays**, choose **Open in new window**: each display gets a window of its own, with touch, mouse, Pencil and keyboard. Needs Glide 1.0 or later on that computer.
+- iPhone and iPad: with a monitor connected, **Displays → Show on this iPad** (or iPhone) shows a second display on the device while the monitor keeps the first.
+- iPad: the Apple Pencil draws on the other computer as a pen, with pressure, tilt, hovering and the Pencil Pro's rotation. Where that computer takes no pen, it still works as a mouse.
+- iPhone and iPad: game controllers work on a Windows PC or Linux computer that takes them, with rumble. To keep them on your device, turn off **Use game controllers on the other computer** in the settings.
+- iPhone and iPad: lock the other computer, put it to sleep, sign out, restart it or shut it down, under **More → Power**. Glide asks first where work could be lost or somebody would have to go there. After a restart it connects again by itself.
+- iPhone and iPad: **Hide the screen** in **More** makes the other computer's own screens black while you work. If that computer is ever left unlocked, Glide says so and offers to lock it.
+- On iPhone and iPad, tap the magnifying glass or press ⌘F to find a saved computer by name or address. Tap the star to show only favorites. Press Return to connect when your search has one match.
+- iPhone and iPad: open **Other addresses** in a paired computer’s **Details** to see the names and IP addresses Glide has saved on this device, with a tip for using a VPN when only a `.local` name is saved.
+- On iPad, **More → Match iPad** can resize a supported Mac display for the window, fit a separate virtual desktop when the Mac offers one, or show the whole desktop with borders. Glide remembers the choice for that Mac and restores temporary resolution changes when you leave.
+- **Linux host (GNOME, KDE, and portal):** supports typed text (`InputText`, e.g. from iPhone/iPad keyboards or "Type the clipboard") using the desktop's own keyboard layout via evdev keycodes and modifiers, including live layout selection on KDE and preserving viewer-held Shift.
+- On Mac, use **Favorites only** (⇧⌘F) beside search to filter saved computers. Tailscale and organization computers still appear in their own sections.
+- On Mac, press ⌘F in the Files window to find files and folders by name in the current folder. Press Escape to clear the search. Editing the search clears the selection.
+- **macOS:** pasting files that were copied on a Mac goes on after a lost connection, also in the middle of a file, if the connection is back within a minute. This works between two Macs, whichever controls the other.
+- On Windows and Linux, open **Settings → Keyboard and mouse → Session shortcuts** to see which keys control Glide during a session and what they do.
+- Mac, Windows and Linux viewers can switch video bitrate during a session. Choose Low latency, Balanced or High detail, or leave Automatic on to let the host choose. Glide remembers the choice across connections.
+- **Windows and Linux:** pasting files that were copied on the other computer goes on after a lost connection, also in the middle of a file, if the connection is back within a minute. This works whichever computer controls the other, and for files copied on a Mac, a Windows or a Linux computer.
+- **Windows and Linux:** When you send or receive files in the viewer, longer transfers now show the speed and estimated time left. The estimates disappear if progress stalls and return once enough new data has moved.
+- **Windows app:** when you install the all-users Windows MSI over a per-user Glide copy, Glide hands over cleanly once no remote session is active, verifies that your existing settings and pairings load before keeping the switch (rolling back to the previous copy if anything fails), and cleans up old per-user shortcuts and binaries safely.
+- **Windows app:** **Settings → This computer** now detects custom Windows Firewall rules from a previous per-user install and lets you review and move them to the installed `Glide.exe` without widening narrowed rules, while keeping those narrowed rules intact across **Repair** and future MSI upgrades.
+- **Windows app:** warns at start if both the Microsoft Store build and an MSI or zip copy of Glide are installed side by side (or if you open one while the other is already running), and identifies which build or program holds TCP port 7421 in **Settings → This computer** and `host.log` when the host cannot bind.
+
+### Changed
+
+- Mac, Windows and Linux viewers suggest what to check when a connection or pairing fails. The Mac viewer points to Local Network settings if access is denied. Desktop diagnostics distinguish retries from sessions that never received video.
+- Mac, Windows and Linux viewers keep text sharper when the picture nearly fits at native size or a whole multiple, even with borders. Windows also keeps edges crisp between those sizes.
+- The empty computer list on Mac, Windows and Linux offers setup for either end of a connection. **Add and connect** starts a session right away. **Add only** saves the computer for later.
+- On a Mac host, grant Screen Recording and mouse and keyboard access one at a time. **Fix Permissions…** in the menu bar reopens setup. On a Mac viewer, optional keyboard permissions are in **Settings → General**.
+- On iPhone and iPad, **Copy from** and **Paste** sit together on the session bar when clipboard sharing is available. Both wait for the current action to finish. Glide keeps anything newer you copy on your device while waiting.
+- On iPhone and iPad, nearby computers show their addresses. **Search again** repeats the search, and Glide explains how to open pairing on the other computer while it keeps trying.
+- On iPhone and iPad, VoiceOver describes the pairing code, touch mode and file actions. Pairing, file lists and the scrolling keyboard row make more room for larger text.
+- On iPhone and iPad, choose a default **Touch mode** in Settings. **More → Touch mode** changes the current session and saves the choice for the next one.
+- On iPhone and iPad, **More help** now explains how to reach a paired `.local` computer over a VPN, when to connect once on home Wi-Fi, and how to retry after a connection fails.
+- On iPhone and iPad, **Settings → Quality and sound** lets you limit the picture width and start muted. Under **Connection**, turn off **Use UDP for video** to use TCP for new sessions.
+- On iPhone and iPad, Glide requests at most 30 fps per display in Low Power Mode or when the device gets too hot. If playback falls behind, the latest picture can still appear after the desktop stops moving.
+- On a landscape iPad, Glide fills the height of the window for wide desktops. Swipe sideways or move the mouse to either edge to see the rest. Choose **More → Whole picture** to show the entire desktop. Glide remembers your choice.
+- **Windows and Linux viewers (file paste):** if a paste waits more than 5 seconds without data from the other computer, Glide now shows a notice explaining that a Mac on the other side may be asking for permission to read the files (matching the Mac viewer).
+- **Linux host:** multi-threads RGB-to-YUV scaling (`swscale`), cutting scaled 4K frame conversion time by ~4–7× on multi-core CPUs.
+- **Linux viewer:** reuses the verified hardware decoder device context (Vulkan/NVDEC/VA-API) from startup probing instead of re-initializing it on first connect, avoiding initial frame queue overflows; `--viewer --bench` now benchmarks the detected hardware decoder on Linux.
+- Mac hosts stop sending audio after a second of digital silence and resume when sound returns.
+- In Hybrid mode, Mac hosts skip stale sharp frames when scrolling resumes and sharpen even a single edited line after the picture settles.
+- Windows hosts resume capture sooner when a hardware encoder is slow. In Fast mode, the hardware encoder can refine text after scrolling stops.
+- On a Mac host, hover over the menu bar icon to see who’s connected or browsing files. The menu explains when pausing disconnects everyone, lets you stop automatic retries without ending a session and puts stream statistics under **Connection Details**.
+- Mac: Settings says beside both clipboard switches when each one counts: the one under **General** while you control another computer from this Mac, the one under **Sharing** while this Mac is controlled. Turning off only one left the other on.
+- On Mac, both Glide menus show update progress or how to update your copy. Homebrew users can copy the upgrade command, including `glide-setup` when hosting is enabled.
+- When a VPN cannot resolve a paired computer’s `.local` name, Glide can try the short name, saved DNS name and up to four additional LAN addresses without waiting for Bonjour to time out. It can also try other ports paired with that computer. Glide checks the paired key on every route.
+- **UDP video (all viewers):** after packet loss or a brief network pause, viewers now skip past incomplete older frames as soon as a newer base keyframe arrives complete instead of waiting for the older frames' deadlines (~200 ms faster pause recovery).
+- Windows logs identify the process that stopped and, when available, the source location or exception code. [Troubleshooting](docs/USER_GUIDE.md#troubleshooting) explains where to look.
+- On Windows installations with built-in updates, Glide shows the download size and when it’s checking the files. You can cancel while the download is waiting for a reply.
+
+### Fixed
+
+- On Windows, Reset keeps each computer’s reverse-connect setting. New saved addresses still default to dial only.
+- On Windows and Linux, an invalid entry in viewer settings no longer clears other saved computers, pairings or address restrictions. If one file transfer limit is invalid, the host and viewer keep the valid limit.
+- Windows and Linux hosts report when a request for copied files finds no files or exceeds the transfer limits.
+- Windows and Linux viewers reconnect after 20 seconds without a ping reply, even if video keeps arriving. When only dialing, retries start a second apart and back off to 30 seconds. **Reconnect** skips the wait.
+- Mac, iPhone and iPad viewers send pings twice a second. A busy Mac window no longer holds them up.
+- With a meeting point, Glide can retry a direct UDP connection after lost probes or a router address change. If the relay drops, pending data can continue over the direct path.
+- Viewers keep the previous pointer shape when a cached image is missing and pick up changes to the pointer tip. The Windows viewer keeps the pointer hidden in relative mouse mode.
+- **Linux host (GNOME):** a connection that is only for looking through files no longer keeps GNOME from locking automatically on idle.
+- **Linux host (GNOME):** a screenshot copied right after files were copied on the viewer reaches the viewer too, and what is copied here after those files isn't replaced by them when the screen was blank in between.
+- **Linux host (GNOME and portal):** typed text is offered to the viewer from the start of a session. Before, the host said what it can type before the desktop had given it a keyboard, so the viewer never sent any.
+- On iPhone and iPad, unpaired computers can appear nearby again after you save them. A code confirmation applies only to the attempt that showed it.
+- After sleep or a network change, iPhone and iPad viewers check the session and retry sooner if it stops responding. Automatic retries wait while the device is offline or all session windows are in the background.
+- On iPhone and iPad, disconnecting a keyboard or leaving the window releases held keys. Hiding the keyboard releases locked onscreen modifiers. Onscreen shortcuts respect physically held modifiers, and a one-key shortcut no longer affects the rest of a text entry.
+- On iPhone and iPad, slow pointer movements start more precisely and drags end where you lift your finger. Pinching keeps the picture under your fingers, and a third finger no longer interrupts a pinch or scroll.
+- On iPhone and iPad, saving a server link leaves **Connect from anywhere** off if you turned it off.
+- On iPhone and iPad, playback resumes with fresh sound after a call when iOS allows it. If headphones disconnect and sound would switch to the speaker, Glide mutes open sessions. Tap **More → Sound on** to listen again.
+- **Linux host:** closing a session no longer waits for another PipeWire retry tick when PipeWire is unavailable.
+- **Linux viewer:** decoded frames that arrive while all Wayland buffers are busy are retained and painted once a buffer frees, and unplugged monitors are removed on `wl_registry::global_remove` instead of leaving stale duplicates behind.
+- **Windows and Linux viewer:** the `the host's screen` log entry now includes `unsure` when the host reports an uncertain screen state.
+- **macOS:** `install.sh --uninstall --purge` and `glide-uninstall --purge` remove the full `dev.brandino.glide.host` preference plist, and `glide-probe` handles `--help` and rejects unknown options instead of treating them as a hostname.
+- **Linux host (portal):** closes an open portal permission prompt immediately if the viewer disconnects before it is answered, and drops ended portal sessions outside the state lock.
+- **Linux (`glide host`):** running `glide host` (or `glide host status`) in a terminal while Glide's window is open now queries the running app for the host's live status instead of silently omitting the address, key, active connection, and update lines.
+- **Linux viewer (GNOME, multiple displays):** shortcut inhibition is now requested only when each display window gains focus (and kept while active), avoiding stacked GNOME "inhibit shortcuts" dialogs when several display windows open at once.
+- **Linux viewer:** honors XKB modifier remaps (such as `altwin:swap_alt_win`, `ctrl:swap_lalt_lctl`, and `ctrl:swapcaps`) instead of always sending the raw physical modifier keycode.
+- Mac viewers play short sounds through to the end and discard old audio when the host changes channel count or stops sending sound.
+- On Windows, playback and sound capture follow the default output device. When the output returns, playback catches up with the picture. A Windows viewer sharing its microphone with a Linux host follows the default input for calls.
+- On Mac, repeated copies of the same formatted text or image in quick succession sync once. Incoming items leave newer local copies alone. Turning off sharing of private items also stops a private image still being converted.
+- On a Mac viewer, holding a key through a reconnect or window change no longer starts typing in the session. Clicking to recapture the keyboard no longer leaves the next drag stuck. After granting shortcut access, switch back to the session to retry.
+- On a Mac viewer, scrolling follows the pointer. Trackpad momentum stops when you leave the picture, and switching to a mouse preserves the first wheel notch.
+- If the viewer changes while you choose files on a Mac host, Glide cancels the send and tells you why.
+- Mac: when files were copied on the other computer and macOS doesn't let Glide paste them, or still asks whether it may, ⌘V no longer pastes what was on this Mac's clipboard before. It pastes nothing then. Something that you copy on this Mac meanwhile stays.
+- Mac: the steps for the permissions say that macOS may want an administrator's password, and that the last button can be called **Unlock**.
+- Mac: a Glide that quits gives its port to the next one at once, so after logging in or an update the window no longer says "Address already in use" for some seconds.
+- Mac: when macOS 27.3 or later lets Glide use only some apps (**Choose Apps**), a session now says why ⌘Tab and other system shortcuts stay on this Mac, and how to change that. The log says it, too; before, it claimed that they go to the other computer.
+- Mac: the list of computers follows a session that is open: a computer that was just paired or connected no longer shows "Not paired yet" or "Never connected" until you click on the list.
+- Mac: VoiceOver says what kind of computer a saved one is before the first connection when Tailscale knows it, and an entry without a name in `viewer.json` is shown with the computer's name or its address.
+- Mac: after a lost connection, the message in the session's window calls the other computer by the same name as the window's title.
+- Mac: the message that a paste in Finder failed stays until you are back in the session. Finder's own message could cover it until it was gone.
+- Mac: a very small picture no longer makes the session's window too small to read the messages in it.
+- On Mac installations with built-in updates, **Check Again** retries a failed check without starting an installation.
+- The Mac viewer restores an invisible pointer when you return to the desktop or turn off Relative Mouse. The next pointer update from the other computer takes effect as usual.
+- The Mac USB controller can resume an idle read after repeated pauses without exhausting the pending request limit. USB redirection remains disabled.
+- Glide on Windows keeps copies from a previous session out of a new connection. When you copy again quickly, Glide waits for the latest copy before sharing text or listing files for paste. Text also syncs when an app puts an empty file list alongside it.
+- On Windows, clicks and the remote pointer stay aligned when you move monitors or change display scaling. If a Windows host can’t capture a newly selected display, it retries and returns to the previous display when available.
+- On Windows, Glide keeps existing sign-in entries if it can’t save settings during migration. It waits for the host to start before opening pairing and retries if a host it started fails to report its status within a minute.
+- On Windows, `install.ps1` checks release files before closing Glide and attempts to restore replaced files if installation or the version check fails. It protects unreadable or concurrently edited settings and guards against accidental downgrades when installing the latest release.
+- The Windows MSI reports invalid values for its five on/off switches before replacing an existing installation.
+- **Windows and Linux:** In Computers, press Ctrl+F or Alt+S and type to search. Enter connects when there’s one match, even if you type quickly. With several matches, use the arrow keys to choose one first. Escape clears the search and keeps the Favorites filter.
+- **Windows MSI installer:** gave the Domain-profile Windows Firewall rules distinct names (`Glide (Domain)` and `Glide (reverse connect, Domain)`) so they are no longer overwritten by the Private-profile rules during installation, and recognized the MSI's Private + Domain rule pair in Glide's firewall status check.
+- **Windows MSI installer:** upgrades now remove the previous version inside the new install's transaction (`Schedule="afterInstallInitialize"`), so an upgrade that fails or is cancelled halfway rolls back and restores the previous Glide instead of leaving Glide uninstalled.
+- The Windows updater offers only releases with a Windows download. Retrying a failed check looks again without installing anything. Glide waits for the update helper before closing viewer windows and leaves unrelated programs in the same folder running if an update fails.
+- On Windows viewers, scrolling follows the pointer even when you move and scroll quickly. If another window interrupts a drag, Glide releases the mouse buttons on the remote computer.
+- On Windows and Linux viewers, holding a key and then pressing a modifier no longer turns a repeat into a Glide shortcut. The viewer also does less work to catch up with rapid mouse movement.
+
+### Security
+
+- Glide rejects malformed pairing messages and limits how much encrypted data it reads while waiting for confirmation. Windows and Linux identify unexpected pairing and sign-in messages by type in diagnostics without logging their contents.
+- **Windows** now uses the all-users Glide MSI in Program Files to start or stop sharing USB devices. If Glide can't verify that installation, it explains how to install or repair it. Firewall repair and attaching devices already shared still work without the MSI.
+
 ## [1.0.0] - 2026-12-27
 
 Sit at one computer, use any other. Glide 1.0 connects Macs, Windows PCs and Linux PCs in every direction. Computers in
@@ -1764,7 +1897,8 @@ These matter only if you ran a development build from before this release (proto
 - A paired Mac that floods the viewer with video-configuration messages can make the viewer
   unresponsive until it disconnects (see [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md)).
 
-[Unreleased]: https://github.com/sudoBrandino/glide/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/sudoBrandino/glide/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/sudoBrandino/glide/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/sudoBrandino/glide/compare/v0.9.7...v1.0.0
 [0.9.7]: https://github.com/sudoBrandino/glide/compare/v0.9.5...v0.9.7
 [0.9.5]: https://github.com/sudoBrandino/glide/compare/v0.9.4...v0.9.5
