@@ -27,6 +27,7 @@
   {"name": "bytes after it", "hex": "15400684038007380464000102", "view": [1600, 900], "screen": [1920, 1080, 100]}
  ],
  "view_sizes_malformed": ["15", "15400684", "154006840380", "15400684038007", "15400684038007380464"],
+ "window_match": {"physical": "160501000000050000000100040003", "virtual": "160502000000090000000234039c04", "restore": "160503000000090000000000000000", "matched": "4b0200000001"},
  "match_list": [
   {"id": 1, "flags": 15, "x": 0, "y": 0, "width": 1512, "height": 982, "pixel_width": 3024, "pixel_height": 1964, "refresh": 12000, "vendor": 1552, "model": 41038, "serial": 0, "name": "Built-in Retina Display"},
   {"id": 5, "flags": 4, "x": 1512, "y": -300, "width": 1920, "height": 1080, "pixel_width": 3840, "pixel_height": 2160, "refresh": 6000, "vendor": 4268, "model": 17000, "serial": 825379914, "name": "DELL U2723QE"},

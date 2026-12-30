@@ -278,6 +278,7 @@ private struct DisplayMenu: View {
 
 private struct MoreMenu: View {
     @ObservedObject var model: SessionModel
+    @State private var resize: DisplayDescriptor?
     var side: CGFloat
 
     var body: some View {
@@ -286,6 +287,12 @@ private struct MoreMenu: View {
             .confirmationDialog(model.toType?.question.title ?? "", isPresented: Binding(get: { model.toType != nil }, set: { if !$0 { model.toType = nil } }), titleVisibility: .visible) {
                 if let t = model.toType { Button(t.question.yes) { model.typeOut(t.text) } }
             } message: { Text(model.toType?.question.text ?? "") }
+            .confirmationDialog("Resize this Mac display?", isPresented: Binding(get: { resize != nil }, set: { if !$0 { resize = nil } }), titleVisibility: .visible, presenting: resize) { d in
+                Button("Match iPad and remember") { model.chooseDisplayFit(.physical(d.identity), on: d) }
+                Button("Cancel", role: .cancel) {}
+            } message: { d in
+                Text("“\(d.name)” may flash and windows may move. Glide will match this iPad window when you connect to this display, then restore the resolution when you leave.")
+            }
     }
 
     /// What was chosen is done, and the bar isn't needed any more.
@@ -297,6 +304,44 @@ private struct MoreMenu: View {
     }
 
     private func section(_ all: [UIMenuElement]) -> UIMenu { UIMenu(options: .displayInline, children: all) }
+
+    /// Available with just one display, including a Mac too old to change its mode.
+    private var matchMenu: UIMenu {
+        let s = model.state
+        var options: [UIMenuElement] = []
+        if let d = s.shownDisplay, d.offersMatch, !d.isGlideVirtual {
+            let resizeHere = UIAction(title: "Resize this Mac display…", image: UIImage(systemName: "display"),
+                                      state: s.ipadDisplay?.applies(to: d) == true && s.matchResult == .matched ? .on : .off) { _ in
+                resize = d
+            }
+            switch s.matchResult {
+            case .matched: resizeHere.subtitle = "Matched at \(d.width) × \(d.height) points"
+            case .unavailable: resizeHere.subtitle = "No matching mode for this window"
+            default: resizeHere.subtitle = "Keep your current desktop"
+            }
+            options.append(resizeHere)
+        }
+        if let d = s.shownDisplay?.isGlideVirtual == true ? s.shownDisplay : s.fittedWorkspace, d.offersMatch {
+            let workspace = entry("Fit virtual display", "rectangle.on.rectangle", isOn: s.ipadDisplay == .virtual && s.matchResult == .matched) {
+                model.chooseDisplayFit(.virtual, on: d)
+            }
+            workspace.subtitle = s.displays?.offersChoice == true ? "Separate desktop. Move windows there on the Mac." : "Resize the Mac’s virtual desktop"
+            options.append(workspace)
+        } else if s.shownDisplay?.offersMatch == true, s.fittedWorkspace == nil {
+            let extra = UIAction(title: "Fit virtual display", attributes: .disabled) { _ in }
+            extra.subtitle = s.otherDisplays.contains(where: { $0.isGlideVirtual })
+                ? "The virtual display is unavailable here."
+                : "Enable an extra display on the Mac and reconnect."
+            options.append(extra)
+        }
+        let local = entry("Fit whole desktop", "arrow.down.right.and.arrow.up.left", isOn: s.ipadDisplay == .whole || s.matchResult == .unavailable) {
+            model.chooseDisplayFit(.whole)
+        }
+        local.subtitle = options.isEmpty ? "This Mac hasn’t offered resizing. The picture may have borders." : "Leave the Mac’s resolution alone"
+        options.append(local)
+        options.append(entry("Use default zoom", isOn: s.ipadDisplay == nil) { model.chooseDisplayFit(nil) })
+        return UIMenu(title: "Match iPad", image: UIImage(systemName: "ipad.landscape"), children: options)
+    }
 
     /// As the session is now.
     private var entries: [UIMenuElement] {
@@ -318,6 +363,9 @@ private struct MoreMenu: View {
         }
         // With a monitor, what this screen shows beside it.
         if let here: PictureModel = model.isOnMonitor ? model.second : model {
+            if UIDevice.current.userInterfaceIdiom == .pad, !model.isOnMonitor, state.host == .mac {
+                picture.append(matchMenu)
+            }
             picture.append(entry(here.zoomTitle, here.zoomSymbol) { here.toggleZoom() })
             let on = model.mode == .trackpad
             picture.append(entry("Use as a trackpad", "rectangle.and.hand.point.up.left", isOn: on) { model.chooseMode(on ? Preferences.ownMode : .trackpad) })

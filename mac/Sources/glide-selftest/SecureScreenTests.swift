@@ -16,6 +16,7 @@ func secureScreenTests(vectors path: String) {
     secureVectorTests(path)
     secureInputGateTests()
     secureSessionTests()
+    secureSetupTests()
     securePairingTests()
     secureLateTests()
     secureShownTests()
@@ -499,9 +500,12 @@ private func secureShownTests() {
     // The menu.
     var m = SessionMenuState(computer: "desk", streaming: true)
     func inMenu() -> Bool { SessionMenu.build(m).contains { if case let .command(c, _, _, _) = $0 { return c == .secureScreens } else { return false } } }
-    check(!inMenu(), "secure shown: nothing in the menu for a PC that doesn't offer it")
+    check(!inMenu(), "secure shown: nothing in the menu without setup support in this session")
     m.secureScreens = false
-    check(inMenu(), "secure shown: in the menu")
+    check(inMenu(), "secure shown: the Windows setup guide before pairing")
+    m.hostType = .mac
+    check(!inMenu(), "secure shown: no Windows guide for a Mac")
+    m.hostType = .windows
     m.control = false
     check(!inMenu(), "secure shown: not for somebody who only watches")
 
@@ -1070,6 +1074,34 @@ private func secureUnseenTests() {
     r.say(.screen(.desktop)); r.pass(2)
     r.prompt(7)
     check(!lost(r), "secure unseen: that screen is over")
+}
+
+private func secureSetupTests() {
+    typealias Step = SecureScreensText.SetupStep
+    let r = Rig(stored: false)
+    func guide() -> Step { Step(started: false, pairing: .done, status: r.s.setupStatus) }
+    check(guide().status == .waiting && guide().pairing == nil && !guide().canStart, "secure setup: before the services start, ignore an old result")
+    r.caps(2, 1)
+    check(guide().status == .versions && !guide().canStart, "secure setup: wrong version even with an open hint")
+    r.caps(1, 0)
+    check(guide().status == .windowClosed && !guide().canStart, "secure setup: waiting for the window")
+    r.caps(1, 1)
+    check(guide().canStart, "secure setup: ready for an explicit click")
+    r.pass(5)
+    check(r.opened.isEmpty && r.s.pairing == nil && r.saved == nil && r.limit.failed == 0, "secure setup: no attempt from a hint")
+    r.s.pair(now: r.now, date: r.date); r.pump()
+    check(r.s.pairing == .failed(.windowClosed) && r.limit.failed == 0 && r.saved == nil, "secure setup: the broker can contradict the open hint")
+    r.caps(1, 0)
+    check(!guide().canStart, "secure setup: window closed again")
+    for p in [SecureScreens.Pairing.connecting, .typing(123), .comparing(123), .saving, .done, .refused(60)] {
+        let step = Step(started: true, pairing: p, status: .windowOpen)
+        check(step.pairing == p && !step.canStart && step == Step(started: true, pairing: p, status: .versions), "secure setup: a hint never interrupts a step")
+    }
+    let failed = SecureScreens.Pairing.failed(.notConfirmed)
+    let retry = Step(started: true, pairing: failed, status: .windowOpen)
+    let closed = Step(started: true, pairing: failed, status: .windowClosed)
+    check(retry.pairing == failed && retry.canStart && !closed.canStart, "secure setup: retry only with the window open")
+    check(closed.text(pc: "desk", again: false, words: nil).detail.contains("Don't type a password"), "secure setup: keep the warning while waiting to retry")
 }
 
 private func securePairingTests() {

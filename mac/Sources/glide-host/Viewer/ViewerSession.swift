@@ -280,11 +280,8 @@ final class ViewerSession: NSObject, KeySink {
     private var pendingPair: SecureChannel.ViewerConnected?
     private var pairConfirmed = false
     private var pairingAlert: NSAlert?
-    private var cursorShapes: [UInt32: HostCursorShape] = [:]
-    private var cursorBytes = 0
-    /// How the other computer's pointer looks now; nil = it hasn't said.
-    private var cursor: HostCursorShape?
-    private var cursorVisible = true
+    private var cursor = ViewerCursor()
+    private var keyboardWasAway = false
     private(set) var rttText = ""
     private var rttMs: Double?
     /// What this session shows and asks for (viewer.json; GlideApp applies changes to every session).
@@ -498,11 +495,17 @@ final class ViewerSession: NSObject, KeySink {
     /// Whether input for the ordinary session goes anywhere.
     private var inputReachesScreen: Bool { inputGate.isOpen && !secureScreenShown }
 
+    /// Only a direct session in a build that offers setup has a SecureSession. A port
+    /// number alone is too little to tell someone to install Windows services.
+    private var setupSession: SecureSession? {
+        phase == .streaming && cloud == nil && adviceType == .windows ? secure : nil
+    }
+
     func menuState(for w: SessionWindow) -> SessionMenuState {
         var s = SessionMenuState(computer: hostName.isEmpty ? label : hostName, streaming: phase == .streaming)
         s.control = cloud?.permissions?.control ?? true
         s.inputReachesScreen = inputReachesScreen
-        s.secureScreens = phase == .streaming ? secure?.menuState : nil
+        s.secureScreens = setupSession?.menuState
         s.hostType = hostType
         s.displays = displays
         s.hostDisplay = hostDisplay
@@ -558,7 +561,7 @@ final class ViewerSession: NSObject, KeySink {
         case .showReceivedFiles: showReceivedFiles()
         case let .power(a): ask(power.chosen(a, on: computerName, hostType))
         case .togglePrivacyScreen: ask(power.choseHiding(on: computerName))
-        case .secureScreens: secure?.setUp(in: window)
+        case .secureScreens: setupSession?.setUp(in: window)
         case .reconnect: reconnect(nil)
         case .updateHost: updateHost()
         // Not from inside the button or menu that asked for it: closing the window removes them.
@@ -992,6 +995,7 @@ final class ViewerSession: NSObject, KeySink {
         var s = SessionStats(computer: hostName.isEmpty ? label : hostName)
         s.video = phase == .streaming ? w.config : nil
         s.rates = w.rates
+        s.streamBytes = w.feed?.meter.receivedBytes
         s.rttMs = rttMs
         s.view = w.sentViewSize ?? (0, 0)
         s.maxFps = sentMaxFps
@@ -1861,8 +1865,6 @@ final class ViewerSession: NSObject, KeySink {
             if let way { viewerLog("connected directly at \(way.target.display)\(way.interface.map { " through \($0)" } ?? "")") }
             main.video.clearIfUnframed()
             resetCursor()
-            cursorShapes.removeAll()
-            cursorBytes = 0
             inputGate = HostInputGate()
             hostSaysType = nil
             (hostState, appliedHostState) = (nil, nil)
@@ -1912,15 +1914,10 @@ final class ViewerSession: NSObject, KeySink {
         case let .cursorShape(id, w, h, hx, hy, bgra):
             guard w <= 256, h <= 256 else { return }
             let s = HostCursorShape(w: Int(w), h: Int(h), hotX: Int(hx), hotY: Int(hy), bgra: bgra)
-            if let old = cursorShapes.removeValue(forKey: id) { cursorBytes -= old.bgra.count }
-            if cursorShapes.count >= 1024 || cursorBytes + bgra.count > 64 << 20 { cursorShapes.removeAll(); cursorBytes = 0 }
-            cursorShapes[id] = s
-            cursorBytes += bgra.count
-            cursor = s
+            cursor.receive(s, id: id)
             for w in windows { showCursor(in: w) }
         case let .cursorShapeRef(id):
-            guard let s = cursorShapes[id] else { return resetCursor() }
-            cursor = s
+            cursor.reference(id)
             for w in windows { showCursor(in: w) }
         case let .cursorPos(_, _, visible):
             cursorMoved(visible: visible)
@@ -2026,18 +2023,25 @@ final class ViewerSession: NSObject, KeySink {
     }
 
     private func showCursor(in w: SessionWindow) {
-        w.video.setHostCursor(cursor)
-        w.video.setHostCursorVisible(cursorVisible)
+        w.video.setHostCursor(cursor.shape)
+        w.video.setHostCursorVisible(cursor.visible)
     }
 
     private func resetCursor() {
-        (cursor, cursorVisible) = (nil, true)
+        cursor = ViewerCursor()
+        keyboardWasAway = false
+        for w in [main] + sides.values { w.video.resetHostCursor() }
+    }
+
+    private func recoverCursor() {
+        guard phase == .streaming,
+              cursor.recover(relative: relativeMouse, blocked: secureScreenShown || (appliedHostState?.screen ?? .desktop) != .desktop) else { return }
         for w in [main] + sides.values { w.video.resetHostCursor() }
     }
 
     /// The newest one counts, whichever display it is for (§13).
     private func cursorMoved(visible: Bool) {
-        cursorVisible = visible
+        cursor.visible = visible
         for w in windows { w.video.setHostCursorVisible(visible) }
     }
 
@@ -2077,7 +2081,9 @@ final class ViewerSession: NSObject, KeySink {
 
     /// The host shows an administrator prompt, its lock screen or the desktop again (§3.7).
     private func hostScreenChanged(_ s: HostScreenState) {
+        let returning = (appliedHostState?.screen ?? .desktop) != .desktop && s.screen == .desktop
         appliedHostState = s
+        if returning { recoverCursor() }
         viewerLog("the host's screen: \(s.screen), shown \(s.access.contains(.shown)), input \(s.access.contains(.input))")
         if inputGate.setOpen(s.access.contains(.input)) {
             channel?.send(ClientMessage.releaseAll.encoded)
@@ -2246,6 +2252,7 @@ final class ViewerSession: NSObject, KeySink {
         guard on != relativeMouse else { return }
         relativeMouse = on
         updatePointerLock()
+        if !on { recoverCursor() }
         renderControls()
     }
 
@@ -3046,12 +3053,18 @@ final class ViewerSession: NSObject, KeySink {
     }
 
     private func keyboardLeft() {
+        keyboardWasAway = true
         // Keys and buttons released elsewhere would otherwise stay held on the PC.
         releaseAll()
         setRelativeMouse(false)
     }
 
     func windowBecameKey(_ w: SessionWindow) {
+        // Moving between two displays of the same session never left it.
+        if keyboardWasAway {
+            keyboardWasAway = false
+            recoverCursor()
+        }
         tellTurns()
         for w in windows { w.toast.release() }
         secure?.keyboard(here: true)
@@ -3207,9 +3220,12 @@ extension ViewerSession: SecureSessionOwner {
         applyOverlay()
     }
 
+    func secureSetupClosed() { recoverCursor() }
+
     func secureUnblocked() {
         clipSync?.look()  // what was copied until now stays here
         setBlocked(false)
+        recoverCursor()
         for w in [main] + sides.values {
             guard let feed = w.feed, let cfg = w.config else { continue }
             feed.decoder.reset(cfg)

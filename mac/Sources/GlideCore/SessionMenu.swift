@@ -191,7 +191,7 @@ public struct SessionMenuState: Equatable, Sendable {
     public var mapsModifiers = true
     /// Whether it is on; nil when the other computer doesn't take relative motion (an older Glide).
     public var relativeMouse: Bool?
-    /// Whether this Mac is set up for the PC's administrator prompts and lock screen; nil when the PC doesn't offer it.
+    /// Whether this Mac is set up for the PC's administrator prompts and lock screen; nil when setup isn't available in this session.
     public var secureScreens: Bool?
     public var resolution = StreamResolution.display
     public var frameRate = FrameRateLimit.display
@@ -244,7 +244,7 @@ public enum SessionMenu {
         if s.control {
             out.append(.command(.toggleKeyboard, s.keyboardReleased ? "Capture Keyboard" : "Release Keyboard", enabled: s.streaming))
             if let items = submenu(.input, s) { out.append(.submenu(.input, items)) }
-            if let on = s.secureScreens { out.append(.command(.secureScreens, SecureScreensText.menu, checked: on, enabled: s.streaming)) }
+            if s.hostType == .windows, let on = s.secureScreens { out.append(.command(.secureScreens, SecureScreensText.menu, checked: on, enabled: s.streaming)) }
         }
         // The bar belongs to full screen; a window has the title bar's button.
         if s.fullScreen { out.append(.command(.togglePinBar, "Pin Connection Bar", checked: s.barPinned)) }

@@ -208,6 +208,30 @@ final class VirtualDisplayManager: @unchecked Sendable {
         return true
     }
 
+    /// A window may resize only the display the Mac already provided. Never recreate it,
+    /// move it, or change a fixed size. Restore uses the very same in-place operation.
+    var acceptsWindowSize: Bool { active && exists && wanted && config.fixedSize == nil }
+
+    func fitWindow(_ p: VirtualDisplayPlan, on id: CGDirectDisplayID, done: @escaping (Bool) -> Void) -> Bool {
+        guard let d = display, exists, d.displayID == id,
+              p.fits(maxPixelsWide: Int(d.maxPixelsWide), maxPixelsHigh: Int(d.maxPixelsHigh)) else { return false }
+        if plan != p {
+            do { try apply(p, to: d) } catch {
+                note(error: "could not fit the window: \(error.localizedDescription)")
+                return false
+            }
+            plan = p
+            ActiveDisplay.setVirtual(id, mode: p.expected)
+        }
+        let gen = generation
+        settle(d, p, gen: gen) { [weak self] actual in
+            guard let self, self.generation == gen, self.plan == p else { return }
+            done(actual.sameSize(p.expected))
+            NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: NSApp)
+        }
+        return true
+    }
+
     // MARK: Menu (main thread)
 
     func setEnabled(_ on: Bool) { persist { $0.enabled = on }; reconfigure(reason: on ? "enabled" : "disabled") }

@@ -46,6 +46,7 @@ protocol SecureSessionOwner: AnyObject {
     /// The ordinary session may not be used from now on: let go of every key there, once, and take its picture away.
     func secureBlocked()
     func secureUnblocked()
+    func secureSetupClosed()
     /// Let go of this key in the ordinary session.
     func secureRelease(_ usage: UInt16)
     /// What is shown changed.
@@ -125,8 +126,8 @@ final class SecureSession: NSObject, VideoViewInput {
 
     /// Whether the ordinary session may be used. Asked before the connection sends its ClientHello.
     var isNormalOpen: Bool { screens.isNormalOpen }
-    /// For the menu: whether this Mac is set up; nil when the PC doesn't offer it.
-    var menuState: Bool? { screens.storedKey != nil ? true : screens.isOffered ? false : nil }
+    /// The guide can open before the PC starts its services.
+    var menuState: Bool { screens.storedKey != nil }
     /// A picture of a secure screen is up.
     var showsPicture: Bool { view.showsPicture }
     /// The PC's protected part says that the lock screen is up.
@@ -354,14 +355,14 @@ final class SecureSession: NSObject, VideoViewInput {
         // Covers the ordinary picture completely for as long as it isn't allowed.
         view.isHidden = screens.isNormalOpen
         view.setNotice(view.showsPicture ? SecureScreensText.notice(screens, pc: names.atSetUp ?? "the PC") : nil)
-        sheet?.update(screens.pairing)
+        sheet?.update(screens.pairing, status: screens.setupStatus)
         let state = (new, menuState, view.showsPicture)
         guard force || state.0 != shows || state.1 != lastMenu || state.2 != lastPicture else { return }
         (shows, lastMenu, lastPicture) = state
         owner?.secureChanged()
     }
 
-    private var lastMenu: Bool?
+    private var lastMenu = false
     private var lastPicture = false
 
     // MARK: From the person
@@ -374,11 +375,11 @@ final class SecureSession: NSObject, VideoViewInput {
 
     /// The set-up, on a sheet of the session's window. Keys stay on this Mac meanwhile.
     func setUp(in window: NSWindow) {
-        guard sheet == nil, window.attachedSheet == nil, screens.isOffered else { return }
-        let s = SecureSetupSheet(pc: pc, again: screens.storedKey != nil) { [names] in names.words }
+        guard !ended, sheet == nil, window.attachedSheet == nil else { return }
+        let s = SecureSetupSheet(pc: SecureScreensText.short(pc), again: screens.storedKey != nil) { [names] in names.words }
         sheet = s
         s.onStart = { [weak self] in
-            guard let self else { return }
+            guard let self, !self.ended, self.screens.setupStatus == .windowOpen else { return }
             self.screens.pair(now: Self.now, date: Date())
             self.pump()
             self.refresh()
@@ -395,8 +396,9 @@ final class SecureSession: NSObject, VideoViewInput {
             self.screens.stopPairing(now: Self.now)
             self.pump()
             self.refresh()
+            self.owner?.secureSetupClosed()
         }
-        s.begin(in: window)
+        s.begin(in: window, status: screens.setupStatus)
     }
 
     /// The person clicked where the PC shows the clock of its lock screen.
@@ -607,7 +609,7 @@ final class SecureSetupSheet: NSObject {
     private let detail = NSTextField(wrappingLabelWithString: "")
     private let spinner = NSProgressIndicator()
     private let buttons = NSStackView()
-    private var shown: SecureScreens.Pairing??
+    private var shown: SecureScreensText.SetupStep?
     private var started = false
     private var closed = false
     /// Counts the steps, so that a button of an earlier one isn't enabled late.
@@ -645,8 +647,8 @@ final class SecureSetupSheet: NSObject {
         ])
     }
 
-    func begin(in window: NSWindow) {
-        render(nil)
+    func begin(in window: NSWindow, status: SecureScreens.SetupStatus) {
+        update(nil, status: status)
         window.beginSheet(panel)
     }
 
@@ -658,14 +660,13 @@ final class SecureSetupSheet: NSObject {
         panel.orderOut(nil)
     }
 
-    /// Where the pairing is; an earlier one doesn't count before *Start*.
-    func update(_ p: SecureScreens.Pairing?) { if started, !closed { render(p) } }
-
-    private func render(_ p: SecureScreens.Pairing?) {
-        if case let .some(old) = shown, old == p { return }
-        shown = .some(p)
+    func update(_ pairing: SecureScreens.Pairing?, status: SecureScreens.SetupStatus) {
+        let next = SecureScreensText.SetupStep(started: started, pairing: pairing, status: status)
+        guard !closed, next != shown else { return }
+        shown = next
         step += 1
-        let t = p.map { SecureScreensText.pairing($0, pc: pc, words: words()) } ?? SecureScreensText.start(pc: pc, again: again, words: words())
+        let p = next.pairing
+        let t = next.text(pc: pc, again: again, words: words())
         title.stringValue = t.title
         detail.stringValue = t.detail
         detail.isHidden = t.detail.isEmpty
@@ -674,7 +675,7 @@ final class SecureSetupSheet: NSObject {
         switch p {
         case .none:
             add("Cancel", #selector(cancel), key: "\u{1b}")
-            add("Start", #selector(start), key: "\r")
+            add("Start", #selector(start), key: "").isEnabled = next.canStart
         case .connecting, .saving:
             busy = true
             add("Cancel", #selector(cancel), key: "\u{1b}")
@@ -694,7 +695,7 @@ final class SecureSetupSheet: NSObject {
         case .done: add("Done", #selector(cancel), key: "\r")
         case .failed:
             add("Close", #selector(cancel), key: "\u{1b}")
-            add("Try Again", #selector(start), key: "")
+            add("Try Again", #selector(start), key: "").isEnabled = next.canStart
         case .refused: add("Close", #selector(cancel), key: "\r")
         }
         title.font = code ? NSFont.monospacedDigitSystemFont(ofSize: 34, weight: .semibold) : NSFont.systemFont(ofSize: 15, weight: .semibold)
@@ -714,6 +715,7 @@ final class SecureSetupSheet: NSObject {
     }
 
     @objc private func start() {
+        guard !closed, shown?.canStart == true else { return }
         started = true
         onStart?()
     }

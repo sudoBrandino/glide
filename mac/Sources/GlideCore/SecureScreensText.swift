@@ -86,7 +86,7 @@ public struct SecureScreensText: Equatable, Sendable {
     static func detail(_ m: SecureScreens.Missing, _ pc: String) -> String {
         switch m {
         case .reconnecting: return "Glide is connecting again. Until then this Mac sends nothing that you type."
-        case .notOffered: return "Glide on \(pc) doesn't offer it any more. If someone turned it off on purpose, \(howToForget)."
+        case .notOffered: return "Glide on \(pc) hasn't reported support for it yet. If someone turned it off on purpose, \(howToForget)."
         case .versions: return versions(pc)
         case .otherKey: return "The protected part of Glide on \(pc) isn't the one that you set up. This happens after Glide was installed again there. If you don't know of that, be careful. To set it up again, \(howToForget)."
         case .unknownHere: return "\(pc) doesn't know this Mac any more. Set it up again."
@@ -94,11 +94,48 @@ public struct SecureScreensText: Equatable, Sendable {
         }
     }
 
+    /// Ignore an old result when the sheet opens. Once an attempt is under way, a hint
+    /// must never replace its code, rebuild its buttons or restart the confirmation delay.
+    public struct SetupStep: Equatable {
+        public let pairing: SecureScreens.Pairing?
+        public let status: SecureScreens.SetupStatus?
+        public var canStart: Bool { status == .windowOpen }
+
+        public init(started: Bool, pairing: SecureScreens.Pairing?, status: SecureScreens.SetupStatus) {
+            self.pairing = started ? pairing : nil
+            switch self.pairing {
+            case nil, .failed: self.status = status
+            default: self.status = nil
+            }
+        }
+
+        public func text(pc: String, again: Bool, words: String?) -> SecureScreensText {
+            guard let pairing else { return SecureScreensText.start(pc: pc, again: again, status: status ?? .waiting, words: words) }
+            var text = SecureScreensText.pairing(pairing, pc: pc, words: words)
+            if case .failed = pairing, let status, !canStart {
+                text.detail += "\n\n" + SecureScreensText.start(pc: pc, again: false, status: status).detail
+            }
+            return text
+        }
+    }
+
     /// Before the set-up starts. `again`: this Mac was set up with that PC already.
-    public static func start(pc: String, again: Bool, words: String? = nil) -> SecureScreensText {
-        SecureScreensText(title: again ? "Set up \(pc) again?" : "Use \(pc)'s administrator prompts and lock screen here?",
-                          detail: (again ? "This Mac is already set up for them\(words.map { ", and your two words are “\($0)”" } ?? ""). " : "Then you can answer administrator prompts and unlock \(pc) from this Mac. ")
-                              + "For the set-up someone has to be at \(pc) and know an administrator's password. There, open Glide, This Computer, then the button for administrator prompts. When its window is open, choose Start here.")
+    public static func start(pc: String, again: Bool, status: SecureScreens.SetupStatus, words: String? = nil) -> SecureScreensText {
+        let saved = again ? "This Mac is already set up\(words.map { ". Your two words are “\($0)”" } ?? "").\n\n" : ""
+        let title = again ? "Set up \(pc) again?" : "Use \(pc)'s administrator prompts and lock screen?"
+        let atPC = "At the PC, open Glide → Settings → This computer. Under “Administrator prompts and lock screen”, choose “Set up…” and approve the Windows prompt as an administrator."
+        let next: String
+        switch status {
+        case .waiting:
+            next = atPC + "\n\nThis Mac is waiting for the PC. If that section is missing, check that the PC has a supported version of Glide for all users (.msi)."
+        case .windowClosed:
+            next = atPC + "\n\nOn this Mac, Start becomes available when the PC reports that the setup window is open."
+        case .windowOpen:
+            next = "At the PC, check that Glide shows “Allow another computer”. Leave that window open.\n\nOn this Mac, choose Start to see the code."
+        case .versions:
+            return SecureScreensText(title: "Setup needs an update", detail: saved + versions(pc))
+        }
+        return SecureScreensText(title: title, detail: saved + next)
     }
 
     /// What *Forget* does, before it is done.
@@ -120,12 +157,12 @@ public struct SecureScreensText: Equatable, Sendable {
     public static func pairing(_ p: SecureScreens.Pairing, pc: String, words: String? = nil) -> SecureScreensText {
         switch p {
         case .connecting: return SecureScreensText(title: "Connecting to \(pc)…", detail: "")
-        case let .typing(c): return SecureScreensText(title: GlideHandshake.sasText(c), detail: "Type this code in Glide's window on \(pc).")
+        case let .typing(c): return SecureScreensText(title: GlideHandshake.sasText(c), detail: "At the PC (\(pc)), choose what this Mac may do and type this code in Glide’s setup window.")
         case let .comparing(c):
-            return SecureScreensText(title: GlideHandshake.sasText(c), detail: "Now press Ctrl+Alt+Del on \(pc)'s own keyboard. The code has to appear there by itself, next to “Glide”, right after you press them. Is it the same one? If it's another one or none, if Windows' menu stays without a code, if a clock comes first, or if you have to press Esc before it appears, choose Doesn't Match.")
+            return SecureScreensText(title: GlideHandshake.sasText(c), detail: "At the PC, press Ctrl+Alt+Del on its own keyboard. This exact code must appear by itself next to “Glide” immediately.\n\nOn this Mac, choose Doesn't Match if the code differs or is missing, Windows shows its menu without a code, a clock appears first, or you have to press Esc to see the code. Choose It's the Same Code only if everything matches.")
         case .saving: return SecureScreensText(title: "Finishing…", detail: "")
         case .done:
-            return SecureScreensText(title: "This Mac can now use \(pc)'s prompts and lock screen", detail: words.map { "Your two words: “\($0)”. Glide shows them in the lock frame above the picture. A program on \(pc) can copy the frame, but it doesn't know the words. Type a password for them only while you see both." }
+            return SecureScreensText(title: "Setup complete for \(pc)", detail: words.map { "Your two words: “\($0)”. Glide shows them in the lock frame above the picture. A program on \(pc) can copy the frame, but it doesn't know the words. Type a password for them only while you see both." }
                                          ?? "Type a password for them only while Glide shows the lock frame around the picture.")
         case let .failed(end): return SecureScreensText(title: "The set-up didn't work", detail: failed(end, pc))
         case let .refused(left):
@@ -136,7 +173,7 @@ public struct SecureScreensText: Equatable, Sendable {
 
     /// Only the installer replaces the protected part. An update from within Glide doesn't.
     private static func versions(_ pc: String) -> String {
-        "Glide on this Mac and on \(pc) don't fit together. Update this Mac, and install the newest .msi from getglide.dev on \(pc)."
+        "The Glide versions are incompatible. Update Glide on this Mac. At the PC (\(pc)), install the latest Glide for all users (.msi) from getglide.dev."
     }
 
     static func failed(_ end: SecureLink.End, _ pc: String) -> String {
@@ -145,7 +182,7 @@ public struct SecureScreensText: Equatable, Sendable {
         case .broken: return "\(pc) sent something that doesn't belong there. Start again."
         case .versions: return versions(pc)
         case .otherKey: return "The protected part of Glide on \(pc) isn't the one that you set up before. If you know why, \(howToForget). Then set it up again."
-        case .windowClosed, .refused(2): return "On \(pc), open Glide's window for this first: This Computer, then the button for administrator prompts."
+        case .windowClosed, .refused(2): return "Glide’s setup window wasn’t open at the PC. Check that it shows “Allow another computer” before choosing Try Again on this Mac."
         case .refused(3): return "The code was wrong, or it was turned down at \(pc). Start again."
         case .refused(4): return "The code wasn't typed on \(pc) in time. Start again."
         case .refused(5): return "Another computer is being set up on \(pc) at the same time."

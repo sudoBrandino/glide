@@ -1,14 +1,15 @@
 import Foundation
 
-// The stats overlay of a session (⌃⌥⇧H): rates from running totals, and its text. The same figures
-// as the Windows viewer's (windows/src/hud.rs).
+// The stats overlay of a session (⌃⌥⇧H). Unlike the Windows and Linux viewers'
+// video payload counter, this meter includes other messages on the stream.
 
 /// Running totals at one moment.
 public struct SessionCounters: Equatable, Sendable {
     public var timeUs: UInt64 = 0
     /// Frames decoded and handed to the display.
     public var frames: UInt64 = 0
-    /// Bytes received, after decryption.
+    /// This stream's decrypted messages plus UDP video datagrams as received.
+    /// The main stream also carries shared traffic such as sound and files.
     public var bytes: UInt64 = 0
     /// Total decode time.
     public var decodeUs: UInt64 = 0
@@ -18,12 +19,13 @@ public struct SessionCounters: Equatable, Sendable {
     }
 }
 
-/// The totals of one connection, added to from the network and decoder threads.
+/// The totals of one picture feed, added to from the network and decoder threads.
 public final class SessionMeter: @unchecked Sendable {
     private let lock = NSLock()
     private var c = SessionCounters()
 
     public init() {}
+    public var receivedBytes: UInt64 { lock.withLock { c.bytes } }
     public func received(bytes: Int) { lock.withLock { c.bytes &+= UInt64(max(bytes, 0)) } }
     public func shown(decodeUs: UInt64) { lock.withLock { c.frames &+= 1; c.decodeUs &+= decodeUs } }
     public func sample(at timeUs: UInt64) -> SessionCounters {
@@ -52,6 +54,8 @@ public struct SessionStats: Equatable, Sendable {
     public var computer: String
     public var video: VideoConfig?
     public var rates = SessionRates()
+    /// From the current feed's meter, independent of when the desktop overlay was opened.
+    public var streamBytes: UInt64?
     public var rttMs: Double?
     /// The video comes over UDP.
     public var udp = false
@@ -87,6 +91,9 @@ public struct SessionStats: Equatable, Sendable {
         func ms(_ v: Double?) -> String { v.map { String(format: "%.1f ms", $0) } ?? "–" }
         var out = ["Glide · \(computer)"]
         guard let v = video else { return out + ["not connected"] }
+        if let streamBytes {
+            out[0] += " · Stream received \(FileOffers.byteText(streamBytes))"
+        }
         out.append(String(format: "%3.0f fps", rates.fps) + "   decode \(ms(rates.decodeMs))   rtt \(ms(rttMs))")
         let codec = v.codec == .hevc ? "HEVC" : "H.264", chroma = v.chroma == .yuv444 ? "4:4:4" : "4:2:0"
         out.append(String(format: "%.1f Mbps", rates.mbps) + " \(udp ? "UDP" : "TCP")   \(v.width)×\(v.height) \(codec) \(chroma)" + (sharp == true ? " + 4:4:4" : ""))

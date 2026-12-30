@@ -20,18 +20,30 @@ public struct Viewport: Equatable, Sendable {
     /// Only an iPad window offers Fill height. A connected monitor always shows the whole desktop.
     public private(set) var fillHeight: Bool?
 
+    /// A whole-desktop choice takes priority over automatic zoom, including in a narrow window.
+    public private(set) var fitsDesktop = false
+
+    public mutating func fitDesktop(_ on: Bool) {
+        fitsDesktop = on
+        isStart = true
+        center = CGPoint(x: 0.5, y: 0.5)
+        restart()
+        settle()
+    }
+
     public init(fillHeight: Bool? = nil) { self.fillHeight = fillHeight }
 
     private var fit: CGRect { PointerMath.fitRect(content: content, in: whole) }
 
     /// Keep the menu bar and Dock visible. Don't start with a narrow slice of an ultrawide display.
     public var canFillHeight: Bool {
-        fillHeight != nil && whole.width > whole.height && whole.height > 0 &&
+        !fitsDesktop && fillHeight != nil && whole.width > whole.height && whole.height > 0 &&
             fit.height < whole.height - 1 && fillZoom <= 1.5
     }
 
     /// On an upright iPhone the picture fills the height with at least three tenths of its width in sight.
     public var startZoom: CGFloat {
+        if fitsDesktop { return 1 }
         if canFillHeight, fillHeight == true { return fillZoom }
         let f = fit
         guard whole.width < 600, f.width > 0, f.height > 0, f.height * 2 < whole.height else { return 1 }

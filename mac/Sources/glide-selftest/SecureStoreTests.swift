@@ -91,17 +91,26 @@ func secureTextTests() {
             check(c != nil && !c!.title.isEmpty && !c!.detail.isEmpty && !c!.canContinue, "secure text: \(k) without access, \(w)")
         }
     }
+    let waiting = T.start(pc: "desk", again: false, status: .waiting)
+    let closed = T.start(pc: "desk", again: false, status: .windowClosed)
+    let open = T.start(pc: "desk", again: false, status: .windowOpen)
+    let versions = T.start(pc: "desk", again: false, status: .versions)
+    check(waiting.detail.contains("waiting") && waiting.detail.contains("all users (.msi)") && waiting.detail.contains("Set up…"), "secure setup: no report yet, and where to look")
+    check(closed.detail.contains("This computer") && closed.detail.contains("administrator") && closed != waiting, "secure setup: open the window at the PC")
+    check(open.detail.contains("Allow another computer") && open.detail.contains("On this Mac, choose Start"), "secure setup: check the window before starting")
+    check(versions.detail.contains(".msi") && versions.title.contains("update") && !versions.detail.contains("Start"), "secure setup: incompatible versions")
     let (typing, comparing) = (T.pairing(.typing(973_429), pc: "desk"), T.pairing(.comparing(1_042), pc: "desk"))
     check(typing.title == "973 429" && comparing.title == "001 042" && comparing.detail.contains("Ctrl+Alt+Del") && comparing.detail.contains("Doesn't Match"), "secure text: the codes")
+    check(typing.detail.contains("At the PC") && comparing.detail.contains("On this Mac") && comparing.detail.contains("own keyboard"), "secure setup: which computer for each step")
     // A program can imitate the screen, but not at once after Ctrl+Alt+Del.
     check(comparing.detail.contains("by itself") && comparing.detail.contains("Esc") && comparing.detail.contains("clock"), "secure text: how to tell an imitation")
     // The PC's "it fits" proves nothing: only the last step may say that it's done.
     for p in [SecureScreens.Pairing.connecting, .typing(1), .comparing(1), .saving] {
         let t = T.pairing(p, pc: "desk")
-        check(!t.title.contains("can now") && !t.detail.contains("lock frame"), "secure text: \(p) doesn't say done")
+        check(!t.title.contains("Setup complete") && !t.detail.contains("lock frame"), "secure text: \(p) doesn't say done")
     }
     check(T.pairing(.done, pc: "desk").detail.contains("lock frame"), "secure text: the end names the lock frame")
-    check(T.pairing(.done, pc: "desk", words: "maple lantern").detail.contains("“maple lantern”") && T.start(pc: "desk", again: true, words: "maple lantern").detail.contains("“maple lantern”"), "secure text: the two words, at the end of the set-up and later")
+    check(T.pairing(.done, pc: "desk", words: "maple lantern").detail.contains("“maple lantern”") && T.start(pc: "desk", again: true, status: .waiting, words: "maple lantern").detail.contains("“maple lantern”"), "secure text: the two words, at the end of the set-up and later")
     for p in [SecureScreens.Pairing.connecting, .typing(1), .comparing(1), .saving, .failed(.dropped)] {
         let t = T.pairing(p, pc: "desk", words: "maple lantern")
         check(!(t.title + t.detail).contains("maple"), "secure text: \(p) doesn't say the words")

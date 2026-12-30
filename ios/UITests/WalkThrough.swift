@@ -265,6 +265,23 @@ final class WalkThrough: XCTestCase {
             if !isPad { try more("Zoom in") }
         }
 
+        if isPad {
+            step("match iPad") {
+                try more("Match iPad")
+                let resize = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Resize this Mac display'")).firstMatch
+                try tap(resize, "Resize this Mac display")
+                let confirm = app.buttons["Match iPad and remember"]
+                guard confirm.waitForExistence(timeout: 5) else { throw Missing(what: "the resize warning") }
+                shot("match-ipad-confirm")
+                confirm.tap()
+                XCTAssertTrue(app.staticTexts["Mac display matched to this window."].waitForExistence(timeout: 8))
+                try more("Match iPad")
+                shot("match-ipad")
+                let whole = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Fit whole desktop'")).firstMatch
+                try tap(whole, "Fit whole desktop")
+            }
+        }
+
         step("bar") {
             try bar()
             shot("bar")

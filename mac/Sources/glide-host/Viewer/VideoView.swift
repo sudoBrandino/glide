@@ -38,13 +38,6 @@ protocol VideoViewInput: AnyObject {
     func promisesDropped(_ from: [NSFilePromiseReceiver])
 }
 
-/// One cursor image from the host (CursorShape, PROTOCOL.md §3), kept so it can be rebuilt at
-/// another scale.
-struct HostCursorShape {
-    let w: Int, h: Int, hotX: Int, hotY: Int
-    let bgra: Data
-}
-
 /// Shows decoded frames (AVSampleBufferDisplayLayer, on whole pixels: `PointerMath.videoRect`) and
 /// turns mouse events into normalized host coordinates. y grows downward (flipped).
 final class VideoView: NSView {
