@@ -162,8 +162,8 @@ To revoke access, choose **Remove** beside the Mac under **Administrator prompts
 on the PC. Ordinary pairing stays in place. **Forget Administrator Prompts and Lock Screen…**
 on the Mac clears the Mac's saved trust decision only.
 
-Secure Screens requires a direct Mac session. It doesn't cover Glide Cloud sessions, Remote
-Desktop sessions, another user's desktop, or elevated apps on the ordinary desktop.
+Secure Screens requires a direct Mac session. It doesn't cover Glide Cloud or From anywhere
+sessions, Remote Desktop sessions, another user's desktop, or elevated apps on the ordinary desktop.
 
 ## Known limits on the Windows host
 

@@ -94,6 +94,8 @@ on:
       - windows/src/bin/glide-secure.rs
       - windows/src/secure/**
       - windows/tests/release-files.ps1
+      - windows/tests/release-secure-msi.ps1
+      - windows/tests/test-release-files.ps1
       - windows/tests/offered_caps.py
       - .github/workflows/release.yml
 
@@ -714,18 +716,16 @@ jobs:
           python-version: "3.12"
       - run: |
           python -m pip install --only-binary=:all: --require-hashes -r tools/requirements.txt
+      - name: Reject malformed Windows packages
+        run: windows/tests/test-release-files.ps1
       - name: Match each download to its signing inputs and check the package contents
         run: |
           $msi = (Get-Item out/Glide-*-windows-x64.msi).FullName
           if ((Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash -ne $env:EXPECTED_MSI_HASH) { throw 'MSI changed after signing' }
           Expand-Archive (Get-Item out/Glide-*-windows-x64.zip).FullName out/zip
-          $dir = Join-Path $env:RUNNER_TEMP 'msi-payload'
-          $p = Start-Process msiexec.exe -ArgumentList '/a', "`"$msi`"", '/qn', "TARGETDIR=`"$dir`"" -Wait -PassThru
-          if ($p.ExitCode) { throw "cannot unpack the MSI (msiexec $($p.ExitCode))" }
-          $payload = packaging/windows/release-payload.ps1 -ZipDir out/zip -MsiDir $dir
-          if ($payload -cne $env:EXPECTED_PAYLOAD) { throw 'ZIP or MSI programs differ from their signing inputs' }
+          if (-not $env:EXPECTED_PAYLOAD) { throw 'missing hashes from signing job' }
           $exes = @(Get-ChildItem out/zip -Recurse -File -Filter *.exe)
-          windows/tests/release-files.ps1 -Exe $exes.FullName -Msi $msi -SecureScreens
+          windows/tests/release-files.ps1 -Exe $exes.FullName -Msi $msi -SecureScreens -ExpectedPayload $env:EXPECTED_PAYLOAD
 
   windows-files-dry-run:
     if: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) }}

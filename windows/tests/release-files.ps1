@@ -11,7 +11,7 @@
 #   release-files.ps1 -Msix file               the Store package: its files and services
 #
 # For a throwaway Windows machine without a running broker: it starts Glide.exe.
-param([string[]]$Exe = @(), [string]$Msi, [string]$Msix, [switch]$SecureScreens)
+param([string[]]$Exe = @(), [string]$Msi, [string]$Msix, [switch]$SecureScreens, [string]$ExpectedPayload)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $problems = [Collections.Generic.List[string]]::new()
@@ -143,6 +143,11 @@ try {
         if ($SecureScreens) {
             $expected += 'glide-secure.exe'
             $out = @(Expand-SecureMsi $Msi (Join-Path $work 'msi'))
+            if ($ExpectedPayload) {
+                $manifest = Join-Path $PSScriptRoot '../../packaging/windows/release-payload.ps1'
+                $payload = & $manifest -ZipDir (Split-Path -Parent $glide) -MsiDir $out[0].DirectoryName
+                if ($payload -cne $ExpectedPayload) { throw 'ZIP or MSI programs differ from their signing inputs' }
+            }
         } else {
             $p = Start-Process msiexec.exe -ArgumentList '/a', "`"$Msi`"", '/qn', "TARGETDIR=`"$work\msi`"" -WindowStyle Hidden -Wait -PassThru
             if ($p.ExitCode) { throw "can't unpack the MSI (msiexec $($p.ExitCode))" }

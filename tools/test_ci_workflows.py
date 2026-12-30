@@ -209,7 +209,7 @@ for suffix in ("", "-dry-run"):
     assert "windows-files" + suffix in release["publish" + suffix]["needs"]
     assert verify["env"]["EXPECTED_PAYLOAD"] == "${{ needs.windows" + suffix + ".outputs.payload }}"
     assert verify["env"]["EXPECTED_MSI_HASH"] == "${{ needs.windows" + suffix + ".outputs.msi-hash }}"
-    assert "release-files.ps1 -Exe $exes.FullName -Msi $msi -SecureScreens" in verify["steps"][-1]["run"]
+    assert "release-files.ps1 -Exe $exes.FullName -Msi $msi -SecureScreens -ExpectedPayload $env:EXPECTED_PAYLOAD" in verify["steps"][-1]["run"]
 
 
 def run(script, ok=True, **env):
