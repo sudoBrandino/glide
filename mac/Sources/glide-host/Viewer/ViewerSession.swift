@@ -995,6 +995,7 @@ final class ViewerSession: NSObject, KeySink {
         var s = SessionStats(computer: hostName.isEmpty ? label : hostName)
         s.video = phase == .streaming ? w.config : nil
         s.rates = w.rates
+        s.streamBytes = w.feed?.meter.receivedBytes
         s.rttMs = rttMs
         s.view = w.sentViewSize ?? (0, 0)
         s.maxFps = sentMaxFps
