@@ -478,7 +478,7 @@ enum Piece {
 struct Fetch {
     id: u32,
     listing: Arc<Listing>,
-    first: u32,
+    progress: Progress,
     /// Where in the first file it starts.
     offset: u64,
     /// Where the next message from the Mac must continue.
@@ -1311,12 +1311,7 @@ impl Paste {
         st.fetches
             .iter()
             .filter(|f| f.failed.is_none() && f.active.elapsed() < Duration::from_secs(3))
-            .map(|f| Progress {
-                incoming: true,
-                files: f.listing.files.len() as u32 - f.first,
-                done: f.offset + f.consumed,
-                total: f.listing.total_from(f.first),
-            })
+            .map(|f| f.progress)
             .collect()
     }
 
@@ -1488,6 +1483,7 @@ impl Reader {
                         Some(Piece::Data(d)) => {
                             f.consumed += d.len() as u64;
                             f.active = Instant::now();
+                            f.progress.confirm(f.offset + f.consumed, f.active);
                             st.ack(i);
                             if wanted {
                                 return Step::Got(d);
@@ -1551,7 +1547,7 @@ impl Reader {
                 st.fetches.push(Fetch {
                     id,
                     listing: l.clone(),
-                    first: self.index,
+                    progress: Progress::new(true, l.files.len() as u32 - self.index, self.taken, l.total_from(self.index)),
                     offset: self.taken,
                     rx_index: self.index,
                     rx_offset: self.taken,
@@ -2687,7 +2683,9 @@ pub(crate) mod tests {
     fn it_goes_on_in_the_middle_of_a_file() {
         for end in [End::Viewer, End::Host] {
             let (b, l, got) = Both::broken_off(end, &[3_000_000, 50], 1_000_000);
+            assert_eq!(b.paste.progress()[0].done, 1_000_000);
             b.lose();
+            assert!(b.paste.progress().is_empty());
             assert!(b.paste.current().is_none() && b.paste.waits(), "nothing new can be pasted meanwhile");
             std::thread::sleep(Duration::from_millis(100));
             assert!(!got.is_finished(), "it waits");
@@ -2698,6 +2696,8 @@ pub(crate) mod tests {
             }
             assert!(got.join().unwrap() == b.whole(0));
             assert_eq!(b.fetches(), [(0, 1_000_000)], "from the next byte on");
+            let progress = b.paste.progress()[0];
+            assert_eq!((progress.done, progress.total), (3_000_000, 3_000_050));
             assert_eq!(b.resumes(), usize::from(end == End::Viewer), "a host never asks");
             // Another program, with the list of before: the next file.
             assert!(b.read(&l, 1) == b.whole(1));
