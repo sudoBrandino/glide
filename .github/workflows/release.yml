@@ -30,11 +30,11 @@ name: Release
 #           AZURE_SIGNING_ACCOUNT, AZURE_CERT_PROFILE      Azure Artifact Signing
 #   or      SIGNPATH_API_TOKEN (secret) with the repository variables SIGNPATH_ORGANIZATION_ID,
 #           SIGNPATH_PROJECT_SLUG, SIGNPATH_SIGNING_POLICY_SLUG,
-#           SIGNPATH_EXES_ARTIFACT_CONFIGURATION_SLUG, SIGNPATH_MSI_ARTIFACT_CONFIGURATION_SLUG
-#                                                     SignPath (SignPath Foundation certificate,
-#                                                     docs/RELEASING.md); used instead of Azure
-#                                                     when both are set. Nothing changes until
-#                                                     all six are set; final X.Y.Z tags only.
+#           SIGNPATH_EXES_ARTIFACT_CONFIGURATION_SLUG, SIGNPATH_MSI_ARTIFACT_CONFIGURATION_SLUG,
+#           SIGNPATH_MSI_EXES_ARTIFACT_CONFIGURATION_SLUG
+#                                                     SignPath takes precedence on final X.Y.Z tags.
+#                                                     An existing six-value setup must add the last
+#                                                     variable before signing the new MSI payload.
 #
 # Third-party actions are pinned to commit SHAs, as in ci.yml. No caches: release builds start
 # clean so nothing a pull-request build wrote can reach a release.
@@ -67,6 +67,7 @@ on:
     paths:
       - VERSION
       - tools/release.sh
+      - tools/test_ci_workflows.py
       - tools/glide_update.py
       - tools/test_mac_packaging.py
       - tools/disk_image.py
@@ -88,6 +89,10 @@ on:
       - install.sh
       - install.ps1
       - packaging/**
+      - windows/Cargo.toml
+      - windows/build.rs
+      - windows/src/bin/glide-secure.rs
+      - windows/src/secure/**
       - windows/tests/release-files.ps1
       - windows/tests/offered_caps.py
       - .github/workflows/release.yml
@@ -455,18 +460,19 @@ jobs:
           echo "GLIDE_FUZZ_SEED=$GLIDE_FUZZ_SEED"
           cargo test --locked
 
-  # Cross-build on Linux (the same MinGW build as tools/release.sh viewer); the windows job signs
-  # the exes, zips them and builds the MSI.
+  # The ZIP (also the updater) and Store use only windows-exes. The all-users MSI has
+  # its own Cargo target directory and artifact, including the opt-in service.
   windows-build:
     permissions:
       contents: read
     name: Windows exes (MinGW cross-build)
     needs: check
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     outputs:
-      # For SignPath, which fetches the unsigned exes from this artifact (built here, from source).
+      # For SignPath, which fetches the unsigned exes from these artifacts (built here, from source).
       exes-artifact-id: ${{ steps.exes.outputs.artifact-id }}
+      msi-exes-artifact-id: ${{ steps.msi-exes.outputs.artifact-id }}
     env:
       GLIDE_RELEASE_OUT: ${{ github.workspace }}/out
     steps:
@@ -476,13 +482,25 @@ jobs:
       - name: Install MinGW-w64
         run: sudo apt-get update -qq && sudo apt-get install -y -qq gcc-mingw-w64-x86-64
       - *rust-toolchain
-      - name: Cross-build (tests run in rust-test)
-        run: GLIDE_SKIP_TESTS=1 tools/release.sh viewer-build
+      - name: Cross-build both sets of programs (tests run in rust-test)
+        env:
+          GLIDE_SKIP_TESTS: "1"
+        run: |
+          mkdir "$GLIDE_RELEASE_OUT"  # refuse stale signing inputs
+          tools/release.sh viewer-build
+          tools/release.sh msi-build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: exes
         with:
           name: windows-exes
           path: out/windows/*.exe
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: msi-exes
+        with:
+          name: windows-msi-exes
+          path: out/windows-msi/*.exe
           if-no-files-found: error
           retention-days: 3
 
@@ -496,10 +514,12 @@ jobs:
     name: Windows (sign, zip, MSI)
     needs: [check, rust-test, windows-build]
     runs-on: windows-latest
-    # Two SignPath requests, each waiting up to an hour for approval, plus packaging.
-    timeout-minutes: 150
+    # Three SignPath requests, each waiting up to an hour for approval, plus packaging.
+    timeout-minutes: 210
     outputs: &windows-outputs
       signed: ${{ steps.signed.outputs.signed }}
+      payload: ${{ steps.signed.outputs.payload }}
+      msi-hash: ${{ steps.signed.outputs.msi-hash }}
     defaults: &windows-defaults
       run:
         shell: bash
@@ -511,15 +531,28 @@ jobs:
           persist-credentials: false
       # Both platforms' secrets, before anything is signed.
       - name: Signing preflight
-        run: tools/signing-preflight.sh
+        env:
+          MSI_EXES_CONFIG: ${{ vars.SIGNPATH_MSI_EXES_ARTIFACT_CONFIGURATION_SLUG }}
+        run: |
+          tools/signing-preflight.sh
+          if [[ "$HAS_SIGNPATH_SIGNING" == true && -z "$MSI_EXES_CONFIG" ]]; then
+            echo "::error::SignPath needs SIGNPATH_MSI_EXES_ARTIFACT_CONFIGURATION_SLUG for the four MSI programs"
+            exit 1
+          fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-exes
           path: out/windows
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-msi-exes
+          path: out/windows-msi
       - name: Build commit (as the exes record it)
         run: echo "GLIDE_BUILD_COMMIT=${GITHUB_SHA:0:12}" >> "$GITHUB_ENV"
-      # SignPath (docs/RELEASING.md): the exes as uploaded by windows-build, signed after the
-      # maintainer approves the request in SignPath; the signed files replace out/windows/*.exe.
+      # SignPath on final tags requires three approved configurations. Keep the existing
+      # three-file ZIP and outer MSI configurations. The new MSI EXES configuration must
+      # require the same three names plus glide-secure.exe at the archive root, all signed
+      # with the same product and version restrictions. Never fall back to unsigned inputs.
       - name: Sign the exes (SignPath)
         if: env.HAS_SIGNPATH_SIGNING == 'true'
         uses: SignPath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
@@ -533,6 +566,21 @@ jobs:
           wait-for-completion: true
           wait-for-completion-timeout-in-seconds: 3600   # waits for the manual approval
           output-artifact-directory: out/windows
+      - name: Sign the MSI programs (SignPath)
+        if: env.HAS_SIGNPATH_SIGNING == 'true'
+        uses: SignPath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.SIGNPATH_API_TOKEN || '' }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_MSI_EXES_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ needs.windows-build.outputs.msi-exes-artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600   # waits for the manual approval
+          output-artifact-directory: out/windows-msi
+      # Azure uses the same certificate profile for all seven explicit paths and the outer
+      # MSI. It also supports prerelease tags, where the MSI drops the version suffix.
       - name: Sign the exes (Azure Artifact Signing)
         if: env.HAS_AZURE_SIGNING == 'true' && env.HAS_SIGNPATH_SIGNING != 'true'
         uses: Azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
@@ -547,6 +595,10 @@ jobs:
             ${{ github.workspace }}\out\windows\Glide.exe
             ${{ github.workspace }}\out\windows\glide-client.exe
             ${{ github.workspace }}\out\windows\glide-host.exe
+            ${{ github.workspace }}\out\windows-msi\Glide.exe
+            ${{ github.workspace }}\out\windows-msi\glide-client.exe
+            ${{ github.workspace }}\out\windows-msi\glide-host.exe
+            ${{ github.workspace }}\out\windows-msi\glide-secure.exe
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
@@ -555,11 +607,10 @@ jobs:
           cache-dependencies: false   # no caches in release builds (header)
       - name: Zip
         run: tools/release.sh viewer-zip
-      # The MSI embeds the exes signed above (packaging/windows/build-msi.ps1, WiX Toolset v5
-      # pinned there).
+      # WiX installs the services disabled on first install and retains prior setup on upgrade.
       - name: Build the MSI
         shell: pwsh
-        run: packaging/windows/build-msi.ps1 -StrictIce
+        run: packaging/windows/build-msi.ps1 -SecureScreens -StrictIce -ExeDir out/windows-msi
       - name: Upload the MSI for SignPath
         id: msi-unsigned
         if: env.HAS_SIGNPATH_SIGNING == 'true'
@@ -604,14 +655,19 @@ jobs:
         id: signed
         shell: pwsh
         run: |
-          $files = @(Get-ChildItem out\windows\*.exe) + @(Get-ChildItem out\Glide-*-windows-x64.msi)
+          $msi = @(Get-Item out/Glide-*-windows-x64.msi)
+          if ($msi.Count -ne 1) { throw 'expected one MSI' }
+          $files = @(Get-ChildItem out/windows/*.exe, out/windows-msi/*.exe -File) + $msi
+          if ($files.Count -ne 8) { throw 'expected seven programs and one MSI' }
           $all = $true
           foreach ($f in $files) {
             $s = Get-AuthenticodeSignature $f.FullName
-            "{0}: {1} {2}" -f $f.Name, $s.Status, $s.SignerCertificate.Subject
+            "{0}: {1} {2}" -f $f.FullName, $s.Status, $s.SignerCertificate.Subject
             if ($s.Status -ne 'Valid') { $all = $false }
           }
           if (($env:HAS_AZURE_SIGNING -eq 'true' -or $env:HAS_SIGNPATH_SIGNING -eq 'true') -and -not $all) { Write-Error "signing was configured but a file is not validly signed"; exit 1 }
+          "payload=$(packaging/windows/release-payload.ps1 -ZipDir out/windows -MsiDir out/windows-msi)" >> $env:GITHUB_OUTPUT
+          "msi-hash=$((Get-FileHash -Algorithm SHA256 -LiteralPath $msi[0].FullName).Hash)" >> $env:GITHUB_OUTPUT
           "signed=$(if ($all) { '1' } else { '0' })" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -635,14 +691,17 @@ jobs:
     env: *signing-env
     steps: *windows-steps
 
-  # What `publish` gets from the Windows job, as it will be downloaded: nothing that isn't released yet
-  # is in the zip or the MSI. A job of its own, so that nothing here runs beside the signing secrets.
+  # Check the actual downloads on a separate runner without the signing secrets.
+  # Only the all-users MSI may have Secure Screens.
   windows-files:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions: &files-permissions
       contents: read
     name: Windows files have nothing unreleased
     needs: windows
+    env:
+      EXPECTED_PAYLOAD: ${{ needs.windows.outputs.payload }}
+      EXPECTED_MSI_HASH: ${{ needs.windows.outputs.msi-hash }}
     runs-on: windows-latest
     timeout-minutes: 15
     defaults: &files-defaults
@@ -661,17 +720,27 @@ jobs:
           python-version: "3.12"
       - run: |
           python -m pip install --only-binary=:all: --require-hashes -r tools/requirements.txt
-      - run: |
+      - name: Match each download to its signing inputs and check the package contents
+        run: |
+          $msi = (Get-Item out/Glide-*-windows-x64.msi).FullName
+          if ((Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash -ne $env:EXPECTED_MSI_HASH) { throw 'MSI changed after signing' }
           Expand-Archive (Get-Item out/Glide-*-windows-x64.zip).FullName out/zip
-          $exes = @(Get-ChildItem out/zip -Recurse -Filter *.exe)
-          if (-not $exes) { throw 'no programs in the zip' }
-          windows/tests/release-files.ps1 -Exe $exes.FullName -Msi (Get-Item out/Glide-*.msi).FullName
+          $dir = Join-Path $env:RUNNER_TEMP 'msi-payload'
+          $p = Start-Process msiexec.exe -ArgumentList '/a', "`"$msi`"", '/qn', "TARGETDIR=`"$dir`"" -Wait -PassThru
+          if ($p.ExitCode) { throw "cannot unpack the MSI (msiexec $($p.ExitCode))" }
+          $payload = packaging/windows/release-payload.ps1 -ZipDir out/zip -MsiDir $dir
+          if ($payload -cne $env:EXPECTED_PAYLOAD) { throw 'ZIP or MSI programs differ from their signing inputs' }
+          $exes = @(Get-ChildItem out/zip -Recurse -File -Filter *.exe)
+          windows/tests/release-files.ps1 -Exe $exes.FullName -Msi $msi -SecureScreens
 
   windows-files-dry-run:
     if: ${{ !(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) }}
     permissions: *files-permissions
     name: Windows dry run files have nothing unreleased
     needs: windows-dry-run
+    env:
+      EXPECTED_PAYLOAD: ${{ needs.windows-dry-run.outputs.payload }}
+      EXPECTED_MSI_HASH: ${{ needs.windows-dry-run.outputs.msi-hash }}
     runs-on: windows-latest
     timeout-minutes: 15
     defaults: *files-defaults

@@ -1,9 +1,11 @@
 """Exercise CI decisions offline using the workflow scripts and disposable Git history."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 import yaml
@@ -109,6 +111,90 @@ package_steps = ci["packages"]["steps"]
 check, = [s for s in package_steps if "release-files.ps1 -Msix" in s.get("run", "")]
 upload, = [s for s in package_steps if s.get("with", {}).get("name") == "glide-msix-x64"]
 assert f"steps.{check['id']}.outcome == 'success'" in upload["if"]
+
+
+# Exercise the real release commands with tiny stand-ins. A build produces only the requested
+# binaries, each carrying the exact Cargo flags, so a stale or swapped program is visible.
+build = release["windows-build"]
+pack = release["windows"]
+ordinary = {"Glide.exe", "glide-client.exe", "glide-host.exe"}
+service = ordinary | {"glide-secure.exe"}
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    (root / "tools").mkdir()
+    (root / "windows").mkdir()
+    for file in ("tools/release.sh", "tools/version.sh", "tools/build-env.sh", "tools/mac-sign.sh",
+                 "VERSION", "LICENSE", "THIRD_PARTY_NOTICES.txt"):
+        shutil.copy(file, root / file)
+    (root / "cargo").write_text("""#!/bin/bash
+set -eu
+args="$*"
+while (( $# )); do
+  case "$1" in
+    --target-dir) dir="$2" ;;
+    --target) target="$2" ;;
+    --bin) mkdir -p "$dir/$target/release"; echo "$args" > "$dir/$target/release/$2.exe" ;;
+  esac
+  shift
+done
+""")
+    objdump = root / "x86_64-w64-mingw32-objdump"
+    objdump.write_text("#!/bin/bash\necho 'DLL Name: KERNEL32.dll'\n")
+    for tool in (objdump, root / "cargo"):
+        tool.chmod(0o755)
+    cross, = [s for s in build["steps"] if "viewer-build" in s.get("run", "")]
+    env = {**os.environ, **cross["env"], "GLIDE_RELEASE_OUT": str(root / "out"), "GLIDE_BUILD_COMMIT": "fixture",
+           "GLIDE_BUILD_ENV": os.devnull, "PATH": directory + os.pathsep + os.environ["PATH"]}
+    subprocess.run(["bash", "-e", "-c", cross["run"] + "\n" + step(pack, "Zip")], cwd=root, env=env, check=True)
+    uploads = {s["with"]["name"]: s for s in build["steps"] if "id" in s and "path" in s.get("with", {})}
+    for artifact, names in [("windows-exes", ordinary), ("windows-msi-exes", service)]:
+        files = list(root.glob(uploads[artifact]["with"]["path"]))
+        assert {f.name for f in files} == names
+        for file in files:
+            flags = file.read_text().split()
+            assert {"--locked", "--release", "--no-default-features"} <= set(flags)
+            assert "--all-features" not in flags and "test-hooks" not in flags
+            assert ("secure-screens" in flags) == (names == service)
+            target = root / "windows/target"
+            assert Path(flags[flags.index("--target-dir") + 1]) == (target / "msi" if names == service else target)
+    archive, = (root / "out").glob("*-windows-x64.zip")
+    with zipfile.ZipFile(archive) as z:
+        assert {f for f in z.namelist() if f.endswith(".exe")} == ordinary
+        for name in ordinary:
+            assert z.read(name) == (root / "out/windows" / name).read_bytes()
+    # A previous build's service must never reach the ZIP signer.
+    (root / "out/windows/glide-secure.exe").touch()
+    assert subprocess.run(["bash", "-e", "-c", cross["run"]], cwd=root, env=env, capture_output=True).returncode
+
+
+def downloads(job):
+    return {s["with"]["name"]: s["with"]["path"] for s in job["steps"]
+            if s.get("uses", "").startswith("actions/download-artifact@")}
+
+
+assert downloads(release["windows-msix"]) == {"windows-exes": "out/windows"}
+assert downloads(pack) == {"windows-exes": "out/windows", "windows-msi-exes": "out/windows-msi"}
+assert "-SecureScreens -StrictIce -ExeDir out/windows-msi" in step(pack, "Build the MSI")
+signpath = [s["with"] for s in pack["steps"] if s.get("uses", "").startswith("SignPath/")]
+assert len(signpath) == 3
+for request, (artifact, path) in zip(signpath, downloads(pack).items()):
+    key = uploads[artifact]["id"] + "-artifact-id"
+    assert request["github-artifact-id"] == "${{ needs.windows-build.outputs." + key + " }}"
+    assert request["output-artifact-directory"] == path
+assert len({s["artifact-configuration-slug"] for s in signpath}) == 3
+assert signpath[1]["artifact-configuration-slug"] == "${{ vars.SIGNPATH_MSI_EXES_ARTIFACT_CONFIGURATION_SLUG }}"
+assert signpath[2]["github-artifact-id"] == "${{ steps.msi-unsigned.outputs.artifact-id }}"
+azure, = [s["with"]["files"] for s in pack["steps"] if "files" in s.get("with", {})]
+assert {p.split("\\out\\")[-1] for p in azure.splitlines()} == (
+    {"windows\\" + name for name in ordinary} | {"windows-msi\\" + name for name in service})
+assert release["windows-files"]["steps"] == release["windows-files-dry-run"]["steps"]
+for suffix in ("", "-dry-run"):
+    verify = release["windows-files" + suffix]
+    assert verify["needs"] == "windows" + suffix
+    assert "windows-files" + suffix in release["publish" + suffix]["needs"]
+    assert verify["env"]["EXPECTED_PAYLOAD"] == "${{ needs.windows" + suffix + ".outputs.payload }}"
+    assert verify["env"]["EXPECTED_MSI_HASH"] == "${{ needs.windows" + suffix + ".outputs.msi-hash }}"
+    assert "release-files.ps1 -Exe $exes.FullName -Msi $msi -SecureScreens" in verify["steps"][-1]["run"]
 
 
 def run(script, ok=True, **env):
