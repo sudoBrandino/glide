@@ -24,6 +24,15 @@ if cmd == "xcrun":
     assert "APPLE_API_KEY_P8" not in os.environ
 if cmd == "uname":
     print("Darwin")
+elif cmd == "xcodebuild":
+    assert args == ["-version"]
+    print("Xcode 27.3")
+    print("Build version", "27C5021a" if fail == "beta" else "27C47")
+elif cmd == "file":
+    print("Mach-O" if Path(args[-1]).suffix == ".dylib" else "data")
+elif cmd == "lipo":
+    assert args[1:] == ["-verify_arch", "arm64"]
+    sys.exit(fail == Path(args[0]).name)
 elif cmd == "security":
     if args[0] == "unlock-keychain":
         sys.exit(fail == "unlock")
@@ -87,7 +96,7 @@ class Packaging(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        for tool in "uname security codesign plutil ditto xcrun spctl pkgutil".split():
+        for tool in "uname xcodebuild file lipo security codesign plutil ditto xcrun spctl pkgutil".split():
             path = self.root / tool
             path.write_text(STUB)
             path.chmod(0o755)
@@ -119,11 +128,30 @@ class Packaging(unittest.TestCase):
         self.assertEqual(set(self.root.iterdir()), before, result.stdout)
         return calls.read_text()
 
+    def test_xcode_build_number(self):
+        for check in [TOOLS / "check-xcode.sh", TOOLS.parent / "ios/ci_scripts/ci_pre_xcodebuild.sh"]:
+            self.run_script(check, success=True)
+            self.run_script(check, fail="beta", diagnostic="27C47")
+
+    def test_apple_silicon_in_nested_code(self):
+        app = self.root / "Test Glide.app"
+        exe = app / "Contents/MacOS/Glide"
+        lib = app / "Contents/Frameworks/An old plug-in.dylib"
+        for f in [exe, lib]:
+            f.parent.mkdir(parents=True)
+            f.touch()
+        (app / "Contents/data").touch()
+        check = TOOLS / "check-mac-native.sh"
+        calls = self.run_script(check, app, success=True)
+        self.assertEqual(calls.count("lipo "), 2)
+        for f in [exe, lib]:
+            self.run_script(check, app, fail=f.name, diagnostic="Missing native Apple silicon code")
+
     def test_failed_native_selftest_stops_before_signing(self):
         # Use a private build tree so this test never invokes Swift or modifies a real build.
         tools = self.root / "tools"
         tools.mkdir()
-        for name in ("version.sh", "build-env.sh", "release.sh", "make-host-app.sh", "mac-sign.sh"):
+        for name in ("version.sh", "build-env.sh", "release.sh", "check-xcode.sh", "make-host-app.sh", "mac-sign.sh"):
             shutil.copy(TOOLS / name, tools)
         (self.root / "VERSION").write_text(VERSION)
         binary = self.root / "mac/.build/arm64-apple-macosx/release/glide-selftest"

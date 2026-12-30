@@ -61,6 +61,7 @@ check(True, lost, dict(conclusion="success"), name=ios)
 check(False, lost, dict(failed, steps=[failed]), name=ios)
 check(False, lost, name=ios, newest=dict(id=43))
 
+check(True, dict(lost, labels=["xcode-27"]), report)
 check(True, queued, report)
 check(True, queued, lost, report)
 check(True, queued, dict(report, name="CI without a Mac (not enough to merge)"))

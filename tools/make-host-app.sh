@@ -44,7 +44,7 @@ else
   host_arch="$(uname -m)"
   for arch in $GLIDE_HOST_ARCHS; do
     # The selftest runs natively. Only glide-host goes into lipo.
-    args=(-c release --build-system native --triple "$arch-apple-macosx14.0")
+    args=(-c release --build-system native --triple "$arch-apple-macosx15.0")
     if [[ "$arch" != "$host_arch" ]]; then
       args+=(--product glide-host)
     fi
@@ -99,7 +99,7 @@ cat > "$OUT/Contents/Info.plist" <<PLIST
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>GlideCommit</key><string>$GLIDE_BUILD_COMMIT</string>
-  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <key>NSHighResolutionCapable</key><true/>

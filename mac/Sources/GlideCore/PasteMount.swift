@@ -80,11 +80,8 @@ public final class PasteMount: @unchecked Sendable {
     /// Mounts and unmounts, one after the other.
     private let queue = DispatchQueue(label: "glide.files.mount", qos: .userInitiated)
 
-    /// False on a macOS where nobody has tried this yet, and once macOS has refused twice in a row. Then this Mac
-    /// doesn't say that it can do this, and copied files go to the download folder as before.
-    public static var works: Bool { tried && lock.withLock { refusals < 2 } }
-    /// macOS 14 waits for a try by hand. Nothing else has to change to let it in, but the docs name macOS 15.
-    private static var tried: Bool { if #available(macOS 15, *) { return true } else { return false } }
+    /// After two consecutive refusals, send copied files to the download folder instead.
+    public static var works: Bool { lock.withLock { refusals < 2 } }
     private static let lock = NSLock()
     private static var refusals = 0
     private static let reads = NSLock()

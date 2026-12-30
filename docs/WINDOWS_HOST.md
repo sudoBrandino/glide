@@ -534,7 +534,7 @@ rules, with Glide 1.0 or later on it. There, Ctrl+Alt+Shift+X cancels.
   pasted. In a session managed by Glide Cloud, the clipboard and files must be allowed toward the viewer.
 
 It works the same for a Linux computer, and the other way round when that computer controls the Mac. It needs Glide 1.0
-or later and macOS 15 or later on the Mac. With macOS 14, or without that permission, the files go to its download folder:
+or later and macOS 15 or later on the Mac. Without that permission, the files go to its download folder:
 press ⌃⌥⇧V in the session, or on a PC that controls the Mac choose **Files → Send files to the Mac…** (on Linux: **Send
 files copied here to the Mac**).
 A paste goes on after a lost connection only with 1.0 or later on both. With 1.0.0 that is only a paste on a Mac, of files

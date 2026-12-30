@@ -266,5 +266,5 @@ for (const name of ['light', 'dark']) {
   }
 }
 write('download-windows.svg', button('Download for Windows', 'Windows 10 or 11, 64-bit', true));
-write('download-mac.svg', button('Download for Mac', 'macOS 14 or later', false));
+write('download-mac.svg', button('Download for Mac', 'macOS 15 or later', false));
 console.log('Wrote README artwork to brand/readme/');

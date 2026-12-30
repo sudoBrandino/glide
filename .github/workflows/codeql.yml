@@ -113,9 +113,9 @@ jobs:
     name: Analyze (swift)
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.swift != 'false' }}
-    # Intel, because GitHub is short of arm64 Macs. The analysis reads the source, so the machine
-    # makes no difference to its results.
-    runs-on: macos-26-intel
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
     timeout-minutes: 60
     permissions:
       actions: read
@@ -131,6 +131,7 @@ jobs:
           build-mode: manual
       - name: Build Swift targets
         run: |
+          tools/check-xcode.sh
           (
             cd mac
             if ! swift build; then

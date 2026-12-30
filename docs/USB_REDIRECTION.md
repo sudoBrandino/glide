@@ -626,7 +626,7 @@ USB serial number), the picker shows it as not shared yet and asks once more.
 
 - **API:** `IOUSBHostControllerInterface` (IOUSBHost; an initializer that takes the controller's
   capabilities, a dispatch queue, an interrupt rate, and command, doorbell and interest handlers;
-  the SDK header carries no availability annotation, and Glide's own minimum is macOS 14;
+  the SDK header carries no availability annotation, and Glide's own minimum is macOS 15;
   [Apple](https://developer.apple.com/documentation/iousbhost/iousbhostcontrollerinterface)). Glide
   implements the controller, port, device and endpoint state machines it drives, in the host
   process. No DriverKit, no kext. Each session whose viewer set caps bit 18 creates its
@@ -1056,7 +1056,7 @@ other interfaces.
 Device classes
 HID (security keys) and smart card (CCID) by default. Keyboards and pointers are refused by
 default (a separate switch, off). Other non-isochronous classes only if the Mac's user turns them
-on. No isochronous transfers, no hubs. Glide requires macOS 14 or later.
+on. No isochronous transfers, no hubs. Glide requires macOS 15 or later.
 
 Security controls
 - Off by default on both computers. The PC's user picks each device for each session; the Mac

@@ -81,6 +81,9 @@ on:
       - tools/build-env.sh
       - tools/mac-sign.sh
       - tools/make-host-app.sh
+      - tools/check-xcode.sh
+      - ios/ci_scripts/ci_pre_xcodebuild.sh
+      - tools/check-mac-native.sh
       - tools/notarize.sh
       - install.sh
       - install.ps1
@@ -185,10 +188,7 @@ jobs:
       contents: read
     name: Mac (Glide.app, DMG, pkg)
     needs: [check, rust-test, windows-build]
-    # First attempt uses Apple silicon (macos-latest); if GitHub cancels it waiting for a runner,
-    # a retry builds the same universal binary (arm64 + x86_64 via lipo) on Intel, where runners
-    # are much easier to acquire (same pattern as ci.yml).
-    runs-on: ${{ github.run_attempt > 1 && 'macos-26-intel' || 'macos-latest' }}
+    runs-on: xcode-27
     # The app goes to Apple first, then the DMG and installer together.
     timeout-minutes: 150
     outputs: &mac-outputs
@@ -211,6 +211,8 @@ jobs:
       # For each submission (tools/notarize.sh). Apple's first answer for Glide took 24 minutes.
       GLIDE_NOTARY_TIMEOUT: 45m
     steps: &mac-steps
+      - name: Select the release Xcode
+        run: echo "DEVELOPER_DIR=/Applications/Xcode_27.3.app/Contents/Developer" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -221,7 +223,7 @@ jobs:
       - name: Toolchain
         run: |
           sw_vers
-          xcode-select -p
+          tools/check-xcode.sh
           swift --version
 
       # A temporary keychain for whatever certificates there are. tools/mac-sign.sh and
@@ -423,9 +425,7 @@ jobs:
     permissions: *mac-permissions
     name: Mac dry run (unsigned)
     needs: [check, rust-test]
-    # Pull request and manual dry runs use Intel so they don't compete for scarce arm64 runners
-    # (builds the same universal arm64 + x86_64 app).
-    runs-on: macos-26-intel
+    runs-on: xcode-27
     timeout-minutes: 90
     outputs: *mac-outputs
     env: *signing-env

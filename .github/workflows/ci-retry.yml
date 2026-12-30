@@ -68,7 +68,7 @@ jobs:
               elif $run == "failure" and .conclusion == "cancelled"
                 and (.runner_name // "") == "" and (.runner_id // 0) == 0 and .steps == []
               then "unacquired"
-              elif (.runner_name // "") != "" and any(.labels[]?; startswith("macos-"))
+              elif (.runner_name // "") != "" and any(.labels[]?; startswith("macos-") or . == "xcode-27")
                 and any(.steps[]?; interrupted)
                 and all(.steps[]; passed or interrupted or (.status == "queued" and .conclusion == null))
                 and (($run == "failure" and .conclusion == "failure") or (.conclusion == "cancelled" and reached_limit))

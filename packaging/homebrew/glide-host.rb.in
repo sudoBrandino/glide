@@ -25,7 +25,7 @@ cask "glide-host" do
   end
 
   @ARCH_DEPENDS@
-  depends_on macos: :sonoma
+  depends_on macos: :sequoia
 
   app "Glide.app"
   binary "#{appdir}/Glide.app/Contents/Resources/glide-setup"

@@ -156,6 +156,7 @@ arch_name() {
 
 cmd_host() (
   [[ "$(uname -s)" == Darwin ]] || die "the host app can only be built on macOS"
+  "$ROOT/tools/check-xcode.sh"
   check_release_identity GLIDE_BUNDLE_ID "$GLIDE_BUNDLE_ID" "$DEFAULT_BUNDLE_ID"
   mkdir -p "$OUT"
   export GLIDE_HOST_ARCHS="${GLIDE_HOST_ARCHS:-arm64 x86_64}"
@@ -192,6 +193,10 @@ unpack_release_app() {
   [[ "$(glide_plist_get "$plist" :CFBundleExecutable)" == Glide ]] || die "$zip: expected executable Glide"
   [[ "$(glide_plist_get "$plist" :CFBundleIdentifier)" == "$GLIDE_BUNDLE_ID" ]] || die "$zip: expected bundle id $GLIDE_BUNDLE_ID"
   [[ "$(arch_name "$app/Contents/MacOS/Glide")" == "$arch" ]] || die "$zip: expected architecture $arch"
+  [[ "$(glide_plist_get "$plist" :LSMinimumSystemVersion)" == 15.0 ]] || die "$zip: expected macOS 15.0 minimum"
+  if [[ "$arch" == universal || "$arch" == arm64 ]]; then
+    "$ROOT/tools/check-mac-native.sh" "$app"
+  fi
 }
 
 # The installer package for MDM (docs/DEPLOYMENT.md), from the (notarized, stapled) zip: Glide.app
@@ -484,8 +489,8 @@ cmd_notes() {
     echo "|---|---|"
     for z in "$OUT"/"$MAC_PREFIX"-*.dmg "$OUT"/"$MAC_PREFIX"-*.zip "$OUT"/"$MAC_PREFIX"-*.pkg; do
       [[ -e "$z" ]] || continue
-      desc="macOS 14+ on Apple silicon"
-      [[ "$z" == *-universal.* ]] && desc="macOS 14+, Apple silicon and Intel"
+      desc="macOS 15+ on Apple silicon"
+      [[ "$z" == *-universal.* ]] && desc="macOS 15+, Apple silicon and Intel"
       case "$(basename "$z")" in
         *.dmg) echo "| \`$(basename "$z")\` | **Mac, start here:** open it, drag Glide to Applications, open it. One app to control other computers and, if you turn it on, to be controlled. Replaces Glide Host and Glide Viewer. $desc |" ;;
         *.zip) echo "| \`$(basename "$z")\` | Glide.app as a zip (install script, Homebrew), $desc$([[ $notarized == 1 ]] || echo ". Not notarized") |" ;;
