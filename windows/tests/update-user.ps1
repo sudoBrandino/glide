@@ -173,7 +173,8 @@ try {
     # app running and bring the listener back without another launch.
     $started = [regex]::Matches((Read-Log), 'started the host agent \(process (\d+)\)')
     if (-not $started.Count) { throw 'no host agent in app.log' }
-    $agent = [int]$started[-1].Groups[1].Value
+    # Windows PowerShell 5.1 passes negative indexes straight to MatchCollection.
+    $agent = [int]$started[$started.Count - 1].Groups[1].Value
     $child = Get-Glide | Where-Object Id -eq $agent
     $app = Get-Glide | Where-Object Id -ne $agent
     if (-not $child -or @($app).Count -ne 1) { throw 'expected one app and its host agent' }
