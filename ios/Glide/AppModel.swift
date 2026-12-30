@@ -72,6 +72,7 @@ final class AppModel: ObservableObject {
     func isPaired(_ c: SavedConnection) -> Bool { key(c) != nil }
     /// The server through which the computer said it can be reached. Only its name: the link has a key in it.
     func meetingPoint(_ c: SavedConnection) -> String? { c.target.flatMap { config.pinnedHosts[$0.pinKey]?.away }.flatMap { AwayLink($0)?.name } }
+    func savedAddresses(_ c: SavedConnection, draft: ComputerDraft) -> SavedAddresses? { SavedAddresses(for: c, draft: draft, in: config) }
     func picture(_ c: SavedConnection) -> UIImage? { key(c).flatMap { pictures[$0] } }
     var showsPictures: Bool { !pictures.isEmpty }
 
