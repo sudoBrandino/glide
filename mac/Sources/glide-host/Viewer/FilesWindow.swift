@@ -20,7 +20,11 @@ final class FilesWindow: NSObject, @unchecked Sendable {
     private var ticker: Timer?
     /// What the status line says for a moment instead of the counts.
     private var note: (text: String, until: Date)?
-    private var shown: [FolderEntry] = [], shownPlaces: [FolderEntry] = []
+    private let search = NSSearchField(), countLabel = NSTextField(labelWithString: "")
+    private let listing = FilesListing()
+    private var shown: [FolderEntry] { listing.matches }
+    private var shownPlaces: [FolderEntry] = []
+    private var dropTarget: (revision: Int, id: UInt32)?
     /// While the lists are filled, a changed selection is not the person's.
     private var filling = false
 
@@ -33,7 +37,7 @@ final class FilesWindow: NSObject, @unchecked Sendable {
     init(link: FilesLink, label: String) {
         self.link = link; self.label = label
         browser = FileBrowser(peer: label)
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 880, height: 540), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+        window = FilesPanel(contentRect: NSRect(x: 0, y: 0, width: 880, height: 540), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
         super.init()
         promises.qualityOfService = .userInitiated
@@ -109,6 +113,31 @@ final class FilesWindow: NSObject, @unchecked Sendable {
         list.hasVerticalScroller = true
         list.hasHorizontalScroller = true
 
+        search.placeholderString = "Search this folder"
+        search.setAccessibilityLabel("Search this folder")
+        search.toolTip = "Find by name in this folder (⌘F). Press Escape to clear."
+        search.sendsSearchStringImmediately = true
+        search.target = self
+        search.action = #selector(searchChanged(_:))
+        search.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        countLabel.textColor = .secondaryLabelColor
+        countLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        let find = NSStackView(views: [search, countLabel])
+        find.edgeInsets = NSEdgeInsets(top: 6, left: 8, bottom: 6, right: 10)
+        (window as? FilesPanel)?.onFind = { [weak self] clear in
+            guard let self, self.search.isEnabled else { return false }
+            if clear {
+                guard !self.search.stringValue.isEmpty else { return false }
+                self.search.stringValue = ""
+                self.searchChanged(nil)
+                self.window.makeFirstResponder(self.table)
+            } else {
+                self.window.makeFirstResponder(self.search)
+                self.search.selectText(nil)
+            }
+            return true
+        }
+
         way.pathStyle = .standard
         way.isEditable = false
         way.target = self
@@ -139,12 +168,15 @@ final class FilesWindow: NSObject, @unchecked Sendable {
         for v in [spinner, notice, again] as [NSView] { cover.addArrangedSubview(v) }
 
         let main = NSView()
-        for v in [list, foot, cover] as [NSView] {
+        for v in [find, list, foot, cover] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             main.addSubview(v)
         }
         NSLayoutConstraint.activate([
-            list.topAnchor.constraint(equalTo: main.safeAreaLayoutGuide.topAnchor),
+            find.topAnchor.constraint(equalTo: main.safeAreaLayoutGuide.topAnchor),
+            find.leadingAnchor.constraint(equalTo: main.leadingAnchor),
+            find.trailingAnchor.constraint(equalTo: main.trailingAnchor),
+            list.topAnchor.constraint(equalTo: find.bottomAnchor),
             list.leadingAnchor.constraint(equalTo: main.leadingAnchor),
             list.trailingAnchor.constraint(equalTo: main.trailingAnchor),
             list.bottomAnchor.constraint(equalTo: foot.topAnchor),
@@ -176,11 +208,8 @@ final class FilesWindow: NSObject, @unchecked Sendable {
             guard let f = self?.link.files else { d.done?(nil); return }
             f.want(request, into: d.dir, only: d.only, done: d.done)
         }
-        browser.onMade = { [weak self] id in
-            guard let self, let i = self.shown.firstIndex(where: { $0.id == id }) else { return }
-            self.table.selectRowIndexes([i], byExtendingSelection: false)
-            self.table.scrollRowToVisible(i)
-        }
+        browser.onMade = { [weak self] in self?.listing.made($0) }
+        listing.onChange = { [weak self] in self?.showRows($0) }
         link.onState = { [weak self] in self?.changed($0) }
         link.onFolder = { [weak self] in self?.browser.handle($0) }
         link.onNotice = { [weak self] in self?.notice($0) }
@@ -199,21 +228,15 @@ final class FilesWindow: NSObject, @unchecked Sendable {
 
     private func update() {
         filling = true
-        defer { filling = false }
         if shownPlaces != browser.places {
             // While the connection is gone they stay, but can't be used.
             if !browser.places.isEmpty { shownPlaces = browser.places; places.reloadData() }
         }
         let here = browser.path.first.flatMap { p in shownPlaces.firstIndex { $0.name == p.name } }
         if places.selectedRow != here ?? -1 { places.selectRowIndexes(here.map { [$0] } ?? [], byExtendingSelection: false) }
-        places.isEnabled = link.state == .open
-        if shown != browser.entries {
-            let chosen = Set(table.selectedRowIndexes.compactMap { shown.indices.contains($0) ? shown[$0].id : nil })
-            shown = browser.entries
-            table.reloadData()
-            let rows = shown.indices.filter { chosen.contains(shown[$0].id) }
-            table.selectRowIndexes(IndexSet(rows), byExtendingSelection: false)
-        }
+        places.isEnabled = link.state == .open && !browser.places.isEmpty
+        filling = false
+        search.isEnabled = link.state == .open && browser.folder != nil
         window.title = browser.path.last?.name ?? label
         window.subtitle = browser.path.isEmpty ? "Files" : label
         way.pathItems = browser.path.enumerated().map { i, s in
@@ -222,6 +245,28 @@ final class FilesWindow: NSObject, @unchecked Sendable {
             item.image = Self.icon(folder: true, name: s.name, place: i == 0)
             return item
         }
+        updateRows()
+    }
+
+    @objc private func searchChanged(_ sender: Any?) {
+        if search.stringValue != listing.query { updateRows() }
+    }
+
+    private func updateRows() {
+        listing.update(browser, query: search.stringValue, selection: table.selectedRowIndexes)
+        if search.stringValue != listing.query { search.stringValue = listing.query }
+    }
+
+    private func showRows(_ selected: IndexSet) {
+        filling = true
+        table.deselectAll(nil)
+        table.isEnabled = listing.ready
+        table.reloadData()
+        table.selectRowIndexes(selected, byExtendingSelection: false)
+        if let row = selected.first { table.scrollRowToVisible(row) }
+        filling = false
+        countLabel.isHidden = !listing.hasQuery
+        countLabel.stringValue = listing.filtering ? "Searching…" : "\(shown.count) of \(browser.entries.count) listed"
         updateCover()
         updateStatus()
         window.toolbar?.validateVisibleItems()
@@ -236,10 +281,10 @@ final class FilesWindow: NSObject, @unchecked Sendable {
         case .open:
             if let p = browser.problem {
                 text = "\(label) can't show this folder: \(p)"; retry = true
-            } else if browser.loading, shown.isEmpty {
+            } else if browser.loading || listing.filtering, shown.isEmpty {
                 busy = true
             } else if shown.isEmpty {
-                text = "This folder is empty"
+                text = listing.hasQuery ? "No matching names in the list" : "This folder is empty"
             }
         }
         notice.stringValue = text
@@ -284,7 +329,7 @@ final class FilesWindow: NSObject, @unchecked Sendable {
 
     // MARK: What the person does
 
-    private var chosen: [FolderEntry] { table.selectedRowIndexes.compactMap { shown.indices.contains($0) ? shown[$0] : nil } }
+    private var chosen: [FolderEntry] { listing.chosen(table.selectedRowIndexes) }
     private var usable: Bool { link.state == .open && browser.problem == nil }
     private var canGet: Bool { usable && link.files?.state?.downloads == true && chosen.contains(where: FileBrowser.canGet) }
     private var canPut: Bool { usable && link.files?.state?.sends == true && browser.folder != nil }
@@ -298,8 +343,7 @@ final class FilesWindow: NSObject, @unchecked Sendable {
 
     /// Double-click: into a folder, or downloads the file.
     @objc private func openRow(_ sender: Any?) {
-        guard usable, shown.indices.contains(table.clickedRow) else { return }
-        let e = shown[table.clickedRow]
+        guard usable, let e = listing.entry(at: table.clickedRow) else { return }
         FileBrowser.canOpen(e) ? browser.open(e) : download([e], into: nil)
     }
 
@@ -312,7 +356,7 @@ final class FilesWindow: NSObject, @unchecked Sendable {
     @objc private func downloadChosen(_ sender: Any?) { download(chosen, into: nil) }
 
     @objc private func downloadTo(_ sender: Any?) {
-        let e = chosen
+        let e = chosen.filter(FileBrowser.canGet), revision = listing.revision
         guard canGet, window.attachedSheet == nil else { return }
         let p = NSOpenPanel()
         p.canChooseFiles = false
@@ -320,13 +364,18 @@ final class FilesWindow: NSObject, @unchecked Sendable {
         p.canCreateDirectories = true
         p.prompt = "Download"
         p.message = "Choose where to put \(e.count == 1 ? "“\(e[0].name)”" : "\(e.count) items")."
-        p.beginSheetModal(for: window) { [weak self] r in if r == .OK, let u = p.url { self?.download(e, into: u) } }
+        p.beginSheetModal(for: window) { [weak self] r in
+            guard let self, r == .OK, let u = p.url, self.listing.revision == revision,
+                  self.chosen.filter(FileBrowser.canGet) == e else { return }
+            self.download(e, into: u)
+        }
     }
 
     private func download(_ e: [FolderEntry], into dir: URL?) {
         guard usable, let f = link.files else { return }
         guard f.state?.downloads == true else { return say("\(label) doesn't send files to this Mac") }
-        browser.get(e.map(\.id), into: dir ?? f.downloadDir)
+        let ids = listing.downloadIDs(e, revision: listing.revision, in: browser)
+        if !ids.isEmpty { browser.get(ids, into: dir ?? f.downloadDir) }
     }
 
     @objc private func upload(_ sender: Any?) {
@@ -336,7 +385,11 @@ final class FilesWindow: NSObject, @unchecked Sendable {
         p.allowsMultipleSelection = true
         p.prompt = "Copy"
         p.message = "Choose files or folders to copy into “\(browser.path.last?.name ?? "")” on \(label)."
-        p.beginSheetModal(for: window) { [weak self] r in if r == .OK { self?.put(p.urls, nil) } }
+        let path = browser.path, files = link.files
+        p.beginSheetModal(for: window) { [weak self] r in
+            guard let self, r == .OK, self.link.files === files, self.browser.path == path else { return }
+            self.put(p.urls, nil)
+        }
     }
 
     private func put(_ urls: [URL], _ into: FolderEntry?, held: DropFolder? = nil) {
@@ -353,7 +406,11 @@ final class FilesWindow: NSObject, @unchecked Sendable {
         a.addButton(withTitle: "Create")
         a.addButton(withTitle: "Cancel")
         a.window.initialFirstResponder = field
-        a.beginSheetModal(for: window) { [weak self] r in if r == .alertFirstButtonReturn { self?.browser.makeFolder(field.stringValue) } }
+        let path = browser.path, files = link.files
+        a.beginSheetModal(for: window) { [weak self] r in
+            guard let self, r == .alertFirstButtonReturn, self.canPut, self.link.files === files, self.browser.path == path else { return }
+            self.browser.makeFolder(field.stringValue)
+        }
     }
 
     // MARK: Looks
@@ -433,8 +490,8 @@ extension FilesWindow: NSTableViewDataSource, NSTableViewDelegate {
 
     func tableViewSelectionDidChange(_ n: Notification) {
         guard !filling else { return }
-        if n.object as? NSTableView === places, link.state == .open, shownPlaces.indices.contains(places.selectedRow) {
-            browser.open(shownPlaces[places.selectedRow])
+        if n.object as? NSTableView === places, link.state == .open, browser.places.indices.contains(places.selectedRow) {
+            browser.open(browser.places[places.selectedRow])
         }
         updateStatus()
         window.toolbar?.validateVisibleItems()
@@ -448,16 +505,24 @@ extension FilesWindow: NSTableViewDataSource, NSTableViewDelegate {
     // MARK: Dragging in
 
     func tableView(_ t: NSTableView, validateDrop info: NSDraggingInfo, proposedRow row: Int, proposedDropOperation op: NSTableView.DropOperation) -> NSDragOperation {
-        guard t === table, canPut, info.draggingSource as? NSTableView !== table else { return [] }
+        dropTarget = nil
+        guard t === table, canPut, listing.ready, let folder = browser.folder, info.draggingSource as? NSTableView !== table else { return [] }
         // Onto a folder goes into it, anywhere else into the open one.
-        if op == .on, shown.indices.contains(row), FileBrowser.canOpen(shown[row]) { return .copy }
+        if op == .on, let entry = listing.entry(at: row), FileBrowser.canOpen(entry) {
+            dropTarget = (listing.revision, entry.id)
+            return .copy
+        }
+        dropTarget = (listing.revision, folder)
         t.setDropRow(-1, dropOperation: .on)
         return .copy
     }
 
     func tableView(_ t: NSTableView, acceptDrop info: NSDraggingInfo, row: Int, dropOperation: NSTableView.DropOperation) -> Bool {
-        guard t === table, canPut else { return false }
-        let into = shown.indices.contains(row) ? shown[row] : nil, board = info.draggingPasteboard
+        defer { dropTarget = nil }
+        let into = listing.entry(at: row)
+        guard t === table, canPut, listing.ready, let target = dropTarget, target.revision == listing.revision,
+              row == -1 || (dropOperation == .on && into != nil), target.id == (into?.id ?? browser.folder) else { return false }
+        let board = info.draggingPasteboard
         if let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
             put(urls, into)
             return true
@@ -481,18 +546,18 @@ extension FilesWindow: NSTableViewDataSource, NSTableViewDelegate {
     // MARK: Dragging out
 
     func tableView(_ t: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
-        guard t === table, usable, link.files?.state?.downloads == true, shown.indices.contains(row), FileBrowser.canGet(shown[row]) else { return nil }
-        let e = shown[row], type = Self.kind(folder: FileBrowser.canOpen(e), name: e.name)
+        guard t === table, usable, link.files?.state?.downloads == true, let e = listing.entry(at: row), FileBrowser.canGet(e) else { return nil }
+        let type = Self.kind(folder: FileBrowser.canOpen(e), name: e.name)
         let p = NSFilePromiseProvider(fileType: type.identifier, delegate: self)
-        p.userInfo = Promised(entry: e, path: browser.path)
+        p.userInfo = Promised(entry: e, revision: listing.revision)
         return p
     }
 }
 
 /// A thing that was dragged out, until the other program wants it.
 private final class Promised: NSObject {
-    let entry: FolderEntry, path: [FileBrowser.Step]
-    init(entry: FolderEntry, path: [FileBrowser.Step]) { self.entry = entry; self.path = path }
+    let entry: FolderEntry, revision: Int
+    init(entry: FolderEntry, revision: Int) { self.entry = entry; self.revision = revision }
 }
 
 extension FilesWindow: NSFilePromiseProviderDelegate {
@@ -514,11 +579,12 @@ extension FilesWindow: NSFilePromiseProviderDelegate {
             guard let first = saved?.first else { return done(failed) }
             do { try FileManager.default.moveItem(at: first, to: url); done(nil) } catch { done(error) }
         }
-        let path = what.path, id = what.entry.id
+        let revision = what.revision, entry = what.entry
         DispatchQueue.main.async { [weak self] in
-            // Its number is good while the folder it was in is still open.
-            guard let self, self.usable, self.browser.path == path else { return end(nil) }
-            self.browser.get([id], into: dir, done: end)
+            guard let self, self.usable, self.link.files?.state?.downloads == true else { return end(nil) }
+            let ids = self.listing.downloadIDs([entry], revision: revision, in: self.browser)
+            guard !ids.isEmpty else { return end(nil) }
+            self.browser.get(ids, into: dir, done: end)
         }
     }
 }
@@ -579,7 +645,7 @@ extension FilesWindow: NSToolbarDelegate, NSToolbarItemValidation, NSMenuDelegat
     }
 
     func menuNeedsUpdate(_ m: NSMenu) {
-        let r = table.clickedRow
+        let r = listing.entry(at: table.clickedRow) == nil ? -1 : table.clickedRow
         if r >= 0, !table.selectedRowIndexes.contains(r) { table.selectRowIndexes([r], byExtendingSelection: false) }
         m.removeAllItems()
         func add(_ title: String, _ a: Selector, on: Bool = false) {
@@ -610,5 +676,20 @@ extension FilesWindow: NSWindowDelegate {
         let f = onEnd
         onEnd = nil
         DispatchQueue.main.async { f?() }
+    }
+}
+
+/// Keep shortcuts in this window, including when the table or the sidebar has focus.
+private final class FilesPanel: NSWindow {
+    var onFind: ((_ clear: Bool) -> Bool)?
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, attachedSheet == nil {
+            let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            if flags == .command, event.charactersIgnoringModifiers == "f", onFind?(false) == true { return }
+            if flags.isEmpty, event.keyCode == 53, (firstResponder as? NSTextView)?.hasMarkedText() != true,
+               onFind?(true) == true { return }
+        }
+        super.sendEvent(event)
     }
 }
