@@ -888,6 +888,8 @@ enum InputCmd {
     Msg(ClientMsg),
     /// A new connection: nothing is held back or held down.
     NewHost,
+    /// Bind writes to this connection in queue order, even if the worker is several batches behind.
+    Connected(Sender),
     /// Whether the host's screen takes input (§3.7). Opens for what is queued after it.
     Gate { open: bool },
     /// After the input queued before it: send `ReleaseAll` on `sender`, shut it down, and
@@ -908,71 +910,76 @@ pub(crate) fn start_input_thread(shared: Arc<Shared>, at_start: fn()) {
     }
     let _ = std::thread::Builder::new().name("glide-input".into()).spawn(move || {
         at_start();
-        let mut gate = InputGate::default();
+        let mut queue = InputQueue::default();
         while let Ok(first) = rx.recv() {
-            // Everything queued meanwhile (while the previous write was blocked) goes out merged.
-            let mut batch = vec![first];
-            while batch.len() < INPUT_BATCH_MAX {
-                match rx.try_recv() {
-                    Ok(c) => batch.push(c),
-                    Err(_) => break,
-                }
-            }
-            if !run_input_batch(&shared, &mut gate, batch) {
-                // The connection failed (e.g. a write timed out on a stalled link): input queued for
-                // it is stale; never replay it on the next connection. The rest still runs.
-                let stale: Vec<InputCmd> = rx.try_iter().filter(|c| !matches!(c, InputCmd::Msg(_))).collect();
-                run_input_batch(&shared, &mut gate, stale);
-            }
+            // Merge directly as we dequeue. Never wait for another event to fill a batch.
+            let batch = std::iter::once(first).chain(rx.try_iter()).take(INPUT_BATCH_MAX);
+            queue.run(&shared.input_closed, batch);
         }
     });
 }
 
-/// Send one batch from the input queue in order, with runs of motion merged (`input::coalesce`).
-/// Returns false if a send failed (the rest of the batch's input is dropped).
-fn run_input_batch(shared: &Shared, gate: &mut InputGate, batch: Vec<InputCmd>) -> bool {
-    let mut ok = true;
-    let mut pending: Vec<ClientMsg> = Vec::new();
-    let flush = |pending: &mut Vec<ClientMsg>, ok: &mut bool| {
-        if pending.is_empty() {
-            return;
-        }
-        let msgs = input::coalesce(pending.drain(..));
-        if !*ok {
-            return;
-        }
-        let Some(s) = shared.sender.lock().unwrap().clone() else { return };
-        for m in &msgs {
-            if s.send(m).is_err() {
-                *ok = false;
-                return;
-            }
-        }
-    };
-    for c in batch {
-        match c {
-            InputCmd::Msg(m) => {
-                if shared.input_closed.load(Ordering::SeqCst) {
-                    pending.extend(gate.set_open(false));
-                }
-                pending.extend(gate.filter(m));
-            }
-            InputCmd::NewHost => *gate = InputGate::default(),
-            InputCmd::Gate { open } => pending.extend(gate.set_open(open)),
-            InputCmd::Close { sender, ack } => {
-                flush(&mut pending, &mut ok);
-                if gate.is_open() {
-                    let _ = sender.send(&ClientMsg::ReleaseAll);
-                }
-                sender.shutdown();
-                if let Some(a) = ack {
-                    let _ = a.send(());
-                }
+#[derive(Default)]
+struct InputQueue {
+    gate: InputGate,
+    pending: input::Batch,
+    sender: Option<Sender>,
+}
+
+impl InputQueue {
+    fn flush(&mut self) {
+        let msgs = self.pending.drain();
+        let Some(s) = &self.sender else { return };
+        for m in msgs {
+            // A policy refusal applies only to this message. A broken link closes the
+            // sender, but the next Connected command may already have input behind it.
+            if s.send(&m).is_err() && s.is_closed() {
+                self.sender = None;
+                break;
             }
         }
     }
-    flush(&mut pending, &mut ok);
-    ok
+
+    fn run(&mut self, closed: &AtomicBool, batch: impl IntoIterator<Item = InputCmd>) {
+        for c in batch {
+            let msg = match c {
+                InputCmd::Msg(_) if self.sender.is_none() => continue,
+                InputCmd::Msg(m) => {
+                    if closed.load(Ordering::SeqCst) {
+                        if let Some(release) = self.gate.set_open(false) {
+                            self.pending.push(release);
+                        }
+                    }
+                    self.gate.filter(m)
+                }
+                InputCmd::NewHost => {
+                    *self = Self::default();
+                    None
+                }
+                InputCmd::Connected(sender) => {
+                    // A HostState may already have closed the gate during setup.
+                    self.sender = Some(sender);
+                    None
+                }
+                InputCmd::Gate { open } => self.gate.set_open(open),
+                InputCmd::Close { sender, ack } => {
+                    self.flush();
+                    if self.gate.is_open() {
+                        let _ = sender.send(&ClientMsg::ReleaseAll);
+                    }
+                    sender.shutdown();
+                    if let Some(a) = ack {
+                        let _ = a.send(());
+                    }
+                    None
+                }
+            };
+            if let Some(m) = msg {
+                self.pending.push(m);
+            }
+        }
+        self.flush();
+    }
 }
 
 /// The status line while paused: whom Connect reaches, and how.
@@ -2295,6 +2302,9 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
         // Published together with "this connection has not been sent LatencyEnable yet" (same
         // lock order as `sync_latency_enable`), so a HUD toggle racing the connect can't skip it.
         let mut enabled = shared.latency_enabled.lock().unwrap();
+        if let Some(q) = shared.input_tx.get() {
+            let _ = q.send(InputCmd::Connected(conn.sender.clone()));
+        }
         *shared.sender.lock().unwrap() = Some(conn.sender.clone());
         *enabled = false;
     }
@@ -3092,6 +3102,59 @@ mod tests {
             let got: Vec<_> = rest(&mut s, &mut open).into_iter().filter(|m| matches!(m, ClientMsg::ViewSize { .. } | ClientMsg::ViewSizeOnScreen { .. })).collect();
             assert_eq!(got, [ClientMsg::ViewSize { view_w: 1000, view_h: 700 }, ClientMsg::ViewSizeOnScreen { view_w: 1000, view_h: 700, screen }]);
         });
+    }
+
+    #[test]
+    fn input_batch_preserves_clicks_releases_and_connection_boundaries() {
+        use InputCmd::{Close, Connected, Gate, Msg, NewHost};
+        let r = Rig::new(true, false);
+        let socket = TcpStream::connect(r.host.local_addr().unwrap()).unwrap();
+        let (mut host, _) = r.host.accept().unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let key = [7; 32];
+        let sender = Sender::with_writer(Box::new(socket.try_clone().unwrap()), Some(socket), Sealer::new(&key));
+
+        let press = |down| ClientMsg::Key { hid_usage: 4, down };
+        let click = |down| ClientMsg::MouseButton { button: 0, down };
+        let at = |x| ClientMsg::MouseMove { x, y: 0.5 };
+        let cmds = [
+            Connected(sender.clone()), Msg(press(true)), Msg(at(0.1)), NewHost, Connected(sender.clone()),
+            Msg(at(0.2)), Msg(at(0.3)), Msg(click(true)), Msg(at(0.4)), Msg(click(false)),
+            Msg(press(true)), Gate { open: false }, Msg(at(0.5)), Gate { open: true },
+            Msg(press(false)), Msg(press(true)), Msg(press(false)), Close { sender, ack: None },
+        ];
+        InputQueue::default().run(&r.shared.input_closed, cmds);
+        assert_eq!(rest(&mut host, &mut Opener::new(&key)), [
+            at(0.3), click(true), at(0.4), click(false), press(true), ClientMsg::ReleaseAll,
+            press(true), press(false), ClientMsg::ReleaseAll,
+        ]);
+    }
+
+    #[test]
+    fn failed_write_keeps_the_first_click_and_controls_after_reconnect() {
+        use InputCmd::{Close, Connected, Msg, NewHost};
+        let r = Rig::new(true, false);
+        let socket = TcpStream::connect(r.host.local_addr().unwrap()).unwrap();
+        let (mut host, _) = r.host.accept().unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let key = [7; 32];
+        let next = Sender::with_writer(Box::new(socket.try_clone().unwrap()), Some(socket), Sealer::new(&key));
+        let old = Sender::with_writer(Box::new(std::io::sink()), None, Sealer::new(&[9; 32]));
+        old.shutdown();
+        let mut queue = InputQueue::default();
+        let closed = &r.shared.input_closed;
+        let click = |down| ClientMsg::MouseButton { button: 0, down };
+        let (ack, got) = mpsc::channel();
+        queue.run(closed, [Connected(old.clone()), Msg(click(true))]);
+        queue.run(closed, [
+            Msg(ClientMsg::Key { hid_usage: 4, down: true }), Close { sender: old, ack: Some(ack) },
+            NewHost, Connected(next.clone()), Msg(click(true)), Msg(click(false)), Msg(ClientMsg::RequestKeyframe),
+            Close { sender: next, ack: None },
+        ]);
+        got.try_recv().unwrap();
+        assert_eq!(rest(&mut host, &mut Opener::new(&key)), [
+            click(true), click(false), ClientMsg::RequestKeyframe, ClientMsg::ReleaseAll,
+        ]);
     }
 
     /// §3.7: a message instead of a stopped picture, and nothing typed at it arrives, then or later.

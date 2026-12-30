@@ -1826,6 +1826,7 @@ impl LatencyTest {
 
 pub(super) fn release_all() {
     views::all().into_iter().for_each(let_go);
+    views::each(|v| v.last_move = None); // the pointer can move elsewhere while focus is away
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.keys.reset();
@@ -2082,6 +2083,7 @@ fn set_relative(hwnd: HWND, on: bool) {
         toast("Relative mouse on (games, 3D) — Ctrl+Alt+Shift+G to exit");
     } else {
         STATE.with(|s| s.borrow_mut().relative = None);
+        views::each(|v| v.last_move = None); // raw motion changed the host position
         let rid = RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x02, dwFlags: RIDEV_REMOVE, hwndTarget: HWND::default() };
         unsafe {
             let _ = RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
@@ -2153,8 +2155,8 @@ fn confine_cursor(hwnd: HWND) {
     }
 }
 
-fn on_raw_input(lparam: LPARAM) {
-    if !pointer_locked() || !connected() {
+fn on_raw_input(hwnd: HWND, lparam: LPARAM) {
+    if MENU_OPEN.load(Ordering::Relaxed) || !pointer_locked_in(hwnd) || !connected() {
         return;
     }
     let mut ri = RAWINPUT::default();
@@ -2170,7 +2172,7 @@ fn on_raw_input(lparam: LPARAM) {
     if m.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 != 0 {
         return;
     }
-    for msg in input::mouse_deltas(m.lLastX as i64, m.lLastY as i64) {
+    for msg in input::delta_chunks(m.lLastX as i64, m.lLastY as i64) {
         send(msg);
     }
 }
@@ -2339,16 +2341,16 @@ fn mouse_move(hwnd: HWND, lparam: LPARAM) {
     let (x, y) = lparam_xy(lparam);
     let held = STATE.with(|s| s.borrow().buttons_down != 0);
     if !cbar::on_mouse_move(hwnd, x, y, held) {
-        send_move(hwnd, lparam);
+        send_move(hwnd, x, y, held);
     }
 }
 
 /// The pointer is there. A drag may leave the window: it goes on in the one it is over, else on the
 /// display that is beside this one on the other computer's desk (`streams::cross`).
-fn send_move(hwnd: HWND, lparam: LPARAM) {
-    let (x, y) = lparam_xy(lparam);
-    let dragging = STATE.with(|s| s.borrow().buttons_down != 0);
-    let (over, x, y) = match over_another(hwnd, x, y).filter(|_| dragging) {
+fn send_move(hwnd: HWND, x: i32, y: i32, dragging: bool) {
+    // Only a drag needs the screen conversion and WindowFromPoint hit test.
+    let other = if dragging { over_another(hwnd, x, y) } else { None };
+    let (over, x, y) = match other {
         Some(o) => o,
         None => match on_picture(hwnd, x, y) {
             Some((x, y)) if dragging => (hwnd, x, y),
@@ -2411,7 +2413,12 @@ fn button(hwnd: HWND, lparam: LPARAM, b: u8, down: bool) {
         }
         return;
     }
-    if !down && STATE.with(|s| std::mem::take(&mut s.borrow_mut().bar_buttons) & (1 << b) != 0) {
+    if !down && STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let local = s.bar_buttons & (1 << b) != 0;
+        s.bar_buttons &= !(1 << b);
+        local
+    }) {
         if b == protocol::MOUSE_LEFT {
             bar_button(hwnd, cbar::lift(hwnd, x, y));
         }
@@ -2439,8 +2446,11 @@ fn button(hwnd: HWND, lparam: LPARAM, b: u8, down: bool) {
             return;
         }
     }
+    if !down && STATE.with(|s| s.borrow().buttons_down & (1 << b) == 0) {
+        return; // already released on loss of capture, or pressed elsewhere
+    }
     if !rel {
-        send_move(hwnd, lparam);
+        send_move(hwnd, x, y, !nothing_held);
     }
     // Update state first; never hold the RefCell borrow across Win32 calls that may re-enter wndproc.
     let any_down = STATE.with(|s| {
@@ -2452,6 +2462,7 @@ fn button(hwnd: HWND, lparam: LPARAM, b: u8, down: bool) {
         }
         s.buttons_down != 0
     });
+    send(ClientMsg::MouseButton { button: b, down });
     unsafe {
         if down {
             SetCapture(hwnd);
@@ -2459,7 +2470,6 @@ fn button(hwnd: HWND, lparam: LPARAM, b: u8, down: bool) {
             let _ = ReleaseCapture();
         }
     }
-    send(ClientMsg::MouseButton { button: b, down });
 }
 
 // ------------------------------------------------------------------ cursor
@@ -3796,8 +3806,37 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             button(hwnd, lparam, b, msg != WM_XBUTTONUP);
             LRESULT(1)
         }
-        WM_MOUSEWHEEL | WM_MOUSEHWHEEL if MENU_OPEN.load(Ordering::Relaxed) || cbar::cursor_hit(hwnd) => LRESULT(0),
+        WM_CAPTURECHANGED => {
+            // A drag can lose capture without losing keyboard focus. Release only
+            // the mouse, unless another window of this session took over the drag.
+            if !views::is_one(HWND(lparam.0 as *mut _)) {
+                let held = STATE.with(|s| std::mem::take(&mut s.borrow_mut().buttons_down));
+                for msg in input::button_releases(held) {
+                    send(msg);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL if MENU_OPEN.load(Ordering::Relaxed) => LRESULT(0),
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            // Wheel coordinates are screen pixels at event time. The live cursor may
+            // already be over a different pane (or the bar) by the time we get here.
+            if !pointer_locked() {
+                let (x, y) = lparam_xy(lparam);
+                let mut p = POINT { x, y };
+                if ScreenToClient(hwnd, &mut p).as_bool() {
+                    let dragging = STATE.with(|s| s.borrow().buttons_down != 0);
+                    if !dragging && cbar::hit(hwnd, p.x, p.y) {
+                        return LRESULT(0);
+                    }
+                    // Windows can route the wheel to the focused window even with the
+                    // pointer outside it. Leave the host pointer alone in that case.
+                    let (w, h) = client_size(hwnd);
+                    if dragging || ((p.x as u32) < w && (p.y as u32) < h) {
+                        send_move(hwnd, p.x, p.y, dragging);
+                    }
+                }
+            }
             // Positive = wheel rotated away from the user (scroll up) / tilted right (scroll right).
             // Sub-notch deltas come from touchpads and high-resolution wheels (§3.6 Scroll).
             let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
@@ -3809,7 +3848,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_INPUT => {
-            on_raw_input(lparam);
+            on_raw_input(hwnd, lparam);
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_SETCURSOR => {

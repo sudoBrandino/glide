@@ -231,6 +231,10 @@ impl Panes {
             Pane::Main => (self.main == Main::On).then_some(0),
             Pane::Side(s) => s.stream(),
         }?;
+        // Only a drag outside the picture needs the list of neighbouring displays.
+        if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
+            return Some((stream, x, y));
+        }
         let display = self.display_of(from);
         let shown = self.shown();
         let (to, x, y) = streams::cross(self.list.as_deref().unwrap_or_default(), |d| shown.iter().any(|s| s.0 == d), display, x, y);
@@ -744,6 +748,7 @@ mod tests {
         let mut r = Rig::new(&[1, 2], true);
         let two = r.pane(2);
         let n = r.p.by_stream(1).unwrap().stream().unwrap();
+        assert_eq!(r.p.position(&Pane::Main, 1.0, 0.0), Some((0, 1.0, 0.0)), "the edge is still on this display");
         assert_eq!(r.p.position(&two, 0.5, 0.5), Some((n, 0.5, 0.5)));
         assert_eq!(r.p.position(&Pane::Main, 1.25, 0.5), Some((n, 0.25, 0.5)), "a drag goes on beside it");
         assert_eq!(r.p.position(&two, -0.25, 0.5), Some((0, 0.75, 0.5)));
