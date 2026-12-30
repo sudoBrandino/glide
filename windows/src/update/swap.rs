@@ -9,6 +9,7 @@
 //! room on the disk once the exchange has begun.
 
 use super::list::{self, Member};
+use super::memory::Memory;
 use super::proof::Standing;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -275,13 +276,19 @@ impl Place {
     }
 
     /// Is what the note names what the project signed? The helper asks before it does anything.
-    pub fn signed(&self, job: &Job, keys: &list::Keys) -> Result<(), String> {
+    pub fn signed(&self, job: &Job, keys: &list::Keys, memory: &Memory) -> Result<(), String> {
         let text = fs::read(self.work().join(LIST)).map_err(|e| format!("the signed list is gone: {e}"))?;
-        let l = list::open(&text, keys).map_err(|e| format!("the signed list can't be used: {e}"))?;
-        if l.version != job.to || !super::version::older(&job.from, &l.version) {
+        let l = list::open(&text, &keys.without(&memory.withdrawn)).map_err(|e| format!("the signed list can't be used: {e}"))?;
+        // A prepared update can wait for a session to end, or survive a restart. Apply the
+        // same freshness checks as detection, with the latest settings from disk.
+        let seen = memory.seen.get(&l.key).cloned().unwrap_or_default();
+        if l.version != job.to || !list::newer(&l, &job.from, &seen, super::now()).map_err(|e| e.to_string())? {
             return Err(format!("the signed list is for {}", l.version));
         }
-        let d = l.files.iter().find(|f| f.system == "windows-x64").ok_or("the signed list has nothing for Windows")?;
+        if job.by.is_some() && !memory.from_viewers() {
+            return Err("updates from other computers are turned off".into());
+        }
+        let d = l.windows().ok_or("the signed list has nothing for Windows")?;
         let same = d.contents.len() == job.files.len() && d.contents.iter().zip(&job.files).all(|(m, f)| m.name == f.name && crate::util::hex(&m.sha256) == f.new);
         if same { Ok(()) } else { Err("the note names other files than the signed list".into()) }
     }
@@ -793,8 +800,19 @@ mod tests {
         let p = Place::new(&d.0, YES);
         let text = String::from_utf8(s.list("1.1.0", 5, b"zip", &NEW)).unwrap();
         let good = p.prepare(&text, &files(), job(), &go).unwrap();
-        assert_eq!(p.signed(&good, &s.keys), Ok(()));
-        assert!(p.signed(&good, &list::Keys::default()).is_err(), "other keys");
+        let mut memory = Memory::default();
+        let (l, _) = memory.take(text.as_bytes(), &s.keys, &good.from, 5).unwrap();
+        assert_eq!(p.signed(&good, &s.keys, &memory), Ok(()));
+        assert!(p.signed(&good, &list::Keys::default(), &memory).is_err(), "other keys");
+        let mut changed = memory.clone();
+        changed.seen.get_mut(&l.key).unwrap().number += 1;
+        assert!(p.signed(&good, &s.keys, &changed).is_err(), "superseded while waiting");
+        let withdrawn = Memory { withdrawn: vec![l.key], ..memory.clone() };
+        assert!(p.signed(&good, &s.keys, &withdrawn).is_err());
+        let local_only = Memory { from_viewers: Some(false), ..memory.clone() };
+        assert!(p.signed(&good, &s.keys, &local_only).is_ok());
+        let remote = Job { by: Some("Laptop".into()), ..good.clone() };
+        assert!(p.signed(&remote, &s.keys, &local_only).is_err());
         let spoil: [fn(&mut Job); 4] = [
             |j| j.files[1].new = j.files[2].new.clone(),
             |j| drop(j.files.pop()),
@@ -804,10 +822,10 @@ mod tests {
         for (i, f) in spoil.iter().enumerate() {
             let mut j = good.clone();
             f(&mut j);
-            assert!(p.signed(&j, &s.keys).is_err(), "{i}");
+            assert!(p.signed(&j, &s.keys, &memory).is_err(), "{i}");
         }
         let older = String::from_utf8(s.list("1.0.5", 4, b"zip", &NEW)).unwrap();
         fs::write(p.work().join(LIST), older).unwrap();
-        assert!(p.signed(&good, &s.keys).is_err(), "another version's list");
+        assert!(p.signed(&good, &s.keys, &memory).is_err(), "another version's list");
     }
 }

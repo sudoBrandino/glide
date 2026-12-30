@@ -292,7 +292,7 @@ impl Encoder {
             }
             let Some((_, capture_us, request_gen)) = self.inside.pop_front() else { continue };
             let keyframe = is_keyframe(&data, self.codec);
-            out.push(EncodedFrame { data: prepare_access_unit(&data, self.codec, keyframe, None), keyframe, capture_us, request_gen });
+            out.push(EncodedFrame { data: prepare_access_unit(&data, self.codec, keyframe, None), keyframe, refresh: false, capture_us, request_gen });
         }
     }
 }

@@ -102,16 +102,20 @@ fn status(v: &app::View) -> ((String, Tone), String) {
 }
 
 fn pairing_text(v: &app::View, paired: usize) -> String {
-    let Some(s) = v.status.as_ref().filter(|_| v.allow) else {
-        return if v.forced && !v.allow { "Your organization has turned this off." } else { "Turn on the switch above first." }.into();
+    if !v.allow {
+        return if v.forced { "Your organization has turned this off." } else { "Turn on the switch above first." }.into();
+    }
+    let Some(s) = &v.status else {
+        return "Glide is starting. Pairing will be available when this PC is ready.".into();
     };
     if !s.lan_allowed || !s.pairing_allowed {
-        return "Your organization has turned off pairing.".into();
+        return crate::net::PAIRING_DISABLED.into();
     }
     match s.pairing_left {
         // The page says how long it stays open.
-        Some(_) => "Open Glide on the other computer, select this PC, then type the code it shows here.".into(),
-        None if paired == 0 => "Choose Pair a computer, then open Glide on the other computer and choose this PC. It shows a code to type here.".into(),
+        Some(_) => "Connect to this PC in Glide on the other computer. If it isn’t listed, choose Add computer. Then type the code shown there into this PC.".into(),
+        None if s.listening.is_empty() => "Pairing will be available when this PC is ready.".into(),
+        None if paired == 0 => "Open Glide on the other computer first. When you choose Pair a computer, you’ll have two minutes to connect from there.".into(),
         None => "Pairing stays open for two minutes. The other computer shows a code to type here.".into(),
     }
 }
@@ -568,11 +572,20 @@ mod tests {
     }
 
     #[test]
-    fn pairing_text_names_the_0_8_mac_app() {
+    fn pairing_text_explains_where_to_start_and_where_to_type() {
+        let mut v = view(listening());
+        assert!(pairing_text(&v, 0).contains("two minutes"));
+        v.status = None;
+        assert!(pairing_text(&v, 0).contains("starting") && pairing_text(&v, 0).contains("ready"));
+        v.allow = false;
+        assert!(pairing_text(&v, 0).contains("switch"));
+        v.forced = true;
+        assert!(pairing_text(&v, 0).contains("organization"));
         let s = AgentStatus { pairing_left: Some(95), ..listening() };
         let t = pairing_text(&view(s), 0);
-        assert_eq!(t, "Open Glide on the other computer, select this PC, then type the code it shows here.");
-        assert!(!t.contains("Control a Windows PC"));
+        assert!(t.contains("Add computer") && t.contains("type the code shown there into this PC"));
+        let blocked = AgentStatus { pairing_allowed: false, pairing_left: Some(95), ..listening() };
+        assert_eq!(pairing_text(&view(blocked), 0), crate::net::PAIRING_DISABLED);
     }
 
     #[test]

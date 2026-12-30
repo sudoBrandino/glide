@@ -143,11 +143,19 @@ impl Memory {
         Ok((l, newer))
     }
 
-    /// The remembered list, if it has something newer than `running`.
-    pub fn newer(&self, keys: &Keys, running: &str, now: u64) -> Option<List> {
-        let l = list::open(self.list.as_bytes(), &keys.without(&self.withdrawn)).ok()?;
-        let seen = self.seen.get(&l.key).cloned().unwrap_or_default();
-        (list::newer(&l, running, &seen, now) == Ok(true)).then_some(l)
+    /// Restore the Windows offer. Only a usable answer can say "up to date" or postpone
+    /// the next check. Keep the version history even if the cached list is unusable.
+    pub fn restore(&mut self, keys: &Keys, running: &str, now: u64) -> Option<List> {
+        if let Ok(l) = list::open(self.list.as_bytes(), &keys.without(&self.withdrawn)) {
+            let seen = self.seen.get(&l.key).cloned().unwrap_or_default();
+            match list::newer(&l, running, &seen, now) {
+                Ok(true) if l.windows().is_some() => return Some(l),
+                Ok(false) => return None,
+                _ => {}
+            }
+        }
+        self.looked = 0;
+        None
     }
 
     fn failed_within(&self, version: &str, now: u64, time: u64) -> bool {
@@ -374,11 +382,13 @@ pub(crate) mod tests {
         let mut m = Memory::default();
         assert_eq!(m.take(text.as_bytes(), &keys, "1.1.0", l.number), Ok((l.clone(), true)));
         assert_eq!((m.seen[&l.key].number, m.newest(), m.looked), (l.number, "1.2.0", l.number));
-        assert_eq!(m.newer(&keys, "1.1.0", l.number).unwrap(), l);
-        assert_eq!(m.newer(&keys, "1.2.0", l.number), None, "installed meanwhile");
-        assert_eq!(m.newer(&Keys::parse(v["keys"].as_str().unwrap().lines().next().unwrap()), "1.1.0", l.number), None, "one key alone");
-        assert_eq!(Memory { withdrawn: vec![l.key.clone()], ..m.clone() }.newer(&keys, "1.1.0", l.number), None, "its key was withdrawn");
+        assert_eq!(m.restore(&keys, "1.1.0", l.number).unwrap(), l);
+        assert_eq!(m.restore(&keys, "1.2.0", l.number), None, "installed meanwhile");
+        assert_eq!(m.looked, l.number);
+        assert_eq!(m.clone().restore(&Keys::parse(v["keys"].as_str().unwrap().lines().next().unwrap()), "1.1.0", l.number), None, "one key alone");
+        assert_eq!(Memory { withdrawn: vec![l.key.clone()], ..m.clone() }.restore(&keys, "1.1.0", l.number), None, "its key was withdrawn");
         m.list = m.list.replace("1.2.0", "1.3.0");
-        assert_eq!(m.newer(&keys, "1.1.0", l.number), None, "changed on the disk");
+        assert_eq!(m.restore(&keys, "1.1.0", l.number), None, "changed on the disk");
+        assert_eq!(m.looked, 0);
     }
 }

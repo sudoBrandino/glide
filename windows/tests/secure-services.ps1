@@ -22,7 +22,7 @@ $pipeC = '\\.\pipe\GlideSecureSetup'
 $begin = Get-Date
 $problems = [Collections.Generic.List[string]]::new()
 # So many checks run at least, also those that say SKIP. Whoever adds one counts it here. The first one is in both parts.
-$least = @{ 0 = 351; 1 = 270; 2 = 82 }[$Part]
+$least = @{ 0 = 352; 1 = 271; 2 = 82 }[$Part]
 $checks = [Collections.Generic.List[string]]::new()
 # The programs that the test has started.
 $probes = [Collections.Generic.List[object]]::new()
@@ -1018,9 +1018,16 @@ try {
     Press '|$'
     Check 'after Cancel all is as before' ($w.WaitForExit(60000) -and $w.ExitCode -eq 5 -and (Get-Services) -eq 'Running Automatic, Running Automatic' -and (Get-Allowed).Count -eq 1) "$($w.ExitCode) $(Get-Services) $((Get-Allowed).Count)"
 
+    # Lost recovery settings on live services. Neither process starts again to repair them.
+    foreach ($s in $pair) {
+        sc.exe failureflag $s 0 | Out-Null
+        sc.exe failure $s reset= 0 actions= '' | Out-Null
+    }
+    $lost = & $limits
     # The same when set-up ends by itself, and Windows doesn't say whether they are on.
     $w = Start-SetUp
     $null = Wait-Page 'Waiting' 'waiting'
+    Check 'set-up restores crash recovery even when both services already run' ($lost -ne $want -and (& $limits) -eq $want) (& $limits)
     $rights = ((sc.exe sdshow GlideSecureBroker) -join '').Trim()
     sc.exe sdset GlideSecureBroker ($rights -replace '^D:', 'D:(D;;CC;;;BA)') | Out-Null
     $null = Show-ShortCover

@@ -109,7 +109,10 @@ fn pad(c: &CursorImage, scale: u32, zoom: f64) -> Padded {
     let (w, h) = ((left + c.w).next_multiple_of(unit), (top + c.h).next_multiple_of(unit));
     let zoom = if exact { 1.0 } else { zoom };
     let logical = |px: u32| (px as f64 * zoom * SCALE_ONE as f64 / scale.max(1) as f64).round() as i32;
-    Padded { w, h, left, top, size: (logical(w).max(1), logical(h).max(1)), hot: (logical(left + c.hot_x), logical(top + c.hot_y)) }
+    let size = (logical(w).max(1), logical(h).max(1));
+    // At reduced zoom the last pixel can round to the same coordinate as the far edge.
+    let hot = (logical(left + c.hot_x).min(size.0 - 1), logical(top + c.hot_y).min(size.1 - 1));
+    Padded { w, h, left, top, size, hot }
 }
 
 /// Draws the cursor into its padded picture, with the alpha multiplied in as Wayland wants it.
@@ -1025,6 +1028,7 @@ mod tests {
         assert_eq!(pad(&cursor(32, 32, (4, 4)), 120, 1.0), Padded { w: 32, h: 32, left: 0, top: 0, size: (32, 32), hot: (4, 4) });
         // In a smaller window it is as much smaller as the video.
         assert_eq!(pad(&cursor(32, 32, (4, 4)), 120, 0.5), Padded { w: 32, h: 32, left: 0, top: 0, size: (16, 16), hot: (2, 2) });
+        assert_eq!(pad(&cursor(32, 32, (31, 31)), 120, 0.5).hot, (15, 15));
     }
 
     #[test]

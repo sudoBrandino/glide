@@ -161,7 +161,7 @@ const CALM: u32 = 60;
 
 /// Windows starts both again when they crash or end with an error: after a second, and from the sixth time in a row on
 /// after half a minute. Otherwise a list that can't be read, for example, would fill Windows' log for ever. A minute without
-/// an error, and it counts from the start. Looked at by the service whenever it starts: the installer can't set it. It is set
+/// an error, and it counts from the start. Checked by set-up and by the service whenever it starts. It is set
 /// only if it differs, so that a start can't make Windows count from the start.
 pub fn start_again() -> Result<()> {
     let m = manager()?;
@@ -292,6 +292,9 @@ pub fn start_both(off: bool) -> Result<()> {
             change(s, SERVICE_DEMAND_START)?;
         }
     }
+    // Arm both before either process can fail, even on the very first start. Also repairs
+    // recovery lost while the services were running (StartService won't run their code again).
+    start_again()?;
     for s in &both {
         // SAFETY: a valid handle.
         match unsafe { StartServiceW(s.0, None) } {

@@ -99,7 +99,7 @@ pub fn race<T: Send + 'static>(
             std::thread::sleep(STAGGER * i as u32);
             let r = if turn.is_over() { Err(Turn::too_late()) } else { direct(w) };
             if let (Err(e), false) = (&r, turn.is_over()) {
-                crate::viewer_log!("{} isn't the way ({e})", w.to);
+                crate::viewer_log!("direct connection {} failed ({})", i + 1, e.log_reason());
             }
             let _ = tx.send((true, r));
         };
@@ -162,7 +162,7 @@ pub fn race_fallbacks<T: Send + 'static>(
             std::thread::sleep(STAGGER * i as u32);
             let r = if turn.is_over() { Err(Turn::too_late()) } else { fallback(&addr) };
             if let (Err(e), false) = (&r, turn.is_over()) {
-                crate::viewer_log!("{addr} isn't the computer ({e})");
+                crate::viewer_log!("fallback address {} failed ({})", i + 1, e.log_reason());
             }
             let _ = tx.send((true, r));
         };

@@ -2,6 +2,7 @@
 //! checked/enabled state for a given `MenuState`. `win::menu` turns this into a Win32 popup (and
 //! the window's system menu); keeping it pure makes the contents unit-testable on any OS.
 
+use crate::bitrate::BitratePreset;
 use crate::power::Action;
 use crate::protocol::{HostType, Mode, DISPLAY_PREF_AUTOMATIC, DISPLAY_PREF_CRISP, DISPLAY_PREF_MANUAL, DISPLAY_PREF_RETINA, DISPLAY_PREF_SMOOTH};
 use crate::view_size::StreamResolution;
@@ -107,10 +108,11 @@ pub enum Cmd {
     UpdateHost,
     /// This computer's clipboard, typed there as if by hand (`viewer::typing`).
     TypeClipboard,
+    Bitrate(BitratePreset),
 }
 
 // New commands go at the end: ids are positions in this list.
-const ALL: [Cmd; 57] = [
+const ALL: [Cmd; 61] = [
     Cmd::ModeFast,
     Cmd::ModeHybrid,
     Cmd::ModeSharp,
@@ -168,6 +170,10 @@ const ALL: [Cmd; 57] = [
     Cmd::ToggleMicrophone,
     Cmd::UpdateHost,
     Cmd::TypeClipboard,
+    Cmd::Bitrate(BitratePreset::Automatic),
+    Cmd::Bitrate(BitratePreset::LowLatency),
+    Cmd::Bitrate(BitratePreset::Balanced),
+    Cmd::Bitrate(BitratePreset::HighDetail),
 ];
 
 /// Menu ids: 0x2000 + 16·index. Low nibble zero and below 0xF000, so the same ids work as
@@ -333,6 +339,7 @@ pub struct MenuState {
     /// Tray "Disconnect" / menu Disconnect: not connecting until Connect.
     pub paused: bool,
     pub mode: Option<Mode>,
+    pub bitrate_preset: BitratePreset,
     pub stream_resolution: StreamResolution,
     pub has444: bool,
     /// None = the host never sent DisplayInfo (old host): submenu disabled.
@@ -518,13 +525,18 @@ fn power_items(p: &PowerMenu) -> Vec<Item> {
 }
 
 fn stream_mode_items(s: &MenuState) -> Vec<Item> {
+    let item = |cmd, mode, enabled| radio(cmd, &format!("&{}", crate::hotkeys::mode_label(mode)), s.mode == Some(mode), enabled);
     vec![
-        radio(Cmd::ModeFast, "&Fast (4:2:0)", s.mode == Some(Mode::Fast), true),
-        radio(Cmd::ModeHybrid, "&Hybrid (4:2:0 + 4:4:4 at rest)", s.mode == Some(Mode::Hybrid), s.has444),
-        radio(Cmd::ModeSharp, "&Sharp (4:4:4)", s.mode == Some(Mode::Sharp), s.has444),
+        item(Cmd::ModeFast, Mode::Fast, true),
+        item(Cmd::ModeHybrid, Mode::Hybrid, s.has444),
+        item(Cmd::ModeSharp, Mode::Sharp, s.has444),
         Item::Separator,
         Item::Info("Cycle: Ctrl+Alt+Shift+M".into()),
     ]
+}
+
+fn bitrate_items(s: &MenuState) -> Vec<Item> {
+    BitratePreset::ALL.into_iter().map(|r| radio(Cmd::Bitrate(r), &r.title(), r == s.bitrate_preset, true)).collect()
 }
 
 fn stream_resolution_items(s: &MenuState) -> Vec<Item> {
@@ -627,6 +639,8 @@ pub fn build(s: &MenuState) -> Vec<Item> {
     ];
     let mut picture = vec![Item::Info("Stream mode (Ctrl+Alt+Shift+M for the next one)".into())];
     picture.extend(stream_mode_items(s).into_iter().take_while(|i| *i != Item::Separator));
+    picture.extend([Item::Separator, Item::Info("Video bitrate per display".into())]);
+    picture.extend(bitrate_items(s));
     picture.extend([Item::Separator, Item::Info("Stream resolution".into())]);
     picture.extend(stream_resolution_items(s));
     picture.extend([
@@ -725,6 +739,7 @@ pub fn system_items(s: &MenuState) -> Vec<Item> {
         cmd(Cmd::OpenMenu, "&Glide menu…\tCtrl+Alt+Shift+Space", false, true),
         display_picker(s),
         Item::Sub { label: "Stream &mode".into(), enabled: true, items: stream_mode_items(s) },
+        Item::Sub { label: "Video &bitrate".into(), enabled: true, items: bitrate_items(s) },
         Item::Sub { label: "&Stream resolution".into(), enabled: true, items: stream_resolution_items(s) },
         cmd(Cmd::ToggleMute, "M&ute audio\tCtrl+Alt+Shift+A", s.audio_muted == Some(true), s.audio_muted.is_some()),
         cmd(Cmd::ToggleHud, "S&tats overlay\tCtrl+Alt+Shift+H", s.hud, true),
@@ -958,6 +973,21 @@ mod tests {
     }
 
     #[test]
+    fn both_menus_check_only_the_selected_rate_even_before_connecting() {
+        for bitrate_preset in BitratePreset::ALL {
+            let s = MenuState { bitrate_preset, ..Default::default() };
+            for m in [build(&s), system_items(&s)] {
+                for r in BitratePreset::ALL {
+                    let cmd = Cmd::Bitrate(r);
+                    assert_eq!(state(&m, cmd), (r == bitrate_preset, true));
+                    assert_eq!(Cmd::from_id(cmd.id()), Some(cmd));
+                    assert!(to_text(&m).contains(&r.title()));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn connected_menu_state() {
         let s = MenuState {
             host_name: "mac".into(),
@@ -1081,7 +1111,7 @@ mod tests {
         assert!(matches!(&m[2], Item::Sub { label, .. } if label == "&Display"), "{m:?}");
         assert_eq!(sub_labels(&m), ["&Display", "&Picture", "Mac displa&y mode", "Send to &Mac", "&Input"]);
         let sys = system_items(&s);
-        assert_eq!(sub_labels(&sys), ["&Display", "Stream &mode", "&Stream resolution"]);
+        assert_eq!(sub_labels(&sys), ["&Display", "Stream &mode", "Video &bitrate", "&Stream resolution"]);
         let text = to_text(&m);
         assert!(text.contains("\nDisplay ▸\n"), "{text}");
         assert!(text.contains("\nMac display mode ▸\n"), "{text}");

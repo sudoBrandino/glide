@@ -29,6 +29,8 @@ VIEWER_FLAG_PAIR_REQUEST = 1
 AUTH_OK, AUTH_UNKNOWN_VIEWER, AUTH_PAIRING_CLOSED, AUTH_DECLINED, AUTH_TIMEOUT, AUTH_BUSY = 0, 1, 2, 3, 4, 5
 # Record message types used by the auth phase
 MSG_AUTH_RESULT, MSG_PAIR_REVEAL, MSG_PAIR_CONFIRM = 0x08, 0x09, 0x0A
+PAIR_REVEAL_MAX_RECORD = 1 + 32 + 16
+PAIR_CONFIRM_MAX_RECORD = AUTH_RESULT_MAX_RECORD = 2 + 16
 
 COMMIT_LABEL = b"glide-v2 pair commit"
 SAS_LABEL = b"glide-v2 sas"
@@ -55,6 +57,8 @@ def hkdf2(ck, ikm):
 
 
 def nonce_bytes(n):
+    if n >= (1 << 64) - 1:
+        raise ValueError("record counter exhausted")
     return b"\0\0\0\0" + struct.pack("<Q", n)
 
 
@@ -198,6 +202,12 @@ def frame(msg):
 
 def commitment(n_h):
     return hashlib.sha256(COMMIT_LABEL + n_h).digest()
+
+
+def parse_pair_confirm(m):
+    if len(m) != 2 or m[0] != MSG_PAIR_CONFIRM or m[1] not in (0, 1):
+        raise ValueError("invalid PairConfirm")
+    return m[1] == 1
 
 
 def msg2_payload(flags, n_h, version=VERSION):

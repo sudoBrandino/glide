@@ -223,6 +223,10 @@ impl Default for Limits {
 }
 
 impl Limits {
+    /// Upper bounds for local settings. A config file can specify an exact byte count,
+    /// including a smaller transfer than the Settings window can express in GB.
+    pub const MAX_CONFIGURED: Self = Self { max_total_bytes: 16_384 << 30, max_files: 1_000_000 };
+
     pub fn min(self, o: Limits) -> Limits {
         Limits { max_total_bytes: self.max_total_bytes.min(o.max_total_bytes), max_files: self.max_files.min(o.max_files) }
     }
@@ -1220,7 +1224,7 @@ fn collect_from<'a>(paths: impl Iterator<Item = (&'a PathBuf, Option<&'a String>
         out.total += m.len();
         out.files.push(SourceFile { abs, entry: FileEntry { path: rel, size: m.len(), mtime_ms: mtime_ms(m) }, known });
         if out.files.len() as u64 > limits.max_files as u64 {
-            return Err((status::TOO_LARGE, format!("more than {} files", limits.max_files)));
+            return Err((status::TOO_LARGE, format!("more than {}", count_files(limits.max_files))));
         }
         if out.total > limits.max_total_bytes {
             return Err((status::TOO_LARGE, format!("more than {}", human_bytes(limits.max_total_bytes))));
@@ -2088,8 +2092,8 @@ impl Service {
         }
     }
 
-    /// Queue what was copied here, because the peer asked for it (§6.2). While this computer is locked,
-    /// no further file of it is started.
+    /// Queue what was copied here and answer the viewer's FilePull (§6.2). While this computer is
+    /// locked, no further file of it is started.
     pub fn send_copied(&self, paths: Vec<PathBuf>, locked: LockedFn) {
         self.send(Given { paths, locked: Some(locked), held: None, pick: None }, None);
     }
@@ -2323,7 +2327,7 @@ enum Stopped {
 
 /// How an outgoing transfer begins.
 enum Begin {
-    Offer,
+    Offer { pulled: bool },
     /// Viewer: asks the host where to go on.
     Ask,
     /// Host: the viewer asked, and this is the answer.
@@ -2401,37 +2405,48 @@ fn out_worker(sh: &Arc<Shared>) {
 fn send_new(sh: &Arc<Shared>, line: Line, given: Given, peer_limits: Limits) {
     let Given { paths, locked, held, pick } = &given;
     let limits = sh.cfg.lock().unwrap().limits.min(peer_limits);
-    // The one who picked the files is told, not the one at this computer.
+    let pull_result = |status, detail: &str| {
+        if locked.is_some() && pick.is_none() {
+            let _ = (line.send)(&FileMsg::PullResult { status, detail: detail.into() }, false);
+        }
+    };
+    // File window requests have their own reply. Pull replies contain only the limit or
+    // a generic reason, never the list of skipped names.
     let failed = |s: u8, why: String, note: String| match pick {
         Some(p) => (p.tell)(s, why, 0),
-        None => (sh.notify)(Notice::Failed(note)),
+        None => {
+            pull_result(s, &note);
+            (sh.notify)(Notice::Failed(note));
+        }
     };
     let c = match pick {
         Some(p) => collect_from(p.items.iter().map(|(p, n)| (p, Some(n))), &limits, &p.enter, false),
         None => collect(paths, &limits),
     };
+    // A request may have waited in the queue or spent time walking a folder. Check again
+    // before telling the viewer anything about the selection, even a limit failure.
+    if locked.as_ref().is_some_and(|l| l()) {
+        if pick.is_some() {
+            return failed(status::LATER, LOCKED.into(), String::new());
+        }
+        pull_result(status::DECLINED, LOCKED);
+        return (sh.notify)(Notice::Failed(KEPT.into()));
+    }
     let c = match c {
         Ok(c) => c,
         Err((s, why)) => return failed(s, why.clone(), format!("Files not sent: {why}")),
     };
     let skipped = c.skipped.len() as u32;
     if skipped > 0 {
-        eprintln!("files: skipped {} (links or special files)", count_files(skipped));
-    }
-    if skipped > 0 && pick.is_none() {
-        (sh.notify)(Notice::Info(format!("Skipped {} (links or special files): {}", count_files(c.skipped.len() as u32), c.skipped.join(", "))));
+        let count = count_files(skipped);
+        eprintln!("files: skipped {count}");
+        if pick.is_none() {
+            (sh.notify)(Notice::Info(format!("Skipped {count}: {}", c.skipped.join(", "))));
+        }
     }
     if c.files.is_empty() {
-        let why = "Nothing to send (only empty folders or links)";
+        let why = if c.skipped.is_empty() { "Nothing to send (only empty folders)" } else { "Nothing to send (no available regular files)" };
         return failed(status::NOTHING, why.into(), why.into());
-    }
-    // It may have waited for another transfer. The names stay here too.
-    if locked.as_ref().is_some_and(|l| l()) {
-        if pick.is_some() {
-            return failed(status::LATER, LOCKED.into(), String::new());
-        }
-        let _ = (line.send)(&FileMsg::PullResult { status: status::DECLINED, detail: LOCKED.into() }, false);
-        return (sh.notify)(Notice::Failed(KEPT.into()));
     }
     let id = if sh.host_role() {
         FILE_HOST_ID_BIT | sh.kept.next_id()
@@ -2450,7 +2465,8 @@ fn send_new(sh: &Arc<Shared>, line: Line, given: Given, peer_limits: Limits) {
     eprintln!("files: offering {} ({}) as transfer {id:#x}", count_files(og.file_count()), human_bytes(og.total));
     let (gen, who, copied) = (line.gen, line.who.clone(), locked.is_some());
     // The numbers of the file window were that connection's.
-    if !run(sh, line, og, copied, locked.clone(), Begin::Offer, None) && given.pick.is_none() {
+    let begin = Begin::Offer { pulled: copied && pick.is_none() };
+    if !run(sh, line, og, copied, locked.clone(), begin, None) && given.pick.is_none() {
         sh.requeue(gen, who, given);
     }
 }
@@ -2488,14 +2504,14 @@ fn run(sh: &Arc<Shared>, line: Line, mut og: Outgoing, copied: bool, locked: Opt
     {
         let mut st = sh.st.lock().unwrap();
         let phase = match begin {
-            Begin::Offer => Phase::Offered,
+            Begin::Offer { .. } => Phase::Offered,
             Begin::Ask => Phase::Asked,
             Begin::GoOn { .. } => Phase::Sending,
         };
         let progress = Progress::new(false, files, og.sent, total);
         st.out = Some(Out { id: og.id, total, gen: line.gen, progress, acked: og.sent, phase });
     }
-    let offered = matches!(begin, Begin::Offer);
+    let offered = matches!(begin, Begin::Offer { .. });
     let result = run_outgoing(sh, &line, &mut og, locked.as_ref(), begin);
     report_sent(sh, &line.session, &mut og); // if it ended before everything was sent
     let mut accepted = true;
@@ -2592,8 +2608,22 @@ fn run_outgoing(sh: &Shared, line: &Line, og: &mut Outgoing, locked: Option<&Loc
     };
     let answered = Duration::from_secs(60);
     match begin {
-        Begin::Offer => {
-            send(&og.offer(), false).map_err(lost)?;
+        Begin::Offer { pulled } => {
+            let offer = og.offer();
+            if pulled {
+                send(&FileMsg::PullResult { status: status::OK, detail: String::new() }, false).map_err(lost)?;
+            }
+            // Either reply (PullResult or the file window's Result) can block.
+            // If the desktop locked meanwhile, withdraw it before sending names.
+            if locked.map_or(pulled, |l| l()) {
+                if pulled {
+                    let _ = send(&FileMsg::PullResult { status: status::DECLINED, detail: LOCKED.into() }, false);
+                } else {
+                    let _ = send(&FileMsg::Cancel { id, reason: status::DECLINED, detail: LOCKED.into() }, false);
+                }
+                return Err(Stopped::Failed(KEPT.into()));
+            }
+            send(&offer, false).map_err(lost)?;
             wait(&|o| o.phase != Phase::Offered, answered)?;
             (sh.notify)(Notice::Started { incoming: false, files: og.file_count(), bytes: og.total });
         }
@@ -3809,6 +3839,84 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_pull_that_cannot_be_offered_tells_the_viewer_why() {
+        let base = tmpdir("pull-result");
+        let empty = base.join("empty");
+        let file = base.join("private.txt");
+        fs::create_dir(&empty).unwrap();
+        fs::write(&file, b"hello").unwrap();
+        let t = ByHand::new(&base.join("in"));
+        t.host.set_peer_caps(FILE_CAPS_RECEIVE, Limits { max_total_bytes: 4, max_files: 1 });
+
+        let refused = |paths, locked, status, why: &str| {
+            t.host.send_copied(paths, Arc::new(move || locked));
+            assert_eq!(t.host_sends(), FileMsg::PullResult { status, detail: why.into() });
+            assert_eq!(wait_for(&t.viewer_says, |n| matches!(n, Notice::Info(_))), Notice::Info(why.into()));
+        };
+        refused(vec![empty], false, status::NOTHING, "Nothing to send (only empty folders)");
+        refused(vec![base.join("gone.txt")], false, status::NOTHING, "Nothing to send (no available regular files)");
+        refused(vec![file.clone()], false, status::TOO_LARGE, "Files not sent: more than 4 bytes");
+        refused(vec![file.clone()], true, status::DECLINED, LOCKED);
+        refused(vec![base.join("private-missing.txt")], true, status::DECLINED, LOCKED);
+        fs::write(&file, b"").unwrap();
+        refused(vec![file.clone(), file.clone()], false, status::TOO_LARGE, "Files not sent: more than 1 file");
+
+        // Unlocked after collection, locked by the time the OK has been sent.
+        let checked = AtomicBool::new(false);
+        t.host.send_copied(vec![file.clone()], Arc::new(move || checked.swap(true, Ordering::SeqCst)));
+        assert!(matches!(t.host_sends(), FileMsg::PullResult { status: status::OK, .. }));
+        assert_eq!(t.host_sends(), FileMsg::PullResult { status: status::DECLINED, detail: LOCKED.into() });
+
+        // No stray offer from a failed request. An empty file is transferable.
+        t.host.send_copied(vec![file], Arc::new(|| false));
+        assert_eq!(t.host_sends(), FileMsg::PullResult { status: status::OK, detail: String::new() });
+        assert!(matches!(t.host_sends(), FileMsg::Offer { total_bytes: 0, .. }));
+        assert!(matches!(t.until_host_sends(), FileMsg::End { .. }));
+        wait_for(&t.viewer_says, |n| matches!(n, Notice::Received { files: 1, .. }));
+        for m in t.from_viewer.try_iter() {
+            t.host.on_message(m);
+        }
+        wait_for(&t.host_says, |n| matches!(n, Notice::Sent { files: 1, .. }));
+        for service in [&t.host, &t.viewer] {
+            service.disconnected();
+            service.stop();
+        }
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn locking_during_the_file_window_reply_withholds_the_offer() {
+        let base = tmpdir("picked-lock");
+        let file = base.join("private.txt");
+        fs::write(&file, b"hello").unwrap();
+        let t = ByHand::new(&base.join("in"));
+        let locked = Arc::new(AtomicBool::new(false));
+        let screen = locked.clone();
+        let (tx, rx) = mpsc::channel();
+        let pick = Pick {
+            items: vec![(file, "private.txt".into())],
+            enter: Box::new(|_| true),
+            may: Arc::new(|_| Ok(true)),
+            tell: Box::new(move |status, _, id| {
+                screen.store(true, Ordering::SeqCst);
+                tx.send((status, id)).unwrap();
+            }),
+        };
+        t.host.send_picked(pick, Some(Arc::new(move || locked.load(Ordering::SeqCst))));
+        let (result, id) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(result, status::OK);
+        assert_ne!(id, 0);
+        assert_eq!(t.host_sends(), FileMsg::Cancel { id, reason: status::DECLINED, detail: LOCKED.into() });
+        wait_for(&t.host_says, |n| matches!(n, Notice::Failed(why) if why == KEPT));
+        assert!(t.from_host.try_recv().is_err());
+        for service in [&t.host, &t.viewer] {
+            service.disconnected();
+            service.stop();
+        }
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn what_a_viewer_pulls_ends_with_the_file_on_its_way_when_the_host_is_locked() {
         let base = tmpdir("pull-lock");
         let src = base.join("src");
@@ -3826,6 +3934,7 @@ pub(crate) mod tests {
             let l = locked.clone();
             if pulled {
                 t.host.send_copied(paths, Arc::new(move || l.load(Ordering::SeqCst)));
+                assert!(matches!(t.host_sends(), FileMsg::PullResult { status: status::OK, .. }));
             } else {
                 t.host.send_paths(paths);
             }
@@ -3865,6 +3974,7 @@ pub(crate) mod tests {
             }
             locked.store(false, Ordering::SeqCst);
             t.host.send_copied(vec![src.join("c.txt")], Arc::new(|| false));
+            assert!(matches!(t.host_sends(), FileMsg::PullResult { status: status::OK, .. }));
             assert!(matches!(t.host_sends(), FileMsg::Offer { .. }));
             while !matches!(t.until_host_sends(), FileMsg::End { index: 0, .. }) {}
             wait_for(&t.viewer_says, |n| matches!(n, Notice::Received { files: 1, .. }));

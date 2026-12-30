@@ -402,7 +402,12 @@ impl<A: Allowed> Broker<A> {
 
     fn send(&mut self, conn: Conn, m: &ToViewer) {
         if let Some(Link { phase: Phase::Pairing(_, c) | Phase::Running(_, c), .. }) = self.links.get_mut(&conn) {
-            self.out.push(Out::Send(conn, c.sealer.seal(&m.encode())));
+            let mut record = Vec::new();
+            if c.sealer.seal_into(&m.encode(), &mut record).is_err() {
+                self.end(conn, End::Protocol);
+                return;
+            }
+            self.out.push(Out::Send(conn, record));
         }
     }
 

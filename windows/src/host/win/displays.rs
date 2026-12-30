@@ -4,6 +4,7 @@
 
 use super::capture::{active_paths, source_name, wstr};
 use crate::host::displays::{distinct_names, stable_id};
+use crate::host::input::PxRect;
 use crate::protocol::{MacDisplay, DISPLAY_FLAG_BUILTIN, DISPLAY_FLAG_MAIN};
 use windows::core::BOOL;
 use windows::Win32::Devices::Display::*;
@@ -15,11 +16,12 @@ use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 const EDID_IDS_VALID: u32 = 1 << 2;
 
 /// A monitor as GDI sees it.
-#[derive(Clone, PartialEq)]
+#[derive(PartialEq)]
 struct Monitor {
+    handle: HMONITOR,
     /// `\\.\DISPLAYn`.
     device: String,
-    rect: RECT,
+    rect: PxRect,
     primary: bool,
 }
 
@@ -27,31 +29,40 @@ struct Monitor {
 /// again only when the desktop's arrangement changed or after `forget`.
 #[derive(Default)]
 pub struct Displays {
-    seen: Vec<Monitor>,
-    listed: Vec<(MacDisplay, String)>,
+    listed: Vec<(MacDisplay, Monitor)>,
+    stale: bool,
 }
 
 impl Displays {
     pub fn list(&mut self) -> Vec<MacDisplay> {
         let now = monitors();
-        if now != self.seen || self.listed.is_empty() {
-            self.listed = describe(&now);
-            self.seen = now;
+        if self.stale || now.iter().ne(self.listed.iter().map(|(_, m)| m)) {
+            self.listed = describe(now);
+            self.stale = false;
         }
         self.listed.iter().map(|(d, _)| d.clone()).collect()
     }
 
     /// Something about a display may have changed that its place on the desktop doesn't show.
     pub fn forget(&mut self) {
-        self.seen.clear();
+        self.stale = true;
     }
 
     pub fn device(&self, id: u32) -> Option<String> {
-        self.listed.iter().find(|(d, _)| d.id == id).map(|(_, n)| n.clone())
+        self.listed.iter().find(|(d, _)| d.id == id).map(|(_, m)| m.device.clone())
     }
 
     pub fn id(&self, device: &str) -> Option<u32> {
-        self.listed.iter().find(|(_, n)| n.eq_ignore_ascii_case(device)).map(|(d, _)| d.id)
+        self.listed.iter().find(|(_, m)| m.device.eq_ignore_ascii_case(device)).map(|(d, _)| d.id)
+    }
+
+    /// A GDI name can be reused, and moving a monitor needn't resize the duplication texture.
+    /// Check the DXGI output against the same snapshot that supplied the viewer's ids.
+    pub fn matches(&self, id: Option<u32>, device: &str, handle: HMONITOR, rect: PxRect) -> bool {
+        let Some(id) = id else { return self.listed.is_empty() };
+        self.listed.iter().any(|(d, m)| {
+            d.id == id && m.handle == handle && m.rect == rect && m.device.eq_ignore_ascii_case(device)
+        })
     }
 }
 
@@ -61,7 +72,9 @@ fn monitors() -> Vec<Monitor> {
         let mut i = MONITORINFOEXW::default();
         i.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
         if GetMonitorInfoW(m, &mut i as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool() {
-            out.push(Monitor { device: wstr(&i.szDevice), rect: i.monitorInfo.rcMonitor, primary: i.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0 });
+            let r = i.monitorInfo.rcMonitor;
+            let rect = PxRect { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+            out.push(Monitor { handle: m, device: wstr(&i.szDevice), rect, primary: i.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0 });
         }
         true.into()
     }
@@ -72,14 +85,14 @@ fn monitors() -> Vec<Monitor> {
     out
 }
 
-fn describe(monitors: &[Monitor]) -> Vec<(MacDisplay, String)> {
+fn describe(monitors: Vec<Monitor>) -> Vec<(MacDisplay, Monitor)> {
     let paths = active_paths().unwrap_or_default();
     let mut ids = Vec::new();
     let mut out: Vec<(MacDisplay, String)> = monitors
         .iter()
         .map(|m| {
             let path = paths.iter().find(|p| source_name(p).is_some_and(|n| n.eq_ignore_ascii_case(&m.device)));
-            let (w, h) = (px(m.rect.right - m.rect.left), px(m.rect.bottom - m.rect.top));
+            let (w, h) = (px(m.rect.width()), px(m.rect.height()));
             let mut d = MacDisplay {
                 flags: if m.primary { DISPLAY_FLAG_MAIN } else { 0 },
                 x: m.rect.left,
@@ -120,7 +133,7 @@ fn describe(monitors: &[Monitor]) -> Vec<(MacDisplay, String)> {
         })
         .collect();
     distinct_names(&mut out);
-    out.into_iter().zip(monitors).map(|((d, _), m)| (d, m.device.clone())).collect()
+    out.into_iter().map(|(d, _)| d).zip(monitors).collect()
 }
 
 fn px(v: i32) -> u16 {
@@ -154,9 +167,36 @@ fn target(p: &DISPLAYCONFIG_PATH_INFO) -> Option<DISPLAYCONFIG_TARGET_DEVICE_NAM
 mod tests {
     use super::*;
 
+    #[test]
+    fn capture_follows_the_monitor_when_its_name_or_position_changes() {
+        let handle = HMONITOR(std::ptr::dangling_mut());
+        let rect = PxRect { left: -1920, top: -300, right: 0, bottom: 780 };
+        let device = r"\\.\DISPLAY2";
+        let mut d = Displays::default();
+        assert!(d.matches(None, device, handle, rect));
+        assert!(!d.matches(Some(7), device, handle, rect));
+        let monitor = Monitor { device: device.into(), handle, rect, primary: false };
+        d.listed.push((MacDisplay { id: 7, ..Default::default() }, monitor));
+        assert!(d.matches(Some(7), r"\\.\display2", handle, rect));
+        assert!(!d.matches(None, device, handle, rect));
+        assert!(!d.matches(Some(8), device, handle, rect));
+        assert!(!d.matches(Some(7), r"\\.\DISPLAY1", handle, rect));
+        assert!(!d.matches(Some(7), device, HMONITOR::default(), rect));
+        let moved = PxRect { left: 1920, right: 3840, ..rect };
+        d.listed[0].1.rect = moved;
+        assert!(!d.matches(Some(7), device, handle, rect));
+        assert!(d.matches(Some(7), device, handle, moved));
+    }
+
+    #[test]
+    fn a_missing_dxgi_output_never_returns_the_primary() {
+        assert!(super::super::capture::find_output(Some(r"\\.\GLIDE_MISSING_DISPLAY")).is_err());
+    }
+
     /// On whatever PC runs this (CI has one virtual display).
     #[test]
     fn lists_this_pcs_displays() {
+        crate::win::use_physical_pixels();
         let mut d = Displays::default();
         let list = d.list();
         println!("{list:#?}");

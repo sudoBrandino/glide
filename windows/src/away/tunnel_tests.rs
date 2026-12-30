@@ -145,6 +145,111 @@ fn a_reader_that_stops_holds_the_sender_back() {
 }
 
 #[test]
+fn lost_full_probes_do_not_pin_a_call_to_the_relay() {
+    let [_, mut h] = pair_of_tunnels(true, 0);
+    let (peer, key) = (a("10.0.0.8:50000"), viewer_key());
+    h.received(0, Way::Relay, &mut key.seal(0, &plain(&[Frame::Addresses(vec![peer])])));
+    let (mut seq, mut full) = (1, 0);
+    for now in (0..8 * S).step_by((10 * MS) as usize) {
+        for (way, mut packet) in drain(&mut h, now) {
+            if way != Way::Direct(peer) {
+                continue;
+            }
+            if packet.len() == MAX_PACKET {
+                full += 1;
+                if full <= 4 {
+                    continue;
+                }
+                assert!(now >= 2500 * MS, "allow time for the first burst to arrive");
+            }
+            let open = host_key().open(&mut packet).unwrap();
+            let Some(Frame::Ping(id)) = super::wire::frames(open).next() else { panic!("expected a probe") };
+            assert_eq!(h.direct(), None);
+            h.received(now + MS, way, &mut key.seal(seq, &plain(&[Frame::Pong(id)])));
+            seq += 1;
+        }
+        if h.direct().is_some() {
+            assert_eq!((h.direct(), full), (Some(peer), 5));
+            return;
+        }
+    }
+    panic!("small pongs kept arriving but no fresh full probe");
+}
+
+#[test]
+fn restarting_probes_leaves_room_for_a_new_mapping() {
+    let [_, mut h] = pair_of_tunnels(true, 0);
+    let key = viewer_key();
+    let old: Vec<_> = (1..=8).map(|i| SocketAddr::from(([10, 0, 0, i], 50000))).collect();
+    let peer = Way::Direct(old[0]);
+    h.received(0, Way::Relay, &mut key.seal(0, &plain(&[Frame::Addresses(old)])));
+    // Only one address works. Keep it alive long enough for the other seven to go stale.
+    let mut seq = 1;
+    for now in (0..11 * S).step_by((50 * MS) as usize) {
+        for (way, mut packet) in drain(&mut h, now) {
+            if way == peer {
+                if let Some(Frame::Ping(id)) = super::wire::frames(host_key().open(&mut packet).unwrap()).next() {
+                    h.received(now + MS, way, &mut key.seal(seq, &plain(&[Frame::Pong(id)])));
+                    seq += 1;
+                }
+            }
+        }
+    }
+    assert!(h.direct().is_some());
+    drain(&mut h, 14 * S);
+    assert!(h.direct().is_none());
+    let new = a("10.0.0.9:50001");
+    h.received(14 * S + MS, Way::Relay, &mut key.seal(seq, &plain(&[Frame::Addresses(vec![new])])));
+    assert!(drain(&mut h, 14 * S + MS).iter().any(|(way, _)| *way == Way::Direct(new)));
+}
+
+#[test]
+fn an_ack_waiting_for_a_path_does_not_spin_the_timer() {
+    let [_, mut h] = pair_of_tunnels(true, 0);
+    let peer = a("10.0.0.8:50000");
+    h.received(0, Way::Relay, &mut viewer_key().seal(0, &plain(&[Frame::Addresses(vec![peer])])));
+    drain(&mut h, 0);
+    h.relay_gone();
+    assert!(h.poll(5 * MS).is_none());
+    assert_eq!(h.wake(5 * MS), 100 * MS, "wait for the next probe");
+}
+
+#[test]
+fn a_lost_relay_hands_outstanding_bytes_to_the_direct_path() {
+    let [mut v, mut h] = pair_of_tunnels(true, 0);
+    let (viewer, host) = (a("10.0.0.8:50000"), a("10.0.0.9:50001"));
+    v.set_addresses(vec![viewer]);
+    for (_, mut p) in drain(&mut v, 0) {
+        h.received(MS, Way::Relay, &mut p);
+    }
+    h.write(b"last bytes");
+    h.finish();
+    // Drop everything the host sent through the relay, including the end of the stream.
+    for now in [MS, 3 * MS] {
+        for (way, mut p) in drain(&mut h, now) {
+            if way == Way::Direct(viewer) {
+                v.received(now + MS, Way::Direct(host), &mut p);
+            }
+        }
+        for (way, mut p) in drain(&mut v, now + MS) {
+            if way == Way::Direct(host) {
+                h.received(now + 2 * MS, Way::Direct(viewer), &mut p);
+            }
+        }
+    }
+    assert_eq!(h.direct(), Some(viewer));
+    h.relay_gone();
+    for (way, mut p) in drain(&mut h, 5 * MS) {
+        assert_eq!(way, Way::Direct(viewer));
+        v.received(6 * MS, Way::Direct(host), &mut p);
+    }
+    let mut got = Vec::new();
+    v.read(&mut got, 100);
+    assert_eq!(got, b"last bytes");
+    assert!(v.ended());
+}
+
+#[test]
 fn a_server_that_only_introduces_carries_no_bytes() {
     let (mut ends, mut now) = (pair_of_tunnels(false, 0), 0);
     ends[0].write(&[1; 1000]);

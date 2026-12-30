@@ -34,23 +34,37 @@ Texture2D<float4> t0 : register(t0);
 Texture2D<float4> t1 : register(t1);
 SamplerState smp : register(s0);
 // yuv = (Y offset, Y scale, CbCr offset, CbCr scale) for the format's UNORM samples (crate::yuv).
-cbuffer Params : register(b0) { uint mode; float dim; uint2 pad; float4 yuv; };
+cbuffer Params : register(b0) { uint mode; float dim; float2 zoom; float4 yuv; };
+
+// When enlarging, blend only across a single output pixel at each source pixel
+// boundary. Whole multiples repeat exact texels. Fractional zooms still blend
+// the pixels that straddle an edge, with the same one linear lookup per plane.
+float2 video_uv(float2 uv) {
+    if (all(zoom <= 1.0)) return uv;
+    uint w, h;
+    t0.GetDimensions(w, h);
+    float2 size = float2(w, h);
+    float2 p = uv * size;
+    float2 edge = round(p);
+    return (edge + clamp((p - edge) * zoom, -0.5, 0.5)) / size;
+}
 
 float4 ps_main(VO i) : SV_Target {
     float y, u, v;
+    float2 uv = video_uv(i.uv);
     if (mode == 0) {          // NV12 / P010: Y plane + interleaved CbCr plane
-        y = t0.Sample(smp, i.uv).r;
+        y = t0.Sample(smp, uv).r;
         // 4:2:0 chroma is left-sited (co-sited with even luma columns, as both hosts write it):
         // chroma for this luma pixel sits half a luma pixel right of the chroma texel grid.
         uint lw, lh;
         t0.GetDimensions(lw, lh);
-        float2 c = t1.Sample(smp, i.uv + float2(0.5 / lw, 0.0)).rg;
+        float2 c = t1.Sample(smp, uv + float2(0.5 / lw, 0.0)).rg;
         u = c.x; v = c.y;
     } else if (mode == 1) {   // AYUV viewed as RGBA: R=V G=U B=Y A=A
-        float4 p = t0.Sample(smp, i.uv);
+        float4 p = t0.Sample(smp, uv);
         y = p.b; u = p.g; v = p.r;
     } else {                  // Y410 / Y416: R=U G=Y B=V
-        float4 p = t0.Sample(smp, i.uv);
+        float4 p = t0.Sample(smp, uv);
         y = p.g; u = p.r; v = p.b;
     }
     // BT.709 limited range, normalized per format (8-bit, 10-bit, 16-bit/MSB-aligned levels)
@@ -65,7 +79,7 @@ float4 ps_main(VO i) : SV_Target {
 
 // Present: canvas (RGB) -> back buffer, scaled by the viewport.
 float4 ps_copy(VO i) : SV_Target {
-    return float4(t0.Sample(smp, i.uv).rgb * dim, 1.0);
+    return float4(t0.Sample(smp, video_uv(i.uv)).rgb * dim, 1.0);
 }
 
 // Text panels: premultiplied BGRA drawn 1:1, faded by `dim` (opacity).
@@ -80,6 +94,20 @@ fn no_render_target() -> windows::core::Error {
 
 fn compile(entry: &str, target: &str) -> Result<Vec<u8>> {
     super::d3d::compile_hlsl(SHADER, "glide.hlsl", entry, target)
+}
+
+/// Matches the shader's two 16-byte constant registers.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct Params {
+    mode: u32,
+    dim: f32,
+    zoom: [f32; 2],
+    yuv: [f32; 4],
+}
+
+fn video_zoom(rect: (i32, i32, i32, i32), w: u32, h: u32) -> [f32; 2] {
+    [(rect.2 as f32 / w as f32).max(1.0), (rect.3 as f32 / h as f32).max(1.0)]
 }
 
 pub struct Renderer {
@@ -105,8 +133,7 @@ pub struct Renderer {
     canvas: Option<(ID3D11Texture2D, ID3D11RenderTargetView, ID3D11ShaderResourceView, u32, u32)>,
     canvas_dim: Option<(u32, u32)>,
     cb: ID3D11Buffer,
-    /// (shader mode, dim, YUV normalization) last written to `cb`.
-    cb_state: (u32, f32, [f32; 4]),
+    cb_state: Params,
     /// What Glide draws over the picture (`ui::session`): made here, laid over it as textures.
     panels: Panels,
     /// Centered status text (e.g. "Waiting for host…").
@@ -227,13 +254,13 @@ impl Renderer {
             gpu.device.CreateSamplerState(&sd, Some(&mut sampler))?;
 
             let bd = D3D11_BUFFER_DESC {
-                ByteWidth: 32,
+                ByteWidth: std::mem::size_of::<Params>() as u32,
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
                 ..Default::default()
             };
-            let zero = [0u32, 1.0f32.to_bits(), 0, 0, 0, 0, 0, 0];
-            let init = D3D11_SUBRESOURCE_DATA { pSysMem: zero.as_ptr() as *const _, ..Default::default() };
+            let cb_state = Params { mode: 0, dim: 1.0, zoom: [1.0; 2], yuv: [0.0; 4] };
+            let init = D3D11_SUBRESOURCE_DATA { pSysMem: std::ptr::from_ref(&cb_state).cast(), ..Default::default() };
             let mut cb = None;
             gpu.device.CreateBuffer(&bd, Some(&init), Some(&mut cb))?;
 
@@ -254,7 +281,7 @@ impl Renderer {
                 canvas: None,
                 canvas_dim: None,
                 cb: cb.unwrap(),
-                cb_state: (0, 1.0, [0.0; 4]),
+                cb_state,
                 panels: Panels::default(),
                 overlay: None,
                 spinner: None,
@@ -390,7 +417,7 @@ impl Renderer {
         }
         let Some((_, rtv, _, cw, ch)) = self.canvas.clone() else { return };
         unsafe {
-            self.set_fmt(f.fmt);
+            self.set_fmt(f.fmt, [1.0; 2]);
             let ctx = &self.context;
             ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
             // The decoded frame maps 1:1 onto the canvas.
@@ -428,22 +455,15 @@ impl Renderer {
         }
     }
 
-    fn set_cb(&mut self, mode: u32, dim: f32) {
-        self.write_cb((mode, dim, self.cb_state.2));
-    }
-
-    /// Select the YUV layout and per-format limited-range constants for `fmt` (keeps `dim`).
-    fn set_fmt(&mut self, fmt: super::decoder::OutFormat) {
+    fn set_fmt(&mut self, fmt: super::decoder::OutFormat, zoom: [f32; 2]) {
         let yuv = crate::yuv::yuv_params(yuv_format(fmt)).to_array();
-        self.write_cb((fmt.shader_mode(), self.cb_state.1, yuv));
+        self.write_cb(Params { mode: fmt.shader_mode(), zoom, yuv, ..self.cb_state });
     }
 
-    fn write_cb(&mut self, st: (u32, f32, [f32; 4])) {
+    fn write_cb(&mut self, st: Params) {
         if self.cb_state != st {
-            let (mode, dim, [a, b, c, d]) = st;
-            let data = [mode, dim.to_bits(), 0, 0, a.to_bits(), b.to_bits(), c.to_bits(), d.to_bits()];
             unsafe {
-                self.context.UpdateSubresource(&self.cb, 0, None, data.as_ptr() as *const _, 0, 0);
+                self.context.UpdateSubresource(&self.cb, 0, None, std::ptr::from_ref(&st).cast(), 0, 0);
             }
             self.cb_state = st;
         }
@@ -603,8 +623,7 @@ impl Renderer {
 
     /// Alpha-blend a panel 1:1 at (x, y) in back-buffer pixels.
     fn draw_panel(&mut self, rtv: &ID3D11RenderTargetView, p: &Panel, x: i32, y: i32, opacity: f32) {
-        let mode = self.cb_state.0;
-        self.set_cb(mode, opacity);
+        self.write_cb(Params { dim: opacity, ..self.cb_state });
         let ctx = &self.context;
         unsafe {
             ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
@@ -676,7 +695,7 @@ impl Renderer {
             if rect != (0, 0, bw, bh) {
                 self.context.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
             }
-            self.set_fmt(f.fmt);
+            self.set_fmt(f.fmt, video_zoom(rect, f.w, f.h));
             let ctx = &self.context;
             ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             let vp = D3D11_VIEWPORT {
@@ -716,9 +735,8 @@ impl Renderer {
                 let bg = if self.canvas_dim.is_some() { egui::Color32::BLACK } else { crate::ui::theme::DARK.bg };
                 self.context.ClearRenderTargetView(&rtv, &[bg.r(), bg.g(), bg.b(), 255].map(|v| v as f32 / 255.0));
             }
-            if let Some((_, _, srv, _, _)) = self.canvas.clone() {
-                let mode = self.cb_state.0;
-                self.set_cb(mode, dim);
+            if let Some((_, _, srv, w, h)) = self.canvas.clone() {
+                self.write_cb(Params { dim, zoom: video_zoom(rect, w, h), ..self.cb_state });
                 let ctx = &self.context;
                 ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
                 let vp = D3D11_VIEWPORT {
@@ -940,4 +958,24 @@ struct Spinner {
     at: (u32, u32),
     scale: f32,
     since: Instant,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoom_uses_the_picture_without_its_bars_and_leaves_reductions_alone() {
+        assert_eq!(video_zoom((20, 80, 2560, 1440), 1280, 720), [2.0, 2.0]);
+        assert_eq!(video_zoom((0, 0, 1920, 1080), 1280, 720), [1.5, 1.5]);
+        assert_eq!(video_zoom((0, 0, 1920, 1080), 3840, 2160), [1.0, 1.0]);
+    }
+
+    #[test]
+    fn video_shaders_compile() {
+        assert_eq!(std::mem::size_of::<Params>(), 32);
+        for entry in ["ps_main", "ps_copy"] {
+            compile(entry, "ps_5_0").unwrap();
+        }
+    }
 }

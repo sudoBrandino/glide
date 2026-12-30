@@ -21,9 +21,11 @@ use crate::util::now_us;
 use crate::viewer::host_screen::{HostScreen, InputGate};
 use crate::viewer::panes::{Pane, Panes};
 use crate::viewer::power::{self, Ended, HostPower, Phase, Waker};
+use crate::viewer::recovery::{PongWatch, ReconnectBackoff, UNANSWERED};
 use crate::audio::limit::Allowance;
 use crate::viewer::microphone::Microphone;
-use std::collections::HashMap;
+pub use crate::cursor::CursorImage;
+use super::cursor::CursorState;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -168,7 +170,7 @@ pub(crate) struct Session {
 pub enum Target {
     /// Reverse connect: listen on 0.0.0.0:port and accept the host's connection.
     Listen(u16),
-    /// Dial `host[:port]`, retrying every 2 s.
+    /// Dial `host[:port]`, retrying with backoff.
     Connect(String),
     /// Dial `addr` and listen on 0.0.0.0:`port`, one connection at a time (`both_round`).
     Both { addr: String, port: u16 },
@@ -223,38 +225,6 @@ pub(crate) enum RenderCmd {
 
 /// The sound's codec is thought about once a second (`audio::choice`).
 const CODEC_EVERY_US: u64 = 900_000;
-
-/// Largest cursor side accepted from the host (the Mac host never sends more, §3).
-const CURSOR_MAX_SIDE: u16 = 256;
-/// Cursor cache bounds: far above any real session, low enough that a hostile host can't
-/// exhaust memory with an endless stream of new shape ids.
-const CURSOR_CACHE_SHAPES: usize = 1024;
-const CURSOR_CACHE_BYTES: usize = 64 << 20;
-
-/// A cursor shape from the host.
-#[derive(Clone)]
-pub struct CursorImage {
-    pub w: u32,
-    pub h: u32,
-    pub hot_x: u32,
-    pub hot_y: u32,
-    /// BGRA, straight alpha, top-down.
-    pub bgra: Vec<u8>,
-}
-
-#[derive(Default)]
-pub(crate) struct CursorState {
-    pub(crate) shapes: HashMap<u32, CursorImage>,
-    pub(crate) current: Option<u32>,
-    pub(crate) visible: bool,
-}
-
-impl CursorState {
-    /// Whether that is a change. The newest word counts, whichever display it is about (§13).
-    fn show(&mut self, visible: bool) -> bool {
-        std::mem::replace(&mut self.visible, visible) != visible
-    }
-}
 
 #[derive(Default)]
 pub(crate) struct Stats {
@@ -319,6 +289,8 @@ impl Feed {
 
 /// The session, and as itself (`Deref`) the main stream's picture.
 pub(crate) struct Shared {
+    /// A local window number, stable across retries. Multiple processes share viewer.log.
+    pub(crate) log_id: String,
     /// The main stream's.
     pub(crate) main: Feed,
     /// Which windows there are, and what they show (§13).
@@ -360,6 +332,8 @@ pub(crate) struct Shared {
     /// Current connection's writer; None while disconnected.
     pub(crate) sender: Mutex<Option<Sender>>,
     pub(crate) clock: Mutex<Option<Arc<Mutex<ClockSync>>>>,
+    /// Silence measured by the session thread, including the wait for the very first Pong.
+    unanswered_us: AtomicU64,
     /// Status text shown in the window while not connected.
     pub(crate) status: Mutex<Option<String>>,
     pub(crate) quit: AtomicBool,
@@ -405,7 +379,7 @@ pub(crate) struct Shared {
     /// Why the viewer went to `paused` by itself: a line above its status.
     paused_because: Mutex<Option<String>>,
     /// It takes no input now: counts from the moment it said so, before what is queued already.
-    input_closed: AtomicBool,
+    input_closed: Arc<AtomicBool>,
     /// Wakes `sleep_or_quit` (session thread) on quit, pause/resume and managed-session progress.
     /// Wake-up generation for `sleep_or_quit` (bumped by every `wake_session`).
     pub(crate) session_wake: (Mutex<u64>, Condvar),
@@ -495,6 +469,7 @@ impl Source {
 
 impl Shared {
     pub(crate) fn new(connector: &Connector, start: Start) -> Shared {
+        static NEXT_VIEWER: AtomicU64 = AtomicU64::new(1);
         let initial_status = match &connector.target {
             Target::Listen(port) if start.paused => crate::signin::paused_status(crate::signin::PausedTarget::Listen(*port)),
             Target::Connect(_) | Target::Both { .. } if start.paused => {
@@ -504,6 +479,7 @@ impl Shared {
             Target::Connect(addr) | Target::Both { addr, .. } => format!("Connecting to {addr}…"),
         };
         Shared {
+            log_id: format!("viewer {}.{}", std::process::id(), NEXT_VIEWER.fetch_add(1, Ordering::Relaxed)),
             main: Feed::new(match &connector.hello {
                 ClientMsg::ClientHello { view_w, view_h, max_fps, .. } => (*view_w, *view_h, *max_fps),
                 _ => (0, 0, 60),
@@ -534,12 +510,13 @@ impl Shared {
             pin_fallback: connector.pin_fallback.clone(),
             sender: Mutex::new(None),
             clock: Mutex::new(None),
+            unanswered_us: AtomicU64::new(0),
             status: Mutex::new(Some(initial_status)),
             quit: AtomicBool::new(false),
             screen: Mutex::default(),
             sent_screen: Mutex::default(),
             view_override: start.view_override,
-            cursor: Mutex::new(CursorState { visible: true, ..Default::default() }),
+            cursor: Mutex::new(CursorState::new()),
             latency: Mutex::new(Tracker::new(true)),
             hud_on: AtomicBool::new(false),
             latency_test: AtomicBool::new(false),
@@ -556,7 +533,7 @@ impl Shared {
             host_screen: Mutex::default(),
             power: Mutex::default(),
             paused_because: Mutex::default(),
-            input_closed: AtomicBool::new(false),
+            input_closed: Arc::new(AtomicBool::new(false)),
             session_wake: (Mutex::new(0), Condvar::new()),
             at_work: AtWork::default(),
             input_tx: OnceLock::new(),
@@ -580,16 +557,18 @@ impl Shared {
         }
     }
 
-    /// How long the host has left pings unanswered, once that is long enough to tell the user.
-    fn silent(&self, now: u64) -> Option<Duration> {
-        let last = self.clock.lock().unwrap().as_ref()?.lock().unwrap().last_pong_us?;
-        Some(Duration::from_micros(now.saturating_sub(last))).filter(|d| *d >= crate::net::UNSTEADY_AFTER)
+    fn check_pongs(&self, watch: &mut PongWatch, now: u64, pong: Option<u64>) -> Option<Duration> {
+        let quiet = watch.tick(now, pong);
+        self.unanswered_us.store(quiet.as_micros() as u64, Ordering::Relaxed);
+        (quiet >= crate::net::UNSTEADY_AFTER).then_some(quiet)
     }
 
-    /// The line to keep over the picture while the connection doesn't answer: the picture stands
-    /// still then, and it takes `STREAM_READ_TIMEOUT` until the viewer gives up and reconnects.
-    pub(crate) fn unsteady(&self, now: u64) -> Option<String> {
-        let silent = self.silent(now)?;
+    /// The line to keep over the picture while the connection doesn't answer.
+    pub(crate) fn unsteady(&self) -> Option<String> {
+        let silent = Duration::from_micros(self.unanswered_us.load(Ordering::Relaxed));
+        if silent < crate::net::UNSTEADY_AFTER {
+            return None;
+        }
         Some(format!("Connection unsteady: no answer from {} for {} s", protocol::HostType::the(*self.host_type.lock().unwrap()), silent.as_secs()))
     }
 
@@ -888,6 +867,8 @@ enum InputCmd {
     Msg(ClientMsg),
     /// A new connection: nothing is held back or held down.
     NewHost,
+    /// Bind writes to this connection in queue order, even if the worker is several batches behind.
+    Connected(Sender),
     /// Whether the host's screen takes input (§3.7). Opens for what is queued after it.
     Gate { open: bool },
     /// After the input queued before it: send `ReleaseAll` on `sender`, shut it down, and
@@ -906,73 +887,84 @@ pub(crate) fn start_input_thread(shared: Arc<Shared>, at_start: fn()) {
     if shared.input_tx.set(tx).is_err() {
         return;
     }
+    // Keeping Shared here would keep our own channel open after the viewer exits.
+    let closed = shared.input_closed.clone();
     let _ = std::thread::Builder::new().name("glide-input".into()).spawn(move || {
         at_start();
-        let mut gate = InputGate::default();
+        let mut queue = InputQueue::default();
         while let Ok(first) = rx.recv() {
-            // Everything queued meanwhile (while the previous write was blocked) goes out merged.
-            let mut batch = vec![first];
-            while batch.len() < INPUT_BATCH_MAX {
-                match rx.try_recv() {
-                    Ok(c) => batch.push(c),
-                    Err(_) => break,
-                }
-            }
-            if !run_input_batch(&shared, &mut gate, batch) {
-                // The connection failed (e.g. a write timed out on a stalled link): input queued for
-                // it is stale; never replay it on the next connection. The rest still runs.
-                let stale: Vec<InputCmd> = rx.try_iter().filter(|c| !matches!(c, InputCmd::Msg(_))).collect();
-                run_input_batch(&shared, &mut gate, stale);
-            }
+            // Merge directly as we dequeue. Never wait for another event to fill a batch.
+            let batch = std::iter::once(first).chain(rx.try_iter()).take(INPUT_BATCH_MAX);
+            queue.run(&closed, batch);
         }
     });
 }
 
-/// Send one batch from the input queue in order, with runs of motion merged (`input::coalesce`).
-/// Returns false if a send failed (the rest of the batch's input is dropped).
-fn run_input_batch(shared: &Shared, gate: &mut InputGate, batch: Vec<InputCmd>) -> bool {
-    let mut ok = true;
-    let mut pending: Vec<ClientMsg> = Vec::new();
-    let flush = |pending: &mut Vec<ClientMsg>, ok: &mut bool| {
-        if pending.is_empty() {
-            return;
-        }
-        let msgs = input::coalesce(pending.drain(..));
-        if !*ok {
-            return;
-        }
-        let Some(s) = shared.sender.lock().unwrap().clone() else { return };
-        for m in &msgs {
-            if s.send(m).is_err() {
-                *ok = false;
-                return;
-            }
-        }
-    };
-    for c in batch {
-        match c {
-            InputCmd::Msg(m) => {
-                if shared.input_closed.load(Ordering::SeqCst) {
-                    pending.extend(gate.set_open(false));
-                }
-                pending.extend(gate.filter(m));
-            }
-            InputCmd::NewHost => *gate = InputGate::default(),
-            InputCmd::Gate { open } => pending.extend(gate.set_open(open)),
-            InputCmd::Close { sender, ack } => {
-                flush(&mut pending, &mut ok);
-                if gate.is_open() {
-                    let _ = sender.send(&ClientMsg::ReleaseAll);
-                }
-                sender.shutdown();
-                if let Some(a) = ack {
-                    let _ = a.send(());
-                }
+#[derive(Default)]
+struct InputQueue {
+    gate: InputGate,
+    pending: input::Batch,
+    sender: Option<Sender>,
+}
+
+impl InputQueue {
+    fn flush(&mut self) {
+        let msgs = self.pending.drain();
+        let Some(s) = &self.sender else { return };
+        for m in msgs {
+            // A policy refusal applies only to this message. A broken link closes the
+            // sender, but the next Connected command may already have input behind it.
+            if s.send(&m).is_err() && s.is_closed() {
+                self.sender = None;
+                break;
             }
         }
     }
-    flush(&mut pending, &mut ok);
-    ok
+
+    fn run(&mut self, closed: &AtomicBool, batch: impl IntoIterator<Item = InputCmd>) {
+        for c in batch {
+            let msg = match c {
+                InputCmd::Msg(_) if self.sender.is_none() => continue,
+                InputCmd::Msg(m) => {
+                    if closed.load(Ordering::SeqCst) {
+                        if let Some(release) = self.gate.set_open(false) {
+                            self.pending.push(release);
+                        }
+                    }
+                    self.gate.filter(m)
+                }
+                InputCmd::NewHost => {
+                    *self = Self::default();
+                    None
+                }
+                InputCmd::Connected(sender) => {
+                    // A HostState may already have closed the gate during setup.
+                    self.sender = Some(sender);
+                    None
+                }
+                InputCmd::Gate { open } => self.gate.set_open(open),
+                InputCmd::Close { sender, ack } => {
+                    self.flush();
+                    if self.gate.is_open() {
+                        let _ = sender.send(&ClientMsg::ReleaseAll);
+                    }
+                    sender.shutdown();
+                    // A late close can belong to a previous connection.
+                    if self.sender.as_ref().is_some_and(Sender::is_closed) {
+                        self.sender = None;
+                    }
+                    if let Some(a) = ack {
+                        let _ = a.send(());
+                    }
+                    None
+                }
+            };
+            if let Some(m) = msg {
+                self.pending.push(m);
+            }
+        }
+        self.flush();
+    }
 }
 
 /// The status line while paused: whom Connect reaches, and how.
@@ -1006,9 +998,8 @@ fn put_status(shared: &Shared, tx: &RenderQueue<RenderCmd>, text: Option<String>
         c
     };
     if changed {
-        if let Some(t) = &text {
-            crate::viewer_log!("status: {t}");
-        }
+        // The status card may include typed addresses and free-form server responses. Log the
+        // connection outcome at its source instead.
         tx.send(RenderCmd::Status(text));
         shared.panes(|_| ()); // the other windows say it, too
     }
@@ -1019,9 +1010,15 @@ fn put_status(shared: &Shared, tx: &RenderQueue<RenderCmd>, text: Option<String>
 /// else called `wake_session` (pause/resume, managed-session progress): callers re-check their
 /// state either way. Blocks on `session_wake` instead of polling.
 fn sleep_or_quit(shared: &Shared, d: Duration) -> bool {
+    let gen = *shared.session_wake.0.lock().unwrap();
+    wait_since(shared, d, gen)
+}
+
+/// For a redial, remember the generation from before the attempt: a Disconnect or a new
+/// request during DNS, authentication or teardown must also interrupt the ensuing delay.
+fn wait_since(shared: &Shared, d: Duration, gen: u64) -> bool {
     let end = Instant::now() + d;
     let mut g = shared.session_wake.0.lock().unwrap();
-    let gen = *g;
     loop {
         // Checked under the lock: a notifier stores first, then bumps the generation under the
         // lock, so a change made after this check still ends the wait below.
@@ -1077,6 +1074,8 @@ pub(crate) fn session_thread(mut s: Session) {
     let mut incoming = s.connector.incoming.take();
     let s = &s;
     let (connector, shared) = (&s.connector, &s.shared);
+    let id = &shared.log_id;
+    let mut round = 0u64;
     let mut listener: Option<std::net::TcpListener> = None;
     // Both mode: why the listener isn't up (shown in the status line); retried every round.
     let mut listen_problem: Option<String> = None;
@@ -1085,6 +1084,8 @@ pub(crate) fn session_thread(mut s: Session) {
     let mut ever_connected = false;
     // Listen mode: per-IP backoff after failed handshakes.
     let mut backoff = peers::Backoff::default();
+    let mut redial = ReconnectBackoff::default();
+    let mut retry = None;
     // The last connection admission control dropped, and when: stays in the status line for a
     // while (both mode rewrites the status every round).
     let last_refused: std::cell::RefCell<Option<(String, Instant)>> = std::cell::RefCell::new(None);
@@ -1105,6 +1106,8 @@ pub(crate) fn session_thread(mut s: Session) {
     // The host restarts because the person wanted that, and is waited for until then.
     let mut back_by: Option<Instant> = None;
     loop {
+        let wake = *shared.session_wake.0.lock().unwrap();
+        let delay = retry.take();
         if shared.quit.load(Ordering::Relaxed) {
             return;
         }
@@ -1138,6 +1141,7 @@ pub(crate) fn session_thread(mut s: Session) {
         }
         if shared.paused.load(Ordering::Relaxed) {
             // Tray "Disconnect": stop listening too, so the host can't reconnect until "Connect".
+            redial = ReconnectBackoff::default();
             listener = None;
             note = None;
             if !std::mem::replace(&mut left, true) {
@@ -1200,6 +1204,16 @@ pub(crate) fn session_thread(mut s: Session) {
             _ => text,
         };
         set_status(s, Some(text));
+        // Show the failure and dim the last frame before waiting, even on a long backoff.
+        if let Some((d, before)) = delay {
+            if wait_since(shared, d, before) {
+                return;
+            }
+            if *shared.session_wake.0.lock().unwrap() != before {
+                redial = ReconnectBackoff::default();
+            }
+            continue;
+        }
 
         // Trust state for this attempt: the pinned host key (if paired) and our identity.
         let may_pair = s.platform.pairing_allowed();
@@ -1224,7 +1238,7 @@ pub(crate) fn session_thread(mut s: Session) {
         if auth.pinned.is_none() && !may_pair {
             // Not paired with this Mac, and the organization turned local pairing off.
             listener = None;
-            set_status(s, Some(format!("Not paired with {host}, and your organization turned off pairing with new computers.")));
+            set_status(s, Some(crate::net::PAIRING_DISABLED.into()));
             if sleep_or_quit(shared, Duration::from_secs(1)) {
                 return;
             }
@@ -1237,6 +1251,8 @@ pub(crate) fn session_thread(mut s: Session) {
             set_status(s, Some(format!("{line} — {waiting}")));
             *last_refused.borrow_mut() = Some((line, Instant::now()));
         };
+        round += 1;
+        let started = Instant::now();
         let attempt = match (incoming.take(), &connector.target) {
             (Some((conn, ip)), _) => inbound_connected(s, conn, ip),
             (None, Target::Listen(port)) => {
@@ -1247,6 +1263,9 @@ pub(crate) fn session_thread(mut s: Session) {
                             listener = Some(l);
                         }
                         Err(e) => {
+                            if note.is_none() {
+                                crate::viewer_log!("{id}: cannot listen on port {port}: {}, retry in 2 s", e.kind());
+                            }
                             note = Some(format!("Cannot listen on port {port}: {e}"));
                             if sleep_or_quit(shared, Duration::from_secs(2)) {
                                 return;
@@ -1287,29 +1306,41 @@ pub(crate) fn session_thread(mut s: Session) {
         if attempt.shows_it_is_awake() {
             waker = None;
         }
+        let direction = match &attempt {
+            Attempt::InboundFailed(_) | Attempt::Connected { inbound: true, .. } => "inbound",
+            Attempt::NoAnswer(_) => "no answer in either direction",
+            _ => "outbound",
+        };
+        let elapsed = started.elapsed().as_millis();
+        let failed = |e: &ConnectError, retry: Duration| {
+            crate::viewer_log!(
+                "{id}: attempt {round} ({direction}) failed after {elapsed} ms: {}, retry in {} ms",
+                e.log_reason(), retry.as_millis()
+            );
+        };
         let (conn, inbound) = match attempt {
             Attempt::Quit => return,
             Attempt::Again => continue,
             Attempt::Connected { conn, inbound } => (conn, inbound),
             Attempt::InboundFailed(e) | Attempt::DialFailed(e) | Attempt::NoAnswer(e) if e.is_unknown_viewer() => {
                 // The host no longer knows our key: ask to pair (same pinned host key) next time.
-                crate::viewer_log!("connection attempt failed: {e}");
+                let d = Duration::from_secs(2);
+                failed(&e, d);
                 shared.repair.store(true, Ordering::Relaxed);
                 note = Some(e.user_message(&host));
-                if sleep_or_quit(shared, Duration::from_secs(2)) {
-                    return;
-                }
+                retry = Some((d, wake));
                 continue;
             }
             Attempt::InboundFailed(e) if matches!(connector.target, Target::Both { .. }) && matches!(e, ConnectError::HostIsV1 | ConnectError::ClosedBeforeHandshake | ConnectError::Io(_)) => {
                 // Both mode: usually a connection the Mac made while this PC was busy dialing,
                 // already given up by the Mac (closed before its preamble). Not worth a message.
-                crate::viewer_log!("inbound connection dropped: {e}");
+                failed(&e, Duration::ZERO);
                 continue;
             }
             Attempt::InboundFailed(e) => {
                 // Inbound peers are untrusted until their key checks out: keep listening.
-                crate::viewer_log!("connection attempt failed: {e}");
+                let retry = Duration::from_millis(200);
+                failed(&e, retry);
                 let label = match &connector.target {
                     Target::Listen(port) if !ever_connected => format!("the host on port {port}"),
                     _ => host.clone(),
@@ -1325,13 +1356,12 @@ pub(crate) fn session_thread(mut s: Session) {
                     _ if matches!(connector.target, Target::Both { .. }) => Some(format!("A connection attempt failed ({})", short_error(&msg))),
                     _ => Some(format!("A connection attempt failed ({}) — still waiting for {label}…", short_error(&msg))),
                 };
-                if sleep_or_quit(shared, Duration::from_millis(200)) {
+                if sleep_or_quit(shared, retry) {
                     return;
                 }
                 continue;
             }
             Attempt::DialFailed(e) => {
-                crate::viewer_log!("connection attempt failed: {e}");
                 let label = match &connector.target {
                     Target::Connect(addr) | Target::Both { addr, .. } if !ever_connected => addr.clone(),
                     _ => host.clone(),
@@ -1342,22 +1372,28 @@ pub(crate) fn session_thread(mut s: Session) {
                 if !(rate_limited && note.is_some()) {
                     note = Some(msg);
                 }
-                let retry = if matches!(e, ConnectError::Refused { .. }) { Duration::from_secs(5) } else { Duration::from_secs(2) };
-                if sleep_or_quit(shared, retry) {
-                    return;
-                }
+                // Keep both mode listening regularly, and check promptly for a wake or restart.
+                let back_off = matches!(connector.target, Target::Connect(_))
+                    && back_by.is_none()
+                    && waker.as_ref().is_none_or(|w| w.phase() == Phase::GaveUp);
+                let d = match &e {
+                    ConnectError::Refused { .. } | ConnectError::Rejected(protocol::AUTH_BUSY) => Duration::from_secs(5),
+                    ConnectError::Resolve(_) | ConnectError::Io(_) | ConnectError::Away { .. } | ConnectError::ClosedBeforeHandshake if back_off => redial.next(),
+                    _ => Duration::from_secs(2),
+                };
+                failed(&e, d);
+                retry = Some((d, wake));
                 continue;
             }
             Attempt::NoAnswer(e) => {
                 // Both mode: the round already waited for the Mac to dial in; go again at once.
-                crate::viewer_log!("no connection yet: {e}");
-                note = Some(format!("No answer from {} ({})", if ever_connected { host.clone() } else { connector.target.addr().unwrap_or_default() }, short_error(&e.to_string())));
+                failed(&e, Duration::ZERO);
+                let label = if ever_connected { host.clone() } else { connector.target.addr().unwrap_or_default() };
+                note = Some(e.user_message(&label));
                 continue;
             }
         };
-        if inbound {
-            crate::viewer_log!("the other computer connected to this PC");
-        }
+        crate::viewer_log!("{id}: attempt {round} ({direction}) authenticated after {elapsed} ms");
         {
             // A pin found under the listen-mode fallback key moves to the address key, so the
             // pairing survives switching modes (and "Forget host" finds it).
@@ -1377,14 +1413,14 @@ pub(crate) fn session_thread(mut s: Session) {
         if conn.known {
             let mut name = None;
             s.platform.store().lock().unwrap().update(|c| name = c.recognize(&shared.pin_target, &conn.host_key, conn.peer().map(|p| p.port())));
-            crate::viewer_log!("{} is a computer that is already paired", shared.pin_target);
+            crate::viewer_log!("{id}: recognized a computer that is already paired");
             *shared.just_known.lock().unwrap() = name.map(|n| crate::pins::known_line(&n));
         }
         if conn.paired && !s.platform.pairing_allowed() {
             // The organization turned pairing off while the codes were being compared.
             crate::viewer_log!("pairing was turned off by your organization while pairing; not pinning");
             drop(conn);
-            note = Some("Your organization turned off pairing with new computers.".into());
+            note = Some(crate::net::PAIRING_DISABLED.into());
             if sleep_or_quit(shared, Duration::from_secs(1)) {
                 return;
             }
@@ -1417,7 +1453,10 @@ pub(crate) fn session_thread(mut s: Session) {
         if let Some(peer) = Place::of(s).usual_peer(&conn, &shared.pin_target).filter(|_| !inbound && conn.away().is_none()) {
             s.platform.store().lock().unwrap().remember_host(&shared.pin_target, &conn.host_key, Some(peer.port()), None);
         }
+        let start = now_us();
+        let clock = conn.clock.clone();
         let reason = run_connection(s, conn, sk);
+        redial.disconnected(start, clock.lock().unwrap().last_pong_us);
         if let Some(p) = place {
             p.keep(s);
         }
@@ -1425,6 +1464,7 @@ pub(crate) fn session_thread(mut s: Session) {
             None => return, // quitting
             Some(_) => {
                 if shared.reconnect.swap(false, Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed) {
+                    redial = ReconnectBackoff::default();
                     note = None; // on purpose: reconnect right away (or pause)
                     continue;
                 }
@@ -1439,9 +1479,8 @@ pub(crate) fn session_thread(mut s: Session) {
                 }
                 note = Some(if shared.host_app.lock().unwrap().restarting() { "Glide is being updated there" } else { "Connection lost" }.into());
                 if let Target::Connect(_) = connector.target {
-                    if sleep_or_quit(shared, Duration::from_secs(2)) {
-                        return;
-                    }
+                    let d = if back_by.is_some() { Duration::from_secs(2) } else { redial.next() };
+                    retry = Some((d, wake));
                 }
             }
         }
@@ -1892,15 +1931,24 @@ fn sk_host_label(s: &Session) -> String {
 /// Run one authenticated connection until it closes. Returns the close reason, or None on quit.
 pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> Option<String> {
     let (shared, tx) = (&s.shared, &s.tx);
+    let id = &shared.log_id;
     let _at_work = shared.at_work();
     let (sound, microphone) = (s.platform.sound(), s.platform.microphone());
     // The host can send its sound as Opus (§3.2).
     let opus = Arc::new(AtomicBool::new(false));
     shared.stats.udp_video.store(false, Ordering::Relaxed);
     let (cfg, host_key) = (conn.config, conn.host_key);
+    let route = if s.platform.managed_active() {
+        "managed"
+    } else if let Some(carrier) = conn.away() {
+        if carrier.direct().is_some() { "meeting point, direct" } else { "meeting point, relayed" }
+    } else if conn.direct() {
+        "direct interface"
+    } else {
+        "TCP"
+    };
     crate::viewer_log!(
-        "connected to {} ({}x{} {} {}, scale {})",
-        conn.host_name,
+        "{id}: connected via {route} ({}x{} {} {}, scale {})",
         cfg.width,
         cfg.height,
         cfg.codec.name(),
@@ -1920,13 +1968,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     shared.set_host_screen(None, tx);
     shared.power.lock().unwrap().connected();
     *shared.clock.lock().unwrap() = Some(conn.clock.clone());
-    {
-        // Fresh cursor state for the new host session.
-        let mut c = shared.cursor.lock().unwrap();
-        c.shapes.clear();
-        c.current = None;
-        c.visible = true;
-    }
+    shared.cursor.lock().unwrap().reset();
     // New configuration: resets the base decoder and canvas (sharp layer follows via SharpLayerConfig).
     // Frames carry this connection's generation: a late callback from the last one is ignored.
     let generation = tx.reset_keyframe_requests();
@@ -2028,32 +2070,15 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
                 tx.send(RenderCmd::Config { cfg: c, restart: true });
             }
             NetEvent::Msg(HostMsg::CursorShape { shape_id, w, h, hot_x, hot_y, bgra }) => {
-                // Untrusted: hosts send at most 256x256 (PROTOCOL.md §3); keep the cache bounded.
-                if w > CURSOR_MAX_SIDE || h > CURSOR_MAX_SIDE {
-                    return;
+                let image = CursorImage { w: w.into(), h: h.into(), hot_x: hot_x.into(), hot_y: hot_y.into(), bgra };
+                if shared.cursor.lock().unwrap().define(shape_id, image) {
+                    platform.post(Event::Cursor);
                 }
-                let mut c = shared.cursor.lock().unwrap();
-                if !c.shapes.contains_key(&shape_id)
-                    && (c.shapes.len() >= CURSOR_CACHE_SHAPES
-                        || c.shapes.values().map(|s| s.bgra.len()).sum::<usize>() + bgra.len() > CURSOR_CACHE_BYTES)
-                {
-                    c.shapes.clear();
-                }
-                c.shapes.insert(
-                    shape_id,
-                    CursorImage { w: w as u32, h: h as u32, hot_x: hot_x as u32, hot_y: hot_y as u32, bgra },
-                );
-                c.current = Some(shape_id);
-                drop(c);
-                platform.post(Event::Cursor);
             }
             NetEvent::Msg(HostMsg::CursorShapeRef { shape_id }) => {
-                let mut c = shared.cursor.lock().unwrap();
-                if c.shapes.contains_key(&shape_id) {
-                    c.current = Some(shape_id);
+                if shared.cursor.lock().unwrap().select(shape_id) {
+                    platform.post(Event::Cursor);
                 }
-                drop(c);
-                platform.post(Event::Cursor);
             }
             NetEvent::Msg(HostMsg::AudioConfig(mut c)) => {
                 let more = sounds.take(now_us());
@@ -2283,6 +2308,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
             }
         });
     }
+    let mut watch = PongWatch::start(now_us());
     let _pinger = conn.spawn_pinger(crate::net::PING_INTERVAL);
     if let Some(a) = &sound {
         a.on_connected(conn.clock.clone());
@@ -2295,8 +2321,21 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
         // Published together with "this connection has not been sent LatencyEnable yet" (same
         // lock order as `sync_latency_enable`), so a HUD toggle racing the connect can't skip it.
         let mut enabled = shared.latency_enabled.lock().unwrap();
+        if let Some(q) = shared.input_tx.get() {
+            let _ = q.send(InputCmd::Connected(conn.sender.clone()));
+        }
         *shared.sender.lock().unwrap() = Some(conn.sender.clone());
         *enabled = false;
+    }
+    // ClientHello has no bitrate. Apply a saved target on every connection. With Automatic
+    // leave the host's startup settings alone, including an explicit command-line bitrate.
+    {
+        // Queue it before a concurrent Settings change can replace it.
+        let store = s.platform.store().lock().unwrap();
+        let preset = store.config.bitrate_preset;
+        if !preset.is_automatic() {
+            shared.send(preset.set_mode(Mode::from_u8(shared.mode.load(Ordering::Relaxed)), 0));
+        }
     }
     // Per-frame host timestamps for the latency breakdown (§3.4), only while the HUD or the
     // latency test shows them; older hosts ignore this.
@@ -2333,15 +2372,20 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     let mut judged = 0;
     // Some(how the connection ended), or None on quit.
     let end = loop {
-        match (shared.silent(now_us()), silent) {
+        let pong = conn.clock.lock().unwrap().last_pong_us;
+        match (shared.check_pongs(&mut watch, now_us(), pong), silent) {
+            (Some(d), _) if d > UNANSWERED && !conn.sender.is_closed() => {
+                conn.stop();
+                break Some(Closed::Lost(format!("no answer from the host for {} s", UNANSWERED.as_secs())));
+            }
             (now @ Some(_), before) => {
                 if before.is_none() {
-                    crate::viewer_log!("connection unsteady: no answer for {} s", crate::net::UNSTEADY_AFTER.as_secs());
+                    crate::viewer_log!("{id}: connection unsteady: no answer for {} s", crate::net::UNSTEADY_AFTER.as_secs());
                 }
                 silent = now;
             }
             (None, Some(d)) => {
-                crate::viewer_log!("the host answers again, after {:.1} s", d.as_secs_f32());
+                crate::viewer_log!("{id}: the host answers again, after {:.1} s", d.as_secs_f32());
                 silent = None;
             }
             (None, None) => {}
@@ -2363,7 +2407,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
         }
         if log.due(now_us()) {
             let state = log_now(s, &conn);
-            crate::viewer_log!("{}", log.period(&shared.stats.session, now_us(), log_counters(s), &state));
+            crate::viewer_log!("{id}: {}", log.period(&shared.stats.session, now_us(), log_counters(s), &state));
         }
         match ended_rx.recv_timeout(Duration::from_millis(100)) {
             Ok(SessionEvent::Closed(r)) => break Some(r),
@@ -2404,13 +2448,16 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     };
     *shared.sender.lock().unwrap() = None;
     *shared.clock.lock().unwrap() = None;
+    shared.unanswered_us.store(0, Ordering::Relaxed);
     shared.panes(|p| p.lost());
     let quit = end.is_none();
     let local = shared.local_close.lock().unwrap().take().or(quit.then_some(LocalClose::Window));
     let end = session_log::End::new(end.unwrap_or(Closed::Local), local);
     let state = log_now(s, &conn);
-    crate::viewer_log!("session ended after {}: {end}", log.lasted(now_us()));
-    crate::viewer_log!("{}", log.total(&shared.stats.session, now_us(), log_counters(s), &state));
+    let now = now_us();
+    let pong = conn.clock.lock().unwrap().last_pong_us.map_or_else(|| "no pong".into(), |t| format!("last pong {} ms ago", now.saturating_sub(t) / 1000));
+    crate::viewer_log!("{id}: session ended after {}: {end} ({pong})", log.lasted(now));
+    crate::viewer_log!("{id}: {}", log.total(&shared.stats.session, now, log_counters(s), &state));
     if shared.quit.load(Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed) {
         s.platform.left();
     }
@@ -2690,19 +2737,31 @@ mod tests {
     #[test]
     fn an_unanswered_connection_is_unsteady() {
         let r = Rig::new(true, false);
-        assert_eq!(r.shared.unsteady(60_000_000), None, "no connection");
-        let clock = Arc::new(Mutex::new(ClockSync::default()));
-        *r.shared.clock.lock().unwrap() = Some(clock.clone());
-        assert_eq!(r.shared.unsteady(60_000_000), None, "nothing answered yet");
-        clock.lock().unwrap().on_pong(1_000_000, 5, 1_020_000);
-        assert_eq!(r.shared.unsteady(4_000_000), None);
-        assert_eq!(r.shared.unsteady(4_020_000).unwrap(), "Connection unsteady: no answer from the Mac for 3 s");
+        assert_eq!(r.shared.unsteady(), None, "no connection");
+        let mut watch = PongWatch::start(1_020_000);
+        for i in 1..=3 {
+            r.shared.check_pongs(&mut watch, 1_020_000 + i * 1_000_000, None);
+            assert_eq!(r.shared.unsteady().is_some(), i == 3);
+        }
+        assert_eq!(r.shared.unsteady().unwrap(), "Connection unsteady: no answer from the Mac for 3 s");
         *r.shared.host_type.lock().unwrap() = Some(protocol::HostType::Windows);
-        assert_eq!(r.shared.unsteady(9_000_000).unwrap(), "Connection unsteady: no answer from the other PC for 7 s");
-        clock.lock().unwrap().on_pong(8_900_000, 5, 9_000_000);
-        assert_eq!(r.shared.unsteady(9_000_000), None);
-        *r.shared.clock.lock().unwrap() = None;
-        assert_eq!(r.shared.unsteady(60_000_000), None);
+        for i in 5..=9 {
+            r.shared.check_pongs(&mut watch, i * 1_000_000, Some(1_020_000));
+        }
+        assert_eq!(r.shared.unsteady().unwrap(), "Connection unsteady: no answer from the other PC for 7 s");
+        r.shared.check_pongs(&mut watch, 9_000_000, Some(9_000_000));
+        assert_eq!(r.shared.unsteady(), None);
+    }
+
+    #[test]
+    fn a_wake_during_a_failed_dial_also_skips_the_retry_delay() {
+        let r = Rig::new(true, false);
+        let wake = *r.shared.session_wake.0.lock().unwrap();
+        r.shared.paused.store(true, Ordering::Relaxed);
+        r.shared.wake_session();
+        let at = Instant::now();
+        assert!(!wait_since(&r.shared, Duration::from_secs(2), wake));
+        assert!(at.elapsed() < Duration::from_secs(1));
     }
 
     /// The router gave the saved address to another computer: the names lead to the right one, and the
@@ -2849,6 +2908,8 @@ mod tests {
                     HostMsg::HostType(protocol::HostType::Linux),
                     HostMsg::InputCaps { flags: 5 },
                     HostMsg::CursorShape { shape_id: 7, w: 1, h: 1, hot_x: 0, hot_y: 0, bgra: vec![1, 2, 3, 4] },
+                    HostMsg::CursorShapeRef { shape_id: 7 },
+                    HostMsg::CursorShapeRef { shape_id: 99 },
                     // Larger than a host may send: ignored.
                     HostMsg::CursorShape { shape_id: 8, w: 257, h: 1, hot_x: 0, hot_y: 0, bgra: vec![0; 257 * 4] },
                     HostMsg::ClipboardCaps { formats: 1, max_bytes: 1000 },
@@ -2857,8 +2918,7 @@ mod tests {
             r.until("the messages arrive", |r| r.seen().len() == 6);
             assert_eq!(*r.shared.host_type.lock().unwrap(), Some(protocol::HostType::Linux));
             assert_eq!(r.shared.input_caps.load(Ordering::Relaxed), 5);
-            assert_eq!(r.shared.cursor.lock().unwrap().current, Some(7));
-            assert_eq!(r.shared.cursor.lock().unwrap().shapes.len(), 1);
+            assert_eq!(r.shared.cursor.lock().unwrap().image().unwrap().1.bgra, [1, 2, 3, 4]);
             assert_eq!(r.shared.config.lock().unwrap().width, 64);
             assert_eq!(*r.shared.host_name.lock().unwrap(), "fake");
             assert_eq!(r.status(), None);
@@ -2881,7 +2941,7 @@ mod tests {
             r.until("it is back", |r| r.seen().last().is_some_and(|s| s == "connected"));
             assert_eq!(*r.shared.host_type.lock().unwrap(), None);
             assert_eq!(r.shared.input_caps.load(Ordering::Relaxed), 0);
-            assert!(r.shared.cursor.lock().unwrap().shapes.is_empty());
+            assert!(r.shared.cursor.lock().unwrap().image().is_none());
             s.shutdown(Shutdown::Write).unwrap();
             drop(std::io::copy(&mut s, &mut std::io::sink()));
         });
@@ -3015,6 +3075,29 @@ mod tests {
         assert_eq!(r.seen()[2..], ["beside: ended, deliberate true", "disconnected"]);
     }
 
+    #[test]
+    fn a_saved_bitrate_is_requested_again_on_reconnect() {
+        use crate::bitrate::BitratePreset;
+        let mut r = Rig::new(true, false);
+        r.desk.store.lock().unwrap().update(|c| c.bitrate_preset = BitratePreset::Balanced);
+        r.start();
+        for round in 1..=2 {
+            let (s, _) = r.host.accept().unwrap();
+            serve_with(s, &r.cfg(true), |mut s, _, mut open| {
+                r.until("connected", |r| r.seen().iter().filter(|s| *s == "connected").count() == round);
+                let mut buf = Vec::new();
+                loop {
+                    let m = ClientMsg::decode(&open.read_record(&mut s, &mut buf).unwrap()).unwrap();
+                    if !matches!(m, ClientMsg::Ping { .. } | ClientMsg::RequestKeyframe) {
+                        assert_eq!(m, BitratePreset::Balanced.set_mode(Mode::Fast, 0));
+                        break;
+                    }
+                }
+            });
+        }
+        r.quit();
+    }
+
     /// §3.3: a PC or Linux computer hears of the screen at once and when it's another one, a Mac never.
     #[test]
     fn hosts_that_can_fit_their_display_learn_of_this_screen() {
@@ -3092,6 +3175,80 @@ mod tests {
             let got: Vec<_> = rest(&mut s, &mut open).into_iter().filter(|m| matches!(m, ClientMsg::ViewSize { .. } | ClientMsg::ViewSizeOnScreen { .. })).collect();
             assert_eq!(got, [ClientMsg::ViewSize { view_w: 1000, view_h: 700 }, ClientMsg::ViewSizeOnScreen { view_w: 1000, view_h: 700, screen }]);
         });
+    }
+
+    #[test]
+    fn input_batch_preserves_clicks_releases_and_connection_boundaries() {
+        use InputCmd::{Close, Connected, Gate, Msg, NewHost};
+        let r = Rig::new(true, false);
+        let socket = TcpStream::connect(r.host.local_addr().unwrap()).unwrap();
+        let (mut host, _) = r.host.accept().unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let key = [7; 32];
+        let sender = Sender::with_writer(Box::new(socket.try_clone().unwrap()), Some(socket), Sealer::new(&key));
+
+        let press = |down| ClientMsg::Key { hid_usage: 4, down };
+        let click = |down| ClientMsg::MouseButton { button: 0, down };
+        let at = |x| ClientMsg::MouseMove { x, y: 0.5 };
+        let cmds = [
+            Connected(sender.clone()), Msg(press(true)), Msg(at(0.1)), NewHost, Connected(sender.clone()),
+            Msg(at(0.2)), Msg(at(0.3)), Msg(click(true)), Msg(at(0.4)), Msg(click(false)),
+            Msg(press(true)), Gate { open: false }, Msg(at(0.5)), Gate { open: true },
+            Msg(press(false)), Msg(press(true)), Msg(press(false)), Close { sender, ack: None },
+        ];
+        InputQueue::default().run(&r.shared.input_closed, cmds);
+        assert_eq!(rest(&mut host, &mut Opener::new(&key)), [
+            at(0.3), click(true), at(0.4), click(false), press(true), ClientMsg::ReleaseAll,
+            press(true), press(false), ClientMsg::ReleaseAll,
+        ]);
+    }
+
+    #[test]
+    fn idle_input_thread_does_not_keep_the_viewer_alive() {
+        let r = Rig::new(false, true);
+        let weak = Arc::downgrade(&r.shared);
+        drop(r);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn closing_an_old_sender_keeps_the_new_one_until_its_own_close() {
+        use InputCmd::{Close, Connected, NewHost};
+        let sender = || Sender::with_writer(Box::new(std::io::sink()), None, Sealer::new(&[9; 32]));
+        let (old, new) = (sender(), sender());
+        let closed = AtomicBool::new(false);
+        let mut queue = InputQueue::default();
+        queue.run(&closed, [Connected(old.clone()), NewHost, Connected(new.clone()), Close { sender: old, ack: None }]);
+        assert!(!queue.sender.as_ref().unwrap().is_closed());
+        queue.run(&closed, [Close { sender: new, ack: None }]);
+        assert!(queue.sender.is_none());
+    }
+
+    #[test]
+    fn failed_write_keeps_the_first_click_and_controls_after_reconnect() {
+        use InputCmd::{Close, Connected, Msg, NewHost};
+        let r = Rig::new(true, false);
+        let socket = TcpStream::connect(r.host.local_addr().unwrap()).unwrap();
+        let (mut host, _) = r.host.accept().unwrap();
+        host.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let key = [7; 32];
+        let next = Sender::with_writer(Box::new(socket.try_clone().unwrap()), Some(socket), Sealer::new(&key));
+        let old = Sender::with_writer(Box::new(std::io::sink()), None, Sealer::new(&[9; 32]));
+        old.shutdown();
+        let mut queue = InputQueue::default();
+        let closed = &r.shared.input_closed;
+        let click = |down| ClientMsg::MouseButton { button: 0, down };
+        let (ack, got) = mpsc::channel();
+        queue.run(closed, [Connected(old.clone()), Msg(click(true))]);
+        queue.run(closed, [
+            Msg(ClientMsg::Key { hid_usage: 4, down: true }), Close { sender: old, ack: Some(ack) },
+            NewHost, Connected(next.clone()), Msg(click(true)), Msg(click(false)), Msg(ClientMsg::RequestKeyframe),
+            Close { sender: next, ack: None },
+        ]);
+        got.try_recv().unwrap();
+        assert_eq!(rest(&mut host, &mut Opener::new(&key)), [
+            click(true), click(false), ClientMsg::RequestKeyframe, ClientMsg::ReleaseAll,
+        ]);
     }
 
     /// §3.7: a message instead of a stopped picture, and nothing typed at it arrives, then or later.

@@ -121,7 +121,8 @@ impl Drop for Window {
 fn run(s: &Shared, sync: &mut ClipSync) -> Result<(), String> {
     let c = Desk { window: Window::new().map_err(|e| format!("no clipboard window: {e}"))?, formats: Formats::register(), s };
     // When to look at what was copied here. Something may have been copied before the window listened.
-    let mut look_at = Some(Instant::now());
+    let after_copy = || (Instant::now() + Duration::from_millis(SETTLE_MS.into()), marker());
+    let mut look_at = Some(after_copy());
     loop {
         if s.ended() {
             if sync.ended(marker()) {
@@ -138,14 +139,20 @@ fn run(s: &Shared, sync: &mut ClipSync) -> Result<(), String> {
         if let Some((d, privacy)) = incoming {
             c.held_up(sync, |sync| c.apply(sync, d, privacy));
         }
-        let left = look_at.map(|t| t.saturating_duration_since(Instant::now()));
-        if left == Some(Duration::ZERO) {
-            look_at = None;
-            c.held_up(sync, |sync| c.look(sync));
-            continue;
-        }
-        // Rounded up, so that it doesn't wake just before the time.
-        let wait = left.map_or(INFINITE, |d| d.as_millis() as u32 + 1);
+        let wait = if let Some((when, at)) = look_at {
+            let left = when.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                look_at = None;
+                if marker() == at {
+                    c.held_up(sync, |sync| c.look(sync, at));
+                }
+                continue;
+            }
+            // Rounded up, so that it doesn't wake just before the time.
+            left.as_millis() as u32 + 1
+        } else {
+            INFINITE
+        };
         // SAFETY: waits for the event or a message, and takes this thread's messages.
         unsafe {
             MsgWaitForMultipleObjectsEx(Some(&[s.wake.0]), wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
@@ -153,7 +160,7 @@ fn run(s: &Shared, sync: &mut ClipSync) -> Result<(), String> {
             while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
                 if m.message == WM_CLIPBOARDUPDATE {
                     sync.noticed();
-                    look_at = Some(Instant::now() + Duration::from_millis(SETTLE_MS.into()));
+                    look_at = Some(after_copy());
                 }
                 DispatchMessageW(&m);
             }
@@ -233,56 +240,63 @@ impl Desk<'_> {
     }
 
     /// The clipboard may have changed.
-    fn look(&self, sync: &mut ClipSync) {
+    fn look(&self, sync: &mut ClipSync, at: u64) {
         // SAFETY: no preconditions.
         let ours = unsafe { GetClipboardOwner() }.is_ok_and(crate::win::paste::owns);
         // Before it is open: the answer may take a moment.
-        if !ours && !self.aside(|| sync.may_look(marker())) {
+        if !ours && !self.aside(|| sync.may_look(at)) {
             return;
         }
         if !self.open() {
-            if sync.changed(marker(), false) {
+            if sync.changed(at, false) {
                 sync.unsent();
             }
             return;
         }
-        let at = marker();
+        // A later copy has its own queued notification, settling time and lock check.
+        if marker() != at {
+            let _ = unsafe { CloseClipboard() };
+            return;
+        }
         // SAFETY: the clipboard is open, and closed here on every way out.
         if unsafe { GetClipboardOwner() }.is_ok_and(crate::win::paste::owns) {
             let _ = unsafe { CloseClipboard() };
             return sync.promised(at);
         }
-        // SAFETY: as above.
-        let files = unsafe { self.formats.has_files() && sync.changed_to_files(at, self.formats.private().is_some()) }.then(|| {
-            // SAFETY: as above.
-            let files = unsafe { self.formats.files() };
-            let at = marker();
-            let _ = unsafe { CloseClipboard() };
-            (files.unwrap_or_default(), at)
-        });
-        if let Some((files, at)) = files {
-            return sync.files(files, at);
-        }
-        // SAFETY: as above; still open.
-        let read = unsafe {
-            let read = if CountClipboardFormats() == 0 {
-                Err(())
+        // SAFETY: the clipboard is still open. Close it before handing off any content.
+        let (clip, private, at) = unsafe {
+            if CountClipboardFormats() == 0 {
+                let _ = CloseClipboard();
+                return sync.emptied(at);
+            }
+            let private = self.formats.private().is_some();
+            let read = if self.formats.has_files() && sync.changed_to_files(at, private) {
+                match self.formats.files() {
+                    Some(paths) if paths.is_empty() => sync.not_files(private),
+                    files => {
+                        let at = marker();
+                        let _ = CloseClipboard();
+                        return sync.files(files.unwrap_or_default(), at);
+                    }
+                }
             } else {
-                let private = self.formats.private().is_some();
-                // A secret is never sent formatted (§5.1).
-                let kinds = sync.takes().load(Ordering::SeqCst) & if private { !CLIP_CAPS_FORMATTED } else { !0 };
-                Ok(sync.changed(at, private).then(|| (self.formats.content(kinds, CLIPBOARD_MAX_BYTES), private)))
+                sync.changed(at, private)
             };
+            if !read {
+                let _ = CloseClipboard();
+                return;
+            }
+            // A secret is never sent formatted (§5.1).
+            let kinds = sync.takes().load(Ordering::SeqCst) & if private { !CLIP_CAPS_FORMATTED } else { !0 };
+            let clip = self.formats.content(kinds, CLIPBOARD_MAX_BYTES);
             // Programs that hand out their content only when it's read change the marker by that.
             let at = marker();
             let _ = CloseClipboard();
-            read.map(|r| (r, at))
+            (clip, private, at)
         };
-        match read {
-            Err(()) => sync.emptied(at),
-            Ok((Some((Some(clip), private)), at)) => self.aside(|| sync.local(clip, private, at)),
-            Ok((Some((None, _)), _)) => sync.unsent(),
-            Ok((None, _)) => {}
+        match clip {
+            Some(clip) => self.aside(|| sync.local(clip, private, at)),
+            None => sync.unsent(),
         }
     }
 
@@ -346,7 +360,7 @@ pub(crate) mod tests {
             App(Window::new().unwrap(), Formats::register())
         }
 
-        fn open(&self) {
+        pub(crate) fn open(&self) {
             let until = Instant::now() + OPEN_LIMIT;
             while unsafe { OpenClipboard(Some(self.0 .0)) }.is_err() {
                 assert!(Instant::now() < until, "the clipboard stays locked");
@@ -362,16 +376,27 @@ pub(crate) mod tests {
 
         /// As Explorer copies them (DROPFILES).
         pub(crate) fn copy_files(&self, paths: &[std::path::PathBuf]) {
+            self.copy_files_with_text(paths, None);
+        }
+
+        fn copy_files_with_text(&self, paths: &[std::path::PathBuf], text: Option<&str>) {
             use std::os::windows::ffi::OsStrExt;
             let mut drop = [20u32, 0, 0, 0, 1].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
             for f in paths {
                 drop.extend(f.as_os_str().encode_wide().chain([0]).flat_map(u16::to_le_bytes));
+            }
+            if paths.is_empty() {
+                drop.extend([0, 0]);
             }
             drop.extend([0, 0]);
             self.open();
             unsafe {
                 EmptyClipboard().unwrap();
                 assert!(crate::win::clipboard::set_global(crate::win::clipboard::CF_HDROP, &drop));
+                if let Some(text) = text {
+                    let bytes: Vec<_> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+                    assert!(crate::win::clipboard::set_global(CF_UNICODETEXT, &bytes));
+                }
                 CloseClipboard().unwrap();
             }
         }
@@ -446,7 +471,7 @@ pub(crate) mod tests {
         nothing(&mut p);
 
         let paths: Vec<std::path::PathBuf> = [r"C:\Windows\notepad.exe", r"C:\Übung ✓\a b.txt"].map(Into::into).into();
-        app.copy_files(&paths);
+        app.copy_files_with_text(&paths, Some("names must not be sent"));
         let next = |p: &mut Peer| {
             let until = Instant::now() + Duration::from_secs(5);
             loop {
@@ -460,8 +485,16 @@ pub(crate) mod tests {
         };
         assert_eq!(next(&mut p), [HostMsg::File(FileMsg::Clip { clip: 1, items: 2 })]);
         assert_eq!(crate::host::win::files::Desk.copied(), Ok(OnClipboard { paths, concealed: false }));
-        app.copy(&text("something else"), ClipboardPrivacy::Ordinary);
-        assert_eq!(next(&mut p)[0], HostMsg::File(FileMsg::Clip { clip: 2, items: 0 }));
+        // Some apps publish an empty DROPFILES list alongside ordinary text.
+        app.copy_files_with_text(&[], Some("something else ✓"));
+        let mut got = next(&mut p);
+        if got.len() == 1 {
+            got.extend(next(&mut p));
+        }
+        assert_eq!(got, [
+            HostMsg::File(FileMsg::Clip { clip: 2, items: 0 }),
+            HostMsg::Clipboard(ClipboardData { seq: 1, ..text("something else ✓") }),
+        ]);
         assert_eq!(crate::host::win::files::Desk.copied(), Ok(OnClipboard::default()));
     }
 

@@ -14,7 +14,7 @@
 //! - Inputs in flight are tracked (`in_flight`): the caller converts into a new NV12 texture only
 //!   after `reserve` confirmed the ring has a free slot and the encoder asked for input. Some
 //!   encoders keep the last input until the next one arrives: once an input has waited
-//!   `FLUSH_AFTER`, `flush_due` asks the caller to submit the same picture again (a filler) to
+//!   long enough, `flush_due` asks the caller to submit the same picture again (a filler) to
 //!   push it out. Only an input held `STALL` without output (fillers aside) fails the encoder.
 //! - Output starts with the first keyframe a viewer can start from: anything a new encoder emits
 //!   before it is dropped (the viewer still has the previous encoder's parameter sets).
@@ -37,7 +37,7 @@ use crate::host::video::{extract_parameter_sets, has_parameter_sets, is_keyframe
 use crate::protocol::Codec;
 #[path = "encoder_state.rs"]
 mod state;
-use state::{contains_picture, nv12_layout, InFlight, InFlightQueue, NotedOnce};
+use state::{contains_picture, nv12_layout, output_wait, InFlight, InFlightQueue, InputKind, NotedOnce, Refinements};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,12 +54,8 @@ use windows::Win32::System::Variant::VARIANT;
 
 /// An input held this long without any output (fillers aside): the encoder is stuck.
 const STALL: Duration = Duration::from_millis(1500);
-/// An input held this long while the screen is idle: submit a filler to push it out.
-const FLUSH_AFTER: Duration = Duration::from_millis(100);
 /// How long `encode` waits for the encoder to ask for input.
 const NEED_INPUT_WAIT: Duration = Duration::from_millis(500);
-/// How long `encode` waits for the frame it just submitted (later output comes with `poll`).
-const OUTPUT_WAIT: Duration = Duration::from_millis(250);
 /// Keyframes in a row without usable parameter sets before the encoder counts as broken.
 const MAX_BAD_KEYFRAMES: u32 = 3;
 
@@ -299,8 +295,12 @@ pub struct Encoder {
     output_sample: Option<(u32, u32, IMFSample)>,
     /// Async MFTs: when `reserve` started waiting for METransformNeedInput with nothing in flight.
     input_wait: Option<Instant>,
-    /// Capture time of the latest real (non-filler) input.
+    /// Capture time of the latest new picture. Repeats keep this timestamp.
     last_input_us: u64,
+    /// The most recently written ring slot. Refreshes read it again without advancing
+    /// the ring, so even a delayed refresh is protected by the normal reservation.
+    last_nv12: Option<ID3D11Texture2D>,
+    refinements: Refinements,
     /// Capture time of the last output (for output that matches no input).
     last_capture_us: u64,
     device: ID3D11Device,
@@ -452,6 +452,8 @@ impl Encoder {
                 output_sample: None,
                 input_wait: None,
                 last_input_us: 0,
+                last_nv12: None,
+                refinements: Refinements::default(),
                 last_capture_us: 0,
                 device: dev.device.clone(),
                 context: dev.context.clone(),
@@ -553,7 +555,6 @@ impl Encoder {
         result
     }
 
-    /// Inputs handed to the encoder whose output hasn't come out yet.
     /// Changes the bitrate of the running encoder. False = it can't.
     pub fn set_bitrate(&mut self, kbps: u32) -> bool {
         // Hardware encoders take this between frames (it is one of the settings Windows requires them
@@ -561,6 +562,7 @@ impl Encoder {
         self.codec_api.as_ref().is_some_and(|api| unsafe { api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(kbps.saturating_mul(1000))) }.is_ok())
     }
 
+    /// Inputs handed to the encoder whose output hasn't come out yet.
     pub fn in_flight(&self) -> usize {
         self.in_flight.pending().count()
     }
@@ -579,7 +581,7 @@ impl Encoder {
             while self.in_flight.span() >= max || self.need_input == 0 {
                 // Even a filler is a stall if it prevents a new submission. In particular,
                 // a newer output can complete out of order behind that filler.
-                if self.in_flight.pending().next().is_some_and(|f| f.filler && f.submitted.elapsed() >= STALL) {
+                if self.in_flight.pending().next().is_some_and(|f| f.kind == InputKind::Filler && f.submitted.elapsed() >= STALL) {
                     return Err(windows::core::Error::new(E_FAIL, "encoder stalled on filler input"));
                 }
                 self.check_stall()?;
@@ -604,12 +606,19 @@ impl Encoder {
         }
     }
 
-    /// Async MFTs: an input has waited `FLUSH_AFTER` for its output and nothing was submitted
-    /// since then; the caller should submit a filler (`encode_filler`) if it has nothing new.
+    pub fn capture_wait(&self, timeout: Duration) -> Duration {
+        if self.events.is_some() { self.in_flight.capture_wait(timeout) } else { timeout }
+    }
+
+    /// The duplication texture now holds a different picture. Don't submit it as
+    /// a filler with the previous timestamp while pacing or waiting for the sender.
+    pub fn captured(&mut self) {
+        self.last_nv12 = None;
+    }
+
+    /// The caller should submit a filler if it has nothing new.
     pub fn flush_due(&self) -> bool {
-        self.events.is_some()
-            && self.in_flight.pending().any(|f| !f.filler && f.submitted.elapsed() >= FLUSH_AFTER)
-            && self.in_flight.pending().next_back().is_some_and(|f| f.submitted.elapsed() >= FLUSH_AFTER)
+        self.last_nv12.is_some() && self.in_flight.flush_due(Instant::now())
     }
 
     /// Encodes one frame (keyframe = force an IDR). `capture_us` and `request_gen` come back
@@ -617,16 +626,28 @@ impl Encoder {
     /// normally; if the encoder is slow it comes from a later `encode` or `poll`. Ok(None) = the
     /// encoder is busy with an earlier input and didn't take this one (try again later).
     pub fn encode(&mut self, tex: &ID3D11Texture2D, keyframe: bool, capture_us: u64, request_gen: u64) -> Result<Option<Vec<EncodedFrame>>> {
-        self.submit(tex, keyframe, capture_us, request_gen, false)
+        let kind = if keyframe { InputKind::Keyframe } else { InputKind::Picture };
+        self.submit(tex, capture_us, request_gen, kind)
     }
 
     /// Submits the previous picture again (`tex` holds it) to push out inputs the encoder keeps
     /// back; see `flush_due`. Its output is sent like any other (later frames refer to it).
     pub fn encode_filler(&mut self, tex: &ID3D11Texture2D) -> Result<Option<Vec<EncodedFrame>>> {
-        self.submit(tex, false, self.last_input_us, 0, true)
+        self.submit(tex, self.last_input_us, 0, InputKind::Filler)
     }
 
-    fn submit(&mut self, tex: &ID3D11Texture2D, keyframe: bool, capture_us: u64, request_gen: u64, filler: bool) -> Result<Option<Vec<EncodedFrame>>> {
+    /// Fast mode only. No conversion or readback, and no waiting for a free slot.
+    /// A new capture invalidates this surface before the converter can overwrite it.
+    pub fn refresh(&mut self) -> Result<Option<Vec<EncodedFrame>>> {
+        let Some(tex) = &self.last_nv12 else { return Ok(None) };
+        if self.in_flight.span() != 0 || self.need_input == 0 || !self.refinements.take(Instant::now()) {
+            return Ok(None);
+        }
+        let tex = tex.clone();
+        self.submit(&tex, self.last_input_us, 0, InputKind::Refresh)
+    }
+
+    fn submit(&mut self, tex: &ID3D11Texture2D, capture_us: u64, request_gen: u64, mut kind: InputKind) -> Result<Option<Vec<EncodedFrame>>> {
         unsafe {
             if self.events.is_some() {
                 self.drain()?;
@@ -642,24 +663,31 @@ impl Encoder {
                     }
                 }
             }
-            if keyframe {
-                if let Some(api) = &self.codec_api {
+            // A slow IDR may still be on its way when the next picture is due.
+            if kind == InputKind::Keyframe {
+                if self.events.is_some() && (self.in_flight.forcing(request_gen) || self.pending.iter().any(|f| f.keyframe && f.request_gen == request_gen)) {
+                    kind = InputKind::Picture;
+                } else if let Some(api) = &self.codec_api {
                     let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32));
                 }
             }
             let (sample, pts) = self.make_sample(tex)?;
-            let entry = InFlight { pts, capture_us, request_gen, submitted: Instant::now(), filler };
-            if !filler {
-                self.last_input_us = capture_us;
-            }
+            let entry = InFlight { pts, capture_us, request_gen, submitted: Instant::now(), kind };
             if self.events.is_some() {
                 self.mft.ProcessInput(0, &sample, 0)?;
                 self.need_input -= 1;
+                if !kind.repeated() {
+                    self.last_input_us = capture_us;
+                    self.refinements.picture(entry.submitted);
+                }
+                // A filler advances the ring but doesn't restart refinement.
+                if kind != InputKind::Refresh {
+                    self.last_nv12 = Some(tex.clone());
+                }
+                let until = entry.submitted + output_wait(self.fps);
                 self.in_flight.push(entry);
-                // Block (woken by the event thread) until this frame's output is out (a filler:
-                // until the inputs before it are).
-                let until = Instant::now() + OUTPUT_WAIT;
-                while self.in_flight.pending().any(|f| if filler { !f.filler } else { f.pts == pts }) {
+                // Send an earlier picture immediately, even if this input is still pending.
+                while self.pending.is_empty() && self.in_flight.awaiting_picture() {
                     if !self.wait(until)? {
                         break;
                     }
@@ -697,7 +725,7 @@ impl Encoder {
     fn check_stall(&self) -> Result<()> {
         // Fillers don't count: a filler the encoder keeps back is harmless (the next input
         // pushes it out), and the real input before it is what must come out.
-        match self.in_flight.pending().find(|f| !f.filler) {
+        match self.in_flight.pending().find(|f| f.kind != InputKind::Filler) {
             Some(f) if self.events.is_some() && f.submitted.elapsed() >= STALL => {
                 Err(windows::core::Error::new(E_FAIL, format!("encoder stalled (no output for {} ms)", STALL.as_millis())))
             }
@@ -860,7 +888,8 @@ impl Encoder {
             None => (self.last_capture_us, 0),
         };
         self.last_capture_us = capture_us;
-        self.pending.push(EncodedFrame { data, keyframe: usable, capture_us, request_gen });
+        let refresh = entry.is_some_and(|f| f.kind.repeated());
+        self.pending.push(EncodedFrame { data, keyframe: usable, refresh, capture_us, request_gen });
         Ok(true)
     }
 }

@@ -35,6 +35,8 @@ pub enum Action {
     Test { address: String, turn: u64 },
     /// Save the form; answer with [`Computers::saved`] or [`Computers::refused`].
     Save { editing: Option<String>, draft: Draft },
+    /// As for Save, then connect to the new entry only if it was saved.
+    AddAndConnect(Draft),
     /// Ask a computer that sleeps to wake up.
     Wake(String),
     /// Stop connecting to a computer that is still in `Facts::opening`.
@@ -186,6 +188,10 @@ fn last_used(s: &str) -> String {
 }
 
 impl Computers {
+    fn local_setup(&self) -> bool {
+        self.facts.app && self.facts.pairing_allowed && self.facts.organization.is_none() && self.facts.organization_note.is_none()
+    }
+
     pub fn new(facts: Facts) -> Computers {
         Computers { facts, focus_list: true, reveal: true, ..Default::default() }
     }
@@ -832,9 +838,9 @@ impl Computers {
         }
         if !r.paired {
             return Some(if self.facts.pairing_allowed {
-                ("On the other computer, start pairing in Glide. Then choose Pair here, and type the code there or compare it.".into(), false)
+                ("On the other computer, open This computer and choose Pair a computer (Pair New Viewer on a Mac). Then choose Pair here.".into(), false)
             } else {
-                ("Your organization has turned off local pairing.".into(), true)
+                (crate::net::PAIRING_DISABLED.into(), true)
             });
         }
         None
@@ -844,20 +850,29 @@ impl Computers {
     fn first(&mut self, ui: &mut Ui, area: Rect, out: &mut Vec<Action>) {
         let c = Palette::of(ui.ctx());
         let cloud = self.facts.organization_note.is_some();
-        let (title, text) = if cloud && self.facts.signed_in {
+        let setup = self.local_setup();
+        let (title, text) = if setup {
+            ("Connect two computers", "Open Glide on both computers. Set up the one you want to control, then add it on the other computer.")
+        } else if cloud && self.facts.signed_in {
             ("No computers available", "Your organization’s computers show up here.")
         } else if cloud && !self.facts.app {
             ("No computers yet", "Sign in to see your organization’s computers.")
         } else {
             ("Add your first computer", "Enter a computer’s address to control it from here. Computers on your Tailscale network show up by themselves.")
         };
-        let mid = pos2(area.center().x, area.top() + (area.height() * 0.40).clamp(120.0, 260.0));
-        picture(ui, mid - vec2(0.0, 72.0), &c);
-        w::heading(ui, id("first"), mid + vec2(0.0, 12.0), Align2::CENTER_CENTER, title, Type::Title);
         let tw = area.width().min(400.0);
+        let lines = wrap(ui, text, tw);
+        // In a short window (especially with an update above), keep the actions in sight.
+        let below = 38.0 + 20.0 * lines.len() as f32 + 22.0 + H_CONTROL;
+        let room = area.height() - below;
+        let mid = pos2(area.center().x, area.top() + (area.height() * 0.40).min(room - 12.0).clamp(8.0, 260.0));
+        if mid.y - area.top() >= 120.0 {
+            picture(ui, mid - vec2(0.0, 72.0), &c);
+        }
+        w::heading(ui, id("first"), mid + vec2(0.0, 12.0), Align2::CENTER_CENTER, title, Type::Title);
         let mut y = mid.y + 38.0;
         let top = y;
-        for l in wrap(ui, text, tw) {
+        for l in lines {
             w::text(ui.painter(), pos2(mid.x, y + 9.0), Align2::CENTER_CENTER, &l, Type::Body, c.muted);
             y += 20.0;
         }
@@ -867,7 +882,13 @@ impl Computers {
         let (label, icon) = if cloud && self.facts.signed_in { ("Look again", icons::REFRESH) } else if cloud && !self.facts.app { ("Sign in", icons::ORGANIZATION) } else { ("Add computer", icons::PLUS) };
         let b = Button::new(label, Kind::Primary).icon(icon);
         let bw = b.width(ui.painter());
-        let r = b.show(ui, id("add"), Rect::from_min_size(pos2((mid.x - bw / 2.0).round(), y), vec2(bw, H_CONTROL)));
+        let host = Button::new("Set up this computer", Kind::Secondary).icon(icons::THIS_COMPUTER);
+        let extra = if setup { host.width(ui.painter()) + 10.0 } else { 0.0 };
+        let x = (mid.x - (bw + extra) / 2.0).round();
+        let r = b.show(ui, id("add"), Rect::from_min_size(pos2(x, y), vec2(bw, H_CONTROL)));
+        if setup && host.show(ui, id("first-host"), Rect::from_min_size(pos2(x + bw + 10.0, y), vec2(extra - 10.0, H_CONTROL))).clicked() {
+            out.push(Action::ThisComputer);
+        }
         if self.focus_list && self.sheet.is_none() {
             r.request_focus();
             self.focus_list = false;
@@ -962,6 +983,7 @@ impl Computers {
         let title = if f.editing.is_some() { "Edit computer" } else { "Add a computer" };
         let (groups, system) = (self.facts.groups.clone(), self.facts.system);
         let nearby = self.facts.nearby.clone().filter(|_| f.editing.is_none());
+        let offer_connect = !editing && self.local_setup();
         let fields = |ui: &mut Ui, r: Rect| {
             let c = Palette::of(ctx);
             w::heading(ui, me.with("title"), pos2(r.left(), r.top() + 11.0), Align2::LEFT_CENTER, title, Type::Heading);
@@ -974,6 +996,9 @@ impl Computers {
             };
             let note = |ui: &Ui, key: &'static str, y: f32, s: &str, ink: Color32| w::paragraph(ui, me.with(key), pos2(r.left(), y), s, Type::Caption, ink, r.width());
 
+            if offer_connect && !f.waits {
+                y += note(ui, "pair-help", y, "On the other computer, open This computer in Glide and allow control. Choose Pair a computer (Pair New Viewer on a Mac).", c.muted) + 14.0;
+            }
             if let Some(nearby) = nearby {
                 label(ui, y, "Computers nearby");
                 y += 24.0;
@@ -989,7 +1014,7 @@ impl Computers {
                 }
                 if nearby.is_empty() {
                     // As high as one computer, so that nothing moves when the first one comes.
-                    let text = "Looking… Start pairing on the other computer, and it shows up here. If it’s in another network, type its address.";
+                    let text = "Looking on this network… Choose the other computer when it appears, or type its address below.";
                     note(ui, "nearby-note", y + 2.0, text, c.faint);
                     y += NEAR + 6.0;
                 }
@@ -1038,7 +1063,7 @@ impl Computers {
                 address = Some(field);
             }
 
-            label(ui, y, "Name");
+            label(ui, y, "Name (optional)");
             y += 24.0;
             let bad = wrong(f, Field::Name);
             let hint = if f.draft.address.trim().is_empty() { "Studio computer" } else { f.draft.address.trim() }.to_string();
@@ -1120,17 +1145,24 @@ impl Computers {
                 select_all(ctx, to.id, if to.id == name.id { &f.draft.name } else { &f.draft.address });
             }
             let in_field = [address.as_ref(), Some(&name), group.as_ref()].into_iter().flatten().any(|e| e.has_focus() || e.lost_focus());
-            (y - r.top(), (ready, in_field))
+            (y - r.top(), (ready, in_field, offer_connect && !f.waits))
         };
-        let ((_, in_field), b) = w::sheet(ctx, me, 460.0, title, fields, |(ready, _)| {
-            vec![(me.with("cancel"), Button::new("Cancel", Kind::Secondary)), (me.with("save"), Button::new(if editing { "Save" } else { "Add computer" }, Kind::Primary).enabled(*ready))]
+        let ((_, in_field, connect), b) = w::sheet(ctx, me, 460.0, title, fields, |(ready, _, connect)| {
+            let mut buttons = vec![(me.with("cancel"), Button::new("Cancel", Kind::Secondary))];
+            if *connect {
+                buttons.push((me.with("only"), Button::new("Add only", Kind::Secondary).enabled(*ready)));
+            }
+            let label = if *connect { "Add and connect" } else if editing { "Save" } else { "Add computer" };
+            buttons.push((me.with("save"), Button::new(label, Kind::Primary).enabled(*ready)));
+            buttons
         });
+        let primary = b.last().unwrap();
         if taken {
-            b[1].request_focus();
+            primary.request_focus();
         }
         let mut close = b[0].clicked();
-        // Enter saves from any field.
-        let save = b[1].clicked() || in_field && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+        let only = connect && b[1].clicked();
+        let save = only || primary.clicked() || in_field && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         close |= ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         if save && !close {
             let mut draft = f.draft.clone();
@@ -1142,6 +1174,8 @@ impl Computers {
             if draft.address.trim().is_empty() && !f.waits {
                 (f.error, f.fresh) = (Some((Field::Address, "Enter the computer’s address.".into())), true);
                 ctx.request_repaint();
+            } else if connect && !only {
+                out.push(Action::AddAndConnect(draft));
             } else {
                 out.push(Action::Save { editing: f.editing.clone(), draft });
             }
@@ -1869,7 +1903,7 @@ mod tests {
             assert!(all.iter().any(|n| n.role() == Role::Label && n.value() == Some(text)), "{text}");
         }
         let (mut w, mut v) = (Window::new(DARK, (980.0, 680.0), 1.0), Computers::new(facts()));
-        assert!(w.described(|ui| _ = v.ui(ui)).iter().any(|n| n.value().is_some_and(|t| t.starts_with("Enter a computer’s address"))));
+        assert!(w.described(|ui| _ = v.ui(ui)).iter().any(|n| n.value().is_some_and(|t| t.starts_with("Open Glide on both computers"))));
     }
 
     /// Tab goes from left to right and then down, as the window is read.
@@ -1923,7 +1957,7 @@ mod tests {
             assert!(w.place(now).width() < 900.0, "the whole window has the focus");
             seen.push(now);
         }
-        // Address, name, more options, cancel, add.
+        // No address yet, so neither Add button is a tab stop.
         assert_eq!(seen[0], seen[5]);
     }
 
@@ -1967,7 +2001,7 @@ mod tests {
         }
         let got = press(&mut w, &mut v, vec![key(Key::Enter, Modifiers::NONE)]);
         let draft = Draft { name: "Workshop PC".into(), address: "workshop.local:7421".into(), ..Draft::new_default() };
-        assert_eq!(got, vec![Action::Save { editing: None, draft }], "one click and Enter");
+        assert_eq!(got, vec![Action::AddAndConnect(draft)], "one click and Enter");
         v.edit(Some("a".into()), Draft::default());
         assert!(!v.adding());
     }
@@ -1978,6 +2012,40 @@ mod tests {
 
     fn press_at(w: &mut Window, v: &mut Computers, at: Pos2) -> Vec<Action> {
         click(at, egui::PointerButton::Primary).into_iter().flat_map(|s| press(w, v, s)).collect()
+    }
+
+    #[test]
+    fn first_run_offers_host_settings_or_a_new_connection() {
+        for (system, size) in [(System::Windows, (700.0, 440.0)), (System::Linux, (560.0, 440.0))] {
+            let mut w = Window::new(LIGHT, size, 1.0);
+            let mut v = Computers::new(Facts { system, ..facts() });
+            assert!(press(&mut w, &mut v, vec![]).is_empty());
+            let (add, host) = (w.place(id("add")), w.place(id("first-host")));
+            assert!(add.right() < host.left() && host.right() <= size.0 && host.bottom() <= size.1);
+            assert_eq!(press_at(&mut w, &mut v, host.center()), [Action::ThisComputer]);
+            assert!(!v.adding());
+            assert!(press_at(&mut w, &mut v, add.center()).is_empty());
+            assert!(v.adding());
+            assert!(press(&mut w, &mut v, vec![Event::Text("desk.local".into())]).is_empty());
+            let only = place_of(&w, "only");
+            let draft = Draft { address: "desk.local".into(), ..Draft::new_default() };
+            assert_eq!(press_at(&mut w, &mut v, only), [Action::Save { editing: None, draft }]);
+        }
+    }
+
+    #[test]
+    fn session_and_managed_forms_only_save() {
+        for facts in [Facts { app: false, ..facts() }, Facts { pairing_allowed: false, ..facts() }, Facts { organization: Some("Organization".into()), ..facts() }] {
+            let mut w = Window::new(DARK, (960.0, 640.0), 1.0);
+            let mut v = Computers::new(facts);
+            press(&mut w, &mut v, vec![]);
+            assert!(w.surface.ctx.read_response(id("first-host")).is_none());
+            let draft = Draft { address: "desk.local".into(), ..Draft::new_default() };
+            v.edit(None, draft.clone());
+            press(&mut w, &mut v, vec![]);
+            assert!(w.surface.ctx.read_response(id("form").with("only")).is_none());
+            assert_eq!(press(&mut w, &mut v, vec![key(Key::Enter, Modifiers::NONE)]), [Action::Save { editing: None, draft }]);
+        }
     }
 
     #[test]
@@ -2002,7 +2070,7 @@ mod tests {
         let waits = place_of(&w, "waits");
         press_at(&mut w, &mut v, waits);
         let got = press(&mut w, &mut v, vec![key(Key::Enter, Modifiers::NONE)]);
-        assert_eq!(got, vec![Action::Save { editing: None, draft: Draft { address: "studio.local".into(), ..Draft::new_default() } }]);
+        assert_eq!(got, vec![Action::AddAndConnect(Draft { address: "studio.local".into(), ..Draft::new_default() })]);
         // One that is saved without an address stays as it is.
         let saved = Draft { name: "Laptop".into(), open_when_called: true, ..Draft::new_default() };
         v.edit(Some("a".into()), saved.clone());
@@ -2079,7 +2147,11 @@ mod tests {
                         let (at, box_) = (r.rect, Rect::from_x_y_ranges(16.0..=size.0 - 16.0, top..=top + high));
                         assert!(box_.shrink(8.0).contains_rect(at) && r.interact_rect == at, "{key} of {what} in {size:?} at {scale}: {at:?}, {:?} of it in sight in {box_:?}", r.interact_rect);
                     };
-                    let buttons = if what == "ask" { ["no", "yes"] } else { ["cancel", "save"] };
+                    let buttons: &[&str] = match what {
+                        "ask" => &["no", "yes"],
+                        "add" => &["cancel", "only", "save"],
+                        _ => &["cancel", "save"],
+                    };
                     buttons.iter().for_each(|b| seen(&w, b));
                     // The places are the same at every scale.
                     if what == "ask" || scale > 1.0 || size.1 > 700.0 {
@@ -2108,7 +2180,7 @@ mod tests {
         press(&mut w, &mut v, vec![Event::Text("studio.local".into())]);
         let got = press(&mut w, &mut v, vec![key(Key::Enter, Modifiers::NONE)]);
         let draft = Draft { address: "studio.local".into(), ..Draft::new_default() };
-        assert_eq!(got, vec![Action::Save { editing: None, draft }]);
+        assert_eq!(got, vec![Action::AddAndConnect(draft)]);
         v.refused(Field::Name, "Taken.".into());
         press(&mut w, &mut v, vec![]);
         assert_eq!(w.surface.ctx.memory(|m| m.focused()), Some(id("form").with("name")));

@@ -80,11 +80,11 @@ pub struct Args {
 const USAGE: &str = "usage: Glide.exe --viewer [host[:port] [--no-listen] | --listen [PORT] | --connection NAME] [options...]
        (glide-client.exe [options...] runs this; with no options it opens the Glide app)
 
-  (no target)        use the config file: dial its \"host\" if set (and listen, see below), else
-                     listen on its \"listen_port\" (default 7420)
+  (no target)        dial the saved host, also listening if \"accept_incoming\" is true.
+                     Without a saved host, listen on \"listen_port\" (default 7420)
   host[:port]        dial a Glide host (default port 7420) and also listen on 7420 (or
                      --listen PORT), so the Mac can connect when the network only allows Mac -> PC;
-                     one connection at a time (config \"accept_incoming\")
+                     one connection at a time
   --no-listen        with a host: dial only
   --listen [PORT]    reverse connect: listen on 0.0.0.0:PORT (default 7420) and let the host
                      dial in (glide-host --connect); same protocol
@@ -592,9 +592,9 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         let mut res = Ok(String::new());
         store.update(|c| res = use_connection(c, q));
         match res {
-            Ok(name) => eprintln!("using saved connection “{name}”"),
+            Ok(name) => crate::viewer_log!("using saved connection “{name}”"),
             Err(e) => {
-                eprintln!("error: {e}");
+                crate::viewer_log!("error: {e}");
                 return ExitCode::from(2);
             }
         }
@@ -805,7 +805,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             return match r {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
-                    eprintln!("error: {e}");
+                    crate::viewer_log!("error: {e}");
                     ExitCode::from(1)
                 }
             };
@@ -1046,7 +1046,7 @@ mod tests {
 
     #[test]
     fn cli_overrides_config() {
-        let mut c = config::Config { host: Some("cfg-host".into()), ..config::Config::default() };
+        let mut c = config::Config { host: Some("cfg-host".into()), accept_incoming: true, ..config::Config::default() };
         c.set_mode(Mode::Fast);
         let a = p(&["--listen", "--mode", "hybrid"]).unwrap();
         assert_eq!(config::resolve_target(a.host.as_deref(), a.listen, a.no_listen, &c), TargetSpec::Listen(7420));

@@ -6,6 +6,7 @@ use super::convert::{Converter, Target};
 use super::encoder::Encoder;
 use super::nvenc::{Nvenc, Rate, Settings};
 use super::yuv::YuvConverter;
+use crate::host::session::EncodedFrame;
 use crate::host::sharp::{scaled, Finished, Hybrid, Quantizer};
 use crate::protocol::{Codec, HostMsg, Mode, Rect, FRAME_FLAG_KEYFRAME, FRAME_FLAG_REFRESH, FRAME_FLAG_SHARP};
 use crate::win::d3d::{Gpu, MICROSOFT};
@@ -667,6 +668,62 @@ fn both_encoders_side_by_side() {
     }
 }
 
+/// Fast mode after scrolling. Compare decoded luma to the last NV12 input
+/// before and after each refinement at the same target bitrate.
+#[test]
+#[ignore = "a measurement"]
+fn measure_fast_refresh() {
+    let Some(dev) = device(NVIDIA) else { return eprintln!("no NVIDIA card: skipped") };
+    let (w, h) = (1920, 1080);
+    let mut conv = Converter::new(&dev.device, &dev.context, w, h, w, h, UP, Target::Nv12).unwrap();
+    for codec in [Codec::H264, Codec::Hevc] {
+        let mut enc = Encoder::new(&dev, codec, w, h, 60, 8_000, None, &[]).unwrap();
+        assert!(enc.hardware);
+        let mut dec = Decoder::new_with(&viewer(&dev), codec, w, h, false, None, true).unwrap();
+        let mut sent = vec![];
+        for i in 0..=52 {
+            assert!(enc.reserve(1, Duration::from_secs(1)).unwrap());
+            let frames = if i <= 42 {
+                enc.captured();
+                let src = bgra(&dev, w, h, &desktop(w, h, i * 3));
+                let nv12 = conv.convert(&src).unwrap();
+                if i == 42 {
+                    sent = read(&dev, &nv12);
+                }
+                enc.encode(&nv12, i == 0, u64::from(i), 7).unwrap().unwrap()
+            } else {
+                std::thread::sleep(Duration::from_millis(if i == 43 { 150 } else { 50 }));
+                enc.refresh().unwrap().expect("a refinement")
+            };
+            for f in completed(&mut enc, frames) {
+                assert_eq!(dec.decode(&f.data, f.keyframe).unwrap(), 1);
+                if i >= 42 {
+                    assert_eq!((f.capture_us, f.refresh, f.request_gen), (42, i > 42, if i == 42 { 7 } else { 0 }));
+                    let got = read(&dev, &dec.frame.as_ref().unwrap().tex);
+                    let y = (w * h) as usize;
+                    let db = psnr(sent[..y].iter().copied().zip(got[..y].iter().copied()));
+                    eprintln!("{} #{}: {} bytes, PSNR Y {db:.2} dB", codec.name(), i - 42, f.data.len());
+                }
+            }
+        }
+        assert!(enc.reserve(1, Duration::from_secs(1)).unwrap());
+        assert!(enc.refresh().unwrap().is_none());
+    }
+}
+
+/// Time to actual output, including completions after the inline wait. The
+/// measurements submit one picture at a time and use the session's late poll interval.
+fn completed(enc: &mut Encoder, mut frames: Vec<EncodedFrame>) -> Vec<EncodedFrame> {
+    let until = Instant::now() + Duration::from_secs(2);
+    while enc.in_flight() > 0 {
+        assert!(Instant::now() < until, "no output from {}", enc.name);
+        std::thread::sleep(enc.capture_wait(Duration::from_millis(50)));
+        frames.extend(enc.poll().unwrap());
+    }
+    assert!(!frames.is_empty());
+    frames
+}
+
 /// `cargo test --release … measure -- --ignored --nocapture`: milliseconds, median and 95th percentile.
 #[test]
 #[ignore = "a measurement"]
@@ -692,7 +749,8 @@ fn measure_base_encoders() {
         let mut m = Encoder::new(&dev, Codec::Hevc, w, h, 120, kbps, None, &[]).unwrap();
         run("Media Foundation", &mut |t, k| {
             while !m.reserve(1, std::time::Duration::from_millis(50)).unwrap() {}
-            m.encode(t, k, 0, 0).unwrap().unwrap().iter().map(|f| f.data.len()).sum()
+            let frames = m.encode(t, k, 0, 0).unwrap().unwrap();
+            completed(&mut m, frames).iter().map(|f| f.data.len()).sum()
         });
         for preset in [1, 3, 4, 5] {
             let mut n = Nvenc::new(&dev.device, Settings { chroma444: false, width: w, height: h, fps: 120, rate: Rate::Stream(kbps), preset }).unwrap();
@@ -811,7 +869,8 @@ impl Load<'_> {
             if let Some(b) = &mut base {
                 while !b.reserve(2, Duration::from_millis(50)).unwrap() {}
                 let nv12 = if mix == Mix::Fast { fast.convert(src).unwrap() } else { both.nv12(src).unwrap() };
-                b.encode(&nv12, i == 0, u64::from(i), 0).unwrap();
+                let frames = b.encode(&nv12, i == 0, u64::from(i), 0).unwrap().unwrap();
+                completed(b, frames);
             }
             each.push(ms(t));
             if matches!(mix, Mix::Hybrid(n) if n != 0 && i % n == n - 1) {

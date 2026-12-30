@@ -65,6 +65,8 @@ struct Path {
     told: bool,
     /// Pinged since, for the rhythm of §4.3.
     since: Us,
+    /// First found or last advertised. Restarting probes doesn't make a stale address new.
+    listed: Us,
     /// The last answer to a ping. Other packets don't count: their source can be forged.
     heard: Us,
     /// Full packets pass both ways. Always true for the server.
@@ -221,6 +223,7 @@ impl Tunnel {
             flow: Flow::new(now, None, limit),
             told,
             since: now,
+            listed: now,
             heard: now,
             proven: way == Way::Relay,
             pings: VecDeque::new(),
@@ -308,10 +311,12 @@ impl Tunnel {
     }
     /// The connection to the server is gone.
     pub fn relay_gone(&mut self) {
-        self.paths.retain(|p| p.way != Way::Relay);
-        if self.active_path().is_none() {
+        let Some(i) = self.paths.iter().position(|p| p.way == Way::Relay) else { return };
+        let relay = self.paths.remove(i).id;
+        if self.active == Some(relay) {
             self.active = None;
         }
+        self.retry_path(relay);
     }
     /// The address that packets go to when they don't go through the server.
     pub fn direct(&self) -> Option<SocketAddr> {
@@ -435,7 +440,7 @@ impl Tunnel {
         if self.paths.iter().filter(|p| same(p)).count() < max {
             return true;
         }
-        let old = self.paths.iter().position(|p| same(p) && !p.proven && now > p.since + SILENCE);
+        let old = self.paths.iter().position(|p| same(p) && !p.proven && now > p.listed.max(p.heard) + SILENCE);
         old.map(|i| self.paths.remove(i)).is_some()
     }
 
@@ -444,6 +449,7 @@ impl Tunnel {
             return;
         }
         if let Some(p) = self.paths.iter_mut().find(|p| p.way == Way::Direct(a)) {
+            p.listed = now;
             // Said again: it may work now.
             if now > p.since + SILENCE {
                 (p.since, p.next_ping) = (now, now);
@@ -460,6 +466,10 @@ impl Tunnel {
     fn pong(&mut self, now: Us, path: Option<u32>, id: u64) {
         let fresh = self.path_ids;
         let Some(p) = path.and_then(|id| self.path(id)) else { return };
+        // Lost full probes would stay forever if every subsequent small ping got an answer.
+        while p.pings.front().is_some_and(|ping| now.saturating_sub(ping.1) >= DEAD_PATH) {
+            p.pings.pop_front();
+        }
         let Some(i) = p.pings.iter().position(|x| x.0 == id) else { return };
         let (_, at, full) = p.pings.remove(i).expect("just found");
         let rtt = now.saturating_sub(at).max(1);
@@ -584,6 +594,19 @@ impl Tunnel {
         self.mine_due |= s.addresses == Some(self.mine_version);
     }
 
+    /// A path disappeared. Don't wait for a timeout or another ACK to resend its outstanding data.
+    fn retry_path(&mut self, path: u32) {
+        let stuck: Vec<u64> = self.sent.iter().filter(|s| s.1.path == path).map(|s| *s.0).collect();
+        for seq in stuck {
+            let s = self.sent.remove(&seq).expect("just listed");
+            if let Some(p) = self.path(path) {
+                p.flow.dropped(s.size);
+            }
+            self.repeat(&s);
+        }
+        self.tries = 0;
+    }
+
     fn find_lost(&mut self, now: Us) {
         self.loss_timer = Us::MAX;
         let mut lost = Vec::new();
@@ -686,15 +709,9 @@ impl Tunnel {
                 for p in self.paths.iter_mut().filter(|p| p.way != Way::Relay) {
                     (p.since, p.next_ping) = (now, now);
                 }
-                let stuck: Vec<u64> = self.sent.iter().filter(|s| Some(s.1.path) == active).map(|s| *s.0).collect();
-                for seq in stuck {
-                    let s = self.sent.remove(&seq).expect("just listed");
-                    if let Some(p) = self.path(s.path) {
-                        p.flow.dropped(s.size);
-                    }
-                    self.repeat(&s);
+                if let Some(id) = active {
+                    self.retry_path(id);
                 }
-                self.tries = 0;
             }
         }
         if now >= self.loss_timer {
@@ -852,7 +869,7 @@ impl Tunnel {
         if !self.awake && !self.viewer {
             return at;
         }
-        at = at.min(self.loss_timer).min(self.patience_ends()).min(self.ack_by);
+        at = at.min(self.loss_timer).min(self.patience_ends());
         for p in &self.paths {
             at = at.min(p.next_ping);
             if p.proven && p.way != Way::Relay {
@@ -860,6 +877,8 @@ impl Tunnel {
             }
         }
         if let Some(i) = self.paths.iter().position(|p| Some(p.id) == self.active) {
+            // A pending ACK can't go anywhere between losing the relay and proving a direct path.
+            at = at.min(self.ack_by);
             if self.has_something(self.relays || self.paths[i].way != Way::Relay) {
                 at = at.min(self.paths[i].flow.wait(now).unwrap_or(now));
             }

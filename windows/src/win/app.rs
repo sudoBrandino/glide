@@ -11,7 +11,7 @@
 use super::clipboard;
 use super::files;
 use super::audio::Audio;
-use super::cursor::{create_cursor, destroy_cursor, scale_image};
+use super::cursor::{create_cursor, destroy_cursor};
 use super::d3d::Gpu;
 use super::decoder::Decoder;
 use super::prompt::{Kind, Mark, Middle, Prompt};
@@ -217,7 +217,8 @@ struct UiState {
     /// Last LockState sent (None: not since connect / focus gain).
     sent_locks: Option<u8>,
     buttons_down: u8,
-    cursor_cache: HashMap<(u32, u32), HCURSOR>,
+    /// Local shape revision and the actual raster dimensions.
+    cursor_cache: HashMap<(u64, u32, u32), HCURSOR>,
     /// The window with the keyboard.
     focused: Option<HWND>,
     /// The tray icon's text.
@@ -392,6 +393,11 @@ pub(super) fn apply_live_settings(hwnd: HWND, changes: &[crate::settings::Live])
             }
             // The config is saved already.
             Live::StreamResolution(r) => set_stream_resolution(r, false),
+            Live::Bitrate(rate) => {
+                if connected() {
+                    send(rate.set_mode(current_mode(), 0));
+                }
+            }
             Live::CtrlAsCmd(on) => {
                 if ui().ctrl_as_cmd.load(Ordering::Relaxed) != on {
                     release_all(); // held keys were sent with the old mapping
@@ -545,7 +551,7 @@ fn check_pace(hwnd: HWND, rate: u8) {
     // How many pictures a second the host sends holds for all displays.
     if let Some(fps) = paced_rate().filter(|_| connected()) {
         if STATE.with(|s| std::mem::replace(&mut s.borrow_mut().asked_fps, fps)) != fps {
-            send(ClientMsg::SetMode { mode: current_mode() as u8, bitrate_kbps: 0, max_fps: fps });
+            send(bitrate_preset().set_mode(current_mode(), fps));
         }
     }
 }
@@ -827,7 +833,7 @@ fn use_less(shared: &Shared, next: Next, failures: u32) {
     let sender = shared.sender.lock().unwrap().clone();
     let Some(s) = sender else { return };
     if next == Next::Fast {
-        let _ = s.send(&ClientMsg::SetMode { mode: Mode::Fast as u8, bitrate_kbps: 0, max_fps: 0 });
+        let _ = s.send(&bitrate_preset().set_mode(Mode::Fast, 0));
         return;
     }
     if !managed {
@@ -839,6 +845,7 @@ fn use_less(shared: &Shared, next: Next, failures: u32) {
 
 /// Draws one window: what comes through `rx`, which is about `source`.
 pub(super) fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, source: Source, init: (u32, u32)) {
+    super::use_physical_pixels();
     let hwnd = HWND(hwnd_raw as *mut _);
     let (shared, feed, is_main) = (&source.shared, source.feed(), source.pane == Pane::Main);
     let fail = |e: String| {
@@ -1293,6 +1300,9 @@ pub(super) fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, sour
                         sync_canvas(&mut renderer, &mut direct_src, &dec, &sdec);
                     }
                     let keep = held.begin(restart, renderer.has_canvas(), Instant::now());
+                    if (c.width, c.height) != (cfg.width, cfg.height) {
+                        post(hwnd_raw, WM_APP_CURSOR);
+                    }
                     cfg = c;
                     direct_src = None;
                     drop(dec.take()); // release the old MFT before creating a new one
@@ -1661,7 +1671,7 @@ pub(super) fn render_thread(hwnd_raw: isize, rx: RenderReceiver<RenderCmd>, sour
             renderer.wait_ready(100);
             let (bw, bh) = renderer.size;
             let (vw, vh) = renderer.canvas_size().unwrap_or((cfg.width as u32, cfg.height as u32));
-            // 1:1 when the video matches the window/monitor (no resample blur), else filtered fit.
+            // Match input mapping, including any border around a whole-pixel enlargement.
             let rect = present_rect(bw, bh, vw, vh);
             let direct_frame = if dim == 1.0 && !latency_test_on {
                 match direct_src {
@@ -1825,6 +1835,7 @@ impl LatencyTest {
 
 pub(super) fn release_all() {
     views::all().into_iter().for_each(let_go);
+    views::each(|v| v.last_move = None); // the pointer can move elsewhere while focus is away
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         s.keys.reset();
@@ -2081,6 +2092,7 @@ fn set_relative(hwnd: HWND, on: bool) {
         toast("Relative mouse on (games, 3D) — Ctrl+Alt+Shift+G to exit");
     } else {
         STATE.with(|s| s.borrow_mut().relative = None);
+        views::each(|v| v.last_move = None); // raw motion changed the host position
         let rid = RAWINPUTDEVICE { usUsagePage: 0x01, usUsage: 0x02, dwFlags: RIDEV_REMOVE, hwndTarget: HWND::default() };
         unsafe {
             let _ = RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
@@ -2152,8 +2164,8 @@ fn confine_cursor(hwnd: HWND) {
     }
 }
 
-fn on_raw_input(lparam: LPARAM) {
-    if !pointer_locked() || !connected() {
+fn on_raw_input(hwnd: HWND, lparam: LPARAM) {
+    if MENU_OPEN.load(Ordering::Relaxed) || !pointer_locked_in(hwnd) || !connected() {
         return;
     }
     let mut ri = RAWINPUT::default();
@@ -2169,7 +2181,7 @@ fn on_raw_input(lparam: LPARAM) {
     if m.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 != 0 {
         return;
     }
-    for msg in input::mouse_deltas(m.lLastX as i64, m.lLastY as i64) {
+    for msg in input::delta_chunks(m.lLastX as i64, m.lLastY as i64) {
         send(msg);
     }
 }
@@ -2338,16 +2350,16 @@ fn mouse_move(hwnd: HWND, lparam: LPARAM) {
     let (x, y) = lparam_xy(lparam);
     let held = STATE.with(|s| s.borrow().buttons_down != 0);
     if !cbar::on_mouse_move(hwnd, x, y, held) {
-        send_move(hwnd, lparam);
+        send_move(hwnd, x, y, held);
     }
 }
 
 /// The pointer is there. A drag may leave the window: it goes on in the one it is over, else on the
 /// display that is beside this one on the other computer's desk (`streams::cross`).
-fn send_move(hwnd: HWND, lparam: LPARAM) {
-    let (x, y) = lparam_xy(lparam);
-    let dragging = STATE.with(|s| s.borrow().buttons_down != 0);
-    let (over, x, y) = match over_another(hwnd, x, y).filter(|_| dragging) {
+fn send_move(hwnd: HWND, x: i32, y: i32, dragging: bool) {
+    // Only a drag needs the screen conversion and WindowFromPoint hit test.
+    let other = if dragging { over_another(hwnd, x, y) } else { None };
+    let (over, x, y) = match other {
         Some(o) => o,
         None => match on_picture(hwnd, x, y) {
             Some((x, y)) if dragging => (hwnd, x, y),
@@ -2410,7 +2422,12 @@ fn button(hwnd: HWND, lparam: LPARAM, b: u8, down: bool) {
         }
         return;
     }
-    if !down && STATE.with(|s| std::mem::take(&mut s.borrow_mut().bar_buttons) & (1 << b) != 0) {
+    if !down && STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        let local = s.bar_buttons & (1 << b) != 0;
+        s.bar_buttons &= !(1 << b);
+        local
+    }) {
         if b == protocol::MOUSE_LEFT {
             bar_button(hwnd, cbar::lift(hwnd, x, y));
         }
@@ -2438,8 +2455,11 @@ fn button(hwnd: HWND, lparam: LPARAM, b: u8, down: bool) {
             return;
         }
     }
+    if !down && STATE.with(|s| s.borrow().buttons_down & (1 << b) == 0) {
+        return; // already released on loss of capture, or pressed elsewhere
+    }
     if !rel {
-        send_move(hwnd, lparam);
+        send_move(hwnd, x, y, !nothing_held);
     }
     // Update state first; never hold the RefCell borrow across Win32 calls that may re-enter wndproc.
     let any_down = STATE.with(|s| {
@@ -2451,6 +2471,7 @@ fn button(hwnd: HWND, lparam: LPARAM, b: u8, down: bool) {
         }
         s.buttons_down != 0
     });
+    send(ClientMsg::MouseButton { button: b, down });
     unsafe {
         if down {
             SetCapture(hwnd);
@@ -2458,38 +2479,44 @@ fn button(hwnd: HWND, lparam: LPARAM, b: u8, down: bool) {
             let _ = ReleaseCapture();
         }
     }
-    send(ClientMsg::MouseButton { button: b, down });
 }
 
 // ------------------------------------------------------------------ cursor
 
-fn current_cursor(hwnd: HWND) -> Option<HCURSOR> {
-    let ctx = ui();
-    if !connected() || !host_takes_input() {
-        return unsafe { LoadCursorW(None, IDC_ARROW).ok() };
-    }
-    let (id, img, visible) = {
-        let c = ctx.shared.cursor.lock().unwrap();
-        match c.current {
-            Some(id) => (id, c.shapes.get(&id).cloned(), c.visible),
-            None => return unsafe { LoadCursorW(None, IDC_ARROW).ok() },
-        }
-    };
-    if !visible {
+/// Use the same rules on mouse movement, shape changes and resizes of a stationary pointer.
+fn client_cursor(hwnd: HWND, pt: POINT) -> Option<HCURSOR> {
+    let arrow = || unsafe { LoadCursorW(None, IDC_ARROW).ok() };
+    if pointer_locked() {
         return None;
     }
-    let img = img?;
-    let (_, _, rw, _) = video_rect(hwnd);
-    let vw = views::source(hwnd)?.feed().config.lock().unwrap().width.max(1) as f32;
-    let scale = (rw as f32 / vw).clamp(0.25, 4.0);
-    let key = (id, (scale * 1000.0) as u32);
+    let Some(source) = views::source(hwnd) else { return arrow() };
+    let cfg = *source.feed().config.lock().unwrap();
+    let (cw, ch) = client_size(hwnd);
+    let (x, y, w, h) = present_rect(cw, ch, cfg.width.into(), cfg.height.into());
+    if pt.x < x || pt.x >= x + w || pt.y < y || pt.y >= y + h || cbar::hit(hwnd, pt.x, pt.y) || !connected() || !host_takes_input() {
+        return arrow();
+    }
+    let image = {
+        let c = ui().shared.cursor.lock().unwrap();
+        if !c.visible {
+            return None;
+        }
+        c.image()
+    };
+    let Some((revision, img)) = image else { return arrow() };
+    let vw = cfg.width.max(1) as f32;
+    let (nw, nh) = img.view_size((w as f32 / vw).clamp(0.25, 4.0));
+    let key = (revision, nw, nh);
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         if let Some(c) = s.cursor_cache.get(&key) {
             return Some(*c);
         }
-        let c = create_cursor(&scale_image(&img, scale))?;
-        if s.cursor_cache.len() > 64 {
+        let made = if (nw, nh) == (img.w, img.h) { create_cursor(&img) } else { create_cursor(&img.resized(nw, nh)) };
+        let Some(c) = made else { return arrow() };
+        if s.cursor_cache.len() >= 64 {
+            // Deselect the previous cursor before destroying its handle.
+            unsafe { SetCursor(Some(c)) };
             for (_, old) in s.cursor_cache.drain() {
                 destroy_cursor(old);
             }
@@ -2499,7 +2526,6 @@ fn current_cursor(hwnd: HWND) -> Option<HCURSOR> {
     })
 }
 
-/// The pointer's look changed: at once, if it is on one of the pictures.
 fn apply_cursor() {
     unsafe {
         let mut pt = POINT::default();
@@ -2507,13 +2533,12 @@ fn apply_cursor() {
             return;
         }
         let hwnd = WindowFromPoint(pt);
-        if !views::is_one(hwnd) {
+        if !views::is_one(hwnd) || !ScreenToClient(hwnd, &mut pt).as_bool() {
             return;
         }
-        let _ = ScreenToClient(hwnd, &mut pt);
-        let (x, y, w, h) = video_rect(hwnd);
-        if pt.x >= x && pt.x < x + w && pt.y >= y && pt.y < y + h {
-            SetCursor(current_cursor(hwnd));
+        let (w, h) = client_size(hwnd);
+        if (0..w as i32).contains(&pt.x) && (0..h as i32).contains(&pt.y) {
+            SetCursor(client_cursor(hwnd, pt));
         }
     }
 }
@@ -2545,7 +2570,7 @@ fn update_titles() {
         }
     }
     // Keep a toast line up while the connection doesn't answer, or transfers run (this runs every 500 ms).
-    if let Some(line) = sh.unsteady(now_us()).or_else(files::progress_line) {
+    if let Some(line) = sh.unsteady().or_else(files::progress_line) {
         toast(line);
     }
 
@@ -2918,6 +2943,10 @@ fn select_display(id: u32, st: &DisplayState) {
     toast(if id == 0 { "Switching to the main display…".to_string() } else { format!("Switching to “{}”…", st.name(id)) });
 }
 
+fn bitrate_preset() -> crate::bitrate::BitratePreset {
+    ui().store.lock().unwrap().config.bitrate_preset
+}
+
 /// Switch the stream mode (SetMode), remembered in the config and used for reconnects.
 fn set_mode(next: Mode) {
     switch_mode(next, true);
@@ -2940,7 +2969,7 @@ fn switch_mode(next: Mode, persist: bool) {
     }
     if connected() {
         crate::viewer_log!("mode -> {} (SetMode)", next.name());
-        send(ClientMsg::SetMode { mode: next as u8, bitrate_kbps: 0, max_fps: 0 });
+        send(bitrate_preset().set_mode(next, 0));
         toast(format!("Mode: {}", hotkeys::mode_label(next)));
     } else {
         toast(format!("Mode: {} — applies when connected", hotkeys::mode_label(next)));
@@ -2960,6 +2989,10 @@ pub(super) fn system_items(hwnd: HWND) -> Vec<menu_model::Item> {
 fn menu_state(hwnd: HWND, popup: bool) -> menu_model::MenuState {
     let sh = &ui().shared;
     let (all_displays, open_displays) = sh.all_displays();
+    let (bitrate_preset, stream_resolution) = {
+        let store = ui().store.lock().unwrap();
+        (store.config.bitrate_preset, store.config.stream_resolution())
+    };
     STATE.with(|s| {
         let s = s.borrow();
         menu_model::MenuState {
@@ -2968,7 +3001,8 @@ fn menu_state(hwnd: HWND, popup: bool) -> menu_model::MenuState {
             connected: connected(),
             paused: sh.paused.load(Ordering::Relaxed),
             mode: Some(current_mode()),
-            stream_resolution: ui().store.lock().unwrap().config.stream_resolution(),
+            bitrate_preset,
+            stream_resolution,
             has444: found().sharp(),
             display: *sh.display_info.lock().unwrap(),
             microphone: ui().microphone.as_ref().and_then(|m| m.switch()),
@@ -3023,6 +3057,16 @@ fn run_menu_cmd(hwnd: HWND, c: Cmd) {
     if let Some(m) = c.mode() {
         if m != current_mode() {
             set_mode(m);
+        }
+        return;
+    }
+    if let Cmd::Bitrate(rate) = c {
+        if rate != bitrate_preset() {
+            update_store(|c| c.bitrate_preset = rate);
+            if connected() {
+                send(rate.set_mode(current_mode(), 0));
+            }
+            toast(format!("Video bitrate: {}", rate.title()));
         }
         return;
     }
@@ -3414,7 +3458,7 @@ fn forget_host(hwnd: HWND) {
     let had = match saved {
         Ok(had) => had,
         Err(e) => {
-            crate::viewer_log!("warning: unpair of {target} not saved: {e}");
+            crate::viewer_log!("warning: unpair not saved: {e}");
             prompt::say(Some(hwnd), Mark::Attention, "This couldn’t be saved", &format!("Glide stopped trusting “{name}” for now, but it will be trusted again the next time Glide starts.\n\n{e}"));
             None
         }
@@ -3423,10 +3467,10 @@ fn forget_host(hwnd: HWND) {
         let mut old = Vec::new();
         ui().store.lock().unwrap().update(|c| old = std::mem::take(&mut c.allowed_peers));
         if !old.is_empty() {
-            crate::viewer_log!("also forgot pinned host IPs {old:?}");
+            crate::viewer_log!("also forgot pinned host addresses");
         }
     }
-    crate::viewer_log!("unpaired {target}: {:?}", had.map(|p| p.key));
+    crate::viewer_log!("unpaired computer (had a saved key: {})", had.is_some());
     ui().shared.repair.store(false, Ordering::Relaxed);
     // Pairing again from the Mac must work right away (the toast says to).
     ui().shared.inbound_pairing.lock().unwrap().open(Instant::now());
@@ -3582,6 +3626,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER if wparam.0 == VIEW_TIMER => {
             let _ = KillTimer(Some(hwnd), VIEW_TIMER);
             check_view(hwnd);
+            apply_cursor();
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == LOCK_TIMER => {
@@ -3795,8 +3840,37 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             button(hwnd, lparam, b, msg != WM_XBUTTONUP);
             LRESULT(1)
         }
-        WM_MOUSEWHEEL | WM_MOUSEHWHEEL if MENU_OPEN.load(Ordering::Relaxed) || cbar::cursor_hit(hwnd) => LRESULT(0),
+        WM_CAPTURECHANGED => {
+            // A drag can lose capture without losing keyboard focus. Release only
+            // the mouse, unless another window of this session took over the drag.
+            if !views::is_one(HWND(lparam.0 as *mut _)) {
+                let held = STATE.with(|s| std::mem::take(&mut s.borrow_mut().buttons_down));
+                for msg in input::button_releases(held) {
+                    send(msg);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL if MENU_OPEN.load(Ordering::Relaxed) => LRESULT(0),
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            // Wheel coordinates are screen pixels at event time. The live cursor may
+            // already be over a different pane (or the bar) by the time we get here.
+            if !pointer_locked() {
+                let (x, y) = lparam_xy(lparam);
+                let mut p = POINT { x, y };
+                if ScreenToClient(hwnd, &mut p).as_bool() {
+                    let dragging = STATE.with(|s| s.borrow().buttons_down != 0);
+                    if !dragging && cbar::hit(hwnd, p.x, p.y) {
+                        return LRESULT(0);
+                    }
+                    // Windows can route the wheel to the focused window even with the
+                    // pointer outside it. Leave the host pointer alone in that case.
+                    let (w, h) = client_size(hwnd);
+                    if dragging || ((p.x as u32) < w && (p.y as u32) < h) {
+                        send_move(hwnd, p.x, p.y, dragging);
+                    }
+                }
+            }
             // Positive = wheel rotated away from the user (scroll up) / tilted right (scroll right).
             // Sub-notch deltas come from touchpads and high-resolution wheels (§3.6 Scroll).
             let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
@@ -3808,7 +3882,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_INPUT => {
-            on_raw_input(lparam);
+            on_raw_input(hwnd, lparam);
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_SETCURSOR => {
@@ -3816,15 +3890,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
                 let _ = ScreenToClient(hwnd, &mut pt);
-                let (x, y, w, h) = video_rect(hwnd);
-                let inside = pt.x >= x && pt.x < x + w && pt.y >= y && pt.y < y + h;
-                if pointer_locked() {
-                    SetCursor(None);
-                } else if inside && !cbar::hit(hwnd, pt.x, pt.y) {
-                    SetCursor(current_cursor(hwnd));
-                } else {
-                    SetCursor(LoadCursorW(None, IDC_ARROW).ok());
-                }
+                SetCursor(client_cursor(hwnd, pt));
                 return LRESULT(1);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -3995,10 +4061,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             release_all();
             refresh_bar_labels();
-            {
-                let mut c = ui().shared.cursor.lock().unwrap();
-                c.visible = true;
-            }
             apply_cursor();
             update_titles();
             LRESULT(0)
@@ -4060,12 +4122,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_APP_CONNECTED => {
-            // A new host process may reuse cursor shape ids: drop cached HCURSORs.
             STATE.with(|s| {
                 let mut s = s.borrow_mut();
-                for (_, c) in s.cursor_cache.drain() {
-                    destroy_cursor(c);
-                }
                 s.keys.reset();
                 s.sent_locks = None;
             });
@@ -4209,15 +4267,16 @@ fn run_managed(ms: crate::cloud::viewer::ManagedSession, s: &Session) -> bool {
         }
         other => other,
     };
+    let started = std::time::Instant::now();
     let mut conn = match Connection::from_stream(stream, &auth, &hello) {
         Ok(c) => c,
         Err(e) => {
-            crate::viewer_log!("managed session {session_id}: {e}");
+            crate::viewer_log!("{}: managed handshake failed after {} ms: {}", shared.log_id, started.elapsed().as_millis(), e.log_reason());
             bridge.close();
             let reason = bridge.close_reason().filter(|(c, _)| *c >= 4000).map(|(c, _)| crate::cloud::api::close::describe(c).to_string());
             let text = reason.unwrap_or_else(|| e.user_message(&host_name));
             if let Some(a) = super::managed::agent() {
-                a.audit.client_error(Some(&session_id), "handshake", &e.to_string());
+                a.audit.client_error(Some(&session_id), "handshake", &e.log_reason());
             }
             super::managed::ended(&session_id, false);
             super::managed::set_note(format!("Couldn't connect to {host_name}: {text}"));
@@ -4225,7 +4284,7 @@ fn run_managed(ms: crate::cloud::viewer::ManagedSession, s: &Session) -> bool {
         }
     };
     conn.restrict(permissions);
-    crate::viewer_log!("managed session {session_id} with {host_name}: {}", permissions_line(permissions));
+    crate::viewer_log!("{}: managed session: {}", shared.log_id, permissions_line(permissions));
     super::managed::set_active(Some(super::managed::Active { session_id: session_id.clone(), host_name: host_name.clone(), permissions }));
     // The dialog names the computer as Glide Cloud does, not as the host calls itself.
     let sk = SkSetup { usable: sk_usable(s, &hello, Some(&permissions)), usb: usb_usable(s, &hello, Some(&permissions)), host_label: host_name.clone() };
@@ -4236,7 +4295,7 @@ fn run_managed(ms: crate::cloud::viewer::ManagedSession, s: &Session) -> bool {
     bridge.close();
     bridge.join();
     if let Some((c, _)) = bridge.close_reason().filter(|(c, _)| *c >= 4000) {
-        crate::viewer_log!("managed session {session_id}: the relay closed it: {} ({c})", crate::cloud::api::close::describe(c));
+        crate::viewer_log!("{}: the relay closed the managed session: {} ({c})", shared.log_id, crate::cloud::api::close::describe(c));
     }
     let by_user = shared.paused.load(Ordering::Relaxed) || shared.reconnect.swap(false, Ordering::Relaxed) || super::managed::busy() || reason.is_none();
     super::managed::ended(&session_id, by_user);
@@ -4451,8 +4510,8 @@ pub fn incoming_hello(template: &ClientMsg, clipboard: bool) -> ClientMsg {
 
 pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
     let _ = VIEWER_FINGERPRINT.set(connector.identity.fingerprint());
+    super::set_dpi_awareness();
     unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // The UI thread is an STA: the file dialog and shell calls expect one. (Media Foundation
         // runs on the render and probe threads, in the MTA.) Never OleUninitialize'd, on purpose:
         // COM stays up for the life of the process and the OS tears it down at exit.

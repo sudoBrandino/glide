@@ -66,7 +66,7 @@ pub fn normalize_address(input: &str) -> Result<String, String> {
     let addr = crate::net::parse_addr(a);
     if let Some((_, port)) = addr.rsplit_once(':') {
         if port.parse::<u16>().ok().filter(|p| *p != 0).is_none() {
-            return Err(format!("“{a}” has a bad port number"));
+            return Err(format!("“{a}” has a bad port number. Use a number from 1 to 65535 or leave the port out."));
         }
     }
     Ok(a.to_string())
@@ -75,11 +75,8 @@ pub fn normalize_address(input: &str) -> Result<String, String> {
 /// TCP connect test (no handshake): can this PC reach the Mac's Glide port at the address the
 /// user typed? (Name lookup bounded by `timeout` too.)
 pub fn test_reachable(addr: &str, timeout: Duration) -> Result<SocketAddr, String> {
-    let stream = crate::net::tcp_connect(addr, timeout).map_err(|e| match e {
-        crate::net::ConnectError::Resolve(_) => format!("can't find {addr}"),
-        e => e.to_string(),
-    })?;
-    stream.peer_addr().map_err(|e| e.to_string())
+    let stream = crate::net::tcp_connect(addr, timeout).map_err(|e| e.user_message(addr))?;
+    stream.peer_addr().map_err(|e| crate::net::ConnectError::Io(e).user_message(addr))
 }
 
 /// This PC's IPv4 address on the interface that leads toward `toward` (the Mac, or any routable
@@ -177,7 +174,7 @@ mod tests {
         assert!(normalize_address("").is_err());
         assert!(normalize_address("my mac").is_err());
         assert!(normalize_address("http://mac").is_err());
-        assert!(normalize_address("mac:99999").is_err());
+        assert!(normalize_address("mac:99999").unwrap_err().contains("1 to 65535"));
         assert!(normalize_address("mac:0").is_err());
     }
 
@@ -187,7 +184,9 @@ mod tests {
         let port = l.local_addr().unwrap().port();
         assert!(test_reachable(&format!("127.0.0.1:{port}"), Duration::from_secs(2)).is_ok());
         drop(l);
-        assert!(test_reachable(&format!("127.0.0.1:{port}"), Duration::from_secs(2)).is_err());
+        let addr = format!("127.0.0.1:{port}");
+        let message = test_reachable(&addr, Duration::from_secs(2)).unwrap_err();
+        assert!(message.contains(&addr) && message.contains("Glide"), "{message}");
     }
 
     #[test]

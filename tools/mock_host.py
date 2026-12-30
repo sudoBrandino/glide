@@ -465,6 +465,15 @@ def selftest():
         print(("  ok   " if c else "  FAIL ") + what)
         ok &= c
 
+    check(gn.parse_pair_confirm(b"\x0a\x01") and not gn.parse_pair_confirm(b"\x0a\x00"), "PairConfirm accepts yes and no")
+    bad = [b"\x0a", b"\x0a\x02", b"\x0a\xff", b"\x0a\x01\x00", b"\x08\x01"]
+    check(all(_raises(lambda m=m: gn.parse_pair_confirm(m)) for m in bad), "malformed PairConfirm rejected")
+    tx, rx = gn.CipherState(bytes(32)), gn.CipherState(bytes(32))
+    tx.n = rx.n = (1 << 64) - 2
+    last = gn.record(tx, b"last")[4:]
+    check(rx.decrypt_with_ad(b"", last) == b"last", "last transport counter")
+    check(_raises(lambda: gn.record(tx, b"next")) and _raises(lambda: rx.decrypt_with_ad(b"", last))
+          and tx.n == rx.n == (1 << 64) - 1, "transport counters stop before wraparound")
     ref = clip_encode(1, text="hi\n")
     check(ref.hex() == "500100000001010300000068690a", "Clipboard reference bytes")
     check(clip_caps().hex() == "510300000000000001", "ClipboardCaps reference bytes")
@@ -3795,7 +3804,7 @@ class Session:
 
     def send_msg(self, pt):
         with self.lock:
-            nonce = b"\0\0\0\0" + struct.pack("<Q", self.send_ctr)
+            nonce = gn.nonce_bytes(self.send_ctr)
             self.send_ctr += 1
             ct = self.s2c.encrypt(nonce, pt, b"")
             self.sock.sendall(struct.pack("<I", len(ct)) + ct)
@@ -3806,12 +3815,12 @@ class Session:
             raise ValueError(f"handshake message too large ({n})")
         return self.recv_exact(n)
 
-    def recv_msg(self):
+    def recv_msg(self, max_record=32 << 20):
         (n,) = struct.unpack("<I", self.recv_exact(4))
-        if not (17 <= n <= 32 << 20):
+        if not (17 <= n <= max_record):
             raise ValueError(f"bad record length {n}")
         ct = self.recv_exact(n)
-        nonce = b"\0\0\0\0" + struct.pack("<Q", self.recv_ctr)
+        nonce = gn.nonce_bytes(self.recv_ctr)
         pt = self.c2s.decrypt(nonce, ct, b"")  # raises InvalidTag on failure
         self.recv_ctr += 1
         return pt
@@ -3866,10 +3875,7 @@ class Session:
                 log(f"{self.addr}: PAIRING with {name!r} ({fp}) — code {gn.sas_text(code)}")
                 self.send_msg(bytes([gn.MSG_PAIR_REVEAL]) + n_h)
                 self.sock.settimeout(90)
-                m = self.recv_msg()
-                if m[0] != gn.MSG_PAIR_CONFIRM:
-                    raise ValueError(f"expected PairConfirm, got {m[0]:#x}")
-                if not m[1]:
+                if not gn.parse_pair_confirm(self.recv_msg(gn.PAIR_CONFIRM_MAX_RECORD)):
                     log(f"{self.addr}: the viewer declined the code")
                     return None
                 if not self.trust.confirm(code, name):
@@ -3882,7 +3888,7 @@ class Session:
                 self.sock.settimeout(None)
         elif not self.trust.is_paired(vkey):
             return reject(gn.AUTH_UNKNOWN_VIEWER, f"unknown viewer {name!r} ({fp})")
-        hello = self.recv_msg()
+        hello = self.recv_msg(64 * 1024)
         log(f"{self.addr}: viewer {name!r} ({fp}) authenticated")
         return hello
 
