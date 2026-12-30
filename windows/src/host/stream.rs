@@ -659,6 +659,20 @@ mod tests {
     }
 
     #[test]
+    fn mac_window_matching_is_never_a_pc_display_preference() {
+        let doc: serde_json::Value =
+            serde_json::from_str(include_str!("../../../docs/display-vectors.json")).unwrap();
+        let bytes = |name: &str| crate::util::unhex(doc["window_match"][name].as_str().unwrap());
+        for name in ["physical", "virtual", "restore"] {
+            assert!(matches!(dispatch(&bytes(name)), Ok(Action::Ignore(_))));
+        }
+        assert_eq!(
+            HostMsg::decode(bytes("matched")).unwrap(),
+            HostMsg::Unknown { msg_type: 0x4B }
+        );
+    }
+
+    #[test]
     fn view_only_session_drops_input_on_the_host() {
         use crate::cloud::{Direction, Permissions};
         let view = Permissions { control: false, clipboard: Direction::Both, files: Direction::Both, audio: true, ..Default::default() };

@@ -99,6 +99,23 @@ struct DetailsSheet: View {
                             .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("address")
                     }
                 } footer: { Text(DeviceWords.away) }
+                if let addresses = app.savedAddresses(computer, draft: draft) {
+                    Section {
+                        DisclosureGroup("Other addresses") {
+                            ForEach(addresses.alternatives, id: \.self) { address in
+                                Text(verbatim: address.display).font(.footnote.monospaced()).privacySensitive()
+                            }
+                            if !addresses.alternatives.isEmpty {
+                                Text("Glide saved these addresses on this \(app.words.device) for future connections. It doesn’t test them here.")
+                                    .font(.footnote).foregroundStyle(Theme.faint)
+                            }
+                            if addresses.localOnly {
+                                Text("Only .local names are saved, and they may not work over a VPN. Connect on the same network so Glide can learn an IP address.")
+                                    .font(.footnote).foregroundStyle(Theme.faint)
+                            }
+                        }
+                    }
+                }
                 if let key = app.key(computer) {
                     Section {
                         Text(GlideHandshake.fingerprint(key)).font(.footnote.monospaced()).textSelection(.enabled)

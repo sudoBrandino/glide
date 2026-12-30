@@ -59,6 +59,7 @@ public final class FileClipHost: @unchecked Sendable {
         let files: [FileSource]
         let first: Int
         var acked: UInt64 = 0
+        var speed = FileTransferEngine.Speed()
         /// Every file was sent; only the viewer's FileDone or FileCancel is left.
         var allSent = false
         /// `.sent` was reported.
@@ -269,6 +270,7 @@ public final class FileClipHost: @unchecked Sendable {
         case let .ack(id, n):
             guard let f = fetches.first(where: { $0.id == id }) else { return }
             f.acked = max(f.acked, min(n, f.out.sent))
+            if peer == .host { f.speed.confirm(f.acked) }
             publishProgress()
             pump()
         case let .done(id, n):
@@ -533,7 +535,7 @@ public final class FileClipHost: @unchecked Sendable {
 
     private func publishProgress() {
         let p = fetches.map { f in
-            FileTransferEngine.Progress(incoming: false, files: f.files.count - f.first, done: f.acked, total: f.out.total)
+            FileTransferEngine.Progress(incoming: false, files: f.files.count - f.first, done: f.acked, total: f.out.total, estimate: f.speed.estimate)
         }
         lock.lock(); progressSnapshot = p; lock.unlock()
     }

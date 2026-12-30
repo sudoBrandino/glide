@@ -97,8 +97,15 @@ jobs:
           for p in 7520 7420 7522; do
             # The first one sends its sound only as Opus.
             opus=(); if [ $p = 7520 ]; then opus=(--opus only); fi
+            folders=()
+            if [ "$p" = 7520 ] || [ "$p" = 7420 ]; then
+              fixture=$(mktemp -d "$RUNNER_TEMP/glide-files.XXXXXX")
+              for name in map-red.txt map-sky.txt note.txt; do printf '%s\n' "$name" > "$fixture/$name"; done
+              folders=(--folders "$fixture")
+            fi
             "$OUT/venv/bin/python" tools/mock_host.py --bind 127.0.0.1 --port $p --name "Studio Mac" --host-type mac \
               --hevc ios/UITests/desktop.h265 --hevc444 "" --h264 "" --fps 30 --pair 4800 --pair-confirm yes --displays 3 --lock-on-key "${opus[@]}" \
+              "${folders[@]}" \
               --key-file "$OUT/key-$p" --paired-file "$OUT/paired-$p.json" > "$OUT/host-$p.log" 2>&1 &
           done
           # A Linux desktop that asks somebody there first, and takes no typed text. On Linux's own port: the walk
@@ -124,6 +131,7 @@ jobs:
       - name: iPhone
         env:
           TEST_RUNNER_HOST: 127.0.0.1:7520
+          TEST_RUNNER_FILE_FIXTURES: "1"
           TEST_RUNNER_ASKS: localhost
           TEST_RUNNER_WINDOWS: 127.0.0.1:7425
           TEST_RUNNER_SHOTS: ${{ github.workspace }}/out/shots
@@ -140,6 +148,7 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' && env.IPAD != '' }}
         env:
           TEST_RUNNER_HOST: 127.0.0.1:7420
+          TEST_RUNNER_FILE_FIXTURES: "1"
           TEST_RUNNER_ASKS: 127.0.0.1:7424
           TEST_RUNNER_WINDOWS: 127.0.0.1:7426
           TEST_RUNNER_SHOTS: ${{ github.workspace }}/out/shots
@@ -160,6 +169,10 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           for f in "$OUT"/host-*.log; do echo "== $f"; grep -vE "MouseMove|Ping" "$f" | tail -n 60; done
+          # Search and selection make no download requests. Only the final Download does.
+          for f in "$OUT"/host-7[45]20.log; do
+            [ "$(grep -cF 'folders: <- get ' "$f")" = 1 ] || { echo "expected one download in $f"; bad=1; }
+          done
           # The taps and keys of the walk really arrived.
           for f in "$OUT"/host-7[45]20.log; do for m in "MouseButton L down" "MouseButton R down" "Key usage=0x29 down" "Text 'g'"; do grep -qF "$m" "$f" || { echo "missing in $f: $m"; bad=1; }; done; done
           # Opus was announced, sent and played, and no microphone was announced.

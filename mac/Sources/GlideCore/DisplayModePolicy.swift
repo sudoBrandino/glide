@@ -162,3 +162,71 @@ public enum DisplayModePolicy {
         return pick
     }
 }
+
+/// A session-only request for one particular display (§3.3). Never carried by ViewSize:
+/// zooming a picture mustn't switch a monitor.
+public struct DisplayMatch: Equatable, Sendable {
+    public enum Kind: UInt8, Sendable { case restore, physical, virtual }
+    public enum Result: UInt8, Sendable { case released, matched, unavailable, refused, overridden }
+
+    public struct Size: Equatable, Sendable {
+        public let width: Int, height: Int
+
+        public init?(width: Int, height: Int) {
+            guard (640...1920).contains(width), (480...1728).contains(height) else { return nil }
+            self.width = width
+            self.height = height
+        }
+
+        /// Prefer an exact shape. The iPad home indicator can turn a 1024×768 screen
+        /// into 1024×748 usable points. A 4:3 mode still fits with narrow side margins.
+        public func choose(from modes: [DisplayModeInfo], current: DisplayModeInfo) -> DisplayModeInfo? {
+            func error(_ w: Int, _ h: Int) -> Double {
+                guard w > 0, h > 0 else { return .infinity }
+                return abs(Double(w) * Double(height) / (Double(h) * Double(width)) - 1)
+            }
+            func shape(_ m: DisplayModeInfo) -> Double {
+                max(error(m.width, m.height), error(m.pixelWidth, m.pixelHeight))
+            }
+            func distance(_ m: DisplayModeInfo) -> Int { abs(m.width - width) + abs(m.height - height) }
+            return (modes + [current]).filter { m in
+                shape(m) <= 0.03 &&
+                    m.width >= 640 && m.height >= 480 && Double(m.width) <= 1.3 * Double(width)
+            }.min { a, b in
+                if (shape(a) <= 0.005) != (shape(b) <= 0.005) { return shape(a) <= 0.005 }
+                if distance(a) != distance(b) { return distance(a) < distance(b) }
+                if a.hiDPI != b.hiDPI { return a.hiDPI }
+                if (a == current) != (b == current) { return a == current }
+                if (a.refreshRate == current.refreshRate) != (b.refreshRate == current.refreshRate) {
+                    return a.refreshRate == current.refreshRate
+                }
+                return a.refreshRate > b.refreshRate
+            }
+        }
+    }
+
+    public let token: UInt32, display: UInt32
+    public let kind: Kind
+    public let size: Size?
+
+    public init(token: UInt32, display: UInt32, virtual: Bool, size: Size?) {
+        self.token = token
+        self.display = display
+        self.kind = size == nil ? .restore : virtual ? .virtual : .physical
+        self.size = size
+    }
+
+    func write(_ w: inout ByteWriter) {
+        w.u32(token); w.u32(display); w.u8(kind.rawValue)
+        w.u16(UInt16(size?.width ?? 0)); w.u16(UInt16(size?.height ?? 0))
+    }
+
+    static func read(_ r: inout ByteReader) throws -> DisplayMatch {
+        let token = try r.u32(), display = try r.u32(), kind = Kind(rawValue: try r.u8())
+        let w = Int(try r.u16()), h = Int(try r.u16())
+        let size = Size(width: w, height: h)
+        guard r.remaining == 0, display != 0, let kind,
+              kind == .restore ? w == 0 && h == 0 : size != nil else { throw WireError.malformed("DisplayMatch") }
+        return DisplayMatch(token: token, display: display, virtual: kind == .virtual, size: size)
+    }
+}

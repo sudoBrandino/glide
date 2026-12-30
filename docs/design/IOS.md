@@ -117,7 +117,7 @@ off and deletes all of them at once.
   keys, sound and the other computer's answers travel: at most 30 pictures wait; then pictures are left
   out and a whole new one is asked for. The app gives a connection up after 6 s of silence, but a time in which the
   app itself stood still doesn't count as the other computer's silence.
-- The size asked for is always landscape, also while the phone is held upright: a Mac without a
+- The initial size asked for is always landscape, also while the phone is held upright: a Mac without a
   monitor makes its display that size. It starts at two thirds of the device's pixels, which gives readable
   text there. If the streamed display is larger, the app asks for as many pixels as the current zoom
   can show, up to 3840 wide and never more than the display has. After zooming out it waits ten seconds
@@ -162,7 +162,16 @@ clicks under the finger, and one moving finger moves the pointer. *Use as a trac
   picture fills the height, shows at least three tenths of its width, and starts at the other computer's
   pointer. *Whole picture* in *More* shows all of it, and back. Turning the iPhone
   shows everything. A zoom chosen with the fingers stays until the device is turned.
-- **A landscape iPad fills the height** when fitting a wide desktop would leave bars above and below and at least
+- **More → Match iPad** remembers a choice for this paired Mac. *Resize this Mac display* asks for
+  confirmation before changing the existing desktop. The physical screen may flash and windows
+  may move. Glide restores its resolution on disconnect. A real 4:3 mode can leave thin side
+  borders around the safe area. *Fit whole desktop* keeps the entire picture in sight, including
+  the menu bar and Dock, even on an older Mac or when no suitable mode exists.
+  *Fit virtual display* uses the Mac's existing virtual display. When there are physical screens it
+  is a separate workspace. Move windows onto it in macOS. To offer one, choose **Add an extra
+  virtual display alongside physical displays** on the Mac and reconnect. *Use default zoom*
+  returns to the behavior below. A pinch changes only the local view while matched.
+- **By default a landscape iPad fills the height** when fitting a wide desktop would leave bars above and below and at least
   two thirds of the width can stay in sight. Swipe sideways to see either edge. A vertical swipe still scrolls
   the remote app. With a mouse, move to the left or right edge. *More → Whole picture* and *Fill height*
   remember the choice on this iPad. A connected monitor still shows the whole desktop.

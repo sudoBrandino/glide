@@ -1078,6 +1078,8 @@ def file_vectors_json():
 # ---------------------------------------------------------------- §3.5 multiple displays
 
 CAP_DISPLAYS = 1 << 13
+CAP_DISPLAY_MATCH = 1 << 30
+DISP_VIRTUAL, DISP_MATCH = 16, 32
 DISP_MAIN, DISP_BUILTIN, DISP_HIDPI, DISP_DEFAULT = 1, 2, 4, 8
 REASON_SELECTED, REASON_UNAVAILABLE, REASON_FALLBACK, REASON_RESTORED, REASON_HOST, REASON_DEFAULT = range(6)
 DISPLAY_LIST_MAX = 32
@@ -1097,6 +1099,26 @@ def display_list(streamed, selected, displays):
                            d["pixel_width"], d["pixel_height"], d["refresh"], d["vendor"], d["model"], d["serial"])
         out += _fstr(d["name"])
     return out
+
+
+def match_window(token, did, kind, w, h):
+    return struct.pack("<BBIIBHH", 0x16, 5, token, did, kind, w, h)
+
+
+def decode_match_window(data):
+    tag, mode, token, did, kind, w, h = struct.unpack("<BBIIBHH", data)
+    if (tag, mode) != (0x16, 5) or not did or kind > 2 or not (
+            (w, h) == (0, 0) if kind == 0 else 640 <= w <= 1920 and 480 <= h <= 1728):
+        raise ValueError("bad window match")
+    return token, did, kind, w, h
+
+
+def match_result(token, result):
+    return struct.pack("<BIB", 0x4B, token, result)
+
+
+WINDOW_MATCH = {"physical": match_window(1, 5, 1, 1024, 768), "virtual": match_window(2, 9, 2, 820, 1180),
+                "restore": match_window(3, 9, 0, 0, 0), "matched": match_result(2, 1)}
 
 
 def display_changed(display_id, reason, requested):
@@ -1275,6 +1297,7 @@ def display_vectors_json():
             ' "messages": [\n' + rows({"name": n, "hex": b.hex()} for n, b in display_vectors()) + "\n ],\n"
             ' "view_sizes": [\n' + rows({"name": n, "hex": b.hex(), "view": view_size_decode(b)[:2], "screen": view_size_decode(b)[2]} for n, b in VIEW_SIZES) + "\n ],\n"
             ' "view_sizes_malformed": ' + j([b.hex() for b in VIEW_SIZES_BAD]) + ",\n"
+            ' "window_match": ' + j({k: b.hex() for k, b in WINDOW_MATCH.items()}) + ",\n"
             ' "match_list": [\n' + rows(MATCH_LIST) + "\n ],\n"
             ' "match": [\n' + rows({"what": w, "want": i, "expect": e} for w, i, e in MATCH_VECTORS) + "\n ]\n}\n")
 
@@ -1286,6 +1309,10 @@ def display_selftest(check):
     except OSError:
         disk = ""
     check(disk == display_vectors_json(), "docs/display-vectors.json is up to date (--display-vectors)")
+    for name in ("physical", "virtual", "restore"):
+        b = WINDOW_MATCH[name]
+        check(match_window(*decode_match_window(b)) == b, f"match window {name} roundtrip")
+        check(all(_raises(lambda n=n: decode_match_window(b[:n])) for n in range(len(b))), f"match window {name} truncation")
     for name, b in display_vectors():
         kind, f = display_decode(b)
         re = {"select": lambda: select_display(f["id"]),
@@ -3957,7 +3984,13 @@ class Session:
                 log(f"{self.addr}: game controllers negotiated (sent PadCaps)")
             # DisplayInfo (§3.3): pretend the Mac runs 1920x1080 Retina under "automatic".
             self.display_pref = 0
+            self.window_mode = None
+            self.window_token = None
+            self.window_failure = self.args.display_match_failure
+            self.late_replies = []
             self.send_display_info()
+            self.matches_window = (caps & CAP_DISPLAY_MATCH and caps & CAP_DISPLAYS and self.args.host_type == "mac"
+                                   and not self.args.no_display_match)
             if caps & CAP_DISPLAYS:
                 self.mock_displays = [BUILTIN, DELL_A, DELL_B, VIRTUAL][:max(1, min(self.args.displays, 4))]
                 self.streamed, self.selected = BUILTIN["id"], 0
@@ -4825,12 +4858,59 @@ class Session:
 
     def send_display_info(self):
         w, h, hi = self.DISPLAY_MODES.get(self.display_pref, (1920, 1080, 1))
+        if self.window_mode:
+            _, w, h = self.window_mode
+            hi = 1
         self.send_msg(bytes([0x05, self.display_pref]) + struct.pack("<HHB", w, h, hi))
 
     def send_display_list(self):
         with self.lock:
             ds = list(self.mock_displays)
+        if getattr(self, "matches_window", False):
+            ds = [dict(d, flags=d["flags"] | DISP_MATCH | (DISP_VIRTUAL if d["id"] == VIRTUAL["id"] else 0)) for d in ds]
+            if self.window_mode:
+                did, w, h = self.window_mode
+                ds = [dict(d, width=w, height=h, pixel_width=w * 2, pixel_height=h * 2) if d["id"] == did else d for d in ds]
         self.send_msg(display_list(0 if self.paused else self.streamed, self.selected, ds))
+
+    def on_match_window(self, m):
+        if not self.matches_window:
+            return
+        token, did, kind, w, h = decode_match_window(m)
+        log(f"{self.addr}: MatchWindow {did} kind={kind} {w}x{h}")
+        if did != self.streamed or (kind and (kind == 2) != (did == VIRTUAL["id"])):
+            result = 3
+        elif not kind and self.window_token is not None and self.window_failure in ("restore", "late-restore"):
+            # Like the Mac, reply to both the active match and the release. The
+            # delayed case delivers both after a newer successful match.
+            replies = [match_result(t, 3) for t in (self.window_token, token)]
+            if self.window_failure == "late-restore":
+                self.late_replies = replies
+            else:
+                for reply in replies:
+                    self.send_msg(reply)
+            self.window_failure = self.window_token = None
+            return
+        else:
+            # Mock physical modes are 4:3, even for an iPad with a safe inset.
+            # Like SelectDisplay, this changes metadata only. The video is prerecorded.
+            result = 0 if not kind else 1
+            if kind == 1:
+                if abs(4 * h / (3 * w) - 1) > 0.03:
+                    result = 2
+                h = round(w * 3 / 4)
+            elif kind == 2 and self.window_failure == "virtual":
+                self.window_failure = None
+                result = 3
+            self.window_mode = (did, w, h) if result == 1 else None
+            self.window_token = token if result == 1 else None
+            self.send_display_list()
+            self.send_display_info()
+        self.send_msg(match_result(token, result))
+        if result == 1 and self.late_replies:
+            for reply in self.late_replies:
+                self.send_msg(reply)
+            self.late_replies = []
 
     def on_select_display(self, did):
         ids = [d["id"] for d in self.mock_displays]
@@ -5065,6 +5145,8 @@ class Session:
                     log(f"{self.addr}: bad ViewSize: {e}")
                     continue
                 log(f"{self.addr}: ViewSize {vw}x{vh}" + (f", screen {screen[0]}x{screen[1]} at {screen[2]} %" if screen else ""))
+            elif m[:2] == bytes([0x16, 5]):
+                self.on_match_window(m)
             elif t == 0x16:
                 names16 = ["automatic", "crisp", "smooth", "retina", "manual"]
                 log(f"{self.addr}: SetDisplayPreference {names16[m[1]] if m[1] < 5 else m[1]}")
@@ -5332,6 +5414,9 @@ def main():
                     help="check codecs and vectors, run the impaired UDP loopback and exit")
     ap.add_argument("--file-vectors", metavar="OUT", help="write docs/file-transfer-vectors.json to OUT and exit")
     ap.add_argument("--display-vectors", metavar="OUT", help="write docs/display-vectors.json to OUT and exit")
+    ap.add_argument("--no-display-match", action="store_true", help="Mac without window matching (§3.3)")
+    ap.add_argument("--display-match-failure", choices=["restore", "late-restore", "virtual"],
+                    help="fail one display restore (possibly after a new match) or virtual resize")
     ap.add_argument("--displays", type=int, default=2, help="number of Mac displays to pretend (§3.5, caps bit 13; 1-4)")
     ap.add_argument("--max-streams", type=int, default=3, metavar="N",
                     help="displays to stream beside the first at the same time (§13, caps bit 29); 0 = a host that can't")

@@ -72,6 +72,7 @@ final class AppModel: ObservableObject {
     func isPaired(_ c: SavedConnection) -> Bool { key(c) != nil }
     /// The server through which the computer said it can be reached. Only its name: the link has a key in it.
     func meetingPoint(_ c: SavedConnection) -> String? { c.target.flatMap { config.pinnedHosts[$0.pinKey]?.away }.flatMap { AwayLink($0)?.name } }
+    func savedAddresses(_ c: SavedConnection, draft: ComputerDraft) -> SavedAddresses? { SavedAddresses(for: c, draft: draft, in: config) }
     func picture(_ c: SavedConnection) -> UIImage? { key(c).flatMap { pictures[$0] } }
     var showsPictures: Bool { !pictures.isEmpty }
 
@@ -126,8 +127,9 @@ final class AppModel: ObservableObject {
         guard let target = c.target else { problem = "“\(c.address)” isn't an address."; return nil }
         do {
             let me = try Identity.load()
+            let maxFps = Preferences.frameRate.request(screen: UIScreen.main.maximumFramesPerSecond)
             var setup = SessionLink.Setup(target: target, connectionID: c.id, label: c.name, identity: me, deviceName: Preferences.deviceName, words: words,
-                                          host: c.system ?? .unknown, maxFps: UIScreen.main.maximumFramesPerSecond, muted: Preferences.muted)
+                                          host: c.system ?? .unknown, maxFps: maxFps, muted: Preferences.muted)
             setup.downloads = received.folder
             return SessionModel(setup, store: store, kept: picture(c))
         } catch {
@@ -141,6 +143,7 @@ final class AppModel: ObservableObject {
 enum Preferences {
     private static var d: UserDefaults { .standard }
     static let nameKey = "deviceName", swapKey = "swapCommandAndControl", keepKey = "keepLastPicture", controllersKey = "gameControllers"
+    static let frameRateKey = "maxFrameRate"
 
     static func register() { d.register(defaults: [swapKey: true, keepKey: true, controllersKey: true]) }
 
@@ -157,6 +160,7 @@ enum Preferences {
     }
     static var swap: Bool { d.bool(forKey: swapKey) }
     static var keepsPicture: Bool { d.bool(forKey: keepKey) }
+    static var frameRate: FrameRateLimit { FrameRateLimit(rawValue: d.integer(forKey: frameRateKey)) ?? .display }
     /// This device's game controllers work on the computers it controls.
     static var controllers: Bool { d.bool(forKey: controllersKey) }
     static var muted: Bool {

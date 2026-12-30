@@ -107,6 +107,16 @@ public struct NamedKeys: Equatable, Sendable, Identifiable {
     public var spoken: String
     public var strokes: [KeyStroke]
     public init(_ title: String, _ spoken: String, _ strokes: [KeyStroke]) { self.title = title; self.spoken = spoken; self.strokes = strokes }
+
+    /// The row already sent the held modifiers. Never release a locked one, or turn a
+    /// named shortcut into a different one by adding a modifier it doesn't use.
+    func remaining(with latch: ModifierLatch) -> [KeyStroke]? {
+        guard latch.isActive else { return strokes }
+        let down = strokes.filter(\.down).map(\.usage)
+        let held = ModifierLatch.Modifier.allCases.filter { latch[$0] != .off }.map(\.rawValue)
+        guard let key = down.last, key < 0xE0, held.allSatisfy(down.contains) else { return nil }
+        return strokes.filter { !held.contains($0.usage) }
+    }
 }
 
 public enum KeyNames {
@@ -161,20 +171,17 @@ public enum KeyNames {
 extension KeyNames {
     /// What goes with the modifiers that are held in the key row: the key to press now, and what it does.
     public static func hints(_ host: HostType, _ latch: ModifierLatch) -> [NamedKeys] {
-        let held = Set(ModifierLatch.Modifier.allCases.filter { latch[$0] != .off }.map(\.rawValue))
-        guard !held.isEmpty else { return [] }
+        guard latch.isActive else { return [] }
         let main: ModifierLatch.Modifier = host == .mac ? .command : .control
         let more = [("C", "Copy"), ("X", "Cut"), ("V", "Paste"), ("S", "Save"), ("F", "Find"), ("N", "New"), ("T", "New tab")].map { c, name in
             NamedKeys(title(main, host) + (host == .mac ? "" : "+") + c, name, KeyStroke.chord([main.rawValue], TypedText.strokes(for: Character(c.lowercased()))![0].usage))
         }
         return (shortcuts(host) + more).compactMap { k in
-            let down = k.strokes.filter(\.down).map(\.usage)
-            guard let key = down.last, key < 0xE0, held.isSubset(of: down) else { return nil }
-            let left = down.dropLast().filter { !held.contains($0) }
+            guard let left = k.remaining(with: latch) else { return nil }
             // The names of the modifiers that are held already are cut off.
             var name = k.title
-            for m in ModifierLatch.Modifier.allCases where held.contains(m.rawValue) { name = name.replacingOccurrences(of: title(m, host) + (host == .mac ? "" : "+"), with: "") }
-            return NamedKeys(name, k.spoken, KeyStroke.chord(left, key))
+            for m in ModifierLatch.Modifier.allCases where latch[m] != .off { name = name.replacingOccurrences(of: title(m, host) + (host == .mac ? "" : "+"), with: "") }
+            return NamedKeys(name, k.spoken, left)
         }
     }
 }

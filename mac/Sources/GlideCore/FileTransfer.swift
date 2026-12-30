@@ -750,6 +750,38 @@ public final class FileTransferEngine: @unchecked Sendable {
         public var files: Int
         public var done: UInt64
         public var total: UInt64
+        var estimate: Estimate?
+    }
+
+    struct Estimate: Equatable {
+        var bytesPerSecond: Double
+        var expires: TimeInterval
+    }
+
+    /// One direction on the transfer queue. Start at the first confirmation so that time
+    /// waiting for an offer or re-reading a resumed file never enters the rate.
+    struct Speed {
+        private static let idle: TimeInterval = 5
+        private var samples: [(bytes: UInt64, time: TimeInterval)] = []
+        private var last: (bytes: UInt64, time: TimeInterval)?
+        private(set) var estimate: Estimate?
+
+        mutating func confirm(_ bytes: UInt64, at now: TimeInterval = KeptTransfers.now()) {
+            guard bytes != last?.bytes else { return }
+            if let last, bytes < last.bytes || now < last.time || now - last.time >= Self.idle {
+                self = Speed()
+            }
+            guard bytes > 0 else { return }
+            last = (bytes, now)
+            estimate?.expires = now + Self.idle
+            // Measure two to four intervals at least a second apart, regardless of chunk size.
+            if let previous = samples.last, now - previous.time < 1 { return }
+            samples.append((bytes, now))
+            if samples.count > 5 { samples.removeFirst() }
+            guard samples.count >= 3, let first = samples.first else { return }
+            let rate = Double(bytes - first.bytes) / (now - first.time)
+            estimate = Estimate(bytesPerSecond: rate, expires: now + Self.idle)
+        }
     }
 
     enum Phase: Equatable {
@@ -828,7 +860,14 @@ public final class FileTransferEngine: @unchecked Sendable {
     static let putsMax = 4
     /// The offer whose folder is being opened. It stays until that has returned. `over`: it isn't wanted any more.
     private var opening: (id: UInt32, over: Bool)? { didSet { noteBusy() } }
-    var out: FileOutgoing? { didSet { if out == nil { outItems = FileItems() }; noteBusy() } }
+    private var sendSpeed = Speed(), receiveSpeed = Speed()
+    var out: FileOutgoing? {
+        didSet {
+            sendSpeed = Speed()
+            if out == nil { outItems = FileItems() }
+            noteBusy()
+        }
+    }
     var outWithheld: Withheld?
     /// Why what was copied here may not go on now (a locked Mac): asked for a kept transfer of such files
     /// and before each of its files. Without it they never go on.
@@ -844,7 +883,7 @@ public final class FileTransferEngine: @unchecked Sendable {
     var acked: UInt64 = 0
     var outTimer: DispatchWorkItem?
     var pumpScheduled = false
-    var inc: FileIncoming? { didSet { noteBusy() } }
+    var inc: FileIncoming? { didSet { receiveSpeed = Speed(); noteBusy() } }
     var stopped = false
     let kept: KeptTransfers
     /// The other side. nil = nothing goes on after this connection.
@@ -910,8 +949,8 @@ public final class FileTransferEngine: @unchecked Sendable {
 
     func publishProgress() {
         var p: [Progress] = []
-        if let o = out { p.append(Progress(incoming: false, files: o.fileCount, done: acked, total: o.total)) }
-        if let i = inc { p.append(Progress(incoming: true, files: i.fileCount, done: i.received, total: i.total)) }
+        if let o = out { p.append(Progress(incoming: false, files: o.fileCount, done: acked, total: o.total, estimate: sendSpeed.estimate)) }
+        if let i = inc { p.append(Progress(incoming: true, files: i.fileCount, done: i.received, total: i.total, estimate: receiveSpeed.estimate)) }
         lock.lock(); progressSnapshot = p; lock.unlock()
     }
 
@@ -1137,7 +1176,11 @@ public final class FileTransferEngine: @unchecked Sendable {
         case let .offer(id, total, files): onOffer(id: id, total: total, files: files)
         case let .chunk(id, index, offset, data):
             guard let i = inc, i.id == id else { return }  // late chunk of a cancelled transfer
-            step(i) { try i.chunk(index: index, offset: offset, data: data); return nil }
+            step(i) {
+                try i.chunk(index: index, offset: offset, data: data)
+                if !config.hostRole { receiveSpeed.confirm(i.received) }
+                return nil
+            }
         case let .end(id, index, sha):
             guard let i = inc, i.id == id else { return }
             step(i) { try i.end(index: index, sha256: sha) }
@@ -1170,6 +1213,7 @@ public final class FileTransferEngine: @unchecked Sendable {
             guard let o = out, o.id == id else { return }
             let before = acked
             acked = max(acked, min(n, o.sent))
+            if !config.hostRole, acked > before { sendSpeed.confirm(acked) }
             if acked > before, phase == .sending { armStallTimeout() }
             publishProgress()
             pump()
