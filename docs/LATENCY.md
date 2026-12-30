@@ -137,7 +137,7 @@ send a second record per video frame for nobody. While timing is on, every 2 s i
 
 - The host log has a line every 60 s:
   `latency: capture->callback p50 … p95 …, callback->encode …, encode p50 … p95 …; viewer n=… p50 ms: host … net … queue … decode … render … scanout … total(glass) …`.
-- The menu bar has a row: `Latency: capture→callback 4.2 · encode 10.4 · glass ~27 ms`. The
+- In the menu bar, **Connection Details** shows `Latency: capture→callback 4.2 · encode 10.4 · glass ~27 ms`. The
   `glass` part is there only while the viewer's HUD or latency test is on.
 
 **`glide-client --bench N`.** The JSON gains a `latency` object:
@@ -484,7 +484,7 @@ Every host restart drops the viewer for about 2 s; the viewer reconnects on its 
    grep 'latency:' ~/Library/Logs/glide-host.log | tail -3
    ```
 
-   The lines include `viewer n=… total(glass) …`. The menu bar shows a `Latency:` row.
+   The lines include `viewer n=… total(glass) …`. In the menu bar, **Connection Details** shows a `Latency:` row.
 3. If `scan` shows `–` and the label says `→present`, frame statistics aren't arriving. Note it,
    and the `present_info` in the report says whether the viewer is offscreen.
 

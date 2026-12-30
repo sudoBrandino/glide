@@ -6,13 +6,13 @@ import GlideCore
 final class StatusMenu: NSObject, NSMenuDelegate {
     /// What the menu can ask the server to do.
     struct Actions {
-        var disconnect: () -> Void = {}
+        var disconnect: (Int) -> Void = { _ in }
         var setPaused: (Bool) -> Void = { _ in }
         var openPairing: () -> Void = {}
         var cancelPairing: () -> Void = {}
         var removeViewer: (PairedViewer) -> Void = { _ in }
-        /// Send files to the connected viewer; false if it can't take files.
-        var sendFiles: ([URL]) -> Bool = { _ in false }
+        /// A different viewer may have connected while the file picker was open.
+        var sendFiles: (Int, [URL]) -> Bool = { _, _ in false }
         var cancelFiles: () -> Void = {}
         /// End a connection that is only for files.
         var endFiles: (Int) -> Void = { _ in }
@@ -23,7 +23,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         /// The Settings window (Settings.swift).
         var showSettings: () -> Void = {}
         /// Dial the saved PC address now (host.json `connect`), or stop dialing.
-        var connectNow: () -> Void = {}
+        var connectNow: (String) -> Void = { _ in }
         var stopDialing: () -> Void = {}
         /// The app's main window (the computer list).
         var openApp: () -> Void = {}
@@ -43,14 +43,15 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     let launchdLabel: String?
 
     // Info rows
-    private let headerItem = NSMenuItem()
+    private let headerItem = NSMenuItem.sectionHeader(title: "Glide")
     private let viewerItem = NSMenuItem()
+    private let connectionItem = NSMenuItem(title: "Connection Details", action: nil, keyEquivalent: "")
     private let streamItem = NSMenuItem()
     private let resolutionItem = NSMenuItem()
     private let statsItem = NSMenuItem()
     private let latencyItem = NSMenuItem()
     private let detailItem = NSMenuItem()
-    private let warningItem = NSMenuItem()
+    private let warningItem = NSMenuItem(title: "", action: #selector(showThisComputer), keyEquivalent: "")
     /// Opens Settings → This Computer, which says why.
     private let loginWarningItem = NSMenuItem(title: "⚠︎ Glide Won't Start at Login…", action: #selector(showThisComputer), keyEquivalent: "")
     /// Another computer gave this Mac a server; opens Settings, which says more and can turn it off.
@@ -65,15 +66,14 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     private let tailscaleItem = NSMenuItem(title: "", action: #selector(copyTailscaleAddress), keyEquivalent: "")
     private var tailscaleCopyValue: String?
     // Actions
-    private let disconnectItem = NSMenuItem(title: "Disconnect Viewer", action: #selector(disconnect), keyEquivalent: "")
-    private let pauseItem = NSMenuItem(title: "Pause", action: #selector(togglePause), keyEquivalent: "")
-    /// "Connect to (addr)" while a saved address isn't being dialed; "Stop Connecting to (addr)".
-    private let dialItem = NSMenuItem(title: "Connect", action: #selector(toggleDial), keyEquivalent: "")
+    private let disconnectItem = NSMenuItem(title: "", action: #selector(disconnect), keyEquivalent: "")
+    private let pauseItem = NSMenuItem(title: "", action: #selector(setPaused(_:)), keyEquivalent: "")
+    private let dialItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     /// host.json `connect`, re-read on every refresh (the setup and Settings windows change it).
     var savedConnect: () -> String? = {
         ((try? ConfigFile.read(HostConfig.self, from: HostConfig.url)) ?? nil)?.connect
     }
-    private let pairItem = NSMenuItem(title: "Pair New Viewer…", action: #selector(togglePairing), keyEquivalent: "")
+    private let pairItem = NSMenuItem(title: "Pair New Viewer…", action: nil, keyEquivalent: "")
     private let viewersItem = NSMenuItem(title: "Paired Viewers", action: nil, keyEquivalent: "")
     private let viewersMenu = NSMenu()
     private let displayItem = NSMenuItem(title: "Display Mode", action: nil, keyEquivalent: "")
@@ -146,13 +146,24 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     private func buildMenu() {
         menu.autoenablesItems = false
         menu.delegate = self
-        for i in [headerItem, managedItem, viewerItem, streamItem, resolutionItem, statsItem, latencyItem, detailItem, warningItem, noteItem] {
+        for i in [headerItem, viewerItem, detailItem, managedItem] {
             i.isEnabled = false
             menu.addItem(i)
         }
+        let connectionMenu = NSMenu()
+        connectionMenu.autoenablesItems = false
+        for i in [streamItem, resolutionItem, statsItem, latencyItem] {
+            i.isEnabled = false
+            connectionMenu.addItem(i)
+        }
+        connectionItem.submenu = connectionMenu
+        menu.addItem(connectionItem)
+        for i in [disconnectItem, pauseItem, dialItem] { i.target = self; menu.addItem(i) }
+        menu.addItem(.separator())
         warningItem.target = self
-        warningItem.action = #selector(showThisComputer)
-        warningItem.isEnabled = true
+        menu.addItem(warningItem)
+        noteItem.isEnabled = false
+        menu.addItem(noteItem)
         loginWarningItem.target = self
         loginWarningItem.isHidden = true
         menu.addItem(loginWarningItem)
@@ -166,9 +177,6 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         tailscaleItem.isHidden = true
         tailscaleItem.toolTip = "Click to copy this Mac's Tailscale address"
         menu.addItem(tailscaleItem)
-        menu.addItem(.separator())
-        for i in [disconnectItem, pauseItem, dialItem] { i.target = self; menu.addItem(i) }
-        menu.addItem(.separator())
         pairItem.target = self
         menu.addItem(pairItem)
         viewersMenu.autoenablesItems = false
@@ -255,7 +263,12 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         add("Open Log", #selector(openLog))
         menu.addItem(withTitle: "Glide \(GlideVersion.display)", action: nil, keyEquivalent: "").isEnabled = false
         menu.addItem(.separator())
-        add("Allow This Computer to Be Controlled", #selector(turnOff)).state = .on
+        let allow = add("Allow This Computer to Be Controlled", #selector(turnOff))
+        allow.state = .on
+        if Hosting.shared.state.locked {
+            allow.isEnabled = false
+            allow.toolTip = "Your organization requires Glide to run on this Mac."
+        }
         if launchdLabel != nil { add("Restart Glide", #selector(restart)) }
         add("Quit Glide", #selector(quit))
     }
@@ -283,36 +296,22 @@ final class StatusMenu: NSObject, NSMenuDelegate {
 
     func refresh(force: Bool = false) {
         let s = HostStatus.shared.snapshot
-        // Somebody who only has the files open is connected as well.
-        let visited = s.viewer == nil && !s.paused && !s.filesOpen.isEmpty
-        let phase = visited ? .connected : s.phase
+        let phase = s.phase
         if phase != lastIconPhase {
             lastIconPhase = phase
             statusItem?.button?.image = Self.icon(for: phase)
         }
-        let tip: String
-        if let u = s.viewer?.cloudUser {
-            // Managed session: a persistent indicator of who is connected (ENTERPRISE.md §3.2).
-            tip = "Glide — \(u.label) is connected"
-        } else if let v = s.filesOpen.first {
-            tip = "Glide — \(v.looks)" + (s.filesOpen.count > 1 ? ", and \(s.filesOpen.count - 1) more" : "")
-        } else {
-            tip = "Glide — \(Self.phaseTitle(phase))"
-        }
+        let tip = s.menuToolTip
         if tip != lastToolTip {
             lastToolTip = tip
             statusItem?.button?.toolTip = tip
+            statusItem?.button?.setAccessibilityLabel(tip)
         }
         // Defer full menu rebuild, TCC checks, ActiveDisplay.displays(), and host.json reads
         // until the menu is actually open (menuWillOpen).
         guard menuOpen || force else { return }
 
-        headerItem.title = "Glide — \(Self.phaseTitle(phase))"
-        if let u = s.viewer?.cloudUser {
-            headerItem.title = "\(u.label) is connected"
-        } else if let who = s.pendingApproval {
-            headerItem.title = "\(who) is asking to connect…"
-        }
+        headerItem.title = s.menuHeadline
         if let m = s.managed {
             var t = m.summary
             if m.updateRequired { t += " — update required (minimum \(m.minAppVersion ?? "?"))" }
@@ -320,40 +319,15 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             managedItem.title = t
             managedItem.isHidden = false
         } else { managedItem.isHidden = true }
-        if let v = s.viewer {
-            viewerItem.title = v.cloudUser != nil ? "Via Glide Cloud: \(v.permissions?.summary ?? "")" : "Viewer: \(v.name) (\(v.address))"
-            if let c = v.video {
-                let chroma = v.hybrid ? "4:2:0 + 4:4:4 refine" : (c.chroma == .yuv444 ? "4:4:4" : "4:2:0")
-                let mode = v.hybrid ? "Hybrid" : (c.chroma == .yuv444 ? "Sharp" : "Fast")
-                streamItem.title = "Stream: \(mode) · \(c.codec == .hevc ? "HEVC" : "H.264") \(chroma)" + (v.audio.map { " · audio \($0)" } ?? "")
-                resolutionItem.title = "Video: \(v.videoPath) · \(c.width)×\(c.height) · viewer \(v.viewW)×\(v.viewH)"
-            } else {
-                streamItem.title = "Stream: starting…"
-                resolutionItem.title = "Viewer screen: \(v.viewW)×\(v.viewH)"
-            }
-            if let fps = v.fps, let mbps = v.mbps, let enc = v.encodeMs {
-                statsItem.title = String(format: "%.0f fps · %.1f Mbps · encode %.1f ms", fps, mbps, enc)
-            } else {
-                statsItem.title = "Stats: waiting…"
-            }
-            latencyItem.title = Self.latencyTitle(v)
-        }
-        for i in [viewerItem, streamItem, resolutionItem, statsItem] { i.isHidden = s.viewer == nil }
-        latencyItem.isHidden = s.viewer == nil || latencyItem.title.isEmpty
-
-        var detail: String?
-        if let e = s.viewer?.captureError { detail = "Capture: \(e)" }
-        else if let e = s.serverError { detail = e }
-        else if s.paused { detail = "Not accepting or dialing connections" }
-        else if s.viewer == nil, let t = s.dialTarget { detail = "Dialing \(t)" + (s.dialDetail.map { " — \($0)" } ?? "") }
-        else if s.viewer == nil, let p = s.listenPort { detail = s.tailscaleOnly ? "Listening on Tailscale port \(p)" : "Listening on port \(p)" }
+        refreshViewer(s)
+        let detail = s.menuDetail
         detailItem.title = detail ?? ""
         detailItem.isHidden = detail == nil
 
         let lanAllowedForTS = s.managed?.lanAllowed ?? true
         if lanAllowedForTS, let ts = s.tailscale, ts.isRunning, let addr = ts.selfPreferredAddress {
             let ipNote = (ts.selfNode?.ipv4 != nil && ts.selfNode?.ipv4 != addr) ? " (\(ts.selfNode!.ipv4!))" : ""
-            let prefix = s.tailscaleOnly ? "Tailscale (only)" : "Tailscale"
+            let prefix = s.tailscaleOnly ? "Copy Address (Tailscale Only)" : "Copy Tailscale Address"
             tailscaleItem.title = "\(prefix): \(addr)\(ipNote)"
             tailscaleItem.isHidden = false
             tailscaleItem.isEnabled = true
@@ -386,39 +360,32 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         } else { noteItem.isHidden = true }
 
         // Pairing
-        let pairingAllowed = s.managed?.pairingAllowed ?? true
-        if !pairingAllowed {
+        if s.managed?.pairingAllowed == false {
             pairItem.title = "Pair New Viewer… (turned off by \(s.managed?.orgName ?? "your organization"))"
-            pairItem.isEnabled = false
+            pairItem.action = nil
         } else if let who = s.pairingWith {
             pairItem.title = "Pairing with “\(who)” — compare the code…"
-            pairItem.isEnabled = false
+            pairItem.action = nil
         } else if let until = s.pairingUntil, until > Date() {
             let left = Int(until.timeIntervalSinceNow.rounded(.up))
-            pairItem.title = String(format: "Pairing Open — %d:%02d left (Cancel)", left / 60, left % 60)
-            pairItem.isEnabled = true
+            pairItem.title = String(format: "Cancel Pairing (%d:%02d left)", left / 60, left % 60)
+            pairItem.action = #selector(cancelPairing)
         } else {
             pairItem.title = "Pair New Viewer…"
-            pairItem.isEnabled = true
+            pairItem.action = s.hostingOn && !s.paused ? #selector(openPairing) : nil
         }
+        pairItem.isEnabled = pairItem.action != nil
+        pairItem.toolTip = s.paused && s.managed?.pairingAllowed != false && !pairItem.isEnabled ? "Resume hosting to pair a viewer" : nil
         viewersItem.title = "Paired Viewers (\(s.pairedViewers.count))"
         rebuildViewers(s.pairedViewers, hostFingerprint: s.hostFingerprint)
 
         rebuildVisitors(s.filesOpen)
-        disconnectItem.isEnabled = s.viewer != nil
-        disconnectItem.title = s.viewer?.cloudUser != nil ? "End Session" : "Disconnect Viewer"
         refreshFiles(s)
-        let lanAllowed = s.managed?.lanAllowed ?? true
-        if !lanAllowed {
-            dialItem.isHidden = true
-        } else if let to = s.dialTarget, s.viewer == nil, !s.paused {
-            dialItem.title = "Stop Connecting to \(to)"
-            dialItem.isHidden = false
-        } else if s.dialTarget == nil, s.viewer == nil, !s.paused, let to = savedConnect() {
-            dialItem.title = "Connect to \(to)"
-            dialItem.isHidden = false
-        } else { dialItem.isHidden = true }
-        pauseItem.title = s.paused ? (s.dialTarget != nil ? "Resume Dialing" : "Resume") : (s.dialTarget != nil ? "Pause Dialing" : "Pause (Refuse Connections)")
+        pauseItem.title = s.pauseTitle
+        pauseItem.representedObject = !s.paused
+        pauseItem.isHidden = !s.hostingOn
+        pauseItem.toolTip = s.paused ? "Allow connections again" : "End all sessions and file transfers and block new connections until you resume"
+        refreshDial(s)
 
         // Display submenu
         let dm = DisplayModeController.shared
@@ -462,6 +429,57 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         virtualItem.title = "Virtual Display: " + (vd.active ? (vd.exists ? "On" : "Automatic") : "Off")
 
         refreshDisplays(sessionActive: s.viewer != nil)
+    }
+
+    private func refreshViewer(_ s: HostStatus.Snapshot) {
+        for item in [viewerItem, connectionItem, disconnectItem] { item.isHidden = s.viewer == nil }
+        guard let v = s.viewer else { return }
+        viewerItem.title = v.cloudUser == nil ? v.address : "Via Glide Cloud" + (v.permissions.map { ": \($0.summary)" } ?? "")
+        disconnectItem.title = v.cloudUser != nil ? "End Session" : "Disconnect “\(v.name)”"
+        disconnectItem.representedObject = v.sessionId
+        disconnectItem.toolTip = s.dialTarget.map { "After this session ends, Glide will try to connect to \($0)." }
+
+        // Keep the session controls available during capture failures, without showing stale readings.
+        statsItem.isHidden = v.captureError != nil
+        latencyItem.title = Self.latencyTitle(v)
+        latencyItem.isHidden = v.captureError != nil || latencyItem.title.isEmpty
+        if v.captureError != nil {
+            streamItem.title = "Screen capture unavailable"
+            resolutionItem.title = "Viewer screen: \(v.viewW)×\(v.viewH)"
+            return
+        }
+        if let c = v.video {
+            let chroma = v.hybrid ? "4:2:0 + 4:4:4 refine" : (c.chroma == .yuv444 ? "4:4:4" : "4:2:0")
+            let mode = v.hybrid ? "Hybrid" : (c.chroma == .yuv444 ? "Sharp" : "Fast")
+            streamItem.title = "Stream: \(mode) · \(c.codec == .hevc ? "HEVC" : "H.264") \(chroma)" + (v.audio.map { " · audio \($0)" } ?? "")
+            resolutionItem.title = "Video: \(v.videoPath) · \(c.width)×\(c.height) · viewer \(v.viewW)×\(v.viewH)"
+        } else {
+            streamItem.title = "Stream: starting…"
+            resolutionItem.title = "Viewer screen: \(v.viewW)×\(v.viewH)"
+        }
+        if let fps = v.fps, let mbps = v.mbps, let enc = v.encodeMs {
+            statsItem.title = String(format: "%.0f fps · %.1f Mbps · encode %.1f ms", fps, mbps, enc)
+        } else {
+            statsItem.title = "Stats: waiting…"
+        }
+    }
+
+    /// Glide retries even after an incoming session ends. Let the user stop retries
+    /// before disconnecting, without interrupting the session or changing Settings.
+    private func refreshDial(_ s: HostStatus.Snapshot) {
+        guard s.hostingOn, s.managed?.lanAllowed != false else { dialItem.isHidden = true; return }
+        if let to = s.dialTarget {
+            dialItem.title = s.viewer != nil || s.paused ? "Stop Auto-Connect to \(to)" : "Stop Connecting to \(to)"
+            dialItem.toolTip = "Stop trying this address until you connect again or restart Glide. Current sessions stay connected."
+            dialItem.action = #selector(stopDialing)
+            dialItem.representedObject = to
+        } else if s.viewer == nil, !s.paused, let to = savedConnect(), !to.isEmpty {
+            dialItem.title = "Connect to \(to)"
+            dialItem.toolTip = "Keep trying this address until connected"
+            dialItem.action = #selector(connectNow)
+            dialItem.representedObject = to
+        } else { dialItem.isHidden = true; return }
+        dialItem.isHidden = false
     }
 
     /// The Mac's displays with a check on the streamed one; choosing one switches the current
@@ -541,12 +559,12 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         visitorItems = now.flatMap { v in
             let who = NSMenuItem(title: v.looks, action: nil, keyEquivalent: "")
             who.isEnabled = false
-            let end = NSMenuItem(title: "Disconnect “\(v.name)” from the Files", action: #selector(endFiles(_:)), keyEquivalent: "")
+            let end = NSMenuItem(title: "Disconnect “\(v.name)” from Files", action: #selector(endFiles(_:)), keyEquivalent: "")
             end.target = self
             end.representedObject = v.id
             return [who, end]
         }
-        let at = menu.index(of: disconnectItem)
+        let at = menu.index(of: pauseItem)
         for (n, i) in visitorItems.enumerated() { menu.insertItem(i, at: at + n) }
     }
 
@@ -557,8 +575,8 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     }
 
     private func refreshFiles(_ s: HostStatus.Snapshot) {
-        sendFilesItem.isEnabled = s.viewer?.files == true
-        sendFilesItem.toolTip = s.viewer == nil ? "No viewer connected" : (s.viewer?.files == true ? nil : "This viewer doesn't support file transfer")
+        sendFilesItem.isHidden = s.viewer?.files != true
+        sendFilesItem.representedObject = s.viewer?.sessionId
         let progress = HostStatus.shared.fileProgress
         fileProgressItem.title = progress.map { p in
             let pct = p.total == 0 ? 100 : Int(min(100, p.done * 100 / p.total))
@@ -635,7 +653,11 @@ final class StatusMenu: NSObject, NSMenuDelegate {
 
     // MARK: Actions
 
-    @objc private func disconnect() { log("menu: disconnect viewer"); actions.disconnect() }
+    @objc private func disconnect() {
+        guard let id = disconnectItem.representedObject as? Int else { return }
+        log("menu: disconnect viewer")
+        actions.disconnect(id)
+    }
 
     @objc private func showUpdate() { Hosting.shared.actions.showSettings(.general) }
     @objc private func showThisComputer() { Hosting.shared.actions.showSettings(.thisComputer) }
@@ -649,10 +671,12 @@ final class StatusMenu: NSObject, NSMenuDelegate {
 
     /// NSOpenPanel (files and folders, multi-select) -> the connected viewer's Downloads\\Glide.
     @objc private func sendFiles() {
+        guard let id = sendFilesItem.representedObject as? Int,
+              let viewer = HostStatus.shared.snapshot.viewer, viewer.sessionId == id else { return }
         let p = NSOpenPanel()
         p.title = "Send Files to Viewer"
         p.prompt = "Send"
-        p.message = "Choose files or folders to send to \(HostStatus.shared.snapshot.viewer?.name ?? "the viewer")."
+        p.message = "Choose files or folders to send to \(viewer.cloudUser?.label ?? viewer.name)."
         p.canChooseFiles = true
         p.canChooseDirectories = true
         p.allowsMultipleSelection = true
@@ -660,7 +684,12 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         NSApp.activate(ignoringOtherApps: true)
         guard p.runModal() == .OK, !p.urls.isEmpty else { return }
         log("menu: send \(p.urls.count) item(s) to the viewer")
-        if !actions.sendFiles(p.urls) { log("menu: the viewer can't take files (not connected or no file transfer support)") }
+        if !actions.sendFiles(id, p.urls) {
+            let alert = NSAlert()
+            alert.messageText = "Files weren’t sent"
+            alert.informativeText = "The original viewer is no longer connected or can’t receive files."
+            alert.runModal()
+        }
     }
 
     @objc private func cancelFiles() { log("menu: cancel file transfer"); actions.cancelFiles() }
@@ -675,8 +704,8 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         NSWorkspace.shared.activateFileViewerSelecting([d])
     }
 
-    @objc private func togglePause() {
-        let paused = !HostStatus.shared.snapshot.paused
+    @objc private func setPaused(_ sender: NSMenuItem) {
+        guard let paused = sender.representedObject as? Bool else { return }
         log("menu: \(paused ? "pause" : "resume")")
         actions.setPaused(paused)
     }
@@ -764,11 +793,13 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         return HostLog.standardURL
     }
 
-    @objc private func togglePairing() {
+    @objc private func openPairing() {
         let s = HostStatus.shared.snapshot
-        if let until = s.pairingUntil, until > Date() { actions.cancelPairing() } else { actions.openPairing() }
-        refresh()
+        guard s.hostingOn, !s.paused, s.managed?.pairingAllowed != false, s.pairingWith == nil, (s.pairingUntil ?? .distantPast) <= Date() else { return }
+        actions.openPairing()
     }
+
+    @objc private func cancelPairing() { actions.cancelPairing() }
 
     @objc private func removeViewer(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String,
@@ -789,10 +820,16 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     @objc private func turnOff() { actions.turnOff() }
     @objc private func showSettings() { actions.showSettings() }
 
-    @objc private func toggleDial() {
-        if HostStatus.shared.snapshot.dialTarget != nil { log("menu: stop connecting out"); actions.stopDialing() }
-        else { log("menu: connect out"); actions.connectNow() }
-        refresh()
+    @objc private func connectNow() {
+        let s = HostStatus.shared.snapshot
+        guard s.hostingOn, !s.paused, s.managed?.lanAllowed != false, s.viewer == nil, s.dialTarget == nil,
+              let target = dialItem.representedObject as? String, target == savedConnect() else { return }
+        actions.connectNow(target)
+    }
+
+    @objc private func stopDialing() {
+        guard let target = dialItem.representedObject as? String, target == HostStatus.shared.snapshot.dialTarget else { return }
+        actions.stopDialing()
     }
 
     @objc private func restart() {

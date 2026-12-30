@@ -674,9 +674,6 @@ final class Server: @unchecked Sendable {
     /// Whether the dialer has a PC to dial (setDialTarget with an address).
     var isDialing: Bool { lock.lock(); defer { lock.unlock() }; return dialTarget != nil }
 
-    /// Ends the active session (menu). In dial mode the host redials after 2 s.
-    func disconnect() { current?.end() }
-
     /// Paused: refuse new connections, stop dialing, and end any current/pending session.
     func setPaused(_ p: Bool) {
         lock.lock()

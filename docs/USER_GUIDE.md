@@ -54,15 +54,23 @@ Keep Glide on a network you trust, and don't forward its port to the internet.
 
 ## Host menu bar and display mode
 
-`Glide.app` (built by `tools/make-host-app.sh`, installed as a LaunchAgent by
-`tools/install-host.sh`) shows a menu-bar item while *Allow this computer to be controlled* is on: state icon (waiting / dialing / connected / paused /
-problem), viewer name + IP, stream mode, resolution, fps / Mbps / encode ms, and actions (Disconnect Viewer,
-Pause (Refuse Connections), Connect to *address* / Stop Connecting to *address*, Send Files to Viewer…, File Transfers or Recent Transfers, Pair New Viewer…, Paired Viewers ▸ name ▸ Unpair…,
-Display Mode, Virtual Display, Open Glide, Settings… (⌘,), Open Log, Allow This Computer to Be Controlled (unchecking it
-turns hosting off), Restart Glide, Quit Glide, which asks first and stops the agent until the next login).
-With the switch on and no window open, Glide runs in the menu bar only; opening a window brings back
-its Dock icon. The last security event ("Rejected unknown viewer …", "Paired …") is shown as an
-info row.
+While *Allow this computer to be controlled* is on, Glide stays in the Mac menu bar even
+when you close its windows. Hover over the icon to see who’s connected, who has files open,
+or why Glide is waiting. Click it to manage connections.
+
+- **Disconnect “name”** ends that viewer’s session. Each computer browsing files without
+  the screen has its own disconnect command. For a Glide Cloud session, choose **End Session**.
+- **Pause Hosting** blocks new connections and stops outgoing attempts. When someone is
+  connected, the command reads **Disconnect All and Pause Hosting** because it also ends
+  active sessions and file transfers. **Resume Hosting** allows connections again.
+- With a saved address, **Connect to** *address* starts retrying and **Stop Connecting to**
+  *address* stops. While connected or paused, **Stop Auto-Connect to** *address* stops future
+  attempts without ending the session. This leaves the startup preference in Settings unchanged.
+- **Connection Details** shows the stream mode, resolution, frame rate, bitrate and latency.
+  Permission warnings open the setup checklist. The menu also shows the last security event.
+
+Choose **Open Glide** to bring back the computer list and Dock icon. Uncheck **Allow This
+Computer to Be Controlled** to turn hosting off. **Quit Glide** stops the agent until the next login.
 
 **Settings…** (⌘,) opens one Settings window for both roles: the viewer's organization sign-in,
 key remapping, full screen, Tailscale preference, session shortcuts and the log (General); *Allow
