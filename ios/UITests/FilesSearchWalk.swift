@@ -15,9 +15,12 @@ func checkFileSearch(in app: XCUIApplication, open: (String) throws -> Void, sho
         search.typeText(text)
     }
     func close() throws {
-        // On a compact screen search can replace the navigation buttons.
-        let cancel = app.buttons.matching(NSPredicate(format: "label BEGINSWITH[c] 'Cancel'")).firstMatch
-        if cancel.exists, cancel.isHittable { cancel.tap() }
+        // In compact search the system replaces the toolbar with its own Close
+        // (Cancel on older versions). Only the sheet's Close has Glide's identifier.
+        let endSearch = app.navigationBars.buttons.matching(NSPredicate(
+            format: "identifier != 'close' AND (label == 'Close' OR label == 'Cancel')"
+        )).firstMatch
+        if endSearch.exists, endSearch.isHittable { endSearch.tap() }
         try button("close").tap()
         XCTAssertTrue(search.waitForNonExistence(timeout: 5))
     }

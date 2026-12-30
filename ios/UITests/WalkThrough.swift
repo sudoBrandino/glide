@@ -541,13 +541,27 @@ final class WalkThrough: XCTestCase {
             pause(1)
             shot("settings")
             let mute = app.switches["start-muted"].firstMatch
+            guard mute.waitForExistence(timeout: 5), mute.isHittable else { throw Missing(what: "Start muted") }
             let original = try XCTUnwrap(mute.value as? String)
-            try tap(mute, "Start muted")
+            let changed = original == "1" ? "0" : "1"
+            @MainActor func toggleMute(to value: String) throws {
+                // SwiftUI can expose the whole form row as the switch. Hit the
+                // trailing control even when the middle of that row is blank.
+                let inset = min(mute.frame.width / 2, 32)
+                mute.coordinate(withNormalizedOffset: CGVector(dx: 1, dy: 0.5))
+                    .withOffset(CGVector(dx: -inset, dy: 0)).tap()
+                let updated = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", value), object: mute)
+                guard XCTWaiter.wait(for: [updated], timeout: 5) == .completed else {
+                    throw Missing(what: "Start muted changing to \(value)")
+                }
+            }
+            try toggleMute(to: changed)
             try tap(app.buttons["close"], "Close")
+            guard mute.waitForNonExistence(timeout: 5) else { throw Missing(what: "Settings dismissal") }
             try tap(app.buttons["Settings"], "Settings")
             guard mute.waitForExistence(timeout: 5) else { throw Missing(what: "Start muted") }
-            XCTAssertEqual(mute.value as? String, original == "1" ? "0" : "1")
-            if mute.value as? String != original { mute.tap() }
+            XCTAssertEqual(mute.value as? String, changed)
+            if mute.value as? String != original { try toggleMute(to: original) }
             let swap = app.switches["swap-command-control"].firstMatch
             for _ in 0..<4 where !swap.exists { menu.swipeUp(velocity: .slow) }
             XCTAssertEqual(swap.label, "Swap Command and Control for PCs")
