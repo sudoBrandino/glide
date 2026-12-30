@@ -10,6 +10,11 @@ struct PickerContents {
     let discovered: [TailscaleNode]
     let presence: [String: Bool]
 
+    /// Filter after matching peers so a hidden saved computer can't reappear under Tailscale.
+    func savedRows(favoritesOnly: Bool) -> [ConnectionRow] {
+        favoritesOnly ? saved.filter(\.favorite) : saved
+    }
+
     init(config: ViewerConfig, status: TailscaleStatus?, filter: String) {
         let matches = config.connectionRows(filter: filter)
         guard let status, status.isRunning else {
@@ -43,7 +48,7 @@ struct PickerContents {
 /// Glide's main window, "Computers" (docs/design/ONE_APP.md): the saved connections in viewer.json
 /// (favorites first), the computers Tailscale finds and the organization's computers when managed,
 /// one row per computer (icon, name over address, pairing and last use or online state). The
-/// header has the search field and Add Computer; the action bar has Connect (double-click or
+/// header has search, Favorites only and Add Computer; the action bar has Connect (double-click or
 /// Return) and a More menu with Edit, Duplicate, Favorite, Copy Address, Test Connection, Unpair
 /// and Remove (the same actions as the row's context menu); the footer says what this computer is
 /// doing (Settings → This Computer). It mirrors the Windows viewer's Connections window. Nothing is
@@ -66,7 +71,9 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
 
     let window: NSWindow
     private let table = ConnectionTableView()
+    private let subtitle = NSTextField(labelWithString: "Double-click to connect.")
     private let search = NSSearchField()
+    private let favoritesOnly = NSButton(checkboxWithTitle: "Favorites only", target: nil, action: nil)
     /// Shown over the list when there is nothing to list: no computers yet, no match, or a
     /// viewer.json that can't be read.
     private let emptyView = NSStackView()
@@ -156,28 +163,36 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         scroll.borderType = .noBorder
         scroll.translatesAutoresizingMaskIntoConstraints = false
 
-        // Header: "Computers", a line of help, search and Add Computer.
+        // Header: "Computers", a line of help, filters and Add Computer.
         let title = NSTextField(labelWithString: "Computers")
         title.font = .systemFont(ofSize: 20, weight: .semibold)
         title.setAccessibilityRole(.staticText)
-        let subtitle = NSTextField(labelWithString: "Double-click to connect.")
         subtitle.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         subtitle.textColor = .secondaryLabelColor
         let titles = NSStackView(views: [title, subtitle])
         titles.orientation = .vertical
         titles.alignment = .leading
         titles.spacing = 1
-        titles.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        titles.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         search.placeholderString = "Search computers"
         search.toolTip = "Search by name, address or group (⌘F)"
         search.delegate = self
         search.sendsSearchStringImmediately = true
         search.setAccessibilityLabel("Search computers")
+        search.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let searchWidth = search.widthAnchor.constraint(equalToConstant: 240)
         searchWidth.priority = NSLayoutConstraint.Priority(450)
         searchWidth.isActive = true
-        search.widthAnchor.constraint(greaterThanOrEqualToConstant: 140).isActive = true
+        search.widthAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
+
+        favoritesOnly.controlSize = .small
+        favoritesOnly.target = self
+        favoritesOnly.action = #selector(favoritesChanged(_:))
+        favoritesOnly.keyEquivalent = "f"
+        favoritesOnly.keyEquivalentModifierMask = [.command, .shift]
+        favoritesOnly.toolTip = "Show only favorites among saved computers (⇧⌘F)"
+        favoritesOnly.setAccessibilityLabel("Show only favorite saved computers")
 
         for (b, symbol, sel) in [(addButton, "plus", #selector(addClicked(_:))), (emptyAdd, "plus", #selector(addClicked(_:))),
                                  (moreButton, "ellipsis.circle", #selector(moreClicked(_:)))] {
@@ -189,10 +204,10 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         addButton.toolTip = "Save a computer by its name or address"
         moreButton.toolTip = "More actions for the selected computer"
         moreButton.setAccessibilityLabel("More actions")
-        let header = NSStackView(views: [titles, NSView(), search, addButton])
+        let header = NSStackView(views: [titles, search, favoritesOnly, addButton])
         header.orientation = .horizontal
         header.alignment = .centerY
-        header.spacing = 10
+        header.spacing = 6
         header.translatesAutoresizingMaskIntoConstraints = false
 
         // Empty state, centered over the list.
@@ -307,7 +322,8 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         ])
         w.contentView = content
         w.initialFirstResponder = table
-        search.nextKeyView = addButton
+        search.nextKeyView = favoritesOnly
+        favoritesOnly.nextKeyView = addButton
         addButton.nextKeyView = table
         table.nextKeyView = moreButton
         moreButton.nextKeyView = orgButton
@@ -380,6 +396,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         } catch {
             // An error should never leave a hidden, actionable discovery result under the warning.
             config = ViewerConfig()
+            subtitle.stringValue = ""
             items = []
             presence = [:]
             table.reloadData()
@@ -397,7 +414,11 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         let filter = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let status = ManagedViewer.shared.lanBlockedReason == nil ? tailscaleStatus : nil
         let contents = PickerContents(config: config, status: status, filter: filter)
-        let rows = contents.saved
+        let onlyFavorites = favoritesOnly.state == .on
+        let rows = contents.savedRows(favoritesOnly: onlyFavorites)
+        subtitle.stringValue = onlyFavorites
+            ? (rows.count == 1 ? "1 saved favorite" : "\(rows.count) saved favorites")
+            : "Double-click to connect."
         presence = contents.presence
         let grouped = rows.contains { !$0.group.isEmpty }
         items = []
@@ -444,6 +465,12 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         if noComputers {
             showEmpty("display.2", "No computers yet",
                       "Add a computer running Glide by its name or address. With Tailscale on, the computers of your tailnet appear here too.", add: true)
+        } else if onlyFavorites, items.isEmpty {
+            if filter.isEmpty {
+                showEmpty("star", "No favorites yet", "Turn off Favorites only, select a computer, then choose More → Add to Favorites.", add: false)
+            } else {
+                showEmpty("star", "No matching favorites", "Try a different search or turn off Favorites only (⇧⌘F).", add: false)
+            }
         } else if !filter.isEmpty, items.isEmpty {
             showEmpty("magnifyingglass", "No matches", "No computer matches “\(search.stringValue)”.", add: false)
         } else {
@@ -812,6 +839,8 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     }
 
     // MARK: Search
+
+    @objc private func favoritesChanged(_ sender: NSButton) { reload() }
 
     func controlTextDidChange(_ obj: Notification) { reload() }
 
