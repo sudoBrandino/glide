@@ -191,10 +191,8 @@ local builds, how the packaged app differs from the MSI, and the Partner Center 
 
 ## Secrets
 
-Add them as **environment secrets** of `release`: **Settings → Environments → release →
-Environment secrets** (`gh secret set NAME --env release`), not as repository secrets. That
-includes `MACOS_SELF_SIGN_P12` and its password; move them from the repository secrets if they are
-still there (a job in the environment sees both, and the environment's copy wins). Only
+Store signing credentials as **environment secrets** of `release` under **Settings →
+Environments → release → Environment secrets** (`gh secret set NAME --env release`). Only
 `HOMEBREW_TAP_TOKEN` stays a repository secret. For tag releases, all production groups are
 required (for Windows, Azure or SignPath).
 
@@ -234,13 +232,6 @@ A restricted entitlement without its profile makes macOS kill the app at launch,
 (`tools/test-mac-sign.sh` covers both). After renewing the profile, update the secret before it
 expires: a release signed with an expired profile is refused.
 
-Used only under the `mac` [override](#releasing-without-production-signing), when there is no
-Developer ID Application certificate:
-
-| Secret | What |
-|---|---|
-| `MACOS_SELF_SIGN_P12`, `MACOS_SELF_SIGN_P12_PASSWORD` | the project's self-signed "Glide Release Signing" certificate. It gives every release the same designated requirement, so macOS keeps the privacy grants across updates, but Gatekeeper still blocks the first launch and MDMs can't target it reliably. Superseded by the Developer ID; keep it only until that is in place |
-
 Production tag releases require both Developer ID identities and notarization. Dry runs are unsigned.
 
 ## Releasing without production signing
@@ -254,9 +245,9 @@ set the appropriate repository variable under **Settings → Secrets and variabl
   commit. Both signing jobs reject a mismatched tag or commit. The old blanket `windows` value
   of `GLIDE_ALLOW_UNSIGNED` is rejected. A missing MSI configuration on an existing SignPath
   project must be fixed before signing.
-- **Mac** requires `GLIDE_ALLOW_UNSIGNED=mac`. If Developer ID is missing, the build needs
-  `MACOS_SELF_SIGN_P12` and its password to avoid losing existing privacy grants.
-  An unsigned Windows exception has no effect on Mac signing or notarization.
+- **Mac** always requires Developer ID signing and Apple notarization. Remove any legacy
+  `GLIDE_ALLOW_UNSIGNED` variable before tagging. The draft job also checks the signing
+  and notarization results before it downloads any artifacts.
 
 Configured signers take precedence. An override never excuses failed signing or mixed signatures.
 When an exception applies, both jobs print an `UNSIGNED RELEASE` warning and record the mode
@@ -264,17 +255,9 @@ in the run summary. The release notes warn about unsigned files. Build provenanc
 and `SHA256SUMS` remain mandatory. Remove the temporary variable after both preflights pass.
 The verification job reads the signing job's recorded mode, so it needs no live override.
 
-Risks, which is why it is opt-in per platform rather than a silent fallback:
-
-- Users get Gatekeeper's "cannot be opened" (Mac) and SmartScreen's "unknown publisher" (Windows)
-  warnings, and learn to click through them, which is the habit an impostor build relies on.
-- Nothing ties the binaries to the project except the attestation and checksums, and few users
-  check them. A leaked self-signed key lets anyone sign builds macOS treats as the same app (it
-  keeps the privacy grants); rotate it if it leaks.
-- MDM: PPPC profiles can't name a team ID, and `spctl` rejects the pkgs, so organizations can't
-  deploy the release as documented in [DEPLOYMENT.md](DEPLOYMENT.md).
-- A forgotten Mac exception could affect a later release. A stale Windows approval blocks
-  a different tag or commit.
+Windows can display **Unknown publisher** or block unsigned programs. An administrator
+approving setup needs to verify the download against the attestation and checksums first.
+A stale Windows approval blocks a different tag or commit.
 
 ### Windows: Azure Artifact Signing
 
@@ -574,7 +557,7 @@ place:
 | (none) | `MACOS_INSTALLER_P12`, `MACOS_INSTALLER_PASSWORD`: new, for the pkgs |
 | (none) | `AZURE_*`: new, Windows signing |
 
-`MACOS_SELF_SIGN_P12` and `MACOS_SELF_SIGN_P12_PASSWORD` keep their names and meaning.
+Release builds no longer read the old `MACOS_SELF_SIGN_P12` or `MACOS_SELF_SIGN_P12_PASSWORD` secrets.
 
 ```sh
 gh secret set MACOS_CERT_P12 --env release < <(base64 -i DeveloperIDApplication.p12)

@@ -72,7 +72,11 @@ mod tests {
                 } else {
                     vec![]
                 };
-                let uses: Vec<_> = t.lines().filter(|l| l.contains("secure-screens")).map(str::trim).collect();
+                // A release note can link to the guide. Count feature names in build arguments,
+                // including comma-separated Cargo features, without counting URL fragments.
+                let uses: Vec<_> = t.lines().map(str::trim).filter(|line| {
+                    line.split([' ', '\t', ',', '=', '\'', '"', '/']).any(|arg| arg == "secure-screens")
+                }).collect();
                 assert_eq!(uses, allowed, "{f} must isolate secure-screens to the MSI build");
             }
         }

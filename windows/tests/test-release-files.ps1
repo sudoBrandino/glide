@@ -93,6 +93,7 @@ function Get-AuthenticodeSignature($LiteralPath) {
     }
 }
 $ref = $env:GITHUB_REF
+$event = $env:GITHUB_EVENT_NAME
 $mode = $env:WINDOWS_SIGNING_MODE
 try {
     $env:WINDOWS_SIGNING_MODE = $null
@@ -101,6 +102,10 @@ try {
     Expect-Rejection 'Inconsistent release signatures' { Assert-ReleaseSignatures 'publisher', 'other' }
     Expect-Rejection 'Invalid release signature' { Assert-ReleaseSignatures 'HashMismatch' }
     $env:GITHUB_REF = 'refs/tags/v1.1.1'
+    $env:GITHUB_EVENT_NAME = 'workflow_dispatch'
+    $env:WINDOWS_SIGNING_MODE = 'dry-run'
+    Assert-ReleaseSignatures 'NotSigned'
+    $env:GITHUB_EVENT_NAME = 'push'
     Expect-Rejection 'Invalid release signature' { Assert-ReleaseSignatures 'NotSigned' }
     $env:WINDOWS_SIGNING_MODE = 'production'
     Expect-Rejection 'Invalid release signature' { Assert-ReleaseSignatures 'NotSigned' }
@@ -109,6 +114,7 @@ try {
     Expect-Rejection 'Inconsistent release signatures' { Assert-ReleaseSignatures 'publisher', 'NotSigned' }
 } finally {
     $env:WINDOWS_SIGNING_MODE = $mode
+    $env:GITHUB_EVENT_NAME = $event
     $env:GITHUB_REF = $ref
 }
 'Invalid release inputs rejected'

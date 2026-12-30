@@ -29,7 +29,7 @@ enum SecureStore {
 
     /// Whether *Forget* has something to do for this PC. `pcKey`: nil if it isn't paired any more.
     static func isSetUp(pcKey: Data?, address: String) -> Bool {
-        SecureScreensRelease.offered && (try? load())?.broker(pcKey: pcKey ?? Data(), address: address) != nil
+        (try? load())?.broker(pcKey: pcKey ?? Data(), address: address) != nil
     }
 
     /// Returns what went wrong.

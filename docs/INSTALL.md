@@ -598,7 +598,11 @@ If setup reports that settings changed during installation, it kept the newer se
    permissions. If capture or input stops working, remove *Glide* from **Screen
    Recording** and **Accessibility** (macOS 27: [another name](#23-grant-screen-recording-and-accessibility)) in System Settings (the **−** button), then repeat
    [2.3](#23-grant-screen-recording-and-accessibility).
-3. PC: quit Glide (tray → **Quit Glide**) and replace `Glide.exe` (and the two forwarders) at
+3. **Windows all-users MSI.** Run the complete newer MSI over the existing install.
+   Keep the original installation in place so the upgrade can preserve Secure Screens access.
+   The Secure Screens installer does not support repair. Uninstalling removes grants.
+   Replacing the application with the ZIP edition breaks access to protected screens.
+4. **Windows portable ZIP.** Quit Glide (tray → **Quit Glide**) and replace `Glide.exe` (and the two forwarders) at
    the same path, so firewall rules and the sign-in entry keep applying. Coming from 0.7, see
    *Updating from 0.7* in [section 3](#3-install-glide-on-the-pc).
 

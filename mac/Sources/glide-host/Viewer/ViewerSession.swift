@@ -1743,9 +1743,9 @@ final class ViewerSession: NSObject, KeySink {
         // ClientHello has no bitrate. Ask for a non-default target after each ServerHello.
         sentBitrate = .automatic
         secure = nil
-        // Also enforce an existing broker pin over Away. Without an offer the normal session
-        // stays blocked until the user explicitly chooses to continue without protection.
-        if SecureScreensRelease.offered && cloud == nil {
+        // Even on Away or in a build without the offer, honor an existing broker pin.
+        // The user must explicitly choose to continue without protection in this session.
+        if cloud == nil {
             do {
                 let s = try SecureSession(identity: identity, name: Host.current().localizedName ?? "Mac", pcKey: hostKey, address: target.pinKey, owner: self)
                 microphone?.setBlocked(!s.isNormalOpen)

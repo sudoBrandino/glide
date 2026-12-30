@@ -184,17 +184,33 @@ for migrated in ("false", "true"):
 
 # The old repository-wide opt-out must not apply to a privileged MSI.
 sha = "a" * 40
+approved = dict(PATH=os.environ["PATH"], GITHUB_EVENT_NAME="push", GITHUB_REF="refs/tags/v1.1.1",
+                GITHUB_SHA=sha, GLIDE_UNSIGNED_WINDOWS_FOR="v1.1.1@" + sha,
+                HAS_DEVELOPER_ID="true", HAS_INSTALLER_ID="true", HAS_NOTARY_KEY="true")
 for override, legacy, allowed in [("", "", False), ("", "windows", False),
                                   ("v1.1.0@" + sha, "", False), ("v1.1.1@" + "b" * 40, "", False),
                                   ("v1.1.1@" + sha, "", True)]:
-    env = dict(PATH=os.environ["PATH"], GITHUB_EVENT_NAME="push", GITHUB_REF="refs/tags/v1.1.1",
-               GITHUB_SHA=sha, GLIDE_UNSIGNED_WINDOWS_FOR=override, GLIDE_ALLOW_UNSIGNED=legacy,
-               HAS_DEVELOPER_ID="true", HAS_INSTALLER_ID="true", HAS_NOTARY_KEY="true")
+    env = dict(approved, GLIDE_UNSIGNED_WINDOWS_FOR=override, GLIDE_ALLOW_UNSIGNED=legacy)
     result = subprocess.run(["tools/signing-preflight.sh"], env=env, capture_output=True, text=True)
     assert (result.returncode == 0) == allowed, result.stdout
     if allowed:
         assert "mac=production" in result.stdout and "windows=override" in result.stdout
         assert "UNSIGNED RELEASE" in result.stdout
+
+
+# Even a valid Windows exception cannot authorize an incomplete Mac release.
+for missing in ("HAS_DEVELOPER_ID", "HAS_INSTALLER_ID", "HAS_NOTARY_KEY", "GLIDE_ALLOW_UNSIGNED"):
+    flags = dict(approved, HAS_SELF_SIGN="true")
+    flags[missing] = "mac" if missing == "GLIDE_ALLOW_UNSIGNED" else "false"
+    assert subprocess.run(["tools/signing-preflight.sh"], env=flags, capture_output=True).returncode != 0
+mac_guard = step(release["publish"], "Require production Mac signing and notarization")
+signed_mac = dict(GLIDE_MAC_SIGNATURE="developer-id", GLIDE_MAC_NOTARIZED="1", GLIDE_MAC_PKGS_NOTARIZED="1")
+for missing in (None, *signed_mac):
+    evidence = signed_mac.copy()
+    if missing:
+        del evidence[missing]
+    result = subprocess.run(["bash", "-ec", mac_guard], env=evidence, capture_output=True)
+    assert (result.returncode == 0) == (missing is None)
 
 
 def downloads(job):

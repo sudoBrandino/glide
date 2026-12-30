@@ -537,8 +537,8 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
     function Show-MsiInstall([string]$MsiDir) {
         Info "Glide is installed for all users in $MsiDir (the Glide MSI, usually deployed by your"
         Info 'organization). This script leaves that installation alone and does not add a second copy.'
-        Info 'Repair it with the original MSI or update it with a newer MSI. Remove it in'
-        Info 'Settings -> Apps -> Glide, or ask your IT department.'
+        Info 'Update it with the complete newer MSI. Replacing individual files can break Secure Screens.'
+        Info 'Uninstalling removes Secure Screens access. Ask your IT department if you need help.'
     }
 
     # Where an existing per-user Glide lives: a running one, a firewall rule, a shortcut, a

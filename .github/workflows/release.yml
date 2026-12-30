@@ -11,18 +11,15 @@ name: Release
 # Tag runs sign inside the protected `release` environment, which holds the signing secrets and
 # waits for the maintainer's approval (v* tags only). Tag releases require all production signing
 # and notarization credentials: tools/signing-preflight.sh, the first step of both signing jobs,
-# fails before anything is built or signed if a group is missing. Explicit exceptions use
-# GLIDE_ALLOW_UNSIGNED=mac or GLIDE_UNSIGNED_WINDOWS_FOR=vX.Y.Z@<full commit>.
-# The affected platform ships self-signed (Mac) or unsigned (Windows) and the
-# release notes say so. Dry runs use no environment, warn and build unsigned.
+# fails before anything is built or signed if a group is missing. Only Windows can use a scoped
+# GLIDE_UNSIGNED_WINDOWS_FOR=vX.Y.Z@<full commit> exception. The release notes warn
+# when Windows files are unsigned. Dry runs use no environment, warn and build unsigned.
 # docs/RELEASING.md lists every secret, how to obtain it, the environment and tag ruleset, the
 # override and its risks, and the migration from the old MACOS_SIGN_* / MACOS_NOTARY_* names.
 #
 #   macOS   MACOS_CERT_P12, MACOS_CERT_PASSWORD            Developer ID Application (.p12, base64)
 #           MACOS_INSTALLER_P12, MACOS_INSTALLER_PASSWORD  Developer ID Installer (.p12, base64)
 #           APPLE_API_KEY_P8, APPLE_API_KEY_ID, APPLE_API_ISSUER   App Store Connect API key (notary)
-#           MACOS_SELF_SIGN_P12, MACOS_SELF_SIGN_P12_PASSWORD      self-signed certificate, used only
-#                                                     without a Developer ID under the mac override
 #           MACOS_PROVISIONING_PROFILE (optional)        Developer ID provisioning profile (base64)
 #                                                     granting the USB host-controller entitlement;
 #                                                     used only with a Developer ID (tools/mac-sign.sh)
@@ -209,7 +206,6 @@ jobs:
       HAS_DEVELOPER_ID: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_CERT_P12 != '' && secrets.MACOS_CERT_PASSWORD != '' }}
       HAS_INSTALLER_ID: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_INSTALLER_P12 != '' && secrets.MACOS_INSTALLER_PASSWORD != '' }}
       HAS_NOTARY_KEY: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.APPLE_API_KEY_P8 != '' && secrets.APPLE_API_KEY_ID != '' && secrets.APPLE_API_ISSUER != '' }}
-      HAS_SELF_SIGN: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_SELF_SIGN_P12 != '' }}
       HAS_AZURE_SIGNING: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_SIGNING_ENDPOINT != '' && secrets.AZURE_TENANT_ID != '' && secrets.AZURE_CLIENT_SECRET != '' && secrets.AZURE_SIGNING_ACCOUNT != '' && secrets.AZURE_CERT_PROFILE != '' }}
       # Final X.Y.Z tags only: a prerelease's exes say X.Y.Z-pre but its MSI can only say X.Y.Z, and
       # SignPath Foundation requires one product version across a release (docs/RELEASING.md).
@@ -238,7 +234,7 @@ jobs:
       # A temporary keychain for whatever certificates there are. tools/mac-sign.sh and
       # tools/release.sh read GLIDE_SIGN_KEYCHAIN and unlock it with the password file.
       - name: Create the signing keychain
-        if: env.HAS_DEVELOPER_ID == 'true' || env.HAS_INSTALLER_ID == 'true' || env.HAS_SELF_SIGN == 'true'
+        if: env.HAS_DEVELOPER_ID == 'true' || env.HAS_INSTALLER_ID == 'true'
         run: |
           KC="$RUNNER_TEMP/glide-sign.keychain-db"
           PW="$RUNNER_TEMP/glide-sign.pw"
@@ -317,27 +313,6 @@ jobs:
           fi
           echo "Signing pkgs as: $ID"
           echo "GLIDE_INSTALLER_SIGN_ID=$ID" >> "$GITHUB_ENV"
-      # Reached only under the GLIDE_ALLOW_UNSIGNED=mac override: production tag releases have a
-      # Developer ID, and dry runs have no secrets.
-      - name: Import the self-signed release certificate (override only, without a Developer ID)
-        if: steps.preflight.outputs.mac == 'override' && env.HAS_DEVELOPER_ID != 'true' && env.HAS_SELF_SIGN == 'true'
-        env:
-          MACOS_SELF_SIGN_P12: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_SELF_SIGN_P12 || '' }}
-          MACOS_SELF_SIGN_P12_PASSWORD: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && secrets.MACOS_SELF_SIGN_P12_PASSWORD || '' }}
-        run: |
-          # "Glide Release Signing" gives every release the same designated requirement, so macOS
-          # keeps Screen Recording and Accessibility across updates (ad hoc changes every build).
-          # Gatekeeper still asks on first launch: only a notarized Developer ID avoids that.
-          umask 077
-          printf '%s' "$MACOS_SELF_SIGN_P12" | base64 --decode > "$RUNNER_TEMP/self-sign.p12"
-          security import "$RUNNER_TEMP/self-sign.p12" -k "$GLIDE_SIGN_KEYCHAIN" \
-            -P "$MACOS_SELF_SIGN_P12_PASSWORD" -T /usr/bin/codesign
-          rm -f "$RUNNER_TEMP/self-sign.p12"
-          security set-key-partition-list -S apple-tool:,apple: -s \
-            -k "$(cat "$GLIDE_SIGN_KEYCHAIN_PASSWORD_FILE")" "$GLIDE_SIGN_KEYCHAIN" >/dev/null
-          security find-identity -p codesigning "$GLIDE_SIGN_KEYCHAIN"
-          echo "GLIDE_SIGN_ID=Glide Release Signing" >> "$GITHUB_ENV"
-
       - name: Build, test and zip Glide.app
         run: |
           export GLIDE_FUZZ_SEED="${GLIDE_FUZZ_SEED:-$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')}"
@@ -378,10 +353,6 @@ jobs:
         if: steps.notarize.outputs.notarized == '1'
         env: *notary-env
         run: |
-          # Under the Mac override the DMG can be signed even when the installer isn't.
-          if [[ -z "${GLIDE_INSTALLER_SIGN_ID:-}" ]]; then
-            exec tools/notarize.sh "$GLIDE_RELEASE_OUT"/Glide-*-macos-*.dmg
-          fi
           tools/notarize.sh "$GLIDE_RELEASE_OUT"/Glide-*-macos-*.dmg &
           dmg_pid=$!
           status=0
@@ -945,6 +916,12 @@ jobs:
       GLIDE_MAC_SIGNATURE: ${{ needs.mac.outputs.signature || 'ad-hoc' }}
       GLIDE_WINDOWS_SIGNED: ${{ needs.windows.outputs.signed || '0' }}
     steps:
+      - name: Require production Mac signing and notarization
+        run: |
+          if [[ "$GLIDE_MAC_SIGNATURE" != developer-id || "$GLIDE_MAC_NOTARIZED" != 1 || "$GLIDE_MAC_PKGS_NOTARIZED" != 1 ]]; then
+            echo "::error::Release requires a Developer ID app and notarized app, DMG and installer"
+            exit 1
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
