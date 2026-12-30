@@ -182,7 +182,7 @@ def keys(folder):
     user.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     window = Program("window in front", [sys.executable, "-u", os.path.abspath(__file__), "front"])
     dump = os.path.join(folder, "picture.bmp")
-    v = glide("viewer, its window", folder, "--viewer", "--no-clipboard", "127.0.0.1", GLIDE_OFFSCREEN="1", GLIDE_DUMP_FRAME=dump)
+    v = None
 
     def press(*keys):
         """As messages to the viewer's window, which needn't be in front for them."""
@@ -203,20 +203,21 @@ def keys(folder):
         return any(l.startswith(f"now {SAMPLE!r}") for l in window.lines)
 
     try:
+        # Cold Tk startup took 24 s on a hosted runner. Finish setting up the
+        # keyboard target before starting the viewer or timing its connection.
+        began = time.monotonic()
+        ready = window.wait_for(r"^now ", seconds=45)
+        ours = until(lambda: user.FindWindowW(None, TITLE)) if ready else None
+        if not check(ours, "the window that takes the keys is there"):
+            say_windows(user)
+            return
+        print(f"key window ready after {time.monotonic() - began:.1f} s", flush=True)
+        v = glide("viewer, its window", folder, "--viewer", "--no-clipboard", "127.0.0.1", GLIDE_OFFSCREEN="1", GLIDE_DUMP_FRAME=dump)
         if not check(v.wait_for(r"\bconnected via TCP \([1-9]\d*x[1-9]\d* "), "the viewer's window connects without pairing again"):
             return
-        viewer, began = until(lambda: user.FindWindowW("GlideViewer", None)), time.monotonic()
-        # It says its first line once it is there. The first start on a new machine takes 1 to 2 s.
-        ready = until(lambda: any(l.startswith("now ") for l in window.lines))
-        print(f"the window that takes the keys was there after {time.monotonic() - began:.1f} s more")
-        # Its first line comes just before the window itself.
-        ours = until(lambda: user.FindWindowW(None, TITLE))
-        if not all([check(viewer, "the viewer has a window"), check(ours and ready, "the window that takes the keys is there"),
-                    check(ours and until(in_front), "it is in front")]):
+        viewer = until(lambda: user.FindWindowW("GlideViewer", None))
+        if not check(viewer, "the viewer has a window") or not check(until(in_front), "it is in front"):
             say_windows(user)
-            if not ready:
-                v.p.kill()
-                print("  the viewer is ended. Does the other window come now?", bool(until(lambda: any(l.startswith("now ") for l in window.lines), 5)))
             return
         check(until(copied), "Ctrl+C on the viewer's side copies on the host's side")
         press(KEYS["END"])
@@ -233,7 +234,8 @@ def keys(folder):
                 share = share_of(f.read(), COLOR)
             check(share > 0.05, f"it shows this desktop: {share:.0%} of it has the color of the window in front")
     finally:
-        v.end()
+        if v is not None:
+            v.end()
         window.end()
     check(pin(folder).get("system") == "windows", f"the system is saved for the list of computers: {pin(folder).get('system')}")
 
