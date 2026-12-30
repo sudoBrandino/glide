@@ -19,7 +19,7 @@ const BINS: [(&str, &str); 3] = [
     ("glide-host", "Glide remote desktop host"),
 ];
 
-/// Not in releases yet (`secure-screens`).
+/// Only the all-users MSI includes this program (`secure-screens`).
 const SECURE: (&str, &str) = ("glide-secure", "Glide service for the lock screen and administrator prompts");
 
 fn main() {

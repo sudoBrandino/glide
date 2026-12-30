@@ -167,6 +167,21 @@ done
     assert subprocess.run(["bash", "-e", "-c", cross["run"]], cwd=root, env=env, capture_output=True).returncode
 
 
+# A partial SignPath migration must stop both signers before the Mac can notarize.
+for job in (release["mac"], pack):
+    assert step(job, "Signing preflight") == "tools/signing-preflight.sh"
+    assert "SIGNPATH_MSI_EXES_ARTIFACT_CONFIGURATION_SLUG" in job["env"]["HAS_SIGNPATH_MSI_EXES"]
+for migrated in ("false", "true"):
+    env = dict(PATH=os.environ["PATH"], GITHUB_EVENT_NAME="push", GITHUB_REF="refs/tags/v1.1.1",
+               HAS_DEVELOPER_ID="true", HAS_INSTALLER_ID="true", HAS_NOTARY_KEY="true",
+               HAS_SIGNPATH_SIGNING="true", HAS_SIGNPATH_MSI_EXES=migrated, HAS_AZURE_SIGNING="true")
+    result = subprocess.run(["tools/signing-preflight.sh"], env=env, capture_output=True, text=True)
+    if migrated == "true":
+        assert result.returncode == 0 and "windows=production" in result.stdout
+    else:
+        assert result.returncode != 0 and "SIGNPATH_MSI_EXES_ARTIFACT_CONFIGURATION_SLUG" in result.stdout
+
+
 def downloads(job):
     return {s["with"]["name"]: s["with"]["path"] for s in job["steps"]
             if s.get("uses", "").startswith("actions/download-artifact@")}

@@ -38,7 +38,7 @@ Pushing a tag `vX.Y.Z` runs [`.github/workflows/release.yml`](../.github/workflo
 |---|---|---|
 | `check` | Ubuntu | tag = `VERSION`, tag on `main`, changelog entry, test vectors |
 | `rust-test` | Ubuntu | Runs `cargo test --locked` in parallel with `windows-build` |
-| `windows-build` | Ubuntu | `Glide.exe`, `glide-client.exe`, `glide-host.exe` (MinGW cross-build) |
+| `windows-build` | Ubuntu | MinGW builds the portable programs and a separate set for the MSI, including `glide-secure.exe` |
 | `mac` | macOS, `release` environment | `Glide-X.Y.Z-macos-universal.{zip,dmg,pkg}` (one app, `Glide.app`, for Apple silicon and Intel; up to 0.7 these were `Glide-Host-*` and `Glide-Viewer-*`): the app signed with the Developer ID Application certificate (hardened runtime, secure timestamp), the pkg signed with the Developer ID Installer certificate, app, DMG and pkg notarized and stapled |
 | `windows` | Windows, `release` environment | `Glide-X.Y.Z-windows-x64.zip` with the three exes and `Glide-X.Y.Z-windows-x64.msi` (strict ICE validation before signing the MSI) |
 | `windows-files` | Windows | unpacks the finished zip and MSI and checks that nothing unreleased is in them and no program was built for tests (`windows/tests/release-files.ps1`; `windows-msix` does the same for its package). `publish` waits for it |
@@ -108,8 +108,19 @@ from that local folder only, and loads the extension DLL from its verified packa
 change the version in the script and record the new hashes after checking them against the
 catalog (`packageHash`, base64 SHA-512). It needs Windows and the .NET SDK, so the release
 workflow runs it in the `windows` job, after the exes are signed (the MSI embeds them) and before
-the MSI itself is signed. Locally, on a Windows PC: `tools/release.sh viewer-build` in Git Bash or
-WSL, then `pwsh packaging/windows/build-msi.ps1`.
+the MSI itself is signed. For a local rehearsal, run these commands from the repository root
+in Git Bash on a Windows build machine with the MinGW toolchain.
+
+```sh
+export GLIDE_RELEASE_OUT="$PWD/out"
+tools/release.sh msi-build
+pwsh packaging/windows/build-msi.ps1 -SecureScreens -StrictIce -ExeDir out/windows-msi
+```
+
+Use a clean output folder. The all-users MSI includes four programs built with Secure Screens.
+The services start disabled on a new installation. An upgrade retains prior setup.
+Keep the three programs from `viewer-build` separate for the portable ZIP and Store inputs.
+The workflow compares the hash of every packaged executable with its own build after signing.
 
 The `UpgradeCode` in `Glide.wxs` must never change: it is how every Glide MSI finds and replaces
 an earlier one (`MajorUpgrade`), and how admins' detection rules recognize it. MSI versions are
@@ -285,8 +296,8 @@ gh variable delete GLIDE_ALLOW_UNSIGNED                   # after the draft rele
 | `AZURE_SIGNING_ACCOUNT` | the Artifact Signing account name | `signing-account-name` |
 | `AZURE_CERT_PROFILE` | the certificate profile name | `certificate-profile-name` |
 
-The action (pinned to v2.0.0, commit `c7ab2a8`) signs `Glide.exe`, `glide-client.exe` and
-`glide-host.exe` before they are zipped and packed into the MSI, then the MSI itself; SHA-256 file digest, RFC 3161
+The action (pinned to v2.0.0, commit `c7ab2a8`) signs the three ZIP programs and the four MSI
+programs separately, then signs the MSI itself. It uses a SHA-256 file digest and an RFC 3161
 timestamp from `http://timestamp.acs.microsoft.com`. Its dependency cache is turned off, like
 every cache in the release workflow.
 
@@ -294,8 +305,8 @@ every cache in the release workflow.
 
 The release workflow can also sign through [SignPath](https://about.signpath.io). Glide has no SignPath
 project, so these steps are skipped. They are described here because the workflow still contains
-them. The workflow would use it instead of Azure when both are set, and does nothing with it until all six values below
-exist. It signs final `vX.Y.Z` tags only: a prerelease's exes carry `X.Y.Z-pre` but its MSI can
+them. SignPath takes precedence over Azure when both are configured. Existing six-value
+setups must add the separate MSI programs configuration before either platform can sign. It signs final `vX.Y.Z` tags only: a prerelease's exes carry `X.Y.Z-pre` but its MSI can
 only carry `X.Y.Z`, so it can't meet the one-product-version rule. Release a prerelease with Azure
 or under the `windows` override.
 
@@ -307,28 +318,17 @@ or under the `windows` override.
 | `SIGNPATH_SIGNING_POLICY_SLUG` | repository variable | the signing policy, e.g. `release-signing` |
 | `SIGNPATH_EXES_ARTIFACT_CONFIGURATION_SLUG` | repository variable | artifact configuration for the exes, e.g. `exes` |
 | `SIGNPATH_MSI_ARTIFACT_CONFIGURATION_SLUG` | repository variable | artifact configuration for the MSI, e.g. `msi` |
+| `SIGNPATH_MSI_EXES_ARTIFACT_CONFIGURATION_SLUG` | repository variable | artifact configuration for the four MSI programs, e.g. `msi-exes` |
 
-Set both configuration slugs: without them both requests go to the project's default
-configuration, which can't fit both artifacts.
+The `windows` job submits three signing requests in order. Each waits up to an hour
+for approval. SignPath uses `actions: read` to verify the source workflow.
 
-The `windows` job submits two signing requests with `SignPath/github-action-submit-signing-request`
-(pinned in the workflow): first the `windows-exes` artifact exactly as `windows-build`
-uploaded it (a zip with `Glide.exe`, `glide-client.exe` and `glide-host.exe`), then the MSI
-built from the signed exes (also a zip, holding `Glide-X.Y.Z-windows-x64.msi`: GitHub artifacts
-are always zipped). Each waits up to an hour for an Approver to approve it in SignPath, then replaces the
-unsigned files. The job also gets `actions: read`, which SignPath needs to fetch the artifacts and
-check that they came from this repository's workflow.
-
-With a SignPath project, you would set up:
-
-1. A GitHub **trusted build system** for `sudoBrandino/glide`, linked to the project.
-2. **Artifact configurations** for the two requests, both with a zip at the root: `exes`, a zip
-   holding `Glide.exe`, `glide-client.exe` and `glide-host.exe`, each Authenticode-signed (from
-   0.8; 0.7's zip had only the last two); and `msi`, a zip holding one
-   `Glide-*-windows-x64.msi`, Authenticode-signed. Restrict their
-   metadata: product name `Glide` and product version equal
-   to the release's version. All three exes carry these (`windows/build.rs` sets them from the crate
-   version, which tests keep equal to `VERSION`), and the MSI's product name is `Glide`.
+1. Link `sudoBrandino/glide` to the project as a GitHub **trusted build system**.
+2. Set up three **artifact configurations** with a ZIP at the root. Restrict each to
+   the product name `Glide` and the release version. Require Authenticode signing of every file.
+   - `exes` accepts the `windows-exes` artifact containing `Glide.exe`, `glide-client.exe` and `glide-host.exe`.
+   - `msi-exes` accepts `windows-msi-exes` with separate builds of those three files plus `glide-secure.exe`.
+   - `msi` accepts the single `Glide-*-windows-x64.msi` built from the signed `msi-exes` payload.
 3. A **signing policy** (`release-signing`) with manual approval by the Approvers in
    [CODE_SIGNING.md](CODE_SIGNING.md), restricted to the trusted build system and to `v*` tags
    on `main`.
@@ -341,6 +341,7 @@ gh variable set SIGNPATH_ORGANIZATION_ID --body <organization-id>
 gh variable set SIGNPATH_PROJECT_SLUG --body glide
 gh variable set SIGNPATH_SIGNING_POLICY_SLUG --body release-signing
 gh variable set SIGNPATH_EXES_ARTIFACT_CONFIGURATION_SLUG --body exes
+gh variable set SIGNPATH_MSI_EXES_ARTIFACT_CONFIGURATION_SLUG --body msi-exes
 gh variable set SIGNPATH_MSI_ARTIFACT_CONFIGURATION_SLUG --body msi
 gh secret set SIGNPATH_API_TOKEN --env release      # paste the token
 ```

@@ -26,7 +26,7 @@ path = "src/bin/glide-client.rs"
 name = "glide-host"
 path = "src/bin/glide-host.rs"
 
-# The services for administrator prompts and the lock screen. Not in releases yet.
+# The services for administrator prompts and the lock screen. Only in the all-users MSI.
 [[bin]]
 name = "glide-secure"
 path = "src/bin/glide-secure.rs"

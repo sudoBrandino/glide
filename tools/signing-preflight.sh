@@ -7,6 +7,7 @@
 # Input (environment), set by the workflow from `secrets.*` presence (never the values):
 #   HAS_DEVELOPER_ID, HAS_INSTALLER_ID, HAS_NOTARY_KEY, HAS_SELF_SIGN, HAS_AZURE_SIGNING,
 #   HAS_SIGNPATH_SIGNING  true|false (Windows needs Azure or SignPath; SignPath wins if both)
+#   HAS_SIGNPATH_MSI_EXES  separate four-program signing configuration for the Windows MSI
 #   GLIDE_ALLOW_UNSIGNED   repository variable: "", mac, windows or mac,windows (docs/RELEASING.md)
 #   GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_OUTPUT, GITHUB_STEP_SUMMARY   from Actions
 # Output: mac=… and windows=… in $GITHUB_OUTPUT: production, override or dry-run.
@@ -31,7 +32,7 @@ done
 
 docs="see docs/RELEASING.md#secrets (secrets belong in the 'release' environment)"
 azure="AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET, AZURE_SIGNING_ENDPOINT, AZURE_SIGNING_ACCOUNT, AZURE_CERT_PROFILE"
-signpath="SIGNPATH_API_TOKEN, and the variables SIGNPATH_ORGANIZATION_ID, SIGNPATH_PROJECT_SLUG, SIGNPATH_SIGNING_POLICY_SLUG, SIGNPATH_EXES_ARTIFACT_CONFIGURATION_SLUG, SIGNPATH_MSI_ARTIFACT_CONFIGURATION_SLUG; final X.Y.Z tags only"
+signpath="SIGNPATH_API_TOKEN, and the variables SIGNPATH_ORGANIZATION_ID, SIGNPATH_PROJECT_SLUG, SIGNPATH_SIGNING_POLICY_SLUG, SIGNPATH_EXES_ARTIFACT_CONFIGURATION_SLUG, SIGNPATH_MSI_ARTIFACT_CONFIGURATION_SLUG, SIGNPATH_MSI_EXES_ARTIFACT_CONFIGURATION_SLUG; final X.Y.Z tags only"
 fail=0
 missing=()
 [[ "${HAS_DEVELOPER_ID:-}" == true ]] || missing+=("Developer ID Application (MACOS_CERT_P12, MACOS_CERT_PASSWORD)")
@@ -55,6 +56,11 @@ else
   fail=1
 fi
 
+# An existing SignPath project must add the MSI programs before either platform signs.
+if [[ "${HAS_SIGNPATH_SIGNING:-}" == true && "${HAS_SIGNPATH_MSI_EXES:-}" != true ]]; then
+  echo "::error::SignPath needs SIGNPATH_MSI_EXES_ARTIFACT_CONFIGURATION_SLUG for the four MSI programs"
+  exit 1
+fi
 if [[ "${HAS_SIGNPATH_SIGNING:-}" == true || "${HAS_AZURE_SIGNING:-}" == true ]]; then
   windows=production
   [[ "${HAS_SIGNPATH_SIGNING:-}" == true ]] && echo "Windows: signing with SignPath." || echo "Windows: signing with Azure Artifact Signing."

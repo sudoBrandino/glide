@@ -212,6 +212,7 @@ jobs:
       # Final X.Y.Z tags only: a prerelease's exes say X.Y.Z-pre but its MSI can only say X.Y.Z, and
       # SignPath Foundation requires one product version across a release (docs/RELEASING.md).
       HAS_SIGNPATH_SIGNING: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') && secrets.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' && vars.SIGNPATH_PROJECT_SLUG != '' && vars.SIGNPATH_SIGNING_POLICY_SLUG != '' && vars.SIGNPATH_EXES_ARTIFACT_CONFIGURATION_SLUG != '' && vars.SIGNPATH_MSI_ARTIFACT_CONFIGURATION_SLUG != '' }}
+      HAS_SIGNPATH_MSI_EXES: ${{ vars.SIGNPATH_MSI_EXES_ARTIFACT_CONFIGURATION_SLUG != '' }}
       GLIDE_ALLOW_UNSIGNED: ${{ vars.GLIDE_ALLOW_UNSIGNED }}
       # For each submission (tools/notarize.sh). Apple's first answer for Glide took 24 minutes.
       GLIDE_NOTARY_TIMEOUT: 45m
@@ -531,14 +532,7 @@ jobs:
           persist-credentials: false
       # Both platforms' secrets, before anything is signed.
       - name: Signing preflight
-        env:
-          MSI_EXES_CONFIG: ${{ vars.SIGNPATH_MSI_EXES_ARTIFACT_CONFIGURATION_SLUG }}
-        run: |
-          tools/signing-preflight.sh
-          if [[ "$HAS_SIGNPATH_SIGNING" == true && -z "$MSI_EXES_CONFIG" ]]; then
-            echo "::error::SignPath needs SIGNPATH_MSI_EXES_ARTIFACT_CONFIGURATION_SLUG for the four MSI programs"
-            exit 1
-          fi
+        run: tools/signing-preflight.sh
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-exes
