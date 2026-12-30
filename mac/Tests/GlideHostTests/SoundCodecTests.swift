@@ -185,12 +185,75 @@ import Testing
         private(set) var sound: HostSound!
         init() { sound = HostSound(send: { [unowned self] in self.out.append($0) }) }
         /// 10 ms of the tone from `n` * 10 ms on.
-        func piece(_ n: Int, rate: UInt32 = 48_000, channels: UInt8 = 2) {
+        func piece(_ n: Int, rate: UInt32 = 48_000, channels: UInt8 = 2, canSend: Bool = true) {
             let s = channels == 2 ? SoundCodecTests.tone(n * 480, 480) : [Float](repeating: 0.1, count: 480 * Int(channels))
-            sound.piece(AudioPacket(captureUs: UInt64(n) * 10_000, pcm: PCM16.data(s[...]), frames: 480), rate: rate, channels: channels, now: UInt64(n) * 10_000)
+            sound.piece(AudioPacket(captureUs: UInt64(n) * 10_000, pcm: PCM16.data(s[...]), frames: 480), rate: rate, channels: channels, now: UInt64(n) * 10_000, canSend: canSend)
+        }
+        func silence(_ n: Int, canSend: Bool = true) {
+            let us = UInt64(n) * 10_000
+            sound.piece(AudioPacket(captureUs: us, pcm: Data(count: 1920), frames: 480), rate: 48_000, channels: 2, now: us, canSend: canSend)
         }
         var configs: [AudioConfig] { out.compactMap { if case let .audioConfig(c) = $0 { return c } else { return nil } } }
         var frames: [(seq: UInt32, us: UInt64, data: Data)] { out.compactMap { if case let .audioFrame(s, t, d) = $0 { return (s, t, d) } else { return nil } } }
+    }
+
+    @Test func quietCaptureKeepsTheFormatAndResumesWithoutLoss() {
+        let h = Host()
+        for i in 0..<500 { h.silence(i) }
+        #expect(h.configs == [ViewerSoundTests.stereo] && h.frames.isEmpty)
+        h.piece(500)
+        for i in 501...700 { h.silence(i, canSend: i < 650) }
+        #expect(h.frames.count == 101 && h.frames.last?.us == 6_000_000)
+        // A single step in just the right channel is sound.
+        var quiet = Data(count: 1920)
+        quiet[1918] = 1
+        h.sound.piece(AudioPacket(captureUs: 7_010_000, pcm: quiet, frames: 480), rate: 48_000, channels: 2, now: 7_010_000)
+        #expect(h.frames.last?.seq == 101 && h.frames.last?.us == 7_010_000 && h.frames.last?.data == quiet)
+        h.sound.restart()
+        h.silence(702)
+        #expect(h.configs.count == 2 && h.frames.count == 102)
+    }
+
+    @Test func suppressedSilenceAndDroppedSoundReachTheViewerDifferently() {
+        let h = Host(), v = ViewerSound(muted: false)
+        var out = [Float](repeating: 0, count: 960)
+        for i in 0...260 {
+            let now = UInt64(i + 1) * 10_000
+            if i == 0 || i >= 250 {
+                h.piece(i, canSend: i != 255)
+            } else {
+                h.silence(i, canSend: i < 150)
+            }
+            for message in h.out {
+                switch message {
+                case let .audioConfig(c): v.config(c, now: now)
+                case let .audioFrame(seq, us, data): v.frame(seq: seq, captureUs: us, data: data, now: now)
+                default: break
+                }
+            }
+            h.out.removeAll()
+            out.withUnsafeMutableBufferPointer { v.buffer.pull($0.baseAddress!, frames: 480, nowUs: now + 1000) }
+            if i == 250 {
+                #expect(v.buffer.stats.pauses == 1)
+                #expect(v.buffer.stats.lostPackets == 0)
+            }
+        }
+        #expect(v.buffer.stats.lostPackets == 1)
+        #expect(v.buffer.stats.pauses == 1)
+    }
+
+    @Test func quietCaptureDrainsOpusOnce() {
+        let h = Host()
+        h.sound.want(codec: AudioCodec.opus.rawValue)
+        h.piece(0)
+        for i in 1...100 { h.silence(i) }
+        let count = h.frames.count
+        #expect(h.configs == [Self.opus] && count > 0 && !h.sound.isWaiting)
+        for i in 101...500 { h.silence(i) }
+        #expect(h.frames.count == count)
+        h.piece(501)
+        h.sound.flush()
+        #expect(h.frames.count > count && h.frames[count].seq == UInt32(count) && (4_970_000...5_010_000).contains(h.frames[count].us))
     }
 
     /// PCM, Opus and PCM again: what the viewer puts together has no hole and no click.
@@ -244,7 +307,7 @@ import Testing
         var bits: [Int] = []
         // Ten seconds, and a moment after each minute without another drop.
         for i in Array(0..<1000) + Array(6990..<7010) + Array(12_990..<13_010) {
-            if i == 100 || i == 200 || i == 900 { h.sound.drop() } else { h.piece(i) }
+            h.piece(i, canSend: i != 100 && i != 200 && i != 900)
             if bits.last != h.sound.bitsPerSecond { bits.append(h.sound.bitsPerSecond) }
         }
         #expect(bits == [128_000, 64_000, 32_000, 64_000, 128_000], "drops a second apart count as one")

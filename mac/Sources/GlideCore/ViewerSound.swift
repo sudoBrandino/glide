@@ -41,16 +41,17 @@ public final class ViewerSound {
     public func config(_ said: AudioConfig, now: UInt64 = hostTimeMicros()) {
         // A host that changes it all the time isn't heard until it stops doing that.
         let c = changes.take(now) ? said : AudioConfig.off
-        let playing = decoder != nil
+        let sameFormat = decoder?.config.sampleRate == c.sampleRate && decoder?.config.channels == c.channels
         offered = c.isUsable
         decoder = muted ? nil : SoundDecoder(c)
         guard decoder != nil else {
             heardUs = nil
+            guarded { buffer.reset(rate: buffer.rate) }
             return
         }
-        // Another codec: what is here still plays.
-        guarded { if playing { buffer.newStream(rate: c.sampleRate) } else { buffer.reset(rate: c.sampleRate) } }
-        if !playing { heardUs = nil }
+        // Only a codec change can join what is already buffered (§3.2).
+        guarded { if sameFormat { buffer.newStream(rate: c.sampleRate) } else { buffer.reset(rate: c.sampleRate) } }
+        if !sameFormat { heardUs = nil }
     }
 
     public func setMuted(_ on: Bool) {

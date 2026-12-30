@@ -167,6 +167,21 @@ import Testing
         #expect(k.pulls().allSatisfy { $0 == 0 } && k.b.levelMs == 0)
     }
 
+    @Test func evenSoundsShorterThanTheCrossfadePlayToTheEnd() {
+        for n in [1, 96, 192, 240, 480] {
+            let b = JitterBuffer()
+            let samples = [Float](repeating: 0.5, count: n)
+            samples.withUnsafeBufferPointer { _ = b.push(seq: 0, captureUs: 0, samples: $0, channels: 1, nowUs: 10_000) }
+            var out = [Float](repeating: 9, count: 640 * 2)
+            out.withUnsafeMutableBufferPointer { p in
+                for i in 0..<10 { b.pull(p.baseAddress! + i * 128, frames: 64, nowUs: 70_000 + UInt64(i) * 1333) }
+            }
+            #expect(b.stats.framesOut == n && b.levelMs == 0)
+            #expect(out.prefix(n * 2).allSatisfy { $0 > 0 } && out.max() == 0.5)
+            #expect(out.dropFirst(n * 2).allSatisfy { $0 == 0 })
+        }
+    }
+
     @Test func aNewStreamInTheSameFormatGoesOn() {
         let r = Rig()
         r.runs(1000)
@@ -272,6 +287,20 @@ import Testing
         #expect(s.outputRate(now: 0) == 48_000)
         s.setMuted(true)
         #expect(s.outputRate(now: 0) == nil && s.buffer.levelMs == 0)
+    }
+
+    @Test func channelChangesAndOffDiscardOldSound() {
+        let s = ViewerSound(muted: false)
+        s.config(Self.stereo)
+        s.frame(seq: 0, captureUs: 0, data: Self.loud, now: 0)
+        s.config(Self.stereo)
+        #expect(s.buffer.levelMs == 10 && s.outputRate(now: 1) == 48_000)
+        s.config(AudioConfig(codec: .pcmS16, sampleRate: 48_000, channels: 1, frameSamples: 480))
+        #expect(s.buffer.levelMs == 0 && s.outputRate(now: 2) == nil)
+        s.frame(seq: 1, captureUs: 0, data: Self.loud, now: 3)
+        #expect(s.buffer.levelMs == 20 && s.outputRate(now: 3) == 48_000)
+        s.config(.off)
+        #expect(s.buffer.levelMs == 0 && s.outputRate(now: 4) == nil)
     }
 
     @Test func asksForOpusFarAway() {

@@ -56,7 +56,7 @@ final class SoundPlayer: @unchecked Sendable {
         locked {
             guard running != nil else { return nil }
             let s = sound.buffer.stats
-            return .playing(bufferMs: sound.buffer.levelMs, dropouts: s.underruns, silentMs: s.underrunMs, bridgedMs: s.bridgedMs)
+            return .playing(bufferMs: sound.buffer.levelMs, dropouts: sound.buffer.underruns, silentMs: s.underrunMs, bridgedMs: s.bridgedMs)
         }
     }
 
