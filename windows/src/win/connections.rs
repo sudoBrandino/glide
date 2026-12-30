@@ -664,7 +664,7 @@ impl Connections {
         std::thread::spawn(move || {
             let r = match crate::setup::test_reachable(&addr, Duration::from_secs(3)) {
                 Ok(sa) => Ok(format!("The computer answers on port {}.", sa.port())),
-                Err(e) => Err(format!("No answer from {addr} ({e}). It can still connect to this PC if you let it.")),
+                Err(e) => Err(format!("{e}. It can still connect to this PC if you let it.")),
             };
             super::uimsg::post(hh, WM_TESTED, (turn, r));
         });

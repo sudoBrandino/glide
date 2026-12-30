@@ -322,13 +322,17 @@ public struct ReconnectBackoff: Equatable {
 
 /// User-facing texts for handshake and auth outcomes (PROTOCOL.md §1.2, §2.2).
 public enum ViewerStatusText {
+    public static func secureConnectionFailed(host: String) -> String {
+        "Couldn't establish a secure connection to \(host). Verify the address and update Glide on both devices."
+    }
+
     public static func refused(status: UInt16, version: UInt16, host: String) -> String {
         switch status {
         case GlideHandshake.statusUnsupportedVersion:
             return "\(host) speaks Glide protocol v\(version); this viewer speaks v\(GlideHandshake.version). Update the older side."
-        case GlideHandshake.statusPaused: return "\(host) is paused (not accepting viewers)."
-        case GlideHandshake.statusRateLimited: return "\(host) is rate-limiting this Mac after failed attempts; retrying."
-        default: return "\(host) refused the connection (status \(status))."
+        case GlideHandshake.statusPaused: return "\(host) isn't accepting connections. Resume Glide there if paused, or ask its administrator about local access."
+        case GlideHandshake.statusRateLimited: return "\(host) blocked new attempts after too many failures. Wait a moment before trying again."
+        default: return "\(host) refused the connection (status \(status)). Check whether Glide allows connections there."
         }
     }
 
@@ -344,8 +348,8 @@ public enum ViewerStatusText {
         case .ok: return "Paired with \(host)."
         case .unknownViewer: return "\(host) doesn't recognize this Mac. \(startPairing(type)); a code will appear here."
         case .pairingClosed: return pairingClosed(host: host, type: type)
-        case .declined: return "Pairing was declined on \(type.theOther)."
-        case .timeout: return "Pairing timed out (nobody confirmed the code on \(type.theOther))."
+        case .declined: return "Pairing was declined on \(type.theOther). Check with the person there before trying again."
+        case .timeout: return "Pairing timed out. \(startPairing(type)), then confirm the new code on both devices."
         case .busy: return "\(host) is busy: another device asked to pair at the same time (so \(host) stopped pairing), or another session is running. If you were pairing, start it again. \(startPairing(type)). If that wasn't you, someone else may be trying to pair."
         }
     }
@@ -380,7 +384,7 @@ public enum ViewerStatusText {
         }
         let route = peer == nil ? "" : "Online on Tailscale. "
         if paired { return route + "Paired. Ready to connect." }
-        if !mayPair { return route + "Your organization has turned off local pairing." }
+        if !mayPair { return route + "Your organization disabled local pairing. Ask your administrator for access to this computer." }
         let then: String
         switch type {
         case .windows, .linux: then = "type the code there"

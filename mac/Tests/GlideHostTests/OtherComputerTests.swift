@@ -61,6 +61,17 @@ import Testing
         #expect(!ViewerStatusText.portHint(7422, type: .unknown).contains("Linux uses port"))
     }
 
+    @Test func connectionAdviceDistinguishesPolicyAndPairing() {
+        let paused = ViewerStatusText.refused(status: GlideHandshake.statusPaused, version: 2, host: "Studio")
+        #expect(paused.contains("Resume") && paused.contains("administrator"))
+        for type in HostType.allCases {
+            let timeout = ViewerStatusText.authResult(.timeout, host: "Studio", type: type)
+            #expect(timeout.contains(ViewerStatusText.startPairing(type)) && timeout.contains("new code"))
+            let declined = ViewerStatusText.authResult(.declined, host: "Studio", type: type)
+            #expect(declined.contains("Check with") && !declined.contains(ViewerStatusText.startPairing(type)))
+        }
+    }
+
     /// Windows and Linux ask for the code, only a Mac shows it, too.
     @Test func pairingAsksForWhatTheOtherComputerDoes() {
         for t in HostType.allCases {

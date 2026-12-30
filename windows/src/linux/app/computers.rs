@@ -263,7 +263,7 @@ impl Page {
         std::thread::spawn(move || {
             let r = match crate::setup::test_reachable(&addr, TEST_LIMIT) {
                 Ok(sa) => Ok(format!("The computer answers on port {}.", sa.port())),
-                Err(e) => Err(format!("No answer from {addr} ({e}).")),
+                Err(e) => Err(format!("{e}.")),
             };
             post.send(News::Tested(turn, r));
         });

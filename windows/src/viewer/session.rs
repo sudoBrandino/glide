@@ -1256,7 +1256,7 @@ pub(crate) fn session_thread(mut s: Session) {
         if auth.pinned.is_none() && !may_pair {
             // Not paired with this Mac, and the organization turned local pairing off.
             listener = None;
-            set_status(s, Some(format!("Not paired with {host}, and your organization turned off pairing with new computers.")));
+            set_status(s, Some(crate::net::PAIRING_DISABLED.into()));
             if sleep_or_quit(shared, Duration::from_secs(1)) {
                 return;
             }
@@ -1406,7 +1406,8 @@ pub(crate) fn session_thread(mut s: Session) {
             Attempt::NoAnswer(e) => {
                 // Both mode: the round already waited for the Mac to dial in; go again at once.
                 failed(&e, Duration::ZERO);
-                note = Some(format!("No answer from {} ({})", if ever_connected { host.clone() } else { connector.target.addr().unwrap_or_default() }, short_error(&e.to_string())));
+                let label = if ever_connected { host.clone() } else { connector.target.addr().unwrap_or_default() };
+                note = Some(e.user_message(&label));
                 continue;
             }
         };
@@ -1437,7 +1438,7 @@ pub(crate) fn session_thread(mut s: Session) {
             // The organization turned pairing off while the codes were being compared.
             crate::viewer_log!("pairing was turned off by your organization while pairing; not pinning");
             drop(conn);
-            note = Some("Your organization turned off pairing with new computers.".into());
+            note = Some(crate::net::PAIRING_DISABLED.into());
             if sleep_or_quit(shared, Duration::from_secs(1)) {
                 return;
             }

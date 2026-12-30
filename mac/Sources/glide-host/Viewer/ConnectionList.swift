@@ -614,6 +614,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         let connection = NWConnection(host: NWEndpoint.Host(target.host), port: port, using: .tcp)
         testConnection = connection
         setupHint.stringValue = "Testing \(target.display)…"
+        let failure = DialFailure()
         let finish: (Bool) -> Void = { [weak self, weak connection] reachable in
             guard let self, let connection, self.testConnection === connection else { return }
             self.cancelTest()
@@ -624,13 +625,16 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
             }
             self.setupHint.stringValue = reachable
                 ? "TCP port \(target.port) answered on \(target.host). Choose Connect to verify that it is the right computer."
-                : "No response on port \(target.port). " + ViewerStatusText.portHint(target.port, type: self.selectedKind)
+                : failure.hint(for: target.host) ?? "No response on port \(target.port). " + ViewerStatusText.portHint(target.port, type: self.selectedKind)
             self.setupHint.toolTip = self.setupHint.stringValue
         }
-        connection.stateUpdateHandler = { state in
+        connection.stateUpdateHandler = { [weak connection] state in
             switch state {
             case .ready: finish(true)
-            case .failed: finish(false)
+            case .waiting(let e): failure.record(e, reason: connection?.currentPath?.unsatisfiedReason)
+            case .failed(let e):
+                failure.record(e, reason: connection?.currentPath?.unsatisfiedReason)
+                finish(false)
             default: break
             }
         }
@@ -652,11 +656,12 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     }
 
     private func portTested(_ target: ViewerTarget, _ port: UInt16?, then rest: ArraySlice<ViewerTarget>) {
+        let hint = testFinder?.failure.hint(for: target.host)
         cancelTest()
         guard testTarget != nil, window.isVisible else { return }
         if port == nil, !rest.isEmpty { return test(rest) }
         setupHint.stringValue = port.map { "TCP port \($0) answered on \(target.host). Choose Connect to verify that it is the right computer." }
-            ?? "No response. " + ViewerStatusText.portHint(ViewerTarget.standardPort(selectedKind), type: selectedKind)
+            ?? hint ?? "No response. " + ViewerStatusText.portHint(ViewerTarget.standardPort(selectedKind), type: selectedKind)
         setupHint.toolTip = setupHint.stringValue
     }
 

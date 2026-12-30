@@ -834,7 +834,7 @@ impl Computers {
             return Some(if self.facts.pairing_allowed {
                 ("On the other computer, start pairing in Glide. Then choose Pair here, and type the code there or compare it.".into(), false)
             } else {
-                ("Your organization has turned off local pairing.".into(), true)
+                (crate::net::PAIRING_DISABLED.into(), true)
             });
         }
         None

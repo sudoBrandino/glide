@@ -168,6 +168,17 @@ import Testing
         #expect(text.contains("“nobody.invalid” wasn't found") && !text.contains("irewall"))
     }
 
+    @Test func localNetworkDenialTakesPriorityAcrossPorts() {
+        let failure = DialFailure()
+        failure.record(.posix(.ETIMEDOUT), reason: nil)
+        #expect(failure.hint(for: "studio") == nil)
+        failure.record(.dns(-65554), reason: nil)
+        #expect(failure.hint(for: "studio") == ViewerStatusText.nameUnknown("studio"))
+        failure.record(.posix(.EACCES), reason: .localNetworkDenied)
+        failure.record(.dns(-65554), reason: nil)
+        #expect(failure.hint(for: "studio")?.contains("System Settings → Privacy & Security → Local Network") == true)
+    }
+
     @Test func theCardsButtonsAreInItsMiddle() throws {
         let card = SessionCardView()
         card.widthAnchor.constraint(equalToConstant: 420).isActive = true

@@ -692,11 +692,25 @@ pub enum ConnectError {
 /// The computer Glide runs on, as its messages call it.
 pub const HERE: &str = if cfg!(target_os = "linux") { "this computer" } else { "this PC" };
 
+pub const PAIRING_DISABLED: &str = "Your organization disabled local pairing. Ask your administrator for access to this computer.";
+
 /// How to let the other computer accept a new one. It hasn't said what it is before the two are paired.
 const ALLOW_PAIRING: &str = "There, choose Settings → This Computer → Pair New Viewer… (Mac) or This computer → Pair a computer (Windows), or run “glide host pair” (Linux)";
 
 /// How to forget the one that was paired.
 const FORGET: &str = if cfg!(target_os = "linux") { "run “glide forget ADDRESS” in a terminal, then pair again" } else { "choose Unpair… for it in Glide’s list of computers, then pair again" };
+
+/// Still an I/O timeout for retry and fallback, but the port did answer.
+#[derive(Debug)]
+struct HandshakeTimeout;
+
+impl std::fmt::Display for HandshakeTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the host accepted the connection but never started the handshake (is a firewall on the host holding it?)")
+    }
+}
+
+impl std::error::Error for HandshakeTimeout {}
 
 impl ConnectError {
     /// Local diagnostics, separate from the status card. Resolver input and transport errors can
@@ -777,7 +791,27 @@ impl ConnectError {
     /// One-line status for the viewer window. `host` names the target.
     pub fn user_message(&self, host: &str) -> String {
         use crate::protocol::*;
+        use std::io::ErrorKind;
         match self {
+            ConnectError::Resolve(addr) => format!("Can't find {addr}. Check the spelling or use the computer's IP address"),
+            ConnectError::Io(e) => match e.kind() {
+                ErrorKind::ConnectionRefused => format!("{host} refused the connection. Open Glide there, check “Allow this computer to be controlled” and verify the port"),
+                ErrorKind::TimedOut if e.get_ref().is_some_and(|cause| cause.is::<HandshakeTimeout>()) => {
+                    format!("{host} accepted the connection but never started the handshake. Check that its firewall allows Glide")
+                }
+                ErrorKind::TimedOut | ErrorKind::WouldBlock => format!("{host} didn't answer in time. Check that it's awake and its firewall allows Glide"),
+                ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable | ErrorKind::NetworkDown => {
+                    format!("Can't reach {host}. Check your network or VPN and verify the address")
+                }
+                ErrorKind::PermissionDenied => format!("Network access denied on {HERE}. Check Glide's firewall permissions or ask your administrator"),
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof => {
+                    format!("The connection to {host} closed. Check your network and make sure Glide is running there")
+                }
+                _ => format!("Can't connect to {host}. Check the address and network"),
+            },
+            ConnectError::Handshake(HsError::BadMagic { .. }) => format!("The service at {host} doesn't appear to be Glide. Check the address and port"),
+            ConnectError::Handshake(_) | ConnectError::Crypto(_) => format!("Couldn't establish a secure connection to {host}. Verify the address and update Glide on both computers"),
+            ConnectError::Protocol(_) | ConnectError::UnexpectedMessage { .. } => format!("Unexpected response from {host}. Check the port and make sure Glide is up to date on both computers"),
             ConnectError::HostIsV1 => {
                 format!("{host} uses Glide v1. Update Glide there")
             }
@@ -787,9 +821,9 @@ impl ConnectError {
             ConnectError::Refused { status: 1, version } => {
                 format!("{host} speaks Glide protocol v{version}; this viewer speaks v{} — update the older side", crate::handshake::VERSION)
             }
-            ConnectError::Refused { status: 2, .. } => format!("{host} is paused (not accepting viewers)"),
-            ConnectError::Refused { status: 3, .. } => format!("{host} is rate-limiting {HERE} after failed attempts; retrying"),
-            ConnectError::Refused { status, .. } => format!("{host} refused the connection (status {status})"),
+            ConnectError::Refused { status: 2, .. } => format!("{host} isn't accepting connections. Resume Glide there if paused, or ask its administrator about local access"),
+            ConnectError::Refused { status: 3, .. } => format!("{host} blocked new attempts after too many failures. Wait a moment before trying again"),
+            ConnectError::Refused { status, .. } => format!("{host} refused the connection (status {status}). Check whether Glide allows connections there"),
             ConnectError::HostKeyChanged { presented, .. } => format!(
                 "HOST KEY CHANGED for {host} (now {}). This could be an impersonation attempt. If you reset or reinstalled Glide, {}",
                 crate::handshake::fingerprint(presented),
@@ -805,16 +839,24 @@ impl ConnectError {
                 "A Mac at {peer} asked to pair, but this PC accepts pairing from the Mac only in the first {} minutes after Glide starts. To allow it, choose “Allow the Mac to pair” in the tray icon menu",
                 crate::peers::INBOUND_PAIRING_WINDOW.as_secs() / 60
             ),
-            ConnectError::Rejected(AUTH_DECLINED) => "Pairing was declined on the other computer".into(),
-            ConnectError::Rejected(AUTH_TIMEOUT) => "Pairing timed out (nobody confirmed the code on the other computer)".into(),
+            ConnectError::Rejected(AUTH_DECLINED) => format!("{host} declined pairing. Check with the person there before trying again"),
+            ConnectError::Rejected(AUTH_TIMEOUT) => format!("Pairing timed out. Start pairing again on {host} and confirm the new code on both devices"),
             ConnectError::Rejected(AUTH_BUSY) => format!(
                 "{host} is busy: another device asked to pair at the same time (so {host} stopped pairing), or another session is running. If you were pairing, start pairing there again; if that wasn't you, someone else may be trying to pair"
             ),
-            ConnectError::Rejected(c) => format!("{host} rejected this viewer (code {c})"),
+            ConnectError::Rejected(c) => format!("{host} rejected this viewer (code {c}). Ask the person there to check access in Glide"),
             ConnectError::PairingCancelled => format!("Pairing cancelled on {HERE}"),
-            ConnectError::PairingFailed(s) => format!("Pairing failed: {s}"),
-            ConnectError::Away { why: e, .. } => format!("Can't reach {host} at its address or through the server: {e}"),
-            other => other.to_string(),
+            ConnectError::PairingFailed(s) if s.contains("doesn't match its commitment") => {
+                format!("The pairing details from {host} didn't match. Verify the other computer's identity before pairing again")
+            }
+            ConnectError::PairingFailed(_) => format!("Pairing with {host} failed. Verify the other computer's identity before pairing again"),
+            ConnectError::Away { why, .. } => {
+                use crate::away::{viewer::NoCall, NoLine};
+                match why {
+                    NoCall::Failed(_) | NoCall::Line(NoLine::Network(_)) => format!("Can't reach {host}. Check your network and meeting point settings"),
+                    _ => format!("Can't reach {host} at its address or through the server ({why})"),
+                }
+            }
         }
     }
 }
@@ -901,10 +943,7 @@ fn read_host_key(stream: &mut TcpStream, hs: &mut ViewerHandshake, preauth: Inst
             // The OS reports a read deadline as WouldBlock ("Resource temporarily unavailable") on
             // macOS and Linux, which reads like a failed connect. Say what happened instead: the TCP
             // connection opened but the host never answered (often a firewall holding it on the Mac).
-            ConnectError::Io(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "the host accepted the connection but never started the handshake (is a firewall on the host holding it?)",
-            ))
+            ConnectError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, HandshakeTimeout))
         } else {
             ConnectError::Io(e)
         }
@@ -1944,6 +1983,40 @@ pub(crate) mod tests {
         assert!(e.is_unknown_viewer(), "{e:?}");
         assert!(e.user_message("mac").contains("Pair New Viewer"));
         assert_eq!(out, Outcome::Rejected(crate::protocol::AUTH_UNKNOWN_VIEWER));
+    }
+
+    #[test]
+    fn connection_advice_matches_the_failure() {
+        use std::io::ErrorKind;
+        let name = ConnectError::Resolve("studio.local".into()).user_message("Studio");
+        assert!(name.contains("studio.local") && name.contains("IP address") && !name.contains("firewall"));
+        for (kind, advice) in [
+            (ErrorKind::ConnectionRefused, "Allow this computer to be controlled"),
+            (ErrorKind::TimedOut, "awake"),
+            (ErrorKind::NetworkUnreachable, "VPN"),
+            (ErrorKind::PermissionDenied, "administrator"),
+            (ErrorKind::ConnectionReset, "running there"),
+            (ErrorKind::Other, "address and network"),
+        ] {
+            let error = ConnectError::Io(std::io::Error::new(kind, "technical detail"));
+            let text = error.user_message("Studio");
+            assert!(text.contains(advice) && !text.contains("technical detail"), "{text}");
+            assert_eq!(error.to_string(), "technical detail");
+        }
+        for error in [
+            ConnectError::PairingFailed("technical detail".into()),
+            ConnectError::Away { why: crate::away::viewer::NoCall::Failed("technical detail".into()), silent: true },
+            ConnectError::Protocol("technical detail".into()),
+        ] {
+            assert!(!error.user_message("Studio").contains("technical detail"));
+        }
+        let unexpected = unexpected_host_message("ServerHello", 0x09);
+        assert!(unexpected.user_message("Studio").contains("Unexpected response"));
+        assert!(unexpected.log_reason().contains("0x09"));
+        let paused = ConnectError::Refused { status: crate::handshake::ST_PAUSED, version: 2 }.user_message("Studio");
+        assert!(paused.contains("Resume") && paused.contains("administrator"));
+        assert!(ConnectError::Rejected(crate::protocol::AUTH_DECLINED).user_message("Studio").contains("Check with"));
+        assert!(ConnectError::Rejected(crate::protocol::AUTH_TIMEOUT).user_message("Studio").contains("new code"));
     }
 
     /// Before the first pairing nothing says whether the other computer is a Mac, a PC or a Linux

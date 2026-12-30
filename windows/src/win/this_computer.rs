@@ -106,7 +106,7 @@ fn pairing_text(v: &app::View, paired: usize) -> String {
         return if v.forced && !v.allow { "Your organization has turned this off." } else { "Turn on the switch above first." }.into();
     };
     if !s.lan_allowed || !s.pairing_allowed {
-        return "Your organization has turned off pairing.".into();
+        return crate::net::PAIRING_DISABLED.into();
     }
     match s.pairing_left {
         // The page says how long it stays open.

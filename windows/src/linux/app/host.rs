@@ -193,7 +193,7 @@ fn pairing_note(on: bool, status: Option<&AgentStatus>, none: bool) -> String {
     match status.filter(|_| on) {
         None if on => "This is possible as soon as this computer is ready.".into(),
         None => "Turn on the switch above first.".into(),
-        Some(s) if !s.lan_allowed || !s.pairing_allowed => "Your organization has turned off pairing.".into(),
+        Some(s) if !s.lan_allowed || !s.pairing_allowed => crate::net::PAIRING_DISABLED.into(),
         Some(s) => match s.pairing_left {
             Some(_) => "Open Glide on the other computer, select this one, then type the code it shows here.".into(),
             None if none => "Choose Pair a computer, then open Glide on the other computer and choose this one. It shows a code to type here.".into(),

@@ -1445,9 +1445,9 @@ final class ViewerSession: NSObject, KeySink {
             return self.generation == gen && self.phase == .connecting && self.channel === ch
         }
         let refused: (NWError) -> Bool = { $0 == .posix(.ECONNREFUSED) }
-        let fallbackOrFail: (String, Bool, Bool) -> Void = { [weak self] msg, awake, nameUnknown in
+        let fallbackOrFail: (String, Bool, String?) -> Void = { [weak self] msg, awake, hint in
             guard let self, isCurrent() else { return }
-            let reason = nameUnknown ? "name not found" : awake ? "connection refused" : "unreachable or timed out"
+            let reason = hint != nil ? "address lookup or local network access failed" : awake ? "connection refused" : "unreachable or timed out"
             viewerLog("\(self.attemptLog): candidate \(index + 1) of \(self.dialCandidates.count): \(reason)")
             if awake { self.stopWaking() }
             if hasFallback {
@@ -1459,28 +1459,28 @@ final class ViewerSession: NSObject, KeySink {
             } else {
                 let report = { [weak self] in
                     guard let self else { return }
-                    let text = nameUnknown ? ViewerStatusText.nameUnknown(cand.host)
-                        : msg + "\n" + ViewerStatusText.portHint(self.portForAdvice(cand), type: self.adviceType)
+                    let text = hint ?? msg + "\n" + ViewerStatusText.portHint(self.portForAdvice(cand), type: self.adviceType)
                     self.failed(self.generation, text, retryAfter: nil)
                 }
                 if !self.lookElsewhere(gen, orElse: report) { report() }
             }
         }
-        conn?.stateUpdateHandler = { [weak self] st in
+        conn?.stateUpdateHandler = { [weak self, weak conn] st in
             switch st {
             case .ready:
                 DispatchQueue.main.async { if isCurrent() { self?.connected(gen) } }
-            case .failed(let e):
-                DispatchQueue.main.async { fallbackOrFail("Can't connect to \(label) (\(e.words))", refused(e), e.nameUnknown) }
-            case .waiting(let e):
-                DispatchQueue.main.async { fallbackOrFail("Can't reach \(label) (\(e.words))", refused(e), e.nameUnknown) }
+            case .failed(let e), .waiting(let e):
+                let failure = DialFailure()
+                failure.record(e, reason: conn?.currentPath?.unsatisfiedReason)
+                let hint = failure.hint(for: cand.host)
+                DispatchQueue.main.async { fallbackOrFail("Can't connect to \(label) (\(e.words))", refused(e), hint) }
             default:
                 break
             }
         }
         if dialCandidates.count > savedIndex + 1 || hasFallback {
             deadlineWork?.cancel()
-            let w = DispatchWorkItem { fallbackOrFail("Timed out connecting to \(cand.display)", false, false) }
+            let w = DispatchWorkItem { fallbackOrFail("Timed out connecting to \(cand.display)", false, nil) }
             deadlineWork = w
             DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: w)
         } else {
@@ -1489,9 +1489,9 @@ final class ViewerSession: NSObject, KeySink {
         if let conn { return conn.start(queue: net) }
         portFinder = PortFinder(host: cand.host, queue: net) { [weak self] found in
             guard let self, isCurrent() else { found?.0.cancel(); return }
-            let nameUnknown = self.portFinder?.nameUnknown == true
+            let hint = self.portFinder?.failure.hint(for: cand.host)
             self.portFinder = nil
-            guard let (conn, port) = found else { return fallbackOrFail("Can't reach \(label)", false, nameUnknown) }
+            guard let (conn, port) = found else { return fallbackOrFail("Can't reach \(label)", false, hint) }
             viewerLog("\(self.attemptLog): candidate \(index + 1) answered on port \(port)")
             self.dialedPort = port
             self.attach(conn, gen: gen)
@@ -1590,8 +1590,16 @@ final class ViewerSession: NSObject, KeySink {
             case .connecting, .handshaking, .pairing, .authenticating:
                 viewerLog("\(self.attemptLog): \(Int(seconds)) s deadline reached")
                 if self.fallBackFromSubstitute(gen) { return }
-                let hint = self.phase == .connecting && self.cloud == nil && self.carrier == nil ? "\n" + ViewerStatusText.portHint(self.portForAdvice(self.target), type: self.adviceType) : ""
-                self.failed(gen, "Timed out \(what) (\(self.shownName))" + hint, retryAfter: nil)
+                let text: String
+                if self.phase == .pairing {
+                    text = ViewerStatusText.authResult(.timeout, host: self.shownName, type: self.adviceType)
+                } else if self.phase == .connecting && self.cloud == nil && self.carrier == nil {
+                    let hint = self.portFinder?.failure.hint(for: self.target.host)
+                    text = hint ?? "Timed out \(what) (\(self.shownName))\n" + ViewerStatusText.portHint(self.portForAdvice(self.target), type: self.adviceType)
+                } else {
+                    text = "Timed out \(what) (\(self.shownName)). Check your network and make sure Glide is running there."
+                }
+                self.failed(gen, text, retryAfter: nil)
             default: break
             }
         }
@@ -1639,7 +1647,7 @@ final class ViewerSession: NSObject, KeySink {
             }
             viewerLog("\(attemptLog): \(reason)")
             if fallBackFromSubstitute(gen) { return }
-            cloud?.reportError("handshake_failed", "\(e)")
+            cloud?.reportError("handshake_failed", reason)
             switch e {
             case SecureChannel.ViewerFailure.hostKeyChanged(_, let presented) where cloud != nil:
                 stop(message: "The computer presented a key (\(GlideHandshake.fingerprint(presented))) that isn't the one Glide Cloud named. Not connecting.")
@@ -1659,12 +1667,12 @@ final class ViewerSession: NSObject, KeySink {
             case SecureChannel.ViewerFailure.hostPairingClosed:
                 failed(gen, ViewerStatusText.pairingClosed(host: shownName, type: adviceType), retryAfter: 3)
             case SecureChannel.ViewerFailure.hostIsV1:
-                failed(gen, "\(shownName) closed the connection without answering (not a Glide v2 host?)", retryAfter: nil, answered: true)
+                failed(gen, "\(shownName) closed the connection without answering. Check the address and port, and make sure Glide is up to date there.", retryAfter: nil, answered: true)
             case GlideHandshake.HandshakeError.status(let version, let st):
                 let text = ViewerStatusText.refused(status: st, version: version, host: shownName)
                 if st == GlideHandshake.statusUnsupportedVersion { stop(message: text) } else { failed(gen, text, retryAfter: st == GlideHandshake.statusRateLimited ? 5 : nil, answered: true) }
             default:
-                failed(gen, "Handshake with \(shownName) failed: \(e)", retryAfter: nil)
+                failed(gen, ViewerStatusText.secureConnectionFailed(host: shownName), retryAfter: nil)
             }
         case .success(let vc):
             cancelAway()  // this is the computer
@@ -1883,7 +1891,7 @@ final class ViewerSession: NSObject, KeySink {
             if code != .ok, candidateIndex < savedIndex, fallBackFromSubstitute(gen) { return }
             if cloud != nil {
                 cloud?.reportError("handshake_failed", "the host refused the session (\(code))")
-                stop(message: "\(shownName) refused the managed session (\(code)).")
+                stop(message: "\(shownName) refused the managed session (\(code)). Ask your administrator to check your access.")
                 return
             }
             switch code {
@@ -2583,7 +2591,7 @@ final class ViewerSession: NSObject, KeySink {
             let gate = self.main.feed?.gate, silence = gate?.silence ?? 0
             if gate?.isGone == true {
                 viewerLog("\(self.logID): connection timed out after \(Int(silence)) s without a reply")
-                self.failed(self.generation, "Connection to \(self.shownName) timed out", retryAfter: nil)
+                self.failed(self.generation, "Connection to \(self.shownName) timed out. Check your network or VPN.", retryAfter: nil)
                 return
             }
             self.show(silence: ConnectionSilence.text(after: silence, on: self.hostType))
@@ -2662,17 +2670,16 @@ final class ViewerSession: NSObject, KeySink {
     /// The channel closed (by the host or the network).
     private func closed(_ gen: Int, _ err: Error?) {
         guard gen == generation, phase != .stopped else { return }
-        let why = err.map { "\($0)" } ?? "closed"
         viewerLog("\(attemptLog): channel closed" + (err.map { " (error \(($0 as NSError).code))" } ?? ""))
         if fallBackFromSubstitute(gen) { return }
         if cloud != nil {
-            stop(message: phase == .streaming ? "The session with \(shownName) ended." : "\(shownName) closed the connection (\(why)).")
+            stop(message: phase == .streaming ? "The session with \(shownName) ended." : "\(shownName) closed the connection. Check that it's connected to Glide Cloud and try again.")
             return
         }
         switch phase {
-        case .streaming: failed(gen, "Connection to \(shownName) lost (\(why))", retryAfter: nil)
-        case .pairing: failed(gen, "Pairing failed: the host closed the connection", retryAfter: nil)
-        default: failed(gen, "\(shownName) closed the connection (\(why))", retryAfter: nil)
+        case .streaming: failed(gen, "Connection to \(shownName) lost. Check your network or VPN.", retryAfter: nil)
+        case .pairing: failed(gen, "\(shownName) closed the connection. Start pairing again there.", retryAfter: nil)
+        default: failed(gen, "\(shownName) closed the connection. Check that Glide is running there.", retryAfter: nil)
         }
     }
 
