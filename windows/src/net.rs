@@ -124,8 +124,12 @@ impl Sender {
             return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "nobody at this computer has allowed it"));
         }
         // Seal under the lock so record order on the wire == counter order.
-        g.sealer.seal_into(pt, &mut g.scratch);
         let st = &self.state;
+        if let Err(e) = g.sealer.seal_into(pt, &mut g.scratch) {
+            st.error.lock().unwrap().get_or_insert_with(|| e.to_string());
+            self.shutdown();
+            return Err(std::io::Error::other(e));
+        }
         st.writing_since.store((st.epoch.elapsed().as_micros() as u64).max(1), Ordering::SeqCst);
         st.sealed.fetch_add(g.scratch.len() as u64, Ordering::SeqCst);
         let r: std::io::Result<()> = g.scratch.chunks(WRITE_PIECE).try_for_each(|piece| {

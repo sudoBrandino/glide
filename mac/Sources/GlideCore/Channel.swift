@@ -23,8 +23,19 @@ public final class SecureChannel: @unchecked Sendable {
     /// Largest record body accepted. The host keeps this small until the viewer is authenticated
     /// and paired (pre-auth peers only send tiny auth-phase messages and ClientHello).
     public var maxRecordBytes = RecordCipher.maxRecord
-    /// Record body limit before authentication (docs/PROTOCOL.md §2.5).
+    /// Record body limit before authentication (docs/PROTOCOL.md §2.4).
     public static let preAuthMaxRecord = 64 * 1024
+    /// PairConfirm consists of the type, the vote and the authentication tag.
+    public static let pairConfirmMaxRecord = 2 + 16
+
+    /// Check the exchange on the wire, before an asynchronous UI callback can act on a
+    /// premature success. The viewer checks the commitment before asking for confirmation.
+    /// Guarded by sendLock since the user may answer on another queue.
+    private enum ViewerPairing {
+        case reveal, confirmation, result
+        var maxRecord: Int { self == .reveal ? 1 + 32 + 16 : 2 + 16 }
+    }
+    private var viewerPairing: ViewerPairing?
     public var onClose: ((Error?) -> Void)?
 
     /// Bytes handed to the network stack but not yet confirmed processed.
@@ -319,6 +330,7 @@ public final class SecureChannel: @unchecked Sendable {
                             let est = v.finish()
                             sendCipher = RecordCipher(key: est.sendKey)
                             recvCipher = RecordCipher(key: est.recvKey)
+                            if pairing { sendLock.withLock { viewerPairing = .reveal } }
                             completion(.success(ViewerConnected(hostKey: key, hostInfo: info, viewerNonce: v.nonce, handshakeHash: est.handshakeHash, pairing: pairing, known: verdict == .known)))
                         }
                         if let proved, pinned != nil { proved(goOn) } else { goOn() }
@@ -330,10 +342,23 @@ public final class SecureChannel: @unchecked Sendable {
 
     // MARK: Records
 
+    /// Called under sendLock. End this connection before incrementing the counter would overflow.
+    private func sendingCipher() -> RecordCipher? {
+        guard let c = sendCipher, !closed, !finishing else { return nil }
+        guard c.counter < UInt64.max else {
+            queue.async { [self] in close(WireError.closed) }
+            return nil
+        }
+        return c
+    }
+
     /// Encrypts and sends one message. Thread-safe; ordering is preserved.
     public func send(_ plaintext: Data, completion: ((Error?) -> Void)? = nil) {
         sendLock.lock()
-        guard let c = sendCipher, !closed, !finishing else { sendLock.unlock(); completion?(WireError.closed); return }
+        guard let c = sendingCipher() else { sendLock.unlock(); completion?(WireError.closed); return }
+        if viewerPairing == .confirmation, plaintext == ClientMessage.pairConfirm(true).encoded {
+            viewerPairing = .result
+        }
         let (header, body) = c.sealParts(plaintext)
         addInFlight(header.count + body.count)
         // connection.batch + send preserve call order; keep under sendLock so counter order == wire order.
@@ -383,7 +408,7 @@ public final class SecureChannel: @unchecked Sendable {
     public func sendFinal(_ plaintext: Data, drainTimeout: TimeInterval = 0.5, sendTimeout: TimeInterval = SecureChannel.finalSendTimeout,
                           onDone: @escaping () -> Void) {
         sendLock.lock()
-        guard let c = sendCipher, !closed, !finishing else {
+        guard let c = sendingCipher() else {
             sendLock.unlock()
             queue.async(execute: onDone)
             return
@@ -437,13 +462,34 @@ public final class SecureChannel: @unchecked Sendable {
         }
     }
 
+    /// A refusal can arrive at any point, including while a prompt is on screen.
+    /// Deliver it to the viewer, then close without reading another reply.
+    private func pairingRefused(_ plaintext: Data) throws -> Bool {
+        let reply = try HostMessage.decode(plaintext)
+        return try sendLock.withLock {
+            switch reply {
+            case .pairReveal where viewerPairing == .reveal:
+                viewerPairing = .confirmation
+            case .authResult(.ok) where viewerPairing == .result:
+                viewerPairing = nil
+            case let .authResult(code) where code != .ok:
+                return true
+            default:
+                throw WireError.malformed("unexpected pairing reply")
+            }
+            return false
+        }
+    }
+
     private func readRecord() {
         if isFinishing { drainRaw(remaining: Self.drainCap); return }
         readRecordBytes(4) { [self] res in
             guard case .success(let hdr) = res else { if case .failure(let e) = res { close(e) }; return }
-            if isFinishing { drainRaw(remaining: Self.drainCap); return }
+            let (ending, pairing) = sendLock.withLock { (finishing, viewerPairing) }
+            if ending { drainRaw(remaining: Self.drainCap); return }
             let len = hdr.withUnsafeBytes { Int(UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self))) }
-            guard len >= 17, len <= maxRecordBytes else { close(WireError.recordTooLarge(len)); return }
+            let limit = min(maxRecordBytes, pairing?.maxRecord ?? RecordCipher.maxRecord)
+            guard len >= 17, len <= limit else { close(WireError.recordTooLarge(len)); return }
             readRecordBytes(len) { [self] res in
                 switch res {
                 case .failure(let e): close(e)
@@ -452,7 +498,9 @@ public final class SecureChannel: @unchecked Sendable {
                     do {
                         guard let rc = recvCipher else { throw WireError.closed }
                         let pt = try rc.open(body)
+                        let refused = try pairing != nil && pairingRefused(pt)
                         onMessage?(pt)
+                        if refused { close(); return }
                         if !isClosed { readRecord() }
                     } catch { close(error) }
                 }

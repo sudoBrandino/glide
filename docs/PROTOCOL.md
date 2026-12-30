@@ -154,9 +154,9 @@ After the handshake every message travels as a record:
 
 - Key: `c2s` for client→host, `s2c` for host→client (from §1.4).
 - Nonce (12 bytes): `00 00 00 00` ‖ `u64` little-endian record counter. Each direction has its own
-  counter starting at **0**, incremented per record. AAD: empty. This is exactly a Noise transport
-  `CipherState` (`EncryptWithAd("", …)`); Glide frames it with its own `u32` length and does not
-  apply Noise's 65535-byte message limit.
+  counter starting at **0**, incremented per record. End the session before the counter would
+  wrap. AAD is empty. This is exactly a Noise transport `CipherState` (`EncryptWithAd("", …)`).
+  Glide frames it with its own `u32` length and does not apply Noise's 65535-byte message limit.
 - Plaintext: `u8 message_type` ‖ payload.
 
 Any decrypt failure is fatal: close the connection.
@@ -184,6 +184,11 @@ AuthResult codes — the host closes the connection after any nonzero code:
 | 5 | busy: another device was already pairing, so the host stopped both pairings (§2.4); or the host runs a session this viewer may not replace (a Glide Cloud session, docs/ENTERPRISE.md §6.7) | "busy with another pairing or session — if you were pairing, open pairing again" |
 
 Reference bytes: `AuthResult{1}` = `08 01`, `PairConfirm{1}` = `0a 01`, `PairReveal` = `09` ‖ 32 bytes.
+
+These three payloads have exactly the sizes above. Reject a truncated or padded payload, an
+undefined result code or a confirmation other than 0 or 1. Only a single `PairConfirm{1}`
+counts as the viewer's approval. A viewer accepts `AuthResult{0}` only after checking the
+reveal and sending that approval.
 
 ### 2.3 Identities and pinning
 
@@ -325,7 +330,8 @@ NNNNNN`); a typed code is compared by the host, so a mismatch declines (AuthResu
   closes the prompt and the connection. AuthResult after the prompt must be ≤ 18 bytes (body).
 - The host enters the pairing state only after an authenticated msg3 with the pair request bit
   **and** an open window; it waits at most **60 s** for both confirmations (then AuthResult 4).
-  Records from an unauthenticated (not yet streaming) peer are capped at 64 KiB.
+  The PairConfirm record body is limited to 18 bytes (including its tag). Other pre-auth
+  records, including ClientHello after pairing, are capped at 64 KiB.
 - Closing the window on either host stops a pairing in progress, even one both users already
   confirmed (see Contention/Closing above).
 

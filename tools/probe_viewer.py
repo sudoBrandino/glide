@@ -64,9 +64,9 @@ class Viewer:
         with self.lock:
             self.sock.sendall(gn.record(self.tx, pt))
 
-    def recv(self):
+    def recv(self, max_record=32 << 20):
         (n,) = struct.unpack("<I", self.exact(4))
-        if not 17 <= n <= 32 << 20:
+        if not 17 <= n <= max_record:
             raise ValueError(f"bad record length {n}")
         return self.rx.decrypt_with_ad(b"", self.exact(n))
 
@@ -76,26 +76,32 @@ class Viewer:
         self.sock.sendall(pre + gn.frame(hs.write_message()))
         h = self.exact(gn.HOST_PREAMBLE_LEN)
         version, status = struct.unpack("<HH", h[4:])
-        if h[:4] != gn.MAGIC_V2 or status != gn.ST_OK:
+        if h[:4] != gn.MAGIC_V2 or status != gn.ST_OK or version != gn.VERSION:
             raise ValueError(f"refused: version {version}, status {status}")
         (n,) = struct.unpack("<H", self.exact(2))
-        _, flags, commit = gn.parse_msg2_payload(hs.read_message(self.exact(n)))
+        if n > gn.MAX_HANDSHAKE_MSG:
+            raise ValueError(f"handshake message too large ({n})")
+        negotiated, flags, commit = gn.parse_msg2_payload(hs.read_message(self.exact(n)))
+        if negotiated != version:
+            raise ValueError("handshake version mismatch")
         n_v = os.urandom(32)
         self.sock.sendall(gn.frame(hs.write_message(gn.msg3_payload(gn.VIEWER_FLAG_PAIR_REQUEST if pair else 0, n_v, name))))
         self.tx, self.rx = hs.split()
         if not pair:
             return
-        m = self.recv()
-        if m[0] != gn.MSG_PAIR_REVEAL:
+        m = self.recv(gn.PAIR_REVEAL_MAX_RECORD)
+        if len(m) != 33 or m[0] != gn.MSG_PAIR_REVEAL:
             raise ValueError(f"pairing refused: {m[:2].hex()} (window open: {bool(flags & gn.HOST_FLAG_PAIRING_OPEN)})")
-        if gn.commitment(m[1:33]) != commit:
+        if gn.commitment(m[1:]) != commit:
             raise ValueError("the host's commitment doesn't match")
-        print(f"code {gn.sas_text(gn.sas_code(hs.handshake_hash(), n_v, m[1:33]))}", flush=True)
+        print(f"code {gn.sas_text(gn.sas_code(hs.handshake_hash(), n_v, m[1:]))}", flush=True)
         ok = yes or input("Does the host show the same code? [y/N] ").strip().lower() == "y"
         self.send(bytes([gn.MSG_PAIR_CONFIRM, ok]))
+        if not ok:
+            raise ValueError("pairing declined locally")
         self.sock.settimeout(120)
-        m = self.recv()
-        if m[:2] != bytes([gn.MSG_AUTH_RESULT, gn.AUTH_OK]):
+        m = self.recv(gn.AUTH_RESULT_MAX_RECORD)
+        if m != bytes([gn.MSG_AUTH_RESULT, gn.AUTH_OK]):
             raise ValueError(f"not paired: {m[:2].hex()}")
 
 
