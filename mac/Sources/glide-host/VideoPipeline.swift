@@ -139,7 +139,6 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     // Scheduling state (queue-confined)
     /// `us` = SCK presentation time (capture), `cb` = when our capture callback ran.
     private var latest: (pb: CVPixelBuffer, us: UInt64, cb: UInt64)?
-    private var prevBase: CVPixelBuffer?
     private var dirty = false
     private var encoding = 0
     private var sharpEncoding = false
@@ -155,7 +154,6 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private var refinesLeft = 0
     private var nextIsRefresh = false
     private var lastNewFrameAt: UInt64 = 0
-    private var lastBaseCaptureUs: UInt64 = 0
     /// Consecutive base encodes that delivered nothing (reset by a delivered frame and on start).
     private var encodeFailures = 0
     private static let maxEncodeFailures = 20
@@ -169,10 +167,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     /// full-frame marker: the next frame is a full update anyway, and merging thousands of rects
     /// would cost O(n²).
     private static let maxPendingChanges = 64
-    /// Capture timestamps of pixel diffs currently running on `diffQueue` (FIFO).
-    private var inFlightDiffs: [UInt64] = []
-    /// Encoded frames waiting for an earlier-or-equal diff on `diffQueue` so rects attach accurately
-    /// and wire frame order is strictly preserved.
+    private var diffs = CaptureDiffQueue()
     private struct PendingEncoded {
         let data: Data
         let keyframe: Bool
@@ -182,7 +177,8 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         let submitUs: UInt64
         let encodedUs: UInt64
     }
-    private var awaitingDiff: [PendingEncoded] = []
+    /// At most one encoded frame can wait for more precise dirty rects.
+    private var awaitingDiff: PendingEncoded?
     private var idleTimer: DispatchSourceTimer?
     private var idleTimerDeadlineUs: UInt64 = .max
     private var running = false
@@ -514,8 +510,8 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             self.encodeFailures = 0
             self.sharpEncoding = false
             self.pendingChanges = []
-            self.inFlightDiffs = []
-            self.awaitingDiff = []
+            self.diffs = CaptureDiffQueue()
+            self.awaitingDiff = nil
             self.rectsDuringSharp = []
             self.fullDuringSharp = false
             self.dirtySinceSharp = true
@@ -523,7 +519,6 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             self.smallAreaSinceSharp = 0
             self.lastSignificantAt = 0
             self.lastSharpAt = 0
-            self.prevBase = nil
             self.frameSize = CGSize(width: pw, height: ph)
             self.hybridActive = hybrid
             self.ptsFps = fps
@@ -610,14 +605,14 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         sharpConfig = nil
         encoder?.invalidate(); encoder = nil
         sharpEncoder?.invalidate(); sharpEncoder = nil
-        latest = nil; prevBase = nil
+        latest = nil
         encoding = 0; sharpEncoding = false
         keyEncodesInFlight = 0; discardUntilKeyframe = false
         governorTimer?.cancel(); governorTimer = nil
         optionsLock.withLock { runningTargetValue = nil }
         pendingChanges = []
-        inFlightDiffs = []
-        awaitingDiff = []
+        diffs = CaptureDiffQueue()
+        awaitingDiff = nil
         pendingConfig = nil
         rectsDuringSharp = []
         fullDuringSharp = false
@@ -722,25 +717,15 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
         let cbUs = hostTimeMicros()
-        guard type == .screen, running, sb.isValid else { return }
+        guard type == .screen, running, stream === baseStream, sb.isValid else { return }
         guard let atts = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let info = atts.first,
               let raw = info[.status] as? Int, let status = SCFrameStatus(rawValue: raw), status == .complete,
               let pb = CMSampleBufferGetImageBuffer(sb) else { return }
-        // PTS is host-clock time (CLOCK_UPTIME_RAW timebase).
-        let us = UInt64(max(0, CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb))) * 1_000_000)
-
-        // Dirty rects for this update. SCK's are coarse (Electron apps report whole windows), so in
-        // hybrid mode refine them with a real pixel diff against the previous capture.
-        var sckRects: [CGRect]? = nil
-        if let rawRects = info[.dirtyRects] as? [Any] {
-            let rects = rawRects.compactMap { r -> CGRect? in
-                guard let d = r as? NSDictionary else { return nil }
-                return CGRect(dictionaryRepresentation: d as CFDictionary)
-            }.filter { $0.width > 0 && $0.height > 0 }
-            if rects.isEmpty { return }  // nothing visibly changed (e.g. cursor-only update)
-            sckRects = rects
-        }
+        let sckRects = CaptureChanges.regions(info[.dirtyRects], first: latest == nil, hybrid: hybrid, size: frameSize)
+        if sckRects?.isEmpty == true { return }  // cursor-only update
+        let us = CaptureChanges.timeUs(seconds: CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb)),
+                                      callbackUs: cbUs, previousUs: latest?.us)
         // Start encoding right away; the pixel diff runs asynchronously on `diffQueue` while the
         // hardware encoder works, so diffing never stalls encode completion callbacks on `queue`.
         stats.captured += 1
@@ -754,29 +739,28 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             requestAdaptiveChange()
         }
         resumeSharpIfDue(now: cbUs)
+        let prev = hybrid && !noDiff ? latest?.pb : nil
         latest = (pb, us, cbUs)
-        lastBaseCaptureUs = us
         dirty = true
         refinesLeft = hybrid ? 0 : 2
         nextIsRefresh = false
-        lastNewFrameAt = hostTimeMicros()
+        lastNewFrameAt = cbUs
         pump()
 
-        let prev = prevBase
-        prevBase = pb
-        // Bounded backlog: each diff holds two SCK surfaces, and SCK's pool is only `queueDepth`
-        // deep. If diffs fall behind, keep SCK's coarser rects for this frame instead.
-        if hybrid, !noDiff, let prev, inFlightDiffs.count < Self.maxInFlightDiffs {
+        guard hybrid else {
+            scheduleIdleTimerIfNeeded()
+            return
+        }
+        if let prev, diffs.start(us: us, bounds: sckRects) {
             let gen = sessionGen
             let differ = tileDiffer
-            inFlightDiffs.append(us)
             diffQueue.async { [weak self] in
                 let t0 = hostTimeMicros()
                 let diff = differ.changedRects(prev: prev, cur: pb, within: sckRects)
                 let elapsed = Double(hostTimeMicros() - t0)
                 guard let self else { return }
                 self.queue.async {
-                    self.finishDiff(gen: gen, us: us, sckRects: sckRects, diff: diff, diffUs: elapsed)
+                    self.finishDiff(gen: gen, diff: diff, diffUs: elapsed)
                 }
             }
         } else {
@@ -785,24 +769,23 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         }
     }
 
-    private static let maxInFlightDiffs = 2
-
-    private func finishDiff(gen: UInt64, us: UInt64, sckRects: [CGRect]?, diff: [CGRect]?, diffUs: Double) {
-        guard running, sessionGen == gen else { return }
-        if !inFlightDiffs.isEmpty { inFlightDiffs.removeFirst() }
-        var rects = sckRects
+    private func finishDiff(gen: UInt64, diff: [CGRect]?, diffUs: Double) {
+        guard running, sessionGen == gen, let job = diffs.finish() else { return }
         if let diff {
             stats.diffUs.append(diffUs)
             if diff.isEmpty { stats.identical += 1 }
-            rects = diff
         }
-        recordChange(us: us, rects: rects)
-        drainAwaitingDiff()
+        recordChange(us: job.us, rects: diff ?? job.bounds)
+        if let item = awaitingDiff, !diffs.needsDiff(through: item.captureUs) {
+            awaitingDiff = nil
+            emitEncodedFrame(item)
+        }
         scheduleIdleTimerIfNeeded()
     }
 
     private func recordChange(us: UInt64, rects: [CGRect]?) {
-        if pendingChanges.count >= Self.maxPendingChanges {
+        guard hybrid else { return }  // the sharp layer may have failed during a diff
+        if pendingChanges.count >= Self.maxPendingChanges, us > lastSubmittedUs {
             // Changes up to the newest submitted capture belong to encodes in flight; everything
             // newer becomes one full-frame marker, stamped with the newest capture it replaces (a
             // diff finishing now can be older than changes already recorded without one).
@@ -824,16 +807,29 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         }
     }
 
-    private func drainAwaitingDiff() {
-        while let item = awaitingDiff.first {
-            if let oldestDiff = inFlightDiffs.first, oldestDiff <= item.captureUs { break }
-            awaitingDiff.removeFirst()
+    /// Preserve wire order and leave comparisons for newer captures alone.
+    private func flushWaitingFrame() {
+        guard let waiting = awaitingDiff else { return }
+        while let job = diffs.fallback(through: waiting.captureUs) {
+            recordChange(us: job.us, rects: job.bounds)
+        }
+        awaitingDiff = nil
+        emitEncodedFrame(waiting)
+    }
+
+    private func deliverBase(_ item: PendingEncoded) {
+        // Don't queue encoded video behind a slow pixel comparison. Wait at
+        // most until the next encode completes or the idle timer fires.
+        flushWaitingFrame()
+        if hybrid, diffs.needsDiff(through: item.captureUs) {
+            awaitingDiff = item
+        } else {
             emitEncodedFrame(item)
         }
     }
 
     private func emitEncodedFrame(_ item: PendingEncoded) {
-        let r = item.isRefresh ? nil : takeRects(upTo: item.captureUs, keyframe: item.keyframe)
+        let r = item.isRefresh || !hybrid ? nil : takeRects(upTo: item.captureUs, keyframe: item.keyframe)
         if let r { stats.rectFrames += 1; stats.rectCount += r.count }
         if hybrid, r == nil {
             // A full update (keyframe, or too many / too large rects) replaces the whole canvas,
@@ -895,7 +891,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private func takeRects(upTo: UInt64, keyframe: Bool) -> [FrameRect]? {
         let taken = pendingChanges.filter { $0.us <= upTo }
         pendingChanges.removeAll { $0.us <= upTo }
-        if keyframe || !hybrid || taken.contains(where: { $0.rects == nil }) { return nil }
+        if keyframe || taken.contains(where: { $0.rects == nil }) { return nil }
         // Nothing changed since the last frame sent (e.g. a re-encode of a buffer whose changes an
         // earlier frame already carried): decode only (§3.1 bit3 with n = 0). A full update here
         // would paste 4:2:0 over the sharp layer.
@@ -998,11 +994,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
                 self.stats.encodeMs.append(ms)
                 let item = PendingEncoded(data: data, keyframe: key, captureUs: f.us, isRefresh: isRefresh,
                                           callbackUs: f.cb, submitUs: submitUs, encodedUs: encodedUs)
-                if !self.awaitingDiff.isEmpty || (self.inFlightDiffs.first.map { $0 <= f.us } ?? false) {
-                    self.awaitingDiff.append(item)
-                } else {
-                    self.emitEncodedFrame(item)
-                }
+                self.deliverBase(item)
                 self.pump()
                 self.scheduleIdleTimerIfNeeded()
             }
@@ -1020,10 +1012,10 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         let now = hostTimeMicros()
         if debugSharp, now - lastWhyLog > 500_000 {
             lastWhyLog = now
-            log("debug: sharp? hybrid=\(hybrid) encodingSharp=\(sharpEncoding) baseEncoding=\(encoding) dirty=\(dirty) dirtySinceSharp=\(dirtySinceSharp) haveEnc=\(sharpEncoder != nil) haveSharpCapture=\(sharpFilter != nil && sharpConfig != nil) inFlightDiffs=\(inFlightDiffs.count) sigAgo=\((now - lastSignificantAt) / 1000)ms newAgo=\((now - lastNewFrameAt) / 1000)ms sinceSharp=\((now - lastSharpAt) / 1000)ms canSend=\(canSend())")
+            log("debug: sharp? hybrid=\(hybrid) encodingSharp=\(sharpEncoding) baseEncoding=\(encoding) dirty=\(dirty) dirtySinceSharp=\(dirtySinceSharp) haveEnc=\(sharpEncoder != nil) haveSharpCapture=\(sharpFilter != nil && sharpConfig != nil) inFlightDiffs=\(diffs.count) sigAgo=\((now - lastSignificantAt) / 1000)ms newAgo=\((now - lastNewFrameAt) / 1000)ms sinceSharp=\((now - lastSharpAt) / 1000)ms canSend=\(canSend())")
         }
         guard hybrid, running, !sharpEncoding, encoding == 0, !dirty, dirtySinceSharp,
-              inFlightDiffs.isEmpty, awaitingDiff.isEmpty,
+              diffs.isEmpty, awaitingDiff == nil,
               sharpEncoder != nil, let filter = sharpFilter, let cfg = sharpConfig, latest != nil,
               now - lastSignificantAt >= sharpDelayUs,
               canSend() else { return }
@@ -1072,7 +1064,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             sharpFailed(encoder: false, wasSig: wasSig, prevSmall: prevSmall)
             return
         }
-        if debugRects > 0 { log("debug: sharp screenshot us=\(sUs) lastBase=\(lastBaseCaptureUs)") }
+        if debugRects > 0 { log("debug: sharp screenshot us=\(sUs) lastBase=\(latest?.us ?? 0)") }
         // Base frames captured since the request (`sharpCaptureUs`, set in maybeSendSharp) have been
         // collecting in rectsDuringSharp / fullDuringSharp (noteChange): they're patched on top.
         // Tag as BT.709 so VideoToolbox converts with the matrix only. SCK tags BGRA as sRGB, which
@@ -1164,6 +1156,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         sharpConfig = nil
         rectsDuringSharp = []
         fullDuringSharp = false
+        pendingChanges = []
         hybridActive = false
         // The menu shouldn't keep reporting hybrid. Only the live session's pipeline gets here
         // (callers are gated on `running` and `sessionGen`), and HostStatus has one viewer.
@@ -1210,8 +1203,10 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 
     /// Diagnostic: compares the same pixel in the base (420v from SCK) and sharp (BGRA) buffers.
     private func logColorSample(base: CVPixelBuffer, sharp: CVPixelBuffer) {
-        CVPixelBufferLockBaseAddress(base, .readOnly); CVPixelBufferLockBaseAddress(sharp, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(sharp, .readOnly); CVPixelBufferUnlockBaseAddress(base, .readOnly) }
+        guard CVPixelBufferLockBaseAddress(base, .readOnly) == kCVReturnSuccess else { return }
+        defer { CVPixelBufferUnlockBaseAddress(base, .readOnly) }
+        guard CVPixelBufferLockBaseAddress(sharp, .readOnly) == kCVReturnSuccess else { return }
+        defer { CVPixelBufferUnlockBaseAddress(sharp, .readOnly) }
         guard CVPixelBufferGetPlaneCount(base) == 2, let yP = CVPixelBufferGetBaseAddressOfPlane(base, 0), let cP = CVPixelBufferGetBaseAddressOfPlane(base, 1),
               let bP = CVPixelBufferGetBaseAddress(sharp) else { return }
         var out: [String] = []
@@ -1240,6 +1235,11 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     /// refinement, or fast-mode idle refinement), or nil when nothing is pending.
     private func nextIdleDelayUs(now: UInt64) -> UInt64? {
         guard running else { return nil }
+        // A still desktop may never produce another frame to flush this one.
+        // This is also no later than the normal backpressure retry.
+        if let waiting = awaitingDiff {
+            return CaptureDiffQueue.remainingWaitUs(encodedUs: waiting.encodedUs, now: now)
+        }
         // 1. Network backpressure retry for a pending base frame.
         if dirty && encoding < maxInFlight && latest != nil {
             return 25_000
@@ -1249,7 +1249,7 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         // 2. Hybrid sharp refinement.
         if hybrid {
             guard !sharpEncoding, dirtySinceSharp, sharpEncoder != nil, sharpFilter != nil, sharpConfig != nil,
-                  inFlightDiffs.isEmpty, awaitingDiff.isEmpty else { return nil }
+                  diffs.isEmpty else { return nil }
             let screenArea = frameSize.width * frameSize.height
             let wantSmall = smallAreaSinceSharp > screenArea * 0.03
             guard significantSinceSharp || wantSmall else { return nil }
@@ -1305,6 +1305,9 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     private func onIdleTimerFired() {
         idleTimerDeadlineUs = .max
         guard running else { cancelIdleTimer(); return }
+        if let waiting = awaitingDiff, CaptureDiffQueue.remainingWaitUs(encodedUs: waiting.encodedUs, now: hostTimeMicros()) == 0 {
+            flushWaitingFrame()
+        }
         resumeSharpIfDue(now: hostTimeMicros())
         if dirty {
             pump()
