@@ -8,7 +8,15 @@ final class AppSound {
     private var links: [UUID: SessionLink] = [:]
     private var later: DispatchWorkItem?
     private var route: DispatchWorkItem?
-    private lazy var audio = SharedAudio(activate: { Self.activate($0) }, output: { [weak self] id, action in
+    // The system may wait for the audio device. Keep that wait off the UI thread,
+    // and finish each request before a later mute or reconnect changes the session.
+    private static let sessionQueue = DispatchQueue(label: "dev.getglide.ios.audio-session", qos: .userInitiated)
+    private lazy var audio = SharedAudio(activate: { on, done in
+        Self.sessionQueue.async {
+            let success = Self.activate(on)
+            DispatchQueue.main.async { done(success) }
+        }
+    }, output: { [weak self] id, action in
         self?.links[id]?.setSoundOutput(action)
     }, retry: { [weak self] in self?.retry() })
 
@@ -88,7 +96,7 @@ final class AppSound {
     }
 
     /// Sound plays next to other apps' sound, also with the ringer off: it was asked for by connecting.
-    private static func activate(_ on: Bool) -> Bool {
+    nonisolated private static func activate(_ on: Bool) -> Bool {
         let a = AVAudioSession.sharedInstance()
         do {
             if on { try a.setCategory(.playback, mode: .default, options: [.mixWithOthers]) }
