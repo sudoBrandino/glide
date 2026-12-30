@@ -203,7 +203,7 @@ def keys(folder):
         return any(l.startswith(f"now {SAMPLE!r}") for l in window.lines)
 
     try:
-        if not check(v.wait_for(r"connected to .*\(\d+x\d+"), "the viewer's window connects without pairing again"):
+        if not check(v.wait_for(r"\bconnected via TCP \([1-9]\d*x[1-9]\d* "), "the viewer's window connects without pairing again"):
             return
         viewer, began = until(lambda: user.FindWindowW("GlideViewer", None)), time.monotonic()
         # It says its first line once it is there. The first start on a new machine takes 1 to 2 s.

@@ -3883,13 +3883,15 @@ pub(crate) mod tests {
         use crate::paste::{End, PasteError, ThreadWaiter};
         use crate::protocol::{FileMsg, CAP_FILES, CAP_FILE_CLIP, CAP_VIEWER_FILE_CLIP, FILE_CAPS_CLIP, FILE_CAPS_PASTE};
         let caps = CAP_CLIPBOARD_SWITCH | CAP_FILES | CAP_FILE_CLIP | CAP_VIEWER_FILE_CLIP;
-        let mut f = Files::with("switch", caps, None, None, true);
+        // Prepare both large pastes before the session starts its viewer idle timer.
+        let dir = Files::prepare("switch");
+        let (there, here) = (dir.join("there/big.bin"), dir.join("here/big.bin"));
+        for p in [&there, &here] {
+            std::fs::File::create(p).unwrap().set_len(40 << 20).unwrap();
+        }
+        let mut f = Files::connect(dir, caps, None, None, true);
         let copied = Copied::start(End::Host, crate::files::Limits::default(), f.send.clone(), || false, |_| {}).unwrap();
         let _ = f.copied.set(copied.clone());
-        let (there, here) = (f.dir.join("there/big.bin"), f.dir.join("here/big.bin"));
-        for p in [&there, &here] {
-            std::fs::write(p, vec![7; 40 << 20]).unwrap();
-        }
         f.begin();
         // Off when it connected: offered all the same, but nothing is announced or taken.
         assert_eq!(f.flags.unwrap() & (FILE_CAPS_CLIP | FILE_CAPS_PASTE), FILE_CAPS_CLIP | FILE_CAPS_PASTE);
@@ -3987,8 +3989,10 @@ pub(crate) mod tests {
         }
 
         fn with(name: &str, caps: u32, perms: Option<crate::cloud::Permissions>, audit: Option<Arc<AuditQueue>>, promises: bool) -> Files {
-            use crate::files::*;
-            use crate::protocol::FileMsg;
+            Self::connect(Self::prepare(name), caps, perms, audit, promises)
+        }
+
+        fn prepare(name: &str) -> std::path::PathBuf {
             let dir = std::env::temp_dir().join(format!("glide-session-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             for d in ["here/folder", "there"] {
@@ -3996,6 +4000,12 @@ pub(crate) mod tests {
             }
             std::fs::write(dir.join("there/note.txt"), "from the host").unwrap();
             std::fs::write(dir.join("here/folder/a.txt"), "from the viewer").unwrap();
+            dir
+        }
+
+        fn connect(dir: std::path::PathBuf, caps: u32, perms: Option<crate::cloud::Permissions>, audit: Option<Arc<AuditQueue>>, promises: bool) -> Files {
+            use crate::files::*;
+            use crate::protocol::FileMsg;
             let desk = Fake::default();
             desk.desk().downloads = Some(dir.join("there/in"));
             desk.desk().promises = promises;
