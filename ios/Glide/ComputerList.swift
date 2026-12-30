@@ -11,6 +11,9 @@ struct ComputerList: View {
     @State private var window: UIWindow?
     @State private var sheet: Sheet?
     @State private var question: ComputerQuestion?
+    @State private var searching = false
+    @State private var search = ComputerSearch()
+    @FocusState private var typing: Bool
 
     private enum Sheet: Identifiable {
         case add, settings, details(SavedConnection)
@@ -27,10 +30,11 @@ struct ComputerList: View {
         Group {
             if app.computers.isEmpty {
                 StartPage(nearby: nearby, pair: pair, settings: { open(.settings) }, add: { open(.add) })
-            } else { list }
+                    .ignoresSafeArea(.keyboard)
+            } else if searching {
+                quickConnect
+            } else { list.ignoresSafeArea(.keyboard) }
         }
-        // Only a sheet has a field: what is behind it stays where it is.
-        .ignoresSafeArea(.keyboard)
         .background(Theme.page.ignoresSafeArea())
         .background(WindowReader { window = $0 })
         .sheet(item: $sheet) { s in
@@ -43,6 +47,7 @@ struct ComputerList: View {
         .asks($question)
         .alert("Glide", isPresented: Binding(get: { app.problem != nil }, set: { if !$0 { app.problem = nil } })) { Button("OK") {} } message: { Text(app.problem ?? "") }
         .onAppear(perform: look)
+        .onChange(of: app.computers.isEmpty) { _, empty in if empty { endSearch() } }
         .onChange(of: looks) { _, _ in look() }
         .onChange(of: phase) { _, p in
             guard p == .active else { return }
@@ -55,36 +60,145 @@ struct ComputerList: View {
 
     private var list: some View {
         GeometryReader { g in
-            let shapes = app.computers.map { ScreenRows.shape(app.picture($0)?.size ?? .zero) }
+            // Rows and their contents must come from the same revision of the list.
+            let computers = app.computers
+            let byName = Dictionary(grouping: computers) { $0.name.lowercased() }
+            let shapes = computers.map { ScreenRows.shape(app.picture($0)?.size ?? .zero) }
             let rows = ScreenRows.rows(shapes, in: g.size, single: typeSize.isAccessibilitySize)
             ScrollView {
                 VStack(spacing: 30) {
                     ForEach(rows, id: \.items) { r in
                         HStack(alignment: .top, spacing: ScreenRows.gap) {
-                            ForEach(app.computers[r.items].indices, id: \.self) { i in tile(app.computers[i], width: r.height * shapes[i], height: r.height, first: i == r.items.lowerBound, alone: r.items.count == 1) }
+                            ForEach(r.items, id: \.self) { i in
+                                let c = computers[i]
+                                tile(c, duplicate: (byName[c.name.lowercased()]?.count ?? 0) > 1,
+                                     width: r.height * shapes[i], height: r.height, first: i == r.items.lowerBound, alone: r.items.count == 1)
+                                    .id(c.id)
+                            }
                         }
                     }
                 }
                 // One alone is where its session will be.
-                .padding(.top, app.computers.count == 1 ? max(g.size.height * 0.42 - (rows.first?.height ?? 0) / 2, 0) : 0)
-                .padding(.bottom, 90)
+                .padding(.top, computers.count == 1 ? max(g.size.height * 0.42 - (rows.first?.height ?? 0) / 2, 0) : 0)
+                .padding(.bottom, 16)
                 .frame(maxWidth: .infinity)
             }
             .scrollBounceBehavior(.basedOnSize)
         }
         .safeAreaInset(edge: .top, spacing: 0) { Color.clear.frame(height: 0).background(Theme.page.opacity(0.9)) }
-        .overlay(alignment: .bottom) {
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             HStack {
                 RoundButton(title: "Settings", symbol: "gearshape") { open(.settings) }.keyboardShortcut(",")
+                Spacer()
+                RoundButton(title: "Find a Computer", symbol: "magnifyingglass") {
+                    if listIsActive { searching = true }
+                }.keyboardShortcut("f")
                 Spacer()
                 RoundButton(title: "Add a Computer", symbol: "plus") { open(.add) }.keyboardShortcut("n")
             }
             .padding(.horizontal, 20).padding(.vertical, 12)
+            .background(Theme.page)
         }
     }
 
-    private func tile(_ c: SavedConnection, width: CGFloat, height: CGFloat, first: Bool, alone: Bool) -> some View {
-        ComputerTile(computer: c, picture: app.picture(c), isSilent: app.silent.contains(c.id), when: when(c), alone: alone, margin: first ? 20 : 12,
+    // MARK: Quick connect
+
+    private var quickConnect: some View {
+        let (results, submission) = search.results(in: app.computers)
+        return VStack(spacing: 0) {
+            searchBar(submission: submission)
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    if results.isEmpty {
+                        Text(search.favoritesOnly ? "No matching favorites" : "No matching computers")
+                            .font(.headline).padding(.top, 24)
+                        if search.favoritesOnly, !app.computers.contains(where: \.favorite) {
+                            Text("Touch and hold a computer’s screen in the list and choose Favorite.")
+                                .foregroundStyle(Theme.faint).multilineTextAlignment(.center).padding(.top, 4)
+                        }
+                        Button("Show all computers") { search = ComputerSearch() }
+                            .buttonStyle(PillButton(isBlue: false)).padding(.top, 12)
+                    }
+                    ForEach(results, id: \.id) { c in
+                        result(c, canSubmit: submission != nil)
+                        Divider()
+                    }
+                }
+            }
+            .id(search)
+            .scrollDismissesKeyboard(.interactively)
+        }
+        .padding(.horizontal, 16).frame(maxWidth: 620)
+        .onAppear { typing = true }
+    }
+
+    private func searchBar(submission: SavedConnection?) -> some View {
+        HStack(spacing: 4) {
+            HStack(spacing: 0) {
+                Button { if listIsActive { typing = true } } label: {
+                    Image(systemName: "magnifyingglass").frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("Find a Computer").keyboardShortcut("f")
+                TextField("Name or address", text: $search.query)
+                    .font(.body)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .focused($typing).submitLabel(submission != nil ? .go : .search)
+                    .onSubmit {
+                        guard searching, listIsActive, let c = submission, search.results(in: app.computers).submission == c else { return }
+                        endSearch()
+                        connect(c)
+                    }
+                    .accessibilityIdentifier("computer-search")
+                if !search.query.isEmpty {
+                    Button { search.query = ""; typing = true } label: {
+                        Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44)
+                    }.accessibilityLabel("Clear search")
+                }
+            }
+            .foregroundStyle(Theme.ink).background(Theme.quiet, in: RoundedRectangle(cornerRadius: 14))
+            Button { if listIsActive { search.favoritesOnly.toggle() } } label: {
+                Image(systemName: search.favoritesOnly ? "star.fill" : "star").frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("Favorites only").accessibilityAddTraits(search.favoritesOnly ? .isSelected : [])
+            .keyboardShortcut("f", modifiers: [.command, .shift])
+            Button { if listIsActive { endSearch() } } label: {
+                Image(systemName: "xmark").frame(width: 44, height: 44)
+            }.accessibilityLabel("Close search").keyboardShortcut(.cancelAction)
+        }
+        .font(.system(size: 19, weight: .medium))
+        .padding(.vertical, 12)
+    }
+
+    private func result(_ c: SavedConnection, canSubmit: Bool) -> some View {
+        Button {
+            guard searching, listIsActive, search.results(in: app.computers).matches.contains(c) else { return }
+            endSearch()
+            connect(c)
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(c.name).font(.headline)
+                    Text(c.address).font(.subheadline).foregroundStyle(Theme.faint)
+                    if app.silent.contains(c.id) { Text("Didn’t answer").font(.subheadline) }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                if c.favorite { Image(systemName: "star.fill").accessibilityLabel("Favorite") }
+                if canSubmit { Image(systemName: "return").foregroundStyle(Theme.accent).accessibilityHidden(true) }
+            }
+            .padding(.vertical, 12).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).accessibilityHint("Connects").accessibilityIdentifier("computer-result")
+    }
+
+    private func endSearch() {
+        typing = false
+        searching = false
+        search = ComputerSearch()
+    }
+
+    private func tile(_ c: SavedConnection, duplicate: Bool, width: CGFloat, height: CGFloat, first: Bool, alone: Bool) -> some View {
+        ComputerTile(computer: c, duplicate: duplicate, picture: app.picture(c), isSilent: app.silent.contains(c.id), when: when(c), alone: alone, margin: first ? 20 : 12,
                      size: CGSize(width: width, height: height), connect: { connect(c) }, details: { open(.details(c)) }) {
             Button { connect(c) } label: { Label("Connect", systemImage: "play") }
             Button { open(.details(c)) } label: { Label("Details", systemImage: "info.circle") }
@@ -121,8 +235,20 @@ struct ComputerList: View {
 
     // MARK: What the buttons do
 
-    // The shortcuts also arrive while a sheet is open.
-    private func open(_ s: Sheet) { if sheet == nil { sheet = s } }
+    // Shortcuts can reach this view behind a SwiftUI sheet or a full-screen UIKit session.
+    private var listIsActive: Bool {
+        guard phase == .active, sheet == nil, question == nil, app.problem == nil,
+              let window, window.isKeyWindow, let root = window.rootViewController else { return false }
+        return root.presentedViewController == nil
+    }
+
+    private func open(_ s: Sheet) {
+        // Details can also come from a context menu that is still closing.
+        if case let .details(c) = s {
+            guard sheet == nil, app.computers.contains(c) else { return }
+        } else if !listIsActive { return }
+        sheet = s
+    }
 
     private func add(_ c: SavedConnection, announced: Bool) {
         sheet = nil
@@ -130,7 +256,7 @@ struct ComputerList: View {
     }
 
     private func connect(_ c: SavedConnection) {
-        guard let m = app.session(for: c) else { return }
+        guard app.computers.contains(c), let m = app.session(for: c) else { return }
         SessionController.open(m, in: window)
     }
 }
@@ -138,6 +264,7 @@ struct ComputerList: View {
 /// One computer: its screen connects, its name opens the details.
 private struct ComputerTile<Actions: View>: View {
     var computer: SavedConnection
+    var duplicate: Bool
     var picture: UIImage?
     var isSilent: Bool
     var when: String
@@ -150,6 +277,11 @@ private struct ComputerTile<Actions: View>: View {
     @ViewBuilder var actions: Actions
     @State private var press = PressLength()
     @Environment(\.dynamicTypeSize) private var typeSize
+
+    // For an unrenamed host on two ports, the address alone already includes the name.
+    private var title: String { duplicate && computer.name == computer.target?.host ? computer.address : computer.name }
+    private var needsAddress: Bool { duplicate && title != computer.address }
+    private var label: String { needsAddress ? "\(title), \(computer.address)" : title }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -167,11 +299,11 @@ private struct ComputerTile<Actions: View>: View {
                 if !down { DispatchQueue.main.async { press.forget() } }
             })
             .contextMenu { actions }
-            .accessibilityLabel(computer.name).accessibilityValue(when).accessibilityHint("Connects")
+            .accessibilityLabel(label).accessibilityValue(when).accessibilityHint("Connects")
             .accessibilityIdentifier("computer")
             Button(action: details) {
                 Group {
-                    if alone, size.width < 600, !typeSize.isAccessibilitySize {
+                    if alone, !duplicate, size.width < 600, !typeSize.isAccessibilitySize {
                         HStack(alignment: .firstTextBaseline) {
                             name
                             Spacer(minLength: 12)
@@ -180,6 +312,10 @@ private struct ComputerTile<Actions: View>: View {
                     } else {
                         VStack(alignment: .leading, spacing: 1) {
                             name
+                            if needsAddress, when != computer.address {
+                                Text(computer.address).font(.subheadline).foregroundStyle(Theme.faint)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                             time
                         }
                     }
@@ -190,14 +326,14 @@ private struct ComputerTile<Actions: View>: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Details of \(computer.name)")
+            .accessibilityLabel("Details of \(label)")
         }
         .foregroundStyle(Theme.ink)
     }
 
     private var name: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text(computer.name).font(alone ? .title2.weight(.bold) : .headline).lineLimit(typeSize.isAccessibilitySize ? 3 : 1).truncationMode(.middle)
+            Text(title).font(alone ? .title2.weight(.bold) : .headline).lineLimit(duplicate ? nil : typeSize.isAccessibilitySize ? 3 : 1).truncationMode(.middle)
             Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Theme.faint)
         }
     }
