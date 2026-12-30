@@ -3,9 +3,14 @@ import AppKit
 import Testing
 @testable import glide_host
 
-/// Files copied on another computer, on a pasteboard of this Mac (PROTOCOL.md §6.7, §6.8). Not the person's own one.
-@Suite(.serialized) @MainActor struct PastePromiseTests {
-    private let pb = NSPasteboard.withUniqueName()
+extension ClipboardHolderTests {
+    /// Files copied on another computer, on a private pasteboard of this Mac (PROTOCOL.md §6.7, §6.8).
+    @Suite @MainActor struct PastePromiseTests {
+        private let pb = NSPasteboard.withUniqueName()
+    }
+}
+
+extension ClipboardHolderTests.PastePromiseTests {
     private final class Count { var n = 0 }
 
     private func read() -> [URL] { (pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? [] }

@@ -5,6 +5,21 @@ signed builds. The day-to-day steps (version bump, changelog, tag) are in
 [CONTRIBUTING.md](../CONTRIBUTING.md#versions-and-releases); IT administrators deploying a release
 want [DEPLOYMENT.md](DEPLOYMENT.md).
 
+## Desktop and iOS checks
+
+Prepare the desktop packages and run the iPhone and iPad walkthroughs in parallel. Record the full commit
+and results for each. Keep required checks, reviews, signing and package verification in place.
+
+- For Mac, Windows and Linux, use the desktop CI and release checks below. A delayed or unavailable iOS
+  simulator alone does not block a desktop release. Investigate failures in shared code before releasing
+  any affected platform.
+- For iPhone and iPad, run the [simulator workflow](../ios/README.md#test) on the distribution revision.
+  Verify logic, both device jobs and their mock-host checks before TestFlight or App Store distribution.
+  A desktop tag does not distribute an iOS build.
+
+Use local builds and focused tests for fast feedback on trusted commits. Keep untrusted pull requests,
+privileged installation tests and release signing on isolated hosted machines.
+
 ## What the release workflow does
 
 Pushing a tag `vX.Y.Z` runs [`.github/workflows/release.yml`](../.github/workflows/release.yml):
