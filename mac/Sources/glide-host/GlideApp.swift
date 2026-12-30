@@ -180,7 +180,7 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         guard h.isOn else { return ("Not shared.", "Turn On…") }
         let s = HostStatus.shared.snapshot
         if let v = s.viewer { return ("\(v.cloudUser?.label ?? v.name) is connected.", "Settings…") }
-        if Hosting.permissionsMissing { return ("Can be controlled, but a permission is missing.", "Fix…") }
+        if Hosting.permissionsMissing { return ("Check permissions to share this Mac.", "Fix…") }
         if let e = s.serverError { return ("\(e)", "Settings…") }
         if h.wontStartAtLogin { return ("Can be controlled, but Glide won't start when you log in.", "Settings…") }
         let n = s.pairedViewers.count
@@ -334,6 +334,7 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         switch c {
         case let .resolution(r): changeViewerSettings { $0.streamResolution = r }
         case let .frameRate(f): changeViewerSettings { $0.maxFrameRate = f }
+        case let .bitrate(b): changeViewerSettings { $0.bitratePreset = b }
         case .toggleClipboard: changeViewerSettings { $0.clipboard.toggle() }
         case .togglePinBar: changeViewerSettings { $0.pinConnectionBar.toggle() }
         case .toggleModifierMapping:
@@ -537,6 +538,7 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
     @objc private func refreshPicture(_ sender: Any?) { session?.perform(.refreshPicture) }
 
     @objc private func showSettingsMenu(_ sender: Any?) { showSettings() }
+    @objc private func showUpdate(_ sender: NSMenuItem) { AppUpdates.shared.openFromMenu(sender) }
 
     @objc private func toggleAllowControl(_ sender: Any?) {
         if Hosting.shared.isOn { Hosting.shared.confirmTurnOff() } else { showSettings(tab: .thisComputer) }
@@ -571,6 +573,9 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
+        case #selector(showUpdate(_:)):
+            AppUpdates.shared.configure(item)
+            return true
         case #selector(disconnect(_:)), #selector(reconnect(_:)), #selector(showSessionMenu(_:)): return session != nil
         case #selector(toggleKeyboard(_:)):
             item.title = session?.keyboardReleased == true ? "Capture Keyboard" : "Release Keyboard"
@@ -612,6 +617,7 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
 
         let app = submenu("Glide")
         add(app, "About Glide", #selector(showAbout(_:)), target: self)
+        add(app, "Check for Updates…", #selector(showUpdate(_:)), target: self)
         app.addItem(.separator())
         add(app, "Settings…", #selector(showSettingsMenu(_:)), ",", target: self)
         add(app, "Allow This Computer to Be Controlled", #selector(toggleAllowControl(_:)), target: self)

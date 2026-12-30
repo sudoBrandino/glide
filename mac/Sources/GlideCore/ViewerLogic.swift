@@ -5,6 +5,59 @@ import Foundation
 // USB HID usages with the modifier remap, pointer normalization over the drawn video, scroll
 // conversion, ClientHello contents, reconnect timing and status texts.
 
+/// CursorShape and CursorShapeRef (§3). Visibility is independent of the selected shape.
+public struct ViewerCursorCache {
+    // The host forgets the same definitions when the viewer has to start over.
+    public static let maxShapes = 1024
+    public static let maxBytes = 64 << 20
+
+    public struct Shape: Equatable, Sendable {
+        public let w: Int, h: Int, hotX: Int, hotY: Int
+        /// Top-down BGRA, premultiplied once for Core Graphics.
+        public let bgra: Data
+    }
+
+    private var shapes: [UInt32: Shape] = [:]
+    private var bytes = 0
+    private var selected: UInt32?
+    public var current: Shape? { selected.flatMap { shapes[$0] } }
+
+    public init() {}
+
+    /// Return to the system arrow without forgetting definitions the host can still reference.
+    public mutating func clearSelection() { selected = nil }
+
+    /// Both operations return a shape only when the displayed image or hotspot changes.
+    public mutating func select(_ id: UInt32) -> Shape? {
+        guard selected != id, let shape = shapes[id] else { return nil }
+        selected = id
+        return shape
+    }
+
+    public mutating func define(_ id: UInt32, w: UInt16, h: UInt16, hotX: UInt16, hotY: UInt16, bgra: Data) -> Shape? {
+        guard (1...256).contains(w), (1...256).contains(h), bgra.count == Int(w) * Int(h) * 4 else { return nil }
+        var pixels = bgra
+        pixels.withUnsafeMutableBytes { (p: UnsafeMutableRawBufferPointer) in
+            for i in stride(from: 0, to: p.count, by: 4) {
+                let a = Int(p[i + 3])
+                if a == 255 { continue }
+                for c in i..<(i + 3) { p[c] = UInt8((Int(p[c]) * a + 127) / 255) }
+            }
+        }
+        let shape = Shape(w: Int(w), h: Int(h), hotX: Int(min(hotX, w - 1)), hotY: Int(min(hotY, h - 1)), bgra: pixels)
+        if shapes[id] == shape { return select(id) }
+        if let old = shapes.removeValue(forKey: id) { bytes -= old.bgra.count }
+        if shapes.count >= Self.maxShapes || bytes + pixels.count > Self.maxBytes {
+            shapes.removeAll()
+            bytes = 0
+        }
+        shapes[id] = shape
+        bytes += pixels.count
+        selected = id
+        return shape
+    }
+}
+
 /// macOS virtual key code (kVK_*) -> USB HID Keyboard page (0x07) usage: the inverse of
 /// `HIDKeymap`, so a key typed here lands on the same key at the host.
 public enum MacKeymap {
@@ -115,20 +168,19 @@ public enum PointerMath {
     }
 
     /// Where to draw a video of `content` pixels in `bounds` (points) on a screen with `scale` pixels per
-    /// point, on whole pixels, and how many of them a video pixel gets each way. A video that nearly
-    /// fills the view, once or as a whole multiple, is drawn exactly so, with a thin black border: that
-    /// beats text blurred by a 1.01x resize (as in the Windows viewer). A multiple is smoothed by macOS, but
-    /// evenly. `times` 0: resized to fit.
+    /// point, on whole pixels, and how many of them a video pixel gets each way. Use a whole
+    /// multiple when it fills at least 15/16 of the limiting axis. Ignore the bars on the other
+    /// axis, as in the Windows viewer. `times` 0: resized to fit.
     public static func videoRect(content: CGSize, in bounds: CGRect, scale: CGFloat) -> (rect: CGRect, times: Int) {
         let bw = (bounds.width * scale).rounded(), bh = (bounds.height * scale).rounded()
         guard content.width > 0, content.height > 0, bw >= 1, bh >= 1, scale > 0 else { return (bounds, 0) }
         var times = Int(min(bw / content.width, bh / content.height))
         var w = content.width * CGFloat(times), h = content.height * CGFloat(times)
-        if times == 0 || bw - w > (bw / 16).rounded(.down) || bh - h > (bh / 16).rounded(.down) {
+        if times == 0 || (bw - w > (bw / 16).rounded(.down) && bh - h > (bh / 16).rounded(.down)) {
             times = 0
             let k = min(bw / content.width, bh / content.height)
-            w = min((content.width * k).rounded(), bw)
-            h = min((content.height * k).rounded(), bh)
+            w = max(1, min((content.width * k).rounded(), bw))
+            h = max(1, min((content.height * k).rounded(), bh))
         }
         let x = ((bw - w) / 2).rounded(.down), y = ((bh - h) / 2).rounded(.down)
         return (CGRect(x: bounds.minX + x / scale, y: bounds.minY + y / scale, width: w / scale, height: h / scale), times)
@@ -160,6 +212,7 @@ public struct ScrollAccumulator {
     /// Touchpad / precise points per notch (the host scrolls 48 px per precise notch, §3.6).
     public var pointsPerNotch: Double = 48
     private var rest = (x: 0.0, y: 0.0)
+    private var lastPrecise: Bool?
 
     public init() {}
 
@@ -168,14 +221,20 @@ public struct ScrollAccumulator {
     /// content down = scroll up, which is `MouseWheel` dy > 0; positive X = content right = scroll
     /// left, so dx is negated. nil when nothing reaches 1/120 notch yet.
     public mutating func add(dx: Double, dy: Double, precise: Bool) -> (dx: Float, dy: Float)? {
-        guard dx.isFinite, dy.isFinite else { return nil }
-        let k = precise ? 1 / pointsPerNotch : 1
-        rest.x += -dx * k
-        rest.y += dy * k
-        let qx = (rest.x * 120).rounded(.towardZero), qy = (rest.y * 120).rounded(.towardZero)
+        guard dx.isFinite, dy.isFinite, dx != 0 || dy != 0 else { return nil }
+        // Keep the remainder in wheel units. At 48 points per notch, each point is exactly
+        // 2.5 units. A trackpad's last fraction mustn't turn a wheel detent into 119 units.
+        let units = precise ? 120 / pointsPerNotch : 120
+        let x = -dx * units, y = dy * units
+        guard units > 0, x.isFinite, y.isFinite else { return nil }
+        if lastPrecise != precise { rest = (0, 0) }
+        lastPrecise = precise
+        rest.x += x
+        rest.y += y
+        let qx = rest.x.rounded(.towardZero), qy = rest.y.rounded(.towardZero)
         guard qx != 0 || qy != 0 else { return nil }
-        rest.x -= qx / 120
-        rest.y -= qy / 120
+        rest.x -= qx
+        rest.y -= qy
         let lim = Double(ClientMessage.maxWheelNotches) / 2
         return (Float(min(max(qx / 120, -lim), lim)), Float(min(max(qy / 120, -lim), lim)))
     }
@@ -322,13 +381,17 @@ public struct ReconnectBackoff: Equatable {
 
 /// User-facing texts for handshake and auth outcomes (PROTOCOL.md §1.2, §2.2).
 public enum ViewerStatusText {
+    public static func secureConnectionFailed(host: String) -> String {
+        "Couldn't establish a secure connection to \(host). Verify the address and update Glide on both devices."
+    }
+
     public static func refused(status: UInt16, version: UInt16, host: String) -> String {
         switch status {
         case GlideHandshake.statusUnsupportedVersion:
             return "\(host) speaks Glide protocol v\(version); this viewer speaks v\(GlideHandshake.version). Update the older side."
-        case GlideHandshake.statusPaused: return "\(host) is paused (not accepting viewers)."
-        case GlideHandshake.statusRateLimited: return "\(host) is rate-limiting this Mac after failed attempts; retrying."
-        default: return "\(host) refused the connection (status \(status))."
+        case GlideHandshake.statusPaused: return "\(host) isn't accepting connections. Resume Glide there if paused, or ask its administrator about local access."
+        case GlideHandshake.statusRateLimited: return "\(host) blocked new attempts after too many failures. Wait a moment before trying again."
+        default: return "\(host) refused the connection (status \(status)). Check whether Glide allows connections there."
         }
     }
 
@@ -344,8 +407,8 @@ public enum ViewerStatusText {
         case .ok: return "Paired with \(host)."
         case .unknownViewer: return "\(host) doesn't recognize this Mac. \(startPairing(type)); a code will appear here."
         case .pairingClosed: return pairingClosed(host: host, type: type)
-        case .declined: return "Pairing was declined on \(type.theOther)."
-        case .timeout: return "Pairing timed out (nobody confirmed the code on \(type.theOther))."
+        case .declined: return "Pairing was declined on \(type.theOther). Check with the person there before trying again."
+        case .timeout: return "Pairing timed out. \(startPairing(type)), then confirm the new code on both devices."
         case .busy: return "\(host) is busy: another device asked to pair at the same time (so \(host) stopped pairing), or another session is running. If you were pairing, start it again. \(startPairing(type)). If that wasn't you, someone else may be trying to pair."
         }
     }
@@ -380,7 +443,7 @@ public enum ViewerStatusText {
         }
         let route = peer == nil ? "" : "Online on Tailscale. "
         if paired { return route + "Paired. Ready to connect." }
-        if !mayPair { return route + "Your organization has turned off local pairing." }
+        if !mayPair { return route + "Your organization disabled local pairing. Ask your administrator for access to this computer." }
         let then: String
         switch type {
         case .windows, .linux: then = "type the code there"

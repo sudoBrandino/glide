@@ -7,6 +7,7 @@
 # valid across rebuilds: set GLIDE_SIGN_ID="<identity or hash>". The default is ad hoc ("-").
 # GLIDE_BUNDLE_ID sets the bundle identifier. See tools/build-env.sh (.dev/build.env).
 #
+# --selftest runs the native release selftest before signing.
 # Optional (used by tools/release.sh and the release workflow):
 #   GLIDE_APP_OUT=PATH            where to write the app (default: dist/Glide.app)
 #   GLIDE_HOST_ARCHS="arm64 x86_64"  build each architecture and lipo them into a universal binary
@@ -40,12 +41,40 @@ if [[ -z "${GLIDE_HOST_ARCHS:-}" ]]; then
   (cd "$ROOT/mac" && swift build -c release --build-system native >/dev/null)
   BINS+=("$ROOT/mac/.build/release/glide-host")
 else
+  host_arch="$(uname -m)"
   for arch in $GLIDE_HOST_ARCHS; do
-    # One build per architecture builds every product (glide-host, glide-selftest).
-    (cd "$ROOT/mac" && swift build -c release --build-system native \
-      --triple "$arch-apple-macosx14.0" >/dev/null)
+    # The selftest runs natively. Only glide-host goes into lipo.
+    args=(-c release --build-system native --triple "$arch-apple-macosx14.0")
+    if [[ "$arch" != "$host_arch" ]]; then
+      args+=(--product glide-host)
+    fi
+    (cd "$ROOT/mac" && swift build "${args[@]}" >/dev/null)
     BINS+=("$ROOT/mac/.build/$arch-apple-macosx/release/glide-host")
   done
+fi
+# Release builds must pass the native selftest before the app is signed. A single
+# cross-architecture build may not include a binary that can run on this machine.
+if [[ "${1:-}" == --selftest ]]; then
+  host_arch="$(uname -m)"
+  if [[ " ${GLIDE_HOST_ARCHS:-} " == *" $host_arch "* ]]; then
+    selftest="$ROOT/mac/.build/$host_arch-apple-macosx/release/glide-selftest"
+  else
+    (cd "$ROOT/mac" && swift build -c release --build-system native --product glide-selftest >/dev/null)
+    selftest="$ROOT/mac/.build/release/glide-selftest"
+  fi
+  echo "host: selftest"
+  log="$(mktemp)"
+  trap 'rm -f "$log"' EXIT
+  if "$selftest" "$ROOT/docs/test-vectors.json" > "$log" 2>&1; then
+    grep -m1 '^GLIDE_FUZZ_SEED=' "$log" || true
+    tail -1 "$log"
+  else
+    cat "$log" >&2
+    echo "glide-selftest failed (output above)" >&2
+    exit 1
+  fi
+  rm -f "$log"
+  trap - EXIT
 fi
 rm -rf "$OUT"
 mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources"
@@ -126,7 +155,9 @@ done
 # One executable: the symlinks are sealed by the bundle's signature like any other file.
 ENTITLEMENTS="$ROOT/packaging/macos/glide-host.entitlements"
 if [[ -n "${GLIDE_PROVISIONING_PROFILE:-}" ]]; then
-  ENTITLEMENTS="$(mktemp -d)/glide-host.entitlements"
+  ENTITLEMENTS_DIR="$(mktemp -d)"
+  trap 'rm -rf "$ENTITLEMENTS_DIR"' EXIT
+  ENTITLEMENTS="$ENTITLEMENTS_DIR/glide-host.entitlements"
   glide_profile_entitlements "$GLIDE_PROVISIONING_PROFILE" "$GLIDE_BUNDLE_ID" \
     "$ROOT/packaging/macos/glide-host.entitlements" "$ROOT/packaging/macos/glide-host-usb.entitlements" "$ENTITLEMENTS"
   cp "$GLIDE_PROVISIONING_PROFILE" "$OUT/Contents/embedded.provisionprofile"

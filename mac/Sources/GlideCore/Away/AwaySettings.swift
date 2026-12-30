@@ -81,9 +81,15 @@ public struct AwaySettings: Codable, Equatable, Sendable, ConfigKeys, CustomDebu
         }
     }
 
-    /// A person gave a link here.
-    public static func set(_ url: URL, _ link: AwayLink) throws {
-        try change(url) { $0 = AwaySettings(); $0.server = link.text; return true }
+    /// On iOS the switch is independent of the link. On the desktop giving a link turns it on.
+    public static func set(_ url: URL, _ link: AwayLink, keepSwitch: Bool = false) throws {
+        try change(url) {
+            let off = keepSwitch && $0.off
+            $0 = AwaySettings()
+            $0.off = off
+            $0.server = link.text
+            return true
+        }
     }
     /// A person turned it off here. That stays until a person gives a link again.
     public static func turnOff(_ url: URL) throws {

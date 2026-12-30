@@ -9,14 +9,15 @@
 //! - `apply`: write the changed fields into a config. Only fields that changed are touched, so
 //!   anything else that changed meanwhile (a pin the session thread wrote, a placement) stays.
 
+use crate::bitrate::BitratePreset;
 use crate::config::{mode_from_str, Config};
 use crate::protocol::Mode;
 use crate::view_size::StreamResolution;
 
 /// Largest transfer limit the window accepts, in GB (GiB, as Explorer counts them).
-pub const MAX_TRANSFER_GB: f64 = 16_384.0;
+pub const MAX_TRANSFER_GB: f64 = crate::files::Limits::MAX_CONFIGURED.max_total_bytes as f64 / GIB;
 /// Most files per transfer the window accepts.
-pub const MAX_FILES: u32 = 1_000_000;
+pub const MAX_FILES: u32 = crate::files::Limits::MAX_CONFIGURED.max_files;
 const GIB: f64 = (1u64 << 30) as f64;
 
 /// The pages of the window, in list order.
@@ -67,7 +68,7 @@ pub fn mode_help(m: Option<Mode>, has444: bool) -> String {
         None if has444 => "Hybrid on this PC: fast video with sharp text.",
         None => "Fast on this PC (it can't decode HEVC 4:4:4).",
         Some(Mode::Hybrid) => "Smooth video, and text sharpened to full color detail once the screen settles.",
-        Some(Mode::Fast) => "Lowest latency and bandwidth. Fine text and colored edges are a little soft.",
+        Some(Mode::Fast) => "Favors responsiveness. Fine text and colored edges can look softer.",
         Some(Mode::Sharp) => "Full color detail all the time, for text and design work. Uses more bandwidth.",
     };
     let mut s = text.to_string();
@@ -85,7 +86,7 @@ pub fn stream_resolution_help(r: StreamResolution) -> &'static str {
     match r {
         StreamResolution::Window => "The picture is sent at the size of the window that shows the other computer: full detail, and a larger window costs more to encode.",
         StreamResolution::Max2560 => "At most 2560 pixels wide, scaled up to fill a bigger window. Lower latency on 4K monitors.",
-        StreamResolution::Max1920 => "At most 1920 pixels wide, scaled up to fill a bigger window. The lowest latency and bandwidth.",
+        StreamResolution::Max1920 => "At most 1920 pixels wide. Less work to encode and decode, with less detail on large screens.",
     }
 }
 
@@ -111,6 +112,7 @@ pub struct Settings {
     pub hud: bool,
     /// None = automatic.
     pub mode: Option<Mode>,
+    pub bitrate_preset: BitratePreset,
     pub stream_resolution: StreamResolution,
     pub ctrl_as_cmd: bool,
     pub natural_scrolling: bool,
@@ -145,6 +147,7 @@ impl Settings {
             bar_pinned: c.bar_pinned,
             hud: c.hud,
             mode: c.mode.as_deref().and_then(mode_from_str),
+            bitrate_preset: c.bitrate_preset,
             stream_resolution: c.stream_resolution(),
             ctrl_as_cmd: c.ctrl_as_cmd,
             natural_scrolling: c.natural_scrolling,
@@ -167,12 +170,16 @@ impl Settings {
         }
     }
 
-    /// Defaults for everything the window edits, except what isn't a preference: start at sign-in
-    /// (left as it is), pairings, remembered displays and the allowlist (security state, not
-    /// settings; they have their own buttons).
+    /// Keep start at sign-in, pairings, remembered displays, the allowlist and the active
+    /// computer's reverse-connect choice. Reset mustn't start listening for that computer.
     pub fn reset(&self) -> Settings {
-        let d = Settings::from_config(&Config::default(), self.autostart);
-        Settings { allowed_peers: self.allowed_peers.clone(), remembered_displays: self.remembered_displays, paired: self.paired.clone(), ..d }
+        Settings {
+            accept_incoming: self.accept_incoming,
+            allowed_peers: self.allowed_peers.clone(),
+            remembered_displays: self.remembered_displays,
+            paired: self.paired.clone(),
+            ..Settings::from_config(&Config::default(), self.autostart)
+        }
     }
 }
 
@@ -240,6 +247,9 @@ impl Draft {
 
 /// Bytes → "8", "0.5", "1.25" (GiB, at most two decimals).
 pub fn format_gb(bytes: u64) -> String {
+    if bytes == 0 {
+        return "0".into();
+    }
     let s = format!("{:.2}", bytes as f64 / GIB);
     let s = s.trim_end_matches('0').trim_end_matches('.');
     if s.is_empty() || s == "0" {
@@ -313,6 +323,8 @@ pub fn validate(d: &Draft) -> Result<Settings, (Field, String)> {
         s.file_max_total_bytes = parse_gb(&d.max_size_gb).map_err(|e| (Field::MaxSize, e))?;
     }
     s.file_max_files = match d.max_files.trim().parse::<u64>() {
+        // Config permits an explicit zero. Saving an unrelated setting must preserve it.
+        Ok(0) if d.values.file_max_files == 0 => 0,
         Ok(n) if (1..=MAX_FILES as u64).contains(&n) => n as u32,
         _ => return Err((Field::MaxFiles, format!("The most files per transfer must be a whole number from 1 to {MAX_FILES}."))),
     };
@@ -350,6 +362,7 @@ pub enum Live {
     BarPinned(bool),
     /// None = automatic.
     Mode(Option<Mode>),
+    Bitrate(BitratePreset),
     StreamResolution(StreamResolution),
     CtrlAsCmd(bool),
     NaturalScrolling(bool),
@@ -392,6 +405,7 @@ pub fn diff(before: &Settings, after: &Settings, run: &Running) -> Changes {
     live(before.hud != after.hud, Live::Hud(after.hud));
     live(before.bar_pinned != after.bar_pinned, Live::BarPinned(after.bar_pinned));
     live(before.mode != after.mode, Live::Mode(after.mode));
+    live(before.bitrate_preset != after.bitrate_preset, Live::Bitrate(after.bitrate_preset));
     live(before.stream_resolution != after.stream_resolution, Live::StreamResolution(after.stream_resolution));
     live(before.ctrl_as_cmd != after.ctrl_as_cmd, Live::CtrlAsCmd(after.ctrl_as_cmd));
     live(before.natural_scrolling != after.natural_scrolling, Live::NaturalScrolling(after.natural_scrolling));
@@ -451,6 +465,7 @@ pub fn apply(c: &mut Config, before: &Settings, after: &Settings) {
         connect_at_signin,
         bar_pinned,
         hud,
+        bitrate_preset,
         ctrl_as_cmd,
         natural_scrolling,
         controllers,
@@ -522,6 +537,7 @@ pub fn to_text(d: &Draft, has444: bool) -> String {
     line(format!("connection bar pinned: {}; stats overlay: {}", b(v.bar_pinned), b(v.hud)));
     line(format!("[{}]", Page::Picture.title()));
     line(format!("mode: {} ({})", mode_label(v.mode), mode_help(v.mode, has444)));
+    line(format!("video bitrate: {}", v.bitrate_preset.title()));
     line(format!("stream resolution: {} ({})", v.stream_resolution.label(), stream_resolution_help(v.stream_resolution)));
     line(format!("remembered displays: {}", v.remembered_displays));
     line(format!("[{}]", Page::Input.title()));
@@ -598,6 +614,40 @@ mod tests {
         assert!(mode_help(Some(Mode::Sharp), false).contains("uses Fast"));
         assert!(!mode_help(Some(Mode::Fast), false).contains("uses Fast"));
         assert!(mode_help(None, true).starts_with("Hybrid"));
+    }
+
+    #[test]
+    fn bitrate_changes_live_and_resets_independently() {
+        let mut c = Config::default();
+        c.set_mode(Mode::Sharp);
+        let before = Settings::from_config(&c, false);
+        let after = Settings { bitrate_preset: BitratePreset::LowLatency, ..before.clone() };
+        let ch = diff(&before, &after, &Running::default());
+        assert_eq!(ch.live, vec![Live::Bitrate(BitratePreset::LowLatency)]);
+        assert!(ch.restart.is_empty());
+        apply(&mut c, &before, &after);
+        assert_eq!(Settings::from_config(&c, false), after);
+        assert_eq!(after.reset().bitrate_preset, BitratePreset::Automatic);
+        apply(&mut c, &after, &before);
+        assert_eq!(Settings::from_config(&c, false), before);
+    }
+
+    #[test]
+    fn changing_bitrate_preserves_explicit_zero_transfer_limits() {
+        let mut c = Config { file_max_total_bytes: 0, file_max_files: 0, ..Config::default() };
+        let before = Settings::from_config(&c, false);
+        let mut d = Draft::from_settings(&before);
+        assert_eq!(d.max_size_gb, "0");
+        d.values.bitrate_preset = BitratePreset::LowLatency;
+        let after = validate(&d).unwrap();
+        apply(&mut c, &before, &after);
+        assert_eq!(c.bitrate_preset, BitratePreset::LowLatency);
+        assert_eq!((c.file_max_total_bytes, c.file_max_files), (0, 0));
+
+        d.max_size_gb = "0.01".into();
+        d.max_files = "1".into();
+        let changed = validate(&d).unwrap();
+        assert_eq!((changed.file_max_total_bytes, changed.file_max_files), (parse_gb("0.01").unwrap(), 1));
     }
 
     #[test]
@@ -750,7 +800,7 @@ mod tests {
         let ch = diff(&s, &Settings { audio_muted: true, ..s.clone() }, &Running { audio: false, ..run.clone() });
         assert!(ch.any && ch.live.is_empty() && ch.restart.is_empty());
 
-        let after = Settings { audio: false, file_receive: false, file_max_files: 5, listen_port: 7421, accept_incoming: false, ..s.clone() };
+        let after = Settings { audio: false, file_receive: false, file_max_files: 5, listen_port: 7421, accept_incoming: true, ..s.clone() };
         let ch = diff(&s, &after, &run);
         assert!(ch.live.is_empty());
         assert_eq!(ch.restart, vec!["sound", "file transfer", "the listen port", "letting the other computer connect"]);
@@ -810,7 +860,7 @@ mod tests {
 
     #[test]
     fn accept_incoming_follows_the_active_connection() {
-        let mut c = Config { host: Some("studio.local".into()), ..Config::default() };
+        let mut c = Config { host: Some("studio.local".into()), accept_incoming: true, ..Config::default() };
         assert!(crate::connections::sync_from_host(&mut c));
         let s = Settings::from_config(&c, false);
         assert!(s.accept_incoming);
@@ -819,6 +869,19 @@ mod tests {
         assert!(!crate::connections::active(&c).unwrap().accept_incoming);
         // Already in sync: a reload changes nothing.
         assert!(!crate::connections::sync_from_host(&mut c));
+    }
+
+    #[test]
+    fn reset_preserves_reverse_connect_for_the_active_computer() {
+        for accept_incoming in [false, true] {
+            let mut c = Config { host: Some("studio.local".into()), accept_incoming, hud: true, ..Config::default() };
+            crate::connections::sync_from_host(&mut c);
+            let before = Settings::from_config(&c, false);
+            apply(&mut c, &before, &before.reset());
+            assert!(!c.hud);
+            assert_eq!(c.accept_incoming, accept_incoming);
+            assert_eq!(crate::connections::active(&c).unwrap().accept_incoming, accept_incoming);
+        }
     }
 
     #[test]

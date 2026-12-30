@@ -1,5 +1,33 @@
 import Foundation
 
+/// Each picture owns only the clicks and scroll gestures that started on it.
+public struct ViewerPointer {
+    public private(set) var buttons: Set<UInt8> = []
+    private var scrolling = false
+
+    public init() {}
+
+    /// A click used to recapture the keyboard doesn't call this for its down. Ignore its up,
+    /// as well as a late up after the session released everything.
+    public mutating func button(_ b: UInt8, down: Bool) -> Bool {
+        if down { return buttons.insert(b).inserted }
+        return buttons.remove(b) != nil
+    }
+
+    public enum Scroll: Sendable { case ignore, position, follow }
+    public enum ScrollEvent: Sendable { case wheel, began, continued }
+
+    /// A wheel event stands alone. A trackpad gesture positions the pointer once, and its
+    /// momentum can continue it but never start a scroll in another window.
+    public mutating func scroll(_ event: ScrollEvent) -> Scroll {
+        if event == .continued { return scrolling ? .follow : .ignore }
+        scrolling = event == .began
+        return .position
+    }
+
+    public mutating func stopScrolling() { scrolling = false }
+}
+
 /// The viewer's side of the input extensions (PROTOCOL.md §3.6): scrolling with its source, relative
 /// mouse motion, lock keys and media keys. Pure model; ViewerSession sends what it returns.
 public struct ViewerInput: Sendable {
@@ -13,6 +41,15 @@ public struct ViewerInput: Sendable {
     private var rest = (x: 0.0, y: 0.0)
 
     public init() {}
+
+    /// A release elsewhere may never be seen. Keep the chosen keypad mode and the host's capabilities.
+    public mutating func forgetHeld() {
+        numLockDown = false
+        resetMotion()
+    }
+
+    /// A new pointer lock starts at rest.
+    public mutating func resetMotion() { rest = (0, 0) }
 
     /// Notches from `ScrollAccumulator`.
     public func scroll(dx: Float, dy: Float, precise: Bool) -> ClientMessage {

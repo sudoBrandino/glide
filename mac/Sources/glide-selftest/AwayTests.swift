@@ -22,6 +22,7 @@ func awayTests(vectorsDir: URL) throws {
     stunTests()
     rangeTests()
     tunnelRuleTests()
+    pathRecoveryTests()
     hostileFrameTests()
     try settingsTests()
     doormanTests()
@@ -461,6 +462,70 @@ private func run(_ e: [AwayTunnel], _ now: inout Us, until: Us) {
         now += awayMs
         for i in 0..<2 { for (way, p) in sent[i] where way == .relay { e[1 - i].received(now, from: .relay, p) } }
     }
+}
+
+private func pathRecoveryTests() {
+    let viewer = address("10.0.0.8:50000"), host = address("10.0.0.9:50001")
+    // Lose the first burst of full probes but answer every small ping.
+    let t = ends()[1]
+    t.received(0, from: .relay, AwayWire.seal(keys.v2h, 0, plain([.addresses([viewer])])))
+    var seq: UInt64 = 1, full = 0
+    for now in stride(from: Us(0), to: 8 * awaySecond, by: 10_000) {
+        for (way, packet) in drain(t, now) where way == .direct(viewer) {
+            if packet.count == AwayWire.maxPacket {
+                full += 1
+                if full <= 4 { continue }
+                check(now >= 2500 * awayMs, "tunnel: allow time for the first burst to arrive")
+            }
+            let frames = AwayWire.frames(AwayWire.open(keys.h2v, packet)!)
+            guard case let .ping(id) = frames.first else { fatalError("expected a probe") }
+            check(t.direct == nil, "tunnel: small pongs alone never prove a path")
+            t.received(now + awayMs, from: way, AwayWire.seal(keys.v2h, seq, plain([.pong(id)])))
+            seq += 1
+        }
+        if t.direct != nil { break }
+    }
+    check(t.direct == viewer && full == 5, "tunnel: lost full probes don't pin a call to the relay")
+
+    // Only one of eight addresses works. When it fails, restarting probes must leave room for a new mapping.
+    let busy = ends()[1]
+    let old = (1...8).map { address("10.0.0.\($0):50000") }
+    busy.received(0, from: .relay, AwayWire.seal(keys.v2h, 0, plain([.addresses(old)])))
+    seq = 1
+    for now in stride(from: Us(0), to: 11 * awaySecond, by: 50_000) {
+        for (way, packet) in drain(busy, now) where way == .direct(viewer) {
+            guard case let .ping(id) = AwayWire.frames(AwayWire.open(keys.h2v, packet)!).first else { continue }
+            busy.received(now + awayMs, from: way, AwayWire.seal(keys.v2h, seq, plain([.pong(id)])))
+            seq += 1
+        }
+    }
+    check(busy.direct == viewer, "tunnel: one path worked")
+    _ = drain(busy, 14 * awaySecond)
+    let changed = 14 * awaySecond + awayMs
+    busy.received(changed, from: .relay, AwayWire.seal(keys.v2h, seq, plain([.addresses([host])])))
+    check(busy.direct == nil && drain(busy, changed).contains { $0.0 == .direct(host) }, "tunnel: try a new mapping after path loss")
+
+    let waiting = ends()[1]
+    waiting.received(0, from: .relay, AwayWire.seal(keys.v2h, 0, plain([.addresses([viewer])])))
+    _ = drain(waiting, 0)
+    waiting.relayGone()
+    check(waiting.poll(5 * awayMs) == nil && waiting.wake(5 * awayMs) == 100 * awayMs, "tunnel: a pending ACK waits for a path")
+
+    // Drop everything the host sent through the relay, including the end of the stream.
+    let e = ends(), v = e[0], h = e[1]
+    v.setAddresses([viewer])
+    for (_, p) in drain(v, 0) { h.received(awayMs, from: .relay, p) }
+    let bytes = Data("last bytes".utf8)
+    _ = h.write(bytes)
+    h.finish()
+    for now in [awayMs, 3 * awayMs] {
+        for (way, p) in drain(h, now) where way == .direct(viewer) { v.received(now + awayMs, from: .direct(host), p) }
+        for (way, p) in drain(v, now + awayMs) where way == .direct(host) { h.received(now + 2 * awayMs, from: .direct(viewer), p) }
+    }
+    check(h.direct == viewer, "tunnel: direct path ready")
+    h.relayGone()
+    for (way, p) in drain(h, 5 * awayMs) where way == .direct(viewer) { v.received(6 * awayMs, from: .direct(host), p) }
+    check(v.read(max: 100) == bytes && v.ended, "tunnel: a lost relay hands outstanding bytes to the direct path")
 }
 
 private func tunnelRuleTests() {

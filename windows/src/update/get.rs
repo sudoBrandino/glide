@@ -4,6 +4,7 @@ use super::list::{Download, Keys, List, Member, Refused, MAX_LIST};
 use super::memory::Memory;
 use super::zip;
 use crate::protocol::UpdateStep;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -40,7 +41,8 @@ pub fn time_for(max: u64) -> Duration {
 
 /// Runs `work` on a thread of its own and waits for it no longer than `time`, whatever it hangs on: a
 /// server can answer so slowly that no single read takes too long. `work` tells the bytes so far, and
-/// ends when nobody listens any more. `progress` gets them here; false stops.
+/// ends when nobody listens any more. While a read stalls, repeat the last byte count so Cancel
+/// still works before the next byte arrives.
 pub fn within<T: Send + 'static>(
     time: Duration,
     progress: &mut dyn FnMut(u64) -> bool,
@@ -59,17 +61,20 @@ pub fn within<T: Send + 'static>(
             let _ = say.send(Said::End(r));
         })
         .map_err(|e| format!("no thread for the download: {e}"))?;
+    let mut bytes = 0;
     loop {
         let left = end.saturating_duration_since(Instant::now());
-        match heard.recv_timeout(left) {
+        if left.is_zero() {
+            return Err("the download takes too long".into());
+        }
+        match heard.recv_timeout(left.min(Duration::from_millis(200))) {
             Ok(Said::End(r)) => return r,
-            Ok(Said::Bytes(n)) if !left.is_zero() => {
-                if !progress(n) {
-                    return Err("stopped".into());
-                }
-            }
-            Ok(_) | Err(RecvTimeoutError::Timeout) => return Err("the download takes too long".into()),
+            Ok(Said::Bytes(n)) => bytes = n,
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Err("the download broke off".into()),
+        }
+        if !progress(bytes) {
+            return Err("stopped".into());
         }
     }
 }
@@ -88,13 +93,20 @@ fn fail<T>(step: UpdateStep, why: impl Into<String>) -> Result<T, Failure> {
 
 /// Gets the newest list. Some: it has a newer version than `running`. `m` remembers it, and what
 /// changed in it must be saved after an error too. Without the project's keys nobody is asked.
-pub fn look(net: &dyn Net, url: &str, keys: &Keys, m: &mut Memory, running: &str, now: u64) -> Result<Option<List>, Failure> {
+pub fn look(net: &dyn Net, url: &str, keys: &Keys, m: &mut Memory, running: &str, now: u64, cancel: &AtomicBool) -> Result<Option<List>, Failure> {
     let unchecked = UpdateStep::Unchecked;
     if !keys.complete() {
         return fail(unchecked, "this copy of Glide doesn't update itself");
     }
-    let data = net.get(url, MAX_LIST as u64, &mut |_| true).map_err(|why| Failure { step: unchecked, why })?;
+    let data = net.get(url, MAX_LIST as u64, &mut |_| !cancel.load(Ordering::SeqCst)).map_err(|why| Failure { step: unchecked, why })?;
     match m.take(&data, keys, running, now) {
+        Ok((l, true)) if l.windows().is_none() => {
+            // Keep the signed high-water mark and any key withdrawals. This release can't be
+            // offered here, and it doesn't count as a successful daily check.
+            m.looked = 0;
+            m.list.clear();
+            fail(unchecked, format!("Glide {} has no download for Windows", l.version))
+        }
         Ok((l, newer)) => Ok(newer.then_some(l)),
         Err(e @ (Refused::Old | Refused::Future)) => fail(unchecked, format!("GitHub's answer can't be used: {e}")),
         Err(e) => fail(unchecked, format!("the list of versions can't be used: {e}")),
@@ -126,6 +138,10 @@ mod tests {
 
     const URL: &str = "https://example.com/list";
 
+    fn look(net: &dyn Net, url: &str, keys: &Keys, m: &mut Memory, running: &str, now: u64) -> Result<Option<List>, Failure> {
+        super::look(net, url, keys, m, running, now, &AtomicBool::new(false))
+    }
+
     #[test]
     fn looks_and_remembers() {
         let s = Signer::new();
@@ -147,6 +163,36 @@ mod tests {
         let e = look(&Web::default().with(URL, b"<html>sign in to this network</html>".to_vec()), URL, &s.keys, &mut m, "1.1.0", 400).unwrap_err();
         assert_eq!(e.step, UpdateStep::Unchecked);
         assert!(look(&Web::default(), URL, &s.keys, &mut m, "1.1.0", 400).is_err(), "offline");
+    }
+
+    #[test]
+    fn a_release_without_windows_is_not_an_update() {
+        let s = Signer::new();
+        let data = s.signed(r#"{"type":"glide-update","version":"1.3.0","date":"2027-01-16","number":300,"files":[{"for":"other"}]}"#);
+        let mut m = Memory::default();
+        m.take(&data, &s.keys, "1.1.0", 300).unwrap();
+        assert!(m.restore(&s.keys, "1.1.0", 300).is_none(), "even from an older Glide's cache");
+        assert_eq!(m.looked, 0);
+        let web = Web::default().with(URL, data);
+        let e = look(&web, URL, &s.keys, &mut m, "1.1.0", 301).unwrap_err();
+        assert_eq!(e.step, UpdateStep::Unchecked);
+        assert!(e.why.contains("Windows"));
+        assert_eq!((m.newest(), m.looked), ("1.3.0", 0));
+        assert!(m.list.is_empty());
+    }
+
+    #[test]
+    fn cancel_without_waiting_for_the_server() {
+        let (send, wait) = sync_channel::<()>(0);
+        let r = within(Duration::from_secs(3), &mut |n| {
+            assert_eq!(n, 0);
+            false
+        }, move |_| {
+            let _ = wait.recv();
+            Ok(())
+        });
+        drop(send);
+        assert_eq!(r.unwrap_err(), "stopped");
     }
 
     #[test]

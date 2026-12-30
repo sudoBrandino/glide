@@ -14,7 +14,7 @@ struct ScreenPage<Words: View, Buttons: View>: View {
 
     var body: some View {
         GeometryReader { g in
-            let side = g.size.width > g.size.height && g.size.height < 500
+            let side = g.size.width > g.size.height && g.size.height < 500 && !typeSize.isAccessibilitySize
             ScrollView {
                 if side {
                     HStack(alignment: .center, spacing: 28) {
@@ -88,13 +88,14 @@ struct PillButton: ButtonStyle {
     @Environment(\.isEnabled) private var enabled
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.body.weight(.semibold)).multilineTextAlignment(.center)
+            .font(.body.weight(.semibold)).multilineTextAlignment(.center).lineLimit(nil)
+            .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 22).padding(.vertical, 8)
             .frame(maxWidth: fills ? .infinity : nil, minHeight: 50)
-            .background(isBlue ? Theme.accent : Theme.quiet, in: Capsule())
+            .background(isBlue ? Theme.accent : Theme.quiet, in: RoundedRectangle(cornerRadius: 25))
             .foregroundStyle(isBlue ? .white : Theme.ink)
             .opacity(!enabled ? 0.4 : configuration.isPressed ? 0.7 : 1)
-            .contentShape(Capsule())
+            .contentShape(Rectangle())
     }
 }
 
@@ -105,14 +106,14 @@ struct StatusPage: View {
     @State private var showsHelp = false
     @State private var asksToPairAgain = false
 
-    private var isBusy: Bool { model.state.overlay.card.showsSpinner }
+    private var isBusy: Bool { model.state.phase != .idle && model.state.overlay.card.showsSpinner }
 
     var body: some View {
         ScreenPage(picture: model.still ?? model.kept, isGone: model.state.trouble != nil || model.state.overlay.streaming) {
             VStack(alignment: .leading, spacing: 8) {
                 Text(words.title).font(.title.weight(.bold)).accessibilityAddTraits(.isHeader)
                 if !words.detail.isEmpty { Text(words.detail).font(.body).foregroundStyle(Theme.faint) }
-                if words.hasHelp { Button { showsHelp = true } label: { Text("More help").underline() }.buttonStyle(.plain).font(.body.weight(.medium)).frame(minHeight: 44) }
+                if words.hasHelp { Button { showsHelp = true } label: { Text("More help").underline().touchTarget() }.buttonStyle(.plain).font(.body.weight(.medium)) }
             }
             .fixedSize(horizontal: false, vertical: true)
         } buttons: {
@@ -148,14 +149,14 @@ struct StatusPage: View {
                     .opacity(isBusy ? 1 : 0)
                 }
             }
-            .buttonStyle(PillButton(isBlue: !isBusy)).allowsHitTesting(!isBusy).keyboardShortcut(.defaultAction)
+            .buttonStyle(PillButton(isBlue: !isBusy)).disabled(isBusy).keyboardShortcut(.defaultAction)
             .accessibilityLabel(title)
             .accessibilityValue(isBusy ? "Trying to connect" : "")
             .accessibilityIdentifier("try-now")
         case .allowInSettings:
             if let url = URL(string: UIApplication.openSettingsURLString) { Button("Open Settings") { UIApplication.shared.open(url) }.buttonStyle(PillButton()) }
         case .pairAgain: Button("Pair again…") { asksToPairAgain = true }.buttonStyle(PillButton(isBlue: false))
-        case nil: if isBusy { ProgressView().frame(width: 50, height: 50) }
+        case nil: if isBusy { ProgressView().frame(width: 50, height: 50).accessibilityLabel("Connecting") }
         }
     }
 }
@@ -175,17 +176,15 @@ struct PairingPage: View {
     var body: some View {
         GeometryReader { g in
             let wide = g.size.width > g.size.height
-            // With large text the question needs the height: the digits stand in one row, so that all six are always seen.
+            // Keep all six digits together when the question needs more height.
             let inRow = wide || typeSize > .xLarge
             ScrollView {
                 VStack(alignment: wide ? .center : .leading, spacing: 0) {
                     // On a wide screen the question is right above the digits, on an upright phone at the top.
                     if wide { Spacer(minLength: 8) }
-                    Text(words.title).font((g.size.height > 700 && g.size.width > 700 ? Font.largeTitle : .title2).weight(.bold)).multilineTextAlignment(wide ? .center : .leading)
+                    Text(prompt.waiting ? "Pairing with \(model.state.label)…" : words.title).font((g.size.height > 700 && g.size.width > 700 ? Font.largeTitle : .title2).weight(.bold)).multilineTextAlignment(wide ? .center : .leading)
                         .fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.isHeader)
-                        // Larger, it would push the digits off the screen.
-                        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
-                        .padding(.top, wide ? 0 : 44)
+                        .padding(.top, wide || typeSize.isAccessibilitySize ? 0 : 44)
                     if !wide { Spacer(minLength: 16) }
                     // As large as the screen lets them be: they are read from an arm's length, next to the other screen.
                     let size = inRow ? min(g.size.width / (wide ? 4.6 : 5), g.size.height * 0.42) : min(g.size.width / 2.05, g.size.height * 0.27)
@@ -196,21 +195,27 @@ struct PairingPage: View {
                     .lineLimit(1).minimumScaleFactor(0.5)
                     .frame(maxWidth: .infinity, alignment: wide ? .center : .leading)
                     .accessibilityElement()
-                    .accessibilityLabel(prompt.code.filter(\.isNumber).map(String.init).joined(separator: " "))
+                    .accessibilityLabel("Pairing code, \(digits.joined().map(String.init).joined(separator: " "))")
                     .accessibilityAddTraits(.isStaticText)
                     .accessibilityIdentifier("pairing-code")
                     Spacer(minLength: 16)
+                    // Never let a tall, fixed footer cover the code in a short window.
+                    if typeSize.isAccessibilitySize { buttons.frame(maxWidth: 560).padding(.bottom, 12) }
                 }
                 .padding(.horizontal, 24)
                 .frame(minHeight: g.size.height)
             }
             .scrollBounceBehavior(.basedOnSize)
         }
-        .safeAreaInset(edge: .bottom) { buttons.frame(maxWidth: 560).padding(.horizontal, 20).padding(.vertical, 12).frame(maxWidth: .infinity).background(Theme.page) }
+        .safeAreaInset(edge: .bottom) {
+            if !typeSize.isAccessibilitySize {
+                buttons.frame(maxWidth: 560).padding(.horizontal, 20).padding(.vertical, 12).frame(maxWidth: .infinity).background(Theme.page)
+            }
+        }
         .foregroundStyle(Theme.ink)
         .background(Theme.page.ignoresSafeArea())
         .task {
-            try? await Task.sleep(for: .seconds(1))
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
             ready = true
         }
     }
@@ -219,17 +224,15 @@ struct PairingPage: View {
         if prompt.waiting {
             HStack(spacing: 12) {
                 RoundButton(title: "Cancel", symbol: "xmark") { model.close() }
-                ProgressView()
+                ProgressView().accessibilityHidden(true)
                 Text(AppModel.shared.words.pairingWaits(for: model.state.host)).font(.body).foregroundStyle(Theme.faint)
                 Spacer()
             }
         } else {
             (typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))) {
-                Button(words.no) { model.link.confirmPairing(false) }.buttonStyle(PillButton(isBlue: false, fills: true)).keyboardShortcut(.defaultAction)
-                Button(words.yes) { model.link.confirmPairing(true) }.buttonStyle(PillButton(fills: true)).disabled(!ready).accessibilityIdentifier("pairing-yes")
+                Button(words.no) { model.link.confirmPairing(false, for: prompt) }.buttonStyle(PillButton(isBlue: false, fills: true)).keyboardShortcut(.defaultAction)
+                Button(words.yes) { model.link.confirmPairing(true, for: prompt) }.buttonStyle(PillButton(fills: true)).disabled(!ready).accessibilityIdentifier("pairing-yes")
             }
-            // Larger, they would cover the digits.
-            .dynamicTypeSize(...DynamicTypeSize.accessibility1)
         }
     }
 }
@@ -268,7 +271,7 @@ struct HelpSheet: View {
 
 struct CloseButton: View {
     var act: () -> Void
-    var body: some View { Button(action: act) { Image(systemName: "xmark") }.tint(Theme.ink).accessibilityLabel("Close").accessibilityIdentifier("close") }
+    var body: some View { Button(action: act) { Image(systemName: "xmark").touchTarget() }.tint(Theme.ink).accessibilityLabel("Close").accessibilityIdentifier("close") }
 }
 
 /// What the fingers do, for the way of touching that is chosen now.

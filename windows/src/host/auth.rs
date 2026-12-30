@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 pub const PREAUTH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Largest record body before authentication (§2.4).
 pub const PREAUTH_MAX_RECORD: usize = 64 * 1024;
+/// During pairing the only viewer record is a type byte, a vote and the tag.
+const PAIR_CONFIRM_MAX_RECORD: usize = 2 + crate::crypto::TAG_LEN;
 /// Most handshakes in progress at once; more connections are closed right after accept().
 pub const MAX_PREAUTH_CONNECTIONS: usize = 16;
 /// Most of those from one address (IPv4) or /64 (IPv6), so one peer can't hold them all.
@@ -278,7 +280,8 @@ impl Hello {
             Ok(ClientMsg::FilesHello { version, client_name, .. }) => {
                 Ok(Hello { version, codec_caps: crate::protocol::CAP_FILES, view_w: 0, view_h: 0, mode: 0, max_fps: 0, client_name, files_only: true })
             }
-            Ok(m) => Err(format!("expected ClientHello, got {}", short(&m))),
+            // Only the type byte is safe to report. A different message can contain typed text.
+            Ok(_) => Err(format!("expected ClientHello or FilesHello, got message type 0x{:02x}", pt[0])),
             Err(e) => Err(format!("bad message instead of ClientHello: {e}")),
         }
     }
@@ -390,9 +393,9 @@ fn read_frame(s: &TcpStream, until: Instant) -> Result<Vec<u8>, Failure> {
     Ok(m)
 }
 
-fn read_record(s: &TcpStream, opener: &mut Opener, until: Instant) -> Result<Vec<u8>, String> {
+fn read_record(s: &TcpStream, opener: &mut Opener, until: Instant, max: usize) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
-    opener.read_record_max(&mut Deadline { s, until }, &mut buf, PREAUTH_MAX_RECORD).map_err(|e| match e {
+    opener.read_record_max(&mut Deadline { s, until }, &mut buf, max).map_err(|e| match e {
         CryptoError::Io(e) => format!("read: {e}"),
         e => e.to_string(),
     })
@@ -432,6 +435,7 @@ pub fn v1_rejection() -> [u8; V1_HOST_HS_LEN] {
 /// Runs the host side of one connection up to (and including) the viewer's ClientHello and
 /// updates the rate limiter. The caller sends ServerHello next.
 pub fn accept(stream: TcpStream, peer: IpAddr, ctx: &HostCtx) -> Result<Authed, Failure> {
+    let started = Instant::now();
     let id = ctx.next_conn_id();
     let peer = canonical(peer);
     let _ = stream.set_nodelay(true);
@@ -448,11 +452,12 @@ pub fn accept(stream: TcpStream, peer: IpAddr, ctx: &HostCtx) -> Result<Authed, 
         }
         Err(f) => {
             let now = Instant::now();
+            let elapsed = now.duration_since(started).as_millis();
             let line = if f.charged() {
                 let d = ctx.backoff.lock().unwrap().failed(peer, now);
-                format!("conn {id}: {peer}: {f} (next attempt from it refused for {} s)", d.as_secs())
+                format!("conn {id}: {peer}: {f} after {elapsed} ms (next attempt from it refused for {} s)", d.as_secs())
             } else {
-                format!("conn {id}: {peer}: {f}")
+                format!("conn {id}: {peer}: {f} after {elapsed} ms")
             };
             // Any peer can cause these: bounded per address (and in total) per minute.
             log_preauth(ctx, peer, &line);
@@ -467,6 +472,7 @@ pub fn accept(stream: TcpStream, peer: IpAddr, ctx: &HostCtx) -> Result<Authed, 
 /// grant is used up), never a pairing and never a key from host.json. A connection the host
 /// dialed out: nothing is charged to the inbound rate limiter (PROTOCOL.md §2.5).
 pub fn accept_relay(stream: TcpStream, session_id: &str, ctx: &HostCtx) -> Result<Authed, Failure> {
+    let started = Instant::now();
     let id = ctx.next_conn_id();
     let peer = IpAddr::from([127, 0, 0, 1]);
     let _ = stream.set_nodelay(true);
@@ -477,7 +483,7 @@ pub fn accept_relay(stream: TcpStream, session_id: &str, ctx: &HostCtx) -> Resul
             Ok(Authed { stream, sealer, opener, peer, viewer_key, viewer_name, hello, paired_now, conn_id: id, rtt, grant, audit: None, away: None })
         }
         Err(f) => {
-            super::log(&format!("conn {id}: managed session {session_id}: {f}"));
+            super::log(&format!("conn {id}: managed handshake failed after {} ms: {f}", started.elapsed().as_millis()));
             ctx.grants.cancel(session_id);
             close_gracefully(&stream);
             Err(f)
@@ -489,6 +495,7 @@ pub fn accept_relay(stream: TcpStream, session_id: &str, ctx: &HostCtx) -> Resul
 /// the paired viewer that rang is accepted. Pairing counts as closed, and nothing is charged to the
 /// rate limiter: nobody but that viewer gets this far.
 pub fn accept_away(stream: TcpStream, viewer: &[u8; 32], ctx: &HostCtx) -> Result<Authed, Failure> {
+    let started = Instant::now();
     let id = ctx.next_conn_id();
     let peer = IpAddr::from([127, 0, 0, 1]);
     let _ = stream.set_nodelay(true);
@@ -499,7 +506,7 @@ pub fn accept_away(stream: TcpStream, viewer: &[u8; 32], ctx: &HostCtx) -> Resul
             Ok(Authed { stream, sealer, opener, peer, viewer_key, viewer_name, hello, paired_now, conn_id: id, rtt, grant, audit: None, away: None })
         }
         Err(f) => {
-            super::log(&format!("conn {id}: from away: {f}"));
+            super::log(&format!("conn {id}: meeting point handshake failed after {} ms: {f}", started.elapsed().as_millis()));
             close_gracefully(&stream);
             Err(f)
         }
@@ -531,10 +538,11 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, via: Via) -
     // refuse a managed session, which is admitted by its single-use grant instead.
     let blocked = || if !network { None } else { ctx.backoff.lock().unwrap().blocked(peer, Instant::now()) };
     let mut pre = [0u8; CLIENT_PREAMBLE_LEN];
-    read_exact(s, first, &mut pre[..4])?;
+    let preamble = |e| err(format!("waiting for viewer preamble: {e}"));
+    read_exact(s, first, &mut pre[..4]).map_err(preamble)?;
     if &pre[..4] == MAGIC_V1 {
         let mut rest = [0u8; V1_CLIENT_HS_LEN - 4];
-        read_exact(s, first, &mut rest)?;
+        read_exact(s, first, &mut rest).map_err(preamble)?;
         if blocked().is_some() {
             return Err(Failure::Refused(ST_RATE_LIMITED));
         }
@@ -544,8 +552,8 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, via: Via) -
     if &pre[..4] != MAGIC_V2 {
         return Err(err("not a Glide viewer (bad magic)"));
     }
-    read_exact(s, first, &mut pre[4..])?;
-    let msg1 = read_frame(s, first)?;
+    read_exact(s, first, &mut pre[4..]).map_err(preamble)?;
+    let msg1 = read_frame(s, first).map_err(|e| err(format!("waiting for msg1: {e}")))?;
     // Admission, before any DH.
     if blocked().is_some() {
         // Logged by `accept`, within the log budget.
@@ -696,7 +704,7 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, via: Via) -
         let _ = send(s, &mut sealer, &HostMsg::AuthResult { code: AUTH_BUSY });
         return Err(Failure::Busy);
     }
-    let pt = read_record(s, &mut opener, hello_until).map_err(|e| err(format!("waiting for ClientHello: {e}")))?;
+    let pt = read_record(s, &mut opener, hello_until, PREAUTH_MAX_RECORD).map_err(|e| err(format!("waiting for ClientHello: {e}")))?;
     let hello = Hello::decode(&pt).map_err(err)?;
     Ok((sealer, opener, vkey, name, hello, paired_now, grant, rtt))
 }
@@ -716,9 +724,12 @@ impl Drop for PairingSlotGuard<'_> {
     }
 }
 
-fn short(m: &ClientMsg) -> String {
-    let s = format!("{m:?}");
-    s.chars().take(60).collect()
+fn pair_confirm(pt: &[u8]) -> Result<bool, Failure> {
+    match ClientMsg::decode(pt) {
+        Ok(ClientMsg::PairConfirm { matched }) => Ok(matched),
+        Ok(_) => Err(err(format!("expected PairConfirm, got message type 0x{:02x}", pt[0]))),
+        Err(e) => Err(err(format!("bad message instead of PairConfirm: {e}"))),
+    }
 }
 
 enum Event {
@@ -747,7 +758,7 @@ fn pairing(s: &TcpStream, ctx: &HostCtx, id: u64, req: PairRequest, sealer: &mut
         let s2 = s.try_clone().map_err(err)?;
         thread::spawn(move || {
             let mut opener = opener;
-            let r = read_record(&s2, &mut opener, until);
+            let r = read_record(&s2, &mut opener, until, PAIR_CONFIRM_MAX_RECORD);
             let _ = tx.send(Event::Viewer(r, opener));
         });
     }
@@ -785,11 +796,9 @@ fn pairing(s: &TcpStream, ctx: &HostCtx, id: u64, req: PairRequest, sealer: &mut
             Ok(Event::Local(ok)) => vote.local = Some(ok),
             Ok(Event::Viewer(r, o)) => {
                 opener = Some(o);
-                match r.as_deref().map(ClientMsg::decode) {
-                    Ok(Ok(ClientMsg::PairConfirm { matched })) => vote.viewer = Some(matched),
-                    Ok(Ok(m)) => break Err(err(format!("expected PairConfirm, got {}", short(&m)))),
-                    Ok(Err(e)) => break Err(err(format!("bad message instead of PairConfirm: {e}"))),
-                    Err(e) => break Err(err(format!("viewer left during pairing: {e}"))),
+                match r.map_err(|e| err(format!("viewer left during pairing: {e}"))).and_then(|pt| pair_confirm(&pt)) {
+                    Ok(matched) => vote.viewer = Some(matched),
+                    Err(e) => break Err(e),
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < until => {}
@@ -1204,6 +1213,15 @@ mod tests {
     }
 
     #[test]
+    fn unexpected_viewer_messages_only_report_the_type() {
+        let pt = ClientMsg::Text(crate::protocol::InputText::new("secret typed text".into()).unwrap()).encode();
+        let tag = format!("message type 0x{:02x}", pt[0]);
+        assert_eq!(Hello::decode(&pt).err().unwrap(), format!("expected ClientHello or FilesHello, got {tag}"));
+        assert_eq!(pair_confirm(&pt).unwrap_err().to_string(), format!("expected PairConfirm, got {tag}"));
+        assert!(pair_confirm(&[]).is_err());
+    }
+
+    #[test]
     fn only_a_hello_comes_first() {
         let first = |m: &ClientMsg| Hello::decode(&m.encode());
         assert!(!first(&hello()).unwrap().files_only);
@@ -1279,8 +1297,8 @@ mod tests {
         assert_eq!(raw_pair_attempt(&ctx, viewer.clone()), Some(AUTH_PAIRING_CLOSED));
     }
 
-    /// A hand-driven viewer that always sends the pair request and returns the first AuthResult.
-    fn raw_pair_attempt(ctx: &Arc<HostCtx>, viewer: Identity) -> Option<u8> {
+    /// A hand-driven viewer up through msg3 with the pair request bit set.
+    fn raw_pair_connection(ctx: &Arc<HostCtx>, viewer: Identity) -> (TcpStream, Established, thread::JoinHandle<Option<Failure>>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         let c2 = ctx.clone();
@@ -1300,13 +1318,34 @@ mod tests {
         s.read_exact(&mut m2).unwrap();
         v.read_msg2(&m2, ver).unwrap();
         s.write_all(&v.write_msg3(VIEWER_FLAG_PAIR_REQUEST)).unwrap();
-        let est = v.finish();
+        (s, v.finish(), h)
+    }
+
+    fn raw_pair_attempt(ctx: &Arc<HostCtx>, viewer: Identity) -> Option<u8> {
+        let (mut s, est, h) = raw_pair_connection(ctx, viewer);
         let mut o = Opener::new(est.recv_key());
         let pt = o.read_record(&mut s, &mut Vec::new()).ok()?;
         let _ = h.join();
         match HostMsg::decode(pt).ok()? {
             HostMsg::AuthResult { code } => Some(code),
             _ => None,
+        }
+    }
+
+    #[test]
+    fn invalid_encrypted_confirmation_never_pins_the_viewer() {
+        for vote in [vec![0x0a, 2], vec![0x0a, 1, 0]] {
+            let (ctx, _) = ctx(Some(true)); // local approval alone cannot pair
+            ctx.open_pairing(Duration::from_secs(120));
+            let viewer = Identity::generate();
+            let (mut s, est, host) = raw_pair_connection(&ctx, viewer.clone());
+            let reveal = Opener::new(est.recv_key()).read_record(&mut s, &mut Vec::new()).unwrap();
+            assert!(matches!(HostMsg::decode(reveal), Ok(HostMsg::PairReveal { .. })));
+            s.write_all(&Sealer::new(est.send_key()).seal(&vote)).unwrap();
+            s.shutdown(Shutdown::Write).unwrap();
+            let failure = host.join().unwrap().unwrap();
+            assert!(matches!(failure, Failure::Error(_)), "{failure}");
+            assert!(!ctx.trust.is_paired(&viewer.public()));
         }
     }
 

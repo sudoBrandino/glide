@@ -103,6 +103,7 @@ final class HostStatus: @unchecked Sendable {
         var phase: Phase {
             if paused { return .paused }
             if let v = viewer { return v.captureError == nil ? .connected : .error }
+            if !filesOpen.isEmpty { return .connected }
             if serverError != nil { return .error }
             return dialTarget != nil ? .dialing : .idle
         }

@@ -45,12 +45,9 @@ pub struct KeyCtx {
 pub struct KeyRouter {
     /// Physical (pre-remap) keys held, for hotkey modifier matching.
     pub down: HashSet<u16>,
-    /// Keys whose down was a hotkey: their repeats and up are swallowed too.
-    swallow_up: HashSet<u16>,
-    /// Physical key (scancode | EXT) → the usage its down was routed as. A key's up must use
-    /// the same usage: with Num Lock off, Shift+keypad 8 goes down as Up and comes up as
-    /// keypad 8, which left Up stuck on the Mac.
-    held_as: HashMap<u16, u16>,
+    /// Physical key → (usage before remapping, route of its initial press). A modifier,
+    /// Num Lock or even the host type can change before the next repeat or release.
+    held_as: HashMap<u16, (u16, KeyOutcome)>,
     /// The hook dropped AltGr's fake LCtrl down (scancode 0x21D); its up is still to come.
     altgr_ctrl_down: bool,
 }
@@ -59,48 +56,47 @@ impl KeyRouter {
     /// Route one key event. `key` identifies the physical key (scancode | EXT); `usage` is what
     /// this event maps to, 0 for a key that sends nothing (keypad 5 with Num Lock off).
     pub fn on_key(&mut self, key: u16, usage: u16, down: bool, ctx: KeyCtx) -> KeyOutcome {
-        let usage = if down {
-            match self.held_as.get(&key) {
-                // A repeat: the key is still held as what it went down as.
-                Some(&u) if u == 0 || self.down.contains(&u) || self.swallow_up.contains(&u) => u,
-                // A new press (or a stale entry whose up went elsewhere).
-                _ => {
-                    self.held_as.insert(key, usage);
-                    usage
+        let held = if down {
+            self.held_as.get(&key).copied().filter(|(u, route)| {
+                *u == 0 || matches!(route, KeyOutcome::Hotkey(_)) || self.down.contains(u)
+            })
+        } else {
+            self.held_as.remove(&key)
+        };
+        if let Some((u, route)) = held {
+            // Only a fresh press can trigger a shortcut. In particular, holding Enter
+            // before pressing Alt must still send Enter up to the other computer.
+            if matches!(route, KeyOutcome::Hotkey(_)) {
+                return KeyOutcome::Swallow;
+            }
+            if !down {
+                // A keypad arrow and its dedicated key can be held together.
+                if !self.held_as.values().any(|&(other, r)| other == u && !matches!(r, KeyOutcome::Hotkey(_))) {
+                    self.down.remove(&u);
+                }
+                if matches!(route, KeyOutcome::Send(_)) && self.held_as.values().any(|&(_, r)| r == route) {
+                    return KeyOutcome::Swallow;
                 }
             }
+            return if ctx.forwarding { route } else { KeyOutcome::Local };
+        }
+        let hotkey = if down { hotkeys::match_hotkey(Mods::from_held(self.down.iter().copied()), usage) } else { None };
+        let route = if let Some(a) = hotkey {
+            KeyOutcome::Hotkey(a)
+        } else if !ctx.forwarding || (ctx.locks_local && matches!(usage, HID_CAPSLOCK | HID_NUMLOCK)) {
+            KeyOutcome::Local
+        } else if usage == 0 {
+            KeyOutcome::Swallow
         } else {
-            self.held_as.remove(&key).unwrap_or(usage)
+            KeyOutcome::Send(if ctx.ctrl_as_cmd { hid::remap_ctrl_as_cmd(usage) } else { usage })
         };
-        if usage == 0 {
-            return if ctx.forwarding { KeyOutcome::Swallow } else { KeyOutcome::Local };
-        }
-        // A held hotkey's typematic repeats must not run its action again.
-        if down && self.swallow_up.contains(&usage) {
-            return KeyOutcome::Swallow;
-        }
-        // Local hotkeys (F11, Alt+Enter, Ctrl+Alt+Shift+letter), matched on physical keys.
         if down {
-            if let Some(a) = hotkeys::match_hotkey(Mods::from_held(self.down.iter().copied()), usage) {
-                self.swallow_up.insert(usage);
-                return KeyOutcome::Hotkey(a);
+            if usage != 0 && hotkey.is_none() {
+                self.down.insert(usage);
             }
+            self.held_as.insert(key, (usage, route));
         }
-        if !down && self.swallow_up.remove(&usage) {
-            return KeyOutcome::Swallow;
-        }
-        if down {
-            self.down.insert(usage);
-        } else {
-            self.down.remove(&usage);
-        }
-        if !ctx.forwarding {
-            return KeyOutcome::Local;
-        }
-        if ctx.locks_local && (usage == HID_CAPSLOCK || usage == HID_NUMLOCK) {
-            return KeyOutcome::Local;
-        }
-        KeyOutcome::Send(if ctx.ctrl_as_cmd { hid::remap_ctrl_as_cmd(usage) } else { usage })
+        route
     }
 
     /// Whether `on_key` saw this physical key go down, and not yet up.
@@ -114,7 +110,6 @@ impl KeyRouter {
     /// after the Ctrl+Alt+Shift+Space menu was swallowed (Space stuck down on the Mac).
     pub fn reset(&mut self) {
         self.down.clear();
-        self.swallow_up.clear();
         self.held_as.clear();
         self.altgr_ctrl_down = false;
     }
@@ -187,6 +182,13 @@ pub fn media_key(vk: u32) -> Option<MediaKey> {
     })
 }
 
+/// After losing capture, release just the buttons that went down on the host.
+pub fn button_releases(held: u8) -> impl Iterator<Item = ClientMsg> {
+    (0..=crate::protocol::MOUSE_FORWARD)
+        .filter(move |b| held & (1 << b) != 0)
+        .map(|button| ClientMsg::MouseButton { button, down: false })
+}
+
 /// Windows `WHEEL_DELTA`: one notch.
 pub const WHEEL_DELTA: f32 = 120.0;
 /// A precise source keeps counting as precise for this long, so a touchpad or high-resolution
@@ -224,16 +226,22 @@ impl WheelState {
 
 /// Relative motion (raw input counts) as MouseDelta messages: accumulated motion is sent in
 /// chunks that fit `i16`.
-pub fn mouse_deltas(mut dx: i64, mut dy: i64) -> Vec<ClientMsg> {
-    let mut out = Vec::new();
-    while dx != 0 || dy != 0 {
+pub fn mouse_deltas(dx: i64, dy: i64) -> Vec<ClientMsg> {
+    delta_chunks(dx, dy).collect()
+}
+
+/// Raw input and the input thread can use the chunks directly, without a temporary Vec.
+pub(crate) fn delta_chunks(mut dx: i64, mut dy: i64) -> impl Iterator<Item = ClientMsg> {
+    std::iter::from_fn(move || {
+        if dx == 0 && dy == 0 {
+            return None;
+        }
         let cx = dx.clamp(i16::MIN as i64, i16::MAX as i64);
         let cy = dy.clamp(i16::MIN as i64, i16::MAX as i64);
-        out.push(ClientMsg::MouseDelta { dx: cx as i16, dy: cy as i16 });
         dx -= cx;
         dy -= cy;
-    }
-    out
+        Some(ClientMsg::MouseDelta { dx: cx as i16, dy: cy as i16 })
+    })
 }
 
 /// Merge a backlog of queued input before it is sent (after the link stalled, or a 1–8 kHz mouse
@@ -243,46 +251,67 @@ pub fn mouse_deltas(mut dx: i64, mut dy: i64) -> Vec<ClientMsg> {
 /// nothing is reordered: a run ends at any other message, so motion stays on the same side of each
 /// button, key, wheel and lock-state message. Fingers and controllers: `replace_last`.
 pub fn coalesce(msgs: impl IntoIterator<Item = ClientMsg>) -> Vec<ClientMsg> {
-    enum Run {
-        None,
-        Move(ClientMsg),
-        Delta(i64, i64),
-    }
-    fn flush(run: &mut Run, out: &mut Vec<ClientMsg>) {
-        match std::mem::replace(run, Run::None) {
+    let mut batch = Batch::default();
+    msgs.into_iter().for_each(|m| batch.push(m));
+    batch.finish_run();
+    batch.out
+}
+
+/// Incremental `coalesce` for the input thread. Only the merged messages need storage.
+#[derive(Default)]
+pub(crate) struct Batch {
+    out: Vec<ClientMsg>,
+    run: Run,
+}
+
+#[derive(Default)]
+enum Run {
+    #[default]
+    None,
+    Move(ClientMsg),
+    Delta(i64, i64),
+}
+
+impl Batch {
+    fn finish_run(&mut self) {
+        match std::mem::take(&mut self.run) {
             Run::None => {}
-            Run::Move(m) => out.push(m),
-            Run::Delta(dx, dy) => out.extend(mouse_deltas(dx, dy)),
+            Run::Move(m) => self.out.push(m),
+            Run::Delta(dx, dy) => self.out.extend(delta_chunks(dx, dy)),
         }
     }
-    let mut out = Vec::new();
-    let mut run = Run::None;
-    for m in msgs {
-        match (m, &mut run) {
+
+    pub(crate) fn push(&mut self, m: ClientMsg) {
+        match (m, &mut self.run) {
             // On another display, too: there is one pointer.
             (m, Run::Move(last)) if m.is_mouse_move() => *last = m,
             (m, _) if m.is_mouse_move() => {
-                flush(&mut run, &mut out);
-                run = Run::Move(m);
+                self.finish_run();
+                self.run = Run::Move(m);
             }
             (ClientMsg::MouseDelta { dx, dy }, Run::Delta(sx, sy)) => {
                 *sx += dx as i64;
                 *sy += dy as i64;
             }
             (ClientMsg::MouseDelta { dx, dy }, _) => {
-                flush(&mut run, &mut out);
-                run = Run::Delta(dx as i64, dy as i64);
+                self.finish_run();
+                self.run = Run::Delta(dx as i64, dy as i64);
             }
             (m, _) => {
-                flush(&mut run, &mut out);
-                if !replace_last(&mut out, &m) {
-                    out.push(m);
+                self.finish_run();
+                if !replace_last(&mut self.out, &m) {
+                    self.out.push(m);
                 }
             }
         }
     }
-    flush(&mut run, &mut out);
-    out
+
+    /// Keep the storage for the next wake-up, including after a write failed mid-batch.
+    #[cfg(any(windows, test, all(target_os = "linux", feature = "linux-desktop")))]
+    pub(crate) fn drain(&mut self) -> std::vec::Drain<'_, ClientMsg> {
+        self.finish_run();
+        self.out.drain(..)
+    }
 }
 
 /// Takes the place of a message that says nothing `m` doesn't: the same fingers that moved on, or an older
@@ -343,6 +372,23 @@ mod tests {
             ClientMsg::MouseDelta { dx, dy } => (x + *dx as i64, y + *dy as i64),
             _ => (x, y),
         })
+    }
+
+    #[test]
+    fn motion_backlog_stays_compact_and_does_not_leak_across_writes() {
+        let mut batch = Batch::default();
+        for _ in 0..8000 {
+            batch.push(d(1, -2));
+        }
+        assert_eq!(batch.out.capacity(), 0);
+        batch.push(ClientMsg::Key { hid_usage: KEY_H, down: true });
+        batch.push(mv(0.5));
+        assert_eq!(batch.drain().next(), Some(d(8000, -16000))); // write failed
+        let capacity = batch.out.capacity();
+        batch.push(mv(0.2));
+        batch.push(mv(0.4).on(1));
+        assert!(batch.drain().eq([mv(0.4).on(1)]));
+        assert_eq!(batch.out.capacity(), capacity);
     }
 
     #[test]
@@ -430,6 +476,39 @@ mod tests {
         // Absolute and relative motion don't commute: keep each run where it was.
         let out = coalesce(vec![mv(0.1), d(1, 0), d(2, 0), mv(0.2), mv(0.3), d(-4, 1)]);
         assert_eq!(out, vec![mv(0.1), d(3, 0), mv(0.3), d(-4, 1)]);
+    }
+
+    #[test]
+    fn pressing_alt_during_enter_repeat_does_not_steal_the_release() {
+        use crate::hotkeys::KEY_ENTER;
+        let mut r = KeyRouter::default();
+        assert_eq!(r.on_key(KEY_ENTER, KEY_ENTER, true, FWD), KeyOutcome::Send(KEY_ENTER));
+        r.on_key(HID_LALT, HID_LALT, true, FWD);
+        assert_eq!(r.on_key(KEY_ENTER, KEY_ENTER, true, FWD), KeyOutcome::Send(KEY_ENTER));
+        assert_eq!(r.on_key(KEY_ENTER, KEY_ENTER, false, FWD), KeyOutcome::Send(KEY_ENTER));
+        assert_eq!(r.on_key(KEY_ENTER, KEY_ENTER, true, FWD), KeyOutcome::Hotkey(Action::ToggleFullscreen));
+    }
+
+    #[test]
+    fn host_type_arriving_mid_press_keeps_the_original_mapping() {
+        let mut r = KeyRouter::default();
+        let pc = KeyCtx { ctrl_as_cmd: false, ..FWD };
+        assert_eq!(r.on_key(0x1D, HID_LCTRL, true, FWD), KeyOutcome::Send(HID_LGUI));
+        assert_eq!(r.on_key(0x1D, HID_LCTRL, true, pc), KeyOutcome::Send(HID_LGUI));
+        assert_eq!(r.on_key(0x1D, HID_LCTRL, false, pc), KeyOutcome::Send(HID_LGUI));
+        assert_eq!(r.on_key(0x1D, HID_LCTRL, true, pc), KeyOutcome::Send(HID_LCTRL));
+    }
+
+    #[test]
+    fn keypad_and_dedicated_arrow_release_only_when_both_are_up() {
+        let mut r = KeyRouter::default();
+        let (pad, arrow, up) = (0x48, 0x48 | hid::EXT, 0x52);
+        assert_eq!(r.on_key(pad, up, true, FWD), KeyOutcome::Send(up));
+        assert_eq!(r.on_key(arrow, up, true, FWD), KeyOutcome::Send(up));
+        assert_eq!(r.on_key(arrow, up, false, FWD), KeyOutcome::Swallow);
+        assert!(r.down.contains(&up));
+        assert_eq!(r.on_key(pad, 0x60, false, FWD), KeyOutcome::Send(up));
+        assert!(r.down.is_empty());
     }
 
     #[test]
@@ -606,6 +685,14 @@ mod tests {
         assert_eq!(media_key(0xB0), Some(MediaKey::Transport(0xB5)));
         assert_eq!(media_key(0xB1), Some(MediaKey::Transport(0xB6)));
         assert_eq!(media_key(0x41), None);
+    }
+
+    #[test]
+    fn capture_loss_releases_held_buttons_including_side_buttons() {
+        use crate::protocol::{MOUSE_FORWARD, MOUSE_RIGHT};
+        let held = (1 << MOUSE_RIGHT) | (1 << MOUSE_FORWARD);
+        assert!(button_releases(held).eq([MOUSE_RIGHT, MOUSE_FORWARD].map(|button| ClientMsg::MouseButton { button, down: false })));
+        assert!(button_releases(0).next().is_none());
     }
 
     #[test]

@@ -10,6 +10,7 @@ For the others, see [a Windows PC as the host, and the viewer on a Mac](WINDOWS_
 
 - [Pairing and security](#security)
 - [iPhone and iPad](#iphone-and-ipad)
+- [Choosing a video bitrate](#choosing-between-responsiveness-and-detail)
 - [Every display at once](#every-display-at-once)
 - [The Mac's menu bar, settings and display mode](#host-menu-bar-and-display-mode)
 - [The Windows viewer](#the-windows-viewer)
@@ -37,13 +38,15 @@ Security v2 ([`PROTOCOL.md`](PROTOCOL.md) §1–2):
 
 ### Pairing (once per viewer)
 
-1. On the computer you want to control, open the pairing window, which stays open for 2 minutes. On a Mac:
-   **Settings → This Computer → Pair New Viewer…**, or the same in Glide's menu-bar icon, or `glide-host --pair` in a
-   terminal. On a Windows PC: **This computer → Pair a computer**. On Linux: `glide host pair`.
-2. Start/reconnect the viewer. It shows a 6-digit code. A Mac shows the same code in an alert (or the terminal asks you
-   to type it). A Windows or Linux PC asks you to type it there.
-3. Confirm on **both** sides only if the codes match. The keys are then pinned; later connections
-   need no interaction.
+1. On the computer you want to control, open **Settings → This computer** and turn on **Allow this computer to be controlled**.
+   Choose **Pair a computer** on Windows or Linux, or **Pair New Viewer…** on a Mac. Pairing stays open for 2 minutes.
+   You can also open pairing with `glide host pair` on Linux or `glide-host --pair` on a Mac.
+2. On the computer you sit at, choose **Add computer**, select the nearby computer or enter its address, then choose
+   **Add and connect**. **Add only** saves it for later. For a computer already listed, choose **Pair** (**Connect** on a Mac).
+   The viewer shows a 6-digit code.
+   A Mac host shows the same code in an alert (or the terminal asks you to type it). A Windows or Linux host asks you to type it there.
+3. Confirm on both sides only if the codes match or the host accepts the code you entered.
+   Glide saves the keys so you can reconnect without a code.
 
 Without a screen on the Mac: `glide-host --pair` (non-interactive) then, once the viewer shows the
 code, `glide-host --pair-code NNNNNN` — the host checks the typed code itself.
@@ -54,15 +57,23 @@ Keep Glide on a network you trust, and don't forward its port to the internet.
 
 ## Host menu bar and display mode
 
-`Glide.app` (built by `tools/make-host-app.sh`, installed as a LaunchAgent by
-`tools/install-host.sh`) shows a menu-bar item while *Allow this computer to be controlled* is on: state icon (waiting / dialing / connected / paused /
-problem), viewer name + IP, stream mode, resolution, fps / Mbps / encode ms, and actions (Disconnect Viewer,
-Pause (Refuse Connections), Connect to *address* / Stop Connecting to *address*, Send Files to Viewer…, File Transfers or Recent Transfers, Pair New Viewer…, Paired Viewers ▸ name ▸ Unpair…,
-Display Mode, Virtual Display, Open Glide, Settings… (⌘,), Open Log, Allow This Computer to Be Controlled (unchecking it
-turns hosting off), Restart Glide, Quit Glide, which asks first and stops the agent until the next login).
-With the switch on and no window open, Glide runs in the menu bar only; opening a window brings back
-its Dock icon. The last security event ("Rejected unknown viewer …", "Paired …") is shown as an
-info row.
+While *Allow this computer to be controlled* is on, Glide stays in the Mac menu bar even
+when you close its windows. Hover over the icon to see who’s connected, who has files open,
+or why Glide is waiting. Click it to manage connections.
+
+- **Disconnect “name”** ends that viewer’s session. Each computer browsing files without
+  the screen has its own disconnect command. In a managed session, the command reads **End Session**.
+- **Pause Hosting** blocks new connections and stops outgoing attempts. When someone is
+  connected, the command reads **Disconnect All and Pause Hosting** because it also ends
+  active sessions and file transfers. **Resume Hosting** allows connections again.
+- With a saved address, **Connect to** *address* starts retrying and **Stop Connecting to**
+  *address* stops. While connected or paused, **Stop Auto-Connect to** *address* stops future
+  attempts without ending the session. This leaves the startup preference in Settings unchanged.
+- **Connection Details** shows the stream mode, resolution, frame rate, bitrate and latency.
+  Permission warnings open the setup checklist. The menu also shows the last security event.
+
+Choose **Open Glide** to bring back the computer list and Dock icon. Uncheck **Allow This
+Computer to Be Controlled** to turn hosting off. **Quit Glide** stops the agent until the next login.
 
 **Settings…** (⌘,) opens one Settings window for both roles: the viewer's organization sign-in,
 key remapping, full screen, Tailscale preference, session shortcuts and the log (General); *Allow
@@ -118,12 +129,30 @@ in **Settings > Privacy & security > Microphone**, on a Mac in **System Settings
 Some fields take no paste. Click into the field, then choose **Type the clipboard** in the session's menu: Glide types the
 text you copied on your own computer, up to 5000 characters. Any key or click stops it. It asks first if the text has line
 breaks or tabs, since Return can send a message or run a command. On iPhone and iPad it is in
-**More**. The other computer needs Glide 1.0 or later; GNOME and KDE on Linux don't take typed text yet.
+**More**. The other computer must support typed text. On Linux, Glide can type only characters
+available in the host's keyboard layout. Check the result before pressing Return.
 
 ## iPhone and iPad
 
-After [pairing](../ios/README.md#first-connection), tap the computer's picture to connect. Tap the thin handle
-at the edge of the screen to open the session bar.
+For your [first connection](../ios/README.md#first-connection), tap the computer's system under
+**How to start pairing** for instructions. If the computer doesn't appear nearby, try **Search again**
+or enter its address. If local network access is off, choose **Open Settings**.
+
+After pairing, tap the computer's picture to connect. Tap the thin handle at the edge of the screen
+to open the session bar.
+
+### Touch, clipboard and sound
+
+- On iPad, **Direct touch** clicks where you tap. On iPhone, **Touch and pointer** also lets you slide
+  a finger to position the pointer, then tap while the ring is visible. Choose **More → Touch mode**
+  to switch modes or use **Trackpad**. Glide remembers the choice for future sessions.
+- When clipboard sharing is available, tap **Copy from** on the bar to bring selected text or a picture
+  to your device. **Paste** sends an item the other way. Wait for one action to finish before starting
+  another. If you copy something else on your device while waiting, Glide keeps the newer item.
+- **Settings → Quality and sound → Start muted** is off by default. **More → Mute** and **Sound on**
+  also change the setting for future sessions. If headphones disconnect and sound would switch to
+  the speaker, Glide mutes open sessions without changing that preference. Choose **More → Sound on**
+  when you're ready to listen.
 
 ### See the whole desktop without swiping
 
@@ -177,12 +206,39 @@ or open a folder and use its **More** menu to send files there or create a folde
 
 ### Frame rate and shortcuts (1.1)
 
-- Open **Settings → Frame rate**. **Automatic** uses your screen's maximum. Try **Up to 60 fps** or
-  **Up to 30 fps** on a slower connection. The limit applies to new connections. In a session,
-  **More → Connection → Show the numbers** compares **Actual** and **Requested** frame rate and resolution.
+- Under **Settings → Quality and sound**, **Frame rate** and **Resolution** start on **Automatic**.
+  For new sessions, try **Up to 60 fps** or **Up to 30 fps**, or limit each picture to 2560 or 1920 pixels
+  wide. Glide requests at most 30 fps in Low Power Mode or when the device gets too hot. It returns to
+  your chosen limit when both conditions clear. **More → Connection → Show the numbers** compares
+  **Actual** and **Requested** frame rate and resolution.
+- If the picture keeps freezing, turn off **Settings → Connection → Use UDP for video** to try TCP
+  for new sessions. By default Glide tries UDP and falls back to TCP.
+- Above the keyboard, tap **Option** for a Mac or **Ctrl** for a PC, then use the arrows to move
+  by a word or backspace to delete the previous word.
 - For a shortcut, choose **More → Send keys**. To keep favorites handy, tap **Keyboard** in the bar, then
   the star above the keyboard. Tap up to three shortcuts, then **Done**. Tap a pinned shortcut to send it
   or **Edit** to change the list. Glide keeps separate lists for Mac, Windows and Linux on this device.
+
+## Choosing between responsiveness and detail
+
+On a Windows or Linux viewer, open **Picture** in the session menu and look under **Video bitrate per display**.
+On a Mac, open **Controls → Video Bitrate**. Glide applies the choice during the session and remembers it
+for future connections. On iPhone and iPad, [adjust resolution and frame rate](#frame-rate-and-shortcuts-11) instead.
+
+| Preset | Target per display | When to use it |
+|---|---|---|
+| Automatic (default) | Chosen by the host | Start here. The host can account for picture size, frame rate and codec. |
+| Low latency | 6 Mbps | Try this if scrolling or typing lags on a busy connection. Moving images may look softer. |
+| Balanced | 20 Mbps | For everyday work and video when the connection has room for more detail. |
+| High detail | 60 Mbps | For fine detail in motion on a fast network. If input starts to lag, lower the target. |
+
+These targets apply to video on each display. Actual traffic varies with the scene and connection.
+Use **Stats overlay** to see the current rate. If the computer struggles to show a large picture,
+try a smaller **Stream resolution** too. On Linux, this control requires hardware decoding.
+
+On a Windows viewer, **Stream mode** controls color detail separately. **Fast** favors responsiveness,
+**Hybrid** sharpens text when the screen settles, and **Sharp** keeps full color detail in motion.
+Hybrid and Sharp require compatible hardware. Switching modes keeps your bitrate choice.
 
 ## Every display at once
 
@@ -458,20 +514,22 @@ one evicts the oldest instead of being refused.
 
 ## Network model
 
-Either side can open the TCP connection. Once it is open, the protocol is the same in both
-directions, and the viewer always sends the first handshake message. Both sides listen and dial
-at the same time, so one direction that the network allows is enough. Video also uses UDP on port 7420 of the Mac, and
-falls back to TCP if UDP is blocked:
+The viewer normally connects to the host. A Mac host can also connect back to a Windows viewer.
+If both directions are enabled, either can work. The viewer always sends the first handshake message.
+For this Mac and Windows setup, video can also use UDP on port 7420 of the Mac and falls back to TCP
+if UDP is blocked.
 
 | Side | Listens | Dials | Turn listening off |
 |---|---|---|---|
 | **Host** | On :7420 | The PC, once it knows its address: `glide-host --connect PC[:PORT]`, `connect` in `host.json`, or the setup window | `"listen": false` in `host.json` (only with an address to connect to) |
 | **Viewer** | On :7420 (`listen_port`) for a computer with reverse connect on ("Let the other computer connect to this PC"; off for computers you add) | The Mac, once it knows its address: a saved computer in Glide, or `Glide.exe --viewer MAC[:PORT]` | Turn reverse connect off in Edit, `--no-listen`, or `"accept_incoming": false` |
 
-The viewer with no Mac address (`Glide.exe --viewer --listen [PORT]`)
-only listens. While disconnected, a viewer dials again every 2 s, and a Mac that dials a PC after 2 s at first and then up to
-10 s apart. A listening viewer accepts again after
-every disconnect, and there is one session at a time.
+Giving a Mac address directly to `Glide.exe --viewer` enables both directions for that run unless
+you add `--no-listen`. With `--listen [PORT]` alone the viewer only listens.
+
+Windows and Linux viewers that only dial start retrying after 1 s. Repeated network failures double
+the delay up to 30 s. Choose **Reconnect** to skip the wait. A Mac host calling a Windows viewer starts
+with a 2 s delay and backs off to 60 s after repeated failures to authenticate.
 
 **Example: a one-way firewall.** Say the Mac (192.168.1.50) is on a restricted network segment.
 The firewall lets the Mac reach the PC (192.168.1.60) but blocks the other direction. The setup is:
@@ -495,7 +553,8 @@ somebody you know runs. [How to set one up](../meet/README.md). No port needs to
 
 **On an iPhone or iPad** there is nothing to set up if the computer already has a server: connect to it once at home, and Glide knows it from then on. The details of
 that computer show it as *Meeting point*. You can also paste the link in the app under **Settings → From anywhere**; a paired
-computer without a server then takes it over at the next connection. **Connect from anywhere** in the same place turns all of it off and keeps the link.
+computer without a server can then learn it at the next connection. Turning off **Connect from anywhere**
+keeps the links but stops using or sharing them. Saving a link doesn't turn the switch back on.
 
 From then on you connect as always. At home Glide takes the way through your own network, elsewhere the one over the internet, directly between the two
 computers where the routers allow it and otherwise through the server. The server can't see or change a session
@@ -572,6 +631,14 @@ The host's key is `host-key` in the same folder (0600; created on first start). 
 
 ## Troubleshooting
 
+- **Glide or a session window closed unexpectedly on Windows.** Paste `%LOCALAPPDATA%\Glide` into
+  File Explorer and open `app.log`. Look near the time it happened (times ending in `Z` are UTC).
+  For a viewer or host that exited, find its process number in `app.log` and match it to `pid=` in
+  `viewer.log` or `host.log`. For an update, check `update.log`. The previous copy of each log ends
+  in `.log.1`. A `Rust panic` line gives a source location, and an `unhandled exception` line gives
+  a Windows code. Some crashes leave no last line. Check Windows Event Viewer under **Windows Logs →
+  Application** for a faulting module and exception code at the same time. Before sharing an excerpt,
+  remove [private details](PRIVACY.md#what-stays-on-your-computer) such as names and addresses.
 - **Only one host can capture at a time.** A second `glide-host` interrupts the first one's
   ScreenCaptureKit stream. Before you run a host from the shell, stop the agent with
   `launchctl bootout gui/$(id -u)/<bundle id>`. Bring it back with
@@ -581,13 +648,17 @@ The host's key is `host-key` in the same folder (0600; created on first start). 
   reconfigured. The host keeps the session open, wakes the display and retries every 2 s. Mouse
   and keyboard input also wake it. While the host runs, it prevents idle *system* sleep. While a
   viewer is connected, it also prevents *display* sleep.
-- **"Screen recording NOT granted" or no input.** Run `--request-permissions` from the app
-  bundle, as shown above, and restart the agent. Grants belong to the signing identity, so
-  rebuilding with a different identity loses them.
-- **Blurry picture.** Glide never upscales on the Mac: it captures at most the viewer window's
-  physical width and tells the host whenever that changes (`ViewSize`). The Windows viewer's
-  **Picture size** setting (Match window, Up to 2560 wide, Up to 1920 wide) trades
-  sharpness on big monitors for lower latency. Automatic leaves the Mac's physical display in its
+- **"Screen recording NOT granted" or no input.** Click **Fix Permissions…** in the Mac menu bar.
+  Use **Allow…** beside each missing permission, then **Restart Glide** if offered. If a switch already
+  looks on after an update, [remove the old entry and add Glide again](INSTALL.md#23-grant-screen-recording-and-accessibility).
+- **⌘Tab or ⌘Space stays on the Mac.** In **Glide → Settings → General → Keyboard permissions**,
+  allow mouse and keyboard access (Accessibility on earlier macOS versions) and switch back to
+  the session. If macOS asks for Input Monitoring, you can also grant it there. You can still connect
+  and type without either permission.
+- **Blurry picture.** A Mac host can send fewer pixels than the window can show. The viewer then
+  enlarges the picture to fit. The Windows viewer's **Picture size** setting (Match window,
+  Up to 2560 wide, Up to 1920 wide) trades sharpness on big monitors for lower latency.
+  Automatic leaves the Mac's physical display in its
   own mode and the viewer scales it; for a pixel-exact picture pick Crisp, Retina or Smooth (Glide
   switches the display and restores it on disconnect), or set the Mac display mode yourself so the
   captured size equals the viewer monitor:
@@ -597,8 +668,9 @@ The host's key is `host-key` in the same folder (0600; created on first start). 
   - **NVIDIA DSR/DLDSR:** with DSR on, Windows reports the DSR desktop size (for example
     3072×1728), so the host captures at that size and the GPU scales it down again. Turn DSR off
     for the Glide monitor, or pin the reported size with `GLIDE_VIEW=2560x1440`.
-  - Keep Windows display scaling for the viewer monitor at whatever you like. The viewer is
-    DPI-aware and draws video 1:1 whenever it fits.
+  - Keep Windows display scaling for the viewer monitor at whatever you like. Glide fits the
+    whole desktop in the window and centers it. When the picture is close to native size or
+    a whole multiple, Glide leaves a small border to keep text sharp.
 - **Switching HiDPI modes from the command line.** `tools/display-mode.swift` lists and sets
   display modes, including the HiDPI duplicates that System Settings hides:
 

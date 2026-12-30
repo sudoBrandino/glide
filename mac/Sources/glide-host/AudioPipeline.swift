@@ -87,10 +87,7 @@ final class AudioPipeline: NSObject, SCStreamOutput, @unchecked Sendable {
         noteStats(now: now, frames: n, cfg: cfg, firstUs: packets.first?.captureUs)
         guard !packets.isEmpty else { return }
         for p in packets {
-            if canSend() {
-                sound.piece(p, rate: cfg.sampleRate, channels: cfg.channels, now: now)
-            } else {
-                sound.drop()
+            if !sound.piece(p, rate: cfg.sampleRate, channels: cfg.channels, now: now, canSend: canSend()) {
                 stats.dropped += 1
             }
         }

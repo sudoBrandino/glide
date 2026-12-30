@@ -189,7 +189,8 @@ impl Streams {
         let mut elsewhere = false;
         if let Some(e) = self.open().get_mut(&stream) {
             let was = e.place.take();
-            elsewhere = was.as_ref().is_some_and(|p| p.0 != *out);
+            // A DPI change alone leaves a touch or pen on the same physical pixel.
+            elsewhere = was.as_ref().is_some_and(|p| p.0.rect != out.rect || p.0.name != out.name);
             e.place = Some((out.clone(), was.map_or(1.0, |p| p.1)));
             e.fresh = true;
         }
@@ -503,6 +504,8 @@ mod tests {
             s.receive(StreamAction::Open { stream: 1, display: 2, view_w: None }, &main);
             s.captured(1, &out);
             assert_eq!(s.place(1), Some(out.clone()));
+            s.captured(1, &OutputInfo { scale: 1.5, ..out.clone() });
+            assert!(!s.left().contains(&1), "a new scale alone must keep contacts down");
             std::thread::scope(|t| {
                 let seen = t.spawn(|| {
                     while !s.left().contains(&1) {

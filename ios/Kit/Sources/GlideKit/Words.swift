@@ -53,9 +53,8 @@ public struct DeviceWords: Equatable, Sendable {
     /// Confirmed here, not there yet.
     public func pairingWaits(for type: HostType) -> String {
         switch type {
-        case .windows, .linux: return "Now type the digits on \(type.theOther)."
-        case .mac: return "Now confirm it on the Mac."
-        case .unknown: return "Now confirm it on the other computer, or type the digits there."
+        case .mac: return "Confirm the matching digits on the Mac."
+        case .windows, .linux, .unknown: return "Waiting for \(type.theOther) to confirm."
         }
     }
 
@@ -78,13 +77,13 @@ public struct DeviceWords: Equatable, Sendable {
     // How a computer is reached, all of it here and in ios/AppStore.md. Glide has no public server: from anywhere only
     // with one that somebody set up.
     public static let network = "Both devices must be in the same network, or connected with a VPN or through a Glide server of your own."
-    public static let address = "Glide shows it in its settings on that computer."
+    public static let address = "Use the address shown in Glide on your computer. For the first pairing, use the same network or a VPN. You can leave out the port."
     public static let away = "Away from home, turn on your VPN and use the computer’s address there, or use a Glide server of your own (Settings → From anywhere)."
 
     /// Under the switch "Connect from anywhere".
     public var fromAnywhere: String {
-        "Away from home, Glide can reach your paired computers through a small server that you or somebody you know runs. Glide has none of its own. "
-            + "Paste its link here, or on one of your computers: this \(device) gets it from there the next time they are connected. Without a server, nothing is contacted."
+        "Glide tries the computer’s address first. If it can’t connect directly, it can use a server you or someone you know runs. "
+            + "Paste a link here to share it with paired computers that need one, or use the server each computer provides. Glide has no public server."
     }
     /// A computer said where it can be reached.
     public static let learnedServer = "The computer said that it can be reached through this server. You can turn that off in Glide’s settings, under From anywhere."

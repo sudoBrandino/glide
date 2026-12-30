@@ -858,7 +858,7 @@ fn agent_mutex() -> Result<windows::Win32::Foundation::HANDLE, ExitCode> {
     unsafe {
         let h = windows::Win32::System::Threading::CreateMutexW(None, false, windows::core::PCWSTR(w.as_ptr())).map_err(|_| ExitCode::FAILURE)?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            eprintln!("glide-host: another host agent already runs for this user");
+            crate::viewer_log!("glide-host: another host agent already runs for this user");
             return Err(ExitCode::from(crate::ipc::AGENT_ALREADY_RUNNING));
         }
         Ok(h)
@@ -893,7 +893,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     }
     let config_error = if agent { ExitCode::from(crate::ipc::AGENT_CONFIG_ERROR) } else { ExitCode::FAILURE };
     let Some(dir) = config_dir() else {
-        eprintln!("glide-host: no configuration folder ({} not set; set GLIDE_CONFIG_DIR)", if cfg!(windows) { "%APPDATA%" } else { "$HOME" });
+        crate::viewer_log!("glide-host: no configuration folder ({} not set; set GLIDE_CONFIG_DIR)", if cfg!(windows) { "%APPDATA%" } else { "$HOME" });
         return config_error;
     };
     if args.tailscale_status {
@@ -915,7 +915,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     let cfg = match HostConfig::load(&cfg_path) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("glide-host: {e} (fix or delete the file)");
+            crate::viewer_log!("glide-host: {e} (fix or delete the file)");
             return config_error;
         }
     };
@@ -953,14 +953,14 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     #[cfg(windows)]
     if run_as_administrator() {
         if !args.allow_elevated {
-            eprintln!("glide-host: {ELEVATED_REFUSAL}");
+            crate::viewer_log!("glide-host: {ELEVATED_REFUSAL}");
             return ExitCode::from(crate::ipc::AGENT_ELEVATED);
         }
         log("warning: running as administrator (--allow-elevated): paired computers can control elevated windows");
     }
     #[cfg(windows)]
     if !args.identity && control_forced_off() {
-        eprintln!("glide-host: {POLICY_REFUSAL}");
+        crate::viewer_log!("glide-host: {POLICY_REFUSAL}");
         return ExitCode::from(crate::ipc::AGENT_POLICY_OFF);
     }
     let identity = match load_or_create_identity(&dir) {
@@ -971,7 +971,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             id
         }
         Err(e) => {
-            eprintln!("glide-host: {e}");
+            crate::viewer_log!("glide-host: {e}");
             return config_error;
         }
     };
@@ -1357,7 +1357,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             }
             Err(e) if tailscale_only => lan.note_err(format!("{e}; retrying every minute")),
             Err(e) => {
-                eprintln!("glide-host: {e}");
+                crate::viewer_log!("glide-host: {e}");
                 return ExitCode::FAILURE;
             }
         }

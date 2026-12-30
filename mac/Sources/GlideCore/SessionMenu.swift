@@ -50,6 +50,7 @@ public enum SessionCommand: Hashable, Sendable {
     case toggleAllDisplays
     case resolution(StreamResolution)
     case frameRate(FrameRateLimit)
+    case bitrate(BitratePreset)
     case sendShortcut(PCShortcut)
     case toggleStats, toggleMute, toggleMicrophone, toggleClipboard, typeClipboard, toggleFullScreen, toggleKeyboard, toggleRelativeMouse, toggleModifierMapping, togglePinBar
     case showFiles, sendFiles, getFiles, cancelFiles, showReceivedFiles
@@ -98,7 +99,7 @@ public indirect enum SessionMenuItem: Equatable, Sendable {
 
 /// The submenus, which the Connection menu in the menu bar shows too.
 public enum SessionSubmenu: String, CaseIterable, Sendable {
-    case updateGlide, display, displayMode, resolution, frameRate, sendToPC, files, power, input
+    case updateGlide, display, displayMode, resolution, frameRate, bitrate, sendToPC, files, power, input
 
     public var title: String {
         switch self {
@@ -107,6 +108,7 @@ public enum SessionSubmenu: String, CaseIterable, Sendable {
         case .displayMode: return "Display Mode"
         case .resolution: return "Stream Resolution"
         case .frameRate: return "Frame Rate"
+        case .bitrate: return "Video Bitrate"
         case .sendToPC: return "Send to PC"
         case .files: return "Files"
         case .power: return "Power"
@@ -195,6 +197,7 @@ public struct SessionMenuState: Equatable, Sendable {
     public var secureScreens: Bool?
     public var resolution = StreamResolution.display
     public var frameRate = FrameRateLimit.display
+    public var bitrate = BitratePreset.automatic
     /// The Glide on the other computer is older, or is being updated.
     public var hostGlide: HostGlide.Item?
 
@@ -229,7 +232,7 @@ public enum SessionMenu {
             case nil: break
             }
         }
-        for m in [SessionSubmenu.display, .displayMode, .resolution, .frameRate, .sendToPC, .files, .power] { if let items = submenu(m, s) { out.append(.submenu(m, items)) } }
+        for m in [SessionSubmenu.display, .displayMode, .resolution, .frameRate, .bitrate, .sendToPC, .files, .power] { if let items = submenu(m, s) { out.append(.submenu(m, items)) } }
         out.append(.separator)
         if let m = s.muted { out.append(.command(.toggleMute, "Mute Sound", checked: m, enabled: s.streaming)) }
         if let m = s.microphone { out.append(.command(.toggleMicrophone, "Use Your Microphone on \(s.hostType.theOther.titled)", checked: m, enabled: s.streaming)) }
@@ -290,6 +293,8 @@ public enum SessionMenu {
             return StreamResolution.allCases.map { .command(.resolution($0), $0.title, checked: $0 == s.resolution) }
         case .frameRate:
             return FrameRateLimit.allCases.map { .command(.frameRate($0), $0.title, checked: $0 == s.frameRate) }
+        case .bitrate:
+            return BitratePreset.allCases.map { .command(.bitrate($0), $0.title, checked: $0 == s.bitrate) }
         case .sendToPC:
             guard s.control, s.hostType == .windows else { return nil }
             return PCShortcut.allCases.map { .command(.sendShortcut($0), $0.title, enabled: s.streaming && s.inputReachesScreen) }

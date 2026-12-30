@@ -135,17 +135,6 @@ pub fn hit(hwnd: HWND, x: i32, y: i32) -> bool {
     with(hwnd, |u| u.bar.hit((x, y), t)).unwrap_or(false)
 }
 
-/// Is the mouse pointer (screen position) on the visible tab?
-pub fn cursor_hit(hwnd: HWND) -> bool {
-    unsafe {
-        let mut p = POINT::default();
-        if GetCursorPos(&mut p).is_err() || !ScreenToClient(hwnd, &mut p).as_bool() {
-            return false;
-        }
-        hit(hwnd, p.x, p.y)
-    }
-}
-
 /// BAR_TIMER: poll the pointer (it may have left the window) and hide when due.
 pub fn on_timer(hwnd: HWND) {
     // Pointer in client coordinates, or None if it isn't over this window.

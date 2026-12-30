@@ -17,6 +17,13 @@ public enum AwayStun {
         Data([0x00, 0x01, 0, 28]) + Data(cookie) + id + Data([0x80, 0x22, 0, 24]) + Data("Glide                   ".utf8)  // SOFTWARE
     }
 
+    /// One usable mapping per socket. A reply only completes the family it was sent from.
+    static func answer(_ packet: Data, from: AwayAddress, pending: inout [AwayAddress: Data]) -> AwayAddress? {
+        guard let id = pending[from], let a = address(packet, id: id), a.maySend, a.isIPv6 == from.isIPv6 else { return nil }
+        pending = pending.filter { $0.key.isIPv6 != from.isIPv6 }
+        return a
+    }
+
     /// The address in the answer to the question with this `id`.
     public static func address(_ answer: Data, id: Data) -> AwayAddress? {
         let b = [UInt8](answer)

@@ -75,15 +75,42 @@ function Get-Standing {
         'names in the folder' = (Get-ChildItem $dir -Force | Where-Object Name -ne '.update' | ForEach-Object Name | Sort-Object) -join ', '
     }
 }
+function Get-InstallerForwarderHashes([string]$Archive) {
+    $expected = Join-Path $env:TEMP ("glide-expected-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $expected | Out-Null
+    try {
+        Expand-Archive -LiteralPath $Archive -DestinationPath $expected
+        $hashes = @{}
+        foreach ($name in 'glide-client.exe', 'glide-host.exe') {
+            $hashes[$name] = (Get-FileHash -LiteralPath (Join-Path $expected $name) -Algorithm SHA256).Hash
+        }
+        $hashes
+    } finally {
+        Remove-Item -LiteralPath $expected -Recurse -Force
+    }
+}
 function Check-Standing([string]$When, [string]$Version) {
     Check "${When}: Glide $Version is installed" ((Get-Version) -eq $Version) (Get-Version)
-    Check "${When}: all files are of $Version" ([IO.File]::ReadAllText("$dir\glide-client.exe") -eq "forwarder $Version")
+    if ($Version -eq '91.1.0') {
+        foreach ($name in 'glide-client.exe', 'glide-host.exe') {
+            $actual = (Get-FileHash -LiteralPath (Join-Path $dir $name) -Algorithm SHA256).Hash
+            Check "${When}: $name matches the installer" ($actual -eq $installerHashes[$name])
+        }
+    } else {
+        Check "${When}: all files are of $Version" ([IO.File]::ReadAllText("$dir\glide-client.exe") -eq "forwarder $Version")
+    }
     Check "${When}: Glide runs" (Wait-For { @(Get-Glide).Count -gt 0 })
     Check "${When}: the computer can be reached" (Wait-For { Test-Listens })
     Check "${When}: the working folder is gone" (Wait-For { Test-Gone "$dir\.update" } 45) (Get-ChildItem "$dir\.update" -Recurse -Force -ErrorAction SilentlyContinue | ForEach-Object FullName)
     Check "${When}: nothing is left for the next sign-in" ($null -eq (Get-Value $once 'GlideUpdate'))
     $now = Get-Standing
-    foreach ($k in $standing.Keys) { Check "${When}: $k as before" ($now[$k] -eq $standing[$k]) "$($standing[$k]) -> $($now[$k])" }
+    foreach ($k in $standing.Keys) {
+        $want = $standing[$k]
+        if ($Version -eq '91.1.0' -and $k -eq 'names in the folder') {
+            $want = (@($want -split ', ') + 'glide-host.exe' | Sort-Object) -join ', '
+        }
+        Check "${When}: $k as before" ($now[$k] -eq $want) "$want -> $($now[$k])"
+    }
 }
 
 # ---- what is done ----
@@ -141,6 +168,33 @@ try {
     Start-Sleep 2
     $standing = Get-Standing
     $standing.GetEnumerator() | ForEach-Object { "     $($_.Key): $($_.Value)" }
+
+    # The signed-in user's app owns the host. Losing just the child must leave the
+    # app running and bring the listener back without another launch.
+    $started = [regex]::Matches((Read-Log), 'started the host agent \(process (\d+)\)')
+    if (-not $started.Count) { throw 'no host agent in app.log' }
+    # Windows PowerShell 5.1 passes negative indexes straight to MatchCollection.
+    $agent = [int]$started[$started.Count - 1].Groups[1].Value
+    $child = Get-Glide | Where-Object Id -eq $agent
+    $app = Get-Glide | Where-Object Id -ne $agent
+    if (-not $child -or @($app).Count -ne 1) { throw 'expected one app and its host agent' }
+    $child.Kill()
+    Check 'the agent exited' ($child.WaitForExit(10000))
+    Check 'the same app starts another host' (Wait-For { -not $app.HasExited -and @(Get-Glide).Count -eq 2 -and (Test-Listens) })
+
+    # A damaged host.json must not look like an explicit decision to remove Glide from Run.
+    Stop-All
+    $goodHost = [IO.File]::ReadAllBytes("$config\host.json")
+    try {
+        [IO.File]::WriteAllText("$config\host.json", '{')
+        $broken = Start-Process "$dir\Glide.exe" -ArgumentList '--background' -PassThru
+        Check 'no host starts from damaged settings' ($broken.WaitForExit(30000) -and -not (Get-Glide))
+        Check 'the sign-in entry survived' ((Get-Value $run 'Glide') -eq $standing['open at sign-in'])
+    } finally {
+        [IO.File]::WriteAllBytes("$config\host.json", $goodHost)
+    }
+    Restart-Computer-Pretended
+    Check 'the next sign-in starts the repaired host' (Wait-For { Test-Listens } 60)
 
     Install 'good'
     Wait-Over '90.1.0'
@@ -331,7 +385,10 @@ try {
     Copy-Item $sleeper $helper -Force
     $busy = Start-Process $helper -WindowStyle Hidden -PassThru
     Check 'the next sign-in would go on' (Get-Value $once 'GlideUpdate')
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\install.ps1" -Zip "$Feed\by-installer\Glide-91.1.0-windows-x64.zip" -Yes -Force -NoLaunch | ForEach-Object { "     $_" }
+    # Only the installer fixture contains two real forwarders with PE resources.
+    $zip = "$Feed\by-installer\Glide-91.1.0-windows-x64.zip"
+    $installerHashes = Get-InstallerForwarderHashes $zip
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\install.ps1" -Zip $zip -Yes -Force -NoLaunch | ForEach-Object { "     $_" }
     Check 'install.ps1 went through' ($LASTEXITCODE -eq 0) $LASTEXITCODE
     Check 'it installed where Glide is' ((Get-Version) -eq '91.1.0') (Get-Version)
     Check 'it ended the program in the working folder' $busy.HasExited
@@ -341,7 +398,6 @@ try {
     Check-Standing 'install.ps1' '91.1.0'
 
     # And once more, as people update: no update of Glide's own was cut off.
-    $zip = "$Feed\by-installer\Glide-91.1.0-windows-x64.zip"
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PSScriptRoot\install.ps1" -Zip $zip -Yes -Force | ForEach-Object { "     $_" }
     Check 'install.ps1 again went through' ($LASTEXITCODE -eq 0) $LASTEXITCODE
     Check-Standing 'install.ps1 again' '91.1.0'

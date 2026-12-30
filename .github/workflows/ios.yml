@@ -41,10 +41,33 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: swift --version
+          # The tests use the clipboard vectors and the mock host's video samples.
+          sparse-checkout: |
+            ios/Kit
+            mac/Sources/GlideCore
+            docs
+            tools
+            windows/assets
+      - name: Swift toolchain
+        id: swift
+        run: |
+          set -eo pipefail
+          { swift --version; clang --version; cat /etc/os-release; } | tee "$RUNNER_TEMP/toolchain"
+          echo "hash=$(sha256sum "$RUNNER_TEMP/toolchain" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      # Reuse only dependency repositories. SwiftPM still verifies pins and builds from source.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: repositories
+        with:
+          path: ${{ runner.temp }}/swiftpm/repositories
+          key: ios-swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.swift.outputs.hash }}-${{ hashFiles('ios/Kit/Package.swift', 'ios/Kit/Package.resolved') }}
       # Fails if Package.resolved is missing: a Mac deletes it (ios/README.md).
-      - run: swift test --parallel --force-resolved-versions
+      - run: swift test --parallel --force-resolved-versions --cache-path "$RUNNER_TEMP/swiftpm"
         working-directory: ios/Kit
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: github.event_name != 'pull_request' && steps.repositories.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/swiftpm/repositories
+          key: ${{ steps.repositories.outputs.cache-primary-key }}
 
   app:
     name: App (simulators)
@@ -58,6 +81,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Cone mode includes VERSION at the root. The Opus mock reads docs/opus-vectors.json.
+          sparse-checkout: |
+            ios
+            mac/Sources/GlideCore
+            mac/Sources/glide-host/Viewer
+            docs
+            tools
       - name: Choose the simulators
         run: |
           mkdir -p "$OUT/shots"
@@ -81,18 +111,28 @@ jobs:
           defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
       - name: Start the iPhone
         run: xcrun simctl boot "$IPHONE"
-      - name: Build
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: tools/requirements.txt
+      - name: Build and prepare the mock hosts
         id: build
         run: |
           set -o pipefail
+          (
+            python3 -m venv "$OUT/venv"
+            "$OUT/venv/bin/pip" -q install --only-binary=:all: --require-hashes -r tools/requirements.txt
+          ) &
+          setup=$!
           xcodebuild build-for-testing -project ios/Glide.xcodeproj -scheme Glide -derivedDataPath "$OUT/dd" \
             -destination "id=$IPHONE" -IDEBuildingContinueBuildingAfterErrors=YES > "$OUT/build.log" 2>&1 || {
+              wait "$setup" || true
               grep -E "error:" "$OUT/build.log" | sort -u | head -150; tail -5 "$OUT/build.log"; exit 1; }
           grep -E "warning:" "$OUT/build.log" | sort -u | head -40 || true
+          wait "$setup"
       - name: Mock hosts
         run: |
-          python3 -m venv "$OUT/venv"
-          "$OUT/venv/bin/pip" -q install --only-binary=:all: --require-hashes -r tools/requirements.txt
           # 7420 is a Mac's own port: a computer that is found there connects with one tap.
           for p in 7520 7420 7522; do
             # The first one sends its sound only as Opus.
@@ -127,7 +167,17 @@ jobs:
             --hevc ios/UITests/desktop.h265 --hevc444 "" --h264 "" --fps 30 --pair 4800 --pair-confirm yes --displays 1 \
             --power 31 --privacy 55 --privacy-ends-when "$OUT/gestures-open" --lock-on-key \
             --key-file "$OUT/key-7524" --paired-file "$OUT/paired-7524.json" > "$OUT/host-7524.log" 2>&1 &
-          sleep 3; tail -n 3 "$OUT"/host-*.log
+          # Wait for all eight listeners without opening a connection or delaying a ready host.
+          for _ in {1..100}; do
+            if [ "$(grep -lF 'mock host listening on ' "$OUT"/host-*.log | wc -l)" -eq 8 ]; then
+              tail -n 3 "$OUT"/host-*.log
+              exit 0
+            fi
+            sleep 0.1
+          done
+          tail -n 3 "$OUT"/host-*.log
+          echo "::error::Not all eight mock hosts started"
+          exit 1
       - name: iPhone
         env:
           TEST_RUNNER_HOST: 127.0.0.1:7520
@@ -197,6 +247,8 @@ jobs:
         with:
           name: ios-walk
           retention-days: 14
+          # The screenshots are already compressed PNGs. Keep light compression for the logs.
+          compression-level: 1
           path: |
             out/shots
             out/*.log

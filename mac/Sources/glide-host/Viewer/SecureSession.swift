@@ -416,6 +416,7 @@ final class SecureSession: NSObject, VideoViewInput {
 
     func forgetHeld() {
         screens.forgetHeld(now: Self.now)
+        view.picture.resetPointer()
         scroll.reset()
     }
 

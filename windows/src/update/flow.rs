@@ -15,6 +15,8 @@ pub struct Doing {
     pub step: Option<UpdateStep>,
     pub percent: u8,
     pub version: String,
+    /// During the initial check, an update was requested, so show it over the computers too.
+    pub checking_to_install: bool,
     /// It is ready and waits until nobody uses Glide.
     pub waiting: bool,
     /// More about a failure.
@@ -111,8 +113,8 @@ impl Updater {
     pub fn new(store: Option<Store>, running: &str, keys: &Keys, now: u64) -> Updater {
         let read = store.as_ref().map(|s| s.read(PATIENCE).inspect(|m| s.mend(m)).inspect_err(|e| crate::viewer_log!("update: the settings can't be read: {e}"))).transpose();
         let unread = read.is_err();
-        let memory = read.map_or_else(|_| Memory::careful(), Option::unwrap_or_default);
-        let newer = memory.newer(keys, running, now);
+        let mut memory = read.map_or_else(|_| Memory::careful(), Option::unwrap_or_default);
+        let newer = memory.restore(keys, running, now);
         Updater {
             store,
             running: running.into(),
@@ -146,7 +148,7 @@ impl Updater {
                         crate::viewer_log!("update: {e}");
                     }
                 }
-                i.newer = i.memory.newer(&self.keys, &self.running, super::now());
+                i.newer = i.memory.restore(&self.keys, &self.running, super::now());
             }
         }
         i
@@ -213,13 +215,13 @@ impl Updater {
     }
 
     /// One at a time. False: something is going on already.
-    fn begin(&self, sys: &dyn System) -> Option<Arc<AtomicBool>> {
+    fn begin(&self, sys: &dyn System, checking_to_install: bool) -> Option<Arc<AtomicBool>> {
         let cancel = {
             let mut i = self.inner();
             if i.doing.busy() {
                 return None;
             }
-            i.doing = Doing { step: Some(UpdateStep::Looking), ..Default::default() };
+            i.doing = Doing { step: Some(UpdateStep::Looking), checking_to_install, ..Default::default() };
             i.cancel = Arc::default();
             i.now = false;
             i.cancel.clone()
@@ -245,7 +247,7 @@ impl Updater {
         }
     }
 
-    fn ask(&self, sys: &dyn System) -> Result<Option<List>, Failure> {
+    fn ask(&self, sys: &dyn System, cancel: &AtomicBool) -> Result<Option<List>, Failure> {
         let mut m = {
             let i = self.known();
             if i.unread {
@@ -255,29 +257,34 @@ impl Updater {
             i.memory.clone()
         };
         let before = m.clone();
-        let found = get::look(sys.net(), &self.url, &sys.keys(), &mut m, &self.running, super::now());
-        if m != before {
+        let keys = sys.keys();
+        let found = get::look(sys.net(), &self.url, &keys, &mut m, &self.running, super::now(), cancel);
+        if m != before || found.is_ok() {
             // Somebody may have answered the question meanwhile: only what the look learned.
             let (seen, withdrawn, looked, list) = (m.seen, m.withdrawn, m.looked, m.list);
-            if let Err(e) = self.remember(|m| (m.seen, m.withdrawn, m.looked, m.list) = (seen, withdrawn, looked, list)) {
-                // Without it an older list could pass for the newest next time.
-                return Err(Failure { step: UpdateStep::NoRoom, why: e });
-            }
-            // Also when the look failed: the key of the version that was known may have been withdrawn.
             let mut i = self.inner();
-            i.newer = i.memory.newer(&sys.keys(), &self.running, super::now());
+            let m = &mut i.memory;
+            (m.seen, m.withdrawn, m.looked, m.list) = (seen, withdrawn, looked, list);
+            // Even if saving fails, never offer a version whose key was just withdrawn.
+            i.newer = i.memory.restore(&keys, &self.running, super::now());
+            self.save(&i).map_err(|why| Failure { step: UpdateStep::NoRoom, why })?;
         }
         found
     }
 
-    /// Asks GitHub. `quiet`: the daily look, which says nothing unless there is something new.
-    pub fn look(&self, sys: &dyn System, quiet: bool) {
+    /// True only when this check found a newer Windows release. A skipped or failed daily
+    /// check mustn't send a notification based on a previous answer.
+    pub fn look(&self, sys: &dyn System, quiet: bool) -> bool {
         if !sys.keys().complete() {
-            return;
+            return false;
         }
-        let Some(_) = self.begin(sys) else { return };
+        let Some(cancel) = self.begin(sys, false) else { return false };
         self.inner().logged = None;
-        let end = match self.ask(sys) {
+        let result = self.ask(sys, &cancel);
+        let cancelled = cancel.load(Ordering::SeqCst);
+        let found = matches!(result, Ok(Some(_))) && !cancelled;
+        let end = match result {
+            _ if cancelled => Doing::default(),
             Ok(Some(_)) => Doing::default(),
             Ok(None) if quiet => Doing::default(),
             Ok(None) => Doing { step: Some(UpdateStep::Current), version: self.running.clone(), ..Default::default() },
@@ -287,6 +294,7 @@ impl Updater {
             }
         };
         self.set(sys, end);
+        found
     }
 
     /// The answer to a viewer that needs no work. False: `install` has to find it.
@@ -328,7 +336,7 @@ impl Updater {
         if !sys.keys().complete() {
             return;
         }
-        let Some(cancel) = self.begin(sys) else { return };
+        let Some(cancel) = self.begin(sys, true) else { return };
         let here = !matches!(asked, Asked::Viewer(..));
         if here {
             let mut i = self.inner();
@@ -349,14 +357,18 @@ impl Updater {
             }
             Err(f) => {
                 self.log(&f.why);
-                self.set(sys, Doing { step: Some(f.step), why: f.why, ..Default::default() });
+                let version = self.doing().version;
+                self.set(sys, Doing { step: Some(f.step), why: f.why, version, ..Default::default() });
             }
         }
     }
 
     fn run(&self, sys: &dyn System, asked: &Asked, cancel: &AtomicBool) -> Result<(), Failure> {
         let fail = |step, why: String| Failure { step, why };
-        let Some(list) = self.ask(sys)? else {
+        let check_cancel = || if cancel.load(Ordering::SeqCst) { Err(fail(UpdateStep::InUse, used().why)) } else { Ok(()) };
+        let found = self.ask(sys, cancel)?;
+        check_cancel()?;
+        let Some(list) = found else {
             self.step(sys, UpdateStep::Current, 100, &self.running);
             return Ok(());
         };
@@ -366,7 +378,7 @@ impl Updater {
             self.set(sys, Doing { step: Some(UpdateStep::WentBack), version, why: "it didn’t run well here before".into(), ..Default::default() });
             return Ok(());
         }
-        let file = list.files.iter().find(|f| f.system == "windows-x64").ok_or_else(|| fail(UpdateStep::Unchecked, format!("{version} has no download for Windows")))?;
+        let file = list.windows().ok_or_else(|| fail(UpdateStep::Unchecked, format!("{version} has no download for Windows")))?;
         let by = if let Asked::Viewer(name, _) = asked { name } else { "somebody here" };
         crate::viewer_log!("update: Glide {version}, asked for by {by}");
         self.step(sys, UpdateStep::Downloading, 0, &version);
@@ -374,13 +386,18 @@ impl Updater {
         let zip = get::download(sys.net(), self.base.as_deref(), &version, file, &mut |p| {
             if last.elapsed() >= Duration::from_millis(500) {
                 last = Instant::now();
-                self.step(sys, UpdateStep::Downloading, p, &version);
+                self.step(sys, UpdateStep::Downloading, p.min(99), &version);
             }
             !cancel.load(Ordering::SeqCst)
         })?;
+        check_cancel()?;
+        self.step(sys, UpdateStep::Downloading, 100, &version);
         let files = get::unpack(&zip, file)?;
+        drop(zip);
+        check_cancel()?;
         let text = self.memory().list;
         sys.prepare(&text, &list, &files, asked).map_err(|e| fail(UpdateStep::NoRoom, format!("can't put the new version next to this one: {e}")))?;
+        drop(files);
         self.finish(sys, asked, cancel, &version).inspect_err(|_| sys.forget())
     }
 
@@ -400,7 +417,7 @@ impl Updater {
                     if cancel.load(Ordering::SeqCst) {
                         return Err(in_use());
                     }
-                    if self.inner().now && !sys.in_use(&Asked::HereNow) {
+                    if std::mem::take(&mut self.inner().now) && !sys.in_use(&Asked::HereNow) {
                         asked = &Asked::HereNow;
                         break;
                     }
@@ -416,6 +433,10 @@ impl Updater {
             self.step(sys, UpdateStep::Restarting, 100, version);
             if sys.restart(asked).map_err(|e| fail(UpdateStep::NoRoom, format!("the update can't start: {e}")))? {
                 return Ok(());
+            }
+            // "Close them now" applies once. Don't close windows opened after that attempt.
+            if *asked == Asked::HereNow {
+                asked = &Asked::Here;
             }
             wait = true;
         }
@@ -447,6 +468,8 @@ mod tests {
         surprises: AtomicU32,
         /// Somebody here cancels while it is prepared.
         cancels: Mutex<bool>,
+        /// Cancel on receiving this progress report.
+        cancel_at: Option<(UpdateStep, u8)>,
     }
 
     impl System for Fake<'_> {
@@ -488,6 +511,9 @@ mod tests {
             let d = self.updater.doing();
             if let Some(s) = d.step {
                 self.steps.lock().unwrap().push((s, d.waiting));
+                if self.cancel_at == Some((s, d.percent)) {
+                    self.updater.cancel();
+                }
             }
         }
     }
@@ -502,7 +528,7 @@ mod tests {
         let web = Web::default()
             .with(get::LATEST, signer.list("1.2.0", super::super::now(), &zip, &[("Glide.exe", b"new")]))
             .with("https://github.com/sudoBrandino/glide/releases/download/v1.2.0/Glide-1.2.0-windows-x64.zip", zip);
-        Fake { updater: u, signer, web, steps: Default::default(), used: AtomicU32::new(0), full: false, prepared: Default::default(), late: Default::default(), restarted: AtomicBool::new(false), windows_closed: AtomicBool::new(false), surprises: AtomicU32::new(0), cancels: Default::default() }
+        Fake { updater: u, signer, web, steps: Default::default(), used: AtomicU32::new(0), full: false, prepared: Default::default(), late: Default::default(), restarted: AtomicBool::new(false), windows_closed: AtomicBool::new(false), surprises: AtomicU32::new(0), cancels: Default::default(), cancel_at: None }
     }
 
     fn laptop() -> Asked {
@@ -519,14 +545,39 @@ mod tests {
     fn looks_downloads_and_restarts() {
         let u = updater("1.1.0");
         let f = fake(&u);
-        u.look(&f, true);
+        assert!(u.look(&f, true));
         assert_eq!((u.newer(true).unwrap().version.as_str(), u.doing()), ("1.2.0", Doing::default()));
         u.install(&f, Asked::Here);
-        assert_eq!(*f.steps.lock().unwrap(), [(Looking, false), (Looking, false), (Downloading, false), (Restarting, false)]);
+        assert_eq!(*f.steps.lock().unwrap(), [(Looking, false), (Looking, false), (Downloading, false), (Downloading, false), (Restarting, false)]);
         assert_eq!(f.prepared.lock().unwrap().as_deref(), Some("1.2.0 1"));
         assert!(f.restarted.load(Ordering::SeqCst));
         u.install(&f, Asked::Here);
-        assert_eq!(f.steps.lock().unwrap().len(), 4, "one at a time");
+        assert_eq!(f.steps.lock().unwrap().len(), 5, "one at a time");
+    }
+
+    #[test]
+    fn a_failed_daily_check_does_not_announce_a_cached_release() {
+        let u = updater("1.1.0");
+        let mut f = fake(&u);
+        assert!(u.look(&f, true));
+        f.web = Web::default();
+        assert!(!u.look(&f, true));
+        assert_eq!(u.newer(true).unwrap().version, "1.2.0");
+        assert_eq!(u.doing(), Doing::default());
+    }
+
+    #[test]
+    fn cancelled_before_staging() {
+        for at in [(Looking, 0), (Downloading, 0), (Downloading, 100)] {
+            let u = updater("1.1.0");
+            let f = Fake { cancel_at: Some(at), ..fake(&u) };
+            u.install(&f, Asked::Here);
+            assert_eq!(u.doing(), Doing::default());
+            assert!(u.inner().refused.is_some());
+            assert!(!f.restarted.load(Ordering::SeqCst));
+            assert!(f.prepared.lock().unwrap().is_none());
+            assert_eq!(last(&f), at.0);
+        }
     }
 
     #[test]
@@ -589,7 +640,7 @@ mod tests {
         for _ in 0..3 {
             u.install(&f, laptop());
         }
-        assert_eq!(f.steps.lock().unwrap().iter().filter(|s| s.0 == Downloading).count(), 1);
+        assert_eq!(f.steps.lock().unwrap().iter().filter(|s| s.0 == Looking).count(), 1);
         assert_eq!((last(&f), f.restarted.load(Ordering::SeqCst)), (InUse, false));
         u.install(&f, Asked::Here);
         assert!(f.restarted.load(Ordering::SeqCst));
@@ -686,7 +737,7 @@ mod tests {
         f.surprises.store(2, Ordering::SeqCst);
         u.install(&f, Asked::Here);
         let steps: Vec<_> = f.steps.lock().unwrap().iter().map(|s| s.0).collect();
-        assert_eq!(steps[1..], [Downloading, Restarting, Downloading, Restarting, Downloading, Restarting], "it waits again");
+        assert_eq!(steps[1..], [Downloading, Downloading, Restarting, Downloading, Restarting, Downloading, Restarting], "it waits again");
         assert!(f.restarted.load(Ordering::SeqCst));
 
         let u = updater("1.1.0");

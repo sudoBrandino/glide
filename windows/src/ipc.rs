@@ -754,7 +754,7 @@ mod tests {
             Msg::OpenApp { this_computer: false },
             Msg::Focus { token: None },
             Msg::Focus { token: Some("abc-1".into()) },
-            Msg::Settings { live: vec![Live::Hud(true), Live::Mode(None), Live::Mode(Some(Mode::Fast)), Live::StreamResolution(StreamResolution::Max2560), Live::UsbOff] },
+            Msg::Settings { live: vec![Live::Hud(true), Live::Mode(None), Live::Mode(Some(Mode::Fast)), Live::Bitrate(crate::bitrate::BitratePreset::Balanced), Live::StreamResolution(StreamResolution::Max2560), Live::UsbOff] },
             Msg::Follow {},
             Msg::SessionState { state: SessionState::Connecting },
             Msg::HandOver {},

@@ -4,7 +4,7 @@ import Foundation
 /// glide-selftest: the paired-viewer record, AuthResult codes, the pairing window/slot, the
 /// two-party confirmation, and the per-address rate limiter.
 
-/// AuthResult codes (message 0x05).
+/// AuthResult codes (message 0x08).
 public enum AuthCode: UInt8, CustomStringConvertible, Sendable {
     case ok = 0
     case unknownViewer = 1

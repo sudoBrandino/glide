@@ -585,6 +585,10 @@ pub(super) fn finish(old: &Path, new: &Path, plan: &migrate::Plan) -> Result<(),
         } else if migrate::retarget_for_msi(Some(&target), target.is_file(), new, dir) {
             run_set(migrate::RUN_VALUE, &migrate::run_value(new))?;
         }
+    } else if plan.signin_entry && (plan.remove_host_startup_link || plan.remove_host_run_user || plan.remove_viewer_run_user) {
+        // A 0.7 install may have only the old entries. Make their replacement
+        // before removing them or the programs they point to.
+        sync_signin_with(new, true)?;
     }
     for name in [migrate::OLD_HOST_RUN_VALUE, migrate::OLD_VIEWER_RUN_VALUE] {
         if run_get(HKEY_CURRENT_USER, name).is_some_and(|v| migrate::run_value_is_ours(&v, old)) {

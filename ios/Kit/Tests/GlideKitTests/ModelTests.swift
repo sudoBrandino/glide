@@ -75,6 +75,42 @@ final class TouchTests: XCTestCase {
         XCTAssertEqual(e.tick(1.3), [.button(0, down: false)])
     }
 
+    func testSlowPointerMotionUsesTheWholeFirstStep() {
+        for mode in [TouchMode.pointer, .trackpad] {
+            let c = SessionControls(mode: mode)
+            c.setContent(CGSize(width: 800, height: 400))
+            c.setBounds(CGRect(x: 0, y: 0, width: 800, height: 400))
+            c.began([t(1, 50, 50)], 0)
+            // The last two samples are only a frame apart, but this is still 50 points/s.
+            for x in 1...12 { c.moved([t(1, 50 + CGFloat(x), 50)], Double(x) / 50) }
+            c.ended(at: [t(1, 63, 50)], 0.26)
+            XCTAssertEqual(c.viewport.point(c.pointer.position).x, 413, accuracy: 0.001)
+            // Small corrections at the pointer should not click.
+            var sent: [LinkInput] = []
+            c.send = { sent.append($0) }
+            c.began([t(2, 200, 200)], 0.5)
+            c.ended(at: [t(2, 200, 206)], 0.65)
+            XCTAssertEqual(sent, [.move(x: Float(413.0 / 800), y: Float(206.0 / 400))])
+        }
+    }
+
+    func testLiftFinishesADragButDoesNotMoveATap() {
+        let c = SessionControls(mode: .pointer)
+        c.setContent(CGSize(width: 800, height: 400))
+        c.setBounds(CGRect(x: 0, y: 0, width: 800, height: 400))
+        var sent: [LinkInput] = []
+        c.send = { sent.append($0) }
+        c.began([t(1, 200, 100)], 0)
+        c.ended(at: [t(1, 203, 101)], 0.1)
+        XCTAssertEqual(sent, [.move(x: 0.25, y: 0.25), .button(0, down: true), .button(0, down: false)])
+        sent = []
+        c.began([t(2, 200, 100)], 1)
+        c.moved([t(2, 400, 200)], 1.6)
+        c.ended(at: [t(2, 600, 300)], 1.7)
+        XCTAssertEqual(sent, [.move(x: 0.25, y: 0.25), .button(0, down: true), .move(x: 0.5, y: 0.5),
+                              .move(x: 0.75, y: 0.75), .button(0, down: false)])
+    }
+
     func testTrackpadDoubleTap() {
         var e = TouchEngine(mode: .trackpad)
         _ = e.began([t(1, 0, 0)], 0)
@@ -124,6 +160,42 @@ final class TouchTests: XCTestCase {
         _ = e.began([t(1, 0, 0), t(2, 50, 0), t(3, 100, 0)], 0)
         XCTAssertEqual(e.ended([2], 0.1), [.toggleKeyboard])
         XCTAssertEqual(e.ended([1, 3], 0.12), [])
+    }
+
+    func testExtraFingerDoesNotEndAScrollOrPinch() {
+        var e = TouchEngine(mode: .trackpad)
+        for pinch in [false, true] {
+            _ = e.began([t(1, 100, 100), t(2, 200, 100)], 0)
+            _ = e.moved([t(1, 80, 100), t(2, pinch ? 220 : 180, 100)], 0.1)
+            _ = e.began([t(3, 300, 100)], 0.11)
+            XCTAssertEqual(e.ended([3], 0.12), [])
+            XCTAssertEqual(e.isPinching, pinch)
+            let next = e.moved([t(1, 70, 100), t(2, pinch ? 210 : 170, 100)], 0.2)
+            XCTAssertEqual(next, [pinch ? .pan(dx: -10, dy: 0) : .scroll(dx: -10, dy: 0)])
+            XCTAssertEqual(e.ended([2, 1], 0.4), [])
+        }
+    }
+
+    func testMovingAwayAndBackIsNotAMultiFingerTap() {
+        for count in 2...3 {
+            var e = TouchEngine(mode: .direct)
+            let ids = Array(1...count)
+            _ = e.began(ids.map { t($0, CGFloat($0 * 100), 100) }, 0)
+            XCTAssertEqual(e.moved([t(1, 100, 112)], 0.05), [])
+            XCTAssertEqual(e.moved([t(1, 100, 100)], 0.1), [])
+            XCTAssertEqual(e.ended(ids, 0.15), [])
+        }
+    }
+
+    func testAddingAFingerAfterAimingScrollsAtThePointer() {
+        var e = TouchEngine(mode: .pointer)
+        _ = e.began([t(1, 100, 100)], 0)
+        _ = e.moved([t(1, 150, 100)], 0.1)
+        _ = e.began([t(2, 250, 100)], 0.15)
+        XCTAssertTrue(e.isAiming(0.15))
+        XCTAssertEqual(e.moved([t(1, 150, 120), t(2, 250, 120)], 0.2), [.scroll(dx: 0, dy: 20)])
+        XCTAssertEqual(e.ended([1, 2], 0.25), [])
+        XCTAssertTrue(e.isAiming(1))
     }
 
     func testPencilIsAButton() {
@@ -334,6 +406,21 @@ final class ViewportTests: XCTestCase {
         c.onLeaveReady = { said.append($0 ? "ready" : "not ready") }
         c.send = { said.append("sent \($0)") }
         return (c, { said })
+    }
+
+    func testGradualPinchKeepsTheOriginalPointBetweenTheFingers() {
+        let (c, said) = whole(.direct)
+        func pair(_ x: CGFloat) -> [TouchEngine.Touch] {
+            [.init(id: 1, point: CGPoint(x: 300, y: 200)), .init(id: 2, point: CGPoint(x: x, y: 200))]
+        }
+        c.began(pair(500), 0)
+        c.moved(pair(510), 0.05)
+        XCTAssertFalse(c.viewport.isZoomed)
+        c.moved(pair(520), 0.1)
+        c.ended(at: pair(540), 0.2)
+        XCTAssertEqual(c.viewport.zoom, 1.2, accuracy: 0.001)
+        XCTAssertEqual(c.viewport.point(CGPoint(x: 0.5, y: 0.5)).x, 420, accuracy: 0.001)
+        XCTAssertEqual(said(), [])
     }
 
     func testPinchingTheWholePictureSmallLeaves() {
@@ -549,6 +636,39 @@ final class KeyTests: XCTestCase {
         XCTAssertEqual(sent, [.key(0xE1, down: true), .key(0x04, down: true), .key(0x04, down: false), .key(0xE1, down: false), .text("b")])
     }
 
+    func testOneShotShortcutEndsWithinAnInsertion() {
+        let c = SessionControls(mode: .direct)
+        var sent: [LinkInput] = []
+        c.send = { sent.append($0) }
+        c.takesText = true
+        c.tapModifier(.control)
+        XCTAssertEqual(c.type("cé字👩‍💻\r\n\t!"), [])
+        XCTAssertEqual(sent, [
+            .key(0xE0, down: true), .key(Key.c, down: true), .key(Key.c, down: false), .key(0xE0, down: false),
+            .text("é字👩‍💻"), .key(Key.enter, down: true), .key(Key.enter, down: false),
+            .key(Key.tab, down: true), .key(Key.tab, down: false), .text("!")
+        ])
+        sent = []
+        c.tapModifier(.shift)
+        XCTAssertEqual(c.type("字a"), [])
+        XCTAssertEqual(sent, [.key(0xE1, down: true), .text("字"), .key(0xE1, down: false), .text("a")])
+    }
+
+    func testLockedShiftSurvivesShiftedPunctuation() {
+        let c = SessionControls(mode: .direct)
+        var sent: [LinkInput] = []
+        c.send = { sent.append($0) }
+        c.tapModifier(.shift)
+        c.tapModifier(.shift)
+        XCTAssertEqual(c.type("?a"), [])
+        XCTAssertEqual(c.latch[.shift], .locked)
+        c.releaseModifiers()
+        XCTAssertEqual(sent, [
+            .key(0xE1, down: true), .key(0x38, down: true), .key(0x38, down: false),
+            .key(Key.a, down: true), .key(Key.a, down: false), .key(0xE1, down: false)
+        ])
+    }
+
     func testInputTextIsOnlyText() {
         let long = String(repeating: "👩‍👩‍👧‍👦字", count: 40)
         let pieces = InputText.pieces("a\n" + long + "\u{F700}")
@@ -578,6 +698,63 @@ final class KeyTests: XCTestCase {
         c.host = .mac
         c.hardwareKey(0xE3, down: false)
         XCTAssertEqual(sent, [.key(0xE0, down: true), .key(0xE0, down: false)])
+    }
+
+    func testHardwareChordsAndDisconnect() {
+        let keys: [UInt16] = [Key.c, 0xE7, Key.a, 0xE1]
+        XCTAssertEqual(HardwareKeys.ordered(keys, down: true), [0xE7, 0xE1, Key.c, Key.a])
+        XCTAssertEqual(HardwareKeys.ordered(keys, down: false), [Key.c, Key.a, 0xE7, 0xE1])
+        let c = SessionControls(mode: .direct)
+        var sent: [LinkInput] = []
+        c.send = { sent.append($0) }
+        c.host = .windows
+        c.hardwareKey(0xE7, down: true)
+        c.hardwareKey(Key.c, down: true, 1)
+        c.hardwareKey(Key.c, down: true, 1.1)
+        c.releaseHardwareKeys()
+        c.frame(2)
+        XCTAssertFalse(c.needsFrames)
+        XCTAssertEqual(sent, [.key(0xE4, down: true), .key(Key.c, down: true), .key(Key.c, down: false), .key(0xE4, down: false)])
+        c.tapModifier(.shift)
+        c.hardwareKey(Key.c, down: false)
+        XCTAssertEqual(c.latch[.shift], .once)
+        XCTAssertEqual(sent.count, 5)
+        for key in [Key.capsLock, Key.numLock, Key.scrollLock] {
+            c.hardwareKey(key, down: true)
+            XCTAssertFalse(c.needsFrames)
+            c.hardwareKey(key, down: false)
+        }
+    }
+
+    func testPhysicalAndOnScreenModifiersShareTheSameKey() {
+        let m = HeldModifiers()
+        let c = SessionControls(mode: .direct, modifiers: m), other = SessionControls(mode: .direct, modifiers: m)
+        var sent: [LinkInput] = []
+        c.send = { sent.append($0) }
+        other.send = c.send
+        c.host = .windows
+        other.takesText = true
+        c.hardwareKey(0xE3, down: true)
+        other.tapModifier(.control)
+        other.press(KeyStroke.chord([0xE0], Key.c))
+        XCTAssertEqual(other.type("a"), [])
+        c.hardwareKey(0xE3, down: false)
+        XCTAssertEqual(other.type("é"), [])
+        XCTAssertEqual(sent, [
+            .key(0xE0, down: true), .key(Key.c, down: true), .key(Key.c, down: false),
+            .key(Key.a, down: true), .key(Key.a, down: false), .key(0xE0, down: false), .text("é")
+        ])
+        sent = []
+        other.tapModifier(.control)
+        c.hardwareKey(0xE3, down: true)
+        c.hardwareKey(0xE3, down: false)
+        other.releaseModifiers()
+        XCTAssertEqual(sent, [.key(0xE0, down: true), .key(0xE0, down: false)])
+        c.hardwareKey(0xE7, down: true)
+        XCTAssertEqual(other.type("字"), ["字"])
+        c.hardwareKey(Key.a, down: true, 1)
+        other.releaseAll()
+        XCTAssertFalse(c.needsFrames)
     }
 
     func testHeldHardwareKeyRepeats() {
@@ -612,6 +789,48 @@ final class KeyTests: XCTestCase {
         XCTAssertEqual(sent, [.key(0xE1, down: true), .move(x: 0.5, y: 0.5), .button(0, down: true), .button(0, down: false), .key(0xE1, down: false)])
     }
 
+    func testChangingModesEndsATrackpadClickOnce() {
+        let c = SessionControls(mode: .trackpad)
+        var sent: [LinkInput] = []
+        c.send = { sent.append($0) }
+        c.tapModifier(.shift)
+        c.began([.init(id: 1, point: .zero)], 1)
+        c.ended([1], 1.05)
+        XCTAssertEqual(sent.last, .button(0, down: true))
+        XCTAssertTrue(c.needsFrames, "the tap can still become a drag")
+
+        sent = []
+        c.setMode(.direct)
+        XCTAssertFalse(c.needsFrames)
+        c.frame(2)
+        XCTAssertEqual(sent, [.button(0, down: false), .key(0xE1, down: false)])
+        XCTAssertFalse(c.latch.isActive)
+    }
+
+    func testReleaseAllStopsRepeatsAndForgetsHeldButtons() {
+        let c = SessionControls(mode: .direct)
+        var sent: [LinkInput] = []
+        c.send = { sent.append($0) }
+        c.tapModifier(.control)
+        c.tapModifier(.control)
+        c.hardwareKey(Key.a, down: true, 1)
+        c.mouse(buttons: 1)
+        XCTAssertEqual(c.latch[.control], .locked)
+        XCTAssertTrue(c.needsFrames)
+
+        sent = []
+        c.releaseAll()
+        c.frame(2)
+        XCTAssertEqual(sent, [.releaseAll])
+        XCTAssertFalse(c.needsFrames)
+        XCTAssertFalse(c.latch.isActive)
+
+        // The button went up while the app was away. Its next press must get through.
+        c.mouse(buttons: 1)
+        c.mouse(buttons: 0)
+        XCTAssertEqual(sent, [.releaseAll, .button(0, down: true), .button(0, down: false)])
+    }
+
     func testMouseButtons() {
         let c = MouseButtons.changes(from: 0b1, to: 0b10)
         XCTAssertEqual(c.map(\.button), [0, 1])
@@ -630,7 +849,29 @@ final class KeyTests: XCTestCase {
     }
 }
 
+final class VideoFrameTests: XCTestCase {
+    func testStartCodesAmongPayloadBytes() {
+        // False candidates right before and after a start code, an empty unit, and a sliced network record.
+        let data = Data([9, 9, 0, 0, 1, 0x26, 1, 0, 0, 3, 1, 0, 0, 1, 0, 0, 0, 1, 1, 1, 1, 0, 0])
+        XCTAssertEqual(AnnexB.nalRanges(data.dropFirst(2)), [3..<9, 16..<21])
+    }
+}
+
 final class PictureSizeTests: XCTestCase {
+    func testLimitSurvivesZoomScreenChangesAndReconnect() {
+        var p = PictureSize(pixels: CGSize(width: 3840, height: 2160), resolution: .max1920)
+        XCTAssertTrue(p.request == (1920, 1080))
+        p.setDisplay(pixelWidth: 5120, now: 0)
+        p.setZoom(4, now: 1)
+        XCTAssertTrue(p.request == (1920, 1080))
+        p.setScreen(CGSize(width: 2048, height: 2732))
+        XCTAssertTrue(p.request == (1920, 1438))
+        p.reset()
+        XCTAssertTrue(p.request == (1820, 1364))
+        p.setDisplay(pixelWidth: 5120, now: 2)
+        XCTAssertTrue(p.request == (1920, 1438))
+    }
+
     func testStartsWithTwoThirds() {
         let p = PictureSize(pixels: CGSize(width: 1179, height: 2556))
         XCTAssertTrue(p.request == (1704, 786))
@@ -684,6 +925,20 @@ final class ComputerTests: XCTestCase {
         XCTAssertNil(old.system)
     }
 
+    func testAddressFeedback() {
+        XCTAssertNil(ComputerDraft(address: "  ").addressIssue)
+        for bad in ["http://studio.local", "person@studio", "a b", "box:0", "box:65536", "box:12:34", "192.168.1.300", "[::1", "[box]:80", "::1%", "::1\0abc"] {
+            let d = ComputerDraft(address: bad)
+            XCTAssertNil(d.saved(), bad)
+            XCTAssertNotNil(d.addressIssue, bad)
+        }
+        for good in [" studio.local ", "box:65535", "192.168.1.50", "::1", "[2001:db8::1]:7420", "fe80::1%en0"] {
+            let d = ComputerDraft(address: good)
+            XCTAssertNotNil(d.saved(), good)
+            XCTAssertNil(d.addressIssue, good)
+        }
+    }
+
     func testRemovingForgetsTheKeyUnlessAnotherEntryHasIt() throws {
         let s = store()
         let a = try XCTUnwrap(ComputerDraft(name: "A", address: "box").saved()), b = try XCTUnwrap(ComputerDraft(name: "B", address: "box").saved())
@@ -723,6 +978,41 @@ final class ComputerTests: XCTestCase {
         n.add(name: "New", host: "new.local.", port: 7420)
         XCTAssertEqual(try s.add(XCTUnwrap(n.found[1].draft.saved()), announced: true).get().name, "New")
         XCTAssertEqual(try s.load().connections.count, 2)
+    }
+
+    func testNearbyChoosesTheAnnouncedPortAmongSeveralSavedAddresses() throws {
+        let s = store()
+        let mac = try s.add(XCTUnwrap(ComputerDraft(name: "Mac", address: "box.local:7420").saved())).get()
+        let linux = try s.add(XCTUnwrap(ComputerDraft(name: "Linux", address: "box.local:7422").saved())).get()
+        let unknown = try s.add(XCTUnwrap(ComputerDraft(address: "box.local").saved())).get()
+        var nearby = NearbyList()
+        nearby.add(name: "Someone", host: "BOX.local.", port: 7422)
+        let announced = try XCTUnwrap(nearby.found.first?.draft.saved())
+        XCTAssertEqual(try s.add(announced, announced: true).get(), linux)
+        XCTAssertEqual(try s.load().connections, [mac, linux, unknown])
+    }
+
+    func testNearbyAfterAnUnsuccessfulFirstAttempt() throws {
+        let s = store()
+        let mine = try s.add(XCTUnwrap(ComputerDraft(name: "Desk", address: "box.local").saved())).get()
+        var nearby = NearbyList()
+        nearby.add(name: "Office", host: "BOX.local.", port: 7420)
+        let found = try XCTUnwrap(nearby.readyToPair(in: s.load()).first)
+        XCTAssertEqual(try s.add(XCTUnwrap(found.draft.saved()), announced: true).get(), mine)
+        XCTAssertEqual(try s.load().connections, [mine])
+        // The saved address without a port won't try a custom one.
+        nearby.add(name: "Other", host: "box.local.", port: 9000)
+        let other = try s.add(XCTUnwrap(nearby.found[1].draft.saved()), announced: true).get()
+        XCTAssertNotEqual(other.id, mine.id)
+        let t = try XCTUnwrap(mine.target)
+        XCTAssertFalse(try t.destination(in: s.load(), announcedPort: nil).portGiven)
+        XCTAssertEqual(try t.destination(in: s.load(), announcedPort: found.port).port, 7420)
+        XCTAssertEqual(try other.target?.destination(in: s.load(), announcedPort: found.port).port, 9000)
+        XCTAssertNil(s.update { $0.pin(t, key: Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation, name: "Desk", at: Date(), port: 7420) })
+        XCTAssertEqual(try t.destination(in: s.load(), announcedPort: 7422).port, 7420, "the pin wins")
+        XCTAssertEqual(try nearby.readyToPair(in: s.load()).map(\.name), ["Other"])
+        XCTAssertNil(s.update { _ = $0.forget(t) })
+        XCTAssertEqual(try nearby.readyToPair(in: s.load()), nearby.found)
     }
 
     func testNearby() throws {
@@ -782,6 +1072,12 @@ final class ComputerTests: XCTestCase {
         XCTAssertEqual(w.step(online: false, ways: []), .lost)
         XCTAssertEqual(w.step(online: false, ways: []), .none)
         XCTAssertEqual(w.step(online: true, ways: ["wifi"]), .usable)
+        let home = [WakeNetwork(ip: IPv4("192.168.1.2")!, prefix: 24, name: "en0")]
+        let away = [WakeNetwork(ip: IPv4("192.168.2.2")!, prefix: 24, name: "en0")]
+        w = NetworkWatch()
+        XCTAssertEqual(w.step(online: true, ways: ["en0"], networks: home), .none)
+        XCTAssertEqual(w.step(online: true, ways: ["en0"], networks: away), .usable)
+        XCTAssertEqual(w.step(online: true, ways: ["en0"], networks: away), .none)
         w = NetworkWatch()
         XCTAssertEqual(w.step(online: false, ways: []), .lost)
     }
@@ -796,7 +1092,8 @@ final class ComputerTests: XCTestCase {
         for t in [HostType.windows, .linux] {
             XCTAssertEqual(w.pairing("Box", type: t).title, "Type these digits on Box. Were they accepted?")
             XCTAssertEqual(w.pairing("Box", type: t).yes, "Yes, accepted")
-            XCTAssertTrue(w.pairingWaits(for: t).contains("type"))
+            XCTAssertTrue(w.pairingWaits(for: t).contains("Waiting"))
+            XCTAssertFalse(w.pairingWaits(for: t).contains("type"))
             XCTAssertTrue(w.start(on: t).last!.text.contains("type six digits there"))
         }
         XCTAssertEqual(w.pairing("Box", type: .mac).title, "Does Box show these digits?")
@@ -834,6 +1131,15 @@ final class ComputerTests: XCTestCase {
         XCTAssertNil(w.page(s))
         s.overlay.busy(title: SessionCardText.connecting(s.label))
         XCTAssertEqual(w.page(s), PageWords(title: "Studio Mac", detail: "Connecting…"))
+        s.trouble = .pairingClosed
+        for h in HostType.allCases {
+            s.host = h
+            let p = w.page(s)
+            XCTAssertEqual(p?.title, "Start pairing on Studio Mac")
+            XCTAssertEqual(p?.action, .tryNow)
+            XCTAssertTrue(p!.detail.contains(h == .mac ? "Pair New Viewer" : "Pair a computer"))
+            XCTAssertTrue(p!.detail.contains("automatically"))
+        }
         s.trouble = .silent
         XCTAssertEqual(w.page(s)?.title, "Studio Mac doesn’t answer", "also during the next attempt")
         XCTAssertTrue(w.page(s)!.detail.contains("asleep"))
@@ -901,6 +1207,17 @@ final class ComputerTests: XCTestCase {
         _ = win.tap(.command)
         // The key alone opens the start menu; held, it needs another one.
         XCTAssertNil(KeyNames.hints(.windows, win).first { $0.spoken == "Start menu" })
+    }
+
+    func testWordEditingHintsUseTheHostsModifier() {
+        for host in HostType.allCases {
+            var l = ModifierLatch()
+            _ = l.tap(host == .mac ? .option : .control)
+            let hints = KeyNames.hints(host, l)
+            XCTAssertEqual(hints.first { $0.spoken == "Previous word" }?.strokes, KeyStroke.chord([], Key.left))
+            XCTAssertEqual(hints.first { $0.spoken == "Next word" }?.strokes, KeyStroke.chord([], Key.right))
+            XCTAssertEqual(hints.first { $0.spoken == "Delete previous word" }?.strokes, KeyStroke.chord([], Key.backspace))
+        }
     }
 }
 
@@ -1066,6 +1383,7 @@ final class PictureRuleTests: XCTestCase {
         r.shown(at: 0)
         XCTAssertNil(r.tick(at: 100), "it never said what it shows")
         XCTAssertNil(r.said(.desktop, at: 101))
+        r.shown(at: 100.9)  // already in the decoder when the desktop was announced
         XCTAssertNil(r.tick(at: 102), "no picture since")
         r.shown(at: 102)
         XCTAssertEqual(r.tick(at: 103), .take)

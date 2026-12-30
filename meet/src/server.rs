@@ -15,6 +15,7 @@ use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::oneshot;
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
@@ -173,44 +174,55 @@ impl Drop for Place {
 pub struct Server {
     pub addresses: Vec<SocketAddr>,
     pub stun: Vec<SocketAddr>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.tasks.iter().for_each(|t| t.abort());
-    }
+    tasks: JoinSet<()>,
 }
 
 /// Opens the sockets and starts serving. Needs a tokio runtime.
-pub async fn start(config: Config) -> Result<Server, String> {
-    let now = Instant::now();
+pub async fn start(mut config: Config) -> Result<Server, String> {
     let tls = match (&config.certificate, &config.private_key) {
         (Some(c), Some(k)) => Some(RwLock::new(load_tls(c, k)?)),
         _ => None,
     };
+    // Bind everything before accepting anyone. A later bind can fail, and Welcome needs
+    // the actual UDP port when the system picks one.
+    let mut s = Server { addresses: Vec::new(), stun: Vec::new(), tasks: JoinSet::new() };
+    let mut listeners = Vec::new();
+    let mut sockets = Vec::new();
+    let cannot = |a: &SocketAddr, e: io::Error| format!("can't listen on {a}: {e}");
+    for a in &config.listen {
+        let l = TcpListener::bind(a).await.map_err(|e| cannot(a, e))?;
+        s.addresses.push(l.local_addr().map_err(|e| cannot(a, e))?);
+        listeners.push(l);
+    }
+    for a in config.stun_listen.iter_mut().flatten() {
+        let u = UdpSocket::bind(*a).await.map_err(|e| cannot(a, e))?;
+        *a = u.local_addr().map_err(|e| cannot(a, e))?;
+        s.stun.push(*a);
+        sockets.push(u);
+    }
+    let now = Instant::now();
     let hub = Hub::new(now, config.limits.clone(), config.relay, config.stun_servers(), config.keys.len());
     let doors = Doors::new(now, config.limits.connects_per_address);
     let shared = Arc::new(Shared { hub: Mutex::new(hub), doors: Mutex::new(doors), tls, config });
-    let mut s = Server { addresses: Vec::new(), stun: Vec::new(), tasks: Vec::new() };
-    let cannot = |a: &SocketAddr, e: io::Error| format!("can't listen on {a}: {e}");
-    for a in &shared.config.listen {
-        let l = TcpListener::bind(a).await.map_err(|e| cannot(a, e))?;
-        s.addresses.push(l.local_addr().map_err(|e| cannot(a, e))?);
-        s.tasks.push(tokio::spawn(accept(l, shared.clone())));
+    for listener in listeners {
+        s.tasks.spawn(accept(listener, shared.clone()));
     }
-    for a in shared.config.stun_listen.iter().flatten() {
-        let u = UdpSocket::bind(a).await.map_err(|e| cannot(a, e))?;
-        s.stun.push(u.local_addr().map_err(|e| cannot(a, e))?);
-        s.tasks.push(tokio::spawn(answer_stun(u)));
+    for socket in sockets {
+        s.tasks.spawn(answer_stun(socket));
     }
-    s.tasks.push(tokio::spawn(look_after(shared)));
+    s.tasks.spawn(look_after(shared));
     Ok(s)
 }
 
 async fn accept(listener: TcpListener, shared: Arc<Shared>) {
+    // Dropping the listener task also stops its handshakes and established connections.
+    let mut clients = JoinSet::new();
     loop {
-        let Ok((stream, peer)) = listener.accept().await else {
+        let accepted = tokio::select! {
+            _ = clients.join_next(), if !clients.is_empty() => continue,
+            accepted = listener.accept() => accepted,
+        };
+        let Ok((stream, peer)) = accepted else {
             // Out of file handles, most likely.
             tokio::time::sleep(Duration::from_millis(200)).await;
             continue;
@@ -223,7 +235,7 @@ async fn accept(listener: TcpListener, shared: Arc<Shared>) {
         }
         let Some((stranger, gone)) = Stranger::enter(&shared, (!proxy).then_some(peer)) else { continue };
         let shared = shared.clone();
-        tokio::spawn(async move {
+        clients.spawn(async move {
             let _ = stream.set_nodelay(true);
             let _ = connection(stream, peer, proxy, (stranger, gone), &shared).await;
         });

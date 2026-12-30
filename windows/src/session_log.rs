@@ -293,7 +293,13 @@ impl SessionLog {
     /// The line for the whole session.
     pub fn total(&mut self, stats: &SessionStats, now: u64, c: Counters, state: &Now) -> String {
         self.delays.merge(&stats.take_delays());
-        line("session total", &self.start, &stats.totals(now, c), &self.delays, state)
+        let end = stats.totals(now, c);
+        // A single frame before a stall can round to 0.0 fps. Distinguish no video from
+        // video that reached this viewer but never made it to the display.
+        let received = end.received.saturating_sub(self.start.received);
+        let shown = c.presented.saturating_sub(self.start.shared.presented);
+        let summary = line("session total", &self.start, &end, &self.delays, state);
+        format!("{summary}; frames received {received}, shown {shown}")
     }
 
     /// How long the session has lasted.
@@ -526,7 +532,7 @@ mod tests {
         assert!(end.starts_with("session total 2 min 5 s: UDP 88% of the time, "), "{end}");
         assert!(end.contains(" of 19.7 received, 120 while moving"), "{end}");
         assert!(end.contains("UDP frames abandoned 3, keyframe requests 1 + 1"), "{end}");
-        assert!(end.ends_with("audio muted, underruns 2 (0.3 s silent, 0.1 s bridged), source pauses 3 (12.4 s silent), packets lost 5, device ran dry 1"), "{end}");
+        assert!(end.ends_with("audio muted, underruns 2 (0.3 s silent, 0.1 s bridged), source pauses 3 (12.4 s silent), packets lost 5, device ran dry 1; frames received 2460, shown 2400"), "{end}");
         assert_eq!(log.lasted(t0 + 3725 * SEC), "1 h 2 min");
 
         // The next connection starts from zero.
@@ -534,6 +540,10 @@ mod tests {
         let l = next.total(&s, t0 + 210 * SEC, c, &state());
         assert!(l.starts_with("session total 10 s: TCP, "), "{l}");
         assert!(l.contains("total –/–") && l.contains("abandoned 0, keyframe requests 0 + 0"), "{l}");
+        assert!(l.ends_with("frames received 0, shown 0"), "{l}");
+        s.received();
+        let l = next.total(&s, t0 + 300 * SEC, c, &state());
+        assert!(l.ends_with("frames received 1, shown 0"), "{l}");
     }
 
     #[test]

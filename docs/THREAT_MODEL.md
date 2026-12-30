@@ -202,9 +202,10 @@ use a VPN (WireGuard, Tailscale and so on) and treat it as part of the LAN, or a
 
 ## Dial-out mode (host → viewer)
 
-Once the Mac knows the PC's address (setup window, `glide-host --connect PC` or `connect` in
-host.json), it dials the viewer, and a viewer that knows the Mac's address listens as well as
-dialing (`accept_incoming`, default on). Either direction then works, whichever the network allows.
+Once the Mac host knows the Windows viewer's address (setup window, `glide-host --connect PC` or `connect` in
+host.json), it dials the viewer. For a saved Mac, the viewer listens as well as dialing when
+reverse connect is on (`accept_incoming`, off for new computers). Passing a Mac address directly to
+`Glide.exe --viewer` enables both directions for that run unless you add `--no-listen`.
 By default the Mac **keeps listening** too. To have nothing listening on the Mac (a Mac on a
 locked-down segment), set `"listen": false` in host.json or pass `--no-listen`; the viewer's
 counterpart is `"accept_incoming": false` / `--no-listen`. The cryptography is the same either

@@ -41,16 +41,16 @@ public enum AudioPCM {
         return out
     }
 
-    /// Interleaves `channels` sample streams into s16le. `sample(ch, frame)` returns a float sample.
+    /// Interleaves `channels` sample streams into s16le.
     @inline(__always)
-    static func interleave(frames: Range<Int>, channels: Int, _ sample: (Int, Int) -> Float) -> Data {
+    static func interleave(frames: Range<Int>, channels: Int, _ sample: (Int, Int) -> Int16) -> Data {
         var d = Data(count: frames.count * channels * 2)
         d.withUnsafeMutableBytes { raw in
             let out = raw.bindMemory(to: Int16.self)
             var o = 0
             for f in frames {
                 for c in 0..<channels {
-                    out[o] = s16(sample(c, f)).littleEndian
+                    out[o] = sample(c, f).littleEndian
                     o += 1
                 }
             }
@@ -74,15 +74,17 @@ public enum AudioPCM {
         let planar = asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved != 0
         let bits = Int(asbd.mBitsPerChannel)
         guard (isFloat && bits == 32) || (!isFloat && bits == 16 && asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger != 0),
-              asbd.mFormatFlags & kAudioFormatFlagIsBigEndian == 0 else {
+              asbd.mFormatFlags & kAudioFormatFlagIsBigEndian == 0,
+              Int(asbd.mBytesPerFrame) == bits / 8 * (planar ? 1 : channels) else {
             throw AudioPCMError.unsupported(describe(asbd))
         }
         let frames = CMSampleBufferGetNumSamples(sb)
         let maxF = maxFrames ?? max(1, Int(rate) / 100)
         let cfg = AudioConfig(codec: .pcmS16, sampleRate: UInt32(rate), channels: UInt8(channels), frameSamples: UInt16(clamping: maxF))
         guard frames > 0 else { return (cfg, []) }
-        let pts = CMSampleBufferGetPresentationTimeStamp(sb)
-        let t0 = pts.isValid ? max(0, CMTimeGetSeconds(pts)) * 1_000_000 : Double(hostTimeMicros())
+        let ptsUs = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb)) * 1_000_000
+        // A missing or indefinite timestamp must not trap when converted to UInt64.
+        let t0 = ptsUs >= 0 && ptsUs < Double(Int64.max) ? ptsUs : Double(hostTimeMicros())
 
         // Fetch the AudioBufferList (one buffer per channel when planar).
         var block: CMBlockBuffer?
@@ -112,22 +114,22 @@ public enum AudioPCM {
             }
         }
 
-        let sample: (Int, Int) -> Float
+        let sample: (Int, Int) -> Int16
         if isFloat {
             if planar {
                 let ptrs = (0..<channels).map { abl[$0].mData!.assumingMemoryBound(to: Float.self) }
-                sample = { c, f in ptrs[c][f] }
+                sample = { c, f in s16(ptrs[c][f]) }
             } else {
                 let p = abl[0].mData!.assumingMemoryBound(to: Float.self)
-                sample = { c, f in p[f * channels + c] }
+                sample = { c, f in s16(p[f * channels + c]) }
             }
         } else {
             if planar {
                 let ptrs = (0..<channels).map { abl[$0].mData!.assumingMemoryBound(to: Int16.self) }
-                sample = { c, f in Float(Int16(littleEndian: ptrs[c][f])) / 32767 }
+                sample = { c, f in Int16(littleEndian: ptrs[c][f]) }
             } else {
                 let p = abl[0].mData!.assumingMemoryBound(to: Int16.self)
-                sample = { c, f in Float(Int16(littleEndian: p[f * channels + c])) / 32767 }
+                sample = { c, f in Int16(littleEndian: p[f * channels + c]) }
             }
         }
         // Keep the retained block buffer alive until the samples are copied.
@@ -143,6 +145,6 @@ public enum AudioPCM {
     public static func describe(_ a: AudioStreamBasicDescription) -> String {
         let f = a.mFormatFlags
         let fourcc = String(bytes: withUnsafeBytes(of: a.mFormatID.bigEndian) { Array($0) }, encoding: .ascii) ?? "\(a.mFormatID)"
-        return "\(fourcc) \(Int(a.mSampleRate)) Hz \(a.mChannelsPerFrame) ch \(a.mBitsPerChannel)-bit \(f & kAudioFormatFlagIsFloat != 0 ? "float" : "int")\(f & kAudioFormatFlagIsNonInterleaved != 0 ? " planar" : " interleaved")"
+        return "\(fourcc) \(a.mSampleRate) Hz \(a.mChannelsPerFrame) ch \(a.mBitsPerChannel)-bit \(f & kAudioFormatFlagIsFloat != 0 ? "float" : "int")\(f & kAudioFormatFlagIsNonInterleaved != 0 ? " planar" : " interleaved")"
     }
 }

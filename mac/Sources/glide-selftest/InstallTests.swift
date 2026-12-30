@@ -207,8 +207,13 @@ private func configNullKeyTests(_ dir: URL) throws {
     check(p?.connect == "pc" && p?.listen == true, "any config: {connect: null} then connect = pc writes pc")
     let fields = Set(Mirror(reflecting: HostConfig()).children.compactMap(\.label))
     check(fields == HostConfig.knownKeys, "HostConfig.knownKeys lists every field (missing: \(fields.subtracting(HostConfig.knownKeys).sorted()))")
-    let vfields = Set(Mirror(reflecting: ViewerConfig()).children.compactMap(\.label))
-    check(vfields == ViewerConfig.knownKeys, "ViewerConfig.knownKeys lists every field")
+    // The bitratePreset property is stored as videoBitrateMbps. Populate wake so it is encoded too.
+    let viewer = ViewerConfig(bitratePreset: .highDetail, wake: ["pc": PowerCards([])])
+    let data = try JSONEncoder().encode(viewer)
+    let encoded = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
+    let keys = Set(encoded.keys)
+    check(keys.count == Mirror(reflecting: viewer).children.count, "viewer.json: every stored field is encoded")
+    check(keys == ViewerConfig.knownKeys, "ViewerConfig.knownKeys matches viewer.json (difference: \(keys.symmetricDifference(ViewerConfig.knownKeys).sorted()))")
 }
 
 /// Folder and files that hold keys and pairings: private, owned by this user, never created
@@ -285,10 +290,12 @@ private func configUnknownKeyTests(_ dir: URL) throws {
     let h = try JSONSerialization.jsonObject(with: try Data(contentsOf: host)) as? [String: Any] ?? [:]
     check(h["future"] != nil && h["connect"] as? String == "pc" && h["listen"] as? Bool == false, "host.json: unknown key kept through a change")
     let viewer = dir.appendingPathComponent("viewer-unknown.json")
-    try Data(#"{"connections": [], "pinnedHosts": {}, "futureViewerKey": "v"}"#.utf8).write(to: viewer)
-    try ConfigFile.update(viewer, defaults: { ViewerConfig() }) { $0.startFullScreen = true }
+    try Data(#"{"connections": [], "pinnedHosts": {}, "videoBitrateMbps": null, "futureViewerKey": "v"}"#.utf8).write(to: viewer)
+    try ConfigFile.update(viewer, defaults: { ViewerConfig() }) { $0.startFullScreen = true; $0.bitratePreset = .highDetail }
     let v = try JSONSerialization.jsonObject(with: try Data(contentsOf: viewer)) as? [String: Any] ?? [:]
     check(v["futureViewerKey"] as? String == "v" && v["startFullScreen"] as? Bool == true, "viewer.json: unknown key kept through a change")
+    check(v["videoBitrateMbps"] as? Int == BitratePreset.highDetail.rawValue && v["bitratePreset"] == nil,
+          "viewer.json: a bitrate change replaces null under the saved key")
 }
 
 /// Config and key files are 0600 from the moment they exist, under any umask, and no temporary

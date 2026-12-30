@@ -57,6 +57,8 @@ struct Peer {
     sender: Sender,
     max_bytes: usize,
     formats: u32,
+    /// A notification for this copy can still be in the window's queue when sync starts.
+    baseline: u64,
     /// Of this connection, and since sync was last switched off: older jobs are dropped.
     generation: u32,
     /// What the host takes the user's switch for.
@@ -156,13 +158,22 @@ impl Formats {
         IsClipboardFormatAvailable(CF_HDROP).is_ok()
     }
 
-    /// The files the open clipboard holds; None = something else is on it.
+    /// None if absent or unreadable. An empty list can have ordinary text next to it.
     pub(crate) unsafe fn files(&self) -> Option<Vec<PathBuf>> {
         if !self.has_files() {
             return None;
         }
         let h = GetClipboardData(CF_HDROP).ok()?;
-        Some(super::files::dropped(windows::Win32::UI::Shell::HDROP(h.0)))
+        let paths = super::files::dropped(windows::Win32::UI::Shell::HDROP(h.0));
+        // DragQueryFileW also returns zero on failure. Don't expose the accompanying
+        // text (often file names) unless the block actually contains an empty list.
+        if paths.is_empty() && !empty_drop(&read_global(CF_HDROP, 4096)?) {
+            return None;
+        }
+        if paths.iter().any(|p| p.as_os_str().is_empty()) {
+            return None;
+        }
+        Some(paths)
     }
 
     /// Replaces what the open clipboard holds, and closes it. Returns whether every format was set,
@@ -213,6 +224,19 @@ impl Formats {
         let still_ours = GetClipboardOwner().ok() == Some(hwnd);
         Ok((ok, if still_ours { after } else { inside }))
     }
+}
+
+/// DROPFILES starts with the offset of the names and ends with a BOOL for wide names.
+/// An empty list has only its two NUL terminators.
+fn empty_drop(block: &[u8]) -> bool {
+    let Some(header) = block.get(..20) else { return false };
+    let offset = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+    let wide = header[16..20] != [0; 4];
+    if offset < header.len() || (wide && !offset.is_multiple_of(2)) {
+        return false;
+    }
+    let terminators: &[u8] = if wide { &[0; 4] } else { &[0; 2] };
+    block.get(offset..).is_some_and(|names| names.starts_with(terminators))
 }
 
 struct Clip {
@@ -286,7 +310,7 @@ pub fn set_active(hwnd: HWND, on: bool) {
             let _ = RemoveClipboardFormatListener(hwnd);
             let _ = KillTimer(Some(hwnd), READ_TIMER);
             let _ = KillTimer(Some(hwnd), APPLY_TIMER);
-            UNREAD.set(false);
+            UNREAD.set(None);
         }
     }
     super::files::switch_copied(on);
@@ -353,8 +377,8 @@ struct UiClip {
 }
 
 thread_local! {
-    /// The clipboard changed, and nobody has looked at it yet.
-    static UNREAD: Cell<bool> = const { Cell::new(false) };
+    /// Which connection and clipboard change started the settle/retry timer.
+    static UNREAD: Cell<Option<(u32, u64)>> = const { Cell::new(None) };
     static UI: RefCell<UiClip> = RefCell::new(UiClip::default());
     /// The marker at which the clipboard holds a secret of the host's.
     static SECRET: Cell<Option<u64>> = const { Cell::new(None) };
@@ -425,7 +449,8 @@ pub fn enable(sender: Sender, formats: u32, max_bytes: u32) {
     {
         let mut peer = c.peer.lock().unwrap();
         let generation = c.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        *peer = Some(Peer { sender, max_bytes, formats, generation, told, has_secret: Arc::default() });
+        let baseline = unsafe { GetClipboardSequenceNumber() } as u64;
+        *peer = Some(Peer { sender, max_bytes, formats, baseline, generation, told, has_secret: Arc::default() });
     }
     if formats & CLIP_CAPS_FORMATTED != 0 {
         let takes = ClientMsg::ClipboardTakes { formats: CLIP_CAPS_TEXT | CLIP_CAPS_PNG | CLIP_CAPS_FORMATTED };
@@ -544,8 +569,12 @@ pub fn settled() -> bool {
 
 /// UI thread: WM_APP_LOOK, and after every look at the clipboard.
 pub fn on_look() {
-    if let Some(c) = CLIP.get().filter(|_| !UNREAD.get()) {
-        let asked = c.looks.lock().unwrap().0;
+    let Some(c) = CLIP.get() else { return };
+    let asked = c.looks.lock().unwrap().0;
+    // A request to list previously copied files can beat WM_CLIPBOARDUPDATE to
+    // the window. Check for their replacement before releasing the waiting paste.
+    on_clipboard_update(HWND(c.hwnd.load(Ordering::Relaxed) as *mut _));
+    if UNREAD.get().is_none() {
         let _ = c.jobs.lock().unwrap().send(Job::Looked(asked));
     }
 }
@@ -572,7 +601,11 @@ pub fn on_clipboard_update(hwnd: HWND) {
     if !is_active() {
         return;
     }
+    let Some((generation, baseline)) = c.peer.lock().unwrap().as_ref().map(|p| (p.generation, p.baseline)) else { return };
     let marker = unsafe { GetClipboardSequenceNumber() } as u64;
+    if marker == baseline {
+        return; // copied before this connection
+    }
     if !UI.with(|u| u.borrow_mut().guard.changed(marker)) {
         return; // our own write (or nothing new)
     }
@@ -585,15 +618,12 @@ pub fn on_clipboard_update(hwnd: HWND) {
     if unsafe { GetClipboardOwner() }.ok().map(|o| o.0) == Some(hwnd.0) {
         return; // our own write
     }
-    if c.peer.lock().unwrap().is_none() {
-        return;
-    }
     let locked = c.lock.now() == Lock::Locked;
     UI.with(|u| {
         let mut u = u.borrow_mut();
         (u.read_tries, u.lock_tries, u.noticed_locked) = (0, 0, locked);
     });
-    UNREAD.set(true);
+    UNREAD.set(Some((generation, marker)));
     // SAFETY: this thread's window; a timer that is already running starts again.
     if unsafe { SetTimer(Some(hwnd), READ_TIMER, SETTLE_MS, None) } == 0 {
         read_and_send(hwnd);
@@ -603,10 +633,11 @@ pub fn on_clipboard_update(hwnd: HWND) {
 /// False = given up.
 fn retry(hwnd: HWND, timer: usize, tries: u32, what: &str) -> bool {
     if tries < MAX_TRIES {
-        unsafe {
-            SetTimer(Some(hwnd), timer, 30, None);
+        if unsafe { SetTimer(Some(hwnd), timer, 30, None) } != 0 {
+            return true;
         }
-        return true;
+        eprintln!("clipboard: {what}: couldn't schedule another try");
+        return false;
     }
     eprintln!("clipboard: {what}: clipboard stayed locked by another app, giving up");
     false
@@ -649,19 +680,20 @@ fn may_read(hwnd: HWND, c: &Clip, generation: u32) -> Option<bool> {
 }
 
 fn read_and_send(hwnd: HWND) {
-    if read_now(hwnd) {
-        UNREAD.set(false);
+    let Some((generation, marker)) = UNREAD.get() else { return };
+    if read_now(hwnd, generation, marker) && UNREAD.get() == Some((generation, marker)) {
+        UNREAD.set(None);
         on_look();
     }
 }
 
 /// False = the timer asks again.
-fn read_now(hwnd: HWND) -> bool {
+fn read_now(hwnd: HWND, generation: u32, expected: u64) -> bool {
     let Some(c) = CLIP.get() else { return true };
     if !is_active() {
         return true;
     }
-    let Some((formats, max_bytes, generation)) = c.peer.lock().unwrap().as_ref().map(|p| (p.formats, p.max_bytes, p.generation))
+    let Some((formats, max_bytes)) = c.peer.lock().unwrap().as_ref().filter(|p| p.generation == generation).map(|p| (p.formats, p.max_bytes))
     else {
         return true;
     };
@@ -683,36 +715,50 @@ fn read_now(hwnd: HWND) -> bool {
         }
         return !again;
     }
+    // A second copy may already be there, ahead of its notification. Let on_look
+    // give it its own settling time and lock check.
+    if unsafe { GetClipboardSequenceNumber() } as u64 != expected {
+        unsafe { let _ = CloseClipboard(); }
+        return true;
+    }
     if unsafe { GetClipboardOwner() }.is_ok_and(|o| o == hwnd || super::paste::owns(o)) {
         unsafe { let _ = CloseClipboard(); }
         return true;
     }
     // SAFETY: the clipboard is open, and closed here.
     if super::files::announces() && unsafe { c.formats.has_files() } {
-        let (paths, marker) = unsafe {
+        let paths = unsafe {
             let secret = c.formats.private().is_some() && !SYNC_SECRETS.load(Ordering::Relaxed);
             if secret {
                 eprintln!("clipboard: files marked private, not announced");
             }
-            let paths = if secret { None } else { c.formats.files() };
-            let marker = GetClipboardSequenceNumber() as u64;
-            let _ = CloseClipboard();
-            (paths.unwrap_or_default(), marker)
+            if secret { None } else { c.formats.files() }
         };
-        UI.with(|u| u.borrow_mut().guard.baseline(marker));
-        if paths.is_empty() {
-            unsent(c, generation);
-        } else {
-            UI.with(|u| u.borrow_mut().guard.forget());
-            let _ = c.jobs.lock().unwrap().send(Job::Files(paths, generation));
+        // Only a successfully read, empty list falls through to ordinary clipboard sync.
+        if !matches!(&paths, Some(p) if p.is_empty()) {
+            let marker = unsafe { GetClipboardSequenceNumber() } as u64;
+            unsafe { let _ = CloseClipboard(); }
+            UI.with(|u| u.borrow_mut().guard.baseline(marker));
+            if let Some(paths) = paths {
+                UI.with(|u| u.borrow_mut().guard.forget());
+                let _ = c.jobs.lock().unwrap().send(Job::Files(paths, generation));
+            } else {
+                unsent(c, generation);
+            }
+            return true;
         }
-        return true;
     }
     let clip = unsafe { read_open_clipboard(c, formats, SYNC_SECRETS.load(Ordering::Relaxed), max_bytes) };
     let marker = unsafe { GetClipboardSequenceNumber() } as u64;
     unsafe {
         let _ = CloseClipboard();
     }
+    // Rendering delayed text can advance the sequence number while the clipboard is open.
+    UI.with(|u| {
+        let mut u = u.borrow_mut();
+        if u.generation != generation { *u = UiClip { generation, ..Default::default() }; }
+        u.guard.baseline(marker);
+    });
     let (clip, privacy) = match clip {
         Ok(Some(clip)) => clip,
         Ok(None) => {
@@ -729,11 +775,7 @@ fn read_now(hwnd: HWND) -> bool {
     if c.not_sent.swap(false, Ordering::SeqCst) {
         UI.with(|u| u.borrow_mut().guard.forget());
     }
-    if !UI.with(|u| {
-        let mut u = u.borrow_mut();
-        if u.generation != generation { *u = UiClip { generation, ..Default::default() }; }
-        u.guard.should_send(hash, clip.look(), marker)
-    }) {
+    if !UI.with(|u| u.borrow_mut().guard.should_send(hash, clip.look(), marker)) {
         // The same content as last sent or applied. No copied files, which make the guard forget.
         return true;
     }
@@ -1222,6 +1264,28 @@ mod tests {
     use crate::host::clipboard::tests::Peer as Host;
     use crate::host::win::clipboard::tests::{text, App};
 
+    #[test]
+    fn only_an_empty_file_list_allows_the_text_alongside_it() {
+        let mut drop = [0u8; 24];
+        drop[0] = 20;
+        drop[16] = 1;
+        assert!(empty_drop(&drop));
+        assert!(!empty_drop(&drop[..22]));
+        let mut misaligned = [0u8; 25];
+        misaligned[0] = 21;
+        misaligned[16] = 1;
+        assert!(!empty_drop(&misaligned));
+        drop[16] = 0;
+        assert!(empty_drop(&drop[..22]));
+        drop[20] = b'C';
+        assert!(!empty_drop(&drop));
+        drop[0] = 4;
+        assert!(!empty_drop(&drop));
+        drop[..4].fill(255);
+        assert!(!empty_drop(&drop));
+        assert!(!empty_drop(&[]));
+    }
+
     unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
             WM_CLIPBOARDUPDATE => on_clipboard_update(hwnd),
@@ -1285,7 +1349,45 @@ mod tests {
         };
         let (app, hwnd, pc) = (App::new(), window(), crate::lock::tests::Says::default());
         init_on(hwnd, pc.ask());
+        // A notification in the queue at negotiation belongs to the old clipboard.
+        app.copy(&text("before the session"), Ordinary);
         let mut h = connect(true, FORMATS);
+        assert_eq!(after_a_moment(&mut h), []);
+        // Likewise a read that has already been scheduled when the connection changes.
+        app.copy(&text("old connection"), Ordinary);
+        on_clipboard_update(hwnd);
+        assert!(UNREAD.get().is_some());
+        disable();
+        let mut h = connect(true, FORMATS);
+        assert_eq!(after_a_moment(&mut h), []);
+        assert!(UNREAD.get().is_none());
+
+        // A file-list request beats the first notification, then the first timer
+        // beats the second notification. Only the second copy should be sent.
+        app.copy(&text("first"), Ordinary);
+        on_look();
+        assert!(UNREAD.get().is_some());
+        // Another application has the clipboard open when the timer first fires.
+        std::thread::scope(|s| {
+            let (ready, opened) = mpsc::channel();
+            let (release, done) = mpsc::channel();
+            s.spawn(move || {
+                let app = App::new();
+                app.open();
+                ready.send(()).unwrap();
+                let _ = done.recv();
+                unsafe { CloseClipboard() }.unwrap();
+            });
+            opened.recv().unwrap();
+            on_timer(hwnd, READ_TIMER);
+            release.send(()).unwrap();
+        });
+        assert_eq!(UI.with(|u| u.borrow().read_tries), 1);
+        app.copy(&text("second ✓"), Ordinary);
+        on_timer(hwnd, READ_TIMER);
+        assert!(UNREAD.get().is_some());
+        assert_eq!(UI.with(|u| u.borrow().read_tries), 0);
+        assert_eq!(after_a_moment(&mut h), [copy("second ✓")]);
         app.copy(&text("one"), Ordinary);
         assert_eq!(after_a_moment(&mut h), [copy("one")], "the host knows that sync is on");
 

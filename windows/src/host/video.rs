@@ -13,8 +13,7 @@ pub const MAX_ENCODE_HEIGHT: u32 = 4096;
 pub const VIEW_MIN_W: u32 = 320;
 pub const VIEW_MIN_H: u32 = 200;
 pub const VIEW_MAX: u32 = 16384;
-/// Largest cursor shape sent (§3).
-pub const MAX_CURSOR: u32 = 256;
+pub use crate::cursor::{CursorImage, MAX_CURSOR};
 
 /// The view size to use for a reported `w` x `h`: None when unknown (either is 0), else clamped.
 pub fn clamp_view(w: u16, h: u16) -> Option<(u32, u32)> {
@@ -340,39 +339,62 @@ pub const MAX_PARTIAL_REGIONS: usize = 64;
 /// Which regions of the desktop copy to update for a frame whose changed regions (DXGI dirty rects
 /// and move destinations, `(left, top, right, bottom)`) are `changed`, on a `w` x `h` texture.
 /// None = copy the whole texture: no regions (DXGI reported an update without saying where), too
-/// many, or together at least 2/3 of the area. Regions are clipped to the texture; empty ones are
-/// dropped (if nothing is left, that's None too: never skip a frame DXGI said was updated).
+/// many, or together at least 2/3 of the area. Clip to the texture, falling back to a full copy
+/// if even one entry doesn't describe a valid region.
 pub fn plan_partial_copy(changed: &[(i32, i32, i32, i32)], w: u32, h: u32) -> Option<Vec<PxBox>> {
-    if changed.is_empty() || changed.len() > MAX_PARTIAL_REGIONS || w == 0 || h == 0 {
-        return None;
-    }
+    let mut out = Vec::new();
+    plan_partial_copy_into(changed.iter().copied(), w, h, &mut out);
+    (!out.is_empty()).then_some(out)
+}
+
+/// The capture loop feeds both DXGI lists straight into the same buffer each frame.
+/// An empty output always means a full copy, including after a failed partial plan.
+pub(super) fn plan_partial_copy_into(changed: impl Iterator<Item = (i32, i32, i32, i32)>, w: u32, h: u32, out: &mut Vec<PxBox>) {
+    out.clear();
     let (wi, hi) = (w.min(i32::MAX as u32) as i32, h.min(i32::MAX as u32) as i32);
-    let mut out = Vec::with_capacity(changed.len());
+    let pixels = u64::from(w) * u64::from(h);
+    let limit = pixels - pixels / 3;
     let mut area = 0u64;
-    for &(l, t, r, b) in changed {
+    for (i, (l, t, r, b)) in changed.enumerate() {
         let (l, t, r, b) = (l.clamp(0, wi), t.clamp(0, hi), r.clamp(0, wi), b.clamp(0, hi));
-        if l < r && t < b {
-            area += (r - l) as u64 * (b - t) as u64;
-            out.push((l as u32, t as u32, r as u32, b as u32));
+        if i >= MAX_PARTIAL_REGIONS || l >= r || t >= b {
+            out.clear();
+            return;
         }
+        let mut next = (l as u32, t as u32, r as u32, b as u32);
+        // DXGI often splits a band into adjacent rectangles. Join consecutive spans in
+        // one pass, saving both a copy and an HDR draw without touching any extra pixels.
+        if let Some(&prev) = out.last() {
+            if let Some(joined) = join_spans(prev, next) {
+                area -= box_area(prev);
+                out.pop();
+                next = joined;
+            }
+        }
+        area += box_area(next);
+        if area >= limit {
+            out.clear();
+            return;
+        }
+        out.push(next);
     }
-    if out.is_empty() || area * 3 >= w as u64 * h as u64 * 2 {
-        return None;
+}
+
+fn box_area((l, t, r, b): PxBox) -> u64 {
+    u64::from(r - l) * u64::from(b - t)
+}
+
+fn join_spans((l, t, r, b): PxBox, (x, y, u, v): PxBox) -> Option<PxBox> {
+    if t == y && b == v && l <= u && x <= r {
+        Some((l.min(x), t, r.max(u), b))
+    } else if l == x && r == u && t <= v && y <= b {
+        Some((l, t.min(y), r, b.max(v)))
+    } else {
+        None
     }
-    Some(out)
 }
 
 // ---------------------------------------------------------------- cursor bitmaps
-
-/// A cursor shape ready to send: BGRA, straight alpha, top-down.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CursorImage {
-    pub w: u32,
-    pub h: u32,
-    pub hot_x: u32,
-    pub hot_y: u32,
-    pub bgra: Vec<u8>,
-}
 
 fn px(b: &[u8], i: usize) -> u32 {
     u32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]])
@@ -555,7 +577,13 @@ pub fn dxgi_masked_color_cursor(data: &[u8], w: u32, h: u32, pitch: u32) -> Opti
 /// Fits a shape for sending: scales by `scale` (encoded / native pixels, ≤ 1 shrinks with an
 /// area filter in premultiplied space) and crops to at most 256 x 256 around the hotspot.
 pub fn fit_cursor(img: CursorImage, scale: f32) -> CursorImage {
-    let img = if scale.is_finite() && scale > 0.0 && scale < 0.99 { downscale(&img, scale) } else { img };
+    let img = if scale.is_finite() && scale > 0.0 && scale < 1.0 {
+        let side = |n| ((n as f32 * scale).round() as u32).max(1);
+        let (w, h) = (side(img.w), side(img.h));
+        if (w, h) == (img.w, img.h) { img } else { img.resized(w, h) }
+    } else {
+        img
+    };
     if img.w <= MAX_CURSOR && img.h <= MAX_CURSOR {
         return img;
     }
@@ -569,43 +597,6 @@ pub fn fit_cursor(img: CursorImage, scale: f32) -> CursorImage {
         bgra.extend_from_slice(&img.bgra[s..s + (cw * 4) as usize]);
     }
     CursorImage { w: cw, h: ch, hot_x: (img.hot_x - x0).min(cw - 1), hot_y: (img.hot_y - y0).min(ch - 1), bgra }
-}
-
-fn downscale(img: &CursorImage, scale: f32) -> CursorImage {
-    let nw = ((img.w as f32 * scale).round() as u32).max(1);
-    let nh = ((img.h as f32 * scale).round() as u32).max(1);
-    let mut bgra = vec![0u8; (nw * nh * 4) as usize];
-    let (fx, fy) = (img.w as f32 / nw as f32, img.h as f32 / nh as f32);
-    for y in 0..nh {
-        let (sy0, sy1) = ((y as f32 * fy) as u32, (((y + 1) as f32 * fy).ceil() as u32).min(img.h));
-        for x in 0..nw {
-            let (sx0, sx1) = ((x as f32 * fx) as u32, (((x + 1) as f32 * fx).ceil() as u32).min(img.w));
-            let mut acc = [0f32; 4];
-            let mut n = 0f32;
-            for sy in sy0..sy1.max(sy0 + 1) {
-                for sx in sx0..sx1.max(sx0 + 1) {
-                    let i = ((sy * img.w + sx) * 4) as usize;
-                    let a = img.bgra[i + 3] as f32 / 255.0;
-                    for (c, v) in acc.iter_mut().take(3).enumerate() {
-                        *v += img.bgra[i + c] as f32 * a;
-                    }
-                    acc[3] += a;
-                    n += 1.0;
-                }
-            }
-            let o = ((y * nw + x) * 4) as usize;
-            let a = acc[3] / n;
-            if a > 0.0 {
-                for (c, v) in acc.iter().take(3).enumerate() {
-                    bgra[o + c] = (v / acc[3]).round().clamp(0.0, 255.0) as u8;
-                }
-            }
-            bgra[o + 3] = (a * 255.0).round() as u8;
-        }
-    }
-    let hx = ((img.hot_x as f32 * scale) as u32).min(nw - 1);
-    let hy = ((img.hot_y as f32 * scale) as u32).min(nh - 1);
-    CursorImage { w: nw, h: nh, hot_x: hx, hot_y: hy, bgra }
 }
 
 #[cfg(test)]
@@ -807,6 +798,30 @@ mod tests {
         assert_eq!(plan_partial_copy(&[(0, 0, 100, 67)], 100, 100), None);
         assert!(plan_partial_copy(&[(0, 0, 100, 66)], 100, 100).is_some());
         assert_eq!(plan_partial_copy(&[(0, 0, 1, 1)], 0, 100), None);
+    }
+
+    #[test]
+    fn partial_copy_joins_bands_without_covering_gaps() {
+        // The overlap alone would have pushed the unmerged area past the full-copy limit.
+        let bands = [(30, 0, 60, 100), (0, 0, 40, 100), (60, 0, 65, 100)];
+        assert_eq!(plan_partial_copy(&bands, 100, 100), Some(vec![(0, 0, 65, 100)]));
+        let rows = [(0, 5, 10, 10), (0, 0, 10, 5), (0, 11, 10, 15), (10, 12, 20, 15)];
+        assert_eq!(plan_partial_copy(&rows, 100, 100), Some(vec![(0, 0, 10, 10), (0, 11, 10, 15), (10, 12, 20, 15)]));
+        assert_eq!(plan_partial_copy(&[(0, 0, 1, 1), (1, 0, 2, 1)], 3, 1), None);
+    }
+
+    #[test]
+    fn partial_copy_reuses_storage_and_discards_incomplete_plans() {
+        let mut out = Vec::with_capacity(MAX_PARTIAL_REGIONS);
+        let storage = out.as_ptr();
+        let small = (0, 0, 2, 2);
+        for bad in [(3, 3, 3, 9), (0, 20, 1, 10), (100, 0, 110, 10), (0, 0, 100, 100)] {
+            plan_partial_copy_into([small].into_iter(), 100, 100, &mut out);
+            assert_eq!(out, [(0, 0, 2, 2)]);
+            plan_partial_copy_into([small, bad].into_iter(), 100, 100, &mut out);
+            assert!(out.is_empty());
+        }
+        assert_eq!(out.as_ptr(), storage);
     }
 
     #[test]

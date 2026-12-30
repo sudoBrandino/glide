@@ -25,6 +25,9 @@ public final class HostSound {
     /// The end of what was sent as PCM (20 ms), and the recording time just past it.
     private var sent: [Float] = []
     private var sentEndUs: UInt64 = 0
+    /// Keep sending for a second after the last nonzero sample. Short rests keep their
+    /// timing and the viewer has silence to play out instead of repeating the last note.
+    private var tailFrames = 0
     private(set) var bitsPerSecond = HostSound.bits.most
     /// When that changed, and when sound was dropped, last.
     private var bitsAtUs: UInt64?
@@ -47,15 +50,20 @@ public final class HostSound {
     /// The viewer muted this Mac, or turned it on again: what comes next follows a new AudioConfig.
     public func restart() {
         (told, opus) = (nil, nil)
+        tailFrames = 0
         sent.removeAll()
         packets.removeAll()
     }
 
-    /// The connection is behind: this piece isn't sent.
-    public func drop() { dropped &+= 1 }
-
     /// At most 10 ms of sound: interleaved s16le, as `AudioPCM.packetize` made it.
-    public func piece(_ p: AudioPacket, rate: UInt32, channels: UInt8, now: UInt64) {
+    /// False only if the connection fell behind. Silence omitted on purpose isn't loss.
+    @discardableResult
+    public func piece(_ p: AudioPacket, rate: UInt32, channels: UInt8, now: UInt64, canSend: Bool = true) -> Bool {
+        let codec = wanted == .opus && rate == Opus.rate && channels <= 2 ? AudioCodec.opus : .pcmS16
+        let changed = told?.codec != codec || told?.sampleRate != rate || told?.channels != channels
+        let silent = p.pcm.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in bytes.allSatisfy { $0 == 0 } }
+        if silent && tailFrames == 0 && (!changed || !canSend) { return true }
+        guard canSend else { dropped &+= 1; return false }
         if dropped > 0 {
             flush()
             sent.removeAll()
@@ -63,19 +71,32 @@ public final class HostSound {
         }
         adapt(dropped > 0, now)
         dropped = 0
-        let codec = wanted == .opus && rate == Opus.rate && channels <= 2 ? AudioCodec.opus : .pcmS16
-        if told?.codec != codec || told?.sampleRate != rate || told?.channels != channels { change(codec, rate, channels, at: p.captureUs) }
-        var samples: [Float] = []
-        PCM16.append(p.pcm, to: &samples)
+        // Even in silence announce the format, so the viewer can offer Mute.
+        if changed { change(codec, rate, channels, at: p.captureUs) }
+        if silent {
+            guard tailFrames > 0 else { return true }
+            tailFrames = max(0, tailFrames - p.frames)
+        } else {
+            tailFrames = Int(rate)
+        }
         if let o = opus {
+            var samples: [Float] = []
+            PCM16.append(p.pcm, to: &samples)
             o.push(p.captureUs, samples, to: &packets)
             sendPackets()
-            return
+            if tailFrames == 0 { flush() }
+            return true
         }
-        sent += samples
-        sent.removeFirst(max(sent.count - Int(rate) / 50 * Int(channels), 0))
-        sentEndUs = p.captureUs &+ UInt64(p.frames) * 1_000_000 / UInt64(max(rate, 1))
+        if tailFrames == 0 {
+            // No need to prime a future encoder with silence.
+            sent.removeAll()
+        } else {
+            PCM16.append(p.pcm, to: &sent)
+            sent.removeFirst(max(sent.count - Int(rate) / 50 * Int(channels), 0))
+            sentEndUs = p.captureUs &+ UInt64(p.frames) * 1_000_000 / UInt64(max(rate, 1))
+        }
         frame(p.captureUs, p.pcm)
+        return true
     }
 
     /// Nothing more comes for now.

@@ -1629,7 +1629,11 @@ impl ClientMsg {
             MSG_PRIVACY_SWITCH => ClientMsg::PrivacySwitch { on: r.u8()? },
             t @ MSG_AWAY_SERVER => AwayServer::read(&mut r).map(ClientMsg::AwayServer).ok_or(DecodeError::BadLength(t))?, // unknown state: a host ignores it
             MSG_AUDIO_ENABLE => ClientMsg::AudioEnable { enabled: r.u8()? != 0 },
-            MSG_PAIR_CONFIRM => ClientMsg::PairConfirm { matched: r.u8()? != 0 },
+            MSG_PAIR_CONFIRM => match body {
+                [0] => ClientMsg::PairConfirm { matched: false },
+                [1] => ClientMsg::PairConfirm { matched: true },
+                _ => return Err(DecodeError::BadLength(t)),
+            },
             t if FileMsg::is_file_type(t) => ClientMsg::File(FileMsg::read(t, &mut r)?),
             t if FolderMsg::is_folder_type(t) => ClientMsg::Folder(FolderMsg::read(t, &mut r)?),
             MSG_FILES_HELLO => ClientMsg::FilesHello { version: r.u16()?, flags: r.u32()?, client_name: r.str()? },
@@ -1676,14 +1680,11 @@ impl HostMsg {
         let (&t, body) = buf.split_first().ok_or(DecodeError::Empty)?;
         let mut r = Reader::new(t, body);
         let msg = match t {
-            MSG_AUTH_RESULT => HostMsg::AuthResult { code: r.u8()? },
-            MSG_PAIR_REVEAL => {
-                let rest = r.rest();
-                if rest.len() < 32 {
-                    return Err(DecodeError::BadLength(t));
-                }
-                HostMsg::PairReveal { nonce: rest[..32].try_into().unwrap() }
-            }
+            MSG_AUTH_RESULT => match body {
+                [code @ AUTH_OK..=AUTH_BUSY] => HostMsg::AuthResult { code: *code },
+                _ => return Err(DecodeError::BadLength(t)),
+            },
+            MSG_PAIR_REVEAL => HostMsg::PairReveal { nonce: body.try_into().map_err(|_| DecodeError::BadLength(t))? },
             MSG_SERVER_HELLO => {
                 let version = r.u16()?;
                 let host_name = r.str()?;
@@ -1952,6 +1953,22 @@ mod tests {
         assert!(HostMsg::decode(vec![0x09, 1, 2]).is_err());
         assert_eq!(ClientMsg::PairConfirm { matched: true }.encode(), vec![0x0A, 0x01]);
         assert_eq!(ClientMsg::decode(&[0x0A, 0x00]).unwrap(), ClientMsg::PairConfirm { matched: false });
+    }
+
+    #[test]
+    fn auth_phase_requires_exact_payloads() {
+        for flag in 0..=u8::MAX {
+            let confirm = ClientMsg::decode(&[MSG_PAIR_CONFIRM, flag]);
+            assert_eq!(confirm.ok(), (flag <= 1).then_some(ClientMsg::PairConfirm { matched: flag == 1 }));
+            let result = HostMsg::decode_slice(&[MSG_AUTH_RESULT, flag]);
+            assert_eq!(result.ok(), (flag <= AUTH_BUSY).then_some(HostMsg::AuthResult { code: flag }));
+        }
+        for bad in [&[MSG_PAIR_CONFIRM][..], &[MSG_PAIR_CONFIRM, 1, 0]] {
+            assert!(ClientMsg::decode(bad).is_err());
+        }
+        for bad in [&[MSG_AUTH_RESULT][..], &[MSG_AUTH_RESULT, AUTH_OK, 0], &[MSG_PAIR_REVEAL; 32], &[MSG_PAIR_REVEAL; 34]] {
+            assert!(HostMsg::decode_slice(bad).is_err());
+        }
     }
 
     #[test]

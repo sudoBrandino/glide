@@ -430,6 +430,14 @@ impl JitterBuffer {
     pub fn is_playing(&self) -> bool {
         self.playing
     }
+
+    /// The next pull is on a newly opened device. Start at the current delay, fading in
+    /// what is still timely instead of resuming where the previous device stopped.
+    pub fn device_stopped(&mut self) {
+        self.playing = false;
+        self.bridge = 0;
+        self.asked = [0; 2];
+    }
     /// Current playback rate factor (1.0 = bit-exact).
     pub fn ratio(&self) -> f64 {
         1.0 + self.correcting as f64 * self.dev
@@ -885,6 +893,29 @@ mod tests {
         fn click(&self, from: usize) -> f32 {
             self.heard[from..].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max)
         }
+    }
+
+    #[test]
+    fn reopening_a_device_catches_up_and_does_not_replay_old_sound() {
+        let mut r = Rig::new();
+        r.runs(300);
+        assert!(r.jb.is_playing());
+        r.jb.device_stopped();
+        // The connection kept sending while the output device was missing.
+        for _ in 0..15 {
+            r.arrives(r.now - 10, 480);
+            r.now += 10;
+        }
+        let first = r.pulls();
+        assert!(r.jb.is_playing());
+        assert!(first.iter().any(|&s| s != 0.0));
+        assert!(r.jb.level_ms() < 30.0);
+        assert_eq!(r.jb.stats.trims, 1);
+        // If sound ended during the outage, even a short tail is now stale.
+        r.jb.device_stopped();
+        r.now += 1000;
+        assert!(r.pulls().iter().all(|&s| s == 0.0));
+        assert!(!r.jb.is_playing());
     }
 
     #[test]

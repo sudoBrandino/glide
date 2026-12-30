@@ -137,7 +137,7 @@ send a second record per video frame for nobody. While timing is on, every 2 s i
 
 - The host log has a line every 60 s:
   `latency: capture->callback p50 … p95 …, callback->encode …, encode p50 … p95 …; viewer n=… p50 ms: host … net … queue … decode … render … scanout … total(glass) …`.
-- The menu bar has a row: `Latency: capture→callback 4.2 · encode 10.4 · glass ~27 ms`. The
+- In the menu bar, **Connection Details** shows `Latency: capture→callback 4.2 · encode 10.4 · glass ~27 ms`. The
   `glass` part is there only while the viewer's HUD or latency test is on.
 
 **`glide-client --bench N`.** The JSON gains a `latency` object:
@@ -403,6 +403,22 @@ before and after each run): 1 to 4 % in fast mode and in hybrid mode, with no di
 noise of about 2 %. Sharp mode costs the same, except 7 % at 3840×2160 and 120 Hz. Capturing the screen isn't part of
 these numbers.
 
+#### Windows Fast mode after scrolling
+
+On Windows with an NVIDIA card, run `cargo test --release --lib measure_fast_refresh -- --ignored --nocapture`
+from `windows/`. The test scrolls colored text for 43 pictures at 1920×1080 with the encoder set to
+60 fps and 8 Mbps. It compares decoded brightness with the last NV12 input. Higher PSNR means less
+error. In this example from an RTX 5070 Ti, the byte counts cover only the extra encoded data.
+
+| Codec | At rest, before refresh | After 2 refreshes | After 10 refreshes | Extra bytes for all 10 |
+|---|---:|---:|---:|---:|
+| H.264 | 24.13 dB | 24.20 dB | 27.10 dB | 60,695 |
+| HEVC | 24.76 dB | 24.79 dB | 28.43 dB | 64,917 |
+
+The first two repeats barely changed the picture here. Fast mode allows up to ten after
+120 ms of quiet following motion. New captures take priority, and the host skips refreshes
+while the sender is backed up. The rate controller and the desktop content affect the gain.
+
 ### Backlog after a display change
 
 A live session (4K fast mode, link around 20 Mbps) logged `net 3920 ms` after a monitor left the
@@ -484,7 +500,7 @@ Every host restart drops the viewer for about 2 s; the viewer reconnects on its 
    grep 'latency:' ~/Library/Logs/glide-host.log | tail -3
    ```
 
-   The lines include `viewer n=… total(glass) …`. The menu bar shows a `Latency:` row.
+   The lines include `viewer n=… total(glass) …`. In the menu bar, **Connection Details** shows a `Latency:` row.
 3. If `scan` shows `–` and the label says `→present`, frame statistics aren't arriving. Note it,
    and the `present_info` in the report says whether the viewer is offscreen.
 

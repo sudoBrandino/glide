@@ -10,8 +10,7 @@ final class PortFinder {
     private var connections: [UInt16: NWConnection] = [:]
     private var graceRuns = false
     private var done: ((NWConnection, UInt16)?) -> Void
-    /// Nobody answered because the name isn't known.
-    private(set) var nameUnknown = false
+    let failure = DialFailure()
 
     /// `done` is called once, on the main thread, with a connection started on `queue`, or nil when nobody
     /// answered. Not after `cancel`.
@@ -22,12 +21,13 @@ final class PortFinder {
             guard let port = NWEndpoint.Port(rawValue: p) else { continue }
             let c = NWConnection(host: NWEndpoint.Host(host), port: port, using: SecureChannel.tcpParameters())
             connections[p] = c
-            c.stateUpdateHandler = { [weak self] st in
+            c.stateUpdateHandler = { [weak self, weak c] st in
                 switch st {
                 case .ready: DispatchQueue.main.async { self?.heard(p, answers: true) }
                 case .failed(let e), .waiting(let e):
+                    let reason = c?.currentPath?.unsatisfiedReason
                     DispatchQueue.main.async {
-                        if e.nameUnknown { self?.nameUnknown = true }
+                        self?.failure.record(e, reason: reason)
                         self?.heard(p, answers: false)
                     }
                 default: break
@@ -72,6 +72,22 @@ final class PortFinder {
             c.cancel()
         }
         connections = [:]
+    }
+}
+
+/// Prefer a known local problem to advice about the other computer's port or firewall.
+/// Several ports can fail in any order before the last one reports back.
+final class DialFailure {
+    private var denied = false, unknown = false
+
+    func record(_ error: NWError, reason: NWPath.UnsatisfiedReason?) {
+        if reason == .localNetworkDenied { denied = true }
+        if error.nameUnknown { unknown = true }
+    }
+
+    func hint(for host: String) -> String? {
+        if denied { return "Local Network access is off. On this Mac, turn on Glide in System Settings → Privacy & Security → Local Network." }
+        return unknown ? ViewerStatusText.nameUnknown(host) : nil
     }
 }
 

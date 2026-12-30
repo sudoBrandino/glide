@@ -119,6 +119,10 @@ pub(super) fn remove_shortcut(path: &Path) -> Result<(), String> {
 
 /// Start `exe` with exactly these arguments (from its own folder).
 pub(super) fn spawn_args(exe: &Path, args: &[String]) -> Result<(), String> {
+    spawn_child(exe, args).map(drop)
+}
+
+pub(super) fn spawn_child(exe: &Path, args: &[String]) -> Result<std::process::Child, String> {
     let mut c = std::process::Command::new(exe);
     c.args(args);
     super::console::no_parent_console(&mut c);
@@ -128,7 +132,7 @@ pub(super) fn spawn_args(exe: &Path, args: &[String]) -> Result<(), String> {
     if let Some(d) = exe.parent() {
         c.current_dir(d);
     }
-    c.spawn().map(|_| ()).map_err(|e| format!("can't start {}: {e}", exe.display()))
+    c.spawn().map_err(|e| format!("can't start {}: {e}", exe.display()))
 }
 
 pub fn show_config_warning(text: &str) {

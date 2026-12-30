@@ -22,10 +22,13 @@ public enum LinkInput: Equatable, Sendable {
     case releaseAll
 }
 
-/// The modifiers of the key row. They are held on the other computer, so all windows of a session have the same ones.
+/// Keys held on the other computer, shared by all windows of a session.
 /// Main thread.
 public final class HeldModifiers {
     fileprivate(set) public var latch = ModifierLatch() { didSet { if latch != oldValue { for u in users { u.tell() } } } }
+    /// Physical usage to the key that went down, even if the mapping changes before it comes up.
+    fileprivate var hardware: [UInt16: UInt16] = [:]
+    fileprivate var repeating: (key: UInt16, next: TimeInterval)?
     private var users: [(owner: () -> AnyObject?, tell: () -> Void)] = []
     public init() {}
 
@@ -97,9 +100,6 @@ public final class SessionControls {
     private var rolledAt: TimeInterval = 0
     /// Whether a touch last put the pointer where it is: then it isn't drawn.
     public private(set) var pointerIsUnderFinger = false
-    private var hardwareKeys: [UInt16: UInt16] = [:]
-    /// The key that is held on a real keyboard: iOS doesn't repeat it, and neither does the other computer.
-    private var held: (key: UInt16, next: TimeInterval)?
     static let repeatAfter = 0.4, repeatEvery = 0.045
     private var mouseButtons = 0
     private var touchHolds = false
@@ -192,6 +192,11 @@ public final class SessionControls {
         perform(actions)
         aim(now)
     }
+    /// UIKit can report the last part of a swipe or drag only as the finger lifts.
+    public func ended(at touches: [TouchEngine.Touch], _ now: TimeInterval) {
+        moved(touches, now)
+        ended(touches.map(\.id), now)
+    }
     public func ended(_ ids: [Int], _ now: TimeInterval) {
         let was = touch.isPinching
         perform(touch.ended(ids, now))
@@ -257,8 +262,8 @@ public final class SessionControls {
     public func frame(_ now: TimeInterval) {
         perform(touch.tick(now))
         aim(now)
-        if let h = held, now >= h.next, let u = hardwareKeys[h.key] {
-            held = (h.key, now + Self.repeatEvery)
+        if let h = modifiers.repeating, now >= h.next, let u = modifiers.hardware[h.key] {
+            modifiers.repeating = (h.key, now + Self.repeatEvery)
             send(.key(u, down: true))
         }
         guard let r = rolling else { return }
@@ -278,15 +283,17 @@ public final class SessionControls {
         }
     }
 
-    public var needsFrames: Bool { rolling != nil || touch.deadline != nil || held != nil || isAiming }
+    public var needsFrames: Bool { rolling != nil || touch.deadline != nil || modifiers.repeating != nil || isAiming }
 
     private func perform(_ actions: [TouchAction]) {
+        var positioned = false
         for a in actions {
             switch a {
             case let .pointTo(p):
                 guard !isRemote else { break }
                 pointerIsUnderFinger = mode != .pointer
                 point(to: spot(p))
+                positioned = true
             case let .moveBy(dx, dy, seconds):
                 pointerIsUnderFinger = false
                 pointer.move(dx: dx, dy: dy, seconds: seconds, in: viewport.rect)
@@ -294,7 +301,7 @@ public final class SessionControls {
                 sendPointer()
             case let .button(b, down):
                 // The pointer may never have moved: say where the click is.
-                if mode != .direct, down { sendPointer() }
+                if mode != .direct, down, !positioned { sendPointer() }
                 send(.button(b, down: down))
                 touchHolds = down
                 if !down { keyUsed() }
@@ -440,29 +447,48 @@ public final class SessionControls {
     // MARK: Keys
 
     public func tapModifier(_ m: ModifierLatch.Modifier) {
-        send(latch.tap(m))
+        sendLatchChanges(latch.tap(m))
+    }
+
+    /// Closing the row lets go of its keys, including locked ones. Physical keys stay down.
+    public func releaseModifiers() {
+        sendLatchChanges(latch.releaseAll())
     }
 
     public func press(_ strokes: [KeyStroke]) {
-        send(strokes)
+        // A temporary Shift for "?" or Ctrl for a shortcut mustn't lift a key the user is holding.
+        for s in strokes where !latched(s.usage) && !modifiers.hardware.values.contains(s.usage) {
+            send(.key(s.usage, down: s.down))
+        }
         keyUsed()
+    }
+
+    private func latched(_ usage: UInt16) -> Bool {
+        guard let m = ModifierLatch.Modifier(rawValue: usage) else { return false }
+        return latch[m] != .off
+    }
+
+    /// The host drops text under Ctrl, Alt or Cmd. Either side of a physical keyboard counts.
+    private func held(_ m: ModifierLatch.Modifier) -> Bool {
+        latch[m] != .off || modifiers.hardware.values.contains(m.rawValue) || modifiers.hardware.values.contains(m.rawValue + 4)
     }
 
     /// Types text from the keyboard on the screen. Returns the characters that couldn't be typed.
     public func type(_ text: String) -> [Character] {
-        // With Ctrl, Alt or Cmd held it is a shortcut, and those are keys.
-        let asText = takesText && [.control, .option, .command].allSatisfy { latch[$0] == .off }
         var missing: [Character] = [], typed = ""
         func flush() {
             guard !typed.isEmpty else { return }
             send(.text(typed))
             typed = ""
-            keyUsed()
         }
         for c in text {
-            let isText = asText && c.unicodeScalars.allSatisfy(InputText.allows)
-            // Shift from the key row belongs to the next key.
-            if isText, latch[.shift] == .off || TypedText.strokes(for: c) == nil { typed.append(c); continue }
+            // One insertion can contain a shortcut followed by ordinary text in any language.
+            if takesText, !held(.control), !held(.option), !held(.command), c.unicodeScalars.allSatisfy(InputText.allows),
+               !held(.shift) || TypedText.strokes(for: c) == nil {
+                typed.append(c)
+                if latch[.shift] == .once { flush(); keyUsed() }
+                continue
+            }
             flush()
             guard let s = TypedText.strokes(for: c) else { missing.append(c); continue }
             press(s)
@@ -474,16 +500,26 @@ public final class SessionControls {
     /// A key of a real keyboard.
     public func hardwareKey(_ usage: UInt16, down: Bool, _ now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         if down {
-            if usage < 0xE0, usage != Key.capsLock { held = (usage, now + Self.repeatAfter) }
+            // Repeats come from frame(), never from a second begin or a lock key.
+            guard modifiers.hardware[usage] == nil else { return }
+            if usage < 0xE0, ![Key.capsLock, Key.scrollLock, Key.numLock].contains(usage) {
+                modifiers.repeating = (usage, now + Self.repeatAfter)
+            }
             let u = HardwareKeys.usage(usage, host: host, remap: remap)
-            hardwareKeys[usage] = u
-            send(.key(u, down: true))
+            modifiers.hardware[usage] = u
+            if !latched(u) { send(.key(u, down: true)) }
         } else {
-            if held?.key == usage { held = nil }
-            // The one that went down, whatever was changed in between.
-            send(.key(hardwareKeys.removeValue(forKey: usage) ?? HardwareKeys.usage(usage, host: host, remap: remap), down: false))
+            // Ignore late releases after losing focus. They don't consume a newly latched key.
+            guard let u = modifiers.hardware.removeValue(forKey: usage) else { return }
+            if modifiers.repeating?.key == usage { modifiers.repeating = nil }
+            if !latched(u) { send(.key(u, down: false)) }
             if usage < 0xE0 { keyUsed() }
         }
+    }
+
+    /// A disconnected keyboard won't send key-up events. Leave the mouse and the row alone.
+    public func releaseHardwareKeys() {
+        for u in HardwareKeys.ordered(Array(modifiers.hardware.keys), down: false) { hardwareKey(u, down: false) }
     }
 
     /// Nothing stays down: the session lost the keyboard, a panel opened, the app left the screen.
@@ -492,8 +528,8 @@ public final class SessionControls {
         _ = touch.cancel()
         aim(0)
         stay()
-        hardwareKeys = [:]
-        held = nil
+        modifiers.hardware = [:]
+        modifiers.repeating = nil
         mouseButtons = 0
         touchHolds = false
         _ = latch.releaseAll()
@@ -501,10 +537,10 @@ public final class SessionControls {
     }
 
     private func keyUsed() {
-        let up = latch.used()
-        guard !up.isEmpty else { return }
-        send(up)
+        sendLatchChanges(latch.used())
     }
 
-    private func send(_ strokes: [KeyStroke]) { for s in strokes { send(.key(s.usage, down: s.down)) } }
+    private func sendLatchChanges(_ changes: [KeyStroke]) {
+        for s in changes where !modifiers.hardware.values.contains(s.usage) { send(.key(s.usage, down: s.down)) }
+    }
 }

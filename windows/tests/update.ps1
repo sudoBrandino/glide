@@ -11,7 +11,7 @@
 # For a throwaway Windows machine with Python and the package cryptography, run as administrator: it
 # adds a user without administrator rights, whose Glide it is, a firewall rule and a small disk.
 #
-#   update.ps1 -Exe path\to\Glide.exe
+#   update.ps1 -Exe path\to\Glide.exe  (build both forwarders in the same directory)
 param([Parameter(Mandatory)][string]$Exe)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest

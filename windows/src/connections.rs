@@ -75,7 +75,7 @@ impl Default for SavedConnection {
             name: String::new(),
             platform: PLATFORM_MAC.into(),
             address: String::new(),
-            accept_incoming: true,
+            accept_incoming: false,
             open_when_called: false,
             group: None,
             favorite: false,
@@ -143,11 +143,10 @@ impl Draft {
             favorite: s.favorite,
         }
     }
-    /// A new, empty draft (accepts incoming by default, like the Set up dialog).
     /// A new computer: reverse connect (the Mac connects to this PC) starts off; existing ones
     /// keep theirs.
     pub fn new_default() -> Draft {
-        Draft { accept_incoming: false, ..Default::default() }
+        Draft::default()
     }
 }
 
@@ -207,7 +206,13 @@ fn apply_draft(s: &mut SavedConnection, d: &Draft) {
 /// The next free id ("c1", "c2", …).
 pub fn next_id(c: &Config) -> String {
     let n = c.connections.iter().filter_map(|s| s.id.strip_prefix('c')?.parse::<u64>().ok()).max().unwrap_or(0);
-    format!("c{}", n + 1)
+    if let Some(next) = n.checked_add(1) {
+        return format!("c{next}");
+    }
+    // A hand-edited id can exhaust the counter. Reuse a gap without colliding
+    // with another entry, even when repairing duplicates during load.
+    let used: std::collections::HashSet<_> = c.connections.iter().map(|s| s.id.as_str()).collect();
+    (1..=used.len() + 1).map(|i| format!("c{i}")).find(|id| !used.contains(id.as_str())).unwrap()
 }
 
 pub fn get<'a>(c: &'a Config, id: &str) -> Option<&'a SavedConnection> {

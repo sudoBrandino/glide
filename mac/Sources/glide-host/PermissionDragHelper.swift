@@ -3,7 +3,7 @@ import GlideCore
 import SwiftUI
 
 /// A small floating panel that sits beside System Settings while it shows a privacy list (Screen
-/// Recording, Accessibility), with Glide's icon to drag into the list. macOS doesn't always
+/// Recording, Accessibility or Input Monitoring), with Glide's icon to drag into the list. macOS doesn't always
 /// list an app that asked (an earlier grant was reset, or the request came from another copy);
 /// dropping the app on the list adds it, like the list's + button, without a file dialog.
 /// On macOS 27 the lists don't take it: there the panel shows what to click (`MacPermission.steps`).
@@ -27,13 +27,23 @@ final class PermissionDragHelper {
 
     static let settingsBundleID = "com.apple.systempreferences"
 
+    static func openPrivacy(_ permission: MacPermission, retry: Bool = false) {
+        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(permission.pane)"),
+           NSWorkspace.shared.open(u) { return }
+        guard !retry else { return }
+        let alert = NSAlert()
+        alert.messageText = "Couldn’t open \(permission.name)"
+        alert.informativeText = "Open \(permission.path) and choose Glide in Applications."
+        alert.runModal()
+    }
+
     /// Shows the helper for `permission` until `access()` is `.all`. Allowed for some apps only, it says so, and its button
     /// calls `again`.
     func show(_ permission: MacPermission, again: @escaping () -> Void = {}, access: @escaping () -> MacPermission.Access) {
         close()
         (self.access, self.again, wasMissing) = (access, again, false)
         open(permission.steps.isEmpty ? dragPanel(permission)
-             : stepsPanel(permission, button: "Open the Right Page") { SetupModel.openPrivacy(permission.pane) })
+             : stepsPanel(permission, button: "Open the Right Page") { PermissionDragHelper.openPrivacy(permission) })
     }
 
     private func open(_ p: NSPanel) {
@@ -195,6 +205,7 @@ struct PermissionSteps: View {
                 Button(action: close) { Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary) }
                     .buttonStyle(.plain).keyboardShortcut(.cancelAction).accessibilityLabel("Close")
             }
+            Text(permission.name).font(.callout.weight(.medium)).fixedSize(horizontal: false, vertical: true)
             ForEach(Array(permission.steps.enumerated()), id: \.offset) { i, step in
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text("\(i + 1).").monospacedDigit().foregroundStyle(.secondary)

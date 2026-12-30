@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: linux-ffmpeg-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   ffmpeg:
     name: Latest package against Omarchy and Arch
@@ -20,4 +24,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          sparse-checkout: tools/check-linux-ffmpeg.sh
+          sparse-checkout-cone-mode: false
+
       - run: tools/check-linux-ffmpeg.sh

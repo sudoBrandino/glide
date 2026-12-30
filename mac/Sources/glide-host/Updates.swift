@@ -179,10 +179,21 @@ final class AppUpdates: UpdateSystem, @unchecked Sendable {
     var card: UpdateCard { known.card }
     /// The switch in This Computer. nil: viewers can't update Glide here anyway.
     var fromViewers: Bool? { let b = by; return b.isGlide ? b == .itself : nil }
-    /// The version to install, for the menu bar.
-    var offered: String? { by.isGlide && !isBusy ? updater.newer(offer: true)?.version : nil }
     /// The newest version this Mac knows of, for a viewer window.
     var newest: String { HostGlide.newest(own: GlideVersion.version, memory: updater.memory) }
+
+    func configure(_ item: NSMenuItem) {
+        let button = known.menu
+        item.title = button.label
+        item.representedObject = button.choice
+    }
+
+    func openFromMenu(_ item: NSMenuItem) {
+        // Honor the action the menu actually displayed, even if the update finished meanwhile.
+        let choice = item.representedObject as? UpdateChoice
+        GlideAppDelegate.shared?.showSettings(tab: .general)
+        if choice == .look { choose(.look) }
+    }
 
     /// "14:05" today, else "15 January at 14:05", as this Mac writes it.
     static func clock(_ at: UInt64) -> String {
@@ -191,6 +202,12 @@ final class AppUpdates: UpdateSystem, @unchecked Sendable {
     }
 
     func choose(_ what: UpdateChoice) {
+        // An organization can take over while a window or menu is open.
+        switch what {
+        case .look, .install, .daily, .fromViewers:
+            guard by.isGlide else { return tell() }
+        default: break
+        }
         do {
             switch what {
             case let .daily(on): try updater.remember { $0.look = on }
@@ -210,7 +227,7 @@ final class AppUpdates: UpdateSystem, @unchecked Sendable {
         case .look: Self.background("glide.update") { [self] in updater.look(self, quiet: false) }
         case .install: Self.background("glide.update") { [self] in updater.install(self, .here) }
         case .site: NSWorkspace.shared.open(URL(string: "https://getglide.dev")!)
-        case .whatsNew: DispatchQueue.main.async { GlideAppDelegate.shared?.showSettings(tab: .general) }
+        case .showUpdates: DispatchQueue.main.async { GlideAppDelegate.shared?.showSettings(tab: .general) }
         default: break
         }
         tell()
@@ -439,10 +456,22 @@ struct UpdateBanner: View {
 /// Settings → General → Updates.
 struct UpdateSection: View {
     @ObservedObject var model: UpdatesModel
+    let hosting: Bool
+    let copyCommand: (String) -> Void
 
     var body: some View {
         Section("Updates") {
             UpdateShownView(shown: model.card.state, prominent: model.card.state.buttons.first?.choice != .site)
+            if let command = model.card.brewCommand(hosting: hosting) {
+                HStack {
+                    Text(command).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                    Spacer()
+                    Button("Copy Command") { copyCommand(command) }
+                }
+                Text(hosting ? "Homebrew removes Glide’s login item. After the upgrade, glide-setup restores it and starts hosting again."
+                             : "Open Glide again after the upgrade.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             if let title = model.card.newIn {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(title).fontWeight(.medium)

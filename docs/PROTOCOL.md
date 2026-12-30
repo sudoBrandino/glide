@@ -24,10 +24,10 @@ of §2 as "legacy, removed".
 
 ## 0. Connection direction
 
-Either side may open the TCP connection; the protocol after connect is identical. Both sides
-listen and dial at the same time, and whichever direction the network allows connects:
+Either side may open the TCP connection. The protocol after connect is identical.
+When both sides listen and dial, whichever direction the network allows connects.
 
-- The **host** listens (port 7420). Once it knows the viewer's address
+- The **Mac host** listens (port 7420). Once it knows the viewer's address
   (`glide-host --connect VIEWER[:PORT]`, `connect` in host.json, or its setup window) it also
   dials it, redialing every 2 s while disconnected (backing off to 60 s while the viewer keeps
   refusing it, see §2.5). Its dialer stays idle while a viewer that dialed in is connected, and
@@ -35,13 +35,14 @@ listen and dial at the same time, and whichever direction the network allows con
   once).
   `"listen": false` (or `--no-listen`) with a viewer address turns listening off. (The Windows
   host only listens, on 7421; it doesn't dial yet.)
-- The **viewer** given the host's address (command line or config `host`) dials it and also
-  listens (config `accept_incoming`, default on; `--no-listen` = dial only). Without an address
-  (`--listen [PORT]`, or no `host` in the config) it only listens.
+- The **Windows viewer** dials a saved address and also listens if reverse connect is enabled
+  (`accept_incoming`, off for new computers). A positional host passed to `Glide.exe --viewer`
+  requests both directions. With either kind of address, `--no-listen` means dial only.
+  Without an address (`--listen [PORT]`, or no `host` in the config) it only listens.
 - Dial-only on one side needs listening on the other: for networks that only allow
   host→viewer connections (e.g. a locked-down admin VLAN), the viewer listens and the host dials.
 
-There is one session at a time. Whichever side dialed, the **viewer** writes first and is the
+For each connection, whichever side dialed, the **viewer** writes first and is the
 Noise **initiator**; the host is the **responder**.
 
 ## 1. Handshake
@@ -154,9 +155,9 @@ After the handshake every message travels as a record:
 
 - Key: `c2s` for client→host, `s2c` for host→client (from §1.4).
 - Nonce (12 bytes): `00 00 00 00` ‖ `u64` little-endian record counter. Each direction has its own
-  counter starting at **0**, incremented per record. AAD: empty. This is exactly a Noise transport
-  `CipherState` (`EncryptWithAd("", …)`); Glide frames it with its own `u32` length and does not
-  apply Noise's 65535-byte message limit.
+  counter starting at **0**, incremented per record. End the session before the counter would
+  wrap. AAD is empty. This is exactly a Noise transport `CipherState` (`EncryptWithAd("", …)`).
+  Glide frames it with its own `u32` length and does not apply Noise's 65535-byte message limit.
 - Plaintext: `u8 message_type` ‖ payload.
 
 Any decrypt failure is fatal: close the connection.
@@ -184,6 +185,11 @@ AuthResult codes — the host closes the connection after any nonzero code:
 | 5 | busy: another device was already pairing, so the host stopped both pairings (§2.4); or the host runs a session this viewer may not replace (a Glide Cloud session, docs/ENTERPRISE.md §6.7) | "busy with another pairing or session — if you were pairing, open pairing again" |
 
 Reference bytes: `AuthResult{1}` = `08 01`, `PairConfirm{1}` = `0a 01`, `PairReveal` = `09` ‖ 32 bytes.
+
+These three payloads have exactly the sizes above. Reject a truncated or padded payload, an
+undefined result code or a confirmation other than 0 or 1. Only a single `PairConfirm{1}`
+counts as the viewer's approval. A viewer accepts `AuthResult{0}` only after checking the
+reveal and sending that approval.
 
 ### 2.3 Identities and pinning
 
@@ -325,7 +331,8 @@ NNNNNN`); a typed code is compared by the host, so a mismatch declines (AuthResu
   closes the prompt and the connection. AuthResult after the prompt must be ≤ 18 bytes (body).
 - The host enters the pairing state only after an authenticated msg3 with the pair request bit
   **and** an open window; it waits at most **60 s** for both confirmations (then AuthResult 4).
-  Records from an unauthenticated (not yet streaming) peer are capped at 64 KiB.
+  The PairConfirm record body is limited to 18 bytes (including its tag). Other pre-auth
+  records, including ClientHello after pairing, are capped at 64 KiB.
 - Closing the window on either host stops a pairing in progress, even one both users already
   confirmed (see Contention/Closing above).
 
@@ -416,7 +423,7 @@ in place (unused) so a rollback to v1 binaries still works.
 | `0x1A` | SelectDisplay | `u32 display_id` — which Mac display to stream (0 = the host's default), see §3.5 |
 | `0x1B`, `0x1C` | Touch, Pen | fingers and pen, see §3.10 (only after `InputCaps` bit5/bit6) |
 | `0x20` | RequestKeyframe | (none) |
-| `0x21` | SetMode | `u8 mode` (0 fast, 1 sharp), `u32 bitrate_kbps` (0 = auto), `u8 max_fps` (0 = keep) |
+| `0x21` | SetMode | `u8 mode` (0 fast, 1 sharp, 2 hybrid), `u32 bitrate_kbps` (0 = auto), `u8 max_fps` (0 = keep) |
 | `0x30` | Ping | `u64 client_time_us` |
 | `0x48` | AwayServer | a server for a host that has none — see §3.9 (only after the host sent one with state 0) |
 | `0x49` | UpdateHost | (none) — "install the newest Glide on yourself", see §3.11 (only after a `HostApp` that allows it) |
@@ -1034,8 +1041,8 @@ Hosts ignore kinds they don't know.
     tell, as in programs with text fields of their own, it says nothing. A viewer tells the person to compare the text with
     the original, once it has sent all of it, and ignores bytes after the type.
   - A host that can't type a character leaves it out; it never types another one. A Mac and a PC type every
-    character. A Linux host types those that a key of the layout in use has; on GNOME, on KDE and through
-    the desktop's own question for remote control it doesn't set bit 4 yet.
+    character. A Linux host types characters available in its active keyboard layout. GNOME, KDE and
+    portal sessions advertise bit 4 when the host has a keyboard mapping for typed text.
 
 **Typing the clipboard.** A viewer may offer to type its own clipboard's text, for fields that take no paste. It is
 nothing new on the wire: `Text`, and `Key` presses of Return (`0x28`) and Tab (`0x2B`) between them. Because the text
@@ -3061,9 +3068,10 @@ retry the session stays on TCP. Paths that failed in the viewer's last session o
 (§9.8): the first offer then waits as well. After a path that carried the video for 2 minutes the count
 starts again.
 
-A viewer counts everything of the host's that arrives, TCP bytes and authentic datagrams, as a sign of life:
-on a slow line a `Pong` can wait behind the video. The iPhone, iPad and Mac viewers end the session after 6 s
-in which nothing arrives, or 20 s without a `Pong`; the Windows and Linux viewers after 15 s without a byte on TCP.
+On a slow line a `Pong` can wait behind the video. The iPhone, iPad and Mac viewers end the session after 6 s
+without TCP bytes or authentic datagrams. Windows and Linux viewers do so after 15 s without a byte on TCP.
+Even if data keeps arriving, all viewers end the streaming session after 20 s without a `Pong`, counting from
+the start of pinging if the host never answered. A pause of the viewer itself doesn't count toward that limit.
 
 When the TCP session ends, the path ends with it. Both sides forget the keys and `conn_id`.
 

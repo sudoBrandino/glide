@@ -4,8 +4,8 @@
 //! video loop on this thread. The platform supplies the picture, the encoder, the input and the
 //! cursor through [`Platform`]: `host::win::session` and `host::linux`.
 //!
-//! - Frames are only encoded when the screen changed (or a keyframe was requested / a new
-//!   configuration started), at most `max_fps` per second, paced from each frame's scheduled time
+//! - Frames are encoded on changes, keyframe requests, new configurations and bounded idle
+//!   refreshes, at most `max_fps` per second, paced from each frame's scheduled time
 //!   (`video::next_frame_due`).
 //! - Capture and encode overlap with the network. At most `MAX_QUEUED` messages wait for the sender
 //!   thread; while it is that far behind nothing new is encoded, so captures collapse into the
@@ -125,6 +125,8 @@ pub struct EncodeParams {
 pub struct EncodedFrame {
     pub data: Vec<u8>,
     pub keyframe: bool,
+    /// A repeat of unchanged content, with the original capture time (§3).
+    pub refresh: bool,
     /// Capture time of its picture and keyframe request generation, as given to `encode`.
     pub capture_us: u64,
     pub request_gen: u64,
@@ -135,7 +137,7 @@ pub struct EncodedFrame {
 pub enum Fault {
     /// Capture is gone: build a new pipeline.
     Lost(String),
-    /// The display has another size or place: build a new pipeline.
+    /// The display has another size, place or scale: build a new pipeline.
     Moved,
     /// There is a new picture (with its capture time), of another size: configure again.
     Resized(u64),
@@ -176,6 +178,11 @@ pub trait Pipeline {
     fn encode(&mut self, keyframe: bool, capture_us: u64, request_gen: u64, out: &mut Vec<EncodedFrame>) -> Result<Option<Instant>, Fault>;
     /// Nothing to encode now: collects what the encoder finished late, as `encode` does.
     fn idle(&mut self, out: &mut Vec<EncodedFrame>) -> Result<(), Fault>;
+    /// Fast mode, with the screen and sender idle. Like `encode`, but only if the
+    /// platform has a quality refresh due for the last picture.
+    fn refresh(&mut self, _out: &mut Vec<EncodedFrame>) -> Result<Option<Instant>, Fault> {
+        Ok(None)
+    }
     /// Hybrid mode: starts to encode the latest picture as one HEVC 4:4:4 keyframe, of about `limit`
     /// bytes at most, with an encoder of its own. It may take its time on another thread: `acquire`
     /// and `encode` go on meanwhile, and `sharpened` returns it. Not called again before that.
@@ -202,6 +209,8 @@ pub struct Hold {
 
 /// The viewer's input, applied to this computer. Nothing here may wait: the picture would, too.
 pub trait InputSink: Send {
+    /// Prepare the thread that receives the viewer's input.
+    fn start_input_thread() {}
     fn handle(&mut self, ev: &InputEvent);
     fn hold(&self) -> Hold {
         Hold::default()
@@ -319,6 +328,10 @@ pub trait Platform {
     fn displays(&self) -> Option<Vec<MacDisplay>> {
         None
     }
+    /// After a display refresh, does the running capture still map to the same desktop pixels?
+    fn capture_current(&self, _pipe: &Self::Pipeline) -> bool {
+        true
+    }
     /// What `SessionOpts::fit` calls `display` (an id from `displays`); None = there is no display.
     fn device(&self, _display: Option<u32>) -> Option<String> {
         None
@@ -344,7 +357,7 @@ pub trait Platform {
     }
     /// Whether this computer is locked, for its clipboard.
     fn lock(&self) -> crate::lock::Ask;
-    /// Captures `display` (an id from `displays`), or the main one if that is None or gone.
+    /// Captures `display` (an id from `displays`), or the main one if that is None.
     fn pipeline(&self, display: Option<u32>) -> Result<Self::Pipeline, String>;
     /// None = only one display at a time.
     fn more(&self) -> Option<More> {
@@ -401,7 +414,7 @@ pub const VIEWER_LOST: Duration = crate::net::STREAM_READ_TIMEOUT;
 const SCREEN_EVERY: Duration = Duration::from_millis(250);
 /// How often the loop looks for displays that were plugged in, unplugged or rearranged.
 const DISPLAYS_EVERY: Duration = Duration::from_secs(1);
-/// A display the viewer picked is given up after this many failed starts of its capture.
+/// A display switch is given up after this many failed starts of its capture.
 const SWITCH_TRIES: u32 = 4;
 /// Capture that couldn't start is tried again after this long, or as soon as the desktop is back.
 const CAPTURE_RETRY: Duration = Duration::from_millis(500);
@@ -639,7 +652,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     let audit = audit.zip(grant.map(|g| g.session_id));
     let tx = match sender(&stream, sealer) {
         Ok(t) => t,
-        Err(e) => return log(&format!("session {id}: {e}")),
+        Err(e) => return log(&format!("session {id}: starting the screen sender failed: {e}")),
     };
     if let Some(p) = perms {
         // Managed session: never send what it doesn't allow.
@@ -728,7 +741,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     let _sound = start_sound(platform, id, &tx, hello.codec_caps, perms, opts.audio, &sound_switch);
     let read_half = match stream.try_clone() {
         Ok(s) => s,
-        Err(e) => return log(&format!("session {id}: {e}")),
+        Err(e) => return log(&format!("session {id}: opening the session reader failed: {e}")),
     };
     let control = Arc::new(Control::new(view_w, opts.bitrate_kbps.unwrap_or(0), fps, hello.mode));
     // Before the first message is read, in case the PC is locked now.
@@ -851,7 +864,7 @@ pub fn run_files<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop:
     let audit = audit.zip(grant.map(|g| g.session_id));
     let tx = match sender(&stream, sealer) {
         Ok(t) => t,
-        Err(e) => return log(&format!("session {id}: {e}")),
+        Err(e) => return log(&format!("session {id}: starting the files sender failed: {e}")),
     };
     if let Some(p) = perms {
         tx.set_filter(crate::cloud::perms::filter(p, crate::cloud::perms::Flow::FromHost));
@@ -860,7 +873,7 @@ pub fn run_files<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop:
     tx.set_gate(gate.clone());
     let _cut = match Cut::after(stop.clone(), tx.clone()) {
         Ok(c) => c,
-        Err(e) => return log(&format!("session {id}: {e}")),
+        Err(e) => return log(&format!("session {id}: starting the files shutdown worker failed: {e}")),
     };
     let config = VideoConfig { width: 0, height: 0, codec: Codec::H264, chroma: 0, color: 0, scale: 1.0 };
     let hello_msg = HostMsg::ServerHello { version: PROTOCOL_VERSION, host_name: opts.host_name.clone(), config };
@@ -1066,6 +1079,7 @@ fn receive<I: InputSink, C: ClipboardTask>(
         }
     }
     let _stop = Stop(stop.clone());
+    I::start_input_thread();
     let listen = |ms| {
         let _ = stream.set_read_timeout(Some(Duration::from_millis(ms)));
     };
@@ -1397,7 +1411,7 @@ struct Video<P: Platform> {
     displays_checked: Option<Instant>,
     /// Capture (re)started on this display and the viewer wasn't told yet.
     announce: Option<u32>,
-    /// Failed starts since the viewer picked a display.
+    /// Failed starts during the current display switch.
     switch_failures: u32,
     pads: Option<Arc<SessionPads>>,
     /// None = the display stays as it is in this session.
@@ -1663,14 +1677,14 @@ impl<P: Platform> Video<P> {
             self.switch_failures = 0;
             self.capture_retry = None;
         }
-        let switch = d.needs_switch() && self.pipe.is_some();
+        let switch = self.pipe.as_ref().is_some_and(|p| d.needs_switch() || !platform.capture_current(p));
         self.send_all(msgs);
         if switch {
             self.drop_pipe();
         }
     }
 
-    /// Capture of a display the viewer picked didn't start. On a prompt or the lock screen no
+    /// Capture of the new display didn't start. On a prompt or the lock screen no
     /// capture does, so that doesn't count.
     fn switch_failed(&mut self) {
         let Some(d) = self.displays.as_mut().filter(|d| d.switching()) else { return };
@@ -1679,8 +1693,9 @@ impl<P: Platform> Video<P> {
         }
         self.switch_failures += 1;
         if self.switch_failures >= SWITCH_TRIES {
-            log(&format!("session {}: the picked display can't be captured; going back", self.who));
+            log(&format!("session {}: the new display can't be captured; going back", self.who));
             d.give_up();
+            self.switch_failures = 0;
         }
     }
 
@@ -2012,10 +2027,20 @@ impl<P: Platform> Video<P> {
         let mut frames = Vec::new();
         let keyframe_req = self.control.keyframe_req.load(Ordering::SeqCst);
         let keyframe = keyframe_req > self.keyframe_acked;
-        if !(self.has_frame && (self.dirty || keyframe) && Instant::now() >= self.next_due && !busy) {
+        let due = self.has_frame && Instant::now() >= self.next_due && !busy;
+        if !due || !(self.dirty || keyframe) {
             // Nothing to encode now: still collect a frame the encoder finished late, or the viewer
             // would keep the previous picture until the screen changes again.
-            let r = p.idle(&mut frames);
+            let mut r = p.idle(&mut frames);
+            // If due here, neither a new picture nor a keyframe is waiting. Give
+            // late output priority too, and don't queue a refresh behind a send.
+            if due && self.sent_mode == Mode::Fast && !self.await_keyframe && r.is_ok() && frames.is_empty() && self.out.queued.load(Ordering::SeqCst) == 0 {
+                match p.refresh(&mut frames) {
+                    Ok(Some(start)) => self.next_due = next_frame_due(self.next_due, start, period),
+                    Ok(None) => {}
+                    Err(e) => r = Err(e),
+                }
+            }
             if !(self.has_frame && (self.dirty || keyframe)) {
                 self.note(None, period);
             } else if busy && Instant::now() >= self.next_due {
@@ -2126,7 +2151,7 @@ impl<P: Platform> Video<P> {
             let m = HostMsg::VideoFrame {
                 frame_id: self.frame_id,
                 capture_time_us: f.capture_us,
-                flags: if f.keyframe { FRAME_FLAG_KEYFRAME } else { 0 },
+                flags: (if f.keyframe { FRAME_FLAG_KEYFRAME } else { 0 }) | (if f.refresh { FRAME_FLAG_REFRESH } else { 0 }),
                 rects,
                 data: f.data,
             };
@@ -2201,6 +2226,7 @@ impl<P: Platform> Video<P> {
         }
         // After VideoConfig and before the keyframe (§3.5).
         if let (Some(id), Some(d)) = (announce, &mut self.displays) {
+            self.switch_failures = 0;
             let msgs = d.captured(id);
             self.send_all(msgs);
         }
@@ -2241,6 +2267,10 @@ pub(crate) mod tests {
         pictures: Vec<u64>,
         /// Returned once by the next `acquire`.
         fault: Option<Fault>,
+        /// Where the next main capture starts, and where input and cursor were told it is.
+        output: Option<OutputInfo>,
+        input_output: Option<OutputInfo>,
+        cursor_output: Option<OutputInfo>,
         screen: Option<Screen>,
         /// Nobody can tell what it shows.
         unclear: bool,
@@ -2274,6 +2304,8 @@ pub(crate) mod tests {
         /// The encoder can change its bitrate, and what it was told.
         live_bitrate: bool,
         bitrates: Vec<u32>,
+        /// Capture time of a Fast mode refresh ready to send.
+        refresh: Option<u64>,
         /// HEVC 4:4:4: the sharp pictures and rects the pipeline gives, and how many it was asked for.
         hevc444: bool,
         sharp_stream: bool,
@@ -2428,7 +2460,7 @@ pub(crate) mod tests {
             d.pipelines += 1;
             let us = 1000 * d.pipelines as u64;
             d.pictures.push(us);
-            let mut out = screen();
+            let mut out = d.output.clone().unwrap_or_else(screen);
             if let Some(m) = &d.monitors {
                 let mode = m.pc().monitors[0].mode;
                 (out.rect.right, out.rect.bottom) = (mode.w as i32, mode.h as i32);
@@ -2611,11 +2643,16 @@ pub(crate) mod tests {
             Ok(None)
         }
         fn encode(&mut self, keyframe: bool, capture_us: u64, request_gen: u64, out: &mut Vec<EncodedFrame>) -> Result<Option<Instant>, Fault> {
-            out.push(EncodedFrame { data: capture_us.to_be_bytes().to_vec(), keyframe, capture_us, request_gen });
+            out.push(EncodedFrame { data: capture_us.to_be_bytes().to_vec(), keyframe, refresh: false, capture_us, request_gen });
             Ok(Some(Instant::now()))
         }
         fn idle(&mut self, _: &mut Vec<EncodedFrame>) -> Result<(), Fault> {
             Ok(())
+        }
+        fn refresh(&mut self, out: &mut Vec<EncodedFrame>) -> Result<Option<Instant>, Fault> {
+            let Some(capture_us) = self.0.desk().refresh.take() else { return Ok(None) };
+            out.push(EncodedFrame { data: capture_us.to_be_bytes().to_vec(), keyframe: false, refresh: true, capture_us, request_gen: 0 });
+            Ok(Some(Instant::now()))
         }
         fn changed(&self) -> Option<Vec<Rect>> {
             self.0.desk().changed.clone()
@@ -2647,7 +2684,9 @@ pub(crate) mod tests {
         fn pointer_caps(&self) -> u32 {
             self.desk().pointer_caps
         }
-        fn set_output(&mut self, _: &OutputInfo) {}
+        fn set_output(&mut self, out: &OutputInfo) {
+            self.desk().input_output = Some(out.clone());
+        }
         fn move_on(&mut self, out: &OutputInfo, fresh: bool, x: f32, y: f32) {
             self.desk().moved_on.push((out.name.clone(), fresh, x, y));
         }
@@ -2717,7 +2756,9 @@ pub(crate) mod tests {
     struct FakeCursor(Fake);
 
     impl CursorTask for FakeCursor {
-        fn set_output(&self, _: &OutputInfo) {}
+        fn set_output(&self, out: &OutputInfo) {
+            self.0.desk().cursor_output = Some(out.clone());
+        }
         fn set_scale(&self, scale: f32) {
             self.0.desk().cursor_scale = scale;
         }
@@ -2861,6 +2902,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn fast_refresh_keeps_the_capture_time_and_does_not_answer_a_keyframe_request() {
+        let desk = Fake::default();
+        desk.desk().refresh = Some(1000);
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        assert_eq!(v.config().2, Codec::H264);
+        assert_eq!(v.frame(), (1, 1000, true));
+        assert!(matches!(v.recv(), HostMsg::VideoFrame { frame_id: 2, capture_time_us: 1000, flags: FRAME_FLAG_REFRESH, rects: None, .. }));
+        v.send(ClientMsg::RequestKeyframe);
+        assert_eq!(v.frame(), (3, 1000, true));
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
+    #[test]
     fn streams_only_changes_and_answers_requests() {
         let desk = Fake::default();
         let mut v = Viewer::new(&desk, CAP_H264_420 | CAP_HEVC_420);
@@ -2947,6 +3002,36 @@ pub(crate) mod tests {
         v.join();
     }
 
+    #[test]
+    fn a_scale_change_updates_the_viewer_even_at_the_same_resolution() {
+        let desk = Fake::default();
+        let mut v = Viewer::new(&desk, CAP_H264_420);
+        let (w, h, codec) = v.config();
+        assert_eq!(v.frame(), (1, 1000, true));
+        let mut out = OutputInfo { scale: 1.25, ..screen() };
+        {
+            let mut d = desk.desk();
+            d.output = Some(out.clone());
+            d.fault = Some(Fault::Moved);
+        }
+        let HostMsg::VideoConfig(c) = v.recv() else { panic!("missing new scale") };
+        assert_eq!((u32::from(c.width), u32::from(c.height), c.codec, c.scale), (w, h, codec, 1.25));
+        assert_eq!(v.frame(), (2, 2000, true));
+        // Moving the monitor without changing size or scale only needs a keyframe.
+        out.rect = PxRect { left: -2560, top: -360, right: 0, bottom: 1080 };
+        {
+            let mut d = desk.desk();
+            d.output = Some(out.clone());
+            d.fault = Some(Fault::Moved);
+        }
+        assert_eq!(v.frame(), (3, 3000, true));
+        assert_eq!(desk.desk().input_output.as_ref(), Some(&out));
+        assert_eq!(desk.desk().cursor_output.as_ref(), Some(&out));
+        assert_eq!(desk.desk().cursor_scale, w as f32 / 2560.0);
+        v.stop.store(true, Ordering::SeqCst);
+        v.join();
+    }
+
     impl Viewer {
         /// The sharp layer's configuration: size, codec, chroma.
         fn sharp_config(&mut self) -> (u16, u16, Codec, u8) {
@@ -2971,12 +3056,14 @@ pub(crate) mod tests {
     fn hybrid_mode_sends_patches_and_sharp_pictures() {
         let desk = Fake::default();
         desk.desk().hevc444 = true;
+        desk.desk().refresh = Some(1000);
         desk.desk().sharp = vec![Ok(Some(vec![1]))];
         let mut v = Viewer::in_mode(&desk, CAP_H264_420 | CAP_HEVC_444, 2);
         assert_eq!(v.config(), (1920, 1080, Codec::H264));
         assert_eq!(v.sharp_config(), (1920, 1080, Codec::Hevc, 1));
         assert_eq!(v.picture(), (FRAME_FLAG_KEYFRAME, None, vec![]));
         assert_eq!(v.picture(), (SHARP, None, vec![1]), "once it has settled");
+        assert_eq!(desk.desk().refresh.take(), Some(1000), "no Fast mode refresh in hybrid mode");
 
         // A small change is a patch, and isn't sharpened at once.
         let at = |x| Some(vec![Rect { x, y: 100, w: 10, h: 10 }]);
@@ -3796,13 +3883,15 @@ pub(crate) mod tests {
         use crate::paste::{End, PasteError, ThreadWaiter};
         use crate::protocol::{FileMsg, CAP_FILES, CAP_FILE_CLIP, CAP_VIEWER_FILE_CLIP, FILE_CAPS_CLIP, FILE_CAPS_PASTE};
         let caps = CAP_CLIPBOARD_SWITCH | CAP_FILES | CAP_FILE_CLIP | CAP_VIEWER_FILE_CLIP;
-        let mut f = Files::with("switch", caps, None, None, true);
+        // Prepare both large pastes before the session starts its viewer idle timer.
+        let dir = Files::prepare("switch");
+        let (there, here) = (dir.join("there/big.bin"), dir.join("here/big.bin"));
+        for p in [&there, &here] {
+            std::fs::File::create(p).unwrap().set_len(40 << 20).unwrap();
+        }
+        let mut f = Files::connect(dir, caps, None, None, true);
         let copied = Copied::start(End::Host, crate::files::Limits::default(), f.send.clone(), || false, |_| {}).unwrap();
         let _ = f.copied.set(copied.clone());
-        let (there, here) = (f.dir.join("there/big.bin"), f.dir.join("here/big.bin"));
-        for p in [&there, &here] {
-            std::fs::write(p, vec![7; 40 << 20]).unwrap();
-        }
         f.begin();
         // Off when it connected: offered all the same, but nothing is announced or taken.
         assert_eq!(f.flags.unwrap() & (FILE_CAPS_CLIP | FILE_CAPS_PASTE), FILE_CAPS_CLIP | FILE_CAPS_PASTE);
@@ -3900,8 +3989,10 @@ pub(crate) mod tests {
         }
 
         fn with(name: &str, caps: u32, perms: Option<crate::cloud::Permissions>, audit: Option<Arc<AuditQueue>>, promises: bool) -> Files {
-            use crate::files::*;
-            use crate::protocol::FileMsg;
+            Self::connect(Self::prepare(name), caps, perms, audit, promises)
+        }
+
+        fn prepare(name: &str) -> std::path::PathBuf {
             let dir = std::env::temp_dir().join(format!("glide-session-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             for d in ["here/folder", "there"] {
@@ -3909,6 +4000,12 @@ pub(crate) mod tests {
             }
             std::fs::write(dir.join("there/note.txt"), "from the host").unwrap();
             std::fs::write(dir.join("here/folder/a.txt"), "from the viewer").unwrap();
+            dir
+        }
+
+        fn connect(dir: std::path::PathBuf, caps: u32, perms: Option<crate::cloud::Permissions>, audit: Option<Arc<AuditQueue>>, promises: bool) -> Files {
+            use crate::files::*;
+            use crate::protocol::FileMsg;
             let desk = Fake::default();
             desk.desk().downloads = Some(dir.join("there/in"));
             desk.desk().promises = promises;
@@ -4517,18 +4614,34 @@ pub(crate) mod tests {
             f.notice(|n| matches!(n, Notice::Received { files: 1, .. }));
             f.end();
         }
-        // Locked just after the viewer asked: neither the names nor the contents leave.
-        for asked in 1..3 {
+        // Lock after reading the clipboard, collecting files, sending the pull reply,
+        // or accepting the offer. Only the last case has given the viewer a name.
+        for asked in 1..=4 {
             let mut f = Files::new(&format!("locks-{asked}"), CAP_FILES, None, None);
             f.begin();
             f.desk.desk().locks_after = Some(asked);
             f.service.pull().unwrap();
+            let offered = std::cell::Cell::new(false);
             f.notice(|n| match n {
-                Notice::Info(m) => asked == 1 && m == "The other computer is locked",
-                Notice::Failed(m) => asked == 2 && m.contains("The other computer is locked"),
+                Notice::Started { incoming: true, .. } => {
+                    assert_eq!(asked, 4, "offer before unlock at check {asked}");
+                    assert!(!offered.replace(true), "duplicate offer");
+                    false
+                }
+                Notice::Info(m) => {
+                    assert!(asked < 4);
+                    assert_eq!(m, crate::copied::LOCKED);
+                    true
+                }
+                Notice::Failed(m) => {
+                    assert!(offered.get());
+                    assert_eq!(m, &format!("The host stopped sending files ({})", crate::copied::LOCKED));
+                    true
+                }
                 Notice::Received { .. } | Notice::Audit { .. } => panic!("{asked}: {n:?}"),
                 _ => false,
             });
+            assert!(!f.dir.join("here/in/note.txt").exists(), "{asked}");
             f.desk.desk().screen = Some(Screen::Desktop);
             f.service.pull().unwrap();
             f.notice(|n| matches!(n, Notice::Received { files: 1, .. }));

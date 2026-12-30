@@ -147,6 +147,19 @@ import Testing
         check([tunnel, home], direct: [.init(ViewerTarget(host: "192.168.1.35", port: 17443), interface: "en0")], delay: DirectWay.othersAfter)
     }
 
+    @Test func localFallbacksCountDistinctRoutesAndKeepOtherPairedPorts() {
+        let local = ViewerTarget(host: "studio.local", port: 7422)
+        var pin = PinnedHostEntry(key: key.hex, name: "Studio", paired: "")
+        pin.foundAt = "10.0.1.4:7420"
+        let cards = [4, 4, 5, 5, 6, 7, 8, 9].map { PowerCard(mac: [2, 0, 0, 0, 0, 1], ip: IPv4("10.0.1.\($0)")!) }
+        let others = [ViewerTarget(host: "STUDIO.local.", port: 7422), ViewerTarget(host: "studio.local", port: 7421)]
+        let res = FindAgain.candidates([], target: local, pin: pin, others: others, wakeCards: cards, skipBefore: false)
+        #expect(res.all.map(\.display) == [
+            "studio.local:7422", "10.0.1.4:7422", "10.0.1.5:7422", "10.0.1.6:7422", "10.0.1.7:7422", "10.0.1.8:7422",
+            "studio:7422", "studio.local:7421",
+        ])
+    }
+
     @Test func localMdnsNamesFallBackToUnicastDNSLastIPAndWakeCards() throws {
         for ok in ["studio.local", "Studio-Mac.LOCAL.", "a.local"] { #expect(FindAgain.isLocalName(ok), "\(ok)") }
         for no in [".local", "local", "studio.lan", "10.0.1.4", "a b.local", ""] { #expect(!FindAgain.isLocalName(no), "\(no)") }

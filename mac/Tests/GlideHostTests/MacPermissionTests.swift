@@ -37,7 +37,7 @@ import Testing
         func says(_ answers: [(MacPermission.Access, Bool)]) async throws -> (said: Int, asked: Int) {
             let k = KeyCapture(remap: false)
             var said = 0, asked = 0
-            k.onLimited = { said += 1 }
+            k.onShortcutIssue = { if $0 != nil { said += 1 } }
             k.access = {
                 asked += 1
                 return answers[min(asked, answers.count) - 1]
@@ -47,11 +47,24 @@ import Testing
             while asked < answers.count, Date() < end { try await Task.sleep(for: .milliseconds(10)) }
             return (said, asked)
         }
+        #expect(try await says([(.missing, false)]) == (1, 1))
         #expect(try await says([(.someApps, false)]) == (1, 1))
         #expect(try await says([(.all, false)]) == (0, 1))
         #expect(try await says([(.all, true), (.someApps, false)]) == (1, 2))
         #expect(try await says([(.all, true), (.all, false)]) == (0, 2), "one refusal was an accident")
         #expect(MacPermission.someAppsKeys.contains(MacPermission.control.path))
+    }
+
+    @Test @MainActor func fixingAccessClearsThePendingShortcutHint() {
+        let keys = KeyCapture(remap: false)
+        var messages: [String?] = []
+        keys.onShortcutIssue = { messages.append($0) }
+        for access in [MacPermission.Access.missing, .someApps, .all] {
+            keys.access = { (access, false) }
+            keys.checkAccess()
+        }
+        #expect(messages == [MacPermission.missingKeys, MacPermission.someAppsKeys, nil])
+        #expect(MacPermission.missingKeys.contains(MacPermission.control.name))
     }
 
     @Test func oneRefusalTakesNothingAway() {
@@ -91,6 +104,41 @@ import Testing
         for major in [14, 26, 27, 28] {
             let p = MacPermission.screen(on: .init(majorVersion: major, minorVersion: 3, patchVersion: 0))
             #expect(p.why.contains("Switch on Glide") && p.why.contains("drag") == p.steps.isEmpty && p.steps.isEmpty == (major < 27))
+        }
+    }
+
+    @Test func aNewGrantNeedsARestartOnlyWhileTheRunningCopyCannotUseIt() {
+        typealias Grant = MacPermission.Grant
+        #expect(Grant(current: false, fresh: nil) == .missing)
+        #expect(Grant(current: false, fresh: false) == .missing)
+        #expect(Grant(current: false, fresh: true) == .restart)
+        #expect(Grant(current: true, fresh: true) == .allowed)
+        #expect(Grant(current: true, fresh: nil) == .allowed)
+        #expect(Grant(current: true, fresh: false) == .missing, "revoked while Settings was open")
+    }
+
+    @Test func aFailedOrUnrelatedProbeIsNotAGrant() {
+        let host = "screen-recording=granted accessibility=some-apps\n"
+        #expect(PermissionProbe.answer((0, host), key: "screen-recording") == true)
+        #expect(PermissionProbe.answer((1, host), key: "screen-recording") == nil)
+        #expect(PermissionProbe.answer((0, host), key: "input-monitoring") == nil)
+        #expect(PermissionProbe.answer((0, "input-monitoring=missing\n"), key: "input-monitoring") == false)
+        #expect(PermissionProbe.answer((0, "input-monitoring=granted\n"), key: "input-monitoring") == true)
+        #expect(PermissionProbe.answer((0, "screen-recording=granted-later"), key: "screen-recording") == nil)
+    }
+
+    @Test func inputMonitoringHasItsOwnPageAndNeverResetsControl() {
+        for major in [14, 26, 27, 28] {
+            let version = OperatingSystemVersion(majorVersion: major, minorVersion: 3, patchVersion: 0)
+            let input = MacPermission.input(on: version)
+            #expect(input.pane == "Privacy_ListenEvent" && input.path.hasSuffix("→ Input Monitoring"))
+            #expect(input.steps.isEmpty == (major < 27))
+            #expect(!input.clearsFirst && input.resets.isEmpty && MacPermission.screen(on: version).resets.isEmpty)
+            if major >= 27 {
+                #expect(input.steps.first?.button == "Glide" && input.note?.contains(MacPermission.alreadyOn) == true)
+                #expect(MacPermission.screen(on: version, installer: true).steps.last?.button == "Later")
+                #expect(MacPermission.screen(on: version).steps.last?.button == "Quit & Reopen")
+            }
         }
     }
 

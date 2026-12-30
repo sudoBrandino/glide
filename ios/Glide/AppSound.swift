@@ -1,6 +1,5 @@
 import AVFoundation
 import GlideKit
-import UIKit
 
 /// The sound of all sessions, with what iOS says about it (`SharedAudio`).
 @MainActor
@@ -8,22 +7,77 @@ final class AppSound {
     static let shared = AppSound()
     private var links: [UUID: SessionLink] = [:]
     private var later: DispatchWorkItem?
-    private lazy var audio = SharedAudio(activate: { Self.activate($0) }, restart: { [weak self] in self?.links.values.forEach { $0.restartSound() } }, retry: { [weak self] in self?.retry() })
+    private var route: DispatchWorkItem?
+    private lazy var audio = SharedAudio(activate: { Self.activate($0) }, output: { [weak self] id, action in
+        self?.links[id]?.setSoundOutput(action)
+    }, retry: { [weak self] in self?.retry() })
 
     private init() {
         let n = NotificationCenter.default
-        n.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
-            let kind = (n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap { AVAudioSession.InterruptionType(rawValue: $0) }
-            MainActor.assumeIsolated { if kind == .began { self?.audio.taken() } else { self?.audio.over() } }
+        _ = n.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
+            MainActor.assumeIsolated { self?.interruption(n) }
         }
-        n.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.audio.reset() } }
-        n.addObserver(forName: UIScene.didActivateNotification, object: nil, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.audio.over() } }
+        _ = n.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] n in
+            MainActor.assumeIsolated { self?.routeChanged(n) }
+        }
+        _ = n.addObserver(forName: AVAudioSession.mediaServicesWereLostNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.route?.cancel(); self?.audio.lost() }
+        }
+        _ = n.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.route?.cancel(); self?.audio.reset() }
+        }
     }
 
-    /// nil = this session is silent now.
+    /// A temporary loss of sound must not discard an outstanding interruption.
+    func suspend(_ id: UUID) { audio.suspend(id) }
+
+    /// nil = this session ended or was muted.
     func plays(_ id: UUID, _ link: SessionLink?) {
-        links[id] = link
+        if let link { links[id] = link }
         audio.use(id, link != nil)
+        if link == nil { links[id] = nil }
+        if links.isEmpty { later?.cancel(); route?.cancel() }
+    }
+
+    private func interruption(_ n: Notification) {
+        guard let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let kind = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        switch kind {
+        case .began:
+            route?.cancel()
+            audio.taken()
+        case .ended:
+            let options = n.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            audio.over(resume: AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume))
+        @unknown default: break
+        }
+    }
+
+    private func routeChanged(_ n: Notification) {
+        guard !links.isEmpty, let raw = n.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
+        switch reason {
+        case .oldDeviceUnavailable:
+            let previous = n.userInfo?[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription
+            let privatePorts: Set<AVAudioSession.Port> = [.headphones, .bluetoothA2DP, .bluetoothHFP, .bluetoothLE, .usbAudio]
+            if previous?.outputs.contains(where: { privatePorts.contains($0.portType) }) == true,
+               !AVAudioSession.sharedInstance().currentRoute.outputs.contains(where: { privatePorts.contains($0.portType) }) {
+                route?.cancel()
+                return audio.mute()
+            }
+        case .noSuitableRouteForCategory:
+            route?.cancel()
+            return audio.routeUnavailable()
+        case .newDeviceAvailable, .override, .wakeFromSleep, .routeConfigurationChange:
+            break
+        default: return // Includes the category change we make when activating.
+        }
+
+        // One Bluetooth switch can report several changes before the hardware settles.
+        route?.cancel()
+        let w = DispatchWorkItem { [weak self] in self?.audio.routeChanged() }
+        route = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: w)
     }
 
     private func retry() {

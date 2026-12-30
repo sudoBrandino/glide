@@ -69,8 +69,8 @@
                       Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion" Name="CurrentBuildNumber" Type="raw" />
     </Property>
 
-    <Icon Id="GlideIcon" SourceFile="$(var.ExeDir)\Glide.exe" />
-    <Property Id="ARPPRODUCTICON" Value="GlideIcon" />
+    <Icon Id="GlideIcon.exe" SourceFile="$(var.ExeDir)\Glide.exe" />
+    <Property Id="ARPPRODUCTICON" Value="GlideIcon.exe" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/sudoBrandino/glide" />
     <Property Id="ARPHELPLINK" Value="https://github.com/sudoBrandino/glide/blob/main/docs/DEPLOYMENT.md" />
     <Property Id="ARPNOMODIFY" Value="1" />
@@ -89,6 +89,20 @@
     <Property Id="AUTOSTART" Secure="yes" />
     <Property Id="HOSTAUTOSTART" Secure="yes" />
     <Property Id="REVERSECONNECT" Secure="yes" />
+
+    <!-- A nonempty typo suppresses the saved value below, then fails the component or
+         feature condition. Catch it before replacing the old product. Leave maintenance
+         (especially uninstall) available even with a bad deployment command line. -->
+    <Launch Condition="Installed OR NOT DISABLELANMODE OR DISABLELANMODE = &quot;0&quot; OR DISABLELANMODE = &quot;1&quot;"
+            Message="DISABLELANMODE must be 0 or 1. Omit it to keep the current setting." />
+    <Launch Condition="Installed OR NOT ALLOWCONTROL OR ALLOWCONTROL = &quot;0&quot; OR ALLOWCONTROL = &quot;1&quot;"
+            Message="ALLOWCONTROL must be 0 or 1. Omit it to keep the current setting." />
+    <Launch Condition="Installed OR NOT AUTOSTART OR AUTOSTART = &quot;0&quot; OR AUTOSTART = &quot;1&quot;"
+            Message="AUTOSTART must be 0 or 1. Omit it to keep the current setting." />
+    <Launch Condition="Installed OR NOT HOSTAUTOSTART OR HOSTAUTOSTART = &quot;0&quot; OR HOSTAUTOSTART = &quot;1&quot;"
+            Message="HOSTAUTOSTART must be 0 or 1. Omit it to keep the current setting." />
+    <Launch Condition="Installed OR NOT REVERSECONNECT OR REVERSECONNECT = &quot;0&quot; OR REVERSECONNECT = &quot;1&quot;"
+            Message="REVERSECONNECT must be 0 or 1. Omit it to keep the current setting." />
 
     <Property Id="SAVED_CLOUDURL" Secure="yes">
       <RegistrySearch Id="FindCloudURL" Root="HKLM" Bitness="always64" Key="SOFTWARE\Policies\Glide" Name="CloudURL" Type="raw" />
@@ -203,7 +217,9 @@
     <DirectoryRef Id="INSTALLFOLDER">
       <Component Id="App" Bitness="always64">
         <File Id="GlideExe" Source="$(var.ExeDir)\Glide.exe" KeyPath="yes">
-          <Shortcut Id="AppShortcut" Directory="ProgramMenuFolder" Name="Glide"
+          <!-- Advertise the required Core feature so the shortcut can use the machine-wide
+               file key path without adding a per-user registry marker (ICE43, ICE57). -->
+          <Shortcut Id="AppShortcut" Directory="ProgramMenuFolder" Name="Glide" Advertise="yes" Icon="GlideIcon.exe"
                     Description="Connect to your computers, and let a Mac control this PC" WorkingDirectory="INSTALLFOLDER" />
         </File>
       </Component>
@@ -250,10 +266,11 @@
 
       <!-- The one sign-in entry, for every user: Glide opens in the notification area, runs the
            host agent while that user's "Allow this computer to be controlled" is on, and exits
-           otherwise. Shared by both features; each records its own marker. -->
+           otherwise. Shared by both features; each records its own marker. Use the installation
+           directory here because the file belongs to a different feature (Core, ICE69). -->
       <Component Id="SignIn" Bitness="always64">
         <RegistryValue Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Run" Name="Glide"
-                       Type="string" Value="&quot;[#GlideExe]&quot; --background" KeyPath="yes" />
+                       Type="string" Value="&quot;[INSTALLFOLDER]Glide.exe&quot; --background" KeyPath="yes" />
       </Component>
       <Component Id="AutostartMarker" Bitness="always64">
         <RegistryValue Root="HKLM" Key="SOFTWARE\Glide\Installer" Name="Autostart" Type="integer" Value="1" KeyPath="yes" />

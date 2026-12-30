@@ -17,8 +17,8 @@ struct HostLaunchOptions {
 
 /// "Allow this computer to be controlled" (docs/design/ONE_APP.md): the host runs inside Glide.app
 /// only while the switch is on. Turning it on starts listening (and dialing, for reverse connect),
-/// shows the menu-bar icon, keeps the Mac awake, registers the login item and asks for Screen
-/// Recording and Accessibility if they are missing. Turning it off stops all of that, ends any
+/// shows the menu-bar icon, keeps the Mac awake, registers the login item and shows any
+/// missing permissions in Settings. Turning it off stops all of that, ends any
 /// session on this Mac and removes the login item. Paired viewers and settings stay.
 /// Main thread.
 final class Hosting {
@@ -110,7 +110,11 @@ final class Hosting {
         if on {
             start(reason: source)
             problem = ensureLoginItem()
-            requestPermissionsIfMissing()
+            // Show the reasons and let the user choose each Allow button. Stacking two macOS
+            // prompts can leave the wrong privacy page behind the Quit & Reopen sheet.
+            if !testMode, SettingsWindowController.shared?.window.isKeyWindow != true, Self.permissionsMissing, !Instance.scriptIsAsking() {
+                actions.showSettings(.thisComputer)
+            }
         } else {
             stop(reason: source)
             removeLoginItem()
@@ -296,21 +300,7 @@ final class Hosting {
 
     // MARK: Permissions
 
-    /// Screen Recording and Accessibility are asked for only when the switch turns on (never for
-    /// someone who only controls other computers). Settings → This Computer shows them afterwards.
-    func requestPermissionsIfMissing() {
-        guard !testMode else { return }
-        if !CGPreflightScreenCaptureAccess() {
-            log("Screen Recording permission missing — requesting (grant it in System Settings, then restart Glide)")
-            CGRequestScreenCaptureAccess()
-        }
-        _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
-        if !ControlAccess.all {
-            log("\(MacPermission.control.name) permission missing — remote input will not work until granted")
-        }
-    }
-
-    static var permissionsMissing: Bool { !CGPreflightScreenCaptureAccess() || !ControlAccess.all }
+    static var permissionsMissing: Bool { PermissionProbe.screen.grant != .allowed || !ControlAccess.all }
 
     // MARK: Start / stop
 
@@ -450,21 +440,24 @@ final class Hosting {
         let managed = ManagedHost.shared
         let pairing = PairingController.shared
         let menu = StatusMenu(actions: .init(
-            disconnect: { [weak self] in
-                guard let server = self?.server else { return }
-                if let s = server.current, s.relaySessionId != nil { managed.endByHostUser(s) } else { server.disconnect() }
+            disconnect: { [weak self] id in
+                guard let s = self?.server?.current, s.id == id else { return }
+                if s.relaySessionId != nil { managed.endByHostUser(s) } else { s.end() }
             },
             setPaused: { [weak self] in self?.server?.setPaused($0) },
             openPairing: { pairing.openWindow(source: "menu") },
             cancelPairing: { pairing.cancelWindow(source: "menu") },
             removeViewer: { [weak self] v in self?.removeViewer(v, via: "menu") },
-            sendFiles: { [weak self] in self?.server?.current?.sendFiles($0) ?? false },
+            sendFiles: { [weak self] id, urls in
+                guard let s = self?.server?.current, s.id == id else { return false }
+                return s.sendFiles(urls)
+            },
             cancelFiles: { [weak self] in self?.server?.cancelFiles() },
             endFiles: { [weak self] in self?.server?.endFiles(id: $0) },
             selectDisplay: { [weak self] in self?.server?.current?.selectDisplay($0, by: .host) },
             showSetup: { [weak self] in self?.actions.showSetup() },
             showSettings: { [weak self] in self?.actions.showSettings(nil) },
-            connectNow: { [weak self] in if let pc = HostConfig.load().connect { self?.server?.setDialTarget(pc) } },
+            connectNow: { [weak self] in self?.server?.setDialTarget($0) },
             stopDialing: { [weak self] in self?.server?.setDialTarget(nil) },
             openApp: { [weak self] in self?.actions.openApp() },
             turnOff: { [weak self] in self?.confirmTurnOff() },

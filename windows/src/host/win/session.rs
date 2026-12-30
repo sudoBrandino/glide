@@ -40,7 +40,9 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED};
 
 /// How long to wait for the encoder to give back an NV12 texture before trying later.
-const RESERVE_WAIT: Duration = Duration::from_millis(50);
+const RESERVE_WAIT: Duration = Duration::from_millis(2);
+/// Also check on a still desktop, without asking DXGI and Windows on every frame.
+const GEOMETRY_RECHECK: Duration = Duration::from_millis(500);
 /// NVENC's preset for sharp pictures, 1 (fastest) to 7.
 const SHARP_PRESET: usize = 4;
 /// The same for the stream of sharp mode, where every frame has to be ready in time.
@@ -68,6 +70,7 @@ impl Drop for TimerResolution {
 
 /// Runs the session until the viewer leaves or `stop` is set.
 pub fn run(a: Authed, opts: &SessionOpts, stop: Arc<AtomicBool>) {
+    crate::win::use_physical_pixels();
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
     }
@@ -118,6 +121,10 @@ impl Platform for Windows {
         Some(self.displays.borrow_mut().list())
     }
 
+    fn capture_current(&self, p: &Pipe) -> bool {
+        p.out.matches_display(&self.displays.borrow(), p.display)
+    }
+
     fn device(&self, display: Option<u32>) -> Option<String> {
         self.displays.borrow().device(display?)
     }
@@ -136,8 +143,7 @@ impl Platform for Windows {
 
     fn pipeline(&self, display: Option<u32>) -> Result<Pipe, String> {
         let mut d = self.displays.borrow_mut();
-        let device = display.and_then(|id| d.device(id));
-        let r = Pipe::new(self.pointer.clone(), device.as_deref(), &d);
+        let r = Pipe::new(self.pointer.clone(), display, &d);
         // Capture often starts again because a display's mode changed: look closely next time.
         d.forget();
         r
@@ -151,18 +157,14 @@ impl Platform for Windows {
         // The pointer thread asks Windows itself while there are several displays.
         let pointer = Arc::new(CursorShared::new(PxRect { left: 0, top: 0, right: 1, bottom: 1 }));
         Some(Box::new(move || {
+            crate::win::use_physical_pixels();
             unsafe {
                 let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
             }
             // Windows gives its displays new names when one comes or goes; the id stays.
             let mut d = Displays::default();
             d.list();
-            let device = d.device(display).ok_or("the display is gone")?;
-            let p = Pipe::new(pointer.clone(), Some(&device), &d)?;
-            if p.display != Some(display) {
-                return Err("the display is gone".into());
-            }
-            Ok(p)
+            Pipe::new(pointer.clone(), Some(display), &d)
         }))
     }
 
@@ -206,7 +208,7 @@ impl Platform for Windows {
 }
 
 fn info(o: &Output) -> OutputInfo {
-    OutputInfo { name: format!("{} on {}", o.device_name, o.adapter_name), rect: o.rect, scale: o.dpi_scale() }
+    OutputInfo { name: format!("{} on {}", o.device_name, o.adapter_name), rect: o.geometry.rect, scale: o.geometry.scale() }
 }
 
 /// Whether the card that drives `o` encodes HEVC 4:4:4. Asked of the card once per process.
@@ -268,6 +270,7 @@ pub(super) fn sharp_picture(dev: &Device, ayuv: &ID3D11Texture2D, (width, height
 /// Capture → convert → encode objects for the current output.
 struct Pipe {
     out: Output,
+    geometry_checked: Instant,
     dev: Device,
     dup: Duplicator,
     conv: Option<Input>,
@@ -296,8 +299,13 @@ impl Drop for Pipe {
 }
 
 impl Pipe {
-    fn new(pointer: Arc<CursorShared>, device: Option<&str>, displays: &Displays) -> Result<Pipe, String> {
-        let out = find_output(device).map_err(|e| format!("no output: {}", hr(&e)))?;
+    fn new(pointer: Arc<CursorShared>, display: Option<u32>, displays: &Displays) -> Result<Pipe, String> {
+        let device = display.map(|id| displays.device(id).ok_or("the display is gone")).transpose()?;
+        let out = find_output(device.as_deref()).map_err(|e| format!("no output: {}", hr(&e)))?;
+        let display = display.or_else(|| displays.id(&out.device_name));
+        if !out.matches_display(displays, display) {
+            return Err("the display changed during capture setup".into());
+        }
         let dev = Device::new(&out.adapter).map_err(|e| format!("D3D11 device: {}", hr(&e)))?;
         let dup = Duplicator::new(&dev, &out).map_err(|e| {
             // What Windows says there (see `capture`).
@@ -305,11 +313,11 @@ impl Pipe {
             format!("Desktop Duplication: {}{why}", hr(&e))
         })?;
         // Rotated outputs: the cursor thread polls GetCursorInfo instead.
-        pointer.set_dxgi(matches!(out.rotation, DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED));
-        let display = displays.id(&out.device_name);
+        pointer.set_dxgi(matches!(out.geometry.rotation, DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED));
         Ok(Pipe {
             display,
             out,
+            geometry_checked: Instant::now(),
             dev,
             dup,
             conv: None,
@@ -343,7 +351,7 @@ impl Pipe {
         Fault::Encoder(format!("video processor failed ({}); re-creating it", hr(e)))
     }
 
-    /// Idle: if the encoder still holds an input after `encoder::FLUSH_AFTER`, submits the last
+    /// Idle: if the encoder still holds an input, submits the last
     /// picture again so it comes out (some encoders keep one input until the next arrives).
     fn flush_encoder(&mut self, out: &mut Vec<EncodedFrame>) -> Result<(), Fault> {
         let (Some(conv), Some(enc), Some(src)) = (self.conv.as_mut(), self.enc.as_mut(), self.dup.frame.clone()) else { return Ok(()) };
@@ -387,7 +395,7 @@ impl Pipe {
         match enc.encode(&ayuv, keyframe) {
             Ok(data) => {
                 *started = true;
-                Ok(Some(EncodedFrame { data, keyframe, capture_us, request_gen }))
+                Ok(Some(EncodedFrame { data, keyframe, refresh: false, capture_us, request_gen }))
             }
             Err(NoSharp::Busy(e) | NoSharp::Failed(e)) => {
                 self.stream = None;
@@ -437,10 +445,25 @@ impl Pipeline for Pipe {
     }
 
     fn acquire(&mut self, timeout: Duration) -> Result<Option<u64>, Fault> {
+        let timeout = self.enc.as_ref().map_or(timeout, |e| e.capture_wait(timeout));
         // Whole milliseconds, rounded up; 0 only collects an update that is already there.
         let r = self.dup.acquire(timeout.as_micros().div_ceil(1000) as u32).map_err(|e| Fault::Lost(hr(&e)))?;
+        // Invalidate the old surface even when geometry makes us return early.
+        if r.updated {
+            if let Some(enc) = &mut self.enc {
+                enc.captured();
+            }
+        }
+        let resized = r.updated && self.conv.is_some() && self.from != (self.dup.tex_w, self.dup.tex_h);
+        if resized || self.geometry_checked.elapsed() >= GEOMETRY_RECHECK {
+            self.geometry_checked = Instant::now();
+            if self.out.geometry_changed() {
+                return Err(Fault::Moved); // refresh input, cursor and video together, before using this pointer update
+            }
+        }
         if r.pointer_pos.is_some() || r.pointer_shape.is_some() {
-            let pos = r.pointer_pos.map(|q| (q.x.saturating_add(self.out.rect.left), q.y.saturating_add(self.out.rect.top), q.visible));
+            let rect = self.out.geometry.rect;
+            let pos = r.pointer_pos.map(|q| (q.x.saturating_add(rect.left), q.y.saturating_add(rect.top), q.visible));
             self.pointer.dxgi_update(pos, r.pointer_shape);
         }
         if !r.updated {
@@ -448,10 +471,7 @@ impl Pipeline for Pipe {
         }
         self.merged = r.merged;
         let us = now_us();
-        if self.conv.is_some() && self.from != (self.dup.tex_w, self.dup.tex_h) {
-            if self.out.geometry_changed() {
-                return Err(Fault::Moved); // refresh desktop coordinates for input, cursor and video size
-            }
+        if resized {
             self.conv = None;
             return Err(Fault::Resized(us));
         }
@@ -463,7 +483,7 @@ impl Pipeline for Pipe {
     }
 
     fn changed(&self) -> Option<Vec<Rect>> {
-        self.dup.changed.as_ref().map(|c| scaled(c, self.from, self.to))
+        self.dup.changed().map(|c| scaled(c, self.from, self.to))
     }
 
     fn encode(&mut self, keyframe: bool, capture_us: u64, request_gen: u64, out: &mut Vec<EncodedFrame>) -> Result<Option<Instant>, Fault> {
@@ -501,8 +521,21 @@ impl Pipeline for Pipe {
     fn idle(&mut self, out: &mut Vec<EncodedFrame>) -> Result<(), Fault> {
         // An encoder that keeps its last input until the next one gets the same picture again, or
         // the viewer would keep the previous picture until the screen changes.
-        self.flush_encoder(out)?;
-        self.poll_encoder(out)
+        self.poll_encoder(out)?;
+        self.flush_encoder(out)
+    }
+
+    fn refresh(&mut self, out: &mut Vec<EncodedFrame>) -> Result<Option<Instant>, Fault> {
+        let Some(enc) = &mut self.enc else { return Ok(None) };
+        let start = Instant::now();
+        match enc.refresh() {
+            Ok(Some(frames)) => {
+                out.extend(frames);
+                Ok(Some(start))
+            }
+            Ok(None) => Ok(None),
+            Err(e) => Err(self.encoder_failed("refresh", &e)),
+        }
     }
 
     /// Here it is made at once: a few milliseconds, in which the screen is still.

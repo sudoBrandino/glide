@@ -237,6 +237,11 @@ private func memoryTests() {
     f.list = f.make("1.1.9", number: f.now + 5)
     f.updater.look(f, quiet: false)
     check(f.last == .unchecked && f.updater.newer(offer: true)?.version == "1.2.0", "an older list doesn’t count as up to date")
+    var failedCheck = UpdateKnown(by: .itself, running: "1.1.0") { _ in "" }
+    failedCheck.doing = f.updater.doing
+    failedCheck.newer = f.updater.newer(offer: true)
+    check(failedCheck.banner?.buttons.first?.choice == .look && failedCheck.card.state.buttons.first?.choice == .look,
+          "retrying a check never installs a cached release")
     // One that failed isn't offered again by itself.
     try? f.updater.ended(.init(version: "1.2.0", by: nil, at: f.now, why: "it didn’t start"))
     check(f.updater.newer(offer: true) == nil && f.updater.newer(offer: false) != nil, "a version that failed here")
@@ -820,27 +825,42 @@ private func textTests() {
     let ask = known().banner
     check(ask?.buttons.first?.choice == .daily(true) && ask?.text.contains("IP address") == true && known().card.daily == false, "asks before the first look, and says what GitHub sees")
     check([true, false].allSatisfy { l in known(.itself) { $0.memory.look = l }.banner == nil }, "asks once")
+    for by in [UpdatedBy.itself, .notFromViewers] {
+        let k = known(by) { $0.memory.look = false }
+        check(k.menu == .init(.look, "Check for Updates…") && k.card.daily == false, "check once without opting in")
+    }
     for by in [UpdatedBy.store, .organization, .homebrew, .packages, .byHand] {
         let k = known(by) { $0.newer = list }
         check(k.banner == nil && k.card.state.buttons.map(\.choice) == (by == .byHand ? [.site] : []) && k.card.daily == nil && !k.card.state.text.isEmpty, "stays out of it: \(by)")
+        check(k.menu.choice == .showUpdates && !k.menu.label.contains(list.version), "only opens instructions: \(by)")
+        if by == .homebrew {
+            check(k.menu.label.contains("Homebrew") && k.card.brewCommand(hosting: false) == "brew upgrade --cask glide-host", "upgrading a viewer never enables hosting")
+            check(k.card.brewCommand(hosting: true) == "brew upgrade --cask glide-host && glide-setup", "restart hosting after a successful upgrade")
+        } else {
+            check(k.card.brewCommand(hosting: true) == nil, "no Homebrew command: \(by)")
+        }
     }
     let new = known(.notFromViewers) { $0.memory.look = true; $0.newer = list }
     check(new.banner?.title == "Glide 1.0.1 is here" && new.banner?.buttons.first?.choice == .install && new.card.notes == ["Several screens."], "a new version")
+    check(new.menu == .init(.showUpdates, "Update to Glide 1.0.1…") && new.card.state.buttons.map(\.choice) == [.install, .look], "review or check again before installing")
     var k = new
     k.later = true
     check(k.banner == nil, "not now")
     k = new
     k.doing = UpdateDoing(.downloading, percent: 40, version: "1.0.1")
     check(k.banner?.busy == .share(0.4), "how far it is")
+    check(k.menu == .init(.showUpdates, "Show Update Progress…"), "the menu opens progress without starting another check")
     k.doing.waiting = true
     check(k.banner?.buttons.map(\.choice) == [.cancel], "waits for a session here")
     k.windows = true
     check(k.banner?.buttons.first?.choice == .now, "waits for windows")
     k.doing = UpdateDoing(.noRoom, why: "disk")
-    check(k.banner?.problem == true && k.card.state.problem, "a failure")
+    check(k.banner?.problem == true && k.card.state.problem && k.banner?.buttons.first?.choice == .install, "retry an installation")
+    k.newer = nil
+    check(k.banner?.buttons.first?.choice == .look && k.card.state.buttons.first?.choice == .look, "no version to install: retry the check")
     k = new
     (k.failed, k.memory.failed) = (true, .init(version: "1.0.1", at: 5))
-    check(k.banner == nil && k.card.state.text == UpdateWords.failedBefore && k.card.state.buttons == [.init(.install, "Try again")], "a version that failed: only Settings has it")
+    check(k.banner == nil && k.menu.choice == .look && k.card.state.text == UpdateWords.failedBefore && k.card.state.buttons.first == .init(.install, "Try again"), "a version that failed: only Settings has it")
     for (old, says) in [(nil, "is back"), (.later, "isn’t back yet"), (.gone, "can’t be put back")] as [(OldGlide?, String)] {
         let (title, text) = UpdateWords.news(.init(version: "1.0.1", by: nil, at: 5, why: "it doesn’t listen", old: old), clock: "14:05")
         check(title.contains("didn’t run") && text.contains(says) && text.contains("it doesn’t listen"), "where the old one is: \(says)")

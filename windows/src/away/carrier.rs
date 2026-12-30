@@ -48,8 +48,22 @@ impl Udp {
     }
 }
 
-/// Whoever asked STUN servers waits for the addresses here.
-type Asked = (Vec<stun::Id>, mpsc::Sender<SocketAddr>);
+/// One usable mapping per socket. A reply only completes the family it was sent from.
+struct Asked {
+    pending: Vec<(SocketAddr, stun::Id)>,
+    to: mpsc::Sender<SocketAddr>,
+}
+
+impl Asked {
+    fn answered(&mut self, from: SocketAddr, packet: &[u8]) {
+        let Some((_, id)) = self.pending.iter().find(|(server, _)| *server == from) else { return };
+        let Some(a) = stun::address(packet, id).filter(may_send) else { return };
+        if a.is_ipv6() == from.is_ipv6() {
+            self.pending.retain(|(server, _)| server.is_ipv6() != from.is_ipv6());
+            let _ = self.to.send(a);
+        }
+    }
+}
 
 pub struct Carrier {
     state: Mutex<State>,
@@ -407,11 +421,8 @@ impl Carrier {
                     }
                 }
                 _ if stun::is_message(packet) => {
-                    let asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some((ids, to)) = &*asked {
-                        if let Some(a) = ids.iter().find_map(|id| stun::address(packet, id)) {
-                            let _ = to.send(a);
-                        }
+                    if let Some(asked) = self.asked.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                        asked.answered(from, packet);
                     }
                 }
                 _ => {}
@@ -488,36 +499,29 @@ impl Carrier {
         for name in &self.line.welcome.stun {
             let all = resolve(name);
             for v6 in [false, true] {
-                let fits = |a: &&SocketAddr| a.is_ipv6() == v6 && may_ask(a, self.line.server);
-                if let Some(a) = all.iter().find(fits) {
+                let fits = |a: &&SocketAddr| a.is_ipv6() == v6 && udp.for_address(a).is_some() && may_ask(a, self.line.server);
+                if let Some(a) = all.iter().find(fits).filter(|a| !servers.iter().any(|(server, _)| server == *a)) {
                     let id = super::keys::random16();
                     servers.push((*a, id[..12].try_into().expect("12 of 16")));
                 }
             }
         }
         let (to, answers) = mpsc::channel();
-        *self.asked.lock().unwrap_or_else(|e| e.into_inner()) = Some((servers.iter().map(|s| s.1).collect(), to));
-        let families = |list: &[SocketAddr]| [false, true].map(|v6| list.iter().any(|a| a.is_ipv6() == v6));
-        let wanted = families(&servers.iter().map(|s| s.0).collect::<Vec<_>>());
-        let mut seen: Vec<SocketAddr> = Vec::new();
+        *self.asked.lock().unwrap_or_else(|e| e.into_inner()) = Some(Asked { pending: servers.clone(), to });
         'tries: for wait in [500, 1000, 1500] {
             for (a, id) in &servers {
-                if !families(&seen)[usize::from(a.is_ipv6())] {
-                    self.send(a, &stun::question(id));
-                }
+                self.send(a, &stun::question(id));
             }
             let until = Instant::now() + Duration::from_millis(wait);
-            while families(&seen) != wanted {
+            while !servers.is_empty() {
                 if self.done.is_stopped() {
                     break 'tries;
                 }
                 let Ok(a) = answers.recv_timeout(until.saturating_duration_since(Instant::now())) else { continue 'tries };
-                if !seen.contains(&a) {
-                    seen.push(a);
-                    if may_send(&a) && !mine.contains(&a) {
-                        mine.push(a);
-                        self.tell(&mine);
-                    }
+                servers.retain(|(server, _)| server.is_ipv6() != a.is_ipv6());
+                if !mine.contains(&a) {
+                    mine.push(a);
+                    self.tell(&mine);
                 }
             }
             break;
@@ -558,6 +562,33 @@ mod tests {
         let p = |s: &str| is_private(s.parse().unwrap());
         assert!(["10.1.2.3", "192.168.0.1", "172.31.0.1", "100.64.0.1", "127.0.0.1", "::1", "fd00::1", "fe80::1", "::ffff:10.0.0.1"].iter().all(|a| p(a)));
         assert!(!["9.9.9.9", "172.32.0.1", "100.128.0.1", "2606:4700::1"].iter().any(|a| p(a)));
+    }
+
+    #[test]
+    fn only_a_usable_reply_from_the_asked_server_finishes_a_socket() {
+        let server = "9.9.9.9:3478".parse().unwrap();
+        let other = "9.9.9.9:3479".parse().unwrap();
+        let v6 = "[2606:4700::1]:3478".parse().unwrap();
+        let (to, answers) = mpsc::channel();
+        let mut asked = Asked { pending: vec![(server, [1; 12]), (other, [2; 12]), (v6, [3; 12])], to };
+        let reply = |id, first| {
+            let mut b = stun::question(&[id; 12]);
+            b.truncate(20);
+            b[0] = 1;
+            b[3] = 12;
+            b.extend([0, 1, 0, 8, 0, 1, 0xc3, 0x50, first, 0, 0, 8]);
+            b
+        };
+        asked.answered(other, &reply(1, 10)); // right ID, wrong source port
+        asked.answered(server, &reply(2, 10));
+        asked.answered(server, &reply(1, 127)); // unusable mapping
+        asked.answered(v6, &reply(3, 10)); // wrong family
+        assert!(answers.try_recv().is_err() && asked.pending.len() == 3);
+        asked.answered(other, &reply(2, 10));
+        asked.answered(server, &reply(1, 11)); // late
+        assert_eq!(answers.try_recv().unwrap(), "10.0.0.8:50000".parse().unwrap());
+        assert!(answers.try_recv().is_err());
+        assert_eq!(asked.pending, [(v6, [3; 12])]);
     }
 
     #[test]

@@ -27,8 +27,8 @@ Signatures) shows whether a file is signed and by whom.
 Only from this repository's source, by its GitHub Actions
 [release workflow](../.github/workflows/release.yml), from a `vX.Y.Z` tag on a commit in `main`:
 
-1. The `windows-build` job runs the Rust tests and cross-builds the exes from source on a
-   GitHub-hosted runner (`tools/release.sh viewer-build`).
+1. On separate GitHub-hosted runners, `rust-test` runs the Rust tests while `windows-build`
+   cross-builds the exes from source (`tools/release.sh viewer-build`). Both must pass before signing.
 2. The `mac` and `windows` jobs run in the protected `release` environment, which waits for the
    maintainer's approval in GitHub. They build and package the apps, and sign them when signing is
    set up. No signing credential is available outside these two jobs.

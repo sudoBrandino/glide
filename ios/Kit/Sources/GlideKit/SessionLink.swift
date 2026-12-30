@@ -28,13 +28,14 @@ public protocol LinkSound: AnyObject {
     func frame(seq: UInt32, captureUs: UInt64, data: Data)
     func setMuted(_ on: Bool)
     func update()
-    /// iOS took the output away, and gives it back.
-    func restart()
+    /// Only play while the app owns the device's audio session.
+    func setOutputEnabled(_ on: Bool)
     func end()
 }
 
 /// A Mac shows the code, too, and the user compares them; a PC and a Linux computer ask for it.
-public struct PairingPrompt: Equatable, Sendable {
+public struct PairingPrompt: Identifiable, Equatable, Sendable {
+    public let id = UUID()
     public var code: String
     public var theirs: String
     public var ours: String
@@ -54,6 +55,7 @@ public struct PowerPrompt: Equatable, Sendable {
 public struct LinkState: Equatable, Sendable {
     public enum Phase: Equatable, Sendable { case idle, connecting, handshaking, pairing, authenticating, streaming, paused, stopped }
     public var phase = Phase.idle
+    public fileprivate(set) var hasVisibleWindow = true
     public var overlay = ViewerSessionOverlay()
     /// The name the user gave it, and what it calls itself.
     public var label = ""
@@ -80,7 +82,7 @@ public struct LinkState: Equatable, Sendable {
     public var localNetworkOff = false
     public var inputReaches = true
     /// The other computer shows its desktop and takes typed text: the clipboard could be typed there.
-    public var typesClipboard: Bool { phase == .streaming && atDesktop && caps.contains(.text) }
+    public var typesClipboard: Bool { phase == .streaming && inputReaches && atDesktop && caps.contains(.text) }
     var atDesktop = true
     /// The other computer is locked and takes the password from here.
     public var unlocksHere = false
@@ -93,6 +95,8 @@ public struct LinkState: Equatable, Sendable {
     public var padsActive = false
     /// Paste and Copy: the host takes the clipboard only when asked (`ClipboardSwitch`).
     public var clipboard = false
+    /// A lock screen may take keys for a password, but it isn't the desktop we meant to copy or paste in.
+    public var canShareClipboard: Bool { phase == .streaming && clipboard && inputReaches && atDesktop }
     /// Pictures, too.
     public var clipboardImages = false
     /// The most that it takes at once.
@@ -141,6 +145,8 @@ public enum Trouble: Equatable, Sendable {
     case keptOut
     /// The key isn't the one it was paired with. The text has both.
     case otherKey(String)
+    /// Glide answered, but someone must start pairing there.
+    case pairingClosed
     /// The user said that the digits differ.
     case otherDigits
     /// Nothing answers at its address, and why the meeting point didn't help either.
@@ -154,6 +160,8 @@ public enum Trouble: Equatable, Sendable {
 public final class SessionLink: @unchecked Sendable {
     public struct Setup {
         public var target: ViewerTarget
+        /// The service tapped in Nearby, when reusing an address saved without a port.
+        public var announcedPort: UInt16?
         public var connectionID: String?
         public var label: String
         public var identity: Curve25519.KeyAgreement.PrivateKey
@@ -162,12 +170,15 @@ public final class SessionLink: @unchecked Sendable {
         public var words: DeviceWords
         /// What is known about the other computer.
         public var host: HostType
+        public var resolution: StreamResolution = .display
         public var maxFps: Int
         public var muted: Bool
         public var isPad = false
         public var udp: Bool
         /// The networks this device is in.
         public var networks: @Sendable () -> [WakeNetwork] = { Wake.networks() }
+        /// Unlike uptime this includes time the device spent asleep.
+        var continuousNow: @Sendable () -> ContinuousClock.Instant = { .now }
         /// How long it waits for a computer that restarts.
         public var restartLimit = Wake.restartLimit
         /// Makes the connection to a meeting point.
@@ -233,6 +244,9 @@ public final class SessionLink: @unchecked Sendable {
     private var udp: UdpViewer?
     private var videoOnUdp = false
     private var pending: SecureChannel.ViewerConnected?
+    /// Another window may change this address while a pairing question is open.
+    private var pinAtHandshake: Data?
+    private enum PairingChange: Error { case pinChanged }
     /// The key that the other side proved in this connection.
     private var hostKey: Data?
     private var pictureRule = PictureRule()
@@ -271,6 +285,7 @@ public final class SessionLink: @unchecked Sendable {
     private var pinger: DispatchSourceTimer?
     private var pingCount = 0
     private var silence = SilenceClock()
+    private var probeAt: TimeInterval?
     private var streamStart = 0.0
     private var gotPicture = false
     private var rttMs: Double?
@@ -280,6 +295,7 @@ public final class SessionLink: @unchecked Sendable {
     private var anyVisible: Bool { visible || streams.areShown }
     private var online = true
     private var leaving: DispatchWorkItem?
+    private var backgroundUntil: ContinuousClock.Instant?
     private var over = false
     private var gate = HostInputGate()
     private var typing = ClipboardTyping()
@@ -300,8 +316,10 @@ public final class SessionLink: @unchecked Sendable {
     private var matchTimeout: DispatchWorkItem?
     private var previousDisplay: UInt32?
     private var sentSize: (w: Int, h: Int)?
-    private var cursors: [UInt32: Cursor] = [:]
-    private var cursorBytes = 0
+    private var savingPower = false
+    private var maxFps: UInt8 { UInt8(clamping: savingPower ? min(setup.maxFps, 30) : setup.maxFps) }
+    private var sentMaxFps: UInt8 = 0
+    private var cursors = ViewerCursorCache()
     private var lastKeyframeRequest = -Double.infinity
     /// The displays beside the main one (§13).
     private let streams: LinkStreams
@@ -313,9 +331,13 @@ public final class SessionLink: @unchecked Sendable {
     private var clipOn = false
     private var clipSeq: UInt32 = 0
     private var clipOff: DispatchWorkItem?
-    private var copying: ((ClipboardData?) -> Void)?
-    /// A picture is on its way to the other computer's clipboard, before the paste keys.
-    private var pasting = false
+    private var pasteKeys: DispatchWorkItem?
+    private enum ClipboardAction {
+        case waitingToCopy(UInt64, @Sendable (ClipboardCopyResult) -> Void)
+        case copy(@Sendable (ClipboardCopyResult) -> Void)
+        case paste(@Sendable (Bool) -> Void)
+    }
+    private var clipboardAction: ClipboardAction?
     /// The transfers of this connection.
     private var files: ViewerFiles?
     /// Those that a lost connection cut short, until it is back (§6.9).
@@ -325,7 +347,7 @@ public final class SessionLink: @unchecked Sendable {
     private var browser: FileBrowser?
     private var power: HostPower
     /// It restarts because the person wanted that: how long to wait for it.
-    private var backBy: TimeInterval?
+    private var backBy: ContinuousClock.Instant?
     private var meter = SessionMeter()
     private var sessionLog = SessionLog()
     private var lastSample = SessionCounters()
@@ -336,8 +358,8 @@ public final class SessionLink: @unchecked Sendable {
     public init(_ setup: Setup, store: ComputerStore, screen: CGSize) {
         self.setup = setup
         self.store = store
-        size = PictureSize(pixels: screen)
-        streams = LinkStreams(queue: queue)
+        size = PictureSize(pixels: screen, resolution: setup.resolution)
+        streams = LinkStreams(queue: queue, resolution: setup.resolution)
         power = HostPower(device: setup.words.device, canWake: false)
         state.label = setup.label
         state.host = setup.host
@@ -348,7 +370,9 @@ public final class SessionLink: @unchecked Sendable {
         streams.onMainDragged = { [weak self] in self?.onDragged($0) }
         streams.onUnplugged = { [weak self] in self?.say("“\($0)” went away.") }
         streams.log = { [weak self] in self?.log($0) }
-        keptFiles.onOver = { [weak self] _ in self?.queue.async { if let self, !self.over { self.say(FileWords.interrupted) } } }
+        keptFiles.onOver = { [weak self] _ in
+            self?.queue.async { [weak self] in if let self, !self.over { self.say(FileWords.interrupted) } }
+        }
     }
 
     deinit {
@@ -358,7 +382,10 @@ public final class SessionLink: @unchecked Sendable {
     }
 
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
-    private func publish() { onState(state) }
+    private func publish() {
+        state.hasVisibleWindow = anyVisible
+        onState(state)
+    }
     private func say(_ text: String, seconds: TimeInterval = 4) { onNotice(text, seconds) }
     private func after(_ s: TimeInterval, _ body: @escaping () -> Void) -> DispatchWorkItem {
         let w = DispatchWorkItem(block: body)
@@ -389,29 +416,56 @@ public final class SessionLink: @unchecked Sendable {
             self.awayRests = AwayRests()
             // It is asked for again: why it was over says nothing about this attempt. One that restarts is still waited for.
             if self.backBy == nil, case .ended = self.state.trouble { self.state.trouble = nil }
-            self.connect()
+            self.connect(manual: true)
         }
     }
 
-    /// This device lost its network, or has one again: then nobody waits for the countdown.
+    /// An existing session may still work, even when the default route went away.
     public func networkChanged(online: Bool) {
         queue.async {
+            guard !self.over else { return }
             self.online = online
-            self.noWay = []
-            self.addressOnly = false
-            self.awayRests = AwayRests()  // why a call failed in the other network says nothing about this one
-            self.lookForDirectWay(after: 1)
-            guard online, !self.over, self.state.phase == .idle, self.retry != nil else { return }
-            self.backoff.reset()
-            self.connect()
+            self.resetRoutes()
+            guard self.anyVisible else { return }
+            guard online else {
+                if self.retry != nil { self.waitForNetwork() }
+                return
+            }
+            switch self.state.phase {
+            case .idle where self.retry != nil || self.state.trouble == .offline:
+                self.connect()
+            case .connecting, .handshaking:
+                // Give an attempt already making progress a chance to finish. Several path
+                // reports in a row can retire the same generation only once.
+                let gen = self.generation
+                _ = self.after(0.25) { [weak self] in
+                    guard let self, gen == self.generation, self.online, self.anyVisible,
+                          self.state.phase == .connecting || self.state.phase == .handshaking else { return }
+                    self.drop("network changed")
+                    self.connect()
+                }
+            case .streaming: self.checkStream()
+            default: break  // in particular, keep the pairing prompt and respect a final stop
+            }
         }
     }
 
-    /// The answer to the pairing prompt.
-    public func confirmPairing(_ ok: Bool) {
+    private func resetRoutes() {
+        cancelStreamCheck()
+        noWay = []
+        addressOnly = false
+        awayRests = AwayRests()
+        backoff.reset()
+    }
+
+    /// An answer to an old prompt must never confirm a new attempt.
+    public func confirmPairing(_ ok: Bool, for prompt: PairingPrompt) {
         queue.async {
-            guard self.state.phase == .pairing, let p = self.state.pairing, !p.waiting else { return }
+            guard self.visible, self.state.phase == .pairing, let p = self.state.pairing, p.id == prompt.id, !p.waiting else { return }
             guard ok else { self.stop("Pairing cancelled on this \(self.setup.words.device).", .otherDigits, last: .pairConfirm(false)); return }
+            guard let saved = try? self.store.load(), saved.pinnedKey(for: self.setup.target) == self.pinAtHandshake else {
+                return self.stop("The pairing couldn't be saved. Check the saved computer and try again.", last: .pairConfirm(false))
+            }
             self.channel?.send(ClientMessage.pairConfirm(true).encoded)
             self.state.pairing?.waiting = true
             self.publish()
@@ -421,8 +475,14 @@ public final class SessionLink: @unchecked Sendable {
     /// Forgets the pinned key and pairs again. Only the user may ask for that.
     public func pairAnew() {
         queue.async {
-            guard !self.over else { return }
-            self.store.update { _ = $0.forget(self.setup.target) }
+            guard !self.over, self.visible, self.state.phase == .stopped, case .otherKey = self.state.trouble,
+                  let pin = self.pinAtHandshake else { return }
+            if self.store.update({ saved in
+                guard saved.pinnedKey(for: self.setup.target) == pin else { throw PairingChange.pinChanged }
+                saved.forget(self.setup.target)
+            }) != nil {
+                return self.stop("The saved key couldn't be removed. Check the saved computer and try again.")
+            }
             self.drop("pairing again", left: true)
             self.endExtras()
             self.state.keyChanged = false
@@ -436,17 +496,32 @@ public final class SessionLink: @unchecked Sendable {
         queue.async { if !self.stopsTyping(i) { self.apply(i, in: extra.map { .side($0) } ?? .main) } }
     }
 
-    public func setMuted(_ on: Bool) {
-        queue.async {
-            guard self.state.muted != on else { return }
-            self.state.muted = on
-            self.sound?.setMuted(on)
-            self.write(.audioEnable(!on))
-            self.publish()
-        }
+    public func setMuted(_ on: Bool) { queue.async { self.mute(on) } }
+
+    private func mute(_ on: Bool) {
+        guard state.muted != on else { return }
+        state.muted = on
+        sound?.setMuted(on)
+        write(.audioEnable(!on))
+        publish()
     }
 
-    public func restartSound() { queue.async { self.sound?.restart() } }
+    public func setSoundOutput(_ action: SharedAudio.Output) {
+        queue.async {
+            switch action {
+            case .play:
+                guard self.anyVisible, self.state.phase == .streaming, self.state.soundOffered, !self.state.muted else { return }
+                self.sound?.setOutputEnabled(true)
+            case .pause:
+                self.sound?.setOutputEnabled(false)
+            case .mute:
+                self.sound?.setOutputEnabled(false)
+                guard !self.over, !self.state.muted else { return }
+                self.mute(true)
+                self.say("Sound muted. Choose More → Sound on to listen again.")
+            }
+        }
+    }
 
     public func selectDisplay(_ id: UInt32) {
         queue.async { [self] in
@@ -512,11 +587,21 @@ public final class SessionLink: @unchecked Sendable {
     public func setZoom(_ z: CGFloat) { queue.async { self.size.setZoom(z, now: self.now); self.tellSize() } }
     public func setScreen(_ pixels: CGSize) { queue.async { self.size.setScreen(pixels); self.tellSize() } }
 
+    /// Slow the stream at the source, before it costs bandwidth, decoding and display work on this device.
+    public func setSavingPower(_ on: Bool) {
+        queue.async {
+            self.savingPower = on
+            self.tellFrameRate()
+        }
+    }
+
     /// The app left the screen: the connection stays for a while, without a picture.
     public func enterBackground() {
         queue.async { [self] in
             guard !self.over, self.visible else { return }
             self.visible = false
+            self.stopClipboard()
+            if self.typing.stop() { self.typingStopped() }
             self.windowLeft()
             if self.state.phase == .streaming, let v = self.state.video { self.video?.reset(codec: v.codec) }
             // Others are still looked at: only this picture stops.
@@ -531,10 +616,16 @@ public final class SessionLink: @unchecked Sendable {
 
     /// One of the session's windows left the screen.
     private func windowLeft() {
+        guard backgroundUntil == nil else { return }
         apply(.releaseAll)
         guard !anyVisible else { return }
         padsWanted = false
         lookAtPads()
+        backgroundUntil = setup.continuousNow() + .seconds(Self.keptInBackground)
+        publish()
+        cancelStreamCheck()
+        // Keep an open session or a pairing prompt, but don't dial or count down off screen.
+        if state.phase == .idle || state.phase == .connecting || state.phase == .handshaking || state.phase == .authenticating { return leave() }
         leaving?.cancel()
         leaving = after(Self.keptInBackground) { [weak self] in self?.leave() }
     }
@@ -546,7 +637,10 @@ public final class SessionLink: @unchecked Sendable {
         leaving?.cancel()
         leaving = nil
         guard !anyVisible, !over, state.phase != .stopped, state.phase != .paused else { return }
-        if state.phase == .streaming, power.ended(now: now) == .restarting { waitForRestart() }
+        if state.phase == .streaming, let e = power.ended(now: now) {
+            guard e == .restarting else { return stayAway(e) }
+            waitForRestart()
+        }
         drop("in the background")
         state.phase = .paused
         state.overlay.busy(title: SessionCardText.connecting(state.label))
@@ -556,20 +650,30 @@ public final class SessionLink: @unchecked Sendable {
     public func enterForeground() {
         queue.async {
             guard !self.over, !self.visible else { return }
-            self.visible = true
-            self.streams.showMain(true)
+            self.showWindow {
+                self.visible = true
+                self.streams.showMain(true)
+            }
             self.followWindow()
             if self.state.phase == .streaming { self.requestKeyframe() }
-            self.windowCame()
         }
     }
 
-    private func windowCame() {
+    private func showWindow(_ show: () -> Void) {
+        guard !anyVisible else { return show() }
+        // The dispatch timer may not have run while the device was asleep. Retire the old
+        // connection before asking it for a picture or reopening any of its displays.
+        if let end = backgroundUntil, setup.continuousNow() >= end { leave() }
+        backgroundUntil = nil
         leaving?.cancel()
         leaving = nil
+        show()
+        guard anyVisible else { return }
+        if !state.hasVisibleWindow { publish() }
+        resetRoutes()
+        if state.phase == .streaming, online { checkStream() }
+        tellFrameRate()
         guard state.phase == .paused || state.phase == .idle else { return }
-        backoff.reset()
-        awayRests = AwayRests()
         connect()
     }
 
@@ -592,7 +696,6 @@ public final class SessionLink: @unchecked Sendable {
         queue.async {
             self.sendPen(self.pen.left(.side(id)))  // while its stream is still there to say so
             self.streams.close(id)
-            if !self.over, !self.anyVisible, self.leaving == nil { self.windowLeft() }
         }
     }
 
@@ -607,16 +710,20 @@ public final class SessionLink: @unchecked Sendable {
     public func showExtraDisplay(_ id: Int, _ on: Bool) {
         queue.async {
             guard !self.over, self.streams.has(id), self.streams.isShown(id) != on else { return }
-            if !on { self.sendPen(self.pen.left(.side(id))) }
-            self.streams.show(id, on)
-            if on { self.windowCame() } else { self.windowLeft() }
+            if on { return self.showWindow { self.streams.show(id, true) } }
+            self.sendPen(self.pen.left(.side(id)))
+            self.streams.show(id, false)
+            self.windowLeft()
         }
     }
 
     private func extrasChanged() {
         // With several displays none holds up the connection.
         video?.mayWait = streams.isEmpty
-        if takeExtras() { publish() }
+        let changed = takeExtras()
+        // The host can unplug the last visible screen without a local window callback.
+        if !over, !anyVisible, backgroundUntil == nil { windowLeft() }
+        else if changed { publish() }
     }
 
     private func endExtras() {
@@ -687,7 +794,7 @@ public final class SessionLink: @unchecked Sendable {
     }
 
     private func waitForRestart() {
-        backBy = now + setup.restartLimit
+        backBy = setup.continuousNow() + .seconds(setup.restartLimit)
         state.trouble = .ended(.restarting)
     }
 
@@ -696,10 +803,16 @@ public final class SessionLink: @unchecked Sendable {
 
     // MARK: Clipboard (PROTOCOL.md §5): only when the user asks
 
+    /// Both actions use the same remote clipboard. Even a short text paste owns it until the keys go out.
+    private var availableClipboard: ViewerClipboard.Offer? {
+        guard visible, state.canShareClipboard, clipboardAction == nil, !typing.isOn else { return nil }
+        return clipOffer
+    }
+
     /// Puts it on the other computer's clipboard and presses its paste keys.
     public func paste(_ what: ClipboardPayload, done: @escaping @Sendable (Bool) -> Void = { _ in }) {
         queue.async {
-            guard self.state.phase == .streaming, self.gate.isOpen, let offer = self.clipOffer, !self.pasting else { done(false); return }
+            guard let offer = self.availableClipboard, let channel = self.channel else { done(false); return }
             let message: ClipboardData
             switch what.message(seq: self.clipSeq + 1, offer) {
             case let .failure(no):
@@ -708,50 +821,66 @@ public final class SessionLink: @unchecked Sendable {
                 return
             case let .success(m): message = m
             }
-            let gen = self.generation
+            self.clipboardAction = .paste(done)
             self.clipboard(on: true)
             self.clipSeq += 1
             self.write(.clipboard(message))
-            // The other computer first has to put it on its clipboard, and the app there to read it.
-            let keys = {
-                guard gen == self.generation else { done(false); return }
-                self.pasting = false
-                self.chord(Key.v)
-                self.clipboardOff(after: 1.5)
-                done(true)
-            }
-            guard message.png != nil else { _ = self.after(0.25, keys); return }
-            // A picture can take a while to get there, and is unpacked there.
-            self.pasting = true
-            self.whenSent(gen, until: self.now + 20) { _ = self.after(0.5, keys) }
+            self.pasteWhenSent(through: channel.outbound.total, picture: message.png != nil, until: self.now + 20)
         }
     }
 
     public func paste(_ text: String, done: @escaping @Sendable (Bool) -> Void = { _ in }) { paste(ClipboardPayload(text: text), done: done) }
 
-    /// Runs `then` once next to nothing waits for the network any more, or that takes too long, or the connection is over.
-    private func whenSent(_ gen: Int, until end: TimeInterval, _ then: @escaping () -> Void) {
-        guard gen == generation, let ch = channel, now < end, ch.bytesInFlight + ch.socketUnackedBytes > 16 * 1024 else { return then() }
-        _ = after(0.05) { [weak self] in if let self { self.whenSent(gen, until: end, then) } else { then() } }
+    /// Wait for this message, including long text, but not for later traffic such as a file transfer.
+    private func pasteWhenSent(through bytes: Int, picture: Bool, until end: TimeInterval) {
+        guard let channel else { stopClipboard(); return }
+        if bytes - channel.bytesProcessedTotal + channel.socketUnackedBytes > 16 * 1024 {
+            guard now < end else {
+                say("The clipboard took too long to send. Nothing was pasted.")
+                stopClipboard()
+                return
+            }
+            pasteKeys = after(0.05) { self.pasteWhenSent(through: bytes, picture: picture, until: end) }
+            return
+        }
+        // The host still has to apply the clipboard, and unpack a picture.
+        pasteKeys = after(picture ? 0.5 : 0.25) {
+            guard case let .paste(done) = self.clipboardAction else { return }
+            self.pasteKeys = nil
+            self.chord(Key.v)
+            self.clipboardAction = nil
+            // Leave time for the app there to read it. Another action cancels this timer.
+            self.clipOff = self.after(1.5) { [weak self] in self?.clipboard(on: false) }
+            done(true)
+        }
     }
 
     /// Presses the other computer's copy keys and waits for what that puts on its clipboard. Empty = nothing came.
     public func copy(done: @escaping @Sendable (ClipboardCopyResult) -> Void) {
         queue.async {
-            guard self.state.phase == .streaming, self.gate.isOpen, let offer = self.clipOffer, self.copying == nil else { done(ClipboardCopyResult()); return }
-            let gen = self.generation
+            guard let offer = self.availableClipboard else { done(ClipboardCopyResult()); return }
+            // Drain replies already in flight on this connection. The host echoes the ping
+            // after it reads the switch. Only that echo can trigger this copy's keys.
+            let ping = hostTimeMicros()
+            self.clipboardAction = .waitingToCopy(ping, done)
             self.clipboard(on: true)
-            var timeout: DispatchWorkItem?
-            self.copying = { c in
-                timeout?.cancel()
-                self.copying = nil
-                self.clipboardOff(after: 0)
-                done(c.map(ClipboardCopyResult.init) ?? ClipboardCopyResult())
-            }
-            // What was copied before the switch isn't sent: let it arrive before the keys.
-            _ = self.after(0.1) { if gen == self.generation, self.copying != nil { self.chord(Key.c) } }
+            self.write(.ping(clientTimeUs: ping))
             // A picture has to be packed there, and is larger.
-            timeout = self.after(offer.formats & ClipboardData.capsPNG != 0 ? 4.1 : 2.1) { self.copying?(nil) }
+            self.clipOff = self.after(offer.formats & ClipboardData.capsPNG != 0 ? 4.1 : 2.1) { self.stopClipboard() }
+        }
+    }
+
+    private func stopClipboard(copied: ClipboardData? = nil) {
+        pasteKeys?.cancel()
+        pasteKeys = nil
+        clipboard(on: false)
+        let action = clipboardAction
+        clipboardAction = nil
+        switch action {
+        case let .waitingToCopy(_, done): done(ClipboardCopyResult())
+        case let .copy(done): done(copied.map(ClipboardCopyResult.init) ?? ClipboardCopyResult())
+        case let .paste(done): done(false)
+        case nil: break
         }
     }
 
@@ -760,7 +889,7 @@ public final class SessionLink: @unchecked Sendable {
     /// Types it there as if by hand, for a field that takes no paste. Any key or touch on the picture stops it.
     public func type(_ text: ClipboardTyping.Text) {
         queue.async {
-            guard self.state.typesClipboard else { return }
+            guard self.visible, self.state.typesClipboard, self.clipboardAction == nil, !self.typing.isOn else { return }
             self.typing.start(text, window: 0, connection: self.generation, at: ProcessInfo.processInfo.systemUptime)
             self.say(ClipboardTyping.started)
             self.typeOn()
@@ -811,11 +940,6 @@ public final class SessionLink: @unchecked Sendable {
         guard clipOn != on else { return }
         clipOn = on
         write(.clipboardSwitch(on: on ? 1 : 0))
-    }
-
-    private func clipboardOff(after s: TimeInterval) {
-        clipOff?.cancel()
-        clipOff = after(s) { [weak self] in if self?.copying == nil { self?.clipboard(on: false) } }
     }
 
     // MARK: Files (§6) and the other computer's folders (§15)
@@ -872,7 +996,7 @@ public final class SessionLink: @unchecked Sendable {
             backlog.sample(nowUs: hostTimeMicros(), processedTotal: ch.bytesProcessedTotal, unacked: unacked)
             return !backlog.backedUp(pending: unacked + inFlight)
         })
-        f.onNotice = { [weak self] n in self?.queue.async { self?.filesSay(n) } }
+        f.onNotice = { [weak self] n in self?.queue.async { [weak self] in self?.filesSay(n) } }
         f.onLog = { [weak self] in self?.log("files: \($0)") }
         f.identify(FilePeer(key: key))
         files = f
@@ -1023,12 +1147,28 @@ public final class SessionLink: @unchecked Sendable {
 
     // MARK: Connecting
 
-    private func connect() {
-        guard !over else { return }
+    private func cancelRetry() {
         retry?.cancel()
         retry = nil
         ticker?.cancel()
         ticker = nil
+    }
+
+    private func waitForNetwork() {
+        cancelRetry()
+        state.phase = .idle
+        state.trouble = .offline
+        state.overlay.busy(title: SessionCardText.retrying(state.label, wasStreaming: state.hasStreamed), detail: setup.words.offline)
+        publish()
+    }
+
+    private func connect(manual: Bool = false) {
+        guard !over else { return }
+        guard anyVisible else { return leave() }
+        if !manual, let b = backBy, setup.continuousNow() >= b { return stayAway(.restarting) }
+        guard online || manual else { return waitForNetwork() }
+        cancelRetry()
+        if state.trouble == .offline { state.trouble = backBy == nil ? nil : .ended(.restarting) }
         generation += 1
         let gen = generation, target = setup.target
         state.phase = .connecting
@@ -1037,8 +1177,8 @@ public final class SessionLink: @unchecked Sendable {
         publish()
         let saved = try? store.load()
         let known = pairAgain || addressOnly ? nil : saved
-        // Paired before, an address without a port has the one it was found on.
-        let place = saved?.pinnedHosts[target.pinKey].map { target.dialed($0.port) } ?? target
+        let place = target.destination(in: saved, announcedPort: setup.announcedPort)
+        if state.host == .unknown, !target.portGiven, place.portGiven { state.host = HostType.ofPort(place.port) ?? .unknown }
         let nets = setup.networks()
         let direct = known.map { directWays($0, networks: nets) } ?? []
         let others = (known?.otherAddresses(of: target) ?? []) + (known.map(names) ?? [])
@@ -1205,7 +1345,7 @@ public final class SessionLink: @unchecked Sendable {
         t.start?.cancel()
         log("trying from anywhere, through \(t.link.name)")
         t.call = AwayCall(t.link, own: setup.identity, host: t.host, factory: setup.sockets) { [weak self, queue] r in
-            queue.async {
+            queue.async { [weak self] in
                 if let self, self.awayTry === t { return self.awayCame(t, r) }
                 if case let .success(c) = r { c.close() }
             }
@@ -1325,8 +1465,8 @@ public final class SessionLink: @unchecked Sendable {
         guard state.phase == .streaming, way?.interface == nil else { return }
         let gen = generation
         _ = after(s) { [weak self] in
-            guard let self, gen == self.generation, self.state.phase == .streaming, self.race == nil, !self.addressOnly, self.anyVisible else { return }
-            guard self.copying == nil, !self.pasting, !self.typing.isOn, self.state.asks == nil, self.files?.moves != true else { return self.lookForDirectWay(after: 3) }
+            guard let self, gen == self.generation, self.state.phase == .streaming, self.race == nil, !self.addressOnly, self.anyVisible, self.online else { return }
+            guard self.clipboardAction == nil, !self.typing.isOn, self.state.asks == nil, self.files?.moves != true else { return self.lookForDirectWay(after: 3) }
             guard let c = try? self.store.load(), let pin = c.pinnedKey(for: self.setup.target) else { return }
             let ways = self.directWays(c)
             if !ways.isEmpty { self.startRace(ways.map { WayRace.Lane($0) }, pin) }
@@ -1392,7 +1532,8 @@ public final class SessionLink: @unchecked Sendable {
             stop("The saved computers can't be read, so the connection can't be checked.")
             return
         }
-        ch.performHandshake(identity: setup.identity, name: setup.deviceName, pinned: saved.pinnedKey(for: setup.target), requestPairing: pairAgain, requireOpenPairingWindow: true, known: saved.knownKeys(for: setup.target)) { [weak self] r in
+        pinAtHandshake = saved.pinnedKey(for: setup.target)
+        ch.performHandshake(identity: setup.identity, name: setup.deviceName, pinned: pinAtHandshake, requestPairing: pairAgain, requireOpenPairingWindow: true, known: saved.knownKeys(for: setup.target)) { [weak self] r in
             guard let self, gen == self.generation, self.state.phase == .handshaking else { return }
             self.shaken(r, ch)
         }
@@ -1404,14 +1545,15 @@ public final class SessionLink: @unchecked Sendable {
             log("handshake: \(e)")
             guard race == nil else { return addressFailed("\(e)") { [weak self] in self?.shaken(r, ch) } }
             switch e {
-            case let SecureChannel.ViewerFailure.hostKeyChanged(_, presented):
+            case let SecureChannel.ViewerFailure.hostKeyChanged(pinned, presented):
                 // Often another computer that has the address now.
                 guard !waitsForAway("another computer answers there", answered: true, orElse: { [weak self] in self?.shaken(r, ch) }) else { return }
+                pinAtHandshake = pinned
                 state.keyChanged = true
                 let text = setup.words.hostKeyChanged(state.label, presented: presented, type: state.host)
                 stop(text, .otherKey(text))
             case SecureChannel.ViewerFailure.hostPairingClosed:
-                failed(ViewerStatusText.pairingClosed(host: state.label, type: state.host), retryAfter: 3)
+                failed(ViewerStatusText.pairingClosed(host: state.label, type: state.host), retryAfter: 3, .pairingClosed)
             case SecureChannel.ViewerFailure.hostIsV1:
                 failed("\(state.label) closed the connection without an answer. Is Glide running there?", .refused, answered: true)
             case let GlideHandshake.HandshakeError.status(version, status):
@@ -1431,6 +1573,7 @@ public final class SessionLink: @unchecked Sendable {
                 log("\(target.display) is a computer that is paired already")
             }
             if c.pairing {
+                state.trouble = nil
                 state.phase = .pairing
                 pending = c
                 state.overlay.busy(title: "Pairing with \(state.label)…")
@@ -1447,6 +1590,7 @@ public final class SessionLink: @unchecked Sendable {
         size.reset()
         let s = size.request
         sentSize = s
+        sentMaxFps = maxFps
         helloSent = true
         // The Mac viewer's, without what this app has nothing for: a host then sends nothing about it. Copied files are
         // that, too: this app looks at the clipboard only when it is told to.
@@ -1454,7 +1598,7 @@ public final class SessionLink: @unchecked Sendable {
         if setup.isPad { caps.insert(.displayMatch) }
         if sound?.playsOpus != true { caps.remove(.audioOpus) }
         ch.send(ClientMessage.hello(version: GlideHandshake.version, caps: caps, viewW: UInt16(clamping: s.w), viewH: UInt16(clamping: s.h),
-                                    mode: .fast, maxFps: UInt8(clamping: setup.maxFps), name: setup.deviceName).encoded)
+                                    mode: .fast, maxFps: sentMaxFps, name: setup.deviceName).encoded)
     }
 
     // MARK: Messages
@@ -1498,11 +1642,15 @@ public final class SessionLink: @unchecked Sendable {
             publish()
         case let .pong(client, host):
             let t = hostTimeMicros()
+            if case let .waitingToCopy(ping, done) = clipboardAction, ping == client {
+                clipboardAction = .copy(done)
+                chord(Key.c)
+            }
             silence.heard(now)
             sessionLog.pong(clientUs: client, hostUs: host, nowUs: t)
             if t >= client {
                 // The ping says when it left here.
-                picture(pictureRule.answered(pingOf: now - Double(t - client) / 1_000_000))
+                picture(pictureRule.answered(pingOf: Double(client) / 1_000_000))
                 let ms = Double(t - client) / 1000
                 rttMs = ms
                 if let codec = sound?.codec(rttMs: carrier == nil ? ms : .infinity) { write(.sound(.codec(codec.rawValue))) }
@@ -1510,13 +1658,9 @@ public final class SessionLink: @unchecked Sendable {
             if now - streamStart >= 10 { backoff.reset() }
             if state.silence != nil { state.silence = nil; publish() }
         case let .cursorShape(id, w, h, hx, hy, bgra):
-            guard w > 0, h > 0, w <= 256, h <= 256, bgra.count == Int(w) * Int(h) * 4 else { return }
-            if cursors.count >= 1024 || cursorBytes + bgra.count > 64 << 20 { cursors = [:]; cursorBytes = 0 }
-            let c = Cursor.shape(w: Int(w), h: Int(h), hotX: Int(hx), hotY: Int(hy), bgra: bgra)
-            cursors[id] = c
-            cursorBytes += bgra.count
-            streams.cursor(c)
-        case let .cursorShapeRef(id): streams.cursor(cursors[id] ?? .standard)
+            if let s = cursors.define(id, w: w, h: h, hotX: hx, hotY: hy, bgra: bgra) { streams.cursor(s) }
+        case let .cursorShapeRef(id):
+            if let s = cursors.select(id) { streams.cursor(s) }
         case let .cursorPos(x, y, visible):
             let p = x.isFinite && y.isFinite ? CGPoint(x: CGFloat(x), y: CGFloat(y)) : nil
             streams.hostPointer(p, visible: visible)
@@ -1529,7 +1673,7 @@ public final class SessionLink: @unchecked Sendable {
             publish()
         case let .awayServer(m): heardAwayServer(m)
         case let .hostState(s):
-            picture(pictureRule.said(s, at: now))
+            picture(pictureRule.said(s, at: Double(hostTimeMicros()) / 1_000_000))
             if s.screen == .lock {
                 power.isLocked()
                 forgetNotLocked()
@@ -1572,7 +1716,10 @@ public final class SessionLink: @unchecked Sendable {
             state.clipboardImages = clipOffer != nil && formats & ClipboardData.capsPNG != 0
             state.clipboardMaxBytes = clipOffer?.maxBytes ?? 0
             publish()
-        case let .clipboard(c): if clipOn, c.text != nil || c.png != nil { copying?(c) }
+            if clipOffer == nil { stopClipboard() }
+        case let .clipboard(c):
+            // A change before our copy keys cannot be the selection we asked for.
+            if case .copy = clipboardAction, c.text != nil || c.png != nil { stopClipboard(copied: c) }
         case let .file(f):
             files?.handle(f)
             lookAtFiles()
@@ -1630,7 +1777,13 @@ public final class SessionLink: @unchecked Sendable {
         if code == .ok {
             // Only what the user confirmed here is pinned.
             guard state.phase == .pairing, state.pairing?.waiting == true, let c = pending, let ch = channel else { return }
-            if let e = store.update({ $0.pin(self.setup.target, key: c.hostKey, name: "", at: Date(), port: self.dialedPort) }) {
+            if let e = store.update({ saved in
+                guard saved.pinnedKey(for: self.setup.target) == self.pinAtHandshake else { throw PairingChange.pinChanged }
+                // A host that forgot this viewer can still have a saved Match iPad choice here.
+                if self.pinAtHandshake != c.hostKey {
+                    saved.pin(self.setup.target, key: c.hostKey, name: "", at: Date(), port: self.dialedPort)
+                }
+            }) {
                 log("\(e)")
                 stop("The pairing couldn't be saved on this \(setup.words.device).")
                 return
@@ -1651,7 +1804,7 @@ public final class SessionLink: @unchecked Sendable {
         case .unknownViewer:
             pairAgain = true  // the pinned key is still required
             failed(text, retryAfter: 2)
-        case .pairingClosed: failed(text, retryAfter: 3)
+        case .pairingClosed: failed(text, retryAfter: 3, .pairingClosed)
         case .busy: failed(text, retryAfter: 5)
         case .declined, .timeout, .ok: stop(text)
         }
@@ -1675,8 +1828,7 @@ public final class SessionLink: @unchecked Sendable {
         input = ViewerInput()
         pads.host = state.host
         scroll.reset()
-        cursors = [:]
-        cursorBytes = 0
+        cursors = ViewerCursorCache()
         clipSeq = 0
         clipOn = false
         if let channel, let hostKey { makeFiles(channel, key: hostKey) }
@@ -1709,7 +1861,7 @@ public final class SessionLink: @unchecked Sendable {
         if let peer, let key = pinnedKey, FindAgain.applies(peer), FindAgain.applies(target.host) || FindAgain.isLocalName(target.host) {
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 guard let dns = FindAgain.reverseLookup(peer) else { return }
-                self?.queue.async {
+                self?.queue.async { [weak self] in
                     guard let self else { return }
                     if let e = self.store.update({ $0.rememberPlace(target, key: key, hostName: hostName, dns: dns, peer: peer) }) { self.log("\(e)") }
                 }
@@ -1725,6 +1877,7 @@ public final class SessionLink: @unchecked Sendable {
         onCursor(.standard)
         if state.muted { write(.audioEnable(false)) }
         tellSize()  // it may have changed since ClientHello
+        tellFrameRate()
         publish()
         lookAtPads()
         ping()
@@ -1747,6 +1900,8 @@ public final class SessionLink: @unchecked Sendable {
         state.screenWords = HostScreenText.shown(s, on: state.host, control: true)
         state.unlocksHere = s.screen == .lock && open && (state.host == .mac || state.host == .linux)
         publish()
+        if !state.canShareClipboard { stopClipboard() }
+        if !state.typesClipboard, typing.stop() { typingStopped() }
         lookAtPads()
     }
 
@@ -1866,6 +2021,12 @@ public final class SessionLink: @unchecked Sendable {
         write(.viewSize(w: UInt16(clamping: s.w), h: UInt16(clamping: s.h)))
     }
 
+    private func tellFrameRate() {
+        guard state.phase == .streaming, anyVisible, maxFps != sentMaxFps else { return }
+        sentMaxFps = maxFps
+        write(.setMode(mode: .fast, bitrateKbps: 0, maxFps: sentMaxFps))
+    }
+
     private func decoderFailed(_ why: String) {
         guard state.phase == .streaming, visible, now - lastKeyframeRequest > 0.5 else { return }
         sessionLog.decodeFailed()
@@ -1881,14 +2042,32 @@ public final class SessionLink: @unchecked Sendable {
 
     /// A frame reached the screen. Any thread.
     public func shown(decodeUs: UInt64, _ arrival: FrameArrival) {
+        let shownUs = hostTimeMicros()
         queue.async {
+            guard self.state.phase == .streaming else { return }
             self.meter.shown(decodeUs: decodeUs)
-            if self.state.phase == .streaming { self.pictureRule.shown(at: self.now) }
-            self.sessionLog.shown(arrival, decodeUs: decodeUs, atUs: hostTimeMicros())
+            // Waiting for the renderer mustn't turn a picture received before unlock into a desktop picture.
+            self.pictureRule.shown(at: Double(arrival.receivedUs) / 1_000_000)
+            self.sessionLog.shown(arrival, decodeUs: decodeUs, atUs: shownUs)
         }
     }
 
     // MARK: Is the host still there?
+
+    /// After a handoff or a short absence give the old connection a chance to answer.
+    /// A partial record counts too, just as it does during normal playback.
+    private func checkStream() {
+        probeAt = now
+        write(.ping(clientTimeUs: hostTimeMicros()))
+        lookForDirectWay(after: 1)
+    }
+
+    private func cancelStreamCheck() {
+        guard state.phase == .streaming else { return }
+        probeAt = nil
+        race?.cancel()
+        race = nil
+    }
 
     private func ping() {
         pinger?.cancel()
@@ -1903,7 +2082,17 @@ public final class SessionLink: @unchecked Sendable {
     private func pingTick() {
         guard state.phase == .streaming else { return }
         // On a slow line the answers wait behind the video: what arrives is a sign of life, too.
-        let quiet = silence.tick(now, received: [channel?.secondsSinceLastReceive, udp?.secondsSinceLastReceive].compactMap { $0 }.min())
+        let received = [channel?.secondsSinceLastReceive, udp?.secondsSinceLastReceive].compactMap { $0 }.min()
+        let quiet = silence.tick(now, received: received)
+        if let start = probeAt {
+            let elapsed = now - start
+            if let received, received < elapsed {
+                probeAt = nil
+            } else if elapsed >= 2, quiet >= 2 {
+                failed("\(state.name) stopped answering.", retryAfter: 0, .silent)
+                return
+            }
+        }
         if silence.gone {
             failed("\(state.name) stopped answering.", .silent)
             return
@@ -1912,13 +2101,14 @@ public final class SessionLink: @unchecked Sendable {
         if words != state.silence { state.silence = words; publish() }
         let none = visible && !gotPicture && now - streamStart > 3 && state.screenWords == nil ? setup.words.noPicture(state.name, type: state.host) : nil
         if none != state.noPicture { state.noPicture = none; publish() }
+        // Leave room for a late timer tick before the host releases held keys (§3).
+        write(.ping(clientTimeUs: hostTimeMicros()))
         defer { pingCount += 1 }
         guard pingCount % 2 == 0 else { return }
-        write(.ping(clientTimeUs: hostTimeMicros()))
         size.tick(now)
         tellSize()
         streams.tick()
-        if visible { picture(pictureRule.tick(at: now)) }
+        if visible { picture(pictureRule.tick(at: Double(hostTimeMicros()) / 1_000_000)) }
         sound?.update()
         if video?.needsKeyframe == true { decoderFailed("it was too slow") }
         let sample = meter.sample(at: hostTimeMicros())
@@ -1929,7 +2119,7 @@ public final class SessionLink: @unchecked Sendable {
         s.udp = videoOnUdp
         s.away = carrier.map { $0.direct == nil ? .relayed : .direct }
         s.view = sentSize ?? (0, 0)
-        s.maxFps = setup.maxFps
+        s.maxFps = Int(sentMaxFps)
         lastSample = sample
         onStats(s)
         if let line = sessionLog.periodIfDue(atUs: sample.timeUs, .init(bytes: sample.bytes, video: state.video, rttMs: rttMs, sound: nil)) { log(line) }
@@ -1961,7 +2151,7 @@ public final class SessionLink: @unchecked Sendable {
             guard e == .restarting else { return stayAway(e) }
             waitForRestart()
         }
-        if let b = backBy, now >= b { return stayAway(.restarting) }
+        if let b = backBy, setup.continuousNow() >= b { return stayAway(.restarting) }
         drop(why)
         guard anyVisible else {
             // In the background nothing is tried again; coming back does.
@@ -1970,10 +2160,11 @@ public final class SessionLink: @unchecked Sendable {
             publish()
             return
         }
+        guard online else { return waitForNetwork() }
         let restarts = backBy != nil, delay = retryAfter ?? (restarts ? 2 : backoff.next()), t = now
-        state.trouble = !online ? .offline : restarts && trouble != .keptOut ? .ended(.restarting) : trouble ?? .other(setup.words.fit(why))
+        state.trouble = restarts && trouble != .keptOut ? .ended(.restarting) : trouble ?? .other(setup.words.fit(why))
         state.phase = .idle
-        state.overlay.retrying(title: SessionCardText.retrying(state.label, wasStreaming: state.hasStreamed), detail: online ? setup.words.fit(why) : setup.words.offline, until: t + delay, now: t)
+        state.overlay.retrying(title: SessionCardText.retrying(state.label, wasStreaming: state.hasStreamed), detail: setup.words.fit(why), until: t + delay, now: t)
         publish()
         retry = after(delay) { [weak self] in self?.connect() }
         let c = DispatchSource.makeTimerSource(queue: queue)
@@ -2013,12 +2204,10 @@ public final class SessionLink: @unchecked Sendable {
         hostKey = nil
         before?.close()
         before = nil
-        for w in [retry, deadline, clipOff] { w?.cancel() }
-        retry = nil
+        cancelRetry()
+        deadline?.cancel()
         deadline = nil
-        clipOff = nil
-        ticker?.cancel()
-        ticker = nil
+        probeAt = nil
         pinger?.cancel()
         pinger = nil
         let last = last ?? (state.phase == .streaming ? .releaseAll : nil)
@@ -2029,8 +2218,9 @@ public final class SessionLink: @unchecked Sendable {
         state.padsActive = false
         lookAtPads()
         withPads { p, _, out in p.restart(&out) }
-        copying?(nil)
-        pasting = false
+        stopClipboard()
+        _ = typing.stop()
+        typing.forgetHeld()
         filesLook?.cancel()
         filesLook = nil
         if let files {

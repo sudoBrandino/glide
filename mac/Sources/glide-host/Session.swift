@@ -8,6 +8,7 @@ import IOKit.pwr_mgt
 /// docs/PROTOCOL.md §2), message dispatch, video + cursor streaming.
 final class Session: @unchecked Sendable {
     let id: Int
+    private let startedAt = ProcessInfo.processInfo.systemUptime
     private let channel: SecureChannel
     private let settings: HostSettings
     private let injector: InputInjector
@@ -399,7 +400,7 @@ final class Session: @unchecked Sendable {
         let name = PairedViewer.displayName(acc.info.name)
         let fp = GlideHandshake.fingerprint(acc.viewerKey)
         clientName = name
-        channel.maxRecordBytes = SecureChannel.preAuthMaxRecord
+        channel.maxRecordBytes = acc.info.pairRequest ? SecureChannel.pairConfirmMaxRecord : SecureChannel.preAuthMaxRecord
         channel.startReceiving()
         if let away, away.viewer != acc.viewerKey || acc.info.pairRequest {
             securityLog("session \(id): from anywhere: refused “\(name)” (\(fp)): not the viewer that called, or it asked to pair")
@@ -532,6 +533,7 @@ final class Session: @unchecked Sendable {
             HostStatus.shared.note("Paired “\(clientName)”", warning: false)
             log("session \(id): paired viewer “\(clientName)” (\(GlideHandshake.fingerprint(acc.viewerKey)))")
             phase = .awaitHello
+            channel.maxRecordBytes = SecureChannel.preAuthMaxRecord
             send(.authResult(.ok))
             armDeadline(Session.authTimeout, what: "ClientHello after pairing")
         case .declinedHere:
@@ -676,7 +678,8 @@ final class Session: @unchecked Sendable {
         if authed, let summary = sessionLog.flush(now: ProcessInfo.processInfo.systemUptime, force: true) {
             log("session \(id): " + summary)
         }
-        connectionLog("session \(id): ended")
+        let elapsed = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
+        connectionLog("session \(id): ended during \(phase) after \(elapsed) ms (lost: \(lost), files only: \(filesOnly))")
         if !filesOnly || f == nil { last() }
     }
 
@@ -750,7 +753,7 @@ final class Session: @unchecked Sendable {
             switch (phase, msg) {
             case (.rejected, _):
                 return
-            case (.pairing, .pairConfirm(let matched)):
+            case (.pairing, .pairConfirm(let matched)) where vote.viewer == nil:
                 vote.viewer = matched
                 evaluateVote()
                 return

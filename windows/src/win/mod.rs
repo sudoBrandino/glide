@@ -55,10 +55,25 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub fn set_dpi_awareness() {
+    use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+    // Normally already set by the manifest. Windows can also have fixed the process
+    // default before we get here, so set the UI thread's context independently.
     unsafe {
-        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
-            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-        );
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    use_physical_pixels();
+}
+
+/// For the lifetime of a Glide UI, capture or input thread. A new thread starts
+/// with the process default, even if the thread that spawned it is per-monitor aware.
+pub(crate) fn use_physical_pixels() {
+    use windows::Win32::UI::HiDpi::*;
+    // SAFETY: predefined contexts. A null return means this version of Windows
+    // doesn't accept the context. UNAWARE (-1) is a valid previous context.
+    unsafe {
+        if SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).0.is_null() {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+        }
     }
 }
 
@@ -130,5 +145,27 @@ pub fn display_info() -> (u16, u16, u8) {
             let h = GetSystemMetrics(SM_CYSCREEN);
             if w > 0 && h > 0 { (w as u16, h as u16, 60) } else { (3840, 2160, 120) }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::HiDpi::*;
+
+    #[test]
+    fn dpi_override_on_a_worker_thread() {
+        // Only change a thread of our own, leaving the test runner's default alone.
+        std::thread::spawn(|| unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE);
+            use_physical_pixels();
+            let context = GetThreadDpiAwarenessContext();
+            assert_eq!(GetAwarenessFromDpiAwarenessContext(context), DPI_AWARENESS_PER_MONITOR_AWARE);
+            if IsValidDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).as_bool() {
+                assert!(AreDpiAwarenessContextsEqual(context, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).as_bool());
+            }
+        })
+        .join()
+        .unwrap();
     }
 }

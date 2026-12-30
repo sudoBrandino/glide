@@ -14,6 +14,7 @@ fn offered(c: Cmd, card: bool) -> bool {
     use Cmd as C;
     match c {
         C::ResolutionWindow | C::Resolution2560 | C::Resolution1920 => card,
+        C::Bitrate(_) => true,
         C::DisplayAutomatic | C::DisplayCrisp | C::DisplayRetina | C::DisplaySmooth | C::DisplayManual => true,
         C::SendSpotlight | C::SendMissionControl | C::SendAppSwitcher | C::SendForceQuit | C::SendLockScreen | C::SendScreenshot => true,
         C::ShowDefaultDisplay | C::ShowDisplay(_) | C::NextDisplay | C::PrevDisplay | C::ShowAllDisplays => true,
@@ -165,6 +166,7 @@ mod tests {
         }
         assert!(!files.contains("older to"), "{files}");
         let slow = to_text(&items(&state(), false));
+        assert!(slow.contains("Video bitrate per display") && slow.contains("Low latency (6 Mbps)"), "{slow}");
         assert!(!slow.contains("Stream resolution") && slow.contains("Refresh picture"), "{slow}");
         let pc = to_text(&items(&MenuState { host_type: Some(HostType::Windows), ..state() }, true));
         assert!(!pc.contains("Mac") || pc.matches("Mac").count() == 1, "only the name:\n{pc}");

@@ -31,8 +31,7 @@ pub struct SessionDisplays {
     paused: bool,
     /// A SelectDisplay waiting for its capture.
     requested: Option<Request>,
-    /// Capture was to show this display and showed another one: not tried again until the
-    /// displays change.
+    /// This display couldn't be captured. Stay on the working one until the list or choice changes.
     unobtainable: Option<u32>,
     /// The last list sent.
     sent: Option<(u32, u32, Vec<MacDisplay>)>,
@@ -41,7 +40,7 @@ pub struct SessionDisplays {
 struct Request {
     id: u32,
     /// The selection before it, for when it fails.
-    before: Option<DisplayIdentity>,
+    before: (Option<DisplayIdentity>, Vec<u32>),
     failed: bool,
 }
 
@@ -57,20 +56,28 @@ impl SessionDisplays {
         if displays != self.displays {
             self.displays = displays;
             self.unobtainable = None;
-            self.note_others();
+            if self.requested.as_ref().is_some_and(|r| !r.failed && r.id != 0) && self.selected_now().is_none() {
+                // It disappeared during setup. Resolve the previous choice before starting capture.
+                self.reject_request();
+            } else {
+                self.note_others();
+            }
         }
         // Not while a switch is under way: the list then comes with the new capture.
-        if self.paused || self.streamed.is_some() && self.streamed == self.target() {
+        if self.paused || self.requested.is_none() && self.streamed.is_some() && self.streamed == self.target() {
             self.list()
         } else {
             vec![]
         }
     }
 
-    /// The display to capture now: the selection while it is there, else the main display. None
-    /// without any display.
+    /// Prefer the selection, then the primary. Keep a working stream if the switch failed.
     pub fn target(&self) -> Option<u32> {
-        self.selected_now().or_else(|| self.default_display())
+        let wanted = self.selected_now().or_else(|| self.default_display());
+        if wanted.is_some() && wanted == self.unobtainable {
+            return self.streamed.or(wanted);
+        }
+        wanted
     }
 
     /// The selected display's id, while it is there.
@@ -113,23 +120,31 @@ impl SessionDisplays {
     /// Another display than the captured one is to be streamed.
     pub fn needs_switch(&self) -> bool {
         let t = self.target();
-        self.streamed.is_some() && t.is_some() && t != self.streamed && t != self.unobtainable
+        self.streamed.is_some() && t.is_some() && t != self.streamed
     }
 
-    /// A SelectDisplay waits for its capture.
+    /// A SelectDisplay waits for its capture, or an automatic switch can still be rolled back.
     pub fn switching(&self) -> bool {
         self.requested.as_ref().is_some_and(|r| !r.failed)
+            || self.needs_switch() && self.displays.iter().any(|d| Some(d.id) == self.streamed)
     }
 
     /// The display asked for can't be captured: back to what was selected before. The viewer hears
     /// about it with the next capture.
     pub fn give_up(&mut self) {
-        if let Some(r) = self.requested.as_mut().filter(|r| !r.failed) {
-            r.failed = true;
-            self.selection = r.before.take();
-            self.not_selected.clear();
-            self.note_others();
+        if !self.reject_request() {
+            // A new primary or a returning monitor may be listed before DXGI can capture it.
+            // Keep the selection so a later layout change can restore it.
+            self.unobtainable = self.target();
         }
+    }
+
+    fn reject_request(&mut self) -> bool {
+        let Some(r) = self.requested.as_mut().filter(|r| !r.failed) else { return false };
+        r.failed = true;
+        (self.selection, self.not_selected) = std::mem::take(&mut r.before);
+        self.note_others();
+        true
     }
 
     /// SelectDisplay(`id`), 0 = the default. The answer comes now unless `target` changed; then it
@@ -142,7 +157,7 @@ impl SessionDisplays {
         if id != 0 && found.is_none() {
             return self.changed(DISPLAY_REASON_UNAVAILABLE, id);
         }
-        let before = std::mem::replace(&mut self.selection, found);
+        let before = (std::mem::replace(&mut self.selection, found), std::mem::take(&mut self.not_selected));
         self.not_selected = if id == 0 { vec![] } else { self.displays.iter().map(|d| d.id).filter(|&d| d != id).collect() };
         self.unobtainable = None;
         if self.streamed.is_none() || self.target() != self.streamed {
@@ -165,7 +180,7 @@ impl SessionDisplays {
         let asked = self.requested.as_ref().is_some_and(|r| !r.failed && r.id != 0);
         if self.target() != Some(id) || asked && self.selected_now() != Some(id) {
             // It went away in between, or can't be captured.
-            self.give_up();
+            self.reject_request();
             self.unobtainable = self.target().filter(|&t| t != id);
         }
         let before = self.streamed.replace(id);
@@ -335,6 +350,20 @@ mod tests {
     }
 
     #[test]
+    fn unplug_during_a_switch_returns_to_the_previous_non_primary() {
+        let mut s = started();
+        s.select(2);
+        s.captured(2);
+        let mut three = two();
+        three.push(display(3, -1920, 33));
+        s.refresh(three);
+        s.select(3);
+        assert!(s.refresh(two()).is_empty());
+        assert_eq!(s.target(), Some(2));
+        assert_eq!(short(&s.captured(2)), ["list 2 2 [1, 2]", "changed 2 1 3"]);
+    }
+
+    #[test]
     fn a_display_that_cannot_be_captured_is_not_tried_forever() {
         let mut s = started();
         let mut d = two();
@@ -363,6 +392,45 @@ mod tests {
         s.refresh(vec![display(1, 0, 11), display(5, 1920, 22)]);
         assert_eq!(s.target(), Some(5));
         assert_eq!(short(&s.captured(5)), ["list 5 5 [1, 5]", "changed 5 3 5"]);
+    }
+
+    #[test]
+    fn a_failed_restore_keeps_the_working_display_and_can_be_retried() {
+        let mut s = started();
+        s.select(2);
+        s.captured(2);
+        s.refresh(vec![display(1, 0, 11)]);
+        assert!(!s.switching(), "the unplugged monitor isn't a usable fallback");
+        s.captured(1);
+        s.refresh(two());
+        assert!(s.switching());
+        s.give_up();
+        assert_eq!(s.target(), Some(1));
+        assert_eq!(short(&s.captured(1)), ["list 1 2 [1, 2]"]);
+        assert!(s.refresh(two()).is_empty());
+        assert!(!s.needs_switch());
+        let mut changed = two();
+        changed[0].y = -120;
+        s.refresh(changed);
+        assert_eq!(s.target(), Some(2));
+        assert_eq!(short(&s.captured(2)), ["list 2 2 [1, 2]", "changed 2 3 2"]);
+    }
+
+    #[test]
+    fn a_failed_pick_does_not_turn_a_missing_twin_into_its_sibling() {
+        let mut s = SessionDisplays::new(true, twins(false, (1, 2)));
+        s.captured(1);
+        s.select(2);
+        s.captured(2);
+        let mut list = twins(false, (1, 2));
+        list[1] = display(3, 3840, 33);
+        s.refresh(list);
+        s.captured(1);
+        s.select(3);
+        s.give_up();
+        assert_eq!(short(&s.captured(1)), ["changed 1 1 3"]);
+        s.refresh(twins(false, (1, 7)));
+        assert_eq!(s.target(), Some(7));
     }
 
     #[test]

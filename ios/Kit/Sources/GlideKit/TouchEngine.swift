@@ -50,6 +50,8 @@ public struct TouchEngine: Sendable {
 
     /// How far a finger may slip and still tap or hold.
     static let slop: CGFloat = 9
+    /// Once clicks go to the pointer, allow smaller corrections without lifting and trying again.
+    static let pointerSlop: CGFloat = 5
     static let tapTime = 0.3
     static let holdTime = 0.45
     /// At the pointer: after a tap the button stays down this long, so that a second touch can drag.
@@ -68,7 +70,7 @@ public struct TouchEngine: Sendable {
         case dragging(id: Int)
         /// Trackpad: tapped, the button is still down.
         case tapped(until: TimeInterval)
-        case two(Int, Int, start: CGPoint, distance: CGFloat, at: TimeInterval)
+        case two(Int, Int, start: CGPoint, distance: CGFloat, tapAt: TimeInterval?)
         case scrolling(Int, Int)
         case pinching(Int, Int)
         case three(at: TimeInterval)
@@ -80,9 +82,8 @@ public struct TouchEngine: Sendable {
     private var state = State.idle
     private var points: [Int: CGPoint] = [:]
     private var starts: [Int: CGPoint] = [:]
-    /// The order in which the fingers came.
-    private var order: [Int] = []
-    private var lastTime: TimeInterval = 0
+    /// When the displacement sent to moveBy began, including motion inside the tap tolerance.
+    private var motionStart: TimeInterval = 0
     private var speed = SpeedMeter()
     /// How long after moving the pointer a tap still belongs to it.
     static let aimTime = 2.0
@@ -126,6 +127,7 @@ public struct TouchEngine: Sendable {
         switch state {
         case let .one(id, start, at, false) where now >= at + Self.holdTime:
             state = .held(id: id, start: start)
+            motionStart = at + Self.holdTime
             return [.holdRecognized]
         case let .tapped(until) where now >= until:
             state = .idle
@@ -148,26 +150,27 @@ public struct TouchEngine: Sendable {
             if case .pencil = state { continue }  // the hand that holds it
             points[t.id] = t.point
             starts[t.id] = t.point
-            order.append(t.id)
             switch state {
-            case .idle: state = .one(id: t.id, start: t.point, at: now, pressed: false)
-            case .tapped: state = .one(id: t.id, start: t.point, at: now, pressed: true)
+            case .idle, .tapped:
+                motionStart = now
+                state = .one(id: t.id, start: t.point, at: now, pressed: isPressing)
             case let .one(first, _, at, pressed):
                 if pressed { out.append(.button(0, down: false)) }
                 state = two(first, t.id, at)
             case let .moving(first):
                 // The second finger came a moment later: the gesture starts over with both.
-                state = two(first, t.id, now - Self.tapTime)
-            case let .two(_, _, _, _, at): state = .three(at: at)
-            case .scrolling, .pinching, .held, .dragging, .three, .pencil, .over: if case .three = state { state = .over }
+                isAimed = mode == .pointer
+                state = two(first, t.id, nil)
+            case let .two(_, _, _, _, at): state = at.map { .three(at: $0) } ?? .over
+            case .three: state = .over
+            case .scrolling, .pinching, .held, .dragging, .pencil, .over: break
             }
         }
-        lastTime = now
         return out
     }
 
-    private func two(_ a: Int, _ b: Int, _ at: TimeInterval) -> State {
-        .two(a, b, start: middle(a, b), distance: distance(a, b), at: at)
+    private func two(_ a: Int, _ b: Int, _ at: TimeInterval?) -> State {
+        .two(a, b, start: middle(a, b), distance: distance(a, b), tapAt: at)
     }
 
     private mutating func beganPencil(_ t: Touch) -> [TouchAction] {
@@ -175,7 +178,6 @@ public struct TouchEngine: Sendable {
         if isPressing { out.append(.button(0, down: false)) }
         points = [t.id: t.point]
         starts = points
-        order = [t.id]
         state = .pencil(id: t.id)
         return out + [.pointTo(t.point), .button(0, down: true)]
     }
@@ -184,55 +186,57 @@ public struct TouchEngine: Sendable {
         var out = tick(now)
         let before = points
         for t in touches where points[t.id] != nil { points[t.id] = t.point }
-        let dt = max(now - lastTime, 0.001)
-        lastTime = now
 
         switch state {
         case let .one(id, start, _, pressed):
-            guard let p = points[id], far(p, start) else { break }
+            guard let p = points[id], movedOne(p, start) else { break }
             speed.reset()
             if pressed {
                 state = .dragging(id: id)
-                out += drag(from: start, to: p, dt)
+                out += drag(from: start, to: p, now)
             } else {
                 state = .moving(id: id)
                 // Decide once for the whole swipe, including its momentum.
                 pansPicture = zoomed && !(scrollVertically && abs(p.y - start.y) > abs(p.x - start.x))
                 if mode == .direct, !pansPicture { out.append(.pointTo(start)) }
-                out += moveOne(from: start, to: p, dt, now)
+                out += moveOne(from: start, to: p, now)
             }
         case let .moving(id):
             guard let p = points[id], let old = before[id], p != old else { break }
-            out += moveOne(from: old, to: p, dt, now)
+            out += moveOne(from: old, to: p, now)
         case let .held(id, start):
-            guard let p = points[id], far(p, start) else { break }
+            guard let p = points[id], movedOne(p, start) else { break }
             state = .dragging(id: id)
             if isAtFinger { out.append(.pointTo(start)) }
             out.append(.button(0, down: true))
-            out += drag(from: start, to: p, dt)
+            out += drag(from: start, to: p, now)
         case let .dragging(id):
             guard let p = points[id], let old = before[id], p != old else { break }
-            out += drag(from: old, to: p, dt)
+            out += drag(from: old, to: p, now)
         case let .pencil(id):
             guard let p = points[id], p != before[id] else { break }
             out.append(.pointTo(p))
-        case let .two(a, b, start, d0, _):
+        case let .two(a, b, start, d0, tapAt):
             let d = distance(a, b), m = middle(a, b)
             let spread = abs(d - d0), travel = hypot(m.x - start.x, m.y - start.y)
             if spread > Self.pinchSlop, spread > travel {
                 state = .pinching(a, b)
-                out += pinch(a, b, before)
+                out += pinch(from: start, distance: d0, to: m, distance: d)
             } else if travel > Self.slop {
                 state = .scrolling(a, b)
                 speed.reset()
                 if isAtFinger { out.append(.pointTo(start)) }
                 out += scroll(from: start, to: m, now)
+            } else if tapAt != nil, slipped {
+                state = .two(a, b, start: start, distance: d0, tapAt: nil)
             }
         case let .scrolling(a, b):
             let m = middle(a, b), old = middle(a, b, before)
             if m != old { out += scroll(from: old, to: m, now) }
-        case let .pinching(a, b): out += pinch(a, b, before)
-        case .idle, .tapped, .three, .over: break
+        case let .pinching(a, b):
+            out += pinch(from: middle(a, b, before), distance: distance(a, b, before), to: middle(a, b), distance: distance(a, b))
+        case .three: if slipped { state = .over }
+        case .idle, .tapped, .over: break
         }
         return out
     }
@@ -275,27 +279,22 @@ public struct TouchEngine: Sendable {
             out.append(.button(0, down: false))
         case let .two(a, _, _, _, at):
             state = .over
-            if now - at <= Self.tapTime {
+            if let at, now - at <= Self.tapTime {
                 if isAtFinger, let p = starts[a] { out.append(.pointTo(p)) }
                 out += [.button(1, down: true), .button(1, down: false)]
             }
-        case .scrolling:
+        case let .scrolling(a, b) where id == a || id == b:
             state = .over
             let v = speed.velocity(at: now)
             if v != .zero { out.append(.flingScroll(vx: v.x, vy: v.y)) }
-        case .pinching: state = .over
+        case let .pinching(a, b) where id == a || id == b: state = .over
         case let .three(at):
             state = .over
-            let still = order.allSatisfy { i in
-                guard let p = points[i], let s = starts[i] else { return true }
-                return !far(p, s)
-            }
-            if still, now - at <= Self.tapTime + 0.1 { out.append(.toggleKeyboard) }
+            if now - at <= Self.tapTime + 0.1 { out.append(.toggleKeyboard) }
         default: break
         }
         points[id] = nil
         starts[id] = nil
-        order.removeAll { $0 == id }
         if points.isEmpty, case .over = state { state = .idle }
         return out
     }
@@ -306,7 +305,6 @@ public struct TouchEngine: Sendable {
         state = .idle
         points = [:]
         starts = [:]
-        order = []
         (aimedUntil, isAimed) = (nil, false)
         return pressing ? [.button(0, down: false)] : []
     }
@@ -319,15 +317,21 @@ public struct TouchEngine: Sendable {
         return [.button(0, down: true)]
     }
 
-    private mutating func moveOne(from a: CGPoint, to b: CGPoint, _ dt: TimeInterval, _ now: TimeInterval) -> [TouchAction] {
+    private mutating func moveOne(from a: CGPoint, to b: CGPoint, _ now: TimeInterval) -> [TouchAction] {
+        if mode != .direct { return movePointer(from: a, to: b, now) }
         let dx = b.x - a.x, dy = b.y - a.y
-        if mode != .direct { return [.moveBy(dx: dx, dy: dy, seconds: dt)] }
         speed.add(dx, dy, now)
         return [pansPicture ? .pan(dx: dx, dy: dy) : .scroll(dx: dx, dy: dy)]
     }
 
-    private func drag(from a: CGPoint, to b: CGPoint, _ dt: TimeInterval) -> [TouchAction] {
-        isAtFinger ? [.pointTo(b)] : [.moveBy(dx: b.x - a.x, dy: b.y - a.y, seconds: dt)]
+    private mutating func drag(from a: CGPoint, to b: CGPoint, _ now: TimeInterval) -> [TouchAction] {
+        isAtFinger ? [.pointTo(b)] : movePointer(from: a, to: b, now)
+    }
+
+    private mutating func movePointer(from a: CGPoint, to b: CGPoint, _ now: TimeInterval) -> [TouchAction] {
+        let dt = max(now - motionStart, 0.001)
+        motionStart = now
+        return [.moveBy(dx: b.x - a.x, dy: b.y - a.y, seconds: dt)]
     }
 
     private mutating func scroll(from a: CGPoint, to b: CGPoint, _ now: TimeInterval) -> [TouchAction] {
@@ -335,16 +339,25 @@ public struct TouchEngine: Sendable {
         return [.scroll(dx: b.x - a.x, dy: b.y - a.y)]
     }
 
-    private func pinch(_ a: Int, _ b: Int, _ before: [Int: CGPoint]) -> [TouchAction] {
-        let d = distance(a, b), old = distance(a, b, before)
-        let m = middle(a, b), was = middle(a, b, before)
+    private func pinch(from was: CGPoint, distance old: CGFloat, to m: CGPoint, distance d: CGFloat) -> [TouchAction] {
         var out: [TouchAction] = []
+        // Zoom first: a fitted picture cannot pan until it has grown.
+        if d != old, old > 1, d > 1 { out.append(.zoom(factor: d / old, at: was)) }
         if m != was { out.append(.pan(dx: m.x - was.x, dy: m.y - was.y)) }
-        if d != old, old > 1, d > 1 { out.append(.zoom(factor: d / old, at: m)) }
         return out
     }
 
-    private func far(_ a: CGPoint, _ b: CGPoint) -> Bool { hypot(a.x - b.x, a.y - b.y) > Self.slop }
+    private func movedOne(_ a: CGPoint, _ b: CGPoint) -> Bool {
+        hypot(a.x - b.x, a.y - b.y) > (isAtFinger ? Self.slop : Self.pointerSlop)
+    }
+
+    /// Two fingers can move apart or turn without moving their midpoint.
+    private var slipped: Bool {
+        points.contains { id, p in
+            guard let s = starts[id] else { return false }
+            return hypot(p.x - s.x, p.y - s.y) > Self.slop
+        }
+    }
 
     private func middle(_ a: Int, _ b: Int, _ at: [Int: CGPoint]? = nil) -> CGPoint {
         let at = at ?? points

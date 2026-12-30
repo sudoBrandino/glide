@@ -21,6 +21,7 @@ pub const MAX_RECORD: usize = 32 * 1024 * 1024;
 #[derive(Debug)]
 pub enum CryptoError {
     BadRecordLength(usize),
+    CounterExhausted,
     DecryptFailed,
     Io(std::io::Error),
 }
@@ -29,6 +30,7 @@ impl fmt::Display for CryptoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CryptoError::BadRecordLength(n) => write!(f, "bad record length {n}"),
+            CryptoError::CounterExhausted => write!(f, "record counter exhausted"),
             CryptoError::DecryptFailed => write!(f, "record decryption failed"),
             CryptoError::Io(e) => write!(f, "{e}"),
         }
@@ -63,25 +65,29 @@ impl Sealer {
         self.counter
     }
     /// Encrypts `plaintext` into `out` as `u32 len || ciphertext || tag`, reusing `out`'s buffer.
-    pub fn seal_into(&mut self, plaintext: &[u8], out: &mut Vec<u8>) {
-        let body_len = plaintext.len() + TAG_LEN;
+    pub fn seal_into(&mut self, plaintext: &[u8], out: &mut Vec<u8>) -> Result<(), CryptoError> {
         out.clear();
+        // Never wrap to nonce zero, including in release builds. Check before copying plaintext.
+        let next = self.counter.checked_add(1).ok_or(CryptoError::CounterExhausted)?;
+        let body_len = plaintext.len() + TAG_LEN;
         out.reserve(4 + body_len);
         out.extend_from_slice(&(body_len as u32).to_le_bytes());
         out.extend_from_slice(plaintext);
         let nonce = nonce_for(self.counter);
-        self.counter += 1;
+        self.counter = next;
         let tag = self
             .cipher
             .encrypt_inout_detached(&Nonce::from(nonce), b"", (&mut out[4..]).into())
             .expect("chacha20poly1305 encrypt cannot fail");
         out.extend_from_slice(&tag);
+        Ok(())
     }
 
-    /// Returns the full record: `u32 len || ciphertext+tag`.
+    /// Returns the full record: `u32 len || ciphertext+tag`. For short exchanges and tests.
+    /// Long-lived senders use `seal_into` so exhaustion closes the connection.
     pub fn seal(&mut self, plaintext: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(4 + plaintext.len() + TAG_LEN);
-        self.seal_into(plaintext, &mut out);
+        self.seal_into(plaintext, &mut out).expect("record counter exhausted");
         out
     }
 }
@@ -105,6 +111,7 @@ impl Opener {
         if buf.len() < MIN_RECORD || buf.len() > MAX_RECORD {
             return Err(CryptoError::BadRecordLength(buf.len()));
         }
+        let next = self.counter.checked_add(1).ok_or(CryptoError::CounterExhausted)?;
         let ct_len = buf.len() - TAG_LEN;
         let (ct, tag_slice) = buf.split_at_mut(ct_len);
         let tag: [u8; TAG_LEN] = (*tag_slice).try_into().unwrap();
@@ -113,7 +120,7 @@ impl Opener {
             .decrypt_inout_detached(&Nonce::from(nonce), b"", ct.into(), &Tag::from(tag))
             .map_err(|_| CryptoError::DecryptFailed)?;
         buf.truncate(ct_len);
-        self.counter += 1;
+        self.counter = next;
         Ok(())
     }
 
@@ -235,6 +242,21 @@ mod tests {
     }
 
     #[test]
+    fn transport_counters_cannot_wrap() {
+        let key = crate::handshake::random32();
+        let (mut s, mut o) = (Sealer::new(&key), Opener::new(&key));
+        s.counter = u64::MAX - 1;
+        o.counter = u64::MAX - 1;
+        let mut wire = s.seal(b"last");
+        assert_eq!(o.open(&wire[4..]).unwrap(), b"last");
+        let mut body = wire[4..].to_vec();
+        assert!(matches!(s.seal_into(b"never sent", &mut wire), Err(CryptoError::CounterExhausted)));
+        assert!(wire.is_empty());
+        assert!(matches!(o.open_in_place(&mut body), Err(CryptoError::CounterExhausted)));
+        assert_eq!((s.counter(), o.counter()), (u64::MAX, u64::MAX));
+    }
+
+    #[test]
     fn in_place_seal_and_open_reuse_buffers() {
         let key: [u8; 32] = std::array::from_fn(|i| (i * 7) as u8);
         let mut s = Sealer::new(&key);
@@ -244,7 +266,7 @@ mod tests {
         let mut plain = Vec::with_capacity(1024);
         let plain_ptr = plain.as_ptr();
         for msg in [b"a".as_slice(), b"hello world", &[0x5Au8; 512]] {
-            s.seal_into(msg, &mut wire);
+            s.seal_into(msg, &mut wire).unwrap();
             assert_eq!(wire.as_ptr(), wire_ptr, "seal_into should reuse capacity");
             let mut cur = Cursor::new(wire.as_slice());
             o.read_record_into(&mut cur, &mut plain).unwrap();
@@ -252,7 +274,7 @@ mod tests {
             assert_eq!(plain.as_slice(), msg);
         }
         // Tampered in-place buffer fails and leaves counter untouched.
-        s.seal_into(b"tamper test", &mut wire);
+        s.seal_into(b"tamper test", &mut wire).unwrap();
         let mut body = wire[4..].to_vec();
         body[0] ^= 0x80;
         let before = o.counter();

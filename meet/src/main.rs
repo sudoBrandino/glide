@@ -31,7 +31,7 @@ fn run(args: &[&str]) -> Result<(), String> {
                 [url, "--docker"] | ["--docker", url] => (url, Https::Docker),
                 _ => return Err(HELP.into()),
             };
-            let text = config::template(url.trim_end_matches('/'), https);
+            let text = config::template(config::server_url(url)?, https);
             Config::parse(&text)?;
             print!("{text}");
             Ok(())
