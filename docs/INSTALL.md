@@ -159,8 +159,8 @@ this computer to be controlled*, walks through the permissions, the
 connection (the PC's address is optional: the Mac listens either way) and pairing; `--help` lists
 its options. It updates the copy that is already installed, in `/Applications` or
 `~/Applications`, else installs to `~/Applications`; if that copy started at login as a login item,
-the LaunchAgent takes over from it. With Homebrew, run `glide-setup`
-again after each `brew upgrade`: Homebrew stops Glide and removes its start at login then. `install.ps1` downloads
+the LaunchAgent takes over from it. If other computers control this Mac, run `glide-setup`
+again after each Homebrew upgrade to restore hosting and start at login. `install.ps1` downloads
 `Glide-<version>-windows-x64.zip`, checks it against `SHA256SUMS`, installs `Glide.exe` where an
 existing Glide lives (a 0.7 viewer's folder included), saves the address of a computer to control (optional) in
 Glide's settings, adds the **Glide** firewall rule (TCP 7421) and, with `-Reverse` (the Mac
@@ -535,6 +535,15 @@ same under **Updates**, with **Look now**. It waits until nobody uses Glide on t
 doesn't run well, the old one comes back by itself. That version is offered again after three days, and
 Settings lets you try it before. Pairings, settings and "open at login" stay.
 
+On a Mac, choose **Glide → Check for Updates…** or use the same command under Glide’s menu bar icon.
+This checks once, even if daily checks are off. If the menu already shows a version, select it to read
+the release notes and choose **Update** or **Check Again**. During an update, the menu shows progress.
+
+**With Homebrew on a Mac.** Choose **Update with Homebrew…** in either menu, then **Copy Command**.
+Finish sessions and file transfers and quit Glide. In Terminal, run `brew upgrade --cask glide-host`.
+If this Mac allows remote control, the copied command adds `&& glide-setup` to restore the login item
+and restart hosting after a successful upgrade. On a viewer-only Mac, just reopen Glide.
+
 **The other computer, from here.** If the computer you control has an older Glide, the session's menu has
 **Update Glide There**. It gets the new version itself, restarts Glide, and you are connected again. It doesn't
 work while somebody there uses Glide to control another computer, while files are on their way, or in a session
@@ -556,8 +565,8 @@ you restart:** macOS doesn't start the new app at login until it has run once.
 place, with **Install** and its version. If you would rather drag it to Applications, quit Glide first (menu bar → **Quit
 Glide**). Otherwise macOS refuses, because the item "Glide" is in use.
 
-**With the installer.** Run the installer again (`install.sh` or `install.ps1`, see [Quick install](#quick-install)), or
-`brew upgrade glide-host && glide-setup`. An update restarts Glide, which ends any session it
+**With the installer.** Run the installer again (`install.sh` or `install.ps1`, see [Quick install](#quick-install)).
+An update restarts Glide, which ends any session it
 runs: a computer controlling this one, or this one controlling another. If a session is live,
 the installer says who is connected and asks before it goes on. On a Mac, files that are being
 copied count as well, also without a session; a window with another computer's files that is only

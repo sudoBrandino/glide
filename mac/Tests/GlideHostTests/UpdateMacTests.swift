@@ -101,10 +101,13 @@ import Testing
         #expect(!folder.exists)
     }
 
-    @Test func onlyAReleasedAppUpdatesItself() {
+    @MainActor @Test func onlyAReleasedAppUpdatesItself() {
         // The tests run from no app at all.
         #expect(!AppUpdates.shared.by.isGlide)
-        #expect(AppUpdates.shared.card.daily == nil && AppUpdates.shared.fromViewers == nil && AppUpdates.shared.offered == nil)
+        #expect(AppUpdates.shared.card.daily == nil && AppUpdates.shared.fromViewers == nil)
+        let item = NSMenuItem()
+        AppUpdates.shared.configure(item)
+        #expect((item.representedObject as? UpdateChoice) == .showUpdates)
         #expect(!AppUpdates.mustWait && !AppUpdates.isOn && !AppUpdates.shared.keys.isComplete)
     }
 

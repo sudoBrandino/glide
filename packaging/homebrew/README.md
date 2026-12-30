@@ -10,6 +10,10 @@ glide-setup        # to let this Mac be controlled: the switch, start at login, 
 The token is still `glide-host`, the host app's cask before 0.8, so `brew upgrade` moves existing
 installs from `Glide Host.app` to `Glide.app`.
 
+In Glide, **Update with Homebrew…** opens Settings with a command to copy into Terminal.
+For a viewer, it’s `brew upgrade --cask glide-host`. When this Mac allows control, Glide adds
+`&& glide-setup` to restore hosting after the upgrade. Glide never runs Homebrew itself.
+
 The cask lives in a separate tap repository, `sudoBrandino/homebrew-glide`, as
 `Casks/glide-host.rb`. This folder holds its template, `glide-host.rb.in`.
 

@@ -56,8 +56,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     private let loginWarningItem = NSMenuItem(title: "⚠︎ Glide Won't Start at Login…", action: #selector(showThisComputer), keyEquivalent: "")
     /// Another computer gave this Mac a server; opens Settings, which says more and can turn it off.
     private let awayItem = NSMenuItem(title: "", action: #selector(showThisComputer), keyEquivalent: "")
-    /// "Update to Glide 1.0.1…", when there is one.
-    private let updateItem = NSMenuItem(title: "", action: #selector(showUpdate), keyEquivalent: "")
+    private let updateItem = NSMenuItem(title: "", action: #selector(showUpdate(_:)), keyEquivalent: "")
     /// Last security event (rejected viewer, paired, v1 viewer).
     private let noteItem = NSMenuItem()
     /// "Managed by Example Corp" (Glide Cloud, ENTERPRISE.md).
@@ -170,9 +169,6 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         awayItem.target = self
         awayItem.isHidden = true
         menu.addItem(awayItem)
-        updateItem.target = self
-        updateItem.isHidden = true
-        menu.addItem(updateItem)
         tailscaleItem.target = self
         tailscaleItem.isHidden = true
         tailscaleItem.toolTip = "Click to copy this Mac's Tailscale address"
@@ -260,6 +256,8 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
         add("Open Glide", #selector(openApp))
         add("Settings…", #selector(showSettings)).keyEquivalent = ","
+        updateItem.target = self
+        menu.addItem(updateItem)
         add("Open Log", #selector(openLog))
         menu.addItem(withTitle: "Glide \(GlideVersion.display)", action: nil, keyEquivalent: "").isEnabled = false
         menu.addItem(.separator())
@@ -349,9 +347,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         loginWarningItem.isHidden = !Hosting.shared.wontStartAtLogin
         awayItem.isHidden = s.awayNotice == nil
         if let n = s.awayNotice { awayItem.title = n.short }
-        let newer = AppUpdates.shared.offered
-        updateItem.title = newer.map { "Update to Glide \($0)…" } ?? ""
-        updateItem.isHidden = newer == nil
+        AppUpdates.shared.configure(updateItem)
 
         if let n = s.note {
             let t = DateFormatter.localizedString(from: n.at, dateStyle: .none, timeStyle: .short)
@@ -659,7 +655,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         actions.disconnect(id)
     }
 
-    @objc private func showUpdate() { Hosting.shared.actions.showSettings(.general) }
+    @objc private func showUpdate(_ sender: NSMenuItem) { AppUpdates.shared.openFromMenu(sender) }
     @objc private func showThisComputer() { Hosting.shared.actions.showSettings(.thisComputer) }
 
     @objc private func copyTailscaleAddress() {

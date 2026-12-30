@@ -53,6 +53,8 @@ final class SettingsModel: ObservableObject {
 
     let actions: Actions
     @Published var tab: Tab = .general
+    /// Opening Updates explicitly should bring the top of General back into view.
+    @Published var generalID = UUID()
     /// host.json as last read (defaults when there is none).
     @Published private(set) var config = HostConfig()
     /// host.json exists but can't be read: nothing is saved until it's fixed.
@@ -560,7 +562,7 @@ struct SettingsView: View {
                     .padding([.horizontal, .top], 16)
             }
             TabView(selection: $m.tab) {
-                general.tabItem { Label("General", systemImage: SettingsModel.Tab.general.symbol) }.tag(SettingsModel.Tab.general)
+                general.id(m.generalID).tabItem { Label("General", systemImage: SettingsModel.Tab.general.symbol) }.tag(SettingsModel.Tab.general)
                 thisComputer.tabItem { Label("This Computer", systemImage: SettingsModel.Tab.thisComputer.symbol) }.tag(SettingsModel.Tab.thisComputer)
                 displayTab.tabItem { Label("Display", systemImage: SettingsModel.Tab.display.symbol) }.tag(SettingsModel.Tab.display)
                 sharing.tabItem { Label("Sharing", systemImage: SettingsModel.Tab.sharing.symbol) }.tag(SettingsModel.Tab.sharing)
@@ -668,7 +670,12 @@ struct SettingsView: View {
     private var general: some View {
         let v = m.viewer
         return Form {
-            UpdateSection(model: updates)
+            UpdateSection(model: updates, hosting: m.allowControl) { command in
+                NSPasteboard.general.clearContents()
+                m.notice = NSPasteboard.general.setString(command, forType: .string)
+                    ? "Copied the Homebrew command." : "Couldn’t copy the command. Select it and press ⌘C."
+            }
+            .onAppear { updates.refresh() }
             viewerOrganization
             Section {
                 if let p = m.viewerProblem {
@@ -1212,6 +1219,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     func show(tab: SettingsModel.Tab? = nil) {
+        if tab == .general { model.generalID = UUID() }
         if let tab { model.tab = tab }
         model.start()
         AppWindows.opened()

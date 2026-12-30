@@ -241,6 +241,8 @@ public struct UpdateDoing: Equatable, Sendable {
     public var waiting = false
     /// More about a failure.
     public var why = ""
+    /// Retrying a failed check must never install a version, even if one is cached.
+    public var checkOnly = false
     public init(_ step: UpdateStep? = nil, percent: UInt8 = 0, version: String = "", waiting: Bool = false, why: String = "") {
         self.step = step; self.percent = percent; self.version = version; self.waiting = waiting; self.why = why
     }
@@ -445,7 +447,10 @@ public final class Updater: @unchecked Sendable {
         } catch {
             let f = error as? UpdateFailure ?? UpdateFailure(.unchecked, Self.text(error))
             log(s, f.why)
-            if !quiet { end = UpdateDoing(f.step, why: f.why) }
+            if !quiet {
+                end = UpdateDoing(f.step, why: f.why)
+                end.checkOnly = true
+            }
         }
         set(s, end)
     }

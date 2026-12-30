@@ -95,7 +95,9 @@ say so.**
 - The computer list shows one question, once: *Let Glide look for new versions?* It says that Glide then asks
   GitHub once a day, and that GitHub sees your IP address, as with any download. **Yes** or **No thanks**.
   Until it is answered, nothing is sent. It doesn't block anything, and Settings can change it.
-- **Look now** in Settings works whatever the answer was.
+- **Look now** in Settings works whatever the answer was. On Mac, **Check for Updates…** in either
+  menu and **Check Again** beside an available release do the same. Retrying a failed check only
+  asks for the list, even when an older check found a release.
 - The request is a plain download of a public file. It carries no version, system, name, number or cookie, and
   its `User-Agent` is just `Glide`.
 - Updating the other computer makes *that* computer ask GitHub. Pressing the button there is the consent.

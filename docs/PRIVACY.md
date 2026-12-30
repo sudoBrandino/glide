@@ -139,7 +139,7 @@ Glide asks about new versions, and gets them, only in these cases:
 | When | What it asks GitHub for |
 |---|---|
 | Once a day, if you answered **Yes** to *Let Glide look for new versions?* | the public list of the newest version |
-| You press **Look now** or **Update** | the list, and for an update the new version |
+| You choose to check for updates, install an update or retry either action | the list, and for an update the new version |
 | A computer you paired asks this one to update itself, and you allow that here | the same |
 
 Until you answer, nothing is sent. The request is a plain download of a public file: it has no version,
