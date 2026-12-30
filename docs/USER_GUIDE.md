@@ -36,11 +36,12 @@ Security v2 ([`PROTOCOL.md`](PROTOCOL.md) §1–2):
 
 ### Pairing (once per viewer)
 
-1. On the computer you want to control, open the pairing window, which stays open for 2 minutes. On a Mac:
-   **Settings → This Computer → Pair New Viewer…**, or the same in Glide's menu-bar icon, or `glide-host --pair` in a
-   terminal. On a Windows PC: **This computer → Pair a computer**. On Linux: `glide host pair`.
-2. Start/reconnect the viewer. It shows a 6-digit code. A Mac shows the same code in an alert (or the terminal asks you
-   to type it). A Windows or Linux PC asks you to type it there.
+1. On the computer you want to control, open **Settings → This computer** and turn on **Allow this computer to be controlled**.
+   Choose **Pair a computer** on Windows or Linux, or **Pair New Viewer…** on a Mac. Pairing stays open for 2 minutes.
+   You can also open pairing with `glide host pair` on Linux or `glide-host --pair` on a Mac.
+2. On the computer you sit at, choose **Add computer**, select the nearby computer or enter its address, then choose
+   **Add and connect**. If it is already listed, choose **Pair** (**Connect** on a Mac). The viewer shows a 6-digit code.
+   A Mac host shows the same code in an alert (or the terminal asks you to type it). A Windows or Linux host asks you to type it there.
 3. Confirm on **both** sides only if the codes match. The keys are then pinned; later connections
    need no interaction.
 

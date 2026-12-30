@@ -135,6 +135,40 @@ import Testing
         #expect(editor.nearby?.frame.width == address.frame.width)
     }
 
+    @Test func firstRunOpensHostSettingsWithoutConnecting() throws {
+        var config = ViewerConfig()
+        let list = ConnectionListController(load: { config })
+        defer { list.window.setFrameAutosaveName("") }
+        var settings = 0, connections = 0
+        list.onThisComputer = { settings += 1 }
+        list.onConnect = { _ in connections += 1 }
+        let buttons = views(NSButton.self, in: list.window.contentView)
+        let host = try #require(buttons.first { $0.title == "Set Up This Mac…" })
+        let add = try #require(buttons.first { $0.title == "Add Computer…" && $0.keyEquivalent == "\r" })
+        #expect(!host.isHiddenOrHasHiddenAncestor && !add.isHiddenOrHasHiddenAncestor)
+        host.performClick(nil)
+        #expect(settings == 1 && connections == 0)
+        config.connections = [SavedConnection(name: "Desk", address: "desk.local")]
+        list.reload()
+        #expect(host.isHiddenOrHasHiddenAncestor && add.keyEquivalent.isEmpty)
+    }
+
+    @Test func addingCanAlsoConnectButEditingOnlySaves() throws {
+        let draft = ConnectionDraft(address: "desk.local")
+        let editor = ConnectionEditor(title: "Add Computer", saveTitle: "Add", draft: draft, groups: [], looksNearby: true, offerConnect: true)
+        var choices: [Bool] = []
+        editor.onSave = { _, connect in choices.append(connect); return nil }
+        let buttons = views(NSButton.self, in: editor.panel.contentView)
+        let primary = try #require(buttons.first { $0.keyEquivalent == "\r" })
+        #expect(primary.title == "Add and Connect")
+        let only = try #require(buttons.first { $0.title == "Add Only" })
+        only.performClick(nil)
+        primary.performClick(nil)
+        #expect(choices == [false, true])
+        let edit = ConnectionEditor(title: "Edit", saveTitle: "Save", draft: draft, groups: [])
+        #expect(views(NSButton.self, in: edit.panel.contentView).first { $0.keyEquivalent == "\r" }?.title == "Save")
+    }
+
     /// It said "Can't listen on port 7420" for up to half a minute after Glide was listening again.
     @Test func theBottomLineFollowsTheHost() async throws {
         let list = ConnectionListController(load: { ViewerConfig() })

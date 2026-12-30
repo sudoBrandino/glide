@@ -187,7 +187,13 @@ impl Page {
                 self.refresh(hub, Some(id));
             }
             Action::Test { address, turn } => self.test(&address, turn),
-            Action::Save { editing, draft } => self.save(hub, editing, &draft),
+            Action::Save { editing, draft } => {
+                self.save(hub, editing, &draft);
+            }
+            Action::AddAndConnect(draft) => {
+                let id = self.save(hub, None, &draft)?;
+                return self.connect(&id, hub);
+            }
             Action::Cancel(id) => {
                 hub.cancel(&id);
                 self.refresh(hub, Some(id));
@@ -269,10 +275,11 @@ impl Page {
         });
     }
 
-    fn save(&mut self, hub: &Hub, editing: Option<String>, draft: &Draft) {
+    fn save(&mut self, hub: &Hub, editing: Option<String>, draft: &Draft) -> Option<String> {
         // Nobody can connect to this window, so it has to know where the other computer is.
         if draft.address.trim().is_empty() {
-            return self.view.refused(Field::Address, "Enter the computer’s address.".into());
+            self.view.refused(Field::Address, "Enter the computer’s address.".into());
+            return None;
         }
         let mut store = store();
         let mut res = logic::validate(&store.config, draft, editing.as_deref()).map(|_| String::new());
@@ -284,15 +291,20 @@ impl Page {
                 }
             });
             if let Err(e) = saved {
-                return self.view.refused(Field::Address, format!("Glide couldn’t save this: {e}"));
+                self.view.refused(Field::Address, format!("Glide couldn’t save this: {e}"));
+                return None;
             }
         }
         match res {
             Ok(id) => {
                 self.view.saved();
-                self.show(hub, id);
+                self.show(hub, id.clone());
+                Some(id)
             }
-            Err((field, why)) => self.view.refused(field, why),
+            Err((field, why)) => {
+                self.view.refused(field, why);
+                None
+            }
         }
     }
 }

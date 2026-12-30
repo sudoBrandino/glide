@@ -412,7 +412,14 @@ impl Connections {
             Action::AskUnpair(id) => self.ask_unpair(id),
             Action::Unpair(id) => self.unpair(id),
             Action::Test { address, turn } => self.test(h, &address, turn),
-            Action::Save { editing, draft } => self.save(editing, &draft),
+            Action::Save { editing, draft } => {
+                self.save(editing, &draft);
+            }
+            Action::AddAndConnect(draft) => {
+                if let Some(id) = self.save(None, &draft) {
+                    self.connect(h, &id, false);
+                }
+            }
             Action::Wake(id) => self.wake(&id),
             Action::Cancel(id) => {
                 if let Some(side) = app_side() {
@@ -670,10 +677,10 @@ impl Connections {
         });
     }
 
-    fn save(&self, editing: Option<String>, draft: &Draft) {
+    fn save(&self, editing: Option<String>, draft: &Draft) -> Option<String> {
         let mut res = logic::validate(&snapshot(), draft, editing.as_deref()).map(|_| (String::new(), false));
         if res.is_ok() {
-            update_store(|c| {
+            let saved = super::app::update_store_or_undo(|c| {
                 res = match &editing {
                     Some(id) => logic::update(c, id, draft).map(|changed| (id.clone(), changed)),
                     None => {
@@ -683,6 +690,10 @@ impl Connections {
                     }
                 }
             });
+            if let Err(e) = saved {
+                self.view.borrow_mut().refused(Field::Address, format!("Glide couldn’t save this: {e}"));
+                return None;
+            }
         }
         match res {
             Ok((id, changed)) => {
@@ -690,9 +701,13 @@ impl Connections {
                     self.note_restart();
                 }
                 self.view.borrow_mut().saved();
-                self.show(id);
+                self.show(id.clone());
+                Some(id)
             }
-            Err((field, why)) => self.view.borrow_mut().refused(field, why),
+            Err((field, why)) => {
+                self.view.borrow_mut().refused(field, why);
+                None
+            }
         }
     }
 

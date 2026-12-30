@@ -90,8 +90,8 @@ window lists your computers.
 2. Open Glide from Applications. macOS asks once whether to open an app from the internet. Only before 1.0,
    which wasn't notarized, it says it can't check it: open **System Settings → Privacy &
    Security**, scroll down and click **Open Anyway**.
-3. Glide opens to your list of computers. To control this Mac from the PC, open **Glide →
-   Settings… → This Computer** and turn on **Allow this computer to be controlled**. Glide then
+3. Glide opens to your list of computers. To control this Mac from the PC, choose **Set Up This Mac…** or open
+   **Glide → Settings… → This Computer** and turn on **Allow this computer to be controlled**. Glide then
    starts at login, keeps running in the menu bar when its windows are closed, and asks for:
    - **Screen Recording → Allow…**, switch on Glide, then **Restart Glide** when it offers it.
    - **Accessibility → Allow…**, switch on Glide. On macOS 27 this has another name, and more steps from 27.3 on:
@@ -128,10 +128,11 @@ registers it again (replacing it from inside Glide does this for you).
      adds the Start menu entry and the firewall rule, and asks for the address of the computer you want to control.
 
    Organizations use the `.msi` ([DEPLOYMENT.md](DEPLOYMENT.md)).
-2. In the Glide window, choose **Add computer** and enter the other computer's address. Your Tailscale devices are in the
-   list already.
-3. Start pairing on the other computer, then click **Pair** next to it here. Glide shows six digits:
-   [what to do with them](#41-pair-once). After that the button says **Connect**. Each computer opens in a window of its own.
+2. Choose what you want to do on this PC.
+   - **Use this PC from elsewhere.** Choose **Set up this computer** and follow [the Windows host steps](WINDOWS_HOST.md#set-up-both-directions).
+   - **Control another computer from here.** Start pairing on that computer first. Choose **Add computer** here,
+     select the nearby computer or type its address, then choose **Add and connect**. If it's already in the list,
+     choose **Pair**. [Check the six digits](#41-pair-once). After that the button says **Connect**.
 
 Glide stays in the notification area: its icon opens the window and lists your computers. To
 have the window open when you sign in, turn on **Open Glide when I sign in** (Settings →
@@ -421,8 +422,9 @@ There are no passwords. Two computers are paired once, with a 6-digit code:
      menu bar, for example over SSH: `~/Applications/Glide.app/Contents/MacOS/glide-host --pair`.)
    - **Windows:** **This computer → Pair a computer**.
    - **Linux:** **This computer → Pair a computer**, or `glide host pair` in a terminal.
-2. On the computer you sit at, click **Pair** next to the other one (on a Mac, **Connect**), or let it reconnect (see
-   [4.2](#42-choose-who-connects)). It shows six digits.
+2. On the computer you sit at, choose **Add computer**, select the other computer or enter its address, then choose
+   **Add and connect**. **Add only** saves it for later. For a computer already in the list, choose **Pair** (on a Mac,
+   **Connect**) or let it reconnect (see [4.2](#42-choose-who-connects)). It shows six digits.
 3. **A Mac you want to control shows six digits too:** compare them, and confirm on both sides if they are the same.
    **A Windows or Linux PC asks for them:** type them there, then confirm on the computer you sit at. If they don't match, or the
    PC refuses them, cancel: something else answered.

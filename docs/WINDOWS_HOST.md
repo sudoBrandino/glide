@@ -13,7 +13,7 @@ Mac host, and the Mac viewer is a Noise **initiator** like the Windows viewer.
 
 ## Set up both directions
 
-1. On Windows, open **Glide** (Start menu) and click **This computer**, or
+1. On Windows, open **Glide** (Start menu) and click **Set up this computer** or **This computer**, or
    choose **This computer…** from the Glide icon in the notification area. Turn on **Allow
    this computer to be controlled**. Glide starts its host agent, shows where it listens
    (with this PC's Tailscale name first, if it has one), and starts Glide at sign-in for as
@@ -22,8 +22,9 @@ Mac host, and the Mac viewer is a Noise **initiator** like the Windows viewer.
    and port before approving the Windows administrator prompt. **Check again** refreshes
    the result. Glide and its host agent keep running as your usual user.
 3. Click **Pair a computer** on the PC (This computer, or the tray menu). The other computer has 2 minutes to connect.
-4. Open Glide on the other computer. If the PC isn't in its list yet, add it by its address. Then click **Connect** (on
-   Windows and Linux: **Pair**). It shows six digits. Type them on the PC, and confirm on the other computer. If the
+4. Open Glide on the other computer. Choose **Add computer**, select the PC or type its address, then choose **Add and connect**.
+   If it's already listed, choose **Connect** on Mac or **Pair** on Windows and Linux.
+   It shows six digits. Type them on the PC, and confirm on the other computer. If the
    PC refuses them, cancel. Paired computers are listed under This computer, with **Unpair**.
 
 If they don't reach each other, **More → Test Connection** in the Mac's list tries the PC's TCP port without starting a session.

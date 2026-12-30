@@ -392,7 +392,7 @@ struct SetupView: View {
                 EmptyView()
             })
         }
-        if open { detail = "Pairing is open for 2 minutes. Open Glide on the other computer: both screens show the same code; confirm on both." + PairingAnnouncement.why(s) }
+        if open { detail = "Pairing is open for 2 minutes. Connect to this Mac in Glide on the other computer. If it isn’t listed, choose Add Computer. Confirm on both screens only if the codes match." + PairingAnnouncement.why(s) }
         else if m.paired.isEmpty { detail = "The other computer proves who it is once, with a code shown on both screens. After that it connects on its own." }
         else { detail = "Paired: " + m.paired.map(\.name).joined(separator: ", ") + "." }
         return AnyView(Row(state: m.paired.isEmpty ? (open ? .waiting : .todo) : .done, title: "Pair the other computer", detail: detail) {

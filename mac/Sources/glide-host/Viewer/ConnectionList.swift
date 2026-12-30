@@ -52,7 +52,7 @@ struct PickerContents {
 /// Return) and a More menu with Edit, Duplicate, Favorite, Copy Address, Test Connection, Unpair
 /// and Remove (the same actions as the row's context menu); the footer says what this computer is
 /// doing (Settings → This Computer). It mirrors the Windows viewer's Connections window. Nothing is
-/// dialed until the user chooses Connect or Test Connection. All rules (validation, row order,
+/// dialed until the user chooses Connect, Add and Connect or Test Connection. All rules (validation, row order,
 /// what Remove forgets) live in GlideCore (`ViewerConnections.swift`); this is a view of them.
 final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSMenuDelegate,
     NSWindowDelegate
@@ -81,6 +81,8 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     private let emptyTitle = NSTextField(labelWithString: "")
     private let empty = NSTextField(wrappingLabelWithString: "")
     private let emptyAdd = NSButton(title: "Add Computer…", target: nil, action: nil)
+    private let emptyHost = NSButton(title: "Set Up This Mac…", target: nil, action: nil)
+    private let emptyActions = NSStackView()
     /// What the selected computer needs (or the Test Connection result), beside Connect.
     private let setupHint = NSTextField(wrappingLabelWithString: "")
     private var testConnection: NWConnection?
@@ -195,6 +197,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         favoritesOnly.setAccessibilityLabel("Show only favorite saved computers")
 
         for (b, symbol, sel) in [(addButton, "plus", #selector(addClicked(_:))), (emptyAdd, "plus", #selector(addClicked(_:))),
+                                 (emptyHost, "desktopcomputer", #selector(thisComputerClicked(_:))),
                                  (moreButton, "ellipsis.circle", #selector(moreClicked(_:)))] {
             b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
             b.imagePosition = .imageLeading
@@ -218,7 +221,11 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         empty.alignment = .center
         empty.textColor = .secondaryLabelColor
         empty.preferredMaxLayoutWidth = 360
-        for v in [emptyIcon, emptyTitle, empty, emptyAdd] as [NSView] { emptyView.addArrangedSubview(v) }
+        emptyHost.toolTip = "Open This Computer settings to allow control from another computer"
+        emptyActions.orientation = .horizontal
+        emptyActions.addArrangedSubview(emptyAdd)
+        emptyActions.addArrangedSubview(emptyHost)
+        for v in [emptyIcon, emptyTitle, empty, emptyActions] as [NSView] { emptyView.addArrangedSubview(v) }
         emptyView.orientation = .vertical
         emptyView.alignment = .centerX
         emptyView.spacing = 8
@@ -324,7 +331,9 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         w.initialFirstResponder = table
         search.nextKeyView = favoritesOnly
         favoritesOnly.nextKeyView = addButton
-        addButton.nextKeyView = table
+        addButton.nextKeyView = emptyAdd
+        emptyAdd.nextKeyView = emptyHost
+        emptyHost.nextKeyView = table
         table.nextKeyView = moreButton
         moreButton.nextKeyView = orgButton
         orgButton.nextKeyView = connectButton
@@ -387,7 +396,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     }
 
     /// Re-reads viewer.json and redraws, keeping the selection (or selecting `select`).
-    func reload(select: String? = nil) {
+    func reload(select: String? = nil, revealAdded: Bool = false) {
         let keep = select ?? selectedRow?.id ?? selectedTailscale.map { "ts:" + $0.id } ?? selectedCloud.map { "cloud:" + $0.id }
         // A file that can't be read is reported in the list itself, not with an alert: this runs
         // whenever the window becomes key, which closing an alert would trigger again.
@@ -402,6 +411,8 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
             table.reloadData()
             table.deselectAll(nil)
             addButton.isEnabled = false
+            addButton.isHidden = false
+            subtitle.isHidden = true
             orgButton.isHidden = true
             emptyAdd.keyEquivalent = ""
             connectButton.keyEquivalent = ""
@@ -411,6 +422,11 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
             return
         }
         addButton.isEnabled = true
+        // Add and Connect must reveal the saved row without discarding a useful Favorites filter.
+        if revealAdded, let select, let added = config.connections.first(where: { $0.id == select }) {
+            search.stringValue = ""
+            if !added.favorite { favoritesOnly.state = .off }
+        }
         let filter = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let status = ManagedViewer.shared.lanBlockedReason == nil ? tailscaleStatus : nil
         let contents = PickerContents(config: config, status: status, filter: filter)
@@ -462,9 +478,11 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
             table.deselectAll(nil)
         }
         let noComputers = filter.isEmpty && config.connections.isEmpty && !ManagedViewer.shared.isManaged && tsCount == 0
+        addButton.isHidden = noComputers
+        subtitle.isHidden = !onlyFavorites && target == nil
         if noComputers {
-            showEmpty("display.2", "No computers yet",
-                      "Add a computer running Glide by its name or address. With Tailscale on, the computers of your tailnet appear here too.", add: true)
+            showEmpty("display.2", "Connect two computers",
+                      "Open Glide on both computers. Set up the one you want to control, then add it on the other computer.", add: true)
         } else if onlyFavorites, items.isEmpty {
             if filter.isEmpty {
                 showEmpty("star", "No favorites yet", "Turn off Favorites only, select a computer, then choose More → Add to Favorites.", add: false)
@@ -486,7 +504,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         emptyIcon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
         emptyTitle.stringValue = title
         empty.stringValue = text
-        emptyAdd.isHidden = !add
+        emptyActions.isHidden = !add
         emptyView.isHidden = false
     }
 
@@ -950,7 +968,8 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         if !window.isVisible { show() }
         // A new computer that isn't known yet: those that wait to be paired are one click away.
         let looks = editing == nil && draft.address.isEmpty && ManagedViewer.shared.lanBlockedReason == nil
-        let e = ConnectionEditor(title: title, saveTitle: saveTitle, draft: draft, groups: config.connectionGroups, looksNearby: looks)
+        let e = ConnectionEditor(title: title, saveTitle: saveTitle, draft: draft, groups: config.connectionGroups,
+                                 looksNearby: looks, offerConnect: looks && !ManagedViewer.shared.isManaged)
         if looks {
             let b = NearbyBrowser()
             b.onChange = { [weak self, weak e, weak b] in
@@ -960,7 +979,8 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
             nearby = b
             b.start()
         }
-        e.onSave = { [weak self] d in
+        var connectID: String?
+        e.onSave = { [weak self] d, connect in
             guard let self else { return nil }
             var failure: ConnectionDraftError?
             var newID: String?
@@ -976,16 +996,25 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
             }
             if let err { return ConnectionDraftError(.name, "Can't save viewer.json: \(err)") }
             if let failure { return failure }
-            self.reload(select: newID ?? editing?.id)
+            connectID = connect ? newID : nil
+            self.reload(select: newID ?? editing?.id, revealAdded: connectID != nil)
             return nil
         }
         e.onClose = { [weak self] in
-            self?.editor = nil
-            self?.nearby?.stop()
-            self?.nearby = nil
+            guard let self else { return }
+            self.editor = nil
+            self.nearby?.stop()
+            self.nearby = nil
+            // Let the sheet close before opening a session. A reload can select a fallback row.
+            if let connectID { self.connectAdded(connectID) }
         }
         editor = e
         e.begin(on: window)
+    }
+
+    func connectAdded(_ connectID: String) {
+        guard selectedRow?.id == connectID else { return }
+        connectClicked(nil)
     }
 
     @objc private func duplicateClicked(_ sender: Any?) {
@@ -1173,10 +1202,10 @@ final class ConnectionEditor: NSObject {
     let nearby: NearbyView?
     private weak var parent: NSWindow?
     /// Returns nil when saved (the sheet closes), else the problem to show.
-    var onSave: ((ConnectionDraft) -> ConnectionDraftError?)?
+    var onSave: ((ConnectionDraft, Bool) -> ConnectionDraftError?)?
     var onClose: (() -> Void)?
 
-    init(title: String, saveTitle: String, draft: ConnectionDraft, groups: [String], looksNearby: Bool = false) {
+    init(title: String, saveTitle: String, draft: ConnectionDraft, groups: [String], looksNearby: Bool = false, offerConnect: Bool = false) {
         nearby = looksNearby ? NearbyView(frame: .zero) : nil
         panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 250), styleMask: [.titled], backing: .buffered, defer: false)
         panel.title = title
@@ -1236,9 +1265,14 @@ final class ConnectionEditor: NSObject {
 
         let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelClicked(_:)))
         cancel.keyEquivalent = "\u{1b}"
-        let save = NSButton(title: saveTitle, target: self, action: #selector(saveClicked(_:)))
+        let save = NSButton(title: offerConnect ? "Add and Connect" : saveTitle, target: self,
+                            action: offerConnect ? #selector(addAndConnect(_:)) : #selector(saveClicked(_:)))
         save.keyEquivalent = "\r"
-        let buttons = NSStackView(views: [NSView(), cancel, save])
+        let buttons = NSStackView(views: [NSView(), cancel])
+        if offerConnect {
+            buttons.addArrangedSubview(NSButton(title: "Add Only", target: self, action: #selector(saveClicked(_:))))
+        }
+        buttons.addArrangedSubview(save)
         buttons.translatesAutoresizingMaskIntoConstraints = false
 
         let content = NSView()
@@ -1281,8 +1315,11 @@ final class ConnectionEditor: NSObject {
                         favorite: favorite.state == .on)
     }
 
-    @objc private func saveClicked(_ sender: Any?) {
-        guard let problem = onSave?(draft) else {
+    @objc private func saveClicked(_ sender: Any?) { save(connect: false) }
+    @objc private func addAndConnect(_ sender: Any?) { save(connect: true) }
+
+    private func save(connect: Bool) {
+        guard let problem = onSave?(draft, connect) else {
             parent?.endSheet(panel, returnCode: .OK)
             return
         }

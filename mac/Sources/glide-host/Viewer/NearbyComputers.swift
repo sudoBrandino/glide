@@ -70,7 +70,7 @@ extension NearbyBrowser: NetServiceBrowserDelegate, NetServiceDelegate {
 
 /// The computers found, as rows to click, in "Add Computer".
 final class NearbyView: NSScrollView {
-    static let looking = "Looking… Start pairing on the other computer, and it shows up here. If it’s in another network, type its address."
+    static let looking = "On the other computer, open This Computer in Glide and allow control. Choose Pair a computer (Pair New Viewer on a Mac). Select it here or enter its address below."
     static let blocked = "macOS doesn’t let Glide look for computers in your network. Allow it in System Settings → Privacy & Security → Local Network, or type the address."
     private static let row: CGFloat = 42, gap: CGFloat = 4, width: CGFloat = 300
 

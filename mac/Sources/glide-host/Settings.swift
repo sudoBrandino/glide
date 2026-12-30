@@ -944,7 +944,7 @@ struct SettingsView: View {
 
     private var thisComputer: some View {
         let s = m.status
-        let open = s.pairingUntil.map { $0 > Date() } ?? false
+        let firstPair = m.allowControl && s.pairedViewers.isEmpty
         return Form {
             Section {
                 Toggle("Allow this computer to be controlled", isOn: Binding(get: { m.allowControl }, set: { m.setAllowControl($0) }))
@@ -984,6 +984,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Permissions")
                 }
+                if firstPair { pairedDevices }
                 Section {
                     ForEach(m.addresses.prefix(4), id: \.address) { a in
                         LabeledContent(a.interface.hasPrefix("utun") || a.interface == "tailscale" ? "Tailscale" : "Address (\(a.interface))") {
@@ -1014,48 +1015,7 @@ struct SettingsView: View {
                 }
             }
             fromAnywhere
-            Section {
-                if s.pairedViewers.isEmpty {
-                    note("No device is paired yet.")
-                }
-                ForEach(s.pairedViewers, id: \.key) { v in
-                    HStack(alignment: .center) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text(v.name).font(.headline)
-                                if s.viewer?.name == v.name { Text("connected").font(.caption).foregroundStyle(.green) }
-                            }
-                            Text(v.fingerprint).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary).textSelection(.enabled)
-                            Text("Paired \(SettingsModel.pairedDate(v.paired))").font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button("Unpair…") { m.unpair(v) }
-                    }
-                }
-                HStack {
-                    if !m.allowControl {
-                        note("Turn on “Allow this computer to be controlled” to pair a new device.")
-                    } else if let who = s.pairingWith {
-                        note("Pairing with “\(who)”: compare the code on both screens.")
-                    } else if open, let until = s.pairingUntil {
-                        let left = max(0, Int(until.timeIntervalSinceNow.rounded(.up)))
-                        note(String(format: "Pairing is open for %d:%02d. Connect from the other computer; both screens show the same code.", left / 60, left % 60) + PairingAnnouncement.why(s))
-                    } else if let g = s.managed, !g.pairingAllowed {
-                        note("Pairing is turned off by \(g.orgName ?? "your organization"). Others connect through Glide Cloud.")
-                    } else {
-                        note("A new device proves who it is once, with a code shown on both screens.")
-                    }
-                    Spacer()
-                    if open { Button("Stop Pairing") { m.cancelPairing() } }
-                    else { Button("Pair New Viewer…") { m.pair() }.disabled(!m.allowControl || s.pairingWith != nil || s.managed?.pairingAllowed == false) }
-                }
-                LabeledContent("This Mac's key") {
-                    if let key = s.hostFingerprint { Text(key).font(.system(.body, design: .monospaced)).textSelection(.enabled) }
-                    else { Text("Shown when sharing is on").foregroundStyle(.secondary) }
-                }
-            } header: {
-                Text("Paired devices")
-            }
+            if !firstPair { pairedDevices }
             Section { UpdateFromViewersToggle(model: updates) }
             Section {
                 LabeledContent("Setup checklist") {
@@ -1064,6 +1024,53 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    private var pairedDevices: some View {
+        let s = m.status
+        let open = s.pairingUntil.map { $0 > Date() } ?? false
+        return Section {
+            if s.pairedViewers.isEmpty {
+                note("No device is paired yet.")
+            }
+            ForEach(s.pairedViewers, id: \.key) { v in
+                HStack(alignment: .center) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(v.name).font(.headline)
+                            if s.viewer?.name == v.name { Text("connected").font(.caption).foregroundStyle(.green) }
+                        }
+                        Text(v.fingerprint).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary).textSelection(.enabled)
+                        Text("Paired \(SettingsModel.pairedDate(v.paired))").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Unpair…") { m.unpair(v) }
+                }
+            }
+            HStack {
+                if !m.allowControl {
+                    note("Turn on “Allow this computer to be controlled” to pair a new device.")
+                } else if let who = s.pairingWith {
+                    note("Pairing with “\(who)”: compare the code on both screens.")
+                } else if open, let until = s.pairingUntil {
+                    let left = max(0, Int(until.timeIntervalSinceNow.rounded(.up)))
+                    note(String(format: "Pairing is open for %d:%02d. Connect to this Mac in Glide on the other computer. If it isn’t listed, choose Add Computer. Confirm only if the codes match.", left / 60, left % 60) + PairingAnnouncement.why(s))
+                } else if let g = s.managed, !g.pairingAllowed {
+                    note("Pairing is turned off by \(g.orgName ?? "your organization"). Others connect through Glide Cloud.")
+                } else {
+                    note("Open Glide on the other computer first. After you choose Pair New Viewer, you have two minutes to connect from there.")
+                }
+                Spacer()
+                if open { Button("Stop Pairing") { m.cancelPairing() } }
+                else { Button("Pair New Viewer…") { m.pair() }.disabled(!m.allowControl || s.pairingWith != nil || s.managed?.pairingAllowed == false) }
+            }
+            LabeledContent("This Mac's key") {
+                if let key = s.hostFingerprint { Text(key).font(.system(.body, design: .monospaced)).textSelection(.enabled) }
+                else { Text("Shown when sharing is on").foregroundStyle(.secondary) }
+            }
+        } header: {
+            Text("Paired devices")
+        }
     }
 
     // MARK: Sharing

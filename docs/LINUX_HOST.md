@@ -59,7 +59,7 @@ The FFmpeg of [RPM Fusion](https://rpmfusion.org) works too, and encodes with le
 
 Letting others in is off after installing: nothing listens.
 
-Open **Glide** from the launcher and choose **This computer**:
+Open **Glide** from the launcher and choose **Set up this computer** or **This computer**.
 
 1. Turn on **Allow this computer to be controlled**. This also starts it each time you log in.
 2. If the page says that other computers may not get through yet, choose **Allow Glide…**. Glide shows what it
@@ -242,7 +242,8 @@ The [user guide](USER_GUIDE.md#wake-lock-restart-and-hide-the-screen) explains h
 Allow it on the other computer first: in Glide's settings on a Mac or a Windows PC, or
 [as above](#let-other-computers-in) on Linux. Then open **Glide** from the launcher here (from Glide 1.0 on)
 and choose **Add computer**. A computer in the same network that waits to be paired shows up there ([needs Avahi](#in-a-terminal)); for any other,
-enter its address. If both are on the same Tailscale network, it is already in the list. Enter or a double-click
+enter its address. Choose **Add and connect** to start now or **Add only** to save it for later.
+If both are on the same Tailscale network, it is already in the list. Enter or a double-click
 connects; each computer gets a window of its own. If two entries are the same computer, their menu (right-click)
 offers to combine them. **Settings** is on the same window and in the menu of each connection, and changes hold
 at once where they can.

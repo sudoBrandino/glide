@@ -572,6 +572,11 @@ impl Settings {
         }
         card.end();
 
+        // Put the first pairing ahead of file sharing. Keep the list of existing devices below it.
+        if h.paired.is_empty() {
+            self.paired_computers(p, &h, !news && !repair, out);
+        }
+
         if h.allow {
             p.title("Files");
             let mut card = Card::new(p);
@@ -598,57 +603,9 @@ impl Settings {
             card.end();
         }
 
-        // Who may.
-        p.title("Paired computers");
-        let mut card = Card::new(p);
-        for d in &h.paired {
-            card.row(40.0, |ui, r| {
-                let mid = r.top() + 20.0;
-                icons::LAPTOP.draw(ui.painter(), pos2(r.left() + 11.0, mid), 21.0, if c.contrast { c.text } else { c.muted });
-                let b = Button::new("Unpair", Kind::Secondary);
-                let bw = b.width(ui.painter());
-                let room = r.width() - bw - 48.0;
-                let day = crate::dates::day(&d.day);
-                let spoken = format!("{}, paired {day}, key {}", d.name, d.fingerprint);
-                ui.interact(Rect::from_min_size(r.min, vec2(room, 40.0)), id("paired").with(&d.key), Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::ListItem, true, &spoken));
-                w::text_in(ui.painter(), pos2(r.left() + 36.0, mid - 9.0), Align2::LEFT_CENTER, &d.name, Type::Strong, c.text, room);
-                w::text_in(ui.painter(), pos2(r.left() + 36.0, mid + 10.0), Align2::LEFT_CENTER, &format!("Paired {day} · Key {}", d.fingerprint), Type::Caption, c.muted, room);
-                let me = id("remove").with(&d.key);
-                let press = b.show(ui, me, Rect::from_min_size(pos2(r.right() - bw, mid - 16.0), vec2(bw, 32.0)));
-                // Read on its own when the keyboard moves there. Two can have the same name.
-                let twice = h.paired.iter().filter(|o| o.name == d.name).count() > 1;
-                w::spoken(ui, me, if twice { format!("Unpair {spoken}") } else { format!("Unpair {}", d.name) });
-                if press.clicked() {
-                    self.ask = Some(Ask {
-                        title: format!("Unpair {}?", d.name),
-                        text: format!("Paired {day}, key {}.\n\nIt can’t control this {pc} any more until it pairs again. If it is connected now, that ends.", d.fingerprint),
-                        button: "Unpair".into(),
-                        danger: true,
-                        then: Some(Action::Remove(d.key.clone())),
-                    });
-                }
-                40.0
-            });
-            card.line();
+        if !h.paired.is_empty() {
+            self.paired_computers(p, &h, false, out);
         }
-        let open = h.pairing_left.is_some();
-        card.row(44.0, |ui, r| {
-            let b = Button::new(if open { "Stop pairing" } else { "Pair a computer" }, if open || news || repair || !h.paired.is_empty() { Kind::Secondary } else { Kind::Primary }).enabled(open || h.can_pair);
-            let bw = b.width(ui.painter());
-            if b.show(ui, id("pair"), Rect::from_min_size(pos2(r.right() - bw, r.top() + 2.0), vec2(bw, H_CONTROL))).clicked() {
-                out.push(Action::Pairing(!open));
-            }
-            let room = r.width() - bw - 20.0;
-            let head = match h.pairing_left {
-                Some(s) => format!("Ready to pair for {}:{:02}", s / 60, s % 60),
-                None if h.unreadable.is_some() => "The paired computers can’t be shown".into(),
-                None if h.paired.is_empty() => "No computer is paired yet".into(),
-                None => "Pair another computer".into(),
-            };
-            w::words(ui, id("pairing-head"), pos2(r.left(), r.top() + 9.0), Align2::LEFT_CENTER, &head, if open { Type::Strong } else { Type::Body }, if open { tone(&c, Tone::Good) } else { c.text }, room);
-            22.0 + w::paragraph(ui, id("pairing-note"), pos2(r.left(), r.top() + 21.0), h.unreadable.as_ref().unwrap_or(&h.pairing_note), Type::Caption, c.muted, room)
-        });
-        card.end();
 
         if let Some(a) = &h.anywhere {
             self.anywhere(p, a, out);
@@ -773,6 +730,61 @@ impl Settings {
             }
             card.end();
         }
+    }
+
+    fn paired_computers(&mut self, p: &mut Page, h: &Host, primary: bool, out: &mut Vec<Action>) {
+        let c = p.colors();
+        let pc = self.facts.system.computer();
+        p.title("Paired computers");
+        let mut card = Card::new(p);
+        for d in &h.paired {
+            card.row(40.0, |ui, r| {
+                let mid = r.top() + 20.0;
+                icons::LAPTOP.draw(ui.painter(), pos2(r.left() + 11.0, mid), 21.0, if c.contrast { c.text } else { c.muted });
+                let b = Button::new("Unpair", Kind::Secondary);
+                let bw = b.width(ui.painter());
+                let room = r.width() - bw - 48.0;
+                let day = crate::dates::day(&d.day);
+                let spoken = format!("{}, paired {day}, key {}", d.name, d.fingerprint);
+                ui.interact(Rect::from_min_size(r.min, vec2(room, 40.0)), id("paired").with(&d.key), Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::ListItem, true, &spoken));
+                w::text_in(ui.painter(), pos2(r.left() + 36.0, mid - 9.0), Align2::LEFT_CENTER, &d.name, Type::Strong, c.text, room);
+                w::text_in(ui.painter(), pos2(r.left() + 36.0, mid + 10.0), Align2::LEFT_CENTER, &format!("Paired {day} · Key {}", d.fingerprint), Type::Caption, c.muted, room);
+                let me = id("remove").with(&d.key);
+                let press = b.show(ui, me, Rect::from_min_size(pos2(r.right() - bw, mid - 16.0), vec2(bw, 32.0)));
+                // Read on its own when the keyboard moves there. Two can have the same name.
+                let twice = h.paired.iter().filter(|o| o.name == d.name).count() > 1;
+                w::spoken(ui, me, if twice { format!("Unpair {spoken}") } else { format!("Unpair {}", d.name) });
+                if press.clicked() {
+                    self.ask = Some(Ask {
+                        title: format!("Unpair {}?", d.name),
+                        text: format!("Paired {day}, key {}.\n\nIt can’t control this {pc} any more until it pairs again. If it is connected now, that ends.", d.fingerprint),
+                        button: "Unpair".into(),
+                        danger: true,
+                        then: Some(Action::Remove(d.key.clone())),
+                    });
+                }
+                40.0
+            });
+            card.line();
+        }
+        let open = h.pairing_left.is_some();
+        card.row(44.0, |ui, r| {
+            let b = Button::new(if open { "Stop pairing" } else { "Pair a computer" }, if open || !primary { Kind::Secondary } else { Kind::Primary }).enabled(open || h.can_pair);
+            let bw = b.width(ui.painter());
+            if b.show(ui, id("pair"), Rect::from_min_size(pos2(r.right() - bw, r.top() + 2.0), vec2(bw, H_CONTROL))).clicked() {
+                out.push(Action::Pairing(!open));
+            }
+            let room = r.width() - bw - 20.0;
+            let head = match h.pairing_left {
+                Some(s) => format!("Ready to pair for {}:{:02}", s / 60, s % 60),
+                None if h.unreadable.is_some() => "The paired computers can’t be shown".into(),
+                None if h.paired.is_empty() => "No computer is paired yet".into(),
+                None => "Pair another computer".into(),
+            };
+            w::words(ui, id("pairing-head"), pos2(r.left(), r.top() + 9.0), Align2::LEFT_CENTER, &head, if open { Type::Strong } else { Type::Body }, if open { tone(&c, Tone::Good) } else { c.text }, room);
+            22.0 + w::paragraph(ui, id("pairing-note"), pos2(r.left(), r.top() + 21.0), h.unreadable.as_ref().unwrap_or(&h.pairing_note), Type::Caption, c.muted, room)
+        });
+        card.end();
     }
 
     fn anywhere(&mut self, p: &mut Page, a: &Anywhere, out: &mut Vec<Action>) {
@@ -1876,6 +1888,21 @@ pub(crate) mod tests {
         a = crate::away::settings::Away { gone: Some("Mac".into()), ..Default::default() };
         let shown = Anywhere::of(&a, true, None);
         assert!(shown.server.is_none() && shown.news().unwrap().1.contains("“Mac”"));
+    }
+
+    #[test]
+    fn first_pairing_comes_before_files_and_waits_for_the_host() {
+        let mut w = Window::new(DARK, (880.0, 800.0), 1.0);
+        let mut v = view(Place::ThisComputer);
+        let host = v.facts.host.as_mut().unwrap();
+        host.paired.clear();
+        host.can_pair = false;
+        w.settle(|ui| _ = v.ui(ui));
+        let pair = w.place(id("pair"));
+        assert!(pair.bottom() < w.place(id("show-files")).top());
+        assert!(click(&mut w, &mut v, pair.center()).is_empty());
+        v.facts.host.as_mut().unwrap().can_pair = true;
+        assert_eq!(click(&mut w, &mut v, pair.center()), [Action::Pairing(true)]);
     }
 
     #[test]
