@@ -57,11 +57,15 @@ private struct PickedMedia: Transferable {
 @MainActor
 final class FolderModel: ObservableObject {
     let browser: FileBrowser
+    @Published var listing = FolderListing()
     @Published var note: String?
 
     init(peer: String) {
         browser = FileBrowser(peer: peer)
-        browser.onChange = { [weak self] in self?.objectWillChange.send() }
+        browser.onChange = { [weak self] in
+            guard let self else { return }
+            self.listing.update(self.browser)
+        }
         browser.onNote = { [weak self] in self?.note = $0 }
     }
 }

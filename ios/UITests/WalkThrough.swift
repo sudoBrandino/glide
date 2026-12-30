@@ -330,6 +330,10 @@ final class WalkThrough: XCTestCase {
             shot("handle-moved")
         }
 
+        if Self.env["FILE_FIXTURES"] == "1" {
+            step("files") { try checkFileSearch(in: app, open: { try more("Files"); try choose($0) }, shot: shot) }
+        }
+
         step("menus stay") {
             try toggleNumbers()
             shot("numbers")
