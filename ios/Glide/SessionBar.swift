@@ -64,12 +64,12 @@ struct EdgeBar<Items: View, End: View>: View {
             .contentShape(Rectangle())
             .onTapGesture { model.showsBar = true }
             .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .named("bar")).updating($isDragged) { _, on, _ in on = true }.onChanged(dragged).onEnded { _ in dropped() })
-            .position(drag ?? place.center(EdgeHandle.touch, in: size))
             .accessibilityElement()
             .accessibilityLabel("Session controls")
             .accessibilityAddTraits(.isButton)
             .accessibilityAction { model.showsBar = true }
             .accessibilityIdentifier("session-controls")
+            .position(drag ?? place.center(EdgeHandle.touch, in: size))
     }
 
     private func dragged(_ v: DragGesture.Value) {
@@ -119,12 +119,17 @@ struct SessionBar: View {
     @ObservedObject var model: SessionModel
     var size: CGSize
 
-    private var count: Int { 2 + (model.offersPaste ? 1 : 0) + (model.offersDisplays ? 1 : 0) }
+    private var count: Int { 2 + (model.state.canShareClipboard ? 2 : 0) + (model.offersDisplays ? 1 : 0) }
 
     var body: some View {
         EdgeBar(model: model, size: size, count: count) { isRight in
             KeyboardButton(model: model, isRight: isRight)
-            if model.offersPaste { paste }
+            if model.state.canShareClipboard {
+                BarButton(title: "Copy from \(model.state.name)", symbol: "doc.on.doc", isRight: isRight) { model.copy() }
+                    .disabled(model.clipboardActivity.busy)
+                    .opacity(model.clipboardActivity.busy ? 0.5 : 1)
+                paste.disabled(model.clipboardActivity.busy)
+            }
             if model.offersDisplays { DisplayMenu(model: model, side: BarButton.side) }
             MoreMenu(model: model, side: BarButton.side)
         } end: { isRight in
@@ -135,19 +140,27 @@ struct SessionBar: View {
 
     /// The system's own button: iOS then doesn't ask whether Glide may read the clipboard.
     private var paste: some View {
-        Group {
+        let visit = model.clipboardActivity.id
+        return Group {
             if model.state.clipboardImages {
-                PasteButton(payloadType: Pasted.self) { all in DispatchQueue.main.async { if let p = all.first { model.paste(p) } } }
+                PasteButton(payloadType: Pasted.self) { all in
+                    DispatchQueue.main.async { if let p = all.first { model.paste(p, visit: visit) } }
+                }
             } else {
-                PasteButton(payloadType: String.self) { texts in DispatchQueue.main.async { if let t = texts.first { model.paste(t) } } }
+                PasteButton(payloadType: String.self) { texts in
+                    DispatchQueue.main.async { if let t = texts.first { model.paste(Pasted(text: t), visit: visit) } }
+                }
             }
         }
         .labelStyle(.iconOnly)
         .buttonBorderShape(.capsule)
+        .controlSize(.large)
         .tint(Color(white: 0.2))
         // It grows with the text, the bar doesn't.
         .dynamicTypeSize(.large)
         .frame(width: BarButton.side, height: BarButton.side)
+        .accessibilityLabel("Paste to \(model.state.name)")
+        .accessibilityShowsLargeContentViewer { Label("Paste", systemImage: "doc.on.clipboard") }
     }
 }
 
@@ -155,7 +168,7 @@ extension PictureModel {
     var zoomTitle: String { isZoomed ? "Whole picture" : controls.viewport.canFillHeight ? "Fill height" : "Zoom in" }
     func toggleZoom() {
         controls.toggleZoom()
-        if controls.viewport.canFillHeight { Preferences.fillHeight = controls.viewport.fillHeight }
+        if controls.viewport.canFillHeight { Preferences.session.fillHeight = controls.viewport.fillHeight }
     }
     var zoomSymbol: String { isZoomed ? "arrow.down.right.and.arrow.up.left" : "plus.magnifyingglass" }
 }
@@ -169,14 +182,17 @@ struct BarBack<S: InsettableShape>: View {
 }
 
 struct KeyboardButton: View {
-    var model: PictureModel
+    @ObservedObject var model: PictureModel
     var isRight: Bool
 
     var body: some View {
-        BarButton(title: "Keyboard", symbol: "keyboard", isRight: isRight) {
+        BarButton(title: model.showsKeyboard ? "Hide keyboard" : "Keyboard",
+                  symbol: model.showsKeyboard ? "keyboard.chevron.compact.down" : "keyboard", isRight: isRight) {
             model.showsBar = false
-            model.showsKeyboard = true
+            model.showsKeyboard.toggle()
         }
+        .disabled(!model.acceptsKeys)
+        .opacity(model.acceptsKeys ? 1 : 0.5)
     }
 }
 
@@ -285,7 +301,10 @@ private struct MoreMenu: View {
         BarMenu(title: "More", symbol: "ellipsis", id: "more") { entries }
             .frame(width: side, height: side)
             .confirmationDialog(model.toType?.question.title ?? "", isPresented: Binding(get: { model.toType != nil }, set: { if !$0 { model.toType = nil } }), titleVisibility: .visible) {
-                if let t = model.toType { Button(t.question.yes) { model.typeOut(t.text) } }
+                if let t = model.toType {
+                    let visit = model.clipboardActivity.id
+                    Button(t.question.yes) { model.typeOut(t.text, visit: visit) }
+                }
             } message: { Text(model.toType?.question.text ?? "") }
             .confirmationDialog("Resize this Mac display?", isPresented: Binding(get: { resize != nil }, set: { if !$0 { resize = nil } }), titleVisibility: .visible, presenting: resize) { d in
                 Button("Match iPad and remember") { model.chooseDisplayFit(.physical(d.identity), on: d) }
@@ -348,8 +367,12 @@ private struct MoreMenu: View {
         model.keepBar()
         let state = model.state
         var text: [UIMenuElement] = [], picture: [UIMenuElement] = []
-        if state.clipboard, state.inputReaches { text.append(entry("Copy from \(state.name)", "doc.on.doc") { model.copy() }) }
-        if state.typesClipboard {
+        if state.canShareClipboard {
+            let copy = entry("Copy from \(state.name)", "doc.on.doc") { model.copy() }
+            if model.clipboardActivity.busy { copy.attributes = .disabled }
+            text.append(copy)
+        }
+        if state.typesClipboard, !model.clipboardActivity.busy {
             // The bar stays: the question that may follow points to it.
             text.append(UIAction(title: "Type the clipboard", image: UIImage(systemName: "character.cursor.ibeam")) { [model] _ in model.typeClipboard() })
         }
@@ -367,8 +390,9 @@ private struct MoreMenu: View {
                 picture.append(matchMenu)
             }
             picture.append(entry(here.zoomTitle, here.zoomSymbol) { here.toggleZoom() })
-            let on = model.mode == .trackpad
-            picture.append(entry("Use as a trackpad", "rectangle.and.hand.point.up.left", isOn: on) { model.chooseMode(on ? Preferences.ownMode : .trackpad) })
+            picture.append(UIMenu(title: "Touch mode", image: UIImage(systemName: "rectangle.and.hand.point.up.left"), children: TouchMode.allCases.map { mode in
+                entry(mode.title, isOn: model.mode == mode) { model.chooseMode(mode) }
+            }))
         }
         if UIDevice.current.userInterfaceIdiom == .pad, state.caps.contains(.relative) {
             picture.append(entry("Capture the pointer", "cursorarrow.motionlines") { model.isCaptured = true })
@@ -445,6 +469,10 @@ private struct BarMenu: UIViewRepresentable {
         b.overrideUserInterfaceStyle = .dark
         b.accessibilityLabel = title
         b.accessibilityIdentifier = id
+        b.showsLargeContentViewer = true
+        b.largeContentTitle = title
+        b.largeContentImage = look.image
+        b.addInteraction(UILargeContentViewerInteraction())
         b.showsMenuAsPrimaryAction = true
         b.preferredMenuElementOrder = .fixed
         b.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak c] show in MainActor.assumeIsolated { show(c?.entries() ?? []) } }])

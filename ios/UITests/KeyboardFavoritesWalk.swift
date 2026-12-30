@@ -5,6 +5,10 @@ import XCTest
 func checkKeyboardFavorites(in app: XCUIApplication, shot: (String) -> Void) throws {
     func tap(_ name: String) throws {
         let button = app.buttons[name].firstMatch
+        if name == "Favorite shortcuts" {
+            let row = app.scrollViews["key-scroll"]
+            for _ in 0..<5 where row.exists && !(button.exists && button.isHittable) { row.swipeLeft() }
+        }
         guard button.waitForExistence(timeout: 5), button.isHittable else {
             throw MissingFavoriteButton(name: name)
         }

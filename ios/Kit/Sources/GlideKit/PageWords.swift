@@ -35,6 +35,10 @@ extension DeviceWords {
         case .keptOut: return PageWords(title: "iOS keeps Glide out of your network", detail: "Allow it under Local Network in Glide’s settings.", action: .allowInSettings)
         case .otherKey:
             return PageWords(title: "\(s.name) has another key", detail: "This may be a different computer. If you installed Glide there again, pair it again.", action: .pairAgain, hasHelp: true)
+        case .pairingClosed:
+            let step = s.host == .linux ? "In Glide, open This computer and choose Pair a computer, or run “glide host pair”" : ViewerStatusText.startPairing(s.host)
+            let instruction = step.hasSuffix("…") ? step : step + "."
+            return PageWords(title: "Start pairing on \(s.name)", detail: "\(instruction) Leave this screen open. Glide will try again automatically.", action: again)
         case .otherDigits:
             return PageWords(title: "Not paired", detail: "If the digits weren’t the same, someone may be in between. Try it in your own network.", action: .tryAgain)
         case let .away(why):

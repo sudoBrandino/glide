@@ -24,6 +24,8 @@ final class AppModel: ObservableObject {
     @Published var problem: String?
 
     let store: ComputerStore
+    /// Keep the switch and server in sync across Settings windows.
+    @Published private(set) var away: AwaySettings
     let words = DeviceWords(device: UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone")
     /// What came from other computers.
     let received: ReceivedFiles
@@ -36,6 +38,7 @@ final class AppModel: ObservableObject {
     private init() {
         let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Glide", isDirectory: true)
         store = ComputerStore(directory: folder)
+        away = store.away
         kept = KeptPictures(directory: folder)
         received = ReceivedFiles(directory: folder)
         do { try received.prepare() } catch { viewerLog("the folder for received files: \(ConfigFile.describe(error))") }
@@ -48,10 +51,15 @@ final class AppModel: ObservableObject {
             // Its queue is the main one.
             MainActor.assumeIsolated {
                 // From here another computer may answer.
-                if let self, self.watch.step(online: online, ways: ways) != .none { self.silent = [] }
+                if let self, self.watch.step(online: online, ways: ways, networks: Wake.networks()) != .none { self.silent = [] }
             }
         }
         network.start(queue: .main)
+    }
+
+    func reloadAway() {
+        let current = store.away
+        if away != current { away = current }
     }
 
     func reload() {
@@ -82,7 +90,7 @@ final class AppModel: ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = !streaming.isEmpty
     }
 
-    func isSaved(_ f: NearbyList.Found) -> Bool { f.saved(in: config) != nil }
+    func readyToPair(_ list: NearbyList) -> [NearbyList.Found] { list.readyToPair(in: config) }
 
     /// The picture of a session that ends, if it may be kept now.
     func keep(_ jpeg: Data, of key: Data) {
@@ -123,13 +131,14 @@ final class AppModel: ObservableObject {
     }
 
     /// nil = it can't start; `problem` says why.
-    func session(for c: SavedConnection) -> SessionModel? {
+    func session(for c: SavedConnection, announcedPort: UInt16?) -> SessionModel? {
         guard let target = c.target else { problem = "“\(c.address)” isn't an address."; return nil }
         do {
             let me = try Identity.load()
-            let maxFps = Preferences.frameRate.request(screen: UIScreen.main.maximumFramesPerSecond)
             var setup = SessionLink.Setup(target: target, connectionID: c.id, label: c.name, identity: me, deviceName: Preferences.deviceName, words: words,
-                                          host: c.system ?? .unknown, maxFps: maxFps, muted: Preferences.muted)
+                                          host: c.system ?? .unknown)
+            Preferences.session.apply(to: &setup, screenFps: UIScreen.main.maximumFramesPerSecond)
+            setup.announcedPort = announcedPort
             setup.downloads = received.folder
             return SessionModel(setup, store: store, kept: picture(c))
         } catch {
@@ -143,7 +152,6 @@ final class AppModel: ObservableObject {
 enum Preferences {
     private static var d: UserDefaults { .standard }
     static let nameKey = "deviceName", swapKey = "swapCommandAndControl", keepKey = "keepLastPicture", controllersKey = "gameControllers"
-    static let frameRateKey = "maxFrameRate"
 
     static func register() { d.register(defaults: [swapKey: true, keepKey: true, controllersKey: true]) }
 
@@ -152,30 +160,15 @@ enum Preferences {
         return n.isEmpty ? UIDevice.current.name : String(n.prefix(64))
     }
 
-    /// What this device starts with. On a phone a finger covers too much of a small picture to move things under it.
-    @MainActor static var ownMode: TouchMode { UIDevice.current.userInterfaceIdiom == .pad ? .direct : .pointer }
-    @MainActor static var touchMode: TouchMode {
-        get { d.string(forKey: "touchMode").flatMap(TouchMode.init) ?? ownMode }
-        set { if newValue == ownMode { d.removeObject(forKey: "touchMode") } else { d.set(newValue.rawValue, forKey: "touchMode") } }
-    }
+    @MainActor static let session = SessionPreferences(isPad: UIDevice.current.userInterfaceIdiom == .pad)
     static var swap: Bool { d.bool(forKey: swapKey) }
     static var keepsPicture: Bool { d.bool(forKey: keepKey) }
-    static var frameRate: FrameRateLimit { FrameRateLimit(rawValue: d.integer(forKey: frameRateKey)) ?? .display }
     /// This device's game controllers work on the computers it controls.
     static var controllers: Bool { d.bool(forKey: controllersKey) }
-    static var muted: Bool {
-        get { d.bool(forKey: "muted") }
-        set { d.set(newValue, forKey: "muted") }
-    }
     /// "Letters go as on a US keyboard…" was said.
     static var usLettersSaid: Bool {
         get { d.bool(forKey: "usLettersSaid") }
         set { d.set(newValue, forKey: "usLettersSaid") }
-    }
-    /// Only an explicit menu choice changes the next session's framing.
-    @MainActor static var fillHeight: Bool? {
-        get { UIDevice.current.userInterfaceIdiom == .pad ? (d.object(forKey: "fillHeight") as? Bool ?? true) : nil }
-        set { d.set(newValue, forKey: "fillHeight") }
     }
     /// Where the session's bar is.
     @MainActor static var handle: EdgeHandle {

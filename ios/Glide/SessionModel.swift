@@ -14,7 +14,13 @@ final class SessionModel: PictureModel {
     private let entry: String?
 
     @Published private(set) var stats: SessionStats?
-    @Published private(set) var isBusyCopying = false
+    /// The paste button, photo conversion and network can all finish after a new action or session.
+    struct ClipboardActivity: Sendable {
+        let id = UUID()
+        var words: String?
+        var busy: Bool { words != nil }
+    }
+    @Published private(set) var clipboardActivity = ClipboardActivity()
     /// The clipboard, to be typed there after a yes.
     @Published var toType: (text: ClipboardTyping.Text, question: ClipboardTyping.Question)?
     @Published var showsStats = false
@@ -47,6 +53,7 @@ final class SessionModel: PictureModel {
     private static let running = NSMapTable<NSUUID, SessionModel>.strongToWeakObjects()
     private var isOver = false
     private let network: NetworkMonitor
+    private var powerChanges: AnyCancellable?
 
     init(_ setup: SessionLink.Setup, store: ComputerStore, kept: UIImage?) {
         self.kept = kept
@@ -56,21 +63,14 @@ final class SessionModel: PictureModel {
         setup.isPad = UIDevice.current.userInterfaceIdiom == .pad
         let link = SessionLink(setup, store: store, screen: UIScreen.main.nativeBounds.size)
         network = NetworkMonitor(link)
-        super.init(link, SessionControls(mode: Preferences.touchMode, modifiers: modifiers, fillHeight: Preferences.fillHeight))
+        super.init(link, SessionControls(mode: Preferences.session.touchMode, modifiers: modifiers, fillHeight: Preferences.session.fillHeight))
         controls.host = setup.host
         Self.running.setObject(self, forKey: id as NSUUID)
         let layer = picture.picture
         link.log = { viewerLog($0) }
-        link.makeVideo = { [weak link] failed in
-            let d = VideoDecoder()
-            d.onFrame = { pb, took, arrival in
-                layer.show(pb)
-                link?.shown(decodeUs: took, arrival)
-            }
-            d.onError = failed
-            return d
-        }
-        link.makeSound = { SoundPlayer(muted: $0) }
+        layer.onShown = { [weak link] took, arrival in link?.shown(decodeUs: took, arrival) }
+        link.makeVideo = { layer.decoder($0) }
+        link.makeSound = { SoundPlayer(muted: $0, outputEnabled: false) }
         link.onState = { [weak self] s in DispatchQueue.main.async { self?.apply(s) } }
         link.onNotice = { [weak self] t, s in DispatchQueue.main.async { self?.say(t, seconds: s) } }
         link.onReceived = { [weak self] u in DispatchQueue.main.async { self?.arrived(u) } }
@@ -102,6 +102,7 @@ final class SessionModel: PictureModel {
 
     private func release() {
         isOver = true
+        resetClipboardActivity()
         Controllers.shared.leave(link)
         Self.release(id)
     }
@@ -111,8 +112,20 @@ final class SessionModel: PictureModel {
     }
 
     func start() {
+        let center = NotificationCenter.default
+        powerChanges = center.publisher(for: .NSProcessInfoPowerStateDidChange)
+            .merge(with: center.publisher(for: ProcessInfo.thermalStateDidChangeNotification),
+                   center.publisher(for: UIApplication.willEnterForegroundNotification))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.updatePower() }
+        updatePower()
         link.start()
         network.start()
+    }
+
+    private func updatePower() {
+        let process = ProcessInfo.processInfo, heat = process.thermalState
+        link.setSavingPower(process.isLowPowerModeEnabled || heat == .serious || heat == .critical)
     }
 
     private func apply(_ s: LinkState) {
@@ -122,9 +135,11 @@ final class SessionModel: PictureModel {
         if s.ipadDisplay != was.ipadDisplay || (s.matchResult == .matched && was.matchResult != .matched) {
             controls.fitDesktop(s.ipadDisplay != nil)
         }
+        if (was.canShareClipboard && !s.canShareClipboard) || (was.typesClipboard && !s.typesClipboard) { resetClipboardActivity() }
         if let v = s.video, v != was.video { controls.setContent(CGSize(width: Int(v.width), height: Int(v.height))) }
         if s.overlay.card.isVisible, still == nil, s.hasStreamed { takeStill() } else if !s.overlay.card.isVisible, still != nil { still = nil }
-        AppModel.shared.streams(id, s.phase == .streaming)
+        let watching = s.phase == .streaming && s.hasVisibleWindow
+        AppModel.shared.streams(id, watching)
         if let entry { AppModel.shared.tried(entry, s) }
         if s.phase != .streaming {
             stats = nil
@@ -143,7 +158,13 @@ final class SessionModel: PictureModel {
         }
         if s.files?.busy == true, was.files?.busy != true, let p = s.files?.progress { UIAccessibility.post(notification: .announcement, argument: p) }
         if s.pairing != nil, was.pairing == nil { UIAccessibility.post(notification: .screenChanged, argument: nil) }
-        AppSound.shared.plays(id, s.phase == .streaming && s.soundOffered && !s.muted ? link : nil)
+        if s.muted || s.phase == .stopped {
+            AppSound.shared.plays(id, nil)
+        } else if watching && s.soundOffered {
+            AppSound.shared.plays(id, link)
+        } else {
+            AppSound.shared.suspend(id)
+        }
         onLayout()
     }
 
@@ -187,7 +208,7 @@ final class SessionModel: PictureModel {
 
     func chooseMode(_ m: TouchMode) {
         setMode(m)
-        Preferences.touchMode = m
+        Preferences.session.touchMode = m
     }
 
     /// A sheet or a picker is over the picture: the keys belong to it.
@@ -220,27 +241,51 @@ final class SessionModel: PictureModel {
 
     func toggleMute() {
         link.setMuted(!state.muted)
-        Preferences.muted = !state.muted
+        Preferences.session.muted = !state.muted
     }
 
-    func paste(_ text: String) {
-        guard state.clipboard else { return }
-        link.paste(text)
+    func resetClipboardActivity() {
+        toType = nil
+        clipboardActivity = ClipboardActivity()
     }
 
-    func paste(_ p: Pasted) {
-        if let t = p.text, !t.isEmpty { paste(t); return }
-        guard state.clipboardImages, let image = p.image else { return }
-        let most = state.clipboardMaxBytes, link = link
+    func paste(_ p: Pasted, visit: UUID) {
+        guard visit == clipboardActivity.id, !isOver, state.canShareClipboard, !clipboardActivity.busy else { return }
+        let action = ClipboardActivity(words: "Pasting…")
+        if let t = p.text, !t.isEmpty {
+            clipboardActivity = action
+            sendPaste(ClipboardPayload(text: t), action)
+            return
+        }
+        guard state.clipboardImages, let image = p.image else { say("There is nothing to paste."); return }
+        clipboardActivity = action
+        let most = state.clipboardMaxBytes
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             // A photo becomes a PNG, and smaller if it has to.
-            if let png = ClipboardImage.png(from: image, maxBytes: most) { link.paste(ClipboardPayload(png: png)); return }
-            DispatchQueue.main.async { self?.say("That picture can't be pasted.") }
+            let png = ClipboardImage.png(from: image, maxBytes: most)
+            DispatchQueue.main.async {
+                guard let self, self.clipboardActivity.id == action.id else { return }
+                guard let png else {
+                    self.resetClipboardActivity()
+                    self.say("That picture can't be pasted.")
+                    return
+                }
+                self.sendPaste(ClipboardPayload(png: png), action)
+            }
+        }
+    }
+
+    private func sendPaste(_ payload: ClipboardPayload, _ action: ClipboardActivity) {
+        link.paste(payload) { [weak self] _ in
+            DispatchQueue.main.async {
+                if self?.clipboardActivity.id == action.id { self?.resetClipboardActivity() }
+            }
         }
     }
 
     /// iOS asks whether Glide may read the clipboard: a menu can't have the system's own paste button.
     func typeClipboard() {
+        guard !isOver, state.typesClipboard, !clipboardActivity.busy else { return }
         guard let t = UIPasteboard.general.string, !t.isEmpty else { say("There is no text in the clipboard."); return }
         typeOut(t)
     }
@@ -253,20 +298,27 @@ final class SessionModel: PictureModel {
         } catch { say((error as? ClipboardTyping.Refused)?.why ?? "\(error)") }
     }
 
-    func typeOut(_ text: ClipboardTyping.Text) {
+    func typeOut(_ text: ClipboardTyping.Text, visit: UUID? = nil) {
+        guard !isOver, state.typesClipboard, !clipboardActivity.busy, visit == nil || visit == clipboardActivity.id else { return }
         toType = nil
         link.type(text)
     }
 
     func copy() {
-        guard !isBusyCopying else { return }
-        isBusyCopying = true
+        guard !isOver, state.canShareClipboard, !clipboardActivity.busy else { return }
+        let action = ClipboardActivity(words: "Copying…")
+        clipboardActivity = action
+        let before = UIPasteboard.general.changeCount
         link.copy { [weak self] r in
             DispatchQueue.main.async {
-                guard let self else { return }
-                self.isBusyCopying = false
+                guard let self, self.clipboardActivity.id == action.id else { return }
+                self.resetClipboardActivity()
                 guard !r.isEmpty else {
                     self.say(r.problem ?? "Nothing was copied. Select \(self.state.clipboardImages ? "something" : "some text") there first.")
+                    return
+                }
+                guard UIPasteboard.general.changeCount == before else {
+                    self.say("The clipboard changed. Glide kept the newer item.")
                     return
                 }
                 // As it came: nothing here unpacks the picture.

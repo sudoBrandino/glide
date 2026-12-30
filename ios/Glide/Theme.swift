@@ -1,6 +1,13 @@
 import SwiftUI
 import UIKit
 
+extension View {
+    /// Apply inside the control so the whole label responds, including the space around its words or symbol.
+    func touchTarget() -> some View {
+        frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+    }
+}
+
 /// Glide's colors (brand/tokens.json).
 enum Theme {
     static let accent = color(dark: 0x4F7DFF, light: 0x2450E0)

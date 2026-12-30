@@ -59,6 +59,17 @@ final class SurfaceView: UIView {
         set {}
     }
 
+    override var accessibilityValue: String? {
+        get {
+            switch model.controls.mode {
+            case .direct: return "Direct touch"
+            case .pointer: return "Pointer mode"
+            case .trackpad: return "Trackpad mode"
+            }
+        }
+        set {}
+    }
+
     // MARK: Layout
 
     override func layoutSubviews() {
@@ -122,7 +133,16 @@ final class SurfaceView: UIView {
     private func isPen(_ t: UITouch, _ take: (Int, UITouch) -> Bool) -> Bool { t.type == .pencil && take(id(t), t) }
 
     private func engine(_ touches: Set<UITouch>) -> [TouchEngine.Touch] {
-        touches.filter { $0.type != .indirectPointer }.map {
+        var input = touches.compactMap { $0.type == .indirectPointer ? nil : $0 }
+        // A two-finger tap clicks under the first finger. A Set has no arrival order.
+        if input.count > 1, input.first?.phase == .began {
+            input.sort {
+                if $0.timestamp != $1.timestamp { return $0.timestamp < $1.timestamp }
+                let a = $0.preciseLocation(in: self), b = $1.preciseLocation(in: self)
+                return (a.x, a.y) < (b.x, b.y)
+            }
+        }
+        return input.map {
             TouchEngine.Touch(id: id($0), point: $0.preciseLocation(in: self), kind: $0.type == .pencil ? .pencil : .finger)
         }
     }
@@ -142,7 +162,7 @@ final class SurfaceView: UIView {
         if model.isCaptured, touches.contains(where: { $0.type == .direct }) { model.isCaptured = false }
         mouse(touches, event, up: false)
         let t = engine(touches.filter { !isPen($0) { model.controls.penBegan($0, Pencil($1, in: self)) } })
-        if !t.isEmpty { model.controls.began(t, touches.first!.timestamp) }
+        if !t.isEmpty { model.controls.began(t, event?.timestamp ?? touches.first!.timestamp) }
         wake()
     }
 
@@ -154,14 +174,14 @@ final class SurfaceView: UIView {
                 (event?.coalescedTouches(for: last) ?? [last]).reduce(false) { model.controls.penMoved(id, Pencil($1, in: self)) || $0 }
             }
         })
-        if !t.isEmpty { model.controls.moved(t, touches.first!.timestamp) }
+        if !t.isEmpty { model.controls.moved(t, event?.timestamp ?? touches.first!.timestamp) }
         wake()
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         mouse(touches, event, up: true)
         let t = engine(touches.filter { !isPen($0) { model.controls.penEnded($0, Pencil($1, in: self)) } })
-        if !t.isEmpty { model.controls.ended(t.map(\.id), touches.first!.timestamp) }
+        if !t.isEmpty { model.controls.ended(at: t, event?.timestamp ?? touches.first!.timestamp) }
         wake()
     }
 
@@ -228,10 +248,14 @@ final class SurfaceView: UIView {
     }
 
     func showKeyboard(_ on: Bool) {
-        if on { typing.becomeFirstResponder() } else if typing.isFirstResponder { becomeFirstResponder() }
+        if on {
+            if takesKeys, model.acceptsKeys, typing.becomeFirstResponder() { return }
+            typing.checkFocus()
+        } else if typing.isFirstResponder {
+            if model.isCovered || model.state.asks != nil { typing.resignFirstResponder() } else { becomeFirstResponder() }
+        }
     }
 
-    var keyboardIsShown: Bool { typing.isFirstResponder }
     var typesSecret: Bool { get { typing.isSecret } set { typing.isSecret = newValue } }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) { if !keys(presses, down: true) { super.pressesBegan(presses, with: event) } }
@@ -240,10 +264,13 @@ final class SurfaceView: UIView {
 
     /// false: these weren't keys.
     func keys(_ presses: Set<UIPress>, down: Bool) -> Bool {
-        let keys = presses.compactMap(\.key)
-        guard !keys.isEmpty, model.state.phase == .streaming else { return false }
-        for k in keys {
-            guard let usage = UInt16(exactly: k.keyCode.rawValue), usage > 3 else { continue }
+        guard takesKeys, model.acceptsKeys else { return false }
+        let usages = presses.sorted { $0.timestamp < $1.timestamp }.compactMap { press -> UInt16? in
+            guard let key = press.key, let usage = UInt16(exactly: key.keyCode.rawValue), usage > 3 else { return nil }
+            return usage
+        }
+        guard !usages.isEmpty else { return false }
+        for usage in HardwareKeys.ordered(usages, down: down) {
             model.controls.hardwareKey(usage, down: down)
             if down, model.isCaptured, usage == Key.escape {
                 let now = ProcessInfo.processInfo.systemUptime
@@ -304,9 +331,27 @@ final class TypingView: UIView, UIKeyInput {
     override var canBecomeFirstResponder: Bool { true }
     override var inputAccessoryView: UIView? { row }
 
+    /// The system can dismiss the row without changing the keyboard frame. Let a responder
+    /// switch (including a reload for secure input) finish before updating the button.
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned { checkFocus() }
+        return resigned
+    }
+
+    func checkFocus() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isFirstResponder, self.model.showsKeyboard else { return }
+            self.model.showsKeyboard = false
+        }
+    }
+
     var hasText: Bool { true }
-    func insertText(_ text: String) { model.type(text) }
-    func deleteBackward() { model.controls.press(KeyStroke.chord([], Key.backspace)) }
+    func insertText(_ text: String) { if isFirstResponder { model.type(text) } }
+    func deleteBackward() {
+        guard isFirstResponder, model.acceptsKeys else { return }
+        model.controls.press(KeyStroke.chord([], Key.backspace))
+    }
 
     // What is typed is for another computer: nothing is corrected, suggested or learned.
     var autocorrectionType: UITextAutocorrectionType { get { .no } set {} }

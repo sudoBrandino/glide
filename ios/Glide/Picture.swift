@@ -11,35 +11,61 @@ extension SoundPlayer: LinkSound {}
 /// Shows decoded pictures at once, on the thread they come on.
 final class PictureLayer: @unchecked Sendable {
     let layer = AVSampleBufferDisplayLayer()
+    let renderer: AVSampleBufferVideoRenderer
+    /// Set before decoding starts. Only a new picture handed to the renderer counts.
+    var onShown: ((UInt64, FrameArrival) -> Void)?
+    private let readyQueue = DispatchQueue(label: "glide.picture.ready", qos: .userInteractive)
     private let lock = NSLock()
     // Under `lock`:
+    private var stream = 0
     private var format: CMVideoFormatDescription?
     private var last: CVPixelBuffer?
+    private var timing: (decodeUs: UInt64, arrival: FrameArrival)?
+    private var waiting = false
     private var restore = LayerRestorePolicy()
     /// For the list (`PictureRule`): one that may turn out to show a lock screen, and the last good one, each with the
     /// key of its computer.
     private var taken: (picture: CVPixelBuffer, key: Data)?, good: (picture: CVPixelBuffer, key: Data)?
 
     init() {
+        renderer = layer.sampleBufferRenderer
         layer.videoGravity = .resize  // the frame has the picture's shape already
         layer.backgroundColor = CGColor(gray: 0, alpha: 1)
     }
 
     var hasPicture: Bool { lock.withLock { last != nil } }
 
-    func show(_ pb: CVPixelBuffer) {
-        lock.withLock {
-            last = pb
-            restore.frameShown()
-            enqueue(pb)
+    deinit { stopWaiting() }
+
+    /// Keep the still picture across reconnects, but don't deliver a waiting frame or a late
+    /// VideoToolbox callback as the first frame of the new stream.
+    func decoder(_ failed: @escaping @Sendable (String) -> Void) -> VideoDecoder {
+        let generation = lock.withLock {
+            stopWaiting()
+            timing = nil
+            stream += 1
+            return stream
         }
+        let decoder = VideoDecoder()
+        decoder.onError = failed
+        decoder.onFrame = { [self] pb, decodeUs, arrival in
+            lock.withLock {
+                guard stream == generation else { return }
+                last = pb
+                timing = (decodeUs, arrival)
+                restore.frameShown()
+                if !waiting { enqueue(pb) }
+            }
+        }
+        return decoder
     }
 
     /// The app was in the background: the layer may have lost the picture.
-    func showAgain() {
+    func showAgain(afterFailure: Bool = false) {
         lock.withLock {
-            guard let last else { return }
-            layer.flush()
+            guard let last, !afterFailure || restore.layerFailed() else { return }
+            stopWaiting()
+            renderer.flush()
             enqueue(last)
         }
     }
@@ -74,30 +100,55 @@ final class PictureLayer: @unchecked Sendable {
 
     func clear() {
         lock.withLock {
+            stopWaiting()
             last = nil
-            layer.flushAndRemoveImage()
+            timing = nil
+            renderer.flush(removingDisplayedImage: true, completionHandler: nil)
         }
     }
 
-    /// Whether to show the last picture again after the layer failed.
-    func failed() -> Bool { lock.withLock { restore.layerFailed() } }
+    private func stopWaiting() {
+        guard waiting else { return }
+        waiting = false
+        renderer.stopRequestingMediaData()
+    }
+
+    private func ready() {
+        lock.withLock {
+            guard waiting, let last, renderer.isReadyForMoreMediaData else { return }
+            stopWaiting()
+            enqueue(last)
+        }
+    }
 
     private func enqueue(_ pb: CVPixelBuffer) {
-        if layer.status == .failed { layer.flush() }
-        guard layer.isReadyForMoreMediaData else { return }
+        if renderer.status == .failed { renderer.flush() }
+        // When the renderer falls behind, replace just 'last' until it has room. The desktop
+        // may stand still after a burst, so we can't rely on another frame to wake us up.
+        guard renderer.isReadyForMoreMediaData else {
+            waiting = true
+            renderer.requestMediaDataWhenReady(on: readyQueue) { [weak self] in self?.ready() }
+            return
+        }
         if format.map({ !CMVideoFormatDescriptionMatchesImageBuffer($0, imageBuffer: pb) }) ?? true {
             format = nil
             CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: pb, formatDescriptionOut: &format)
         }
         guard let format else { return }
-        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp: .invalid)
+        var stamp = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()), decodeTimeStamp: .invalid)
         var sample: CMSampleBuffer?
-        guard CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: pb, formatDescription: format, sampleTiming: &timing, sampleBufferOut: &sample) == noErr,
+        guard CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: pb, formatDescription: format, sampleTiming: &stamp, sampleBufferOut: &sample) == noErr,
               let sample else { return }
-        if let all = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true) as? [NSMutableDictionary], let first = all.first {
-            first[kCMSampleAttachmentKey_DisplayImmediately] = true
+        if let all = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true), CFArrayGetCount(all) > 0 {
+            let first = unsafeBitCast(CFArrayGetValueAtIndex(all, 0), to: CFMutableDictionary.self)
+            let key: CFString = kCMSampleAttachmentKey_DisplayImmediately, yes: CFBoolean = kCFBooleanTrue
+            CFDictionarySetValue(first, Unmanaged.passUnretained(key).toOpaque(), Unmanaged.passUnretained(yes).toOpaque())
         }
-        layer.enqueue(sample)
+        renderer.enqueue(sample)
+        if let timing {
+            self.timing = nil
+            onShown?(timing.decodeUs, timing.arrival)
+        }
     }
 }
 
@@ -128,14 +179,13 @@ final class PictureView: UIView {
         layer.addSublayer(ring)
         layer.addSublayer(pointer)
         setStandardPointer()
-        NotificationCenter.default.addObserver(self, selector: #selector(layerFailed), name: .AVSampleBufferDisplayLayerFailedToDecode, object: picture.layer)
+        NotificationCenter.default.addObserver(self, selector: #selector(layerFailed), name: AVSampleBufferVideoRenderer.didFailToDecodeNotification, object: picture.renderer)
     }
 
     required init?(coder: NSCoder) { nil }
 
     @objc private nonisolated func layerFailed() {
-        guard picture.failed() else { return }
-        DispatchQueue.main.async { self.picture.showAgain() }
+        DispatchQueue.main.async { self.picture.showAgain(afterFailure: true) }
     }
 
     func setPointer(_ c: SessionLink.Cursor) {

@@ -96,6 +96,7 @@ final class LinkStreams: @unchecked Sendable {
     }
 
     private let queue: DispatchQueue
+    private let resolution: StreamResolution
     private var panes = ViewerPanes(onlyChosen: true)
     private var feeds: [Int: Feed] = [:]
     private var line: Line?
@@ -117,7 +118,10 @@ final class LinkStreams: @unchecked Sendable {
     /// The last shape: a new window gets it, too.
     private var shape = SessionLink.Cursor.standard
 
-    init(queue: DispatchQueue) { self.queue = queue }
+    init(queue: DispatchQueue, resolution: StreamResolution) {
+        self.queue = queue
+        self.resolution = resolution
+    }
 
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
@@ -139,6 +143,7 @@ final class LinkStreams: @unchecked Sendable {
         line = l
         (pointerIn, pointerShows, shape) = (.main, true, .standard)
         for f in feeds.values { f.output.onCursor(.standard) }
+        showPointer()
     }
 
     /// The windows stay for the next connection. Neither this nor `end` calls `onChange`.
@@ -189,8 +194,9 @@ final class LinkStreams: @unchecked Sendable {
 
     func open(_ display: UInt32, as id: Int, pixels: CGSize, _ output: ExtraOutput) {
         guard line != nil, feeds[id] == nil, panes.open(display, as: id) else { return output.onEnd(.refused) }
-        feeds[id] = Feed(id, display, PictureSize(pixels: pixels), output)
+        feeds[id] = Feed(id, display, PictureSize(pixels: pixels, resolution: resolution), output)
         output.onCursor(shape)
+        output.onCursor(.visible(pointerShows && pointerIn == .side(id)))
         settle()
     }
 
@@ -254,12 +260,14 @@ final class LinkStreams: @unchecked Sendable {
 
     /// `CursorPos`: the newest one counts, whichever stream it was for. nil = the main one.
     func hostPointer(_ p: CGPoint?, visible: Bool, in pane: Pane = .main) {
-        (pointerIn, pointerShows) = (pane, visible)
         if let p { put(p, in: pane) }
+        guard pointerIn != pane || pointerShows != visible else { return }
+        (pointerIn, pointerShows) = (pane, visible)
         showPointer()
     }
 
-    func cursor(_ c: SessionLink.Cursor) {
+    func cursor(_ s: ViewerCursorCache.Shape) {
+        let c = SessionLink.Cursor.shape(w: s.w, h: s.h, hotX: s.hotX, hotY: s.hotY, bgra: s.bgra)
         shape = c
         onMainCursor(c)
         for f in feeds.values { f.output.onCursor(c) }
@@ -354,7 +362,7 @@ final class LinkStreams: @unchecked Sendable {
         let run = f.run
         (f.stream, f.sentSize) = (n, size)
         f.video = f.output.makeVideo { [weak self, weak f, queue] why in
-            queue.async { if let self, let f, f.run == run { self.failed(f, why) } }
+            queue.async { [weak self, weak f] in if let self, let f, f.run == run { self.failed(f, why) } }
         }
         // It never holds up the connection that the other displays come through.
         f.video?.mayWait = false

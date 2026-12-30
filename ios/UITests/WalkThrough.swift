@@ -204,6 +204,7 @@ final class WalkThrough: XCTestCase {
             try tap(app.buttons["close"], "Close")
             mockHost("ANNOUNCE")
             XCTAssert(nearby.waitForExistence(timeout: 30), "the computer that announces itself")
+            XCTAssert(app.buttons["Windows"].exists, "setup help stays available when another computer appears")
             shot("first-start-found")
             audit("first start")
             try appearance("dark")
@@ -221,6 +222,7 @@ final class WalkThrough: XCTestCase {
             pause(1)
             shot("add-dark")
             spoken("add a computer", ["Pair with Studio Mac", "Close", "Connect"])
+            XCTAssertEqual(address.label, "Computer address")
             audit("add a computer")
             if isPad {
                 let near = app.buttons.matching(identifier: "nearby").matching(NSPredicate(format: "label CONTAINS %@", "Studio Mac")).allElementsBoundByIndex.last { $0.isHittable }
@@ -229,7 +231,13 @@ final class WalkThrough: XCTestCase {
                 return
             }
             address.tap()
+            address.typeText("x:0")
+            XCTAssert(app.staticTexts["address-issue"].waitForExistence(timeout: 3))
+            XCTAssertFalse(app.navigationBars.buttons["Connect"].isEnabled)
+            address.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 3))
             address.typeText(host)
+            XCTAssertFalse(app.staticTexts["address-issue"].exists)
+            XCTAssert(app.navigationBars.buttons["Connect"].isEnabled)
             shot("add-address-dark")
             try tap(app.navigationBars.buttons["Connect"], "Connect")
         }
@@ -238,6 +246,7 @@ final class WalkThrough: XCTestCase {
         let code = app.staticTexts["pairing-code"]
         guard code.waitForExistence(timeout: 60) else { return XCTFail("no pairing code") }
         shot("pairing-dark")
+        checkPairingCode(code)
         spoken("pairing", [isPad ? "Yes, the same" : "Yes, they match", "No"])
         let match = app.buttons["pairing-yes"]
         for _ in 0..<20 where !match.isEnabled { pause(0.5) }
@@ -251,6 +260,8 @@ final class WalkThrough: XCTestCase {
             try session()
             shot("session")
             guard surface.exists else { throw Missing(what: "the picture") }
+            XCTAssertEqual(surface.label, "Screen of Studio Mac")
+            XCTAssertFalse((surface.value as? String ?? "").isEmpty, "the current touch mode")
             @MainActor func at(_ x: Double, _ y: Double) -> XCUICoordinate { surface.coordinate(withNormalizedOffset: CGVector(dx: x, dy: y)) }
             at(0.5, 0.5).tap()
             // A drag across: on an upright iPhone the picture follows the pointer.
@@ -295,8 +306,15 @@ final class WalkThrough: XCTestCase {
         step("bar") {
             try bar(allowRetry: false) // This step checks that one tap opens it.
             shot("bar")
-            spoken("bar", ["Keyboard", "Displays", "More", "Leave Studio Mac"])
+            spoken("bar", ["Keyboard", "Copy from Studio Mac", "Displays", "More", "Leave Studio Mac"])
             audit("bar")
+            // This host has no selection. Copy gives up and the bar is ready to try again.
+            let copy = app.buttons["Copy from Studio Mac"]
+            try tap(copy, "Copy from Studio Mac")
+            XCTAssertTrue(app.staticTexts["Copying…"].waitForExistence(timeout: 3))
+            XCTAssertFalse(copy.isEnabled)
+            XCTAssertTrue(app.staticTexts["Nothing was copied. Select something there first."].waitForExistence(timeout: 8))
+            XCTAssertTrue(copy.isEnabled)
             // A long press says the name.
             app.buttons["Keyboard"].firstMatch.press(forDuration: 1)
             XCTAssertFalse(app.buttons["Escape"].exists, "a long press doesn't press it")
@@ -348,6 +366,8 @@ final class WalkThrough: XCTestCase {
             guard escape.waitForExistence(timeout: 10) else { throw Missing(what: "the row of keys") }
             pause(1)
             shot("keyboard")
+            checkTarget(escape)
+            checkTarget(app.buttons["hide-keys"])
             escape.tap()
             for k in ["g", "o"] where app.keys[k].exists { app.keys[k].tap() }
             shot("keyboard-typed")
@@ -356,18 +376,34 @@ final class WalkThrough: XCTestCase {
             let command = app.buttons["Command"]
             command.tap()
             XCTAssert(app.buttons["Switch apps"].waitForExistence(timeout: 3), "the shortcuts for ⌘")
+            XCTAssertEqual(command.value as? String, "Held for the next key")
             pause(1)
             shot("keyboard-command")
             command.tap()
+            XCTAssertEqual(command.value as? String, "Locked")
             command.tap()
+            XCTAssertEqual(command.value as? String, "Off")
             XCTAssertFalse(app.buttons["Switch apps"].exists)
             if !isPad {
                 try tap(app.buttons["Arrow keys"], "Arrow keys")
                 try tap(app.buttons["Left"], "Left")
                 shot("keyboard-arrows")
+                XCTAssert(app.buttons["hide-keys"].isHittable)
                 try tap(app.buttons["Back to the other keys"], "Back to the other keys")
             }
             try checkKeyboardFavorites(in: app, shot: shot)
+            try tap(app.buttons["Option"], "Option")
+            try tap(app.buttons["Next word"], "Next word")
+            XCTAssertFalse(app.buttons["Next word"].exists)
+            command.tap()
+            command.tap()
+            try tap(app.buttons["Function keys"], "Function keys")
+            XCTAssert(app.buttons["F1"].waitForExistence(timeout: 3))
+            try tap(app.buttons["hide-keys"], "Hide keyboard from the function keys")
+            try bar()
+            try tap(app.buttons["Keyboard"], "Keyboard")
+            XCTAssert(escape.waitForExistence(timeout: 5))
+            XCTAssertFalse(app.buttons["Switch apps"].exists, "closing the keyboard releases locked modifiers")
             try tap(app.buttons["hide-keys"], "Hide keyboard")
             XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), "the keyboard closes")
         }
@@ -490,7 +526,20 @@ final class WalkThrough: XCTestCase {
             try tap(app.buttons["Settings"], "Settings")
             pause(1)
             shot("settings")
-            app.swipeUp()
+            let mute = app.switches["start-muted"].firstMatch
+            let original = try XCTUnwrap(mute.value as? String)
+            try tap(mute, "Start muted")
+            try tap(app.buttons["close"], "Close")
+            try tap(app.buttons["Settings"], "Settings")
+            guard mute.waitForExistence(timeout: 5) else { throw Missing(what: "Start muted") }
+            XCTAssertEqual(mute.value as? String, original == "1" ? "0" : "1")
+            if mute.value as? String != original { mute.tap() }
+            let swap = app.switches["swap-command-control"].firstMatch
+            for _ in 0..<4 where !swap.exists { menu.swipeUp(velocity: .slow) }
+            XCTAssertEqual(swap.label, "Swap Command and Control for PCs")
+            let away = app.switches["from-anywhere"].firstMatch
+            for _ in 0..<4 where !(away.exists && away.isHittable) { menu.swipeUp(velocity: .slow) }
+            XCTAssertTrue(away.exists && away.isHittable)
             pause(1)
             shot("settings-from-anywhere")
             try tap(app.buttons["close"], "Close")
@@ -622,11 +671,31 @@ final class WalkThrough: XCTestCase {
         guard match.waitForExistence(timeout: 30) else { return XCTFail("no pairing code") }
         shot("large-pairing")
         let code = app.descendants(matching: .any)["pairing-code"].firstMatch
+        reach(code)
+        checkPairingCode(code)
         XCTAssert(code.exists && code.frame.maxY <= app.buttons["No"].frame.minY, "all six digits are above the buttons")
         pause(1.5)
         reach(match)
+        checkTarget(match)
         match.tap()
         guard app.descendants(matching: .any)["session-controls"].firstMatch.waitForExistence(timeout: 45) else { return XCTFail("no picture") }
+        checkTarget(controls)
+        try bar()
+        try tap(app.buttons["Keyboard"], "Keyboard")
+        let escape = app.buttons["Escape"], hide = app.buttons["hide-keys"]
+        guard escape.waitForExistence(timeout: 10) else { return XCTFail("no extra keys") }
+        checkTarget(escape)
+        checkTarget(hide)
+        XCTAssertGreaterThan(escape.frame.height, 52, "the row grows with the text")
+        let keys = app.scrollViews["key-scroll"], arrows = app.buttons["Arrow keys"]
+        guard keys.exists else { return XCTFail("the large keys need a scrolling row") }
+        for _ in 0..<5 where !(arrows.exists && arrows.isHittable) { keys.swipeLeft() }
+        checkTarget(arrows)
+        checkTarget(hide)
+        shot("large-keys")
+        try tap(arrows, "Arrow keys")
+        try tap(app.buttons["Back to the other keys"], "Back to the other keys")
+        try tap(hide, "Hide keyboard")
         try more()
         shot("large-more")
         try choose("Connection")
@@ -724,6 +793,20 @@ final class WalkThrough: XCTestCase {
             shot("power-off")
             spoken("power off", ["Try again", "Back to Computers"])
         }
+    }
+
+    @MainActor
+    private func checkPairingCode(_ code: XCUIElement) {
+        XCTAssert(code.label.range(of: #"^Pairing code, [0-9]( [0-9]){5}$"#, options: .regularExpression) != nil, "six digits spoken separately")
+        let surface = app.descendants(matching: .any)["surface"].firstMatch
+        XCTAssertFalse(surface.exists && surface.isHittable, "the prompt covers the remote screen")
+    }
+
+    @MainActor
+    private func checkTarget(_ e: XCUIElement) {
+        guard e.exists && e.isHittable else { return XCTFail("\(e) can't be reached") }
+        XCTAssertGreaterThanOrEqual(e.frame.width, 44, e.label)
+        XCTAssertGreaterThanOrEqual(e.frame.height, 44, e.label)
     }
 
     /// Scrolls until `e` can be touched.

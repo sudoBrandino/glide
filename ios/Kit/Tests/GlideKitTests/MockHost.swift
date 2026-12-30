@@ -88,16 +88,16 @@ func until(_ seconds: TimeInterval, _ ok: () -> Bool) -> Bool {
 final class Client: @unchecked Sendable {
     /// Queues like the app's `VideoDecoder`.
     final class Video: LinkVideo {
-        let frames: () -> Void, failed: (String) -> Void
+        let frames: (FrameArrival) -> Void, failed: (String) -> Void
         private let queue = DispatchQueue(label: "decoder"), backlog = VideoBacklog()
-        init(_ frames: @escaping () -> Void, failed: @escaping (String) -> Void) { (self.frames, self.failed) = (frames, failed) }
+        init(_ frames: @escaping (FrameArrival) -> Void, failed: @escaping (String) -> Void) { (self.frames, self.failed) = (frames, failed) }
         var needsKeyframe: Bool { backlog.needsKeyframe }
         var mayWait: Bool { get { backlog.mayWait } set { backlog.mayWait = newValue } }
         func reset(codec: Codec) { backlog.reset() }
         func decode(_ annexB: Data, keyframe: Bool, _ arrival: FrameArrival) {
             guard backlog.take(keyframe: keyframe) else { return }
             queue.async { [self] in
-                frames()
+                frames(arrival)
                 if backlog.done() { failed("too slow, pictures left out") }
             }
         }
@@ -118,7 +118,7 @@ final class Client: @unchecked Sendable {
         func frame(seq: UInt32, captureUs: UInt64, data: Data) { heard("\(codec) \(data.count)") }
         func setMuted(_ on: Bool) {}
         func update() {}
-        func restart() {}
+        func setOutputEnabled(_ on: Bool) {}
         func end() {}
     }
 
@@ -152,13 +152,17 @@ final class Client: @unchecked Sendable {
     var transfers: [ViewerFiles.State] { lock.withLock { moved } }
 
     init(_ host: MockHost, identity: Curve25519.KeyAgreement.PrivateKey = .init(), screen: CGSize = CGSize(width: 1179, height: 2556), store: ComputerStore? = nil, opus: Bool = true, isPad: Bool = false,
-         at address: String = "127.0.0.1", target: ViewerTarget? = nil, networks: @escaping @Sendable () -> [WakeNetwork] = { [] }, restartLimit: TimeInterval = Wake.restartLimit,
-         sockets: CloudWebSocketFactory? = nil, onPhase: @escaping (SessionLink, LinkState.Phase) -> Void = { _, _ in }) {
+         at address: String = "127.0.0.1", target: ViewerTarget? = nil, announcedPort: UInt16? = nil, networks: @escaping @Sendable () -> [WakeNetwork] = { [] }, restartLimit: TimeInterval = Wake.restartLimit,
+         sockets: CloudWebSocketFactory? = nil, continuousNow: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
+         preferences: SessionPreferences? = nil, onPhase: @escaping (SessionLink, LinkState.Phase) -> Void = { _, _ in }) {
         self.store = store ?? ComputerStore(directory: host.folder.appendingPathComponent("viewer-\(UUID().uuidString)"))
         self.target = target ?? ViewerTarget(host: address, port: host.port)
         var setup = SessionLink.Setup(target: self.target, label: "Desk", identity: identity, deviceName: "Test phone", words: DeviceWords(device: "iPhone"))
         setup.isPad = isPad
+        setup.announcedPort = announcedPort
+        preferences?.apply(to: &setup, screenFps: 120)
         setup.networks = networks
+        setup.continuousNow = continuousNow
         setup.restartLimit = restartLimit
         if let sockets { setup.sockets = sockets }
         downloads = host.folder.appendingPathComponent("received-\(UUID().uuidString)")
@@ -176,11 +180,11 @@ final class Client: @unchecked Sendable {
             if isNew { onPhase(self.link, s.phase) }
         }
         link.makeVideo = { [weak self] failed in
-            Video({
+            Video({ arrival in
                 guard let self else { return }
                 let s = self.lock.withLock { self.count += 1; defer { self.pause = 0 }; return self.pause }
                 if s > 0 { Thread.sleep(forTimeInterval: s) }
-                self.link.shown(decodeUs: 1000, FrameArrival(capturedUs: nil, receivedUs: 0))
+                self.link.shown(decodeUs: 1000, arrival)
             }, failed: failed)
         }
         link.makeSound = { [weak self] _ in Sound(opus: opus) { s in self?.lock.withLock { _ = self?.sounds.insert(s) } } }
@@ -199,8 +203,8 @@ final class Client: @unchecked Sendable {
 
     /// Confirms the code as soon as it is there.
     func pair() -> Bool {
-        guard until(10, { self.state.pairing != nil }) else { return false }
-        link.confirmPairing(true)
+        guard until(10, { self.state.pairing != nil }), let prompt = state.pairing else { return false }
+        link.confirmPairing(true, for: prompt)
         return until(10) { self.state.phase == .streaming }
     }
 

@@ -39,7 +39,7 @@ struct ComputerList: View {
         .background(WindowReader { window = $0 })
         .sheet(item: $sheet) { s in
             switch s {
-            case .add: AddSheet(nearby: nearby, pair: pair) { d in if let c = d.saved() { add(c, announced: false) } }
+            case .add: AddSheet(nearby: nearby, focusAddress: app.computers.isEmpty, pair: pair) { d in if let c = d.saved() { add(c, announced: false) } }
             case .settings: SettingsView()
             case let .details(c): DetailsSheet(computer: c)
             }
@@ -51,10 +51,8 @@ struct ComputerList: View {
         .onChange(of: looks) { _, _ in look() }
         .onChange(of: phase) { _, p in
             guard p == .active else { return }
-            // Pictures can't be read while the device is locked, and iOS has stopped the search.
+            // Pictures can't be read while the device is locked.
             app.reload()
-            nearby.stop()
-            look()
         }
     }
 
@@ -224,8 +222,12 @@ struct ComputerList: View {
 
     /// Only while something shows them.
     private var looks: Bool {
-        if case .add = sheet { return true }
-        return app.computers.isEmpty
+        guard phase == .active else { return false }
+        switch sheet {
+        case .add: return true
+        case nil: return app.computers.isEmpty
+        default: return false
+        }
     }
 
     private func look() { if looks { nearby.start() } else { nearby.stop() } }
@@ -252,11 +254,11 @@ struct ComputerList: View {
 
     private func add(_ c: SavedConnection, announced: Bool) {
         sheet = nil
-        if let c = app.add(c, announced: announced) { connect(c) }
+        if let saved = app.add(c, announced: announced) { connect(saved, announcedPort: announced ? c.target?.port : nil) }
     }
 
-    private func connect(_ c: SavedConnection) {
-        guard app.computers.contains(c), let m = app.session(for: c) else { return }
+    private func connect(_ c: SavedConnection, announcedPort: UInt16? = nil) {
+        guard app.computers.contains(c), let m = app.session(for: c, announcedPort: announcedPort) else { return }
         SessionController.open(m, in: window)
     }
 }
@@ -333,12 +335,12 @@ private struct ComputerTile<Actions: View>: View {
 
     private var name: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text(title).font(alone ? .title2.weight(.bold) : .headline).lineLimit(duplicate ? nil : typeSize.isAccessibilitySize ? 3 : 1).truncationMode(.middle)
+            Text(title).font(alone ? .title2.weight(.bold) : .headline).lineLimit(duplicate || typeSize.isAccessibilitySize ? nil : 1).truncationMode(.middle)
             Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Theme.faint)
         }
     }
 
-    private var time: some View { Text(when).font(alone ? .body : .subheadline).foregroundStyle(Theme.faint).lineLimit(typeSize.isAccessibilitySize ? 3 : 1).layoutPriority(-1) }
+    private var time: some View { Text(when).font(alone ? .body : .subheadline).foregroundStyle(Theme.faint).lineLimit(typeSize.isAccessibilitySize ? nil : 1).layoutPriority(-1) }
 }
 
 private struct ScreenButton: ButtonStyle {
@@ -357,65 +359,91 @@ private struct StartPage: View {
 
     var body: some View {
         ScreenPage {
-            VStack(alignment: .leading, spacing: 8) {
-                if nearby.list.found.isEmpty {
-                    Text("Open Glide on your computer and choose Pair.").font(.title.weight(.bold)).accessibilityAddTraits(.isHeader)
-                    if nearby.isBlocked { LocalNetworkOff() } else { Text("Looking nearby…").foregroundStyle(Theme.faint) }
-                    WhereToPair()
-                } else {
-                    ForEach(nearby.list.found) { f in
-                        ViewThatFits(in: .horizontal) {
-                            HStack(alignment: .top) {
-                                words(f)
-                                Spacer(minLength: 12)
-                                button(f)
-                            }
-                            VStack(alignment: .leading, spacing: 10) {
-                                words(f)
-                                button(f)
-                            }
-                        }
-                        .padding(.bottom, 16)
-                    }
-                }
-            }
-            .fixedSize(horizontal: false, vertical: true)
+            NearbyComputers(nearby: nearby, first: true, pair: pair)
         } buttons: {
             RoundButton(title: "Settings", symbol: "gearshape", act: settings).keyboardShortcut(",")
             Spacer()
             Button("Type its address", action: add).buttonStyle(PillButton(isBlue: false)).keyboardShortcut("n")
         }
     }
+}
 
-    private func words(_ f: NearbyList.Found) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(f.name).font(.title.weight(.bold)).accessibilityAddTraits(.isHeader)
-            Text("Nearby, ready to pair").foregroundStyle(Theme.faint)
+/// Keep setup help available even if someone else's computer appears first.
+struct NearbyComputers: View {
+    @ObservedObject var nearby: Nearby
+    var first: Bool
+    var pair: (NearbyList.Found) -> Void
+    @ObservedObject private var app = AppModel.shared
+
+    var body: some View {
+        let found = app.readyToPair(nearby.list)
+        VStack(alignment: .leading, spacing: 8) {
+            if found.isEmpty {
+                Text("Start pairing in Glide on your computer.").font(first ? .title.bold() : .headline).accessibilityAddTraits(.isHeader)
+                status
+            } else {
+                Text("Ready to pair nearby").foregroundStyle(Theme.faint)
+                ForEach(found) { f in
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 12) {
+                            words(f)
+                            Spacer(minLength: 0)
+                            button(f)
+                        }
+                        VStack(alignment: .leading, spacing: 8) {
+                            words(f)
+                            button(f)
+                        }
+                    }
+                    .padding(.bottom, 8)
+                }
+            }
+            WhereToPair()
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder private var status: some View {
+        switch nearby.search {
+        case .blocked: LocalNetworkOff()
+        case .looking:
+            HStack {
+                ProgressView().accessibilityHidden(true)
+                Text("Looking nearby…").foregroundStyle(Theme.faint)
+            }
+        case .stillLooking, .failed:
+            Text(nearby.search == .failed ? "Glide couldn’t search this network." : "Still looking. Check that both devices are on the same network, or type the computer’s address.")
+                .foregroundStyle(Theme.faint)
+            Button("Search again") { nearby.restart() }.buttonStyle(PillButton(isBlue: false))
         }
     }
 
-    private func button(_ f: NearbyList.Found) -> some View { PairButton(found: f, pair: pair) }
+    private func words(_ f: NearbyList.Found) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(f.name).font(first ? .title.bold() : .headline).accessibilityAddTraits(.isHeader)
+            Text(f.draft.address).font(.subheadline).foregroundStyle(Theme.faint)
+        }
+    }
+
+    private func button(_ f: NearbyList.Found) -> some View {
+        Button("Pair") { pair(f) }.buttonStyle(PillButton())
+            .accessibilityLabel("Pair with \(f.name)").accessibilityValue(f.draft.address).accessibilityIdentifier("nearby")
+    }
 }
 
-struct PairButton: View {
-    var found: NearbyList.Found
-    var pair: (NearbyList.Found) -> Void
-    var body: some View { Button("Pair") { pair(found) }.buttonStyle(PillButton()).accessibilityLabel("Pair with \(found.name)").accessibilityIdentifier("nearby") }
-}
-
-struct LocalNetworkOff: View {
+private struct LocalNetworkOff: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(AppModel.shared.words.localNetworkOff).foregroundStyle(Theme.faint)
             if let url = URL(string: UIApplication.openSettingsURLString) {
-                Button { UIApplication.shared.open(url) } label: { Text("Open Settings").underline() }.buttonStyle(.plain).font(.body.weight(.medium)).frame(minHeight: 44)
+                Button { UIApplication.shared.open(url) } label: { Text("Open Settings").underline().touchTarget() }.buttonStyle(.plain).font(.body.weight(.medium))
             }
         }
     }
 }
 
-/// "Where is that?", for each system.
-struct WhereToPair: View {
+/// Setup instructions for each system.
+private struct WhereToPair: View {
     private struct System: Identifiable {
         var type: HostType, id: String
     }
@@ -424,7 +452,7 @@ struct WhereToPair: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("Where is that?").foregroundStyle(Theme.faint)
+            Text("How to start pairing").foregroundStyle(Theme.faint)
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 24) { links }
                 VStack(alignment: .leading, spacing: 0) { links }
@@ -436,7 +464,9 @@ struct WhereToPair: View {
 
     private var links: some View {
         ForEach(Self.all) { s in
-            Button { shown = s } label: { Text(s.id).underline().frame(minHeight: 44).contentShape(Rectangle()) }.buttonStyle(.plain).font(.body.weight(.medium)).fixedSize()
+            Button { shown = s } label: { Text(s.id).underline().touchTarget() }
+                .buttonStyle(.plain).font(.body.weight(.medium)).fixedSize()
+                .accessibilityHint("Shows how to pair on \(s.id)")
         }
     }
 }

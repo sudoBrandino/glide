@@ -16,10 +16,13 @@ Controls a Mac, a Windows PC or a Linux computer that runs Glide. How it works a
    Computer**) and turn on **Allow this computer to be controlled**. A Mac asks for two permissions, and Windows or Linux
    may ask about the firewall.
 2. On the same page choose **Pair a computer** (on a Mac: **Pair New Viewer…**).
-3. On your iPhone or iPad, allow Glide to find nearby devices. Tap **Pair** beside the computer, or choose
-   **Type its address** and tap **Connect** after entering it.
+3. Allow Glide to find nearby devices. Check the name and address, then tap **Pair**. If the computer
+   doesn’t appear, choose **Search again** or **Type its address** and tap **Connect** after entering it.
+   You can omit the port unless you changed it.
 4. The app shows six digits. On a Mac, compare them and confirm on both devices only if they match.
    On Windows or Linux, type the digits on the computer. If it accepts them, tap **Yes, accepted** in the app.
+
+If the app asks you to start pairing, leave it open while you do that on the computer. Glide tries again automatically.
 
 Pair on the same network or over a VPN. For a computer saved with a `.local` name, connect once at home.
 Away from home, turn on a [VPN that reaches the computer](../docs/USER_GUIDE.md#find-a-computer-and-reconnect-over-a-vpn)

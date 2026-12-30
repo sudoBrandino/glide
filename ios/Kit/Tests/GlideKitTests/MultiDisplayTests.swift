@@ -22,7 +22,7 @@ private final class Screen: @unchecked Sendable {
         var o = ExtraOutput()
         o.makeVideo = { [self] failed in
             lock.withLock { made += 1 }
-            return Client.Video({ [self] in
+            return Client.Video({ [self] _ in
                 let s = lock.withLock { count += 1; defer { pause = 0 }; return pause }
                 if s > 0 { Thread.sleep(forTimeInterval: s) }
             }, failed: failed)
@@ -102,6 +102,42 @@ final class MultiDisplayTests: XCTestCase {
 
     // MARK: One more display
 
+    func testSavedLimitsReachTheHostOnBothDisplays() throws {
+        let suite = "glide-limits-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("1920", forKey: SessionPreferences.resolutionKey)
+        defaults.set(30, forKey: SessionPreferences.frameRateKey)
+        defaults.set(false, forKey: SessionPreferences.udpKey)
+        defaults.set(true, forKey: SessionPreferences.mutedKey)
+        let host = try MockHost(["--pair", "60", "--pair-confirm", "yes", "--displays", "3"])
+        hosts.append(host)
+        let prefs = SessionPreferences(isPad: true, defaults: defaults)
+        let c = Client(host, screen: CGSize(width: 3840, height: 2160), preferences: prefs)
+        XCTAssertTrue(c.pair(), host.log)
+        hears(host, "view=1920x1080 mode=0 max_fps=30")
+        let said = try XCTUnwrap(host.log.components(separatedBy: "caps=0b").dropFirst().first?.prefix { "01".contains($0) })
+        XCTAssertFalse(CodecCaps(rawValue: try XCTUnwrap(UInt32(said, radix: 2))).contains(.udpVideo))
+        XCTAssertTrue(c.state.muted)
+        XCTAssertTrue(until(5) { c.state.offersExtraDisplays }, host.log)
+        let s = Screen(), id = open(c, 5, s)
+        c.link.zoomExtraDisplay(id, 2)
+        hears(host, "stream 1: ViewSize 1920x1200")
+    }
+
+    func testCursorChangesWithoutMotion() throws {
+        let streams = LinkStreams(queue: .main, resolution: .display)
+        var updates: [SessionLink.Cursor] = []
+        streams.onMainCursor = { updates.append($0) }
+        var cache = ViewerCursorCache()
+        let shape = try XCTUnwrap(cache.define(1, w: 1, h: 1, hotX: 4, hotY: 5, bgra: Data([255, 100, 0, 128])))
+        streams.hostPointer(.zero, visible: false)
+        streams.cursor(shape)
+        streams.hostPointer(CGPoint(x: 0.5, y: 0.5), visible: false)
+        streams.hostPointer(nil, visible: true)
+        XCTAssertEqual(updates, [.visible(false), .shape(w: 1, h: 1, hotX: 0, hotY: 0, bgra: Data([128, 50, 0, 128])), .visible(true)])
+    }
+
     func testShowsAnotherDisplay() throws {
         let (host, c) = try session()
         let s = Screen(), id = open(c, 5, s), was = c.frames
@@ -113,6 +149,7 @@ final class MultiDisplayTests: XCTestCase {
         XCTAssertNil(c.state.extra(showing: 6))
         XCTAssertTrue(until(5) { c.frames > was + 5 }, "the main one goes on")
         XCTAssertTrue(s.cursors.contains { if case .shape = $0 { true } else { false } }, "the shape from before")
+        XCTAssertTrue(s.cursors.contains(.visible(false)), "the pointer starts on the main display")
         // As many pixels as the window has, which is less than the display.
         hears(host, "StreamOpen {'stream': 1, 'display_id': 5, 'view_w': 1600, 'view_h': 1000}")
         XCTAssertEqual(s.decoders, 1)
@@ -243,6 +280,17 @@ final class MultiDisplayTests: XCTestCase {
         XCTAssertEqual(c.state.phase, .streaming)
     }
 
+    func testLastVisibleDisplayUnpluggedWhileMainWindowIsHidden() throws {
+        let (host, c) = try session(["--displays", "3", "--display-unplug-after", "3"])
+        let s = Screen()
+        _ = open(c, 5, s)
+        c.link.enterBackground()
+        hears(host, "StreamClose {'stream': 0}")
+        XCTAssertTrue(until(8) { s.ends == [.unplugged] && !c.state.hasVisibleWindow }, host.log)
+        c.link.enterForeground()
+        XCTAssertTrue(until(5) { c.state.hasVisibleWindow && c.state.phase == .streaming }, host.log)
+    }
+
     /// The main window goes to a display that another one shows: that window closes, and all others stay.
     func testMainWindowTakesTheDisplay() throws {
         let (host, c) = try session()
@@ -323,6 +371,7 @@ final class MultiDisplayTests: XCTestCase {
         c.link.leaveNow { left.fulfill() }
         wait(for: [left], timeout: 5)
         XCTAssertEqual(c.state.phase, .streaming, "somebody still looks at it")
+        XCTAssertTrue(c.state.hasVisibleWindow)
         let main = c.frames, other = s.frames
         XCTAssertTrue(until(5) { s.frames > other + 5 })
         XCTAssertEqual(c.frames, main)
@@ -338,10 +387,12 @@ final class MultiDisplayTests: XCTestCase {
         c.link.leaveNow { gone.fulfill() }
         wait(for: [gone], timeout: 5)
         XCTAssertEqual(c.state.phase, .paused)
+        XCTAssertFalse(c.state.hasVisibleWindow)
         // The other window alone brings it back.
         let last = s.frames
         c.link.showExtraDisplay(id, true)
         XCTAssertTrue(until(10) { c.state.phase == .streaming && s.frames > last + 3 }, host.log)
+        XCTAssertTrue(c.state.hasVisibleWindow)
         XCTAssertEqual(s.ends, [])
     }
 
