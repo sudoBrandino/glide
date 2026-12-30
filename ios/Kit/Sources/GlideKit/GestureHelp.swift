@@ -46,11 +46,11 @@ public enum TouchGesture: CaseIterable, Sendable {
     /// One line under the list.
     public static func note(_ mode: TouchMode) -> String { about(mode) + " Pinch the whole picture small to leave." }
 
-    private static func about(_ mode: TouchMode) -> String {
+    public static func about(_ mode: TouchMode) -> String {
         switch mode {
-        case .direct: return "The picture is touched where your finger is. Zoomed in, one finger moves the picture."
-        case .trackpad: return "The whole screen is a trackpad. Tap twice and keep the second tap down to drag."
-        case .pointer: return "A tap clicks where your finger is. After you moved the pointer it has a ring: while you see it, a tap clicks at the pointer."
+        case .direct: return "Tap where you want to click. Slide one finger to scroll or to move a zoomed picture."
+        case .trackpad: return "Slide one finger to move the pointer. Tap anywhere to click at the pointer. Tap twice and hold the second tap to drag."
+        case .pointer: return "Tap where you want to click. Slide one finger to move the pointer, then tap while the ring is visible to click there."
         }
     }
 }

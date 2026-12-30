@@ -24,13 +24,13 @@ final class SoundPlayer: @unchecked Sendable {
     private var ended = false
     private var lastError = ""
 
-    init(muted: Bool) {
+    init(muted: Bool, outputEnabled: Bool = true) {
         let lock = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
         lock.initialize(to: os_unfair_lock())
         self.lock = lock
         // To try one codec: GLIDE_AUDIO_CODEC=pcm or opus. Otherwise the connection decides.
         let only: [String: GlideCore.AudioCodec] = ["pcm": .pcmS16, "opus": .opus]
-        sound = ViewerSound(muted: muted, only: ProcessInfo.processInfo.environment["GLIDE_AUDIO_CODEC"].flatMap { only[$0] }) { body in
+        sound = ViewerSound(muted: muted, outputEnabled: outputEnabled, only: ProcessInfo.processInfo.environment["GLIDE_AUDIO_CODEC"].flatMap { only[$0] }) { body in
             os_unfair_lock_lock(lock)
             body()
             os_unfair_lock_unlock(lock)
@@ -96,9 +96,12 @@ final class SoundPlayer: @unchecked Sendable {
         if needed { queue.async { self.apply() } }
     }
 
-    /// iOS stopped the output, for a call or an alarm: opens it anew (`LinkSound`).
-    func restart() {
-        state.withLock { changing = true }
+    /// Rebuild RemoteIO on the next audible frame, even if the stream's rate hasn't changed.
+    func setOutputEnabled(_ on: Bool) {
+        state.withLock {
+            sound.setOutputEnabled(on)
+            changing = true
+        }
         queue.async {
             self.close()
             self.apply()

@@ -96,6 +96,7 @@ final class LinkStreams: @unchecked Sendable {
     }
 
     private let queue: DispatchQueue
+    private let resolution: StreamResolution
     private var panes = ViewerPanes(onlyChosen: true)
     private var feeds: [Int: Feed] = [:]
     private var line: Line?
@@ -117,7 +118,10 @@ final class LinkStreams: @unchecked Sendable {
     /// The last shape: a new window gets it, too.
     private var shape = SessionLink.Cursor.standard
 
-    init(queue: DispatchQueue) { self.queue = queue }
+    init(queue: DispatchQueue, resolution: StreamResolution) {
+        self.queue = queue
+        self.resolution = resolution
+    }
 
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
@@ -189,7 +193,7 @@ final class LinkStreams: @unchecked Sendable {
 
     func open(_ display: UInt32, as id: Int, pixels: CGSize, _ output: ExtraOutput) {
         guard line != nil, feeds[id] == nil, panes.open(display, as: id) else { return output.onEnd(.refused) }
-        feeds[id] = Feed(id, display, PictureSize(pixels: pixels), output)
+        feeds[id] = Feed(id, display, PictureSize(pixels: pixels, resolution: resolution), output)
         output.onCursor(shape)
         settle()
     }

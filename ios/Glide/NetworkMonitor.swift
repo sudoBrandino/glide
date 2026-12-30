@@ -1,4 +1,5 @@
 import Foundation
+import GlideCore
 import GlideKit
 import Network
 
@@ -18,7 +19,7 @@ final class NetworkMonitor: @unchecked Sendable {
     func stop() { monitor.cancel() }
 
     private func changed(_ p: NWPath) {
-        switch watch.step(online: p.status == .satisfied, ways: p.availableInterfaces.map(\.name)) {
+        switch watch.step(online: p.status == .satisfied, ways: p.availableInterfaces.map(\.name), networks: Wake.networks()) {
         case .none: break
         case .lost: link.networkChanged(online: false)
         case .usable: link.networkChanged(online: true)

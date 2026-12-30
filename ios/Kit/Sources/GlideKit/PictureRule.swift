@@ -49,7 +49,7 @@ public struct PictureRule: Sendable {
         return nil
     }
 
-    /// A picture reached the screen.
+    /// A picture reached the screen. Use the time it arrived, before decoding and any wait for display.
     public mutating func shown(at now: TimeInterval) { if let from, now >= from { isNew = true } }
 
     public mutating func tick(at now: TimeInterval) -> Step? {

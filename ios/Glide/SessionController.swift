@@ -92,6 +92,7 @@ final class SessionController: PictureController {
             model.picture.picture.showAgain()
         } else {
             model.isCaptured = false
+            model.resetClipboardActivity()
             model.keepPicture()
             model.link.enterBackground()
         }

@@ -5,9 +5,12 @@ import XCTest
 final class SharedAudioTests: XCTestCase {
     private let a = UUID(), b = UUID()
     private var said: [String] = [], works = true
+    private var commands: [UUID: [SharedAudio.Output]] = [:]
 
     private func audio() -> SharedAudio {
-        SharedAudio(activate: { on in self.said.append(on ? "on" : "off"); return self.works || !on }, restart: { self.said.append("restart") }, retry: { self.said.append("retry") })
+        SharedAudio(activate: { on in self.said.append(on ? "on" : "off"); return self.works || !on },
+                    output: { id, action in self.commands[id, default: []].append(action) },
+                    retry: { self.said.append("retry") })
     }
     private func seen() -> [String] { defer { said = [] }; return said }
 
@@ -19,20 +22,32 @@ final class SharedAudioTests: XCTestCase {
         XCTAssertEqual(seen(), ["on"])
         s.use(a, false)
         XCTAssertEqual(seen(), [], "the other one still plays")
+        s.routeChanged()
+        XCTAssertEqual(commands[a], [.play, .pause])
+        XCTAssertEqual(commands[b], [.play, .play])
         s.use(b, false)
+        s.routeChanged()
+        s.again()
         XCTAssertEqual(seen(), ["off"])
+        XCTAssertEqual(commands[b], [.play, .play, .pause])
     }
 
     func testComesBackAfterACall() {
         let s = audio()
         s.use(a, true)
         s.taken()
+        s.taken()
         s.use(b, true)
+        s.routeChanged()
+        s.again()
         XCTAssertEqual(seen(), ["on"], "not while the call goes on")
-        s.over()
-        XCTAssertEqual(seen(), ["on", "restart"])
-        s.over()
-        XCTAssertEqual(seen(), [], "nothing was taken: the sound isn't cut")
+        XCTAssertEqual(commands[a], [.play, .pause])
+        XCTAssertNil(commands[b])
+        s.over(resume: true)
+        s.over(resume: true)
+        XCTAssertEqual(seen(), ["on"])
+        XCTAssertEqual(commands[a], [.play, .pause, .play])
+        XCTAssertEqual(commands[b], [.play])
     }
 
     func testAMissingEndDoesNotKeepLaterSessionsSilent() {
@@ -42,7 +57,71 @@ final class SharedAudioTests: XCTestCase {
         s.use(a, false)
         XCTAssertEqual(seen(), ["on"], "iOS has switched it off already")
         s.use(b, true)
+        s.over(resume: false)
         XCTAssertEqual(seen(), ["on"])
+        XCTAssertEqual(commands[b], [.play], "a late end belongs to the old session")
+    }
+
+    func testDelayedDenialAfterRouteRecoveryStaysSilentInBothWindows() {
+        let s = audio()
+        s.use(a, true)
+        s.taken()
+        s.use(b, true)
+        s.routeChanged()
+        s.reset()
+        s.again()
+        s.over(resume: false)
+        XCTAssertEqual(seen(), ["on"])
+        XCTAssertEqual(commands[a], [.play, .pause, .mute])
+        XCTAssertEqual(commands[b], [.mute])
+    }
+
+    func testNoResumeWaitsForUnmuteEvenAfterForegroundAndRetry() {
+        let s = audio()
+        s.use(a, true)
+        s.taken()
+        s.over(resume: false)
+        s.over(resume: true)
+        s.again()
+        s.reset()
+        s.use(a, true) // A state update already on its way when the mute was requested.
+        XCTAssertEqual(seen(), ["on"])
+        XCTAssertEqual(commands[a], [.play, .pause, .mute])
+        s.use(a, false)
+        s.use(a, true)
+        XCTAssertEqual(seen(), ["on"])
+        XCTAssertEqual(commands[a]?.last, .play)
+    }
+
+    func testNoOutputUntilARouteIsAvailable() {
+        let s = audio()
+        s.use(a, true)
+        s.routeUnavailable()
+        s.routeUnavailable()
+        s.use(b, true)
+        s.again()
+        XCTAssertEqual(commands[a], [.play, .pause])
+        XCTAssertNil(commands[b])
+        s.routeChanged()
+        XCTAssertEqual(commands[a], [.play, .pause, .play])
+        XCTAssertEqual(commands[b], [.play])
+        s.routeUnavailable()
+        s.use(a, false)
+        s.use(b, false)
+        s.routeChanged()
+        XCTAssertEqual(seen(), ["on", "off"])
+    }
+
+    func testHeadphonesRemoved() {
+        let s = audio()
+        s.use(a, true)
+        s.use(b, true)
+        s.mute()
+        s.routeChanged()
+        s.mute()
+        XCTAssertEqual(commands[a], [.play, .mute])
+        XCTAssertEqual(commands[b], [.play, .mute])
+        XCTAssertEqual(seen(), ["on", "off"])
     }
 
     func testConnectsDuringACall() {
@@ -51,19 +130,62 @@ final class SharedAudioTests: XCTestCase {
         s.use(a, true)
         s.again()
         XCTAssertEqual(seen(), ["on", "retry", "on", "retry"])
+        s.taken()
+        works = true
+        s.again()
+        XCTAssertNil(commands[a])
+        XCTAssertEqual(seen(), [])
+        s.over(resume: true)
+        s.again()
+        XCTAssertEqual(seen(), ["on"])
+        XCTAssertEqual(commands[a], [.play])
+    }
+
+    func testActivationRetryAfterInterruptionOnlyStartsRemainingWindows() {
+        let s = audio()
+        s.use(a, true)
+        s.use(b, true)
+        s.taken()
+        works = false
+        s.over(resume: true)
+        s.use(b, false)
+        XCTAssertEqual(seen(), ["on", "on", "retry"])
         works = true
         s.again()
         s.again()
-        XCTAssertEqual(seen(), ["on", "restart"])
+        XCTAssertEqual(seen(), ["on"])
+        XCTAssertEqual(commands[a], [.play, .pause, .play])
+        XCTAssertEqual(commands[b], [.play, .pause])
     }
 
-    func testAfterAReset() {
+    func testMediaServicesLossAndReset() {
         let s = audio()
         s.reset()
         XCTAssertEqual(seen(), [], "nobody plays")
         s.use(a, true)
+        s.lost()
+        s.use(b, true)
+        s.again()
+        s.routeChanged()
+        XCTAssertEqual(seen(), ["on"])
+        XCTAssertEqual(commands[a], [.play, .pause])
+        XCTAssertNil(commands[b])
+        s.reset()
+        XCTAssertEqual(seen(), ["on"])
+        XCTAssertEqual(commands[a], [.play, .pause, .play])
+        XCTAssertEqual(commands[b], [.play])
+        s.reset()
+        XCTAssertEqual(commands[b], [.play, .pause, .play], "a reset can come by itself")
+    }
+
+    func testResetDoesNotEndACall() {
+        let s = audio()
+        s.use(a, true)
         s.taken()
         s.reset()
-        XCTAssertEqual(seen(), ["on", "on", "restart"])
+        XCTAssertEqual(seen(), ["on"])
+        s.over(resume: true)
+        XCTAssertEqual(seen(), ["on"])
+        XCTAssertEqual(commands[a], [.play, .pause, .play])
     }
 }

@@ -343,6 +343,13 @@ final class AwayTests: XCTestCase {
         XCTAssertNil(store.removeServer())
         XCTAssertTrue(store.away.off, "removing the link turns nothing on")
         XCTAssertNil(store.away.server)
+        XCTAssertNil(store.useServer(Self.other))
+        let reopened = ComputerStore(directory: folder)
+        XCTAssertTrue(reopened.away.off, "saving a server keeps the switch off")
+        XCTAssertNil(reopened.away.offers)
+        XCTAssertNil(AwayRests.server(own: reopened.away, learned: Self.link))
+        XCTAssertNil(reopened.turnAway(on: true))
+        XCTAssertEqual(reopened.away.link?.text, Self.other)
 
         // A file that can't be read counts as off, and is never overwritten.
         try Data("{".utf8).write(to: store.awayURL)

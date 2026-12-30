@@ -36,7 +36,7 @@ public final class ComputerStore: @unchecked Sendable {
     /// The user typed or pasted this. Returns what is wrong with it.
     public func useServer(_ text: String) -> String? {
         guard let link = AwayLink(text) else { return "This isn’t the link of a Glide server. It looks like https://meet.example.org/#KEY." }
-        return changeAway { try AwaySettings.set($0, link) }
+        return changeAway { try AwaySettings.set($0, link, keepSwitch: true) }
     }
     public func removeServer() -> String? { changeAway(AwaySettings.clear) }
     /// Off stays: then no server is asked, also not one that a paired computer named.
@@ -67,6 +67,14 @@ public final class ComputerStore: @unchecked Sendable {
         let e = update { cfg in
             guard let t = new.target else { cfg.connections.append(new); return }
             var same = cfg.connections.indices.filter { cfg.connections[$0].target?.pinKey == t.pinKey }
+            // A first attempt by name may have missed the pairing window. Reuse that entry
+            // only when it will try the announced port itself, without rewriting its address.
+            if same.isEmpty, announced, HostType.ofPort(t.port) != nil {
+                same = cfg.connections.indices.filter {
+                    guard let saved = cfg.connections[$0].target, !saved.portGiven, cfg.pinnedKey(for: saved) == nil else { return false }
+                    return saved.host.lowercased() == t.host.lowercased()
+                }
+            }
             // Without a port it is the one that is saved with that name and any port, if there is only one.
             if same.isEmpty, !t.portGiven {
                 same = cfg.connections.indices.filter { cfg.connections[$0].target?.host.lowercased() == t.host.lowercased() }
@@ -102,10 +110,35 @@ public struct ComputerDraft: Equatable, Sendable {
     public init(name: String = "", address: String = "") { self.name = name; self.address = address }
     public init(_ c: SavedConnection) { name = c.name; address = c.address }
 
-    /// nil = not an address.
-    public var target: ViewerTarget? {
-        guard let t = ViewerTarget.parse(address), t.host.count <= 253, !t.host.contains(where: { $0.isWhitespace || $0 == "/" }) else { return nil }
-        return t
+    public var target: ViewerTarget? { parsed.target }
+    /// Leave an untouched field quiet. The hint and the Connect button use the same check.
+    public var addressIssue: String? { parsed.issue }
+
+    private var parsed: (target: ViewerTarget?, issue: String?) {
+        let text = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return (nil, nil) }
+        let example = "Enter a computer name or IP address, like studio.local or 192.168.1.50."
+        guard !text.contains(where: { $0.isWhitespace || "/@?#".contains($0) }), text.rangeOfCharacter(from: .controlCharacters) == nil else { return (nil, example) }
+        guard let t = ViewerTarget.parse(text) else {
+            if text.hasPrefix("["), !text.contains("]") { return (nil, "Close the IPv6 address with a ].") }
+            if text.contains(":"), !text.hasPrefix(":") { return (nil, "Use a port from 1 to 65535, or leave it out.") }
+            return (nil, example)
+        }
+        guard t.host.utf8.count <= 253 else { return (nil, example) }
+        if t.host.contains(":") || text.hasPrefix("[") {
+            let parts = t.host.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false)
+            guard AwayAddress(ip: String(parts[0]), port: t.port)?.isIPv6 == true,
+                  parts.count == 1 || (!parts[1].isEmpty && parts[1].allSatisfy({ $0.isLetter || $0.isNumber })) else {
+                return (nil, "Check the IPv6 address. With a port, use brackets like [2001:db8::1]:7420.")
+            }
+        } else {
+            guard !t.host.hasPrefix("."), !t.host.contains(".."),
+                  t.host.allSatisfy({ $0.isLetter || $0.isNumber || ".-_".contains($0) }) else { return (nil, example) }
+            if t.host.contains("."), t.host.allSatisfy({ $0.isNumber || $0 == "." }), AwayAddress(ip: t.host, port: t.port) == nil {
+                return (nil, "Check the IP address. Each of the four numbers must be between 0 and 255.")
+            }
+        }
+        return (t, nil)
     }
 
     /// The entry to save. `old`: the one being edited.

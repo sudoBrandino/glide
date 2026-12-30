@@ -259,6 +259,29 @@ import Testing
         #expect(!s.offered)
     }
 
+    @Test func changingOutputPlaysOnlyLiveSoundWithoutAnotherConfig() {
+        let s = ViewerSound(muted: false, outputEnabled: false)
+        s.config(Self.stereo)
+        func frame(_ seq: UInt32) {
+            s.frame(seq: seq, captureUs: UInt64(seq) * 10_000, data: Self.loud, now: UInt64(seq) * 10_000)
+        }
+        frame(0)
+        #expect(s.offered && s.outputRate(now: 0) == nil && s.buffer.levelMs == 0)
+        s.setOutputEnabled(true)
+        frame(1)
+        #expect(s.outputRate(now: 10_000) == 48_000 && s.buffer.levelMs == 10)
+        s.setOutputEnabled(false)
+        frame(2)
+        #expect(!s.muted && s.outputRate(now: 20_000) == nil && s.buffer.levelMs == 0)
+        s.setOutputEnabled(true)
+        frame(3)
+        #expect(s.buffer.levelMs == 10 && s.buffer.stats.lostPackets == 0)
+        s.setOutputEnabled(true) // Same rate, different route.
+        #expect(s.outputRate(now: 30_000) == nil && s.buffer.levelMs == 0)
+        frame(4)
+        #expect(s.outputRate(now: 40_000) == 48_000 && s.buffer.levelMs == 10)
+    }
+
     @Test func unmutingWaitsForTheNewStream() {
         let s = ViewerSound(muted: true)
         s.config(Self.stereo)

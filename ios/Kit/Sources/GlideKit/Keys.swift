@@ -61,11 +61,11 @@ public enum Key {
     public static let capsLock: UInt16 = 0x39, insert: UInt16 = 0x49, home: UInt16 = 0x4A, pageUp: UInt16 = 0x4B
     public static let delete: UInt16 = 0x4C, end: UInt16 = 0x4D, pageDown: UInt16 = 0x4E
     public static let right: UInt16 = 0x4F, left: UInt16 = 0x50, down: UInt16 = 0x51, up: UInt16 = 0x52
-    public static let printScreen: UInt16 = 0x46
+    public static let printScreen: UInt16 = 0x46, scrollLock: UInt16 = 0x47, numLock: UInt16 = 0x53
     public static func f(_ n: Int) -> UInt16 { UInt16(0x39 + n) }  // F1 = 0x3A
 }
 
-/// Text typed on the screen as keys of a US keyboard: all that the protocol can send so far (§3).
+/// US keys for shortcuts and for hosts without text input.
 public enum TypedText {
     /// nil: a US keyboard has no key for it.
     public static func strokes(for c: Character) -> [KeyStroke]? {
@@ -176,7 +176,12 @@ extension KeyNames {
         let more = [("C", "Copy"), ("X", "Cut"), ("V", "Paste"), ("S", "Save"), ("F", "Find"), ("N", "New"), ("T", "New tab")].map { c, name in
             NamedKeys(title(main, host) + (host == .mac ? "" : "+") + c, name, KeyStroke.chord([main.rawValue], TypedText.strokes(for: Character(c.lowercased()))![0].usage))
         }
-        return (shortcuts(host) + more).compactMap { k in
+        // Moving by a word takes Option on a Mac and Ctrl on a PC. Offer it without changing rows.
+        let word: ModifierLatch.Modifier = host == .mac ? .option : .control
+        let byWord = [("←", "Previous word", Key.left), ("→", "Next word", Key.right), ("⌫", "Delete previous word", Key.backspace)].map { symbol, name, key in
+            NamedKeys(title(word, host) + (host == .mac ? "" : "+") + symbol, name, KeyStroke.chord([word.rawValue], key))
+        }
+        return (byWord + shortcuts(host) + more).compactMap { k in
             guard let left = k.remaining(with: latch) else { return nil }
             // The names of the modifiers that are held already are cut off.
             var name = k.title
@@ -188,6 +193,14 @@ extension KeyNames {
 
 /// The keys of a keyboard on the iPad. `UIKey.keyCode` is the HID usage already.
 public enum HardwareKeys {
+    /// UIKit delivers a set. A chord needs its modifiers first on the way down and last on the way up.
+    public static func ordered(_ usages: [UInt16], down: Bool) -> [UInt16] {
+        usages.sorted { a, b in
+            let am = (0xE0...0xE7).contains(a), bm = (0xE0...0xE7).contains(b)
+            return am != bm && am == down
+        }
+    }
+
     /// ⌘ and ⌃ change places for a PC, as in the Mac app; a Mac gets them as they are.
     public static func usage(_ usage: UInt16, host: HostType, remap: Bool) -> UInt16 {
         MacKeymap.remaps(wanted: remap, host: host) ? MacKeymap.remap(usage) : usage

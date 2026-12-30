@@ -1,61 +1,100 @@
 import Foundation
 
-/// The device's audio session belongs to the whole app: it is on while any session plays, and comes back after iOS took
-/// it away for a call, an alarm or Siri. Main thread.
+/// One iOS audio session for all the windows. Called on the main thread.
 public final class SharedAudio {
-    private let activate: (Bool) -> Bool
-    private let restart: () -> Void
-    private let retry: () -> Void
+    public enum Output: Sendable {
+        /// The next live frame can play. Reopen an existing output on the new route.
+        case play
+        /// Drop buffered and incoming sound, keeping the stream's format.
+        case pause
+        /// Wait for the user to unmute this session.
+        case mute
+    }
+
+    private enum State { case idle, active, waitingForRoute, interrupted }
+    private var state = State.idle
+    private var servicesLost = false
     private var users: Set<UUID> = []
-    private var isActive = false
-    /// iOS stopped the outputs, or they started without an audio session: they have to be opened again.
-    private var isLost = false
-    /// iOS has it, and says when that is over.
-    private var isTaken = false
+    // Muting goes through the session's queue. Don't start it again before it reports the mute.
+    private var muting: Set<UUID> = []
+    private let activate: (Bool) -> Bool
+    private let output: (UUID, Output) -> Void
+    private let retry: () -> Void
 
-    /// `activate`: false = iOS refused. `restart`: open every output again. `retry`: call `again` in a few seconds.
-    public init(activate: @escaping (Bool) -> Bool, restart: @escaping () -> Void, retry: @escaping () -> Void) {
-        (self.activate, self.restart, self.retry) = (activate, restart, retry)
+    public init(activate: @escaping (Bool) -> Bool, output: @escaping (UUID, Output) -> Void, retry: @escaping () -> Void) {
+        (self.activate, self.output, self.retry) = (activate, output, retry)
     }
 
-    /// Whether this session plays.
+    /// Whether a session is streaming, offers sound and isn't muted.
     public func use(_ id: UUID, _ on: Bool) {
-        guard on != users.contains(id) else { return }
-        if on { users.insert(id) } else { users.remove(id) }
-        guard users.isEmpty else { return again() }
-        if isActive { _ = activate(false) }
-        (isActive, isLost, isTaken) = (false, false, false)
-    }
-
-    public func again() { if !isTaken { start() } }
-
-    /// A call, an alarm or Siri begins.
-    public func taken() {
-        guard isActive else { return }
-        (isActive, isLost, isTaken) = (false, true, true)
-    }
-
-    /// It is over. iOS doesn't always say so: the app being in front again counts, too.
-    public func over() {
-        isTaken = false
-        start()
-    }
-
-    /// iOS's audio service started anew: nothing from before works.
-    public func reset() {
-        (isActive, isLost) = (false, !users.isEmpty)
-        over()
-    }
-
-    private func start() {
-        guard !users.isEmpty, !isActive else { return }
-        guard activate(true) else {
-            isLost = true
-            return retry()
+        if on {
+            guard !muting.contains(id), users.insert(id).inserted else { return }
+            if state == .active { output(id, .play) } else { again() }
+        } else {
+            muting.remove(id)
+            guard users.remove(id) != nil else { return }
+            if state == .active { output(id, .pause) }
+            if users.isEmpty { stop() }
         }
-        isActive = true
-        guard isLost else { return }
-        isLost = false
-        restart()
+    }
+
+    private func stop() {
+        let active = state == .active || state == .waitingForRoute
+        state = .idle
+        if active { _ = activate(false) }
+    }
+
+    public func again() {
+        guard state == .idle, !servicesLost, !users.isEmpty else { return }
+        guard activate(true) else { return retry() }
+        state = .active
+        for id in users { output(id, .play) }
+    }
+
+    public func taken() {
+        guard !users.isEmpty else { return }
+        if state == .active { for id in users { output(id, .pause) } }
+        state = .interrupted
+    }
+
+    /// Only an interruption end can authorize playback. Foregrounding can precede a denial.
+    public func over(resume: Bool) {
+        guard state == .interrupted else { return }
+        state = .idle
+        if resume { again() } else { mute() }
+    }
+
+    /// Keep the audio session while iOS has nowhere to send its sound.
+    public func routeUnavailable() {
+        guard state == .active else { return }
+        state = .waitingForRoute
+        for id in users { output(id, .pause) }
+    }
+
+    public func routeChanged() {
+        if state == .waitingForRoute { state = .active }
+        guard state == .active else { return again() }
+        for id in users { output(id, .play) }
+    }
+
+    /// A private output went away, or iOS asked us to wait for user input.
+    public func mute() {
+        muting.formUnion(users)
+        for id in users { output(id, .mute) }
+        users.removeAll()
+        stop()
+    }
+
+    public func lost() {
+        servicesLost = true
+        if state == .active { for id in users { output(id, .pause) } }
+        if state != .interrupted { state = .idle }
+    }
+
+    /// A reset can arrive without a matching loss. All existing outputs are invalid.
+    public func reset() {
+        lost()
+        servicesLost = false
+        again()
     }
 }

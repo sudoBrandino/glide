@@ -50,12 +50,26 @@ class PictureController: UIViewController {
         overlay.view.backgroundColor = .clear
         overlay.didMove(toParent: self)
 
+        // A full-page prompt covers both the main picture and any second display behind it.
+        if shown is SessionModel {
+            shown.$state.map(\.showsSessionPage).removeDuplicates().sink { [weak self] covered in
+                self?.holder.accessibilityViewIsModal = covered
+            }.store(in: &changes)
+        }
         shown.$showsKeyboard.removeDuplicates().sink { [weak self] on in self?.surface.showKeyboard(on) }.store(in: &changes)
         shown.$state.map(\.asksForPassword).removeDuplicates().sink { [weak self] on in self?.surface.typesSecret = on }.store(in: &changes)
         shown.$showsBar.removeDuplicates().sink { [weak self] _ in DispatchQueue.main.async { self?.barChanged() } }.store(in: &changes)
         shown.$state.map(\.phase).removeDuplicates().sink { [weak self] p in if p == .paused || p == .stopped { self?.endBackground() } }.store(in: &changes)
 
         let n = NotificationCenter.default
+        n.publisher(for: .GCKeyboardDidConnect).receive(on: DispatchQueue.main).sink { [weak self] _ in
+            guard let self, self.viewIfLoaded?.window?.isKeyWindow == true, self.shown.acceptsKeys else { return }
+            self.surface.takeKeys()
+        }.store(in: &changes)
+        n.publisher(for: .GCKeyboardDidDisconnect).receive(on: DispatchQueue.main).sink { [weak self] _ in
+            self?.shown.controls.releaseHardwareKeys()
+        }.store(in: &changes)
+        n.addObserver(self, selector: #selector(lostKeys), name: UIWindow.didResignKeyNotification, object: nil)
         n.addObserver(self, selector: #selector(keyboardMoves), name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
         n.addObserver(self, selector: #selector(resigns), name: UIScene.willDeactivateNotification, object: nil)
         n.addObserver(self, selector: #selector(leaves), name: UIScene.didEnterBackgroundNotification, object: nil)
@@ -118,17 +132,21 @@ class PictureController: UIViewController {
 
     @objc private func keyboardMoves(_ n: Notification) {
         guard let end = n.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect, let w = view.window else { return }
-        let f = view.convert(w.convert(end, from: w.screen.coordinateSpace), from: w)
+        if let screen = n.object as? UIScreen, screen !== w.screen { return }
+        let f = view.bounds.intersection(view.convert(w.convert(end, from: w.screen.coordinateSpace), from: w))
         // A floating keyboard covers what it covers; one at the bottom takes the space.
-        let atBottom = f.maxY >= view.bounds.maxY - 1 && f.width >= view.bounds.width - 1
-        keyboardCovers(atBottom ? max(view.bounds.maxY - f.minY, 0) : 0)
-        // Dismissed with the system's own key.
-        DispatchQueue.main.async { if self.shown.showsKeyboard, !self.surface.keyboardIsShown { self.shown.showsKeyboard = false } }
+        let atBottom = !f.isEmpty && f.maxY >= view.bounds.maxY - 1 && f.width >= view.bounds.width - 1
+        keyboardCovers(atBottom ? f.height : 0)
     }
 
     // MARK: Leaving and coming back
 
     private func isMine(_ n: Notification) -> Bool { (n.object as? UIScene) === viewIfLoaded?.window?.windowScene }
+
+    @objc private func lostKeys(_ n: Notification) {
+        guard let window = n.object as? UIWindow, window === viewIfLoaded?.window else { return }
+        shown.controls.releaseHardwareKeys()
+    }
 
     @objc private func resigns(_ n: Notification) {
         guard isMine(n) else { return }

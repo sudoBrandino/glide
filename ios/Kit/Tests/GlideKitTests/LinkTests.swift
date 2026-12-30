@@ -8,11 +8,20 @@ final class PairingTests: XCTestCase {
         let host = try MockHost(["--pair", "60", "--pair-confirm", "yes"])
         let c = Client(host)
         XCTAssertTrue(until(10) { c.state.pairing != nil }, host.log)
-        let code = try XCTUnwrap(c.state.pairing?.code)
-        XCTAssertTrue(host.log.contains("code \(code)"), "both sides show the same code")
+        let prompt = try XCTUnwrap(c.state.pairing)
+        XCTAssertTrue(host.log.contains("code \(prompt.code)"), "both sides show the same code")
+        c.link.networkChanged(online: true)
+        c.link.enterBackground()
+        c.link.enterForeground()
+        c.link.queue.sync {}
+        XCTAssertEqual(c.state.pairing, prompt)
         XCTAssertEqual(c.frames, 0, "nothing is decoded before the pairing")
         XCTAssertNil(try c.store.load().pinnedKey(for: c.target), "nothing is pinned before the user agreed")
-        c.link.confirmPairing(true)
+        let old = PairingPrompt(code: prompt.code, theirs: prompt.theirs, ours: prompt.ours)
+        c.link.confirmPairing(true, for: old)
+        c.link.queue.sync {}
+        XCTAssertEqual(c.state.pairing, prompt, "even identical digits from a different attempt can't confirm this one")
+        c.link.confirmPairing(true, for: prompt)
         XCTAssertTrue(until(10) { c.state.phase == .streaming && c.frames > 5 }, host.log)
         XCTAssertEqual(c.state.hostName, "Test host")
         XCTAssertTrue(until(5) { c.state.host == .mac && c.state.displays != nil && c.state.soundOffered })
@@ -37,7 +46,7 @@ final class PairingTests: XCTestCase {
         let host = try MockHost(["--pair", "60", "--pair-confirm", "yes"])
         let c = Client(host)
         XCTAssertTrue(until(10) { c.state.pairing != nil })
-        c.link.confirmPairing(false)
+        c.link.confirmPairing(false, for: try XCTUnwrap(c.state.pairing))
         XCTAssertTrue(until(5) { c.state.phase == .stopped })
         XCTAssertEqual(c.state.overlay.card.detail, "Pairing cancelled on this iPhone.")
         XCTAssertNil(try c.store.load().pinnedKey(for: c.target))
@@ -49,9 +58,50 @@ final class PairingTests: XCTestCase {
         let host = try MockHost(["--pair", "60", "--pair-confirm", "no"])
         let c = Client(host)
         XCTAssertTrue(until(10) { c.state.pairing != nil })
-        c.link.confirmPairing(true)
+        c.link.confirmPairing(true, for: try XCTUnwrap(c.state.pairing))
         XCTAssertTrue(until(5) { c.state.phase == .stopped }, "\(c.state)")
         XCTAssertNil(try c.store.load().pinnedKey(for: c.target))
+    }
+
+    func testPairingInterruptedByTheBackground() throws {
+        let host = try MockHost(["--pair", "60", "--pair-confirm", "yes"])
+        let c = Client(host)
+        guard until(10, { c.state.pairing != nil }) else { return XCTFail(host.log) }
+        let interrupted = try XCTUnwrap(c.state.pairing)
+        c.link.enterBackground()
+        c.link.leaveNow {}
+        guard until(5, { c.state.phase == .paused && host.log.contains("session ended") }) else { return XCTFail(host.log) }
+        XCTAssertNil(c.state.pairing)
+
+        c.link.enterForeground()
+        guard until(10, { c.state.pairing != nil }) else { return XCTFail(host.log) }
+        let resumed = try XCTUnwrap(c.state.pairing)
+        XCTAssertNotEqual(resumed.id, interrupted.id)
+        c.link.confirmPairing(true, for: interrupted)
+        c.link.queue.sync {}
+        XCTAssertEqual(c.state.pairing, resumed)
+        XCTAssertEqual(c.state.pairing?.waiting, false)
+        XCTAssertNil(try c.store.load().pinnedKey(for: c.target))
+        XCTAssertFalse(c.phases.contains(.streaming))
+        XCTAssertTrue(c.pair(), host.log)
+        XCTAssertNotNil(try c.store.load().pinnedKey(for: c.target))
+    }
+
+    func testCannotStartIfThePairingCannotBeSaved() throws {
+        let host = try MockHost(["--pair", "60", "--pair-confirm", "yes"])
+        let store = ComputerStore(directory: host.folder)
+        let c = Client(host, store: store)
+        guard until(10, { c.state.pairing != nil }) else { return XCTFail(host.log) }
+        // The saved computers became unreadable while the code was on screen.
+        let broken = Data("{".utf8)
+        try broken.write(to: store.url)
+        c.link.confirmPairing(true, for: try XCTUnwrap(c.state.pairing))
+        XCTAssertTrue(until(5) { c.state.phase == .stopped && host.log.contains("session ended") }, host.log)
+        XCTAssertTrue(c.state.overlay.card.detail.contains("couldn't be saved"), c.state.overlay.card.detail)
+        XCTAssertNil(c.state.pairing)
+        XCTAssertEqual(try Data(contentsOf: store.url), broken)
+        XCTAssertFalse(c.phases.contains(.streaming))
+        XCTAssertFalse(host.log.contains("ClientHello"), host.log)
     }
 
     func testPairingClosed() throws {
@@ -59,7 +109,15 @@ final class PairingTests: XCTestCase {
         let c = Client(host)
         XCTAssertTrue(until(10) { if case .retrying = c.state.overlay.card { return true }; return false })
         XCTAssertTrue(c.state.overlay.card.detail.contains("isn't accepting pairing"), c.state.overlay.card.detail)
+        XCTAssertEqual(c.state.trouble, .pairingClosed)
         XCTAssertNil(c.state.pairing)
+        host.stop()
+        try host.run(["--pair", "60", "--pair-confirm", "yes"])
+        XCTAssertTrue(until(12) { c.state.pairing != nil }, "Glide retries while the user starts pairing there")
+        XCTAssertNil(c.state.trouble)
+        XCTAssertNil(try c.store.load().pinnedKey(for: c.target))
+        c.link.confirmPairing(true, for: try XCTUnwrap(c.state.pairing))
+        XCTAssertTrue(until(10) { c.state.phase == .streaming && c.frames > 0 }, host.log)
     }
 
     func testChangedKeyStops() throws {
@@ -67,6 +125,7 @@ final class PairingTests: XCTestCase {
         let me = Curve25519.KeyAgreement.PrivateKey()
         let first = Client(host, identity: me)
         XCTAssertTrue(first.pair())
+        let old = try XCTUnwrap(first.store.load().pinnedKey(for: first.target))
         first.link.close()
         host.stop()
         try FileManager.default.removeItem(at: host.folder.appendingPathComponent("key"))
@@ -74,11 +133,17 @@ final class PairingTests: XCTestCase {
         let c = Client(host, identity: me, store: first.store)
         XCTAssertTrue(until(10) { c.state.phase == .stopped }, host.log)
         XCTAssertTrue(c.state.keyChanged)
+        c.link.networkChanged(online: true)
+        c.link.enterBackground()
+        c.link.enterForeground()
+        c.link.queue.sync {}
+        XCTAssertEqual(c.state.phase, .stopped)
         XCTAssertNil(c.state.pairing, "it never offers to pair with the other key by itself")
-        XCTAssertNotNil(try c.store.load().pinnedKey(for: c.target), "the old key stays until the user says so")
+        XCTAssertEqual(try c.store.load().pinnedKey(for: c.target), old, "the old key stays until the user says so")
         c.link.pairAnew()
         XCTAssertTrue(c.pair(), host.log)
         XCTAssertFalse(c.state.keyChanged)
+        XCTAssertNotEqual(try XCTUnwrap(c.store.load().pinnedKey(for: c.target)), old)
     }
 
     func testForgottenThereStillNeedsTheSameKey() throws {
@@ -97,6 +162,16 @@ final class PairingTests: XCTestCase {
 
 /// An address without a port. These need the three systems' own ports.
 final class PortTests: XCTestCase {
+    func testAnnouncedPortKeepsTheOriginalPinKey() throws {
+        let host = try MockHost(["--pair", "60", "--pair-confirm", "yes"])
+        let target = try XCTUnwrap(ViewerTarget.parse("127.0.0.1"))
+        let c = Client(host, target: target, announcedPort: host.port)
+        XCTAssertTrue(c.pair(), host.log)
+        let saved = try c.store.load()
+        XCTAssertEqual(saved.pinnedHosts[target.pinKey]?.port, host.port)
+        XCTAssertNil(saved.pinnedKey(for: target.dialed(host.port)))
+    }
+
     func testFindsThePort() throws {
         // The tests run next to each other, also in other folders on this computer: an address of their own.
         let host = try MockHost(["--pair", "60", "--pair-confirm", "yes", "--host-type", "linux"], port: ViewerTarget.linuxDefaultPort, bind: "127.0.7.22")
@@ -104,7 +179,7 @@ final class PortTests: XCTestCase {
         let c = Client(host, target: open)
         XCTAssertTrue(until(10) { c.state.pairing != nil }, "\(c.state)")
         XCTAssertEqual(c.state.host, .linux, "its port says so, before the digits are there")
-        c.link.confirmPairing(true)
+        c.link.confirmPairing(true, for: try XCTUnwrap(c.state.pairing))
         XCTAssertTrue(until(10) { c.state.phase == .streaming })
         XCTAssertEqual(try c.store.load().pinnedHosts[open.pinKey]?.port, 7422)
         c.link.reconnect()
@@ -142,6 +217,38 @@ final class SessionTests: XCTestCase {
         XCTAssertTrue(c.pair(), host.log)
         XCTAssertTrue(until(5) { c.heard.contains("pcmS16 1920") }, host.log)
         XCTAssertFalse(host.log.contains("Opus"), host.log)
+    }
+
+    func testPowerLimitAtConnectionAndWhileStreaming() throws {
+        let suite = "glide-power-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(60, forKey: SessionPreferences.frameRateKey)
+        let host = try MockHost(["--pair", "60", "--pair-confirm", "yes"])
+        // A 120 Hz display with a saved 60 fps limit should return to 60, even after a power change.
+        let c = Client(host, preferences: SessionPreferences(isPad: false, defaults: defaults))
+        c.link.setSavingPower(true)
+        XCTAssertTrue(c.pair(), host.log)
+        XCTAssertTrue(host.log.contains("mode=0 max_fps=30"), host.log)
+        XCTAssertTrue(until(3) { c.stats?.maxFps == 30 })
+        c.link.setSavingPower(false)
+        c.link.setSavingPower(false)
+        XCTAssertTrue(until(3) { c.stats?.maxFps == 60 && host.log.contains("SetMode mode=0 bitrate=0 max_fps=60") }, host.log)
+        c.link.setSavingPower(true)
+        XCTAssertTrue(until(3) { host.log.contains("SetMode mode=0 bitrate=0 max_fps=30") }, host.log)
+        XCTAssertEqual(host.log.components(separatedBy: "SetMode mode=").count - 1, 2)
+        XCTAssertEqual(c.phases.filter { $0 == .streaming }.count, 1)
+    }
+
+    func testPowerChangesWhileHiddenWaitForTheWindow() throws {
+        let (host, c) = try session()
+        c.link.enterBackground()
+        c.link.setSavingPower(true)
+        c.link.setSavingPower(false)
+        c.link.setSavingPower(true)
+        c.link.enterForeground()
+        XCTAssertTrue(until(3) { c.stats?.maxFps == 30 && host.log.contains("SetMode mode=0 bitrate=0 max_fps=30") }, host.log)
+        XCTAssertEqual(host.log.components(separatedBy: "SetMode mode=").count - 1, 1)
     }
 
     func testInputArrives() throws {
@@ -265,26 +372,139 @@ final class SessionTests: XCTestCase {
 
     func testNetworkComesBack() throws {
         let (host, c) = try session()
-        c.link.networkChanged(online: false)
         host.stop()
         XCTAssertTrue(until(20) { if case let .retrying(_, _, s) = c.state.overlay.card { return s >= 3 }; return false }, "waits longer and longer")
+        c.link.networkChanged(online: false)
+        XCTAssertTrue(until(2) { c.state.trouble == .offline })
         XCTAssertTrue(c.state.overlay.card.detail.contains("no connection"), c.state.overlay.card.detail)
+        XCTAssertNil(c.state.overlay.card.countdownText)
         try host.run()
         c.link.networkChanged(online: true)
         XCTAssertTrue(until(2) { c.state.phase == .streaming }, "at once, not after the countdown: \(host.log)")
     }
 
+    func testLostInTheBackgroundNegotiatesInputAgain() throws {
+        let (host, c) = try session()
+        XCTAssertTrue(c.state.typesClipboard && c.state.clipboardImages)
+        c.link.enterBackground()
+        XCTAssertTrue(until(5) { host.log.contains("ReleaseAll") }, host.log)
+        host.stop()
+        guard until(5, { c.state.phase == .paused }) else { return XCTFail("\(c.state)") }
+        XCTAssertTrue(c.state.caps.isEmpty)
+        XCTAssertFalse(c.state.clipboard || c.state.clipboardImages)
+        XCTAssertNil(c.state.displays)
+
+        try host.run(["--no-text", "--clip-formats", "1"])
+        c.link.networkChanged(online: true)
+        c.link.send(.key(0x05, down: true))
+        XCTAssertEqual(c.link.queue.sync { c.state.phase }, .paused, "only coming back to the app should reconnect")
+        c.link.enterForeground()
+        guard until(10, { c.state.phase == .streaming && c.state.caps.contains(.scroll) && c.state.clipboard }) else { return XCTFail(host.log) }
+        XCTAssertEqual(c.phases.filter { $0 == .pairing }.count, 1)
+        XCTAssertFalse(c.state.clipboardImages)
+        XCTAssertFalse(c.state.typesClipboard)
+
+        c.link.send(.text("unsupported"))
+        let ui = SessionControls(mode: .direct)
+        ui.takesText = c.state.caps.contains(.text)
+        ui.send = { c.link.send($0) }
+        XCTAssertEqual(ui.type("a字"), ["字"])
+        XCTAssertTrue(until(5) { host.log.contains("Key usage=0x04 up") }, host.log)
+        XCTAssertTrue(host.log.contains("Key usage=0x04 down"), host.log)
+        XCTAssertFalse(host.log.contains("Key usage=0x05") || host.log.contains("Text '"), host.log)
+    }
+
+    func testWaitsForBothTheNetworkAndAWindow() throws {
+        let (host, c) = try session()
+        host.stop()
+        XCTAssertTrue(until(5) { c.state.phase == .idle })
+        c.link.enterBackground()
+        XCTAssertTrue(until(2) { c.state.phase == .paused })
+        try host.run()
+        c.link.networkChanged(online: true)
+        XCTAssertFalse(until(1.5) { c.state.phase != .paused }, "even after the old retry was due")
+        c.link.networkChanged(online: false)
+        c.link.enterForeground()
+        XCTAssertTrue(until(2) { c.state.trouble == .offline })
+        XCTAssertFalse(until(1.5) { c.state.phase != .idle })
+        c.link.networkChanged(online: true)
+        XCTAssertTrue(until(5) { c.state.phase == .streaming }, host.log)
+        XCTAssertEqual(c.phases.filter { $0 == .connecting }.count, 2)
+    }
+
+    func testTryNowCanStillReachALocalComputer() throws {
+        let (host, c) = try session()
+        c.link.networkChanged(online: false)
+        host.stop()
+        XCTAssertTrue(until(5) { c.state.trouble == .offline })
+        try host.run()
+        c.link.reconnect()
+        XCTAssertTrue(until(5) { c.state.phase == .streaming && c.state.trouble == nil }, host.log)
+    }
+
+    func testNetworkChangeWhileWaitingForTheHandshake() throws {
+        let (host, c) = try session()
+        host.freeze(true)
+        defer { host.freeze(false) }
+        c.link.reconnect()
+        XCTAssertTrue(until(2) { c.state.phase == .handshaking })
+        for _ in 0..<3 { c.link.networkChanged(online: true) }
+        XCTAssertTrue(until(3) { c.phases.filter { $0 == .handshaking }.count == 3 }, "\(c.phases)")
+        host.freeze(false)
+        XCTAssertTrue(until(5) { c.state.phase == .streaming }, host.log)
+        XCTAssertEqual(c.phases.filter { $0 == .connecting }.count, 3)
+    }
+
+    func testChecksTheOldStreamAfterChangingNetworks() throws {
+        let (host, c) = try session()
+        let frames = c.frames
+        c.link.networkChanged(online: true)
+        XCTAssertTrue(until(2) { c.frames > frames + 3 })
+        XCTAssertFalse(until(2.5) { c.state.phase != .streaming }, "a working stream stays")
+        host.freeze(true)
+        defer { host.freeze(false) }
+        // Let the last bytes that were already in flight arrive.
+        Thread.sleep(forTimeInterval: 0.3)
+        c.link.networkChanged(online: true)
+        XCTAssertTrue(until(4) { c.state.phase == .handshaking }, "before the usual silence timeout: \(c.phases)")
+        host.freeze(false)
+        XCTAssertTrue(until(5) { c.state.phase == .streaming }, host.log)
+    }
+
+    func testSleepOutlastsTheBackgroundTimer() throws {
+        final class Clock: @unchecked Sendable {
+            // Read and advanced only on the link's queue.
+            var now = ContinuousClock.now
+        }
+        let clock = Clock(), host = try MockHost(["--pair", "60", "--pair-confirm", "yes"])
+        let c = Client(host, continuousNow: { clock.now })
+        XCTAssertTrue(c.pair(), host.log)
+        c.link.enterBackground()
+        c.link.queue.async { clock.now += .seconds(SessionLink.keptInBackground + 1) }
+        c.link.enterForeground()
+        c.link.enterForeground()
+        XCTAssertTrue(until(5) { c.phases.filter { $0 == .streaming }.count == 2 }, host.log)
+        XCTAssertEqual(c.phases.suffix(5), [.paused, .connecting, .handshaking, .authenticating, .streaming])
+    }
+
     func testLockedComputer() throws {
         let (host, c) = try session(["--lock-on-key"])
+        XCTAssertTrue(c.state.typesClipboard)
         XCTAssertFalse(c.state.unlocksHere || c.state.asksForPassword)
         c.link.send(.key(0x14, down: true)); c.link.send(.key(0x14, down: false))
         XCTAssertTrue(until(5) { c.state.unlocksHere }, host.log)
         XCTAssertTrue(c.state.screenWords?.contains("Unlock it here") == true, "\(c.state.screenWords ?? "")")
         XCTAssertTrue(c.state.asksForPassword)
         XCTAssertFalse(c.state.overlay.card.isVisible, "the picture stays usable")
+        XCTAssertFalse(c.state.typesClipboard)
+        c.link.type(try ClipboardTyping.Text("from the clipboard"))
         c.link.send(.key(0x28, down: true)); c.link.send(.key(0x28, down: false))
         XCTAssertTrue(until(5) { !c.state.unlocksHere && c.state.screenWords == nil })
         XCTAssertFalse(c.state.asksForPassword)
+        XCTAssertTrue(c.state.typesClipboard)
+        c.link.type(try ClipboardTyping.Text("back at the desktop"))
+        XCTAssertTrue(until(5) { host.log.contains("Text 'back at the desktop'") }, host.log)
+        XCTAssertFalse(host.log.contains("Text 'from the clipboard'"), host.log)
     }
 
     func testKeepsAPictureOnlyOfTheDesktop() throws {
@@ -318,6 +538,7 @@ final class SessionTests: XCTestCase {
         c.link.enterForeground()
         XCTAssertTrue(until(5) { c.frames > still })
         XCTAssertTrue(host.log.contains("RequestKeyframe"))
+        XCTAssertEqual(c.phases.filter { $0 == .streaming }.count, 1)
 
         c.link.enterBackground()
         let left = expectation(description: "left")

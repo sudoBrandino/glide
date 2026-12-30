@@ -42,22 +42,28 @@ The Mac's `ViewerSession` holds connection, window and menus in one class. The a
   (never in a backup or iCloud). The pins and saved computers are in `viewer.json`, as on the Mac.
 - Pairing is the usual one: this screen shows six digits. A PC and a Linux computer ask for them, a Mac shows the same
   ones; the question says which. Both sides confirm. The digits fill the screen. *Yes* can be chosen after a second,
-  and *No* is the default.
+  and *No* is the default. Each answer belongs to the attempt that showed those digits. A new attempt starts its own
+  one-second wait. If pairing isn't open yet, the app explains how to open it and retries automatically.
 - A changed host key stops the connection, as on the Mac.
 - Nobody has to say which system the other computer has. An address without a port tries the ports of all three
   (`PortFinder`: Windows 7421, Linux 7422, Mac 7420), and the first answer that counts becomes the connection.
 - The first page and *Add a Computer* list the computers that announce `_glide._tcp`. A host does that only while its
   pairing window is open, with its name and port and nothing else. Older ones never do. It is only a hint for the
-  address: the six digits decide. One tap connects. *Where is that?* says how to start pairing on each system.
+  address: the six digits decide. One tap connects. *How to start pairing* stays available even after a computer appears.
+  After six seconds without a match, the app offers *Search again* and keeps listening. If iOS has denied access,
+  it offers *Open Settings* instead. An address saved before pairing succeeded stays eligible for discovery.
 - A computer that is saved already isn't added twice: its entry is used, with its key. One that was added by its address
   gets the name that it has itself.
 - If it fails, a page says the likely cause and offers one thing to do (`PageWords`). "It may be asleep" only if nothing
   answers at all; a computer that refuses is on. *More help* has only what fits that computer.
-- While it waits to try again, a network that comes back is used at once, without the countdown. Without any
-  network it says so.
+- A network that comes back skips the retry countdown. While offline Glide waits for a network, and *Try now*
+  can still reach a computer on a local link. A change of address on the same Wi-Fi interface counts too.
+  After a network change or a short absence, Glide pings the open connection. If nothing comes back for two
+  seconds it tries again. A working stream stays open.
 - **In the background** the connection is kept for up to 20 seconds, without drawing, so a quick look at
-  another app costs nothing. Then it is closed and all keys are released. Coming back connects again at once,
-  with the last picture in grey until the new one is there. The app switcher shows a cover instead of
+  another app costs nothing. The 20 seconds include time asleep. Retries wait until a window is visible again.
+  Keys are released when the window leaves. If the connection closed, Glide reconnects as soon as the window
+  returns and shows the last picture in grey until the new one arrives. The app switcher shows a cover instead of
   the other computer's screen, in the list as in a session.
 
 ## From anywhere
@@ -68,7 +74,7 @@ puts them around its own connection.
 - There is no public server. Without a link, own or learned, nothing is contacted.
 - **Where the link comes from:** a paired computer names its server when a session starts (PROTOCOL.md §3.9), and that is kept with its key, for
   this computer only. Or the user pastes one under **Settings → From anywhere**. Then it is also offered to a paired computer that has none.
-- **The switch** covers both and keeps the link. The Mac has only *Turn off*, which removes it: on a phone a link is hard to type again. Once saved, only the
+- **The switch** covers both and keeps the link. Saving or removing a link on iOS leaves the switch where it was. The Mac has only *Turn off*, which removes it: on a phone a link is hard to type again. Once saved, only the
   server's name is shown, because the link has the server's key in it. The details of a computer show the server that it named, as *Meeting point*.
 - **The address comes first.** The server hears of a connection only when nothing has answered for 0.7 seconds or the address has failed.
   Whichever comes first wins and ends the other. Only a paired computer is called, and nothing is paired this way.
@@ -111,8 +117,17 @@ off and deletes all of them at once.
 
 ## Picture
 
+- **Settings → Quality and sound** sets limits for new sessions. Automatic follows the device’s refresh rate and the picture size below.
+  A limit of 30 or 60 fps never exceeds the refresh rate. A width limit of 1920 or 2560 pixels applies to each display, including
+  on first connection, after zooming and when reconnecting. Turning off **Use UDP for video** under **Connection** keeps video on TCP.
+  **Start muted** and the iPad’s **Fill height in landscape** share the choices made in *More*.
 - HEVC or H.264, 4:2:0, over UDP where it works, decoded by VideoToolbox into an
   `AVSampleBufferDisplayLayer`. Zooming and moving change the layer only; nothing is copied.
+- If the renderer has no room, only the newest decoded picture waits. A readiness callback shows it
+  even if the desktop stops changing. The frame counter counts pictures handed to the renderer.
+- In Low Power Mode or when iOS reports serious or critical thermal pressure, Glide asks the host for
+  at most 30 fps across the session (the same limit for each display). It restores the original limit
+  when both conditions clear. The picture size and zoom stay the same.
 - As on the Mac, `VideoBacklog` keeps a decoder that stands still from holding up the connection, on which
   keys, sound and the other computer's answers travel: at most 30 pictures wait; then pictures are left
   out and a whole new one is asked for. The app gives a connection up after 6 s of silence, but a time in which the
@@ -123,7 +138,10 @@ off and deletes all of them at once.
   can show, up to 3840 wide and never more than the display has. After zooming out it waits ten seconds
   before it asks for less.
 - **Sound** follows the connection as on the Mac: PCM nearby, Opus on a slow or distant one (§3.2). The app announces
-  Opus only if iOS gives it a decoder.
+  Opus only if iOS gives it a decoder. The windows share one audio session. After a call or an output change, each
+  player starts with fresh sound from the computer. If iOS asks Glide to stay paused or headphones disconnect
+  without another headset taking over, Glide mutes the open sessions. Choose **More → Sound on** to listen again.
+  This leaves the saved mute preference alone.
 - **External display:** the picture moves to the monitor, full size, and the device becomes a trackpad
   and keyboard, whatever the fingers do otherwise. For a mouse the device's screen stands for the whole monitor.
 - **Split View and Stage Manager** work at every size. Several windows can each hold a session, or show other displays of
@@ -132,7 +150,8 @@ off and deletes all of them at once.
 ## Touch
 
 An iPad starts with direct touch. On a phone a finger covers too much of a small picture to move things under it: there a tap
-clicks under the finger, and one moving finger moves the pointer. *Use as a trackpad* in *More* changes either, and is remembered.
+clicks under the finger, and one moving finger moves the pointer. *Touch mode* in *Settings* and in *More* offers all three ways.
+The session menu changes the current session too, and both save the choice for new sessions.
 
 | | iPad: direct touch | iPhone | Trackpad |
 |---|---|---|---|
@@ -149,9 +168,11 @@ clicks under the finger, and one moving finger moves the pointer. *Use as a trac
 | Three fingers: tap | show or hide the keyboard | show or hide the keyboard | show or hide the keyboard |
 
 - While a tap clicks at the pointer on an iPhone, the pointer has a ring.
-
+- At the pointer, moving more than five points starts a correction. A tap under the finger allows nine points
+  of slip. Pointer acceleration uses the time taken to travel the full first step, including that slip.
 - Two fingers are either scrolling or zooming, whichever moves enough first. While zooming, moving both
-  fingers moves the picture.
+  fingers moves the picture. The pinch counts from the original distance between the fingers. A third finger
+  touching and lifting leaves a scroll or pinch in progress.
 - With direct touch a tap clicks at once. In trackpad mode the button stays down for 0.16 seconds, so
   a second touch can turn it into a drag.
 - **Pinching leaves only when the picture was whole as the fingers came down.** It gets smaller with the fingers. At
@@ -185,7 +206,9 @@ clicks under the finger, and one moving finger moves the pointer. *Use as a trac
   pointer* locks it and sends relative motion, for games and 3D, where the host takes that. A finger on
   the screen or Esc twice gives it back.
 - **Hardware keyboard:** keys are sent as keys, not as text. ⌘ and ⌃ are mapped for a PC as in the Mac app.
-  iPadOS keeps a few combinations (⌘Tab, ⌘Space, ⌘H); the key row offers them.
+  iPadOS keeps a few combinations, including ⌘Tab and ⌘Space. The key row offers them.
+  Keys held on the keyboard are released when it disconnects or the window loses focus. A modifier held
+  on both the keyboard and the row stays down until both let go.
 
 ## Game controllers
 
@@ -202,7 +225,9 @@ has the rules (`ViewerPads`).
 
 A row of keys sits above the keyboard: Esc, Tab, Ctrl, Alt, Cmd or Win, and pages with the arrows and F keys.
 Ctrl, Alt, Shift and Cmd: a tap holds it for the next key or click, two taps lock it. While one is held, a row above shows
-the shortcuts that go with it. Names and symbols follow the other computer.
+the shortcuts that go with it. Tap Option for a Mac or Ctrl for a PC to move one word at a time or delete
+the previous word. Names and symbols follow the other computer. Every page has a button to hide the keyboard.
+Hiding it releases the row's modifiers, including locked ones.
 
 While the other computer shows a lock screen or an administrator's question, the keyboard counts as a password
 field: iOS then shows its own keyboard, not one from another maker, and offers no dictation. The app can't
@@ -268,12 +293,19 @@ session shows it as an alert as soon as no sheet or menu is open.
 
 ## Clipboard
 
-Text and pictures, and only when asked. The app connects with clipboard sync off (caps bit 24, §5):
+Text and pictures, and only when asked. The app connects with clipboard sync off (caps bit 24, §5).
+**Copy from** and **Paste** sit together on the session bar. **Copy from** is also under **More**.
+Both wait while a copy or paste is in progress. Leaving the app, losing the connection or leaving the remote
+desktop for a lock screen cancels pending shortcuts and discards late results.
 
 - **Paste** uses the system's paste button, so iOS never asks. It turns sync on, sends the text, presses ⌘V
-  or Ctrl+V a quarter of a second later and turns sync off again. Hosts apply a clipboard a moment after they get it.
-- **Copy** turns sync on, presses ⌘C or Ctrl+C, waits up to two seconds for the text, puts it on the
-  device's clipboard and turns sync off. Text marked private is only offered on this device and for two minutes.
+  or Ctrl+V a quarter of a second after the text has nearly finished sending and turns sync off again.
+  If sending takes more than 20 seconds, Glide skips the shortcut and tells the user.
+- **Copy** turns sync on and waits for the host to echo a ping before sending ⌘C or Ctrl+C.
+  Glide ignores older replies during that wait. The first text or picture after the keys wins because
+  clipboard changes carry no request ID. Glide allows about two seconds for text, puts it on the
+  device's clipboard and turns sync off. A change to the device's clipboard during the wait takes precedence.
+  Text marked private is only offered on this device and for two minutes.
 - **Pictures** go as PNG (`capsPNG`), up to the size that the host names. The paste button takes any picture; `ClipboardImage` turns
   it into a PNG with at most 4096 pixels on the longer side and makes it smaller until it fits. If text is
   there too, the text wins. The keys are pressed only once the picture has left and half a second more. *Copy* then waits up to four seconds.
@@ -306,7 +338,7 @@ Sending, receiving, going on after a lost connection and the folders are `Viewer
 ## Look
 
 Plain black or white, the system font, and Glide's blue (`brand/tokens.json`) only for the one thing to do. The session is
-edge to edge. **A handle at the edge** can be pulled along it and to the other side; pulled inward or tapped, it is a bar with the keyboard, paste, the displays,
+edge to edge. **A handle at the edge** can be pulled along it and to the other side; pulled inward or tapped, it is a bar with the keyboard, copy, paste, the displays,
 *More*, and the cross that leaves. At the first session the bar is open and then slides into its handle. VoiceOver labels on every control,
 and their names on a long press with large text. Dynamic Type everywhere, reduced motion respected.
 

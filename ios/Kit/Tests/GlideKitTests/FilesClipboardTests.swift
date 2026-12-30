@@ -93,6 +93,75 @@ final class FilesClipboardTests: XCTestCase {
         XCTAssertFalse(host.log.contains("FileOffer"))
     }
 
+    // MARK: One clipboard action at a time
+
+    func testPasteOwnsTheClipboardUntilItsKeys() throws {
+        let (host, c) = try session(["--clip-on-copy", "selected"])
+        XCTAssertTrue(until(5) { c.state.canShareClipboard })
+        let first = expectation(description: "pasted"), second = expectation(description: "refused another paste")
+        let copyAttempt = expectation(description: "refused a copy")
+        c.link.paste("first") { ok in XCTAssertTrue(ok); first.fulfill() }
+        c.link.paste("second") { ok in XCTAssertFalse(ok); second.fulfill() }
+        c.link.copy { r in XCTAssertTrue(r.isEmpty); copyAttempt.fulfill() }
+        wait(for: [first, second, copyAttempt], timeout: 5)
+        XCTAssertTrue(until(5) { host.log.contains("Key usage=0x19 down") }, host.log)
+        XCTAssertTrue(host.log.contains("'first'"))
+        XCTAssertFalse(host.log.contains("'second'") || host.log.contains("Key usage=0x06 down"), host.log)
+        XCTAssertEqual(copy(c)?.text, "selected")
+        XCTAssertTrue(until(5) { host.log.contains("ClipboardSwitch off") }, host.log)
+    }
+
+    func testLeavingTheAppCancelsClipboardKeys() throws {
+        let (host, c) = try session(["--clip-on-copy", "selected"])
+        XCTAssertTrue(until(5) { c.state.canShareClipboard })
+        let stopped = expectation(description: "paste stopped")
+        c.link.paste(ClipboardPayload(png: Self.point)) { ok in XCTAssertFalse(ok); stopped.fulfill() }
+        c.link.enterBackground()
+        wait(for: [stopped], timeout: 5)
+        XCTAssertTrue(until(5) { host.log.contains("ClipboardSwitch off") }, host.log)
+        XCTAssertTrue(try XCTUnwrap(copy(c)).isEmpty)
+        c.link.enterForeground()
+        XCTAssertEqual(copy(c)?.text, "selected")
+        XCTAssertFalse(until(0.6) { host.log.contains("Key usage=0x19 down") }, host.log)
+    }
+
+    func testLatePongCannotSendCopyKeysAfterCancellation() throws {
+        let (host, c) = try session(["--clip-on-copy", "new selection"])
+        XCTAssertTrue(until(5) { c.state.canShareClipboard })
+        host.freeze(true)
+        defer { host.freeze(false) }
+        let stopped = expectation(description: "copy cancelled before the host answered")
+        c.link.copy { r in XCTAssertTrue(r.isEmpty); stopped.fulfill() }
+        c.link.queue.sync {}
+        Thread.sleep(forTimeInterval: 0.3)
+        c.link.enterBackground()
+        wait(for: [stopped], timeout: 1)
+        c.link.enterForeground()
+        host.freeze(false)
+        XCTAssertEqual(copy(c)?.text, "new selection")
+        XCTAssertEqual(host.log.components(separatedBy: "Key usage=0x06 down").count - 1, 1, host.log)
+    }
+
+    func testCopyBlocksPasteAndStopsAtTheLockScreen() throws {
+        let (host, c) = try session(["--lock-on-key"])
+        XCTAssertTrue(until(5) { c.state.canShareClipboard })
+        let stopped = expectation(description: "copy stopped")
+        c.link.copy { r in XCTAssertTrue(r.isEmpty); stopped.fulfill() }
+        XCTAssertTrue(until(5) { host.log.contains("Key usage=0x06 down") }, host.log)
+        XCTAssertEqual(paste(c, .init(text: "while copying")), false)
+        c.link.send(.key(0x14, down: true)); c.link.send(.key(0x14, down: false))
+        XCTAssertTrue(until(5) { c.state.unlocksHere }, host.log)
+        wait(for: [stopped], timeout: 2)
+        XCTAssertTrue(c.state.inputReaches)
+        XCTAssertFalse(c.state.canShareClipboard)
+        XCTAssertEqual(paste(c, .init(text: "while locked")), false)
+        XCTAssertTrue(until(5) { host.log.contains("ClipboardSwitch off") }, host.log)
+        XCTAssertFalse(host.log.contains("Key usage=0x19 down"), host.log)
+        c.link.send(.key(0x28, down: true)); c.link.send(.key(0x28, down: false))
+        XCTAssertTrue(until(5) { c.state.canShareClipboard })
+        XCTAssertEqual(paste(c, .init(text: "after unlock")), true)
+    }
+
     // MARK: Pictures on the clipboard
 
     func testPastesAPicture() throws {

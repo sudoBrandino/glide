@@ -112,7 +112,9 @@ final class PowerTests: XCTestCase {
         try agree(c, .sleep)
         c.link.enterBackground()
         XCTAssertTrue(until(5) { c.state.phase == .stopped }, "\(c.phases)")
+        c.link.networkChanged(online: false)
         c.link.enterForeground()
+        c.link.networkChanged(online: true)
         XCTAssertFalse(until(1) { c.state.phase != .stopped })
         XCTAssertEqual(c.state.trouble, .ended(.asleep))
     }
@@ -133,6 +135,27 @@ final class PowerTests: XCTestCase {
         // The next loss has nothing to do with that.
         host.stop()
         XCTAssertTrue(until(5) { c.state.trouble != nil && c.state.trouble != .ended(.restarting) })
+    }
+
+    func testNetworkReturningAfterRestartDeadlineDoesNotRedial() throws {
+        final class Clock: @unchecked Sendable {
+            var now = ContinuousClock.now
+        }
+        let clock = Clock()
+        let host = try MockHost(["--pair", "60", "--pair-confirm", "yes"] + Self.all)
+        let c = Client(host, restartLimit: 10, continuousNow: { clock.now })
+        XCTAssertTrue(c.pair(), host.log)
+        XCTAssertTrue(until(5) { c.state.power != nil })
+        try agree(c, .restart)
+        XCTAssertTrue(until(5) { c.notices.contains("Restarting the Mac…") })
+        c.link.networkChanged(online: false)
+        host.stop()
+        guard until(5, { c.state.trouble == .offline }) else { return XCTFail("\(c.state)") }
+        c.link.queue.async { clock.now += .seconds(11) }
+        c.link.networkChanged(online: true)
+        XCTAssertTrue(until(2) { c.state.phase == .stopped })
+        XCTAssertEqual(c.state.trouble, .ended(.restarting))
+        XCTAssertEqual(c.phases.filter { $0 == .connecting }.count, 1)
     }
 
     func testARestartThatTakesTooLong() throws {

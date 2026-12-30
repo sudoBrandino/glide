@@ -5,50 +5,33 @@ import SwiftUI
 /// Add a computer: one nearby, or by its address. Nobody has to say which system it is.
 struct AddSheet: View {
     @ObservedObject var nearby: Nearby
+    var focusAddress: Bool
     var pair: (NearbyList.Found) -> Void
     var add: (ComputerDraft) -> Void
-    @ObservedObject private var app = AppModel.shared
     @Environment(\.dismiss) private var dismiss
     @State private var draft = ComputerDraft()
     @FocusState private var types: Bool
-
-    private var found: [NearbyList.Found] { nearby.list.found.filter { !app.isSaved($0) } }
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 28) {
-                    ForEach(found) { f in
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 16) {
-                                Ribbons().aspectRatio(ScreenRows.unseen, contentMode: .fit).frame(width: 112).clipShape(RoundedRectangle(cornerRadius: 4))
-                                words(f)
-                                Spacer(minLength: 8)
-                                PairButton(found: f, pair: pair)
-                            }
-                            VStack(alignment: .leading, spacing: 10) {
-                                words(f)
-                                PairButton(found: f, pair: pair)
-                            }
-                        }
-                    }
+                    // Keep the field still as results arrive, including while typing.
                     VStack(alignment: .leading, spacing: 6) {
-                        TextField("Address", text: $draft.address, prompt: Text(found.isEmpty ? "Type its address" : "Or type its address"))
+                        TextField("Address", text: $draft.address, prompt: Text("Computer name or IP address"))
                             .font(.title2.weight(.semibold))
                             .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                             .focused($types).submitLabel(.go).onSubmit(finish)
-                            .frame(minHeight: 44)
+                            .touchTarget()
+                            .accessibilityLabel("Computer address")
                             .accessibilityIdentifier("address")
-                        Text(DeviceWords.address + " " + DeviceWords.away).font(.subheadline).foregroundStyle(Theme.faint)
-                    }
-                    if nearby.isBlocked { LocalNetworkOff() }
-                    if found.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            if !nearby.isBlocked { Text("Looking nearby…").font(.headline) }
-                            Text("A computer shows up here when you choose Pair in Glide on it.").foregroundStyle(Theme.faint)
-                            WhereToPair()
+                        if let issue = draft.addressIssue {
+                            Text(issue).font(.subheadline).accessibilityIdentifier("address-issue")
+                        } else {
+                            Text(DeviceWords.address).font(.subheadline).foregroundStyle(Theme.faint)
                         }
                     }
+                    NearbyComputers(nearby: nearby, first: false, pair: pair)
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: 560, alignment: .leading).frame(maxWidth: .infinity)
@@ -62,15 +45,7 @@ struct AddSheet: View {
             }
         }
         .tint(Theme.accent)
-        // The keyboard only where it doesn't hide what is found nearby.
-        .onAppear { if UIDevice.current.userInterfaceIdiom == .pad { types = true } }
-    }
-
-    private func words(_ f: NearbyList.Found) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(f.name).font(.headline)
-            Text("Nearby").font(.subheadline).foregroundStyle(Theme.faint)
-        }
+        .onAppear { if focusAddress { types = true } }
     }
 
     private func finish() { if draft.target != nil { add(draft) } }
@@ -93,12 +68,16 @@ struct DetailsSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    LabeledContent("Name") { TextField("Name", text: $draft.name, prompt: Text("Name")).multilineTextAlignment(.trailing).autocorrectionDisabled().accessibilityIdentifier("name") }
+                    LabeledContent("Name") {
+                        TextField("Name", text: $draft.name, prompt: Text("Name")).multilineTextAlignment(.trailing).autocorrectionDisabled()
+                            .touchTarget().accessibilityLabel("Computer name").accessibilityIdentifier("name")
+                    }
                     LabeledContent("Address") {
                         TextField("Address", text: $draft.address, prompt: Text("Address")).multilineTextAlignment(.trailing)
-                            .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("address")
+                            .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                            .touchTarget().accessibilityLabel("Computer address").accessibilityIdentifier("address")
                     }
-                } footer: { Text(DeviceWords.away) }
+                } footer: { Text(draft.addressIssue ?? DeviceWords.away) }
                 if let addresses = app.savedAddresses(computer, draft: draft) {
                     Section {
                         DisclosureGroup("Other addresses") {

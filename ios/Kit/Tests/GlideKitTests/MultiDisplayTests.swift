@@ -22,7 +22,7 @@ private final class Screen: @unchecked Sendable {
         var o = ExtraOutput()
         o.makeVideo = { [self] failed in
             lock.withLock { made += 1 }
-            return Client.Video({ [self] in
+            return Client.Video({ [self] _ in
                 let s = lock.withLock { count += 1; defer { pause = 0 }; return pause }
                 if s > 0 { Thread.sleep(forTimeInterval: s) }
             }, failed: failed)
@@ -101,6 +101,29 @@ final class MultiDisplayTests: XCTestCase {
     }
 
     // MARK: One more display
+
+    func testSavedLimitsReachTheHostOnBothDisplays() throws {
+        let suite = "glide-limits-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("1920", forKey: SessionPreferences.resolutionKey)
+        defaults.set(30, forKey: SessionPreferences.frameRateKey)
+        defaults.set(false, forKey: SessionPreferences.udpKey)
+        defaults.set(true, forKey: SessionPreferences.mutedKey)
+        let host = try MockHost(["--pair", "60", "--pair-confirm", "yes", "--displays", "3"])
+        hosts.append(host)
+        let prefs = SessionPreferences(isPad: true, defaults: defaults)
+        let c = Client(host, screen: CGSize(width: 3840, height: 2160), preferences: prefs)
+        XCTAssertTrue(c.pair(), host.log)
+        hears(host, "view=1920x1080 mode=0 max_fps=30")
+        let said = try XCTUnwrap(host.log.components(separatedBy: "caps=0b").dropFirst().first?.prefix { "01".contains($0) })
+        XCTAssertFalse(CodecCaps(rawValue: try XCTUnwrap(UInt32(said, radix: 2))).contains(.udpVideo))
+        XCTAssertTrue(c.state.muted)
+        XCTAssertTrue(until(5) { c.state.offersExtraDisplays }, host.log)
+        let s = Screen(), id = open(c, 5, s)
+        c.link.zoomExtraDisplay(id, 2)
+        hears(host, "stream 1: ViewSize 1920x1200")
+    }
 
     func testShowsAnotherDisplay() throws {
         let (host, c) = try session()

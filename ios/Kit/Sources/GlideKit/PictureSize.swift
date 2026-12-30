@@ -7,6 +7,7 @@ import GlideCore
 public struct PictureSize: Equatable, Sendable {
     /// The device's screen, or the monitor connected to it, in pixels.
     public private(set) var screen: (w: Int, h: Int)
+    private let resolution: StreamResolution
     /// What the display that is shown has. 0 = not known.
     private var display = 0
     private var zoom: CGFloat = 1
@@ -18,7 +19,10 @@ public struct PictureSize: Equatable, Sendable {
     static let maxWidth = 3840
     static let lowerAfter = 10.0
 
-    public init(pixels: CGSize) { screen = Self.landscape(pixels) }
+    public init(pixels: CGSize, resolution: StreamResolution = .display) {
+        screen = Self.landscape(pixels)
+        self.resolution = resolution
+    }
 
     private static func landscape(_ s: CGSize) -> (w: Int, h: Int) {
         let w = Int(max(s.width, s.height).rounded()), h = Int(min(s.width, s.height).rounded())
@@ -40,15 +44,17 @@ public struct PictureSize: Equatable, Sendable {
     public mutating func setScreen(_ pixels: CGSize) { screen = Self.landscape(pixels) }
 
     /// The size for the next connection: readable text on a display made for this device.
-    public static func start(_ screen: (w: Int, h: Int)) -> (w: Int, h: Int) { StreamResolution.display.request(w: screen.w * 2 / 3, h: screen.h * 2 / 3) }
+    public static func start(_ screen: (w: Int, h: Int), resolution: StreamResolution = .display) -> (w: Int, h: Int) {
+        resolution.request(w: screen.w * 2 / 3, h: screen.h * 2 / 3)
+    }
 
     public var request: (w: Int, h: Int) {
-        let start = Self.start(screen)
+        let start = Self.start(screen, resolution: resolution)
         guard step > 0 else { return start }
         let k = Self.steps[step - 1]
         let most = max(min(Self.maxWidth, display), start.w)
         let w = min(Double(screen.w) * k, Double(most))
-        return StreamResolution.display.request(w: Int(w), h: Int(w * Double(screen.h) / Double(screen.w)))
+        return resolution.request(w: Int(w), h: Int(w * Double(screen.h) / Double(screen.w)))
     }
 
     public mutating func reset() { display = 0; step = 0; lowerSince = nil }
@@ -63,7 +69,7 @@ public struct PictureSize: Equatable, Sendable {
 
     private mutating func follow(_ now: TimeInterval) {
         // A display that isn't larger than the start size is one the host made for this viewer.
-        guard display > Self.start(screen).w else { step = 0; lowerSince = nil; return }
+        guard display > Self.start(screen, resolution: resolution).w else { step = 0; lowerSince = nil; return }
         let wanted = (Self.steps.firstIndex { $0 >= zoom - 0.05 } ?? Self.steps.count - 1) + 1
         if wanted >= step {
             step = wanted
@@ -74,6 +80,6 @@ public struct PictureSize: Equatable, Sendable {
     }
 
     public static func == (a: PictureSize, b: PictureSize) -> Bool {
-        a.screen == b.screen && a.display == b.display && a.zoom == b.zoom && a.step == b.step && a.lowerSince == b.lowerSince
+        a.screen == b.screen && a.resolution == b.resolution && a.display == b.display && a.zoom == b.zoom && a.step == b.step && a.lowerSince == b.lowerSince
     }
 }

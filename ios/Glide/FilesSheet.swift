@@ -13,7 +13,7 @@ struct TransferPill: View {
 
     var body: some View {
         FilesPill(symbol: "arrow.up.arrow.down", text: text) {
-            Button(action: cancel) { Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(Circle()) }
+            Button(action: cancel) { Image(systemName: "xmark").touchTarget() }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Cancel the transfer")
                 .accessibilityIdentifier("cancel-transfer")
@@ -30,11 +30,11 @@ struct ReceivedPill: View {
     var body: some View {
         FilesPill(symbol: "tray.and.arrow.down", text: urls.count == 1 ? "Received “\(urls[0].lastPathComponent)”" : "Received \(urls.count) items") {
             HStack(spacing: 4) {
-                Button(action: share) { Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44).background(Theme.accent, in: Circle()) }
-                    .accessibilityLabel("Open or save")
+                Button(action: share) { Image(systemName: "square.and.arrow.up").touchTarget().background(Theme.accent, in: Circle()) }
+                    .accessibilityLabel(urls.count == 1 ? "Open or save \(urls[0].lastPathComponent)" : "Open or save \(urls.count) items")
                     .accessibilityIdentifier("share-received")
-                Button(action: close) { Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(Circle()) }
-                    .accessibilityLabel("Close")
+                Button(action: close) { Image(systemName: "xmark").touchTarget() }
+                    .accessibilityLabel("Dismiss received files notice")
             }
             .buttonStyle(.plain)
         }
@@ -45,10 +45,11 @@ private struct FilesPill<Buttons: View>: View {
     var symbol: String
     var text: String
     @ViewBuilder var buttons: Buttons
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: symbol).accessibilityHidden(true)
+        (typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4)) : AnyLayout(HStackLayout(spacing: 10))) {
+            if !typeSize.isAccessibilitySize { Image(systemName: symbol).accessibilityHidden(true) }
             Text(text).monospacedDigit().lineLimit(3).truncationMode(.middle).multilineTextAlignment(.leading).accessibilityAddTraits(.updatesFrequently)
             buttons
         }
@@ -59,6 +60,31 @@ private struct FilesPill<Buttons: View>: View {
         .frame(maxWidth: 480)
         .transition(.opacity)
         .environment(\.colorScheme, .dark)
+    }
+}
+
+/// The whole name can wrap in the list, even when an action sits beside it.
+private struct FileLabel: View {
+    var name: String
+    var folder: Bool
+    var details: String?
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: folder ? "folder.fill" : "doc").foregroundStyle(folder ? Theme.accent : Theme.faint)
+                .frame(minWidth: 28).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).foregroundStyle(Theme.ink).lineLimit(typeSize.isAccessibilitySize ? nil : 2).truncationMode(.middle)
+                if let details { Text(details).font(.footnote).foregroundStyle(Theme.faint) }
+            }
+            .multilineTextAlignment(.leading)
+            Spacer(minLength: 0)
+        }
+        .touchTarget()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(folder ? "\(name), folder" : name)
+        .accessibilityValue(details ?? "")
     }
 }
 
@@ -142,7 +168,7 @@ private struct FoldersSheet: View {
                 if model.state.phase == .streaming { Button("Try again") { browser.reload() } }
             }
         } else if browser.entries.isEmpty {
-            if browser.loading { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) } else { ContentUnavailableView("Nothing in this folder", systemImage: "folder") }
+            if browser.loading { ProgressView().accessibilityLabel("Loading folder").frame(maxWidth: .infinity, maxHeight: .infinity) } else { ContentUnavailableView("Nothing in this folder", systemImage: "folder") }
         } else {
             List {
                 Section {
@@ -168,26 +194,29 @@ private struct FoldersSheet: View {
 
     private func row(_ e: FolderEntry) -> some View {
         let opens = FileBrowser.canOpen(e), gets = FileBrowser.canGet(e) && downloads
-        let picked = listing.selected.contains(e.id)
+        let isSelected = selects && listing.selected.contains(e.id)
+        let hint: String
+        if !selects { hint = opens ? "Opens the folder" : gets ? "Downloads the file" : "" }
+        else if !gets { hint = "" }
+        else if opens { hint = "Toggles the folder and its contents" }
+        else { hint = isSelected ? "Deselects for download" : "Selects for download" }
         return HStack(spacing: 12) {
             Button { [selects] in tap(e, selecting: selects) } label: {
                 HStack(spacing: 12) {
-                    if selects { Image(systemName: picked ? "checkmark.circle.fill" : "circle").foregroundStyle(picked ? Theme.accent : Theme.faint).accessibilityHidden(true) }
-                    Image(systemName: opens ? "folder.fill" : "doc").foregroundStyle(opens ? Theme.accent : Theme.faint).frame(width: 28).accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(e.name).foregroundStyle(Theme.ink).lineLimit(2).truncationMode(.middle)
-                        if let d = details(e, opens) { Text(d).font(.footnote).foregroundStyle(Theme.faint) }
+                    if selects {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(isSelected ? Theme.accent : Theme.faint).accessibilityHidden(true)
                     }
-                    Spacer(minLength: 0)
+                    FileLabel(name: e.name, folder: opens, details: details(e, opens))
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(selects ? !gets : !opens && !gets)
-            .accessibilityHint(selects ? (opens ? "Toggles the folder and its contents" : "Toggles selection") : opens ? "Opens the folder" : gets ? "Downloads the file" : "")
-            .accessibilityAddTraits(selects && picked ? .isSelected : [])
+            .accessibilityHint(hint)
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
             if gets, !selects {
-                Button { tap(e, selecting: false, download: true) } label: { Image(systemName: "arrow.down.circle").font(.title3).frame(width: 44, height: 44).contentShape(Rectangle()) }
+                Button { tap(e, selecting: false, download: true) } label: { Image(systemName: "arrow.down.circle").font(.title3).touchTarget() }
                     .buttonStyle(.plain).foregroundStyle(Theme.accent)
                     .accessibilityLabel("Download \(e.name)")
             }
@@ -231,7 +260,7 @@ private struct FoldersSheet: View {
     @ToolbarContentBuilder private var bar: some ToolbarContent {
         ToolbarItem(placement: .topBarLeading) {
             if browser.canGoUp {
-                Button { browser.goUp() } label: { Image(systemName: "chevron.up") }.accessibilityLabel("The folder above").accessibilityIdentifier("folder-up")
+                Button { browser.goUp() } label: { Image(systemName: "chevron.up").touchTarget() }.accessibilityLabel("Go to parent folder").accessibilityIdentifier("folder-up")
             }
         }
         ToolbarItemGroup(placement: .topBarTrailing) {
@@ -250,8 +279,8 @@ private struct FoldersSheet: View {
                     order("Size", .size, up: false)
                 }
                 Toggle("Hidden files", isOn: Binding(get: { browser.showsHidden }, set: { browser.showsHidden = $0 }))
-            } label: { Image(systemName: "ellipsis.circle") }
-                .accessibilityLabel("More").accessibilityIdentifier("folder-more")
+            } label: { Image(systemName: "ellipsis.circle").touchTarget() }
+                .accessibilityLabel("Folder actions").accessibilityIdentifier("folder-more")
             CloseButton { dismiss() }.keyboardShortcut(.cancelAction)
         }
     }
@@ -276,7 +305,7 @@ private struct FoldersSheet: View {
                 HStack {
                     Text(model.received.count == 1 ? "Received “\(model.received[0].lastPathComponent)”" : "Received \(model.received.count) items").lineLimit(2).truncationMode(.middle)
                     Spacer(minLength: 12)
-                    ShareLink(items: model.received) { Label("Open or save", systemImage: "square.and.arrow.up") }.labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
+                    ShareLink(items: model.received) { Label("Open or save", systemImage: "square.and.arrow.up").touchTarget() }.labelStyle(.iconOnly)
                 }
                 .font(.subheadline.weight(.medium)).padding(.horizontal, 16)
                 .background(Theme.quiet, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -310,7 +339,7 @@ private struct FoldersSheet: View {
         }
         .disabled(!listing.canSelect)
         .accessibilityHint("Only matching files and folders that can be downloaded")
-        Button("Download \(listing.selected.count)") { get(Array(listing.selected)) }
+        Button { get(Array(listing.selected)) } label: { Text("Download \(listing.selected.count)").touchTarget() }
             .buttonStyle(.borderedProminent)
             .disabled(listing.selected.isEmpty || listing.tooMany)
     }
@@ -341,7 +370,7 @@ struct ReceivedSheet: View {
                     }
                 } else if items != nil {
                     ContentUnavailableView("No files yet", systemImage: "tray", description: Text("What you download from your computers, or what they send, shows up here."))
-                } else { ProgressView() }
+                } else { ProgressView().accessibilityLabel("Loading received files") }
             }
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search received files")
             .autocorrectionDisabled().textInputAutocapitalization(.never)
@@ -364,20 +393,13 @@ struct ReceivedSheet: View {
 
     private func row(_ i: ReceivedFiles.Item) -> some View {
         HStack(spacing: 12) {
-            Button { if !i.isFolder { shown = i.url } } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: i.isFolder ? "folder.fill" : "doc").foregroundStyle(i.isFolder ? Theme.accent : Theme.faint).frame(width: 28).accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(i.name).foregroundStyle(Theme.ink).lineLimit(2).truncationMode(.middle)
-                        Text("\(FileOffers.byteText(i.bytes)) · \(i.date.formatted(date: .abbreviated, time: .shortened))").font(.footnote).foregroundStyle(Theme.faint)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .contentShape(Rectangle())
+            let label = FileLabel(name: i.name, folder: i.isFolder, details: "\(FileOffers.byteText(i.bytes)) · \(i.date.formatted(date: .abbreviated, time: .shortened))")
+            if i.isFolder { label } else {
+                Button { shown = i.url } label: { label }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Previews the file")
             }
-            .buttonStyle(.plain)
-            .disabled(i.isFolder)
-            ShareLink(item: i.url) { Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44).contentShape(Rectangle()) }
+            ShareLink(item: i.url) { Image(systemName: "square.and.arrow.up").touchTarget() }
                 .buttonStyle(.plain).foregroundStyle(Theme.accent)
                 .accessibilityLabel("Open or save \(i.name)")
         }

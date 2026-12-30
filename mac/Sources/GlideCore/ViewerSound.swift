@@ -14,6 +14,8 @@ public final class ViewerSound {
     public let buffer = JitterBuffer()
     private let guarded: (() -> Void) -> Void
     public private(set) var muted: Bool
+    /// On iOS the audio session can be unavailable even though the user wants sound.
+    private var outputEnabled: Bool
     /// The other computer sends sound (nothing older than Glide 0.9.6 on a PC does).
     public private(set) var offered = false
     /// From an AudioConfig until muting. What is still on its way after unmuting belongs to the old
@@ -27,8 +29,9 @@ public final class ViewerSound {
     private var changes = Allowance()
 
     /// `guarded` runs what it's given while the audio thread waits. `only`: always ask for this codec.
-    public init(muted: Bool, only: AudioCodec? = nil, guarded: @escaping (() -> Void) -> Void = { $0() }) {
+    public init(muted: Bool, outputEnabled: Bool = true, only: AudioCodec? = nil, guarded: @escaping (() -> Void) -> Void = { $0() }) {
         self.muted = muted
+        self.outputEnabled = outputEnabled
         self.guarded = guarded
         choice = CodecChoice(only: only)
     }
@@ -61,8 +64,16 @@ public final class ViewerSound {
         guarded { buffer.reset(rate: buffer.rate) }
     }
 
+    /// A device change or interruption doesn't start a new stream on the host. Keep the
+    /// decoder, but never play the previous device's backlog on the next one.
+    public func setOutputEnabled(_ on: Bool) {
+        outputEnabled = on
+        heardUs = nil
+        guarded { buffer.reset(rate: buffer.rate) }
+    }
+
     public func frame(seq: UInt32, captureUs: UInt64, data: Data, now: UInt64) {
-        guard let d = decoder else { return }
+        guard outputEnabled, let d = decoder else { return }
         guard d.decode(data) else { return guarded { buffer.malformed() } }
         let playing = outputRate(now: now) != nil, silent = d.isSilent
         if !silent { heardUs = now } else if !playing { return }
