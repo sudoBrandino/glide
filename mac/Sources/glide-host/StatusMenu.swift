@@ -52,9 +52,9 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     private let detailItem = NSMenuItem()
     private let warningItem = NSMenuItem()
     /// Opens Settings → This Computer, which says why.
-    private let loginWarningItem = NSMenuItem(title: "⚠︎ Glide Won't Start at Login…", action: #selector(showLoginState), keyEquivalent: "")
+    private let loginWarningItem = NSMenuItem(title: "⚠︎ Glide Won't Start at Login…", action: #selector(showThisComputer), keyEquivalent: "")
     /// Another computer gave this Mac a server; opens Settings, which says more and can turn it off.
-    private let awayItem = NSMenuItem(title: "", action: #selector(showLoginState), keyEquivalent: "")
+    private let awayItem = NSMenuItem(title: "", action: #selector(showThisComputer), keyEquivalent: "")
     /// "Update to Glide 1.0.1…", when there is one.
     private let updateItem = NSMenuItem(title: "", action: #selector(showUpdate), keyEquivalent: "")
     /// Last security event (rejected viewer, paired, v1 viewer).
@@ -150,6 +150,9 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             i.isEnabled = false
             menu.addItem(i)
         }
+        warningItem.target = self
+        warningItem.action = #selector(showThisComputer)
+        warningItem.isEnabled = true
         loginWarningItem.target = self
         loginWarningItem.isHidden = true
         menu.addItem(loginWarningItem)
@@ -361,9 +364,13 @@ final class StatusMenu: NSObject, NSMenuDelegate {
         }
 
         var warnings: [String] = []
-        if !CGPreflightScreenCaptureAccess() { warnings.append("Screen Recording") }
+        switch PermissionProbe.screen.grant {
+        case .missing: warnings.append(MacPermission.screen.name)
+        case .restart: warnings.append("Restart for Screen Recording")
+        case .allowed: break
+        }
         if !ControlAccess.all { warnings.append(MacPermission.control.name) }
-        warningItem.title = "⚠︎ Missing permission: " + warnings.joined(separator: ", ")
+        warningItem.title = "⚠︎ Fix Permissions… " + warnings.joined(separator: ", ")
         warningItem.isHidden = warnings.isEmpty
         loginWarningItem.isHidden = !Hosting.shared.wontStartAtLogin
         awayItem.isHidden = s.awayNotice == nil
@@ -631,7 +638,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     @objc private func disconnect() { log("menu: disconnect viewer"); actions.disconnect() }
 
     @objc private func showUpdate() { Hosting.shared.actions.showSettings(.general) }
-    @objc private func showLoginState() { Hosting.shared.actions.showSettings(.thisComputer) }
+    @objc private func showThisComputer() { Hosting.shared.actions.showSettings(.thisComputer) }
 
     @objc private func copyTailscaleAddress() {
         guard let addr = tailscaleCopyValue else { return }

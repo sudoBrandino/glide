@@ -520,9 +520,12 @@ The host's key is `host-key` in the same folder (0600; created on first start). 
   reconfigured. The host keeps the session open, wakes the display and retries every 2 s. Mouse
   and keyboard input also wake it. While the host runs, it prevents idle *system* sleep. While a
   viewer is connected, it also prevents *display* sleep.
-- **"Screen recording NOT granted" or no input.** Run `--request-permissions` from the app
-  bundle, as shown above, and restart the agent. Grants belong to the signing identity, so
-  rebuilding with a different identity loses them.
+- **"Screen recording NOT granted" or no input.** Click **Fix Permissions…** in the Mac menu bar.
+  Use **Allow…** beside each missing permission, then **Restart Glide** if offered. If a switch already
+  looks on after an update, [remove the old entry and add Glide again](INSTALL.md#23-grant-screen-recording-and-accessibility).
+- **⌘Tab or ⌘Space stays on the Mac.** In **Glide → Settings → General → Keyboard permissions**,
+  allow Accessibility and switch back to the session. If macOS asks for Input Monitoring, you can
+  also grant it there. You can still connect and type without either permission.
 - **Blurry picture.** Glide never upscales on the Mac: it captures at most the viewer window's
   physical width and tells the host whenever that changes (`ViewSize`). The Windows viewer's
   **Picture size** setting (Match window, Up to 2560 wide, Up to 1920 wide) trades

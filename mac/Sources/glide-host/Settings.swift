@@ -51,8 +51,6 @@ final class SettingsModel: ObservableObject {
         }
     }
 
-    enum Check: Equatable { case ok, missing, unknown }
-
     let actions: Actions
     @Published var tab: Tab = .general
     /// host.json as last read (defaults when there is none).
@@ -80,12 +78,9 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var allowLocked = Hosting.shared.state.locked
     /// DisableUSBRedirection is set (read every refresh): the USB switches are disabled.
     @Published private(set) var usbManagedOff = ManagedConfig.usbRedirectionDisabled()
-    @Published private(set) var screen: Check = .unknown
-    /// Screen Recording is granted, but this process started before the grant.
-    @Published private(set) var screenNeedsRestart = false
-    @Published private(set) var accessibility: Check = .unknown
-    /// macOS allowed it for some apps only.
-    @Published private(set) var someApps = false
+    @Published private(set) var screen: MacPermission.Grant = .missing
+    @Published private(set) var input: MacPermission.Grant = .missing
+    @Published private(set) var control: MacPermission.Access = .missing
     @Published private(set) var addresses: [(address: String, interface: String)] = []
     /// viewer.json (General): nil while it can't be read.
     @Published private(set) var viewer: ViewerConfig? = ViewerConfig()
@@ -102,10 +97,6 @@ final class SettingsModel: ObservableObject {
     /// Command-line flags of this run that override viewer.json.
     var noRemapFlag = false
     var fullscreenFlag = false
-    /// Granted at launch (CGPreflightScreenCaptureAccess is only right for a fresh process).
-    private let screenAtLaunch = CGPreflightScreenCaptureAccess()
-    private var checkingScreen = false
-    private var ticks = 0
 
     private var timer: Timer?
     private var shownConnect: String??
@@ -147,6 +138,9 @@ final class SettingsModel: ObservableObject {
         if ManagedViewer.shared.isManaged != viewerManaged { viewerManaged = ManagedViewer.shared.isManaged }
         refreshViewer()
         refreshAway()
+        let ts = status.managed?.lanAllowed == false ? nil : status.tailscale
+        let a = Tailscale.orderedLocalAddresses(tailscale: ts, lan: Instance.localAddresses(), preferTailscale: config.prefersTailscale)
+        if a.map(\.address) != addresses.map(\.address) { addresses = a }
         refreshPermissions()
         let dm = DisplayModeController.shared
         dm.loadSettings()
@@ -158,31 +152,16 @@ final class SettingsModel: ObservableObject {
         if vd.makeMainPending != virtualMainPending { virtualMainPending = vd.makeMainPending }
     }
 
-    /// Screen Recording and Accessibility, for This Computer (only asked for while the switch is
-    /// on). A fresh process sees a new Screen Recording grant; this one only after a relaunch, so a
-    /// child (this app's own binary, so macOS answers for Glide) checks every few seconds.
-    private func refreshPermissions() {
-        let access = ControlAccess.now, ax: Check = access == .all ? .ok : .missing
-        if ax != accessibility { accessibility = ax }
-        if (access == .someApps) != someApps { someApps.toggle() }
-        let ts = status.managed?.lanAllowed == false ? nil : status.tailscale
-        let a = Tailscale.orderedLocalAddresses(tailscale: ts, lan: Instance.localAddresses(), preferTailscale: config.prefersTailscale)
-        if a.map(\.address) != addresses.map(\.address) { addresses = a }
-        if screenAtLaunch { if screen != .ok { screen = .ok }; return }
-        ticks += 1
-        guard !checkingScreen, screen == .unknown || ticks % 3 == 0, Instance.isAppBundle else {
-            if !Instance.isAppBundle, screen == .unknown { screen = .missing }
-            return
+    func refreshPermissions(force: Bool = false) {
+        let access = ControlAccess.now
+        if access != control { control = access }
+        if allowControl {
+            let grant = PermissionProbe.screen.refresh(force: force)
+            if screen != grant { screen = grant }
         }
-        checkingScreen = true
-        DispatchQueue.global().async {
-            let r = Instance.run(Bundle.main.executablePath ?? CommandLine.arguments[0], ["--permission-status"])
-            let granted = r.output.contains("screen-recording=granted")
-            DispatchQueue.main.async {
-                self.checkingScreen = false
-                self.screen = granted ? .ok : .missing
-                self.screenNeedsRestart = granted
-            }
+        if tab == .general, !Hosting.shared.viewerOnly {
+            let grant = PermissionProbe.input.refresh(force: force)
+            if input != grant { input = grant }
         }
     }
 
@@ -257,17 +236,8 @@ final class SettingsModel: ObservableObject {
         }
         let problem = Hosting.shared.setAllowed(on, from: "Settings")
         error = problem
-        notice = problem == nil ? (on ? "Other computers you pair can now control this Mac. Glide starts when you log in."
-                                       : "This Mac can't be controlled now. Paired devices stay paired; turn it on again to let them connect.") : nil
+        notice = problem == nil && !on ? "This Mac can't be controlled now. Paired devices stay paired. Turn it on again to let them connect." : nil
         refresh()
-    }
-
-    func requestScreen() {
-        ScreenAccess.request { [weak self] in self?.screen == .ok }
-    }
-
-    func requestAccessibility() {
-        ControlAccess.request()
     }
 
     // MARK: Viewer preferences (General)
@@ -597,6 +567,7 @@ struct SettingsView: View {
                 advanced.tabItem { Label("Advanced", systemImage: SettingsModel.Tab.advanced.symbol) }.tag(SettingsModel.Tab.advanced)
             }
             .tabsAboveContent()
+            .onChange(of: m.tab) { _, _ in m.refreshPermissions(force: true) }
             .padding(.top, 8)
             footer
         }
@@ -674,6 +645,26 @@ struct SettingsView: View {
         }
     }
 
+    private var keyboardPermissions: some View {
+        Section {
+            if Hosting.shared.viewerOnly {
+                note("Open Glide from Applications to change keyboard permissions for Glide.")
+            } else {
+                permissionRow(MacPermission.control, m.control == .all ? .allowed : .missing,
+                              why: m.control == .someApps
+                                ? "Glide can control only chosen apps. To send system shortcuts, click Allow… and choose Override System Protections."
+                                : "Send ⌘Tab, ⌘Space and media keys to the other computer while the session has focus.") {
+                    ControlAccess.request()
+                }
+                permissionRow(MacPermission.input, m.input) { PermissionProbe.input.request() }
+            }
+        } header: {
+            Text("Keyboard permissions (optional)")
+        } footer: {
+            note("You can connect and type without these permissions. If system shortcuts stay on this Mac, check \(MacPermission.control.name) first.")
+        }
+    }
+
     private var general: some View {
         let v = m.viewer
         return Form {
@@ -718,6 +709,7 @@ struct SettingsView: View {
             } header: {
                 Text("Controlling other computers")
             }
+            keyboardPermissions
             Section {
                 ForEach(ViewerShortcut.allCases, id: \.self) { s in
                     LabeledContent {
@@ -889,21 +881,30 @@ struct SettingsView: View {
         if let v = s.viewer { return "\(v.name) is connected (\(v.address))." }
         if s.paused { return "Paused from the menu bar: not accepting connections." }
         if let e = s.serverError { return e }
+        if m.screen == .restart { return "Restart Glide to start sharing the screen." }
+        if m.screen == .missing { return "Allow Screen Recording below so other computers can see this Mac." }
+        if m.control == .missing { return "Allow \(MacPermission.control.name) below for remote mouse and keyboard control." }
+        if m.control == .someApps { return "The other computer can only control the apps you chose." }
         if let p = s.listenPort { return "Ready: waiting for a paired computer on port \(p)." }
         return "Starting…"
     }
 
-    @ViewBuilder private func permissionRow(_ title: String, _ check: SettingsModel.Check, why: String, restart: Bool = false, _ fix: @escaping () -> Void) -> some View {
+    @ViewBuilder private func permissionRow(_ permission: MacPermission, _ grant: MacPermission.Grant,
+                                            why: String? = nil, _ fix: @escaping () -> Void) -> some View {
         HStack(alignment: .firstTextBaseline) {
-            Image(systemName: check == .ok && !restart ? "checkmark.circle.fill" : check == .unknown ? "circle.dotted" : "exclamationmark.circle.fill")
-                .foregroundStyle(check == .ok && !restart ? .green : check == .unknown ? .secondary : .orange)
+            Image(systemName: grant == .allowed ? "checkmark.circle.fill" : "circle")
+                .foregroundStyle(grant == .allowed ? Color.green : (m.tab == .general && grant == .missing ? Color.secondary : Color.orange))
             VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                note(restart ? "Allowed. Restart Glide to use it." : check == .ok ? "Allowed." : why)
+                Text(permission.name)
+                switch grant {
+                case .allowed: note("Allowed.")
+                case .restart: note(MacPermission.Grant.restartText)
+                case .missing: note(why ?? permission.why)
+                }
             }
             Spacer()
-            if restart { Button("Restart Glide") { m.restart() } }
-            else if check == .missing { Button("Allow…", action: fix) }
+            if grant == .restart { Button("Restart Glide") { m.restart() } }
+            else if grant == .missing { Button("Allow…", action: fix).accessibilityLabel("Allow \(permission.name)") }
         }
     }
 
@@ -978,11 +979,13 @@ struct SettingsView: View {
             }
             if m.allowControl {
                 Section {
-                    permissionRow("Screen Recording", m.screen, why: MacPermission.screen.why,
-                                  restart: m.screenNeedsRestart) { m.requestScreen() }
-                    permissionRow(MacPermission.control.name, m.accessibility, why: m.someApps ? MacPermission.someApps.why : MacPermission.control.why) { m.requestAccessibility() }
+                    permissionRow(MacPermission.screen, m.screen) { PermissionProbe.screen.request() }
+                    permissionRow(MacPermission.control, m.control == .all ? .allowed : .missing,
+                                  why: m.control == .someApps ? MacPermission.someApps.why : nil) { ControlAccess.request() }
                 } header: {
                     Text("Permissions")
+                } footer: {
+                    note("Allow one permission at a time. If Glide is already on but access is missing, remove its old entry with − and add Glide from Applications with +.")
                 }
                 if firstPair { pairedDevices }
                 Section {
@@ -1214,6 +1217,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         AppWindows.opened()
         window.makeKeyAndOrderFront(nil)
     }
+
+    func windowDidBecomeKey(_ notification: Notification) { model.refreshPermissions(force: true) }
 
     func windowWillClose(_ notification: Notification) {
         model.stop()

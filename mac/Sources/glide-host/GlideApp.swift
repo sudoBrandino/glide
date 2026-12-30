@@ -180,7 +180,7 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         guard h.isOn else { return ("Not shared.", "Turn On…") }
         let s = HostStatus.shared.snapshot
         if let v = s.viewer { return ("\(v.cloudUser?.label ?? v.name) is connected.", "Settings…") }
-        if Hosting.permissionsMissing { return ("Can be controlled, but a permission is missing.", "Fix…") }
+        if Hosting.permissionsMissing { return ("Check permissions to share this Mac.", "Fix…") }
         if let e = s.serverError { return ("\(e)", "Settings…") }
         if h.wontStartAtLogin { return ("Can be controlled, but Glide won't start when you log in.", "Settings…") }
         let n = s.pairedViewers.count

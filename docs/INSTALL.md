@@ -92,7 +92,7 @@ window lists your computers.
    Security**, scroll down and click **Open Anyway**.
 3. Glide opens to your list of computers. To control this Mac from the PC, choose **Set Up This Mac…** or open
    **Glide → Settings… → This Computer** and turn on **Allow this computer to be controlled**. Glide then
-   starts at login, keeps running in the menu bar when its windows are closed, and asks for:
+   starts at login and keeps running in the menu bar when its windows are closed. Grant each missing permission separately.
    - **Screen Recording → Allow…**, switch on Glide, then **Restart Glide** when it offers it.
    - **Accessibility → Allow…**, switch on Glide. On macOS 27 this has another name, and more steps from 27.3 on:
      Glide shows them beside System Settings (see [2.3](#23-grant-screen-recording-and-accessibility)).
@@ -281,12 +281,15 @@ Run only one host at a time: a second `glide-host` interrupts the first one's sc
 The host needs **Screen Recording** to capture the screen and **Accessibility** to inject the
 keyboard and mouse. Both must be granted to *Glide* itself, not to Terminal.
 
-The host started by the LaunchAgent (section 2.2) asks for both the first time it runs: answer
-the system prompts, then turn **Glide** on in **System Settings → Privacy & Security →
-Screen Recording** and **→ Accessibility**. If it isn't listed, drag Glide's icon from the
-panel Glide shows next to System Settings into the list (up to macOS 26), or add it with the **+**
-button (choose `Glide.app` in Applications). **Settings → This Computer** shows both
-permissions, with an **Allow…** button for each that is missing.
+Open **Glide → Settings → This Computer** and turn on **Allow this computer to be controlled**.
+Click **Allow…** beside the missing permission. Start with **Screen Recording**, then return to
+the same page for the mouse and keyboard. You can also click **Fix Permissions…** in the menu bar.
+
+If you dismissed a prompt or macOS skips it, **Allow…** opens the corresponding page in **System Settings →
+Privacy & Security**. Switch on **Glide**. If it isn't listed, drag Glide's icon from the panel beside
+System Settings into the list (through macOS 26), or click **+** and choose `Glide.app` in Applications.
+If you picked **Later** when macOS asked to reopen Glide, click **Restart Glide** once you can end
+your sessions. When using the install script, choose **Later** and let the installer restart Glide.
 
 If Glide is already switched on in the list and Glide still says it's missing, that was allowed for an earlier Glide with
 another signature. Switching it off and on doesn't help: click on the name **Glide**, click **−** below the list, then **+**,
@@ -321,7 +324,13 @@ nothing else, to notice when only some apps were allowed.
 What you
 allowed before an update of macOS stays allowed. While Glide uses it, macOS shows that in the menu bar.
 
-To bring the prompts back later, launch the app through Launch Services so macOS attributes the
+**Controlling another computer from this Mac.** Open **Glide → Settings → General → Keyboard permissions**
+if ⌘Tab or ⌘Space stays on this Mac. Allow the mouse and keyboard permission described above, then
+switch back to your session to retry. If macOS asks about **Input Monitoring** for detecting held keys,
+use its own **Allow…** button there. Follow any restart prompt. Both permissions are optional for
+ordinary typing in the viewer. Input Monitoring is never required to share this Mac.
+
+To bring the host prompts back from Terminal, launch the app through Launch Services so macOS attributes the
 request to Glide:
 
 ```sh

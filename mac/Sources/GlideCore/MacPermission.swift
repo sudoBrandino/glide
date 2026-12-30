@@ -1,6 +1,6 @@
 import Foundation
 
-/// The two permissions a Mac needs before it can be controlled, as its version of macOS names and grants them. Apple has
+/// Glide's privacy settings, as this version of macOS names and grants them. Apple has
 /// renamed the one for the mouse and keyboard twice, and since 27.3 it isn't a switch in a list any more, but several
 /// confirmations (https://support.apple.com/en-us/149699). Its lists don't take a dragged app since macOS 27 either.
 public struct MacPermission: Equatable, Sendable {
@@ -24,6 +24,20 @@ public struct MacPermission: Equatable, Sendable {
     public var note: String?
 
     public var path: String { "System Settings → Privacy & Security → \(name)" }
+
+    /// Screen and input checks can keep the answer from before a change. A new copy of Glide
+    /// sees the grant immediately. A failed check should never suggest restarting.
+    public enum Grant: Equatable, Sendable {
+        case missing, restart, allowed
+
+        public init(current: Bool, fresh: Bool?) {
+            if fresh == false { self = .missing }
+            else if current { self = .allowed }
+            else { self = fresh == true ? .restart : .missing }
+        }
+
+        public static let restartText = "Allowed. Restart Glide to use it. This ends any open sessions."
+    }
 
     /// Since 27.3 the permission can be limited to some apps. macOS then says that Glide is trusted, although the mouse
     /// and keyboard do nothing in all the others.
@@ -58,7 +72,10 @@ public struct MacPermission: Equatable, Sendable {
 
     /// What `tccutil reset` clears, so that macOS asks from the beginning. It keeps chosen apps as a permission of their own.
     /// All of it is Glide's entry, so it is gone from the list as well (`clearsFirst`).
-    public var resets: [String] { ["Accessibility"] + (perApp ? ["AccessibilityPerTarget"] : []) }
+    public var resets: [String] {
+        guard pane == "Privacy_Accessibility" else { return [] }
+        return ["Accessibility"] + (perApp ? ["AccessibilityPerTarget"] : [])
+    }
 
     /// Whether "Allow…" clears it before it asks. Only from 27.3 on, where the steps add Glide with + in any case, and where
     /// what was allowed for chosen apps is in the way. In a list with switches Glide would disappear: macOS lists an app
@@ -77,6 +94,8 @@ public struct MacPermission: Equatable, Sendable {
         why: "Glide may only use the apps that were chosen, so the other computer's mouse and keyboard do nothing in the others. "
             + "Click Allow… and then Override System Protections, not Choose Apps.",
         note: "The mouse and keyboard would do nothing in all the others. Click Done there, start again, and click Override System Protections instead of Choose Apps.")
+
+    public static let missingKeys = "⌘Tab and ⌘Space stay on this Mac. To send them to the other computer, allow \(control.name) in Glide → Settings → General."
 
     /// In a session, when this Mac's own Glide may only use some apps: the key tap is there, but macOS keeps its shortcuts.
     public static let someAppsKeys = "⌘Tab and other system shortcuts stay on this Mac, because Glide may only use some apps. "
@@ -111,16 +130,26 @@ public struct MacPermission: Equatable, Sendable {
         }
     }
 
-    public static func screen(on v: OperatingSystemVersion) -> MacPermission {
+    public static func screen(on v: OperatingSystemVersion, installer: Bool = false) -> MacPermission {
         let name = "Screen Recording", why = "Needed to show this Mac's screen on the other computer. Switch on Glide in the list that opens"
         let pane = "Privacy_ScreenCapture"
         if v.majorVersion < 27 { return .init(name: name, pane: pane, steps: [], title: "Glide not in the list?", why: why + ", or drag it in if it isn't listed.") }
-        return .init(name: name, pane: pane, steps: [switchOn, Step("Click", "Quit & Reopen")], title: allow, why: why + ".",
+        return .init(name: name, pane: pane, steps: [switchOn, Step("If asked, click", installer ? "Later" : "Quit & Reopen")], title: allow, why: why + ".",
                      note: alreadyOn + " Not in the first list? Click + below it and choose Glide in Applications.")
     }
 
-    public static let control = control(on: ProcessInfo.processInfo.operatingSystemVersion)
-    public static let screen = screen(on: ProcessInfo.processInfo.operatingSystemVersion)
+    /// Optional. The viewer can still send ordinary keystrokes through its local event monitor.
+    public static func input(on v: OperatingSystemVersion) -> MacPermission {
+        let why = "If macOS asks to monitor input, switch on Glide so it can detect keys held as you switch to a session. Ordinary typing works without it."
+        return .init(name: "Input Monitoring", pane: "Privacy_ListenEvent",
+                     steps: v.majorVersion < 27 ? [] : [switchOn, Step("If asked, click", "Quit & Reopen")],
+                     title: v.majorVersion < 27 ? "Glide not in the list?" : allow, why: why,
+                     note: alreadyOn + " Not listed? Click + and choose Glide in Applications.")
+    }
+
+    public static let control: MacPermission = control(on: ProcessInfo.processInfo.operatingSystemVersion)
+    public static let screen: MacPermission = screen(on: ProcessInfo.processInfo.operatingSystemVersion)
+    public static let input: MacPermission = input(on: ProcessInfo.processInfo.operatingSystemVersion)
 }
 
 /// When to open the page for the mouse and keyboard again. Right after Screen Recording was allowed, macOS's question

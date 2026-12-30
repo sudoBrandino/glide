@@ -306,8 +306,8 @@ final class ViewerSession: NSObject, KeySink {
     /// Kept until the next one: an item's action may run just after the menu has closed.
     private var controlsMenu: NSMenu?
     private var hintShown = false
-    /// This Mac keeps its system shortcuts (`KeyCapture.onLimited`). Said once while Glide runs, not in every session.
-    private var keysLimited = false
+    /// This Mac keeps its system shortcuts (`KeyCapture.onShortcutIssue`). Said once while Glide runs, not in every session.
+    private var keysLimited: String?
     private static var saidKeysLimited = false
     private var toast: ToastView { front.toast }
     /// The Glide that runs there, and an update of it (§3.11).
@@ -360,8 +360,9 @@ final class ViewerSession: NSObject, KeySink {
         SharpSupport.shared.start()
         main.owner = self
         keys.sink = self
-        keys.onLimited = { [weak self] in
-            self?.keysLimited = true
+        keys.onShortcutIssue = { [weak self] issue in
+            if let issue, issue != self?.keysLimited { viewerLog(issue) }
+            self?.keysLimited = issue
             self?.sayKeysLimited()
         }
         pads.note = { [weak self] text in DispatchQueue.main.async { self?.toast.show(text, seconds: 4) } }
@@ -1024,14 +1025,14 @@ final class ViewerSession: NSObject, KeySink {
 
     /// Why ⌘Tab does nothing on the other computer. After the hint at the start, which is up for five seconds.
     private func sayKeysLimited() {
-        guard keysLimited, phase == .streaming, cloud?.permissions?.control ?? true, !Self.saidKeysLimited else { return }
+        guard keysLimited != nil, phase == .streaming, cloud?.permissions?.control ?? true, !Self.saidKeysLimited else { return }
         Self.saidKeysLimited = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 5.5) { [weak self] in
-            guard let self, self.phase == .streaming else {
+            guard let self, self.phase == .streaming, let message = self.keysLimited else {
                 Self.saidKeysLimited = false  // the next one says it
                 return
             }
-            self.toast.show(MacPermission.someAppsKeys, seconds: Self.readingTime(MacPermission.someAppsKeys))
+            self.toast.show(message, seconds: Self.readingTime(message))
         }
     }
 
@@ -3079,6 +3080,7 @@ final class ViewerSession: NSObject, KeySink {
         if keyboardReleased && phase == .streaming { setKeyboardReleased(false) }
         lookAtPads()
         clipSync?.look()  // files copied in another app can be pasted there from now on
+        keys.startTap()
         // Modifiers already held when the window became key (⌘ still down after ⌘Tab, Shift
         // held while clicking in) produced no event here: send them now.
         if capturingKeys { keys.modifiersHeld() }

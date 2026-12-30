@@ -22,20 +22,14 @@ final class SetupModel: ObservableObject {
         var showSettings: () -> Void = {}
     }
 
-    enum Check: Equatable { case ok, missing, unknown }
-
     /// Installer role: another Glide is running (this is a new download, or another copy).
     let installer: (version: String?, path: String?)?
     let actions: Actions
 
     @Published var inApplications = Instance.isInApplications
     @Published var loginItem = Instance.loginItem
-    @Published var screen: Check = .unknown
-    /// Screen Recording is granted, but this process started before the grant.
-    @Published var screenNeedsRestart = false
-    @Published var accessibility: Check = .unknown
-    /// macOS allowed it for some apps only.
-    @Published var someApps = false
+    @Published var screen: MacPermission.Grant = .missing
+    @Published var control: MacPermission.Access = .missing
     @Published var addresses: [(address: String, interface: String)] = Instance.localAddresses()
     @Published var tailscalePeers: [TailscaleNode] = []
     @Published var pcAddress: String = HostConfig.load().connect ?? ""
@@ -51,9 +45,6 @@ final class SetupModel: ObservableObject {
     @Published var configProblem: String? = HostConfig.problem
 
     private var timer: Timer?
-    private var checking = false
-    /// Granted at launch (CGPreflightScreenCaptureAccess is only right for a fresh process).
-    private let screenAtLaunch = CGPreflightScreenCaptureAccess()
 
     init(installer: (version: String?, path: String?)?, actions: Actions) {
         self.installer = installer
@@ -62,7 +53,7 @@ final class SetupModel: ObservableObject {
 
     var allDone: Bool {
         installer == nil && inApplications && loginItem.startsGlide
-            && screen == .ok && !screenNeedsRestart && accessibility == .ok && (!paired.isEmpty || status.managed?.enrolled == true)
+            && screen == .allowed && control == .all && (!paired.isEmpty || status.managed?.enrolled == true)
     }
 
     func start() {
@@ -76,9 +67,10 @@ final class SetupModel: ObservableObject {
     func refresh() {
         inApplications = Instance.isInApplications
         loginItem = Instance.loginItem
-        let access = ControlAccess.now
-        accessibility = access == .all ? .ok : .missing
-        someApps = access == .someApps
+        if installer == nil {
+            control = ControlAccess.now
+            screen = PermissionProbe.screen.refresh()
+        }
         status = HostStatus.shared.snapshot
         paired = TrustStore.shared.list
         let problem = HostConfig.problem
@@ -91,20 +83,6 @@ final class SetupModel: ObservableObject {
         // Those that can wait for a Mac to connect to them; PCs before Linux, which may be servers.
         let peers: [TailscaleNode] = [TailscaleOS.windows, .linux].flatMap { ts?.rankedPeers(os: $0, includeOffline: false) ?? [] }
         if peers != tailscalePeers { tailscalePeers = peers }
-        guard !checking else { return }
-        if screenAtLaunch { screen = .ok; screenNeedsRestart = false; return }
-        // A fresh process sees a new Screen Recording grant; this one only after a relaunch. The
-        // child is this app's own binary, so macOS answers for Glide.
-        checking = true
-        DispatchQueue.global().async {
-            let r = Instance.run(Bundle.main.executablePath ?? CommandLine.arguments[0], ["--permission-status"])
-            let granted = r.output.contains("screen-recording=granted")
-            DispatchQueue.main.async {
-                self.checking = false
-                self.screen = granted ? .ok : .missing
-                self.screenNeedsRestart = granted
-            }
-        }
     }
 
     // MARK: Actions
@@ -143,14 +121,6 @@ final class SetupModel: ObservableObject {
         refresh()
     }
 
-    func requestScreen() {
-        ScreenAccess.request { [weak self] in self?.screen == .ok }
-    }
-
-    func requestAccessibility() {
-        ControlAccess.request()
-    }
-
     func restartForScreen() { Instance.relaunch(reason: "Screen Recording granted (setup window)") }
 
     func savePC() {
@@ -181,10 +151,6 @@ final class SetupModel: ObservableObject {
             self.error = HostConfig.notSavedText(error, what: "that setup is finished")
             return false
         }
-    }
-
-    static func openPrivacy(_ pane: String) {
-        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") { NSWorkspace.shared.open(u) }
     }
 
     /// Show the window at launch? Until setup was finished once, and whenever a permission is
@@ -312,21 +278,20 @@ struct SetupView: View {
     }
 
     private var screenRow: some View {
-        Row(state: m.screen == .ok && !m.screenNeedsRestart ? .done : (m.screen == .unknown ? .waiting : .todo),
-            title: "Screen Recording",
-            detail: m.screenNeedsRestart ? "Allowed. Glide restarts to use it."
-                : m.screen == .ok ? "Allowed: the other computer can see this Mac's screen."
+        Row(state: m.screen == .allowed ? .done : .todo, title: MacPermission.screen.name,
+            detail: m.screen == .restart ? MacPermission.Grant.restartText
+                : m.screen == .allowed ? "Allowed: the other computer can see this Mac's screen."
                 : MacPermission.screen.why) {
-            if m.screenNeedsRestart { Button("Restart Glide") { m.restartForScreen() }.keyboardShortcut(.defaultAction) }
-            else if m.screen == .missing { Button("Allow…") { m.requestScreen() } }
+            if m.screen == .restart { Button("Restart Glide") { m.restartForScreen() }.keyboardShortcut(.defaultAction) }
+            else if m.screen == .missing { Button("Allow…") { PermissionProbe.screen.request() }.accessibilityLabel("Allow Screen Recording") }
         }
     }
 
     private var accessibilityRow: some View {
-        Row(state: m.accessibility == .ok ? .done : .todo, title: MacPermission.control.name,
-            detail: m.accessibility == .ok ? "Allowed: the other computer's mouse and keyboard control this Mac."
-                : m.someApps ? MacPermission.someApps.why : MacPermission.control.why) {
-            if m.accessibility != .ok { Button("Allow…") { m.requestAccessibility() } }
+        Row(state: m.control == .all ? .done : .todo, title: MacPermission.control.name,
+            detail: m.control == .all ? "Allowed: the other computer's mouse and keyboard control this Mac."
+                : m.control == .someApps ? MacPermission.someApps.why : MacPermission.control.why) {
+            if m.control != .all { Button("Allow…") { ControlAccess.request() }.accessibilityLabel("Allow \(MacPermission.control.name)") }
         }
     }
 
@@ -450,6 +415,10 @@ final class SetupWindowController: NSObject, NSWindowDelegate {
         // Cmd-Tab and keyboard focus.
         AppWindows.opened()
         window.makeKeyAndOrderFront(nil)
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        if model.installer == nil { model.screen = PermissionProbe.screen.refresh(force: true) }
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {

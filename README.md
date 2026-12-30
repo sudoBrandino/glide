@@ -91,7 +91,7 @@ You need Glide on both computers. It takes a few minutes.
    - **Linux** (preview): packages for Omarchy, Arch, Ubuntu, Debian and Fedora, [with a page of their own](docs/LINUX_HOST.md).
 2. **On the computer you want to control**, choose **Set up this computer** (**Set Up This Mac…** on a Mac).
    You can also open **Settings → This computer**. Turn on **Allow this computer to be controlled**.
-   Follow the permission prompts on a Mac. If Windows asks about the firewall, allow Glide on private networks.
+   On a Mac, click **Allow…** beside each missing permission, one at a time. If Windows asks about the firewall, allow Glide on private networks.
    If the page offers **Repair** or **Allow Glide…**, click it.
 3. **On that same computer**, choose **Pair a computer** (**Pair New Viewer…** on a Mac).
    You have two minutes to connect. You can reopen pairing if you need more time.

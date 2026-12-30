@@ -33,8 +33,8 @@ protocol KeySink: AnyObject {
 final class KeyCapture {
     weak var sink: KeySink?
     var remap: Bool
-    /// The event tap is there, but Glide may only use some apps, so macOS keeps ⌘Tab and the like (main thread).
-    var onLimited: (() -> Void)?
+    /// System shortcuts stay here. Clear the message if the user fixes access during a session.
+    var onShortcutIssue: ((String?) -> Void)?
     /// What this Mac allows, and whether that has to be asked again to be sure. For the tests.
     var access: () -> (now: MacPermission.Access, unsure: Bool) = { (ControlAccess.now, ControlAccess.unsure) }
     private var monitor: Any?
@@ -101,21 +101,30 @@ final class KeyCapture {
     func stop() {
         if let o = layoutObserver { DistributedNotificationCenter.default().removeObserver(o); layoutObserver = nil }
         if let m = monitor { NSEvent.removeMonitor(m); monitor = nil }
-        if let t = tap { CGEvent.tapEnable(tap: t, enable: false) }
+        stopTap()
+    }
+
+    private func stopTap() {
+        if let t = tap { CGEvent.tapEnable(tap: t, enable: false); CFMachPortInvalidate(t) }
         if let s = tapSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), s, .commonModes) }
         tap = nil
         tapSource = nil
     }
 
-    /// Installs the event tap if this process is trusted for Accessibility. Also when that is only for some apps: macOS
-    /// makes the tap then, too, and `checkAccess` says what is missing.
-    private func startTap() {
-        guard tap == nil else { return }
+    /// When the session gets focus back after a Settings visit, retry without reconnecting.
+    /// The local monitor keeps ordinary typing working even when the tap is unavailable.
+    func startTap() {
+        guard monitor != nil else { return }
         guard AXIsProcessTrusted() else {
-            viewerLog("\(MacPermission.control.name) permission not granted: system shortcuts (⌘Tab, ⌘Space, …) stay with this Mac. "
-                + "Grant it in \(MacPermission.control.path) to send them to the other computer.")
+            stopTap()
+            onShortcutIssue?(MacPermission.missingKeys)
             return
         }
+        if let tap, CFMachPortIsValid(tap), CGEvent.tapIsEnabled(tap: tap) {
+            checkAccess()
+            return
+        }
+        stopTap()
         let types = [CGEventType.keyDown.rawValue, CGEventType.keyUp.rawValue, CGEventType.flagsChanged.rawValue, systemDefinedEvent]
         var mask: CGEventMask = 0
         for t in types { mask |= CGEventMask(1) << CGEventMask(t) }
@@ -123,6 +132,7 @@ final class KeyCapture {
         guard let t = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask,
                                         callback: keyTapCallback, userInfo: me) else {
             viewerLog("could not install the keyboard event tap; system shortcuts stay with this Mac")
+            onShortcutIssue?("System shortcuts stay on this Mac. Check Keyboard permissions in Glide → Settings → General, then switch back to the session.")
             return
         }
         let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0)
@@ -134,7 +144,7 @@ final class KeyCapture {
         checkAccess()
     }
 
-    /// Says in the log, and with `onLimited`, whether the tap gets the system shortcuts. It never waits: one refusal is
+    /// Check whether the tap gets system shortcuts. It never waits: one refusal is
     /// asked about again a moment later (`again`: how much later).
     func checkAccess(again: TimeInterval? = 1.1) {
         let a = access()
@@ -142,12 +152,11 @@ final class KeyCapture {
             DispatchQueue.main.asyncAfter(deadline: .now() + again) { [weak self] in self?.checkAccess(again: nil) }
             return
         }
-        guard a.now == .someApps else {
-            viewerLog("system shortcuts go to the other computer while the viewer is focused")
-            return
+        switch a.now {
+        case .all: onShortcutIssue?(nil)
+        case .missing: onShortcutIssue?(MacPermission.missingKeys)
+        case .someApps: onShortcutIssue?(MacPermission.someAppsKeys)
         }
-        viewerLog("\(MacPermission.control.name) is limited to chosen apps: system shortcuts (⌘Tab, ⌘Space, …) stay with this Mac")
-        onLimited?()
     }
 
     private var isISO: Bool {
