@@ -120,7 +120,12 @@ struct StatusPage: View {
             Spacer()
             action
         }
-        .sheet(isPresented: $showsHelp) { HelpSheet(title: "Still no answer?", lines: AppModel.shared.words.help(model.state, target: model.target)).preferredColorScheme(model.state.hasStreamed ? .dark : nil) }
+        .sheet(isPresented: $showsHelp) {
+            let app = AppModel.shared
+            let paired = app.computers.contains { $0.target?.pinKey == model.target.pinKey && app.isPaired($0) }
+            HelpSheet(title: "Still no answer?", lines: app.words.help(model.state, target: model.target, paired: paired))
+                .preferredColorScheme(model.state.hasStreamed ? .dark : nil)
+        }
         .confirmationDialog("Pair with \(model.state.label) again?", isPresented: $asksToPairAgain, titleVisibility: .visible) {
             Button("Forget the Old Key and Pair", role: .destructive) { model.link.pairAnew() }
         } message: {
