@@ -7,6 +7,16 @@ want [DEPLOYMENT.md](DEPLOYMENT.md).
 
 ## Desktop and iOS checks
 
+Use Xcode 27.3 (27C47) for Mac and iOS distribution. On a build Mac select it for
+the current shell with `export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`
+(adjust the path for a versioned installation) and run `tools/check-xcode.sh`.
+The build machine needs macOS 26.6 or newer. The resulting universal Mac app runs on
+macOS 15 or later and requires a native Apple silicon slice in every bundled Mach-O file.
+
+The separate Swift CodeQL job uses macOS 26 and Xcode 26.6 because
+[GitHub's tracer requires them](https://github.blog/changelog/2026-10-19-codeql-changes-for-macos-27-xcode-27-and-swift-6-4/).
+It scans both Mac and iOS targets. Its builds never enter release packages.
+
 Prepare the desktop packages and run the iPhone and iPad walkthroughs in parallel. Record the full commit
 and results for each. Keep required checks, reviews, signing and package verification in place.
 

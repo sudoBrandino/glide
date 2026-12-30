@@ -17,7 +17,7 @@ Use your Mac, Windows PC or Linux computer from your iPhone or iPad. Needs Glide
 > Glide shows the screen of your Mac, Windows PC or Linux computer on your iPhone or iPad, with sound, and lets you use it.
 >
 > WHAT YOU NEED
-> • Glide on the computer you want to use. It is free at getglide.dev, for macOS 14 or later, 64-bit Windows 10 and 11, and as a preview for Linux.
+> • Glide on the computer you want to use. It is free at getglide.dev, for macOS 15 or later, 64-bit Windows 10 and 11, and as a preview for Linux.
 > • Your iPhone or iPad in the same network as that computer, or connected to it with a VPN. Or a small Glide server that you run yourself; there is no public one.
 >
 > MADE FOR FINGERS

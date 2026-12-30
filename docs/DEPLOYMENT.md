@@ -60,7 +60,7 @@ Glide Cloud. Controlling others and being controlled enroll separately, so a com
   4. **An enrollment token** (Enrollment tokens → New), ideally with an expiry or a maximum
      number of uses and default tags. It goes into the MDM configuration; treat it as a secret.
 - **The Cloud URL** of your tenant, e.g. `https://glide.example.com`.
-- **Macs:** macOS 14 or later, Apple silicon or (from 1.0) Intel; enrolled in an MDM (user-approved or Automated
+- **Macs:** macOS 15 or later, Apple silicon or (from 1.0) Intel; enrolled in an MDM (user-approved or Automated
   Device Enrollment, which PPPC profiles require).
 - **PCs:** Windows 10 or 11, x64. For the sharpest picture, viewers need a GPU with HEVC hardware
   decoding and the "HEVC Video Extensions" from the Microsoft Store (deploy them through the

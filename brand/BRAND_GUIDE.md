@@ -167,5 +167,5 @@ Still to record. Don't stand in a mockup for one. Use real hardware, at the moni
 ## 10. Voice & Tone
 
 - **Direct and concrete.** Lead with what someone gets, in plain words ("Sit at one computer. Use any other. Text stays sharp."). Protocol and codec names (Noise, HEVC, 4:4:4) belong in the docs and further down the README.
-- **Honest about status and limits.** Clearly label what is supported (macOS 14+ Apple silicon host → Windows 10/11 x64 viewer), what is preview (Windows 10/11 x64 host → macOS 14+ viewer), and when releases are self-signed or unsigned (Gatekeeper and SmartScreen warnings).
+- **Honest about status and limits.** Clearly label what is supported (macOS 15+ Apple silicon host → Windows 10/11 x64 viewer), what is preview (Windows 10/11 x64 host → macOS 15+ viewer), and when releases are self-signed or unsigned (Gatekeeper and SmartScreen warnings).
 - **Zero invented claims.** Every performance number, protocol guarantee, and platform requirement must trace back to the repository docs, CHANGELOG, or measured runs.

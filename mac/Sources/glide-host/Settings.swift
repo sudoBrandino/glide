@@ -1202,7 +1202,7 @@ private extension View {
     /// The tabs stay in the window. Left to itself, macOS 27 moves them into the title bar, where they
     /// don't fit: it folded all five into a "»" menu.
     @ViewBuilder func tabsAboveContent() -> some View {
-        if #available(macOS 15, *) { tabViewStyle(.grouped) } else { self }
+        tabViewStyle(.grouped)
     }
 }
 

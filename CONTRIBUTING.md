@@ -21,7 +21,7 @@ problems privately, as described in [SECURITY.md](SECURITY.md), not in a public 
 
 ## Setup
 
-- **Mac app:** macOS 14 or later, with Swift 6 from Xcode or the Command Line Tools.
+- **Mac app:** macOS 15 or later, with Swift 6 from Xcode or the Command Line Tools.
 - **Windows and Linux app:** Rust. With rustup, `windows/rust-toolchain.toml` picks the version CI uses and its
   Windows target; without it, use the current stable. To cross-compile from macOS or Linux you also need MinGW-w64
   (`brew install mingw-w64`, or `apt install gcc-mingw-w64-x86-64`) and the Rust target

@@ -13,7 +13,7 @@ the two. It is free and open source, with no account to create and nothing to su
 
 <p>
   <a href="https://getglide.dev/download/windows"><img src="brand/readme/download-windows.svg" height="60" alt="Download for Windows 10 or 11, 64-bit"></a>
-  <a href="https://getglide.dev/download/mac"><img src="brand/readme/download-mac.svg" height="60" alt="Download for Mac: macOS 14 or later"></a>
+  <a href="https://getglide.dev/download/mac"><img src="brand/readme/download-mac.svg" height="60" alt="Download for Mac: macOS 15 or later"></a>
   <a href="https://apps.microsoft.com/detail/9P877TKWC1LW"><picture><source media="(prefers-color-scheme: dark)" srcset="https://get.microsoft.com/images/en-us%20light.svg"><img src="https://get.microsoft.com/images/en-us%20dark.svg" height="60" alt="Get it from Microsoft"></picture></a>
 </p>
 
@@ -169,7 +169,7 @@ computers yet says so here. Left: where you sit. Top: what you use.
 | **Administrator prompts and sign-in screens on Windows** | Not yet. Glide says when the PC shows one, and somebody there has to answer it |
 | **iPhone and iPad** | An app is in testing. It can't be downloaded yet |
 
-**What you need:** a Mac with macOS 14 or later (Intel Macs are new and [can do a little less](docs/INSTALL.md#before-you-start)),
+**What you need:** a Mac with macOS 15 or later (Intel Macs are new and [can do a little less](docs/INSTALL.md#before-you-start)),
 Windows 10 or 11 (64-bit), or Linux with [Omarchy, GNOME or KDE Plasma](docs/LINUX_HOST.md). On Windows, a graphics
 card that decodes HEVC and Microsoft's HEVC Video Extensions make the picture better, but Glide works without.
 

@@ -398,7 +398,7 @@ notes that macOS 14 wants a non-zero vendor ID and a serial number. A stable ide
 
 - **Versions.** The classes ship in CoreGraphics and back Sidecar and AirPlay-to-Mac style
   displays. Open-source projects use them on macOS 11 to 26: DeskPad, force-hidpi (macOS 14+),
-  go-macos/virtualdisplay, and Chromium's display tests. Glide requires macOS 14. On macOS 27.3,
+  go-macos/virtualdisplay, and Chromium's display tests. Glide requires macOS 15. On macOS 27.3,
   all four classes and every selector Glide uses are present, and the self-test passes.
 - **It is private API.** It can change or disappear in any macOS update, and an App Store build
   could not use it (Glide is not on the App Store). Glide checks it at runtime and falls back to

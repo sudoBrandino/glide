@@ -198,7 +198,7 @@ Glide is a remote desktop for your own computers on the same network. No account
 
 What you can test on one PC: Glide opens to its list of computers, which is empty on a fresh install. "Add computer" saves one. Settings > This computer has the "Allow this computer to be controlled" switch, which is OFF by default: until it is turned on, Glide doesn't accept remote control. "Open Glide when I sign in" (Settings > General) is also off by default. "Organization..." is only for companies that manage their PCs; it isn't needed for testing.
 
-A full session needs a second device on the same network: a Mac (macOS 14 or later) with the free Glide app from https://getglide.dev/download/mac, or a second Windows PC with this app. If you have neither, there is a recording of a real session at https://getglide.dev.
+A full session needs a second device on the same network: a Mac (macOS 15 or later) with the free Glide app from https://getglide.dev/download/mac, or a second Windows PC with this app. If you have neither, there is a recording of a real session at https://getglide.dev.
 
 To control the Mac from this PC:
 1. On the Mac, open Glide's Settings > This Computer and turn on "Allow this computer to be controlled". Then choose Pair New Viewer.
@@ -287,7 +287,7 @@ Glide is free and open source.
 
 What you need
 - This PC: Windows 10 or 11, 64-bit. Full color needs a graphics card that decodes HEVC 4:4:4, such as many recent ones from NVIDIA and Intel, with Microsoft's HEVC Video Extensions.
-- The other computer: a Windows PC like this one, or a Mac with macOS 14 or later. A Mac with Apple silicon or a PC with an NVIDIA graphics card can send full color.
+- The other computer: a Windows PC like this one, or a Mac with macOS 15 or later. A Mac with Apple silicon or a PC with an NVIDIA graphics card can send full color.
 - Both in the same network. From elsewhere, Glide works through Tailscale, or a small server that you run yourself.
 ```
 
@@ -300,7 +300,7 @@ What you need
 - Windows 10 version 1809 (build 17763) or later, x64.
 - Recommended: a GPU with hardware HEVC decoding and the **HEVC Video Extensions** from the
   Microsoft Store. Sharp and hybrid mode need HEVC 4:4:4 decoding (recent NVIDIA and Intel GPUs).
-- A second computer running Glide (Windows, or macOS 14 or later) on the same network or tailnet.
+- A second computer running Glide (Windows, or macOS 15 or later) on the same network or tailnet.
 
 **Search terms** (at most seven, no other product's name): remote desktop, remote access, remote
 control, screen sharing, mac and windows, low latency, open source.

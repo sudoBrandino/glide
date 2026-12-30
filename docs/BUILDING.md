@@ -6,7 +6,7 @@ change, read [CONTRIBUTING.md](../CONTRIBUTING.md) as well.
 
 ## Requirements
 
-- **Host:** macOS 14 or later. Only Apple silicon has hardware HEVC 4:4:4 encode; Intel Macs use `fast`
+- **Host:** macOS 15 or later. Only Apple silicon has hardware HEVC 4:4:4 encode; Intel Macs use `fast`
   mode. Building
   needs Swift 6, either from Xcode or the Command Line Tools.
 - **Viewer:** Windows 10/11. Without a GPU that decodes HEVC, or without the "HEVC Video

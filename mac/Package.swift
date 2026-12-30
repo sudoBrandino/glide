@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "Glide",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS(.v15)],
     products: [
         .executable(name: "glide-host", targets: ["glide-host"]),
         .executable(name: "glide-probe", targets: ["glide-probe"]),

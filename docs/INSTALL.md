@@ -8,7 +8,7 @@ Install Glide on every computer you want to use or to sit at. The same app does 
 
 | Computer | Needs | Release file |
 |---|---|---|
-| **Mac** (`Glide.app`) | macOS 14 or later, Apple silicon or Intel (before 1.0: Apple silicon only) | `Glide-<version>-macos-universal.dmg` (or `.zip`) |
+| **Mac** (`Glide.app`) | macOS 15 or later, Apple silicon or Intel (before 1.0: Apple silicon only) | `Glide-<version>-macos-universal.dmg` (or `.zip`) |
 | **Windows PC** (`Glide.exe`) | Windows 10/11 x64 | the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW), `Glide-<version>-windows-x64.zip` or the `.msi` |
 | **Linux PC** (preview) | Omarchy or Hyprland on Arch; GNOME or KDE Plasma on Ubuntu, Debian or Fedora | the `.pkg.tar.zst`, `.deb` or `.rpm`: [LINUX_HOST.md](LINUX_HOST.md#install) |
 
@@ -69,7 +69,7 @@ Any download can be [checked](#1-verify-the-download) against `SHA256SUMS`, and 
   If the extensions would make your picture sharper, **Settings → Picture and sound** says so and has a button that
   opens them in the Microsoft Store. Windows N editions also need Microsoft's Media Feature Pack
   (Windows Settings → Optional features); without it they have no video decoder at all.
-- From version 1.0, Glide also runs on Intel Macs with macOS 14 or later: most Macs from 2018 on. No real
+- Glide also runs on Intel Macs that support macOS 15 or later. No real
   Intel Mac with a graphics encoder has been tried yet, only GitHub's virtual ones. Controlling a PC or a Mac from an Intel Mac works as from any Mac.
   When an Intel Mac is the one being controlled, two things are different:
   - `fast` mode only, so colored text is a little softer: Intel Macs have no encoder for full color (HEVC 4:4:4).

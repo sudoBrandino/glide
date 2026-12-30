@@ -77,6 +77,22 @@ for producer, consumer, artifact in [("cross", "packages", "glide-windows-x64"),
     assert sorted(Path(p).name for p in upload["path"].splitlines()) == ["Glide.exe", "glide-client.exe", "glide-host.exe"]
 
 release = jobs("release")
+# Retries and dry runs must use the same release compiler as the first attempt.
+for job in (ci["mac"], ci["mac-tests"], app, release["mac"], release["mac-dry-run"]):
+    assert job["runs-on"] == "xcode-27"
+    steps = "\n".join(s.get("run", "") for s in job["steps"])
+    path = "/Applications/Xcode_27.3.app/Contents/Developer"
+    assert job.get("env", {}).get("DEVELOPER_DIR") == path or f"DEVELOPER_DIR={path}" in steps
+    assert "tools/check-xcode.sh" in steps
+
+# Only Swift analysis needs the older tracer-compatible toolchain.
+scan_swift = jobs("codeql")["analyze-swift"]
+assert scan_swift["runs-on"] == "macos-26"
+assert scan_swift["env"]["DEVELOPER_DIR"] == "/Applications/Xcode_26.6.app/Contents/Developer"
+build = step(scan_swift, "Build Swift targets")
+assert "swift build" in build and "xcodebuild -project ios/Glide.xcodeproj" in build
+assert "check-xcode.sh" not in build
+
 for platform in ("mac", "windows"):
     signed, dry = release[platform], release[f"{platform}-dry-run"]
     assert signed["environment"] == "release" and "environment" not in dry

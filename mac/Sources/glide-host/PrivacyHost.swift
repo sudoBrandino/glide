@@ -435,7 +435,7 @@ enum CaptureCover {
         }
         let others = content.windows.filter { $0.owningApplication?.processID == me && !black.contains($0.windowID) }
         let f = SCContentFilter(display: display, excludingApplications: [glide], exceptingWindows: others)
-        if #available(macOS 14.2, *) { f.includeMenuBar = true }
+        f.includeMenuBar = true
         return f
     }
 }

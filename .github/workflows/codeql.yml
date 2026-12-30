@@ -113,9 +113,12 @@ jobs:
     name: Analyze (swift)
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.swift != 'false' }}
-    # Intel, because GitHub is short of arm64 Macs. The analysis reads the source, so the machine
-    # makes no difference to its results.
-    runs-on: macos-26-intel
+    # CodeQL needs traced builds for Swift. Its tracer cannot run with Xcode 27.
+    # https://github.blog/changelog/2026-10-19-codeql-changes-for-macos-27-xcode-27-and-swift-6-4/
+    # This job only uploads analysis results. CI and distribution use Xcode 27.3.
+    runs-on: macos-26
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     timeout-minutes: 60
     permissions:
       actions: read
@@ -125,6 +128,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Show the Swift analysis toolchain
+        run: xcodebuild -version
       - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: swift

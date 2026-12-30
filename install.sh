@@ -68,7 +68,7 @@ LEGACY_LABELS="${GLIDE_LEGACY_LABELS-io.github.sudobrandino.glide.host}"
 # Where the .pkg (MDM deployments, packaging/macos/) puts its LaunchAgent: for every user.
 SYSTEM_AGENTS="${GLIDE_SYSTEM_AGENTS_DIR:-/Library/LaunchAgents}"
 DEFAULT_PORT=7420
-MIN_MACOS=14
+MIN_MACOS=15
 SYS_APPS="${GLIDE_APPLICATIONS_DIR:-/Applications}"
 # The app since 0.8; the host app it replaces (same bundle id); the retired Mac viewer app.
 APP_NAME="Glide.app"

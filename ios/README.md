@@ -41,7 +41,7 @@ frame rate and pinning shortcuts in 1.1. See also [file transfers and folder sea
 
 ## Build
 
-Open `Glide.xcodeproj` in Xcode 26 or newer (iOS 17 or newer on the device). A simulator needs no Apple
+Open `Glide.xcodeproj` in Xcode 27.3 (27C47) (iOS 17 or newer on the device). A simulator needs no Apple
 account; for a device choose your team under Signing & Capabilities, without committing it.
 
 The logic alone, on a Mac or on Linux: `cd ios/Kit && swift test`.
@@ -51,7 +51,7 @@ that: `git checkout ios/Kit/Package.resolved` brings it back. CI fails without t
 
 ## TestFlight
 
-Xcode Cloud builds, signs and numbers what goes to TestFlight; no key or password is in this repository or with its
+Select Xcode 27.3 (27C47) for the distribution workflow. Xcode Cloud builds, signs and numbers what goes to TestFlight; no key or password is in this repository or with its
 maintainers. Such a build is started by hand and never by a pull request. Build only from the public `main`: the
 source of every build that somebody gets has to be public.
 

@@ -203,7 +203,7 @@ jobs:
         run: |
           shellcheck -x -s bash install.sh tools/install-host.sh tools/test-install.sh tools/test-login-item.sh \
             tools/release.sh tools/signing-preflight.sh tools/version.sh tools/build-env.sh tools/mac-sign.sh \
-            tools/make-host-app.sh tools/notarize.sh tools/fill-mdm-profiles.sh \
+            tools/make-host-app.sh tools/check-xcode.sh tools/check-mac-native.sh tools/notarize.sh tools/fill-mdm-profiles.sh \
             tools/check.sh tools/pr-map.sh tools/test-release-verify.sh tools/test-mac-sign.sh \
             tools/test-install-linux.sh tools/linux-repos.sh tools/check-linux-ffmpeg.sh \
             tools/build-linux-packages.sh tools/linux-ffmpeg-libs.sh tools/test-linux-package.sh \
@@ -238,11 +238,9 @@ jobs:
     name: Mac host (Swift build + selftest)
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.mac != 'false' && !inputs.without_mac }}
-    # Pull requests build on Intel: GitHub is short of arm64 Macs, and a job that gets none within
-    # about 15 minutes is cancelled. Same macOS, Xcode and Swift, and the code has no
-    # architecture-specific parts except MacVideo.swift. Releases (release.yml) build for both.
-    # A second attempt (ci-retry.yml starts it when no Mac came) builds on Intel too, also on main.
-    runs-on: &mac ${{ (github.event_name == 'pull_request' || github.run_attempt > 1) && 'macos-26-intel' || 'macos-latest' }}
+    runs-on: &mac xcode-27
+    env: &apple
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
     # A Mac that dies in the middle of a job counts as running until this is over (GitHub adds 10
     # minutes); ci-retry.yml then starts the job again. Good runs take 18 to 21 minutes.
     timeout-minutes: 40
@@ -254,7 +252,7 @@ jobs:
         name: Toolchain
         run: |
           sw_vers
-          xcode-select -p
+          tools/check-xcode.sh
           swift --version
       # These use only the checkout and their own temporary files. Finish both before the
       # timing-sensitive checks that run Glide.
@@ -312,6 +310,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.mac_tests != 'false' && !inputs.without_mac }}
     runs-on: *mac
+    env: *apple
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -330,7 +329,7 @@ jobs:
             # Built, ran and failed: building again would only use up the job's time.
             if grep -q 'Test run with .* failed' "$RUNNER_TEMP/unit-tests.log"; then exit 1; fi
             echo "::warning::default build system failed; retrying with --build-system native"
-            DEV="$(xcode-select -p)"
+            DEV="$DEVELOPER_DIR"
             F="$DEV/Library/Developer/Frameworks"; [ -d "$F" ] || F="$DEV/Platforms/MacOSX.platform/Developer/Library/Frameworks"
             L="$DEV/Library/Developer/usr/lib"; [ -d "$L" ] || L="$DEV/Platforms/MacOSX.platform/Developer/usr/lib"
             swift test --experimental-maximum-parallelization-width 2 --build-system native -Xswiftc -F -Xswiftc "$F" -Xlinker -F -Xlinker "$F" \
