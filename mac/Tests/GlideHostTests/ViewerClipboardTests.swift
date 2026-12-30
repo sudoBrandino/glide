@@ -135,6 +135,14 @@ import Testing
             pasteboard.writeObjects([i])
         }
 
+        func copyTIFF(concealed: Bool = false) throws {
+            let rep = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 64, pixelsHigh: 64, bitsPerSample: 8, samplesPerPixel: 4,
+                                                    hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+            pasteboard.clearContents()
+            pasteboard.setData(try #require(rep.tiffRepresentation), forType: .tiff)
+            if concealed { pasteboard.setData(Data(), forType: ClipboardPasteboard.concealedType) }
+        }
+
         var text: String? { pasteboard.string(forType: .string) }
 
         func close() { sync.stop(); pasteboard.releaseGlobally() }
@@ -203,6 +211,78 @@ import Testing
         #expect(html.contains("<i>theirs</i>") && !html.contains("http") && mac.pasteboard.data(forType: .rtf) == nil)
         try await Self.settle()
         #expect(mac.sent.count == 3, "never sent back")
+    }
+
+    /// Neither conversion can deliver until the main thread yields. Only the second copy is still there.
+    @Test @MainActor func copyingTheSameRichTextDuringConversionSendsItOnce() async throws {
+        let mac = End(.host(formats: Self.all | ClipboardData.capsFormatted, maxBytes: 1000))
+        defer { mac.close() }
+        try await Self.settle()
+        let rich = ClipboardData(seq: 1, text: "one", html: "<b>one</b>")
+        func copy() {
+            ClipboardPasteboard.write(rich, tiff: nil, to: mac.pasteboard)
+            mac.sync.look()
+        }
+        copy()
+        copy()
+        #expect(try await Self.wait { mac.sent == [rich] })
+        copy()  // a clipboard manager putting the same thing back after delivery
+        try await Self.settle()
+        mac.copy("next")
+        mac.sync.look()
+        #expect(mac.sent == [rich, ClipboardData(seq: 2, text: "next")])
+    }
+
+    @Test @MainActor func turningOffSecretsDuringImageConversionKeepsTheImageHere() async throws {
+        let mac = End(.host(formats: Self.all, maxBytes: ClipboardData.maxBytes), secrets: true)
+        defer { mac.close() }
+        try await Self.settle()
+        mac.copy("old", concealed: true)
+        mac.sync.look()
+        try mac.copyTIFF(concealed: true)
+        mac.sync.look()
+        mac.sync.setSyncConcealed(false)
+        #expect(try await Self.wait { mac.sent.count == 2 })
+        #expect(mac.sent == [ClipboardData(seq: 1, text: "old", privacy: .concealed), ClipboardData(seq: 2, privacy: .clear)])
+    }
+
+    @Test(arguments: [true, false]) @MainActor func aNewLocalCopyWinsWhileIncomingContentIsPrepared(controlled: Bool) async throws {
+        let mac = End(controlled ? .viewer(id: 1) : .host(formats: Self.all, maxBytes: 1000))
+        defer { mac.close() }
+        try await Self.settle()
+        mac.sync.apply(ClipboardData(seq: 1, text: "older", html: "<i>older</i>"))
+        mac.copy("mine")  // before the main thread can apply the incoming copy
+        #expect(try await Self.wait { mac.sent.map(\.text) == ["mine"] })
+        #expect(mac.text == "mine" && mac.transfers.count == 1)
+
+        // An earlier write by this session must not block the next incoming copy.
+        mac.sync.apply(ClipboardData(seq: 2, text: "second"))
+        mac.sync.apply(ClipboardData(seq: 3, text: "third"))
+        #expect(try await Self.wait { mac.text == "third" })
+        mac.sync.look()
+        #expect(mac.transfers.count == 3 && mac.sent.count == 1)
+    }
+
+    @Test @MainActor func localCopyWhileTheChannelWaitsForMainWins() async throws {
+        let mac = End(.viewer(id: 1))
+        defer { mac.close() }
+        try await Self.settle()
+        // Hold the main queue until the host channel has submitted its incoming copy.
+        func enqueue(_ sync: ClipboardSync) -> Bool {
+            let submitted = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                sync.apply(ClipboardData(seq: 1, text: "older"))
+                submitted.signal()
+            }
+            return submitted.wait(timeout: .now() + 2) == .success
+        }
+        try #require(enqueue(mac.sync))
+        mac.copy("mine")
+        mac.sync.look()
+        try await Self.settle()
+        #expect(mac.text == "mine" && mac.sent.map(\.text) == ["mine"])
+        try #require(enqueue(mac.sync))
+        #expect(try await Self.wait { mac.text == "older" })
     }
 
     /// Whoever connects to a locked Mac doesn't get what was copied before the lock.
@@ -428,10 +508,7 @@ import Testing
         let mac = End(.viewer(id: 1), switches: true)
         defer { mac.close() }
         try await Self.settle()
-        let rep = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 64, pixelsHigh: 64, bitsPerSample: 8, samplesPerPixel: 4,
-                                                hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
-        mac.pasteboard.clearContents()
-        mac.pasteboard.setData(rep.tiffRepresentation, forType: .tiff)
+        try mac.copyTIFF()
         mac.sync.look()
         #expect(mac.sync.turn(on: false) && mac.sync.turn(on: true), "off and soon on again")
         try await Self.settle()

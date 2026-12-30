@@ -263,8 +263,10 @@ func clipboardTests(vectorsDir: URL) throws {
     check(!g.changed(marker: 14), "guard: recheck never echoes our own write")
     // The same text with a new look is news once (§5.1).
     var l = ClipboardEchoGuard()
+    check(l.wouldSend(hash: 1, look: 7) && l.lastHash == nil, "guard: a copy waiting for conversion isn't a send")
     check(l.shouldSend(hash: 1, marker: 5) && l.shouldSend(hash: 1, look: 7, marker: 6) && !l.shouldSend(hash: 1, look: 7, marker: 7)
-          && l.shouldSend(hash: 1, look: 8, marker: 8) && !l.shouldSend(hash: 1, marker: 9), "guard: a new look of the same text is sent once")
+          && l.wouldSend(hash: 1, look: 8) && !l.wouldSend(hash: 1, look: 7), "guard: a cancelled copy leaves the last formatting intact")
+    check(l.shouldSend(hash: 1, look: 8, marker: 8) && !l.shouldSend(hash: 1, marker: 9), "guard: a new look of the same text is sent once")
     check(!l.shouldApply(hash: 1, formatted: true, marker: 8), "guard: what is there is formatted as well")
     l.didApply(hash: 2, formatted: true, marker: 10)
     check(!l.shouldSend(hash: 2, look: 9, marker: 11) && !l.shouldSend(hash: 2, marker: 12), "guard: received formatted text is never sent back")

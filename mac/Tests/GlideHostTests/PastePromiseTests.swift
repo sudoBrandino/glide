@@ -104,6 +104,20 @@ import Testing
         #expect(try await wait { there }, "as soon as it is allowed")
     }
 
+    /// The folder is ready before the timer would report a permission prompt.
+    @Test func aLocalCopyDuringTheFirstFolderCheckStays() async throws {
+        defer { pb.releaseGlobally() }
+        let h = try Here(.viewer, nil, sync())
+        defer { h.end() }
+        h.copy()
+        try #require(try await wait { h.timers.now.count == 1 })
+        pb.clearContents()
+        pb.setString("mine", forType: .string)
+        #expect(await h.answer(.may) == .ready)
+        try await ViewerClipboardTests.settle()
+        #expect(pb.string(forType: .string) == "mine" && !there)
+    }
+
     /// Also if the connection comes back meanwhile, and the same files are asked about once more.
     @Test(arguments: [false, true]) func whatIsCopiedHereWhileMacOSAsksStays(_ reconnected: Bool) async throws {
         defer { pb.releaseGlobally() }
