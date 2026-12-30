@@ -42,6 +42,7 @@ pub mod app_migrate;
 pub mod audio;
 pub mod away;
 pub mod bench;
+pub mod bitrate;
 pub mod blockcode;
 pub mod clipboard;
 pub mod cloud;

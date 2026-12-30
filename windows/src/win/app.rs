@@ -393,6 +393,11 @@ pub(super) fn apply_live_settings(hwnd: HWND, changes: &[crate::settings::Live])
             }
             // The config is saved already.
             Live::StreamResolution(r) => set_stream_resolution(r, false),
+            Live::Bitrate(rate) => {
+                if connected() {
+                    send(rate.set_mode(current_mode(), 0));
+                }
+            }
             Live::CtrlAsCmd(on) => {
                 if ui().ctrl_as_cmd.load(Ordering::Relaxed) != on {
                     release_all(); // held keys were sent with the old mapping
@@ -546,7 +551,7 @@ fn check_pace(hwnd: HWND, rate: u8) {
     // How many pictures a second the host sends holds for all displays.
     if let Some(fps) = paced_rate().filter(|_| connected()) {
         if STATE.with(|s| std::mem::replace(&mut s.borrow_mut().asked_fps, fps)) != fps {
-            send(ClientMsg::SetMode { mode: current_mode() as u8, bitrate_kbps: 0, max_fps: fps });
+            send(bitrate_preset().set_mode(current_mode(), fps));
         }
     }
 }
@@ -828,7 +833,7 @@ fn use_less(shared: &Shared, next: Next, failures: u32) {
     let sender = shared.sender.lock().unwrap().clone();
     let Some(s) = sender else { return };
     if next == Next::Fast {
-        let _ = s.send(&ClientMsg::SetMode { mode: Mode::Fast as u8, bitrate_kbps: 0, max_fps: 0 });
+        let _ = s.send(&bitrate_preset().set_mode(Mode::Fast, 0));
         return;
     }
     if !managed {
@@ -2927,6 +2932,10 @@ fn select_display(id: u32, st: &DisplayState) {
     toast(if id == 0 { "Switching to the main display…".to_string() } else { format!("Switching to “{}”…", st.name(id)) });
 }
 
+fn bitrate_preset() -> crate::bitrate::BitratePreset {
+    ui().store.lock().unwrap().config.bitrate_preset
+}
+
 /// Switch the stream mode (SetMode), remembered in the config and used for reconnects.
 fn set_mode(next: Mode) {
     switch_mode(next, true);
@@ -2949,7 +2958,7 @@ fn switch_mode(next: Mode, persist: bool) {
     }
     if connected() {
         crate::viewer_log!("mode -> {} (SetMode)", next.name());
-        send(ClientMsg::SetMode { mode: next as u8, bitrate_kbps: 0, max_fps: 0 });
+        send(bitrate_preset().set_mode(next, 0));
         toast(format!("Mode: {}", hotkeys::mode_label(next)));
     } else {
         toast(format!("Mode: {} — applies when connected", hotkeys::mode_label(next)));
@@ -2969,6 +2978,10 @@ pub(super) fn system_items(hwnd: HWND) -> Vec<menu_model::Item> {
 fn menu_state(hwnd: HWND, popup: bool) -> menu_model::MenuState {
     let sh = &ui().shared;
     let (all_displays, open_displays) = sh.all_displays();
+    let (bitrate_preset, stream_resolution) = {
+        let store = ui().store.lock().unwrap();
+        (store.config.bitrate_preset, store.config.stream_resolution())
+    };
     STATE.with(|s| {
         let s = s.borrow();
         menu_model::MenuState {
@@ -2977,7 +2990,8 @@ fn menu_state(hwnd: HWND, popup: bool) -> menu_model::MenuState {
             connected: connected(),
             paused: sh.paused.load(Ordering::Relaxed),
             mode: Some(current_mode()),
-            stream_resolution: ui().store.lock().unwrap().config.stream_resolution(),
+            bitrate_preset,
+            stream_resolution,
             has444: found().sharp(),
             display: *sh.display_info.lock().unwrap(),
             microphone: ui().microphone.as_ref().and_then(|m| m.switch()),
@@ -3032,6 +3046,16 @@ fn run_menu_cmd(hwnd: HWND, c: Cmd) {
     if let Some(m) = c.mode() {
         if m != current_mode() {
             set_mode(m);
+        }
+        return;
+    }
+    if let Cmd::Bitrate(rate) = c {
+        if rate != bitrate_preset() {
+            update_store(|c| c.bitrate_preset = rate);
+            if connected() {
+                send(rate.set_mode(current_mode(), 0));
+            }
+            toast(format!("Video bitrate: {}", rate.title()));
         }
         return;
     }

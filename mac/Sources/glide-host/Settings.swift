@@ -702,6 +702,12 @@ struct SettingsView: View {
                 }
                 .disabled(v == nil)
                 note("Glide matches this Mac's display. A limit uses less data, for a slow or metered connection. Both are also under Controls in a session.")
+                Picker("Video bitrate", selection: Binding(get: { v?.bitratePreset ?? .automatic },
+                                                           set: { r in m.setViewer("the video bitrate") { $0.bitratePreset = r } })) {
+                    ForEach(BitratePreset.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                .disabled(v == nil)
+                note((v?.bitratePreset ?? .automatic).help)
                 toggle("Sync the clipboard with the other computer", v?.clipboard ?? true) { on in m.setViewer("the clipboard setting") { $0.clipboard = on } }
                     .disabled(v == nil)
                 toggle("Also sync passwords from password managers", v?.clipboardSecrets ?? false) { on in m.setViewer("the clipboard setting") { $0.clipboardSecrets = on } }

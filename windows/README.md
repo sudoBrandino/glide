@@ -221,7 +221,7 @@ back.
 |---|---|
 | This computer (only in the app) | See *The Glide app* above |
 | General | Open Glide when I sign in (`open_at_signin`; see *Start at sign-in*), Keep the connection bar in sight (`bar_pinned`), Show connection details (`hud`) |
-| Picture and sound | Picture quality: Automatic, Hybrid, Fast or Sharp (`mode`; Automatic = `null`), with a line about each and a note when this PC can't decode HEVC 4:4:4; Picture size (`stream_resolution`: absent, `"2560"` or `"1920"`); Play the other computer's sound here (`audio`), Start muted (`audio_muted`) |
+| Picture and sound | Video bitrate (`bitrate_preset`, automatic by default), Picture quality (Automatic, Hybrid, Fast or Sharp in `mode`), Picture size (`stream_resolution`, absent, `"2560"` or `"1920"`), Play the other computer's sound here (`audio`), Start muted (`audio_muted`) |
 | Keyboard and mouse | Ctrl works as Command on a Mac (`ctrl_as_cmd`), Natural scrolling (`natural_scrolling`) |
 | Clipboard and files | Share the clipboard (`clipboard`), Also share what is marked as private (`clipboard_sync_secrets`), Share files (`file_transfer`), Accept files from the other computer (`file_receive`), the folder for received files (`download_dir`), Let a Mac use devices plugged into this PC (`usb_redirection`) |
 | Advanced | Let the other computer connect to this PC (`accept_incoming` of the current connection), Port (`listen_port`), Allowed addresses (`allowed_peers`, one IP or CIDR per line), the largest transfer in GB and the most files in one (`file_max_total_bytes`, `file_max_files`), paired Macs (`pinned_hosts`) with Unpair, this PC's key, Remembered displays (`last_display`), Reset (keeps saved connections, pairings, allowed addresses and start at sign-in), the settings file (opens in Notepad) |
@@ -232,7 +232,7 @@ back.
 - **If saving fails**, nothing of the change stays, in the file or in memory
   (`Store::update_or_undo`), and the window says so.
 - **Applied at once** to the session the window belongs to: connection details, connection bar,
-  picture quality (sent to the Mac like the menu does), Ctrl→Command, natural scrolling, mute,
+  picture quality and video bitrate, Ctrl→Command, natural scrolling, mute,
   clipboard sharing (it reconnects if the host is too old to switch it), private items, allowed
   addresses (checked on the next connection), forgotten displays. Changed in the app, a setting
   reaches windows that are open already when they connect again; the window says so.
@@ -261,6 +261,7 @@ is created on first run and rewritten when settings change. Most of it is in the
   "active_connection": null, // id of the saved connection in use ("c1"), or null
   "open_at_signin": false,  // "Open Glide when I sign in" (absent = decided on the first start of Glide.exe)
   "mode": null,             // "fast" | "hybrid" | "sharp"; null = auto (hybrid if 4:4:4 decodes)
+  "bitrate_preset": "automatic", // also "low_latency" (6 Mbps), "balanced" (20), "high_detail" (60) per display
   "ctrl_as_cmd": true,       // Ctrl → Command, Win → Control (menu → Input)
   "natural_scrolling": false, // reverse the wheel/touchpad direction sent to the Mac (menu → Input)
   "hud": false,             // stats overlay, toggled with Ctrl+Alt+Shift+H
@@ -416,7 +417,7 @@ is created on first run and rewritten when settings change. Most of it is in the
   - **Opening the menu:** click the bar and the Glide menu opens below it. Ctrl+Alt+Shift+Space opens the same menu at the pointer. Glide draws it itself (`src/ui/menu.rs`), in Windows' dark or light mode. A submenu opens in place, with its name at the top to go back. Arrow keys, Home, End, Enter, Esc and the underlined letters work as in any menu; a click elsewhere closes it, and nothing done in it reaches the other computer.
   - **Menu items** (`src/menu_model.rs`):
     - Display ▸ which Mac display to show: Automatic (Mac's main display), one item per display, Next / Previous display. Also in the title-bar (system) menu. With several displays the bar names the one shown, e.g. `mac · DELL U2723QE (2/3)`.
-    - Picture ▸ stream mode (Fast / Hybrid / Sharp), stream resolution (Match window / Up to 2560 wide / Up to 1920 wide), Refresh picture, Stats overlay, Latency test.
+    - Picture ▸ stream mode (Fast / Hybrid / Sharp), [video bitrate](../docs/USER_GUIDE.md#choosing-between-responsiveness-and-detail), stream resolution (Match window / Up to 2560 wide / Up to 1920 wide), Refresh picture, Stats overlay, Latency test.
     - Mac display mode ▸ (not when the host says it isn't a Mac, PROTOCOL.md §3.8) Automatic (keep Mac's resolution) / Crisp / Retina / Smooth (each switches the Mac's resolution for the session) / Don't change Mac's resolution, plus a "Now: 1920×1080 Retina" line. This uses `SetDisplayPreference` / `DisplayInfo` (PROTOCOL.md §3.3), applies for the current session, and is disabled for hosts that don't send `DisplayInfo`.
     - Send to Mac ▸ (the same) Spotlight (Cmd+Space), Mission Control (Ctrl+Up), App switcher (Cmd+Tab), Force Quit (Cmd+Opt+Esc), Lock screen (Ctrl+Cmd+Q), Screenshot (Cmd+Shift+5).
     - Files ▸ Send files / Send folder to the Mac… (enabled while the host accepts files), Receive files copied on the Mac, Cancel file transfer, Open received files folder.
@@ -425,7 +426,7 @@ is created on first run and rewritten when settings change. Most of it is in the
       (`ctrl_as_cmd`, `natural_scrolling`).
     - Directly in the menu: Use this PC's security keys on *host*, Clipboard sync, Mute audio, Fullscreen, Pin connection bar, Reconnect, Disconnect/Connect, Computers…, Settings….
   - **Clipboard sync** can be switched at runtime and is saved as `"clipboard"`. Off means the clipboard listener is removed and nothing is sent or applied; the host is told (`ClipboardSwitch`, PROTOCOL.md §5) and sends nothing either. A host without caps bit 24 only learns of it from the next ClientHello, so turning it on in a session with such a host that started with it off reconnects once.
-  - **System menu:** the main items are also in the window's system menu (title-bar right-click, or Alt+Space while the keyboard is released): Glide menu…, Stream mode ▸, Stream resolution ▸, Mute audio, Stats overlay, Fullscreen, Refresh picture, Reconnect, Settings….
+  - **System menu:** the main items are also in the window's system menu (title-bar right-click, or Alt+Space while the keyboard is released): Glide menu…, Stream mode ▸, Video bitrate ▸, Stream resolution ▸, Mute audio, Stats overlay, Fullscreen, Refresh picture, Reconnect, Settings….
 - **Stats HUD** (off by default): a small translucent panel in the top-left corner. It shows:
   - host name;
   - fps, decode ms and RTT;

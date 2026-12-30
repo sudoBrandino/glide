@@ -2244,6 +2244,16 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
         *shared.sender.lock().unwrap() = Some(conn.sender.clone());
         *enabled = false;
     }
+    // ClientHello has no bitrate. Apply a saved target on every connection. With Automatic
+    // leave the host's startup settings alone, including an explicit command-line bitrate.
+    {
+        // Queue it before a concurrent Settings change can replace it.
+        let store = s.platform.store().lock().unwrap();
+        let preset = store.config.bitrate_preset;
+        if !preset.is_automatic() {
+            shared.send(preset.set_mode(Mode::from_u8(shared.mode.load(Ordering::Relaxed)), 0));
+        }
+    }
     // Per-frame host timestamps for the latency breakdown (§3.4), only while the HUD or the
     // latency test shows them; older hosts ignore this.
     shared.sync_latency_enable();
@@ -2960,6 +2970,29 @@ mod tests {
         let got = got.lock().unwrap();
         assert!(matches!(got[..], [ClientMsg::Key { .. }, ClientMsg::ReleaseAll]), "{got:?}");
         assert_eq!(r.seen()[2..], ["beside: ended, deliberate true", "disconnected"]);
+    }
+
+    #[test]
+    fn a_saved_bitrate_is_requested_again_on_reconnect() {
+        use crate::bitrate::BitratePreset;
+        let mut r = Rig::new(true, false);
+        r.desk.store.lock().unwrap().update(|c| c.bitrate_preset = BitratePreset::Balanced);
+        r.start();
+        for round in 1..=2 {
+            let (s, _) = r.host.accept().unwrap();
+            serve_with(s, &r.cfg(true), |mut s, _, mut open| {
+                r.until("connected", |r| r.seen().iter().filter(|s| *s == "connected").count() == round);
+                let mut buf = Vec::new();
+                loop {
+                    let m = ClientMsg::decode(&open.read_record(&mut s, &mut buf).unwrap()).unwrap();
+                    if !matches!(m, ClientMsg::Ping { .. } | ClientMsg::RequestKeyframe) {
+                        assert_eq!(m, BitratePreset::Balanced.set_mode(Mode::Fast, 0));
+                        break;
+                    }
+                }
+            });
+        }
+        r.quit();
     }
 
     /// §3.3: a PC or Linux computer hears of the screen at once and when it's another one, a Mac never.

@@ -8,6 +8,7 @@
 //! `password.dpapi` file is left alone (so the v1 viewer still works after a rollback) but no
 //! longer read, and a plaintext `"password"` key is dropped from the file.
 
+use crate::bitrate::BitratePreset;
 use crate::protocol::{Mode, DEFAULT_PORT};
 use crate::view_size::StreamResolution;
 use serde::{Deserialize, Serialize};
@@ -112,6 +113,8 @@ pub struct Config {
     pub connect_on_open: bool,
     /// "fast" | "sharp" | "hybrid"; None = automatic (hybrid if 4:4:4 decode works).
     pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "BitratePreset::is_automatic")]
+    pub bitrate_preset: BitratePreset,
     /// Stream resolution (`view_size::StreamResolution`): "2560" or "1920" caps the width the Mac
     /// is asked for; absent = match the window.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -220,6 +223,7 @@ impl Default for Config {
             connect_at_signin: false,
             connect_on_open: false,
             mode: None,
+            bitrate_preset: BitratePreset::Automatic,
             stream_resolution: None,
             ctrl_as_cmd: true,
             natural_scrolling: false,
@@ -427,6 +431,9 @@ pub fn parse(text: &str) -> Loaded {
     field!(connect_at_signin);
     field!(connect_on_open);
     field!(mode);
+    if obj.contains_key("bitrate_preset") {
+        field!(bitrate_preset);
+    }
     field!(ctrl_as_cmd);
     field!(natural_scrolling);
     field!(controllers);
@@ -1749,6 +1756,21 @@ mod tests {
         assert!(!l.config.accept_incoming, "an old file's reverse connect is reviewed once (reverse::review)");
         let c = Config { accept_incoming: false, portable_exe: Some("C:\\x\\glide-client.exe".into()), ..Config::default() };
         assert_eq!(parse(&to_json(&c)).config, c);
+    }
+
+    #[test]
+    fn bitrate_preset_setting() {
+        let mut c = Config::default();
+        assert!(!to_json(&c).contains("bitrate_preset"));
+        for preset in BitratePreset::ALL {
+            c.bitrate_preset = preset;
+            let loaded = parse(&to_json(&c));
+            assert_eq!(loaded.config.bitrate_preset, preset);
+            assert!(loaded.warning.is_none());
+        }
+        let loaded = parse(r#"{"version":1,"bitrate_preset":"turbo","hud":true}"#);
+        assert_eq!(loaded.config.bitrate_preset, BitratePreset::Automatic);
+        assert!(loaded.config.hud && loaded.warning.unwrap().contains("bitrate_preset"));
     }
 
     #[test]

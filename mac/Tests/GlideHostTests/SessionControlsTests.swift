@@ -45,11 +45,24 @@ import Testing
             default: return nil
             }
         }
-        #expect(titles == ["Stream Resolution", "Frame Rate", "Send to PC", "Stats Overlay", "Enter Full Screen", "Release Keyboard", "Input",
+        #expect(titles == ["Stream Resolution", "Frame Rate", "Video Bitrate", "Send to PC", "Stats Overlay", "Enter Full Screen", "Release Keyboard", "Input",
                            "Refresh Picture", "Reconnect", "Disconnect", "Computers…", "Settings…"])
         // No separator at either end, none doubled.
         #expect(items.last != .separator)
         #expect(!zip(items, items.dropFirst()).contains { $0 == .separator && $1 == .separator })
+    }
+
+    @Test func bitrateChoicesMatchTheRequestedRates() {
+        #expect(BitratePreset.allCases.map(\.kbps) == [0, 6_000, 20_000, 60_000])
+        for selected in BitratePreset.allCases {
+            let items = SessionMenu.build(state { $0.bitrate = selected })
+            for preset in BitratePreset.allCases {
+                let choice = item(.bitrate(preset), items)
+                #expect(choice?.checked == (preset == selected))
+                #expect(choice?.title == preset.title)
+                if preset != .automatic { #expect(preset.title.contains("\(preset.kbps / 1000) Mbps")) }
+            }
+        }
     }
 
     @Test func showsTheCurrentChoices() {
@@ -541,16 +554,19 @@ private final class TestBar {
     @Test func roundTripAndDefaults() throws {
         let old = try JSONDecoder().decode(ViewerConfig.self, from: Data(#"{"remapModifiers":true}"#.utf8))
         #expect(old.streamResolution == .display && old.maxFrameRate == .display && !old.pinConnectionBar)
+        #expect(old.bitratePreset == .automatic)
         var c = ViewerConfig()
         c.streamResolution = .max1920
         c.maxFrameRate = .fps30
+        c.bitratePreset = .highDetail
         c.pinConnectionBar = true
         let back = try JSONDecoder().decode(ViewerConfig.self, from: JSONEncoder().encode(c))
         #expect(back == c)
     }
 
     @Test func limitsFromANewerVersionReadAsNone() throws {
-        let c = try JSONDecoder().decode(ViewerConfig.self, from: Data(#"{"streamResolution":"8k","maxFrameRate":45}"#.utf8))
+        let c = try JSONDecoder().decode(ViewerConfig.self, from: Data(#"{"streamResolution":"8k","maxFrameRate":45,"videoBitrateMbps":99}"#.utf8))
+        #expect(c.bitratePreset == .automatic)
         #expect(c.streamResolution == .display && c.maxFrameRate == .display)
         #expect(throws: (any Error).self) { try JSONDecoder().decode(ViewerConfig.self, from: Data(#"{"maxFrameRate":"60"}"#.utf8)) }
     }

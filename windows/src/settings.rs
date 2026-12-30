@@ -9,6 +9,7 @@
 //! - `apply`: write the changed fields into a config. Only fields that changed are touched, so
 //!   anything else that changed meanwhile (a pin the session thread wrote, a placement) stays.
 
+use crate::bitrate::BitratePreset;
 use crate::config::{mode_from_str, Config};
 use crate::protocol::Mode;
 use crate::view_size::StreamResolution;
@@ -67,7 +68,7 @@ pub fn mode_help(m: Option<Mode>, has444: bool) -> String {
         None if has444 => "Hybrid on this PC: fast video with sharp text.",
         None => "Fast on this PC (it can't decode HEVC 4:4:4).",
         Some(Mode::Hybrid) => "Smooth video, and text sharpened to full color detail once the screen settles.",
-        Some(Mode::Fast) => "Lowest latency and bandwidth. Fine text and colored edges are a little soft.",
+        Some(Mode::Fast) => "Favors responsiveness. Fine text and colored edges can look softer.",
         Some(Mode::Sharp) => "Full color detail all the time, for text and design work. Uses more bandwidth.",
     };
     let mut s = text.to_string();
@@ -85,7 +86,7 @@ pub fn stream_resolution_help(r: StreamResolution) -> &'static str {
     match r {
         StreamResolution::Window => "The picture is sent at the size of the window that shows the other computer: full detail, and a larger window costs more to encode.",
         StreamResolution::Max2560 => "At most 2560 pixels wide, scaled up to fill a bigger window. Lower latency on 4K monitors.",
-        StreamResolution::Max1920 => "At most 1920 pixels wide, scaled up to fill a bigger window. The lowest latency and bandwidth.",
+        StreamResolution::Max1920 => "At most 1920 pixels wide. Less work to encode and decode, with less detail on large screens.",
     }
 }
 
@@ -111,6 +112,7 @@ pub struct Settings {
     pub hud: bool,
     /// None = automatic.
     pub mode: Option<Mode>,
+    pub bitrate_preset: BitratePreset,
     pub stream_resolution: StreamResolution,
     pub ctrl_as_cmd: bool,
     pub natural_scrolling: bool,
@@ -145,6 +147,7 @@ impl Settings {
             bar_pinned: c.bar_pinned,
             hud: c.hud,
             mode: c.mode.as_deref().and_then(mode_from_str),
+            bitrate_preset: c.bitrate_preset,
             stream_resolution: c.stream_resolution(),
             ctrl_as_cmd: c.ctrl_as_cmd,
             natural_scrolling: c.natural_scrolling,
@@ -350,6 +353,7 @@ pub enum Live {
     BarPinned(bool),
     /// None = automatic.
     Mode(Option<Mode>),
+    Bitrate(BitratePreset),
     StreamResolution(StreamResolution),
     CtrlAsCmd(bool),
     NaturalScrolling(bool),
@@ -392,6 +396,7 @@ pub fn diff(before: &Settings, after: &Settings, run: &Running) -> Changes {
     live(before.hud != after.hud, Live::Hud(after.hud));
     live(before.bar_pinned != after.bar_pinned, Live::BarPinned(after.bar_pinned));
     live(before.mode != after.mode, Live::Mode(after.mode));
+    live(before.bitrate_preset != after.bitrate_preset, Live::Bitrate(after.bitrate_preset));
     live(before.stream_resolution != after.stream_resolution, Live::StreamResolution(after.stream_resolution));
     live(before.ctrl_as_cmd != after.ctrl_as_cmd, Live::CtrlAsCmd(after.ctrl_as_cmd));
     live(before.natural_scrolling != after.natural_scrolling, Live::NaturalScrolling(after.natural_scrolling));
@@ -451,6 +456,7 @@ pub fn apply(c: &mut Config, before: &Settings, after: &Settings) {
         connect_at_signin,
         bar_pinned,
         hud,
+        bitrate_preset,
         ctrl_as_cmd,
         natural_scrolling,
         controllers,
@@ -522,6 +528,7 @@ pub fn to_text(d: &Draft, has444: bool) -> String {
     line(format!("connection bar pinned: {}; stats overlay: {}", b(v.bar_pinned), b(v.hud)));
     line(format!("[{}]", Page::Picture.title()));
     line(format!("mode: {} ({})", mode_label(v.mode), mode_help(v.mode, has444)));
+    line(format!("video bitrate: {}", v.bitrate_preset.title()));
     line(format!("stream resolution: {} ({})", v.stream_resolution.label(), stream_resolution_help(v.stream_resolution)));
     line(format!("remembered displays: {}", v.remembered_displays));
     line(format!("[{}]", Page::Input.title()));
@@ -598,6 +605,22 @@ mod tests {
         assert!(mode_help(Some(Mode::Sharp), false).contains("uses Fast"));
         assert!(!mode_help(Some(Mode::Fast), false).contains("uses Fast"));
         assert!(mode_help(None, true).starts_with("Hybrid"));
+    }
+
+    #[test]
+    fn bitrate_changes_live_and_resets_independently() {
+        let mut c = Config::default();
+        c.set_mode(Mode::Sharp);
+        let before = Settings::from_config(&c, false);
+        let after = Settings { bitrate_preset: BitratePreset::LowLatency, ..before.clone() };
+        let ch = diff(&before, &after, &Running::default());
+        assert_eq!(ch.live, vec![Live::Bitrate(BitratePreset::LowLatency)]);
+        assert!(ch.restart.is_empty());
+        apply(&mut c, &before, &after);
+        assert_eq!(Settings::from_config(&c, false), after);
+        assert_eq!(after.reset().bitrate_preset, BitratePreset::Automatic);
+        apply(&mut c, &after, &before);
+        assert_eq!(Settings::from_config(&c, false), before);
     }
 
     #[test]

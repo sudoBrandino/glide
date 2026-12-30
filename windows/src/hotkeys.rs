@@ -180,9 +180,9 @@ pub fn next_mode(cur: Mode, has444: bool) -> Mode {
 
 pub fn mode_label(m: Mode) -> &'static str {
     match m {
-        Mode::Fast => "Fast (4:2:0)",
-        Mode::Hybrid => "Hybrid (4:2:0 + 4:4:4 at rest)",
-        Mode::Sharp => "Sharp (4:4:4)",
+        Mode::Fast => "Fast (favor responsiveness)",
+        Mode::Hybrid => "Hybrid (sharpen text at rest)",
+        Mode::Sharp => "Sharp (full color detail)",
     }
 }
 

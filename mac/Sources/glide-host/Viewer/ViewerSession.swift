@@ -287,6 +287,8 @@ final class ViewerSession: NSObject, KeySink {
     /// What this session shows and asks for (viewer.json; GlideApp applies changes to every session).
     private var resolution: StreamResolution
     private var frameRate: FrameRateLimit
+    private var bitrate: BitratePreset
+    private var sentBitrate = BitratePreset.automatic
     private var sentMaxFps = 0
     /// What the other computer says it is (PROTOCOL.md §3.8); nil until it does. Kept while reconnecting.
     private var hostSaysType: HostType?
@@ -343,6 +345,7 @@ final class ViewerSession: NSObject, KeySink {
         self.wantFullscreen = fullscreen
         resolution = settings.streamResolution
         frameRate = settings.maxFrameRate
+        bitrate = settings.bitratePreset
         muted = settings.muteSound
         clip = ViewerClipboard(on: settings.clipboard)
         clipSecrets = settings.clipboardSecrets
@@ -530,6 +533,7 @@ final class ViewerSession: NSObject, KeySink {
         s.relativeMouse = pcInput.caps.contains(.relative) ? relativeMouse : nil
         s.resolution = resolution
         s.frameRate = frameRate
+        s.bitrate = bitrate
         s.hostGlide = cloud == nil ? hostGlide.item : nil
         return s
     }
@@ -568,7 +572,7 @@ final class ViewerSession: NSObject, KeySink {
         // Not from inside the button or menu that asked for it: closing the window removes them.
         case .disconnect: DispatchQueue.main.async { [weak self] in self?.close() }
         case let .sendShortcut(s): for e in s.events { sendKey(usage: e.usage, down: e.down, capsLetter: false, happened: nil) }  // held back like typed keys
-        case .resolution, .frameRate, .toggleClipboard, .toggleModifierMapping, .togglePinBar, .showComputers, .showSettings: onAppCommand?(c)
+        case .resolution, .frameRate, .bitrate, .toggleClipboard, .toggleModifierMapping, .togglePinBar, .showComputers, .showSettings: onAppCommand?(c)
         }
     }
 
@@ -584,6 +588,7 @@ final class ViewerSession: NSObject, KeySink {
         setRemap(remap)
         resolution = cfg.streamResolution
         frameRate = cfg.maxFrameRate
+        bitrate = cfg.bitratePreset
         sendStreamLimitsIfChanged()
         applyClipboard(cfg)
         filesOn = cfg.files  // from the next connection
@@ -1659,6 +1664,8 @@ final class ViewerSession: NSObject, KeySink {
         let px = viewSize(of: main), fps = maxFps()
         main.sentViewSize = px
         sentMaxFps = fps
+        // ClientHello has no bitrate. Ask for a non-default target after each ServerHello.
+        sentBitrate = .automatic
         secure = nil
         if SecureScreensRelease.offers(managed: cloud != nil) {
             do {
@@ -1877,6 +1884,7 @@ final class ViewerSession: NSObject, KeySink {
             overlay.streamStarted()
             applyOverlay()
             main.apply(cfg)
+            sendStreamLimitsIfChanged()
             if let secure {
                 if secureScreenShown { clearPictures() }
                 secureWindow = windows.first
@@ -2510,7 +2518,7 @@ final class ViewerSession: NSObject, KeySink {
         if giveUp {
             viewerLog("sharp text: \(why); off for the rest of this connection")
             mode = .fast
-            send(.setMode(mode: mode, bitrateKbps: 0, maxFps: 0))
+            send(.setMode(mode: mode, bitrateKbps: bitrate.kbps, maxFps: 0))
         } else {
             viewerLog("sharp text: \(why); trying again")
             requestKeyframe(for: main)
@@ -3090,10 +3098,12 @@ final class ViewerSession: NSObject, KeySink {
     func sendStreamLimitsIfChanged() {
         guard phase == .streaming else { return }
         let fps = maxFps()
-        if fps != sentMaxFps {
+        if fps != sentMaxFps || bitrate != sentBitrate {
+            let requestedFps = fps == sentMaxFps ? 0 : UInt8(clamping: fps)
             sentMaxFps = fps
-            viewerLog("frame rate -> up to \(fps) fps; sending SetMode")
-            send(.setMode(mode: mode, bitrateKbps: 0, maxFps: UInt8(clamping: fps)))
+            sentBitrate = bitrate
+            viewerLog("sending SetMode for up to \(fps) fps at \(bitrate.title)")
+            send(.setMode(mode: mode, bitrateKbps: bitrate.kbps, maxFps: requestedFps))
         }
         for w in windows {
             let px = viewSize(of: w)

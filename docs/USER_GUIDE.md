@@ -119,6 +119,26 @@ text you copied on your own computer, up to 5000 characters. Any key or click st
 breaks or tabs, since Return can send a message or run a command. On iPhone and iPad it is in
 **More**. The other computer needs Glide 1.0 or later; GNOME and KDE on Linux don't take typed text yet.
 
+## Choosing between responsiveness and detail
+
+During a session, open **Picture → Video bitrate** on Windows or Linux, or **Controls → Video Bitrate**
+on a Mac. The change takes effect while you work. Glide remembers the choice for future connections.
+
+| Preset | Target per display | When to use it |
+|---|---|---|
+| Automatic (default) | Chosen by the host | Start here. The host can account for picture size, frame rate and codec. |
+| Low latency | 6 Mbps | Try this if scrolling or typing lags on a busy connection. Moving images may look softer. |
+| Balanced | 20 Mbps | For everyday work and video when the connection has room for more detail. |
+| High detail | 60 Mbps | For fine detail in motion on a fast network. If input starts to lag, lower the target. |
+
+These targets apply to video on each display. Actual traffic varies with the scene and connection.
+Use **Stats overlay** to see the current rate. If the computer struggles to show a large picture,
+try a smaller **Stream resolution** too.
+
+On Windows, **Stream mode** controls color detail separately. **Fast** favors responsiveness,
+**Hybrid** sharpens text when the screen settles, and **Sharp** keeps full color detail in motion.
+Hybrid and Sharp require compatible hardware. Switching modes keeps your bitrate choice.
+
 ## Every display at once
 
 If the other computer has several displays, you can see them all. Open Glide's menu in the session window,

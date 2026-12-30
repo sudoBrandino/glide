@@ -988,12 +988,14 @@ impl View {
     fn menu_state(&self, w: &Win) -> MenuState {
         let sh = &self.shared;
         let (all_displays, open_displays) = sh.all_displays();
+        let bitrate_preset = self.desk.store.lock().unwrap().config.bitrate_preset;
         let s = MenuState {
             host_name: sh.host_name.lock().unwrap().clone(),
             host_type: *sh.host_type.lock().unwrap(),
             connected: self.live(),
             paused: sh.paused.load(Ordering::Relaxed),
             mode: Some(Mode::Fast),
+            bitrate_preset,
             stream_resolution: self.resolution,
             display: *sh.display_info.lock().unwrap(),
             microphone: self.desk.microphone.as_ref().and_then(|m| m.switch()),
@@ -1111,6 +1113,13 @@ impl View {
 
     fn run_command(&mut self, w: &mut Win, c: Cmd) {
         crate::viewer_log!("menu: {}", c.name());
+        if let Cmd::Bitrate(rate) = c {
+            if rate != self.desk.store.lock().unwrap().config.bitrate_preset {
+                self.change(w, Live::Bitrate(rate));
+                self.note(&format!("Video bitrate: {}", rate.title()));
+            }
+            return;
+        }
         if let Some(r) = c.stream_resolution() {
             self.resolution = r;
             self.desk.store.lock().unwrap().update(|c| c.set_stream_resolution(r));
@@ -1234,6 +1243,12 @@ impl View {
             Live::StreamResolution(r) => {
                 store(&|c| c.set_stream_resolution(r));
                 self.resolution = r;
+            }
+            Live::Bitrate(rate) => {
+                store(&|c| c.bitrate_preset = rate);
+                if self.live() {
+                    self.send([rate.set_mode(Mode::Fast, 0)]);
+                }
             }
             Live::CtrlAsCmd(on) => {
                 store(&|c| c.ctrl_as_cmd = on);
@@ -1430,7 +1445,8 @@ impl View {
         let fps = all.clone().filter(|w| w.1).map(|w| w.0).min().or(all.map(|w| w.0).max()).unwrap_or(self.asked_fps);
         self.shared.view.lock().unwrap().2 = fps;
         if self.live() && std::mem::replace(&mut self.asked_fps, fps) != fps {
-            self.send([ClientMsg::SetMode { mode: Mode::Fast as u8, bitrate_kbps: 0, max_fps: fps }]);
+            let rate = self.desk.store.lock().unwrap().config.bitrate_preset;
+            self.send([rate.set_mode(Mode::Fast, fps)]);
         }
     }
 

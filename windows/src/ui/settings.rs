@@ -7,6 +7,7 @@ use super::icons::{self, Icon};
 use super::theme::{Palette, Type, H_CONTROL, R_CARD};
 use super::widgets::{self as w, Ask, Button, Field as TextField, Kind};
 use super::System;
+use crate::bitrate::BitratePreset;
 use crate::hotkeys::{self, Action as Hotkey};
 use crate::settings::{mode_help, ADDON_HELP, mode_label, stream_resolution_help, Draft, Field, PairedRow, MODES};
 use crate::update::shown::{Card as UpdateCard, Do, DAILY, FROM_VIEWERS};
@@ -847,10 +848,17 @@ impl Settings {
         let v = &mut self.draft.values;
         // Linux: sharp text comes later.
         let modes = self.facts.system == System::Windows;
+        let mut card = Card::new(p);
+        let rates = BitratePreset::ALL;
+        let at = rates.iter().position(|r| *r == v.bitrate_preset).unwrap_or(0);
+        if let Some(i) = card.choose("bitrate", "Video bitrate", &rates.map(BitratePreset::label), at, &v.bitrate_preset.help()) {
+            v.bitrate_preset = rates[i];
+        }
         if !modes && self.facts.one_size {
+            card.end();
             p.lead("Without a graphics card that decodes video, Glide keeps the picture as large as this computer can show in time.");
         } else {
-            let mut card = Card::new(p);
+            card.line();
             if modes {
                 let at = MODES.iter().position(|m| *m == v.mode).unwrap_or(0);
                 if let Some(i) = card.choose("mode", "Picture quality", &MODES.map(mode_label), at, &mode_help(v.mode, self.facts.has444)) {
@@ -1468,6 +1476,8 @@ pub(crate) mod tests {
                 assert_eq!((text("Ready to pair for 1:35"), text("1:35")), (1, 1), "the time, once");
             }
             if place == Place::Picture {
+                let rate = all.iter().find(|n| n.role() == Role::RadioGroup && n.label() == Some("Video bitrate")).unwrap();
+                assert_eq!(rate.description(), Some(v.draft.values.bitrate_preset.help().as_str()));
                 let size = all.iter().find(|n| n.role() == Role::RadioGroup && n.label() == Some("Picture size")).unwrap();
                 assert_eq!(size.description(), Some(stream_resolution_help(v.draft.values.stream_resolution)));
             }
@@ -1785,19 +1795,34 @@ pub(crate) mod tests {
         });
     }
 
+    #[test]
+    fn bitrate_can_change_even_with_one_picture_size() {
+        for system in [System::Windows, System::Linux] {
+            let mut w = Window::new(DARK, (880.0, 680.0), 1.0);
+            let mut v = view(Place::Picture);
+            v.facts.system = system;
+            v.facts.one_size = true;
+            w.settle(|ui| drop(v.ui(ui)));
+            let at = w.place(id("bitrate").with(1usize)).center();
+            assert_eq!(click(&mut w, &mut v, at), vec![Action::Save]);
+            assert_eq!(v.draft.values.bitrate_preset, BitratePreset::LowLatency);
+        }
+    }
+
     /// Only where the add-on would help, and it is a way to it, not a change.
     #[test]
     fn the_way_to_a_sharper_picture() {
-        let presses = |missing| {
+        for missing in [false, true] {
             let mut w = Window::new(DARK, (880.0, 680.0), 1.0);
             let mut v = view(Place::Picture);
             v.facts.addon_missing = missing;
-            w.settle(|ui| drop(v.ui(ui)));
-            // Everywhere down the right edge, where its button is.
-            (90..460).step_by(16).flat_map(|y| click(&mut w, &mut v, pos2(800.0, y as f32))).filter(|a| *a == Action::GetAddon).count()
-        };
-        assert!(presses(true) > 0);
-        assert_eq!(presses(false), 0);
+            let nodes = w.described(|ui| drop(v.ui(ui)));
+            assert_eq!(nodes.iter().any(|n| n.label() == Some("Get it: HEVC Video Extensions")), missing);
+            if missing {
+                let at = w.place(id("addon")).center();
+                assert_eq!(click(&mut w, &mut v, at), vec![Action::GetAddon]);
+            }
+        }
     }
 
     #[test]

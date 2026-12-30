@@ -1,8 +1,8 @@
 import CoreGraphics
 import Foundation
 
-// What the Mac viewer asks the other computer to stream: the picture size (`ViewSize`) and the
-// frame rate (`SetMode` max_fps), PROTOCOL.md §3. By default both follow this Mac's display; the
+// What the Mac viewer asks the other computer to stream: picture size (`ViewSize`), frame rate
+// and video bitrate (`SetMode`), PROTOCOL.md §3. By default size and rate follow the display; the
 // limits exist for a slow connection. Same names, sizes and rounding as the Windows viewer's
 // "Stream resolution" (windows/src/view_size.rs).
 
@@ -73,6 +73,34 @@ public enum FrameRateLimit: Int, CaseIterable, Codable, Sendable {
     public func request(screen: Int) -> Int {
         let hz = screen > 0 ? screen : 60
         return self == .display ? min(hz, 255) : min(hz, rawValue)
+    }
+}
+
+/// Requested Mbps per display. Keep these choices in step with windows/src/bitrate.rs.
+public enum BitratePreset: Int, CaseIterable, Codable, Sendable {
+    case automatic = 0
+    case lowLatency = 6
+    case balanced = 20
+    case highDetail = 60
+
+    public var kbps: UInt32 { UInt32(rawValue) * 1_000 }
+
+    public var title: String {
+        switch self {
+        case .automatic: return "Automatic"
+        case .lowLatency: return "Low Latency (\(rawValue) Mbps)"
+        case .balanced: return "Balanced (\(rawValue) Mbps)"
+        case .highDetail: return "High Detail (\(rawValue) Mbps)"
+        }
+    }
+
+    public var help: String {
+        switch self {
+        case .automatic: return "The host chooses a rate for each display. Try Low Latency if scrolling lags or High Detail if motion looks blurry."
+        case .lowLatency: return "A lower target per display helps reduce lag on busy connections. Motion can look softer."
+        case .balanced: return "This target per display keeps more detail during scrolling and video on a steady connection."
+        case .highDetail: return "A higher target per display preserves fine detail in motion. A slow connection can add lag."
+        }
     }
 }
 
