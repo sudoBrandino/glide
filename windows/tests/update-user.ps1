@@ -142,6 +142,32 @@ try {
     $standing = Get-Standing
     $standing.GetEnumerator() | ForEach-Object { "     $($_.Key): $($_.Value)" }
 
+    # The signed-in user's app owns the host. Losing just the child must leave the
+    # app running and bring the listener back without another launch.
+    $started = [regex]::Matches((Read-Log), 'started the host agent \(process (\d+)\)')
+    if (-not $started.Count) { throw 'no host agent in app.log' }
+    $agent = [int]$started[-1].Groups[1].Value
+    $child = Get-Glide | Where-Object Id -eq $agent
+    $app = Get-Glide | Where-Object Id -ne $agent
+    if (-not $child -or @($app).Count -ne 1) { throw 'expected one app and its host agent' }
+    $child.Kill()
+    Check 'the agent exited' ($child.WaitForExit(10000))
+    Check 'the same app starts another host' (Wait-For { -not $app.HasExited -and @(Get-Glide).Count -eq 2 -and (Test-Listens) })
+
+    # A damaged host.json must not look like an explicit decision to remove Glide from Run.
+    Stop-All
+    $goodHost = [IO.File]::ReadAllBytes("$config\host.json")
+    try {
+        [IO.File]::WriteAllText("$config\host.json", '{')
+        $broken = Start-Process "$dir\Glide.exe" -ArgumentList '--background' -PassThru
+        Check 'no host starts from damaged settings' ($broken.WaitForExit(30000) -and -not (Get-Glide))
+        Check 'the sign-in entry survived' ((Get-Value $run 'Glide') -eq $standing['open at sign-in'])
+    } finally {
+        [IO.File]::WriteAllBytes("$config\host.json", $goodHost)
+    }
+    Restart-Computer-Pretended
+    Check 'the next sign-in starts the repaired host' (Wait-For { Test-Listens } 60)
+
     Install 'good'
     Wait-Over '90.1.0'
     Check 'it went well' (-not (Get-News).why) (Get-News).why

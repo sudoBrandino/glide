@@ -592,9 +592,9 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         let mut res = Ok(String::new());
         store.update(|c| res = use_connection(c, q));
         match res {
-            Ok(name) => eprintln!("using saved connection “{name}”"),
+            Ok(name) => crate::viewer_log!("using saved connection “{name}”"),
             Err(e) => {
-                eprintln!("error: {e}");
+                crate::viewer_log!("error: {e}");
                 return ExitCode::from(2);
             }
         }
@@ -805,7 +805,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             return match r {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
-                    eprintln!("error: {e}");
+                    crate::viewer_log!("error: {e}");
                     ExitCode::from(1)
                 }
             };

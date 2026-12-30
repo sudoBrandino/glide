@@ -48,6 +48,19 @@ managed installations, ask the administrator about firewall and sign-in changes:
 These settings are separate from controlling other computers from this PC. Each direction
 has its own pairing.
 
+## Starting at sign-in and recovering from a failure
+
+Glide runs the host in your Windows session. After a reboot, sign in to Windows before
+connecting. **Open Glide when I sign in** controls whether the window opens. You can leave
+it off and still host in the background. **Quit Glide** stops hosting until you open Glide
+again or sign in again.
+
+While Glide is running, it retries if the agent crashes or takes more than a minute to
+finish starting. Check **Settings → This computer** for the reason and the next retry.
+If Windows policy blocks hosting, Glide is running as administrator, or the host settings
+or key can't be read, fix that problem first. Reopen Glide as your usual user to try again.
+For details, see `app.log` and `host.log` in `%LOCALAPPDATA%\Glide`.
+
 ## Status
 
 Newer than using a Mac from a PC. Built and tested in CI. With 0.9.7, picture, sound, switching monitors, full screen, clipboard and

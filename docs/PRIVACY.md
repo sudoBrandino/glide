@@ -234,9 +234,12 @@ Files that you drag onto a session from a program that has no file for them (a m
 of a zip) are first written to a folder in your user account's temporary folder that only Glide uses. It is
 deleted once they are sent, or at the next start if Glide ended before that.
 
-Glide makes no crash reports of its own. If it crashes, its log may get the error message and where in the
-program it happened, and macOS or Windows may keep a crash report and send it to Apple or Microsoft,
-as your system settings say. Notifications about files can name them; how long they stay in the
+Glide sends no crash reports. On Windows the local logs include process IDs. If something fails,
+Glide can also log the thread, the kind of error, the source file and line in Glide, or a Windows
+exception code and the instruction's offset within the program or library. Glide doesn't save a
+memory dump. On the Mac the log may get the error message and where in the program it happened.
+macOS or Windows may keep a crash report and send it to Apple or Microsoft, as your system settings say.
+Notifications about files can name them; how long they stay in the
 notification list is up to macOS or Windows.
 
 [INSTALL.md](INSTALL.md#6-uninstall) says how to delete all of it.

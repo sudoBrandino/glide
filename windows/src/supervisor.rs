@@ -1,14 +1,47 @@
 //! How the app keeps the host agent (`Glide.exe --host-agent`) running while "Allow this computer
 //! to be controlled" is on: start it, and when it exits, start it again after a back-off that
-//! doubles from 1 s to 60 s and starts over once an agent has run for a minute. Platform
+//! doubles from 1 s to 60 s and starts over once an agent has been ready for a minute. Platform
 //! independent and unit-tested; `win::glide_app` owns the process.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const FIRST_DELAY: Duration = Duration::from_secs(1);
 pub const MAX_DELAY: Duration = Duration::from_secs(60);
-/// An agent that ran this long was healthy: the next restart waits `FIRST_DELAY` again.
+/// An initialized agent that ran this long was healthy: the next restart waits `FIRST_DELAY` again.
 pub const STABLE_RUN: Duration = Duration::from_secs(60);
+
+/// A cold sign-in can be slow. Only the first full status has a deadline. The agent
+/// sends no more status messages while nothing changes, and can reconnect on its own.
+const START_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug)]
+pub struct Startup {
+    deadline: Instant,
+    ready: Option<Instant>,
+}
+
+impl Startup {
+    pub fn new(started: Instant) -> Self {
+        Self { deadline: started + START_TIMEOUT, ready: None }
+    }
+
+    pub fn ready(&mut self, now: Instant) {
+        self.ready.get_or_insert(now);
+    }
+
+    /// If Windows can't end the process, don't retry and log every supervisor tick.
+    pub fn take_timeout(&mut self, now: Instant) -> bool {
+        if self.ready.is_some() || now < self.deadline {
+            return false;
+        }
+        self.deadline = now + START_TIMEOUT;
+        true
+    }
+
+    pub fn healthy_run(&self, now: Instant) -> Duration {
+        self.ready.map_or(Duration::ZERO, |t| now.duration_since(t))
+    }
+}
 
 /// The restart back-off.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +156,31 @@ mod tests {
     use super::*;
 
     const S: fn(u64) -> Duration = Duration::from_secs;
+
+    #[test]
+    fn startup_deadline_ends_with_the_first_full_status() {
+        let start = Instant::now();
+        let mut child = Startup::new(start);
+        assert!(!child.take_timeout(start + S(4)));
+        child.ready(start + S(5));
+        child.ready(start + S(45));
+        assert!(!child.take_timeout(start + S(600)));
+        assert_eq!(child.healthy_run(start + S(65)), STABLE_RUN);
+    }
+
+    #[test]
+    fn repeated_startup_timeouts_back_off_even_after_a_minute_alive() {
+        let start = Instant::now();
+        let mut child = Startup::new(start);
+        let end = start + START_TIMEOUT;
+        assert!(!child.take_timeout(end - S(1)));
+        assert!(child.take_timeout(end));
+        assert!(!child.take_timeout(end + S(1)));
+        assert!(child.take_timeout(end + START_TIMEOUT));
+        let mut b = Backoff::default();
+        assert_eq!(b.after_exit(child.healthy_run(end)), S(1));
+        assert_eq!(b.after_exit(child.healthy_run(end + START_TIMEOUT)), S(2));
+    }
 
     #[test]
     fn doubles_up_to_a_minute() {

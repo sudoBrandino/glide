@@ -1,8 +1,8 @@
 //! Diagnostics for GUI launches. The exes are GUI-subsystem programs: started from Explorer, the
 //! Start menu or at sign-in they have no console, so stderr would go nowhere. There, stderr is
-//! pointed at `%LOCALAPPDATA%\Glide\viewer.log` (`host.log` for glide-host, [`start_as`]) instead,
-//! which catches every `eprintln!` (and panic messages) without touching call sites.
-//! `viewer_log!` adds a timestamp and keeps the file bounded: past `LIMIT` it becomes
+//! pointed at a file in `%LOCALAPPDATA%\Glide` (app, viewer, host or update). This also catches
+//! plain `eprintln!` calls. The panic and exception hooks write straight to the same file.
+//! `viewer_log!` and `host::log` add a timestamp and process ID and rotate: past `LIMIT` viewer.log becomes
 //! `viewer.log.1` (replacing the previous one) and a fresh file starts.
 //!
 //! Launched from a terminal (attached to its console, `win::console::attach_parent`), or with
@@ -12,6 +12,9 @@ use std::fmt;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+
+#[cfg(windows)]
+mod crash;
 
 /// Rotate once the log passes this size.
 pub const LIMIT: u64 = 2 * 1024 * 1024;
@@ -75,7 +78,8 @@ pub fn start_as(name: &'static str, banner: &str) {
     if log.is_none() && set_stderr(&file) {
         *log = Some(Log { dir, name, file });
         drop(log);
-        write(format_args!("{banner}"));
+        crash::install();
+        write(format_args!("{banner} ({name}, {})", std::env::consts::ARCH));
     }
 }
 
@@ -93,29 +97,73 @@ fn set_stderr(file: &File) -> bool {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE};
     // std looks the handle up on every write, so eprintln! follows this.
-    unsafe { SetStdHandle(STD_ERROR_HANDLE, HANDLE(file.as_raw_handle())).is_ok() }
+    let handle = file.as_raw_handle();
+    if unsafe { SetStdHandle(STD_ERROR_HANDLE, HANDLE(handle)) }.is_err() {
+        return false;
+    }
+    crash::set_file(handle);
+    true
 }
 
 /// `viewer_log!`: one line to stderr; with a timestamp, and rotation, when stderr is the log.
 pub fn write(message: fmt::Arguments<'_>) {
     use std::io::Write;
-    let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(l) = log.as_mut() else {
-        drop(log);
+    if !write_to_log(message) {
         let _ = writeln!(io::stderr(), "{message}");
-        return;
-    };
+    }
+}
+
+/// False if the caller should use its usual console format instead.
+pub(crate) fn write_to_log(message: fmt::Arguments<'_>) -> bool {
+    use std::io::Write;
+    let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(l) = log.as_mut() else { return false };
     if let Some(file) = l.rotated(LIMIT) {
         #[cfg(windows)]
-        if !set_stderr(&file) {
-            return;
-        }
+        let switched = set_stderr(&file);
+        #[cfg(not(windows))]
+        let switched = true;
         // Never close the old handle: another thread may have fetched it for an eprintln! in
         // flight, and a closed handle value can be reused. One leaked handle per LIMIT bytes.
-        std::mem::forget(std::mem::replace(&mut l.file, file));
+        if switched {
+            std::mem::forget(std::mem::replace(&mut l.file, file));
+        }
     }
-    let now = crate::config::rfc3339_utc(std::time::SystemTime::now());
-    let _ = writeln!(io::stderr(), "{now} {message}");
+    // Format first so two processes sharing viewer.log don't interleave parts of a line.
+    let now = std::time::SystemTime::now();
+    let utc = crate::config::rfc3339_utc(now);
+    let ms = now.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().subsec_millis();
+    let line = format!("{}.{ms:03}Z [pid={}] {message}\n", utc.trim_end_matches('Z'), std::process::id());
+    let _ = l.file.write_all(line.as_bytes());
+    true
+}
+
+#[cfg(any(windows, test))]
+fn exception_name(code: u32) -> &'static str {
+    match code {
+        0x8000_0003 => "breakpoint",
+        0xC000_0005 => "access violation",
+        0xC000_001D => "illegal instruction",
+        0xC000_0094 => "integer division by zero",
+        0xC000_00FD => "stack overflow",
+        0xC000_0135 => "DLL not found",
+        0xC000_0139 => "entry point not found",
+        0xC000_0374 => "heap corruption",
+        0xC000_0409 => "fast fail",
+        0xE06D_7363 => "C++ exception",
+        _ => "Windows status",
+    }
+}
+
+/// Windows gives Rust a signed i32 even for an exception. Keep all 32 bits for Event Viewer.
+#[cfg(any(windows, test))]
+pub(crate) fn exit_reason(code: Option<i32>) -> String {
+    match code {
+        Some(101) => "exit code 101 (possible Rust panic)".into(),
+        Some(c) if c < 0 => format!("{} (0x{:08X})", exception_name(c as u32), c as u32),
+        Some(c) => format!("exit code {c}"),
+        None => "exit code unavailable".into(),
+    }
 }
 
 #[macro_export]
@@ -127,6 +175,15 @@ macro_rules! viewer_log {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn windows_exit_codes_keep_their_high_bits() {
+        assert_eq!(exit_reason(Some(0xC000_0005u32 as i32)), "access violation (0xC0000005)");
+        assert_eq!(exit_reason(Some(-1)), "Windows status (0xFFFFFFFF)");
+        assert_eq!(exit_reason(Some(5)), "exit code 5");
+        assert!(exit_reason(Some(101)).contains("panic"));
+        assert_eq!(exit_reason(None), "exit code unavailable");
+    }
 
     #[test]
     fn rotation_keeps_one_previous_log() {

@@ -112,7 +112,7 @@ struct Session {
 /// The agent process the app started.
 struct Agent {
     child: Child,
-    started: Instant,
+    startup: supervisor::Startup,
     /// When `quit` was last sent (None: not asked to stop).
     asked: Option<Instant>,
     first_asked: Option<Instant>,
@@ -145,12 +145,14 @@ struct State {
     /// or This computer's; None when nothing (or not checked).
     firewall: Option<String>,
     sessions: Vec<Session>,
+    /// For exit diagnostics only. A child may fail before it reaches the pipe.
+    viewers: Vec<Child>,
     launching: HashMap<String, Instant>,
     /// Cancelled before their window was there: it closes as soon as it is.
     cancelled: HashMap<String, Instant>,
     /// Open prompts' cancel flags, by seq.
     prompts: HashMap<u64, Arc<AtomicBool>>,
-    /// Open the pairing window once the agent is connected (`--pair`, Pair a computer…).
+    /// Open the pairing window once the agent is ready (`--pair`, Pair a computer…).
     pending_pair: bool,
     /// Windows open on the UI thread (main, This computer).
     windows: u32,
@@ -575,53 +577,65 @@ fn migrate_now(exe: &Path, launched_by_task: bool) -> migrate::Plan {
     apply_migration_plan(exe, launched_by_task, &found, plan)
 }
 
+fn log_migration_error(what: &str, r: Result<(), String>) {
+    if let Err(e) = r {
+        crate::viewer_log!("migration: {what}: {e}");
+    }
+}
+
 fn apply_migration_plan(exe: &Path, launched_by_task: bool, found: &Found, mut plan: migrate::Plan) -> migrate::Plan {
     if *found != Found::default() {
         crate::viewer_log!("migration: found {found:?}");
     }
-    let log_err = |what: &str, r: Result<(), String>| {
-        if let Err(e) = r {
-            crate::viewer_log!("migration: {what}: {e}");
-        }
-    };
     let mut saved_ok = true;
-    if let (Some(on), Some(p)) = (plan.save_allow_control, host_json()) {
+    if let Some(on) = plan.save_allow_control {
         crate::viewer_log!("migration: Allow this computer to be controlled = {on}");
-        let r = crate::host::trust::set_allow_control(&p, on);
+        let r = host_json().ok_or_else(|| "The host settings folder is missing.".to_string())
+            .and_then(|p| crate::host::trust::set_allow_control(&p, on));
         saved_ok &= r.is_ok();
-        log_err("host.json", r);
+        log_migration_error("host.json", r);
     }
     if let Some(on) = plan.save_open_at_signin {
         let r = config_store().try_update(|c| c.open_at_signin = Some(on)).map_err(|e| e.to_string());
         saved_ok &= r.is_ok();
-        log_err("config.json", r);
+        log_migration_error("config.json", r);
     }
-    if super::packaged::is_packaged() && saved_ok && !store_initialized() {
-        log_err("store marker", mark_store_initialized());
-    }
-    if plan.remove_host_startup_link {
-        if let Some(link) = startup_dir().map(|d| d.join(migrate::OLD_HOST_STARTUP_LINK)).filter(|l| link_is_ours(l, exe)) {
-            log_err("Startup shortcut", remove_shortcut(&link));
+    // A failed read can look like both switches were off. Don't disable a startup
+    // task or remove sign-in entries until we know the choices are on disk.
+    if !saved_ok {
+        crate::viewer_log!("migration: leaving sign-in settings unchanged until the next start");
+    } else if super::packaged::is_packaged() {
+        if !store_initialized() {
+            log_migration_error("store marker", mark_store_initialized());
         }
-    }
-    if plan.remove_host_run_user && run_get(HKEY_CURRENT_USER, migrate::OLD_HOST_RUN_VALUE).is_some_and(|v| migrate::run_value_is_ours(&v, exe)) {
-        log_err("Run value", run_delete(migrate::OLD_HOST_RUN_VALUE));
-    }
-    if plan.remove_viewer_run_user {
-        if run_get(HKEY_CURRENT_USER, migrate::OLD_VIEWER_RUN_VALUE).is_some_and(|v| migrate::run_value_is_ours(&v, exe)) {
-            log_err("Run value", run_delete(migrate::OLD_VIEWER_RUN_VALUE));
-        }
-        if let Some(l) = startup_dir().map(|d| d.join(crate::setup::SHORTCUT_NAME)).filter(|l| link_is_ours(l, exe)) {
-            log_err("Startup shortcut", remove_shortcut(&l));
-        }
-    }
-    if super::packaged::is_packaged() {
         startup_task_now(&mut plan, launched_by_task);
     } else {
-        log_err("sign-in entry", sync_signin_with(exe, plan.signin_entry));
+        match sync_signin_with(exe, plan.signin_entry) {
+            Ok(()) => remove_legacy_signin(exe, &plan),
+            Err(e) => crate::viewer_log!("migration: sign-in entry: {e}"),
+        }
     }
     start_menu(exe);
     plan
+}
+
+fn remove_legacy_signin(exe: &Path, plan: &migrate::Plan) {
+    if plan.remove_host_startup_link {
+        if let Some(link) = startup_dir().map(|d| d.join(migrate::OLD_HOST_STARTUP_LINK)).filter(|l| link_is_ours(l, exe)) {
+            log_migration_error("Startup shortcut", remove_shortcut(&link));
+        }
+    }
+    if plan.remove_host_run_user && run_get(HKEY_CURRENT_USER, migrate::OLD_HOST_RUN_VALUE).is_some_and(|v| migrate::run_value_is_ours(&v, exe)) {
+        log_migration_error("Run value", run_delete(migrate::OLD_HOST_RUN_VALUE));
+    }
+    if plan.remove_viewer_run_user {
+        if run_get(HKEY_CURRENT_USER, migrate::OLD_VIEWER_RUN_VALUE).is_some_and(|v| migrate::run_value_is_ours(&v, exe)) {
+            log_migration_error("Run value", run_delete(migrate::OLD_VIEWER_RUN_VALUE));
+        }
+        if let Some(l) = startup_dir().map(|d| d.join(crate::setup::SHORTCUT_NAME)).filter(|l| link_is_ours(l, exe)) {
+            log_migration_error("Startup shortcut", remove_shortcut(&l));
+        }
+    }
 }
 
 /// The package's sign-in start at app start: the startup task follows the plan, unless the user
@@ -692,7 +706,10 @@ fn sync_signin_with(exe: &Path, wanted: bool) -> Result<(), String> {
         let value = migrate::run_value(exe);
         let target = current.as_deref().map(|v| crate::signin::split_run_value(v).map_or_else(|| PathBuf::from(v), |(e, _)| PathBuf::from(e)));
         let mine = target.as_deref().is_some_and(|t| crate::setup::same_path(t, exe));
-        if current.as_deref() != Some(value.as_str()) && (mine || migrate::retarget(target.as_deref(), target.as_ref().is_some_and(|t| t.is_file()), exe)) {
+        if current.as_deref() != Some(value.as_str()) {
+            if !mine && !migrate::retarget(target.as_deref(), target.as_ref().is_some_and(|t| t.is_file()), exe) {
+                return Err("Another program already uses the Glide sign-in entry. Its entry was left in place.".into());
+            }
             run_set(migrate::RUN_VALUE, &value)?;
         }
     } else if current.is_some_and(|v| migrate::run_value_is_ours(&v, exe)) {
@@ -703,18 +720,16 @@ fn sync_signin_with(exe: &Path, wanted: bool) -> Result<(), String> {
 
 /// The HKCU Run "Glide" entry (in the package, its startup task) follows the switch and "Open
 /// Glide when I sign in".
-fn sync_signin() {
+fn sync_signin() -> Result<(), String> {
     let wanted = {
         let st = state();
         migrate::signin_wanted(st.allow, st.open_at_signin, st.machine_run)
     };
     if super::packaged::is_packaged() {
         super::packaged::apply_startup_task_async(wanted, startup_task_applied);
-        return;
+        return Ok(());
     }
-    if let Err(e) = sync_signin_with(&app().exe, wanted) {
-        crate::viewer_log!("sign-in entry: {e}");
-    }
+    sync_signin_with(&app().exe, wanted)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -778,9 +793,8 @@ pub fn set_allow(on: bool) -> Result<(), String> {
         if st.allow == on {
             return Ok(());
         }
-        if let Some(p) = host_json() {
-            crate::host::trust::set_allow_control(&p, on)?;
-        }
+        let p = host_json().ok_or("The host settings folder is missing.")?;
+        crate::host::trust::set_allow_control(&p, on)?;
         st.allow = on;
         st.next_start = None;
         st.blocked = None;
@@ -792,12 +806,12 @@ pub fn set_allow(on: bool) -> Result<(), String> {
         }
     }
     crate::viewer_log!("Allow this computer to be controlled: {}", if on { "on" } else { "off" });
-    sync_signin();
+    let signin = sync_signin();
     if on {
         check_firewall();
     }
     post(WM_REFRESH);
-    Ok(())
+    signin.map_err(|e| format!("Glide saved the change, but couldn’t update how it starts at sign-in. {e}"))
 }
 
 pub fn set_open_at_signin(on: bool) -> Result<(), String> {
@@ -879,9 +893,16 @@ fn reload_settings() {
         let on = {
             let mut st = state();
             st.blocked = None;
+            st.next_start = None;
+            st.backoff.reset();
+            if !st.allow {
+                st.pending_pair = false;
+            }
             st.allow
         };
-        sync_signin();
+        if let Err(e) = sync_signin() {
+            crate::viewer_log!("sign-in entry: {e}");
+        }
         if on {
             check_firewall();
         }
@@ -918,15 +939,23 @@ fn send_agent(m: &Msg) -> bool {
     c.is_some_and(|c| c.send(m).is_ok())
 }
 
-/// Open (or, `false`, close) the pairing window. Waits for the agent if it is starting.
+/// Open (or, `false`, close) the pairing window. Queue under the same lock that receives
+/// the first status so it can't arrive between checking the connection and queuing.
 pub fn pairing(open: bool) {
-    if open {
-        if !send_agent(&Msg::OpenPairing {}) {
-            state().pending_pair = true;
+    let conn = {
+        let mut st = state();
+        if open && !st.allow {
+            return;
         }
-    } else {
-        state().pending_pair = false;
-        send_agent(&Msg::ClosePairing {});
+        let conn = st.agent_conn.clone().filter(|c| !c.is_closed() && st.status.is_some());
+        st.pending_pair = open && conn.is_none();
+        conn
+    };
+    if let Some(c) = conn {
+        if c.send(&if open { Msg::OpenPairing {} } else { Msg::ClosePairing {} }).is_err() && open {
+            let mut st = state();
+            st.pending_pair = st.allow;
+        }
     }
 }
 
@@ -1139,10 +1168,31 @@ fn open_session(id: &str) {
     st.launching.insert(id.to_string(), Instant::now());
     drop(st);
     crate::viewer_log!("opening a window for {id}");
-    if let Err(e) = super::setup::spawn_args(&app().exe, &[app_args::SESSION_FLAG.to_string(), id.to_string()]) {
-        state().launching.remove(id);
-        prompt::say(None, Mark::Attention, "Glide couldn’t open a window for this computer", &e);
+    match super::setup::spawn_child(&app().exe, &[app_args::SESSION_FLAG.to_string(), id.to_string()]) {
+        Ok(child) => {
+            crate::viewer_log!("started viewer (process {})", child.id());
+            state().viewers.push(child);
+        }
+        Err(e) => {
+            state().launching.remove(id);
+            crate::viewer_log!("couldn't start viewer: {e}");
+            prompt::say(None, Mark::Attention, "Glide couldn’t open a window for this computer", &e);
+        }
     }
+}
+
+/// Poll alongside the agent. The pipe alone can't tell a crash from a window closing.
+fn reap_viewers(st: &mut State) {
+    st.viewers.retain_mut(|child| {
+        let pid = child.id();
+        match child.try_wait() {
+            Ok(None) => return true,
+            Ok(Some(status)) if status.success() => crate::viewer_log!("viewer (process {pid}) closed"),
+            Ok(Some(status)) => crate::viewer_log!("viewer (process {pid}) exited: {}; see viewer.log", viewer_log::exit_reason(status.code())),
+            Err(e) => crate::viewer_log!("couldn't check viewer (process {pid}): {e}"),
+        }
+        false
+    });
 }
 
 pub(super) fn open_session_ids() -> Vec<String> {
@@ -1328,6 +1378,11 @@ fn gone(c: &Arc<Conn>, role: Option<Role>) {
 fn from_agent(c: &Arc<Conn>, m: Msg) {
     match m {
         Msg::AgentStatus { status } => {
+            // The early pipe also lets us stop an agent during initialization. Its
+            // placeholder has no key yet, and can't handle pairing or prove readiness.
+            if status.key.is_empty() {
+                return;
+            }
             let pair = {
                 let mut st = state();
                 // A replaced agent may still have messages queued. Its status cannot
@@ -1335,7 +1390,11 @@ fn from_agent(c: &Arc<Conn>, m: Msg) {
                 if !st.agent_conn.as_ref().is_some_and(|current| Arc::ptr_eq(current, c)) {
                     return;
                 }
-                st.status = Some((status, Instant::now()));
+                let now = Instant::now();
+                if let Some(a) = st.agent.as_mut().filter(|a| a.child.id() == c.peer_pid) {
+                    a.startup.ready(now);
+                }
+                st.status = Some((status, now));
                 std::mem::take(&mut st.pending_pair) && st.allow
             };
             if pair {
@@ -1437,7 +1496,7 @@ fn start_agent(st: &mut State) {
     match cmd.spawn() {
         Ok(child) => {
             crate::viewer_log!("started the host agent (process {})", child.id());
-            st.agent = Some(Agent { child, started: Instant::now(), asked: None, first_asked: None });
+            st.agent = Some(Agent { child, startup: supervisor::Startup::new(Instant::now()), asked: None, first_asked: None });
             st.next_start = None;
         }
         Err(e) => {
@@ -1466,19 +1525,22 @@ fn supervise() {
     loop {
         std::thread::sleep(Duration::from_millis(500));
         let mut st = state();
+        reap_viewers(&mut st);
         if st.quitting {
             st.supervising = false;
             return;
         }
         let now = Instant::now();
-        // Reap the agent we started.
+        // Only our own child has a startup deadline. Never kill a process by pipe PID.
+        let wanted = st.allow;
         if let Some(a) = st.agent.as_mut() {
             if let Ok(Some(status)) = a.child.try_wait() {
-                let (ran, asked) = (a.started.elapsed(), a.asked.is_some());
+                let pid = a.child.id();
+                let (ran, asked) = (a.startup.healthy_run(now), a.asked.is_some());
                 st.agent = None;
                 match supervisor::classify(status.code(), asked) {
                     Exit::Asked => {
-                        crate::viewer_log!("host agent stopped");
+                        crate::viewer_log!("host agent stopped (process {pid}, {})", viewer_log::exit_reason(status.code()));
                         st.backoff.reset();
                     }
                     Exit::AlreadyRunning => {
@@ -1487,7 +1549,7 @@ fn supervise() {
                         st.next_start = Some(now + Duration::from_secs(5));
                     }
                     Exit::Permanent(p) => {
-                        crate::viewer_log!("host agent exited ({status}): {} Not restarting it (details in host.log).", p.message());
+                        crate::viewer_log!("host agent exited (process {pid}, {status}): {} Not restarting it (details in host.log).", p.message());
                         st.blocked = Some(p);
                         st.agent_note = Some(p.message().into());
                         if p != Permanent::Policy {
@@ -1499,8 +1561,9 @@ fn supervise() {
                     }
                     Exit::Failed => {
                         let delay = st.backoff.after_exit(ran);
-                        crate::viewer_log!("host agent exited ({status}) after {} s; restarting in {} s", ran.as_secs(), delay.as_secs());
-                        st.agent_note = Some(format!("The host agent stopped ({status})."));
+                        let reason = viewer_log::exit_reason(status.code());
+                        crate::viewer_log!("host agent exited (process {pid}, {reason}) after {} s ready; restarting in {} s (see host.log)", ran.as_secs(), delay.as_secs());
+                        st.agent_note = Some(format!("The host agent stopped ({reason})."));
                         st.next_start = Some(now + delay);
                     }
                 }
@@ -1508,9 +1571,19 @@ fn supervise() {
                 post(WM_REFRESH);
                 continue;
             }
+            if wanted && a.asked.is_none() && a.startup.take_timeout(now) {
+                // Reap it as a failure on the next pass, including the usual back-off.
+                crate::viewer_log!("host agent {} didn't finish starting in a minute; ending it", a.child.id());
+                if let Err(e) = a.child.kill() {
+                    crate::viewer_log!("couldn't end the host agent: {e}");
+                }
+            }
         }
         let waiting = st.next_start.is_some_and(|t| now < t) || st.blocked.is_some();
-        match supervisor::want(st.allow, st.agent.is_some(), st.agent_conn.is_some(), waiting) {
+        // If control was turned back on while the agent was stopping, finish that
+        // stop, including the timeout. A half-shut-down agent can't resume serving.
+        let stopping = st.agent.as_ref().is_some_and(|a| a.first_asked.is_some());
+        match supervisor::want(st.allow && !stopping, st.agent.is_some(), st.agent_conn.is_some(), waiting) {
             Want::Start => start_agent(&mut st),
             Want::Stop => {
                 let conn = st.agent_conn.clone();
@@ -1714,6 +1787,7 @@ fn quit_now() {
     // goodbye to a managed session and takes secrets off the clipboard: 2 seconds each.
     stop_agent(Duration::from_secs(13));
     super::packaged::wait_startup_task(Duration::from_secs(3));
+    reap_viewers(&mut state());
     unsafe {
         PostQuitMessage(0);
     }
@@ -2019,6 +2093,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_TIMER if wp.0 == RELOAD_TIMER => {
             reload_settings();
+            // Retry if Windows couldn't create the supervisor thread at sign-in.
+            ensure_supervisor();
             update_tray();
             exit_if_idle();
             LRESULT(0)

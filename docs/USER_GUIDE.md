@@ -510,6 +510,14 @@ The host's key is `host-key` in the same folder (0600; created on first start). 
 
 ## Troubleshooting
 
+- **Glide or a session window closed unexpectedly on Windows.** Paste `%LOCALAPPDATA%\Glide` into
+  File Explorer and open `app.log`. Look near the time it happened (times ending in `Z` are UTC).
+  For a viewer or host that exited, find its process number in `app.log` and match it to `pid=` in
+  `viewer.log` or `host.log`. For an update, check `update.log`. The previous copy of each log ends
+  in `.log.1`. A `Rust panic` line gives a source location, and an `unhandled exception` line gives
+  a Windows code. Some crashes leave no last line. Check Windows Event Viewer under **Windows Logs →
+  Application** for a faulting module and exception code at the same time. Before sharing an excerpt,
+  remove [private details](PRIVACY.md#what-stays-on-your-computer) such as names and addresses.
 - **Only one host can capture at a time.** A second `glide-host` interrupts the first one's
   ScreenCaptureKit stream. Before you run a host from the shell, stop the agent with
   `launchctl bootout gui/$(id -u)/<bundle id>`. Bring it back with

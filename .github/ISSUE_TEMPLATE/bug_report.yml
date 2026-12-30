@@ -87,7 +87,7 @@ body:
     id: logs
     attributes:
       label: Logs
-      description: The relevant part of `~/Library/Logs/glide-host.log` on the Mac and `%LOCALAPPDATA%\Glide\viewer.log` on the PC (`host.log` when a Mac controls the PC).
+      description: The relevant lines from `~/Library/Logs/glide-host.log` on the Mac and `%LOCALAPPDATA%\Glide\viewer.log` on the PC (`host.log` when a Mac controls the PC). For a crash on Windows, include matching lines from `app.log` and any exception code. Remove private details first.
       render: text
   - type: textarea
     id: probe

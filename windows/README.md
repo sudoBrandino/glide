@@ -95,7 +95,9 @@ Glide.exe --viewer --firewall-status                                 (what Windo
 
 `Glide.exe` is a Windows GUI program: started from Explorer, the Start menu, a shortcut or at sign-in, no
 console window appears, and messages go to `%LOCALAPPDATA%\Glide\app.log` (the app), `viewer.log` (sessions
-and `--viewer`) and `host.log` (the host agent), each moved to `.log.1` past 2 MB. Started from a terminal,
+and `--viewer`), `host.log` (the host agent) and `update.log` (the update helper), each moved to `.log.1`
+past 2 MB. [Troubleshooting](../docs/USER_GUIDE.md#troubleshooting) explains how to match a process in
+`app.log` to a session or host failure. Started from a terminal,
 it attaches to it: the printing options (`--help`, `--version`, `--identity`, `--list-connections`,
 `--probe`, …) and the log print there, and output redirected to a file or pipe stays redirected. The terminal
 doesn't wait for a GUI program, so its prompt comes back first; `start /wait Glide.exe …` (cmd) or
@@ -128,8 +130,10 @@ from another computer).
   the **Glide** rule for TCP 7421, and **Glide (reverse connect)** for TCP 7420 while a saved computer uses reverse
   connect, and removes 0.7's rules for the programs in this folder).
 - **The host agent.** While the switch is on, the app runs `Glide.exe --host-agent` (no window)
-  and restarts it if it stops, waiting 1 s, then twice as long each time up to 60 s (an agent
-  that ran for a minute starts that over). The agent reports its status and sends pairing and managed-session
+  and restarts it after a crash or if its first full status takes more than 60 s. Only a child
+  started by this app has that deadline. The first retry waits 1 s, doubling each time up to 60 s.
+  A minute of running after initialization resets the delay. Policy, elevation and unreadable settings
+  or keys stop retries. The agent reports its status and sends pairing and managed-session
   prompts to the app, which shows them. Turning the switch off stops it. The agent exits by itself
   if the `AllowControl` policy turns control off.
 - **Pairing prompts.** A Mac that wants to control this PC: the agent asks the app over the pipe,
@@ -149,7 +153,8 @@ when I sign in** is on, runs the host agent if the switch is on, and exits if ne
 Updating from 0.7, the first start of `Glide.exe` turns the switch on if Glide Host started at
 sign-in (its Startup shortcut "Glide Host.lnk", a Run value "Glide Host", or the MSI's
 `HOSTAUTOSTART`) or had paired Macs, and **Open Glide when I sign in** on if the viewer started at
-sign-in (Run value "Glide Viewer", or the MSI's `AUTOSTART`). It then removes those 0.7 entries, and the Start menu's
+sign-in (Run value "Glide Viewer", or the MSI's `AUTOSTART`). It keeps the old sign-in entries until
+it saves the choices and updates the new entry. It removes the Start menu's
 "Glide Viewer", "Glide Host" and "Glide Host - Pair New Mac" shortcuts, when they point into this
 folder, and adds one Start menu entry, **Glide** (not for an MSI installation, which has its
 own). Settings, keys, ports and pairings stay as they are.

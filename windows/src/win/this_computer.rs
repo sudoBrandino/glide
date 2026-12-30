@@ -103,7 +103,10 @@ fn status(v: &app::View) -> ((String, Tone), String) {
 
 fn pairing_text(v: &app::View, paired: usize) -> String {
     let Some(s) = v.status.as_ref().filter(|_| v.allow) else {
-        return if v.forced && !v.allow { "Your organization has turned this off." } else { "Turn on the switch above first." }.into();
+        if v.allow {
+            return "The host needs to finish starting before you can pair.".into();
+        }
+        return if v.forced { "Your organization has turned this off." } else { "Turn on the switch above first." }.into();
     };
     if !s.lan_allowed || !s.pairing_allowed {
         return "Your organization has turned off pairing.".into();
@@ -565,6 +568,17 @@ mod tests {
         let mut v = view(listening());
         v.allow = false;
         assert_eq!(copy_key(&v), None);
+    }
+
+    #[test]
+    fn pairing_while_starting_does_not_say_the_switch_is_off() {
+        let mut v = view(listening());
+        v.status = None;
+        assert!(pairing_text(&v, 0).contains("starting"));
+        v.allow = false;
+        assert!(pairing_text(&v, 0).contains("switch"));
+        v.forced = true;
+        assert!(pairing_text(&v, 0).contains("organization"));
     }
 
     #[test]

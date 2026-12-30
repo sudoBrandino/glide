@@ -122,6 +122,10 @@ pub fn uncover_now() {
 
 /// One log line on stderr with a wall-clock time stamp (UTC, `HH:MM:SS.mmm`).
 pub fn log(line: &str) {
+    #[cfg(windows)]
+    if crate::viewer_log::write_to_log(format_args!("{line}")) {
+        return;
+    }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     let ms = now.as_millis() as u64;
     let (h, m, s) = ((ms / 3_600_000) % 24, (ms / 60_000) % 60, (ms / 1000) % 60);

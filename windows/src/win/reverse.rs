@@ -229,7 +229,7 @@ fn answer(side: &Side, cfg: &crate::config::Config, backoff: &Arc<Mutex<Backoff>
                     }
                     Some(rc::EXIT_NEUTRAL) => crate::viewer_log!("reverse connect: the connection from {ip} ended before a session"),
                     Some(0) => backoff.lock().unwrap().succeeded_in(ip, exact),
-                    _ => crate::viewer_log!("reverse connect: the window for {id} exited ({code:?})"),
+                    _ => crate::viewer_log!("reverse connect: viewer (process {}) exited: {}; see viewer.log", child.id(), crate::viewer_log::exit_reason(code)),
                 }
                 launched(&id, false);
             });
