@@ -166,7 +166,7 @@ computers yet says so here. Left: where you sit. Top: what you use.
 | **Microphone** | New, not yet tried on real computers. Programs on a Linux computer can use yours. Macs and Windows PCs can't take one yet |
 | **Game controllers, touch and pen** | New, not yet tried with real devices. A Mac takes pens, and touch as a mouse, but no controllers. A Windows PC takes controllers only if the ViGEmBus driver is already there. [All the details](docs/USER_GUIDE.md#game-controllers-touch-and-pen) |
 | **Waking, locking, restarting, and hiding the screen** | New, not yet tried on real computers. You can hide the screen on a Mac, on Windows 10 version 2004 or later, and on Linux only with Hyprland or Sway. [What can still show](docs/USER_GUIDE.md#hide-the-screen) |
-| **Administrator prompts and sign-in screens on Windows** | Not yet. Glide says when the PC shows one, and somebody there has to answer it |
+| **Unlock a Windows PC and answer administrator prompts** | [Secure Screens](docs/WINDOWS_HOST.md#secure-screens) in Glide 1.1.1 lets you grant either permission to a Mac. Requires the all-users MSI and a signed-in Windows session |
 | **iPhone and iPad** | An app is in testing. It can't be downloaded yet |
 
 **What you need:** a Mac with macOS 15 or later (Intel Macs are new and [can do a little less](docs/INSTALL.md#before-you-start)),

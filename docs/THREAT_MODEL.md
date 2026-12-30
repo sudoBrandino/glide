@@ -539,8 +539,18 @@ because the user approved something of Glide's.
   extensions running inside an ordinary Glide process still follow Windows' default search for what
   they load by name, which includes Glide's folder. Such a library would run with the user's own
   rights, which its author had already.
-- **Setting up administrator prompts and the lock screen** (not in any release yet,
-  [design](design/SECURE_DESKTOP.md)) runs `glide-secure.exe --setup` elevated, by its full path in
+- **[Secure Screens](WINDOWS_HOST.md#secure-screens)** requires a separate grant for each Mac
+  and Windows account. Unlocking and administrator prompts have separate permissions. The
+  ordinary host carries an inner connection to the broker. The broker checks the viewer,
+  the service checks policy and account, and the helper checks the desktop and target window
+  before sending input. Clipboard sync pauses across viewer sessions on the Mac while a
+  protected screen is visible. Existing file transfers can continue.
+  - Check the two words in the Mac's lock frame before entering credentials. A compromised Mac
+    or an administrator controlling the PC can defeat this protection. A trusted viewer can
+    misuse its grants. Windows account lockout rules still apply, even when Glide limits remote
+    attempts. Treat an unconfirmed lock as an open session.
+- **Setting up administrator prompts and the lock screen**
+  ([design](design/SECURE_DESKTOP.md)) runs `glide-secure.exe --setup` elevated, by its full path in
   the machine's own Program Files folder. Only administrators can write there, so another program of
   the user's can't replace it.
   - **Residual: the prompt can be somebody else's.** Glide's programs aren't signed yet, so the prompt says

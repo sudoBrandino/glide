@@ -125,10 +125,50 @@ computers.
 monitor. A dummy plug for HDMI or DisplayPort helps (about 10 USD), and Glide fits it like any other monitor.
 Glide brings no display driver of its own; [why, and what there is](design/FITTED_SCREEN.md#a-pc-without-a-monitor-the-driver).
 
+## Secure Screens
+
+With Glide 1.1.1 on both computers, a Mac can unlock an existing Windows session or answer
+administrator prompts. Install the **all-users MSI** on the PC. The portable ZIP and Store
+edition lack the Windows services this needs. After a restart or sign-out, someone must
+sign in at the PC first.
+
+**Choose a Mac you trust.** Anyone controlling it could see what appears on a protected screen
+and approve changes to your PC if you grant that permission. Ordinary pairing grants neither
+permission. You can allow just unlocking, just administrator prompts, or both.
+
+1. At the PC, open **Glide → Settings → This computer → Administrator prompts and lock screen**.
+   Choose **Set up…**. Have a Windows administrator check the request and approve it.
+   Leave **Allow another computer** open.
+2. Connect directly from the paired Mac with control enabled. In the session menu choose
+   **Administrator Prompts and Lock Screen… → Start**.
+3. At the PC, choose **Use the lock screen**, **Answer administrator prompts**, or both.
+   Enter the code shown on the Mac.
+4. Press **Ctrl+Alt+Delete on the PC's own keyboard**. The comparison code must appear
+   immediately beside Glide. Compare it with the code on the Mac. Choose **It's the Same Code**
+   on the Mac only if both match. Choose **Doesn't Match** if a clock appears first, the code
+   is missing or different, or you have to press Esc to see it. After you answer on the Mac,
+   press Esc at the PC to return.
+5. Remember the two words Glide shows on the Mac. **Check for the lock frame and both words
+   before entering a password or PIN.** A program on the PC could imitate a sign-in screen.
+
+If Glide reports missing input, clear the field before trying again. Repeated attempts can
+pause remote input. The keyboard at the PC still works.
+
+After a remote unlock, Glide asks Windows to lock the PC when you disconnect. If Glide
+can't confirm the lock, check the PC in person. Answering an administrator prompt alone
+doesn't lock the PC when you leave.
+
+To revoke access, choose **Remove** beside the Mac under **Administrator prompts and lock screen**
+on the PC. Ordinary pairing stays in place. **Forget Administrator Prompts and Lock Screen…**
+on the Mac clears the Mac's saved trust decision only.
+
+Secure Screens requires a direct Mac session. It doesn't cover Glide Cloud sessions, Remote
+Desktop sessions, another user's desktop, or elevated apps on the ordinary desktop.
+
 ## Known limits on the Windows host
 
-- **Secure desktop:** administrator (UAC) prompts and the lock and sign-in screens can't be seen or
-  controlled: that needs a service running as SYSTEM. While the PC shows one, the computer
+- **Without the corresponding Secure Screens permission**, a viewer cannot control Windows
+  administrator prompts or sign-in screens. While the PC shows one, the computer
   that controls it says so instead of leaving a stopped picture, and sends no input
   ([PROTOCOL.md](PROTOCOL.md) §3.7; the PC and a Mac from 0.9.5, the Windows and Linux viewers from 1.0). The picture and input come back by themselves when the desktop does. Before
   Glide on the PC opens such a prompt itself (**Repair**, USB sharing) while the PC is being
@@ -136,7 +176,8 @@ Glide brings no display driver of its own; [why, and what there is](design/FITTE
 - **The clock of the lock screen:** Windows draws it on the normal desktop, so the stream shows it. The
   host reports it as the lock screen, shown but without input, so that nobody starts to type a
   password there: the user's programs could read its first keys. It also drops presses that arrive
-  while such a screen is up, so this holds for older viewers too. Unlocking needs someone at the PC.
+  while such a screen is up, so this holds for older viewers too. A Mac with lock-screen access
+  can dismiss the clock and wait for Windows to show its protected sign-in screen.
 - **Screen savers** run on a desktop of their own, where Windows refuses the host's input. When a viewer that
   may control the PC uses the mouse or keyboard, the host ends the saver with a key of its own, and tries again
   if it is still there. Nothing from the viewer goes to the saver, and nothing reaches the PC until the normal
