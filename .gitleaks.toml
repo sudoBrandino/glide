@@ -1,33 +1,73 @@
 # gitleaks configuration (https://github.com/gitleaks/gitleaks). CI runs it on every pull request
-# and push (.github/workflows/secrets.yml). It extends the default rule set; the allowlists below are
-# deliberately narrow: one rule, exact files. Anything else that looks like a secret still fails.
+# and push (.github/workflows/secrets.yml). Keep the default rules. For generated vectors,
+# allow only published values in their own files, so a new key still needs review.
 
 title = "Glide"
 
 [extend]
 useDefault = true
 
-# The protocol test vectors publish fixed static/ephemeral keys, transport keys and nonces on
-# purpose, so all three implementations can be checked byte for byte (docs/PROTOCOL.md §4). They
-# protect nothing. Only `generic-api-key` matches them ("c2s_key", "s2c_key", "pw_key").
+# Protocol transport keys (docs/PROTOCOL.md §4). The original v0 keys occur only in history.
 [[allowlists]]
-description = "Deliberate test keys in the protocol test vectors"
+description = "Protocol test vectors"
 targetRules = ["generic-api-key"]
-paths = ['''^docs/test-vectors(-rust)?\.json$''']
+condition = "AND"
+paths = ['''^docs/test-vectors\.json$''']
+regexTarget = "secret"
+regexes = [
+  '''^6c23e3df84321ffea798b09e0e6ad09c3ac892702aa943a75a63c9ba36da0073$''',
+  '''^2e64668aead6b4074b2055ebe6592f0a002c84b5f160184683896f7f7c44da2f$''',
+  '''^32eefc5e87ef98566b6a430362ed160ac6d2a9ddc5218141a3d184ce8c1051ec$''',
+  '''^f7091f5c2dcce66a3afd6ba7e69690ed174de51279fd85bbf95c3b5e9ab1f00f$''',
+  # v0 (4a68f5b)
+  '''^fb9a596cdd4edbb53c6026263ffcfd9b30f1df459c22b272fbf918efc3ccf413$''',
+  '''^41f01466f512e601d09892afb7d4f872b758aade480f7411af321a36e5698747$''',
+  '''^2cd14b805db20dd33cee0a9561326ce7f01cb272ea048017d0a661d938c6cef7$''',
+]
+
+[[allowlists]]
+description = "Rust protocol test vectors"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^docs/test-vectors-rust\.json$''']
+regexTarget = "secret"
+regexes = [
+  '''^e26349445a217db6ffb1c536e652946fed28b036a75aef25c12b435b91d056e2$''',
+  '''^1b582a3a86513279b229e415aabefda7f3fd9faae015a42c5ae66b4b13517f26$''',
+  '''^0a287ccc5b42ef17e87bd63c49fa77a66b40adc6ac1f66a6ce003e21d6979ad9$''',
+  '''^d3e0724213e3d07125d6821bb8ec069eb4e9f220f1e8dd93a29cb1a953a37b47$''',
+]
 
 # The same for the inner connection of secure screens (docs/PROTOCOL.md §10): fixed keys that
 # tools/glide_secure.py writes. CI regenerates the file and compares it.
 [[allowlists]]
 description = "Deliberate test keys in the secure screens vectors"
 targetRules = ["generic-api-key"]
+condition = "AND"
 paths = ['''^docs/secure-vectors\.json$''']
+regexTarget = "secret"
+regexes = [
+  '''^2070b865a498332de9b4bdeb827ebcd8711561106d80d51fde2a51108e956b7e$''',
+  '''^58ee65b24c2e0fe50c109f28ba9843c0b79b5ed3a6aec4c226d517c020706a8b$''',
+  '''^16bfb2dc09f50e8a08df5ed73235cb262ac0faeb6484ed1f23dc482acf121789$''',
+  '''^7a2f564ee700e6d80c3756ac59c45c87aa129231be70298d596b2d6ac99182d7$''',
+]
 
 # The same for the way through a meeting point (docs/AWAY_PROTOCOL.md): fixed keys (bytes that count up, and
 # what follows from them) that tools/glide_away.py writes. CI regenerates the file and compares it.
 [[allowlists]]
 description = "Deliberate test keys in the meeting point vectors"
 targetRules = ["generic-api-key"]
+condition = "AND"
 paths = ['''^docs/away-vectors\.json$''']
+regexTarget = "secret"
+regexes = [
+  '''^AEBAGBAFAYDQQCIKBMGA2DQPCA$''',
+  '''^4c584cd8b4f0d701eed0d361b006b0c6cfe9efd87220876dd7fe91af4ec4c0b6$''',
+  '''^09b54f711e11520616e0d8d356ff7324b48436b72ef00ffb3cb3e7a0f602041d$''',
+  '''^9487f9addb6e7a2cfb6539b01cf587865251328c5beb6f8be404c72996afd928$''',
+  '''^195678d04d7a75e39f8c42f243493215e6fb2067e3e1607e660ce65d64538ae5$''',
+]
 
 # The key of the example links in that generator: the bytes 1 to 16. Only that exact value, in that file.
 [[allowlists]]

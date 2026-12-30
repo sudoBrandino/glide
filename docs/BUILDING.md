@@ -54,11 +54,12 @@ Stop the LaunchAgent before you run a host from the shell (see [Troubleshooting]
 
 ## Windows app
 
-To get the exe, either:
+There are two ways to get `Glide.exe`.
 
-- download it from the `glide-windows-x64` artifact of a green
-  [CI run](https://github.com/sudoBrandino/glide/actions/workflows/ci.yml), or
-- cross-build it on the Mac:
+- Download `glide-windows-x64` from a green
+  [CI run](https://github.com/sudoBrandino/glide/actions/workflows/ci.yml) and extract `Glide.exe`.
+  The same archive includes the two forwarders, `glide-client.exe` and `glide-host.exe`.
+- Cross-build it on the Mac with the commands below.
 
 ```sh
 cd windows

@@ -6,9 +6,8 @@
 #   tools/pr-map.sh [BASE]     BASE defaults to origin/main; compares merge-base(BASE, HEAD)..HEAD
 #   tools/pr-map.sh --areas    reads changed paths on stdin, prints mac=true|false, rust=true|false
 #
-# CI appends the output to $GITHUB_STEP_SUMMARY (ci.yml, job `changes`); locally it prints to
-# stdout, ready to paste into a pull request description. --areas decides which CI jobs a change
-# needs (ci.yml, job `changes`) and which gates tools/check.sh runs.
+# The vectors job appends the map to the CI summary. Locally it prints to stdout.
+# --areas selects gates for tools/check.sh. CI uses tools/ci_jobs.py.
 set -euo pipefail
 
 # --areas: true unless every path is outside the area. Markdown other than CHANGELOG.md (which the
