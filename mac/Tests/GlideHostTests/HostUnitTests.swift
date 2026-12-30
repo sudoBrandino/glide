@@ -285,6 +285,7 @@ import Testing
                                    restoreDisplays: { rec.calls.append("displays \($0)") },
                                    endManaged: { rec.calls.append("managed") },
                                    releaseInput: { rec.calls.append("input") },
+                                   removeSecrets: { rec.calls.append("secrets") },
                                    showScreens: { rec.calls.append("screens") },
                                    endFiles: { rec.calls.append("files") },
                                    stopListening: { rec.calls.append("listener") })
@@ -299,14 +300,14 @@ import Testing
             HostShutdown.prepare(reason: "SIGTERM")
             // A second exit path (e.g. Quit until next login, then launchd's SIGTERM) adds nothing.
             HostShutdown.prepare(reason: "quit")
-            #expect(rec.calls == ["backstop", "screens", "input", "listener", "socket", "files", "displays SIGTERM", "managed"])
+            #expect(rec.calls == ["backstop", "screens", "input", "listener", "socket", "secrets", "files", "displays SIGTERM", "managed"])
         }
     }
 
-    @Test func testModeOnlyRemovesTheSocket() {
+    @Test func testModeStillClearsSecretsAfterRemovingTheSocket() {
         withRecorder(testMode: true) { rec in
             HostShutdown.prepare(reason: "SIGINT")
-            #expect(rec.calls == ["backstop", "screens", "input", "listener", "socket"])
+            #expect(rec.calls == ["backstop", "screens", "input", "listener", "socket", "secrets"])
         }
     }
 }

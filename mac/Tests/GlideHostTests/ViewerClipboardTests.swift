@@ -385,23 +385,6 @@ import Testing
         #expect(try await Self.wait { small.sent.count == 1 })
     }
 
-    @Test @MainActor func passwordsStayHereUnlessTurnedOn() async throws {
-        let mac = End(.host(formats: Self.all, maxBytes: 1000))
-        let on = End(.host(formats: Self.all, maxBytes: 1000), secrets: true)
-        let olderPC = End(.host(formats: Self.all & ~ClipboardData.capsPrivacy, maxBytes: 1000), privacy: false, secrets: true)
-        defer { mac.close(); on.close(); olderPC.close() }
-        try await Self.settle()
-        for e in [mac, on, olderPC] { e.copy("hunter2", concealed: true) }
-        #expect(try await Self.wait { on.sent.count == 1 })
-        #expect(on.sent.first?.privacy == .concealed)
-        try await Self.settle()
-        #expect(mac.sent.isEmpty && olderPC.sent.isEmpty)
-
-        mac.sync.apply(ClipboardData(seq: 1, text: "secret", privacy: .concealed))
-        #expect(try await Self.wait { mac.pasteboard.string(forType: .string) == "secret" })
-        #expect(mac.pasteboard.types?.contains(ClipboardPasteboard.concealedType) == true)
-    }
-
     @Test @MainActor func aManagedSessionMayAllowOneDirection() async throws {
         let receives = End(.host(formats: Self.all, maxBytes: 1000), send: false)
         let sends = End(.host(formats: Self.all, maxBytes: 1000), receive: false)
@@ -518,43 +501,6 @@ import Testing
         #expect(mac.sync.turn(on: false) && mac.sync.turn(on: true))
         try await Self.settle()
         #expect(mac.text == nil && mac.transfers.isEmpty)
-    }
-
-    @Test @MainActor func aSecretDoesNotOutliveTheSync() async throws {
-        func withSecret(_ peer: ClipboardSync.Peer) async throws -> End {
-            let e = End(peer, switches: true)
-            try await Self.settle()
-            e.sync.apply(ClipboardData(seq: 1, text: "secret", privacy: .concealed))
-            #expect(try await Self.wait { e.text == "secret" })
-            return e
-        }
-        let host = Self.all | ClipboardData.capsSwitch
-        // The viewer turned it off, the session ended (from either end), Glide quits.
-        let off = try await withSecret(.viewer(id: 1))
-        #expect(off.sync.turn(on: false))
-        #expect(try await Self.wait { off.text == nil })
-        for peer in [ClipboardSync.Peer.viewer(id: 2), .host(formats: host, maxBytes: 1000)] {
-            let e = try await withSecret(peer)
-            e.sync.stop()
-            #expect(e.text == nil)
-            e.pasteboard.releaseGlobally()
-        }
-        let quits = try await withSecret(.viewer(id: 3))
-        ClipboardSync.removeSecrets()
-        #expect(quits.text == nil)
-        try await Self.settle()
-        #expect(quits.sent.isEmpty, "and that is no clear for the other computer")
-
-        // Ordinary content stays, and what was copied over the secret is not Glide's.
-        let replaced = try await withSecret(.viewer(id: 4))
-        replaced.copy("mine")
-        replaced.sync.stop()
-        #expect(replaced.text == "mine")
-        quits.sync.apply(ClipboardData(seq: 2, text: "ordinary"))
-        #expect(try await Self.wait { quits.text == "ordinary" })
-        quits.sync.stop()
-        #expect(quits.text == "ordinary")
-        for e in [off, quits, replaced] { e.close() }
     }
 
     /// The other computer must not keep a secret that something here replaced, also if that isn't sent.
@@ -696,5 +642,65 @@ import Testing
         private var list: [FileMessage] = []
         var all: [FileMessage] { lock.withLock { list } }
         func add(_ m: FileMessage) { lock.withLock { list.append(m) } }
+    }
+}
+
+/// Quitting clears every session's received secrets and promised files, even on named
+/// pasteboards. Only tests that hold these items need to run one at a time.
+@Suite(.serialized) struct ClipboardHolderTests {
+    typealias End = ViewerClipboardTests.End
+
+    @Test @MainActor func passwordsStayHereUnlessTurnedOn() async throws {
+        let mac = End(.host(formats: ViewerClipboardTests.all, maxBytes: 1000))
+        let on = End(.host(formats: ViewerClipboardTests.all, maxBytes: 1000), secrets: true)
+        let olderPC = End(.host(formats: ViewerClipboardTests.all & ~ClipboardData.capsPrivacy, maxBytes: 1000), privacy: false, secrets: true)
+        defer { mac.close(); on.close(); olderPC.close() }
+        try await ViewerClipboardTests.settle()
+        for e in [mac, on, olderPC] { e.copy("hunter2", concealed: true) }
+        #expect(try await ViewerClipboardTests.wait { on.sent.count == 1 })
+        #expect(on.sent.first?.privacy == .concealed)
+        try await ViewerClipboardTests.settle()
+        #expect(mac.sent.isEmpty && olderPC.sent.isEmpty)
+
+        mac.sync.apply(ClipboardData(seq: 1, text: "secret", privacy: .concealed))
+        #expect(try await ViewerClipboardTests.wait { mac.pasteboard.string(forType: .string) == "secret" })
+        #expect(mac.pasteboard.types?.contains(ClipboardPasteboard.concealedType) == true)
+    }
+
+    @Test @MainActor func aSecretDoesNotOutliveTheSync() async throws {
+        func withSecret(_ peer: ClipboardSync.Peer) async throws -> End {
+            let e = End(peer, switches: true)
+            try await ViewerClipboardTests.settle()
+            e.sync.apply(ClipboardData(seq: 1, text: "secret", privacy: .concealed))
+            #expect(try await ViewerClipboardTests.wait { e.text == "secret" })
+            return e
+        }
+        let host = ViewerClipboardTests.all | ClipboardData.capsSwitch
+        // The viewer turned it off, the session ended (from either end), Glide quits.
+        let off = try await withSecret(.viewer(id: 1))
+        #expect(off.sync.turn(on: false))
+        #expect(try await ViewerClipboardTests.wait { off.text == nil })
+        for peer in [ClipboardSync.Peer.viewer(id: 2), .host(formats: host, maxBytes: 1000)] {
+            let e = try await withSecret(peer)
+            e.sync.stop()
+            #expect(e.text == nil)
+            e.pasteboard.releaseGlobally()
+        }
+        let quits = try await withSecret(.viewer(id: 3))
+        ClipboardSync.removeSecrets()
+        #expect(quits.text == nil)
+        try await ViewerClipboardTests.settle()
+        #expect(quits.sent.isEmpty, "and that is no clear for the other computer")
+
+        // Ordinary content stays, and what was copied over the secret is not Glide's.
+        let replaced = try await withSecret(.viewer(id: 4))
+        replaced.copy("mine")
+        replaced.sync.stop()
+        #expect(replaced.text == "mine")
+        quits.sync.apply(ClipboardData(seq: 2, text: "ordinary"))
+        #expect(try await ViewerClipboardTests.wait { quits.text == "ordinary" })
+        quits.sync.stop()
+        #expect(quits.text == "ordinary")
+        for e in [off, quits, replaced] { e.close() }
     }
 }
