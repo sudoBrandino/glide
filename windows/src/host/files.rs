@@ -445,6 +445,10 @@ impl SessionFiles {
                 c.paths.retain(|p| p.symlink_metadata().is_ok());
             }
             f.pulling.store(false, Ordering::SeqCst);
+            // Reading delayed clipboard data may outlast the unlocked session.
+            if f.desk.locked() {
+                return answer(&f, status::DECLINED, LOCKED);
+            }
             match copied {
                 Ok(c) if c.paths.is_empty() => answer(&f, status::NOTHING, "No files on the other computer's clipboard. Copy them there first"),
                 Ok(c) if c.concealed && !f.sync_concealed => {
@@ -453,11 +457,11 @@ impl SessionFiles {
                 }
                 Ok(OnClipboard { paths, .. }) => {
                     log(&format!("session {}: files: the viewer asked for {} copied item(s)", f.id, paths.len()));
-                    answer(&f, status::OK, "");
+                    // The sender answers once it knows whether it can offer the copied files.
                     let d = f.desk.clone();
                     f.service.send_copied(paths, Arc::new(move || d.locked()));
                 }
-                Err(e) => answer(&f, status::IO, &format!("The other computer's clipboard can't be read: {e}")),
+                Err(_) => answer(&f, status::IO, "The other computer's clipboard can't be read"),
             }
         });
         if started.is_err() {
