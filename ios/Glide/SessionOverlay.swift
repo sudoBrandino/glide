@@ -158,13 +158,34 @@ struct HintStrip: View {
 private struct StatsView: View {
     var stats: SessionStats
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) { ForEach(stats.lines, id: \.self) { Text($0) } }
-            .font(.caption.monospaced())
-            .foregroundStyle(.white)
-            .padding(10)
-            .background(BarBack(shape: RoundedRectangle(cornerRadius: 10, style: .continuous)))
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .allowsHitTesting(false)
+        let numbers = SessionNumbers(stats)
+        VStack(alignment: .leading, spacing: 6) {
+            Text(stats.computer).font(.subheadline.bold()).lineLimit(1).truncationMode(.middle)
+            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 3) {
+                row("Actual", numbers.actual)
+                row("Requested", numbers.requested)
+                row("Video", numbers.video)
+                if let route = numbers.route { row("From anywhere", route) }
+                row("Round trip", numbers.roundTrip)
+                row("Decode", numbers.decode)
+            }
+        }
+        .font(.caption)
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+        .foregroundStyle(.white)
+        .padding(10)
+        .background(BarBack(shape: RoundedRectangle(cornerRadius: 10, style: .continuous)))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .allowsHitTesting(false)
+    }
+
+    private func row(_ label: String, _ value: String) -> some View {
+        GridRow(alignment: .firstTextBaseline) {
+            Text(label).foregroundStyle(.white.opacity(0.8))
+            Text(value).monospacedDigit().fontWeight(.medium)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.updatesFrequently)
     }
 }
 
