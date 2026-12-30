@@ -76,6 +76,8 @@ pub struct HudInfo {
     pub chroma: String,
     pub decoder: String,
     pub rates: Rates,
+    /// Encoded video payload for this window since the connection started.
+    pub video_bytes: u64,
     pub rtt_ms: Option<f64>,
     pub mode: Option<Mode>,
     /// The most recent canvas update came from the 4:4:4 sharp layer.
@@ -93,6 +95,13 @@ pub struct HudInfo {
     /// The other computer's display, and on a Mac its mode and preference: "DELL U2723QE · 1920×1080
     /// Retina (automatic)".
     pub display: Option<String>,
+}
+
+impl HudInfo {
+    /// The heading without the on-screen connection total.
+    pub(crate) fn heading(&self) -> String {
+        format!("Glide · {}", self.host_name)
+    }
 }
 
 fn ms(v: Option<f64>) -> String {
@@ -131,12 +140,13 @@ pub fn latency_lines(l: &crate::latency::Summary, test: bool) -> Vec<String> {
 /// The HUD text, one entry per line.
 pub fn lines(i: &HudInfo) -> Vec<String> {
     let mut v = Vec::with_capacity(8);
-    v.push(format!("Glide · {}", i.host_name));
+    v.push(i.heading());
     if let Some(s) = &i.status {
         v.extend(s.lines().map(String::from));
         v.push(format!("view {}x{}", i.view.0, i.view.1));
         return v;
     }
+    v[0].push_str(&format!(" · Video received {}", crate::files::human_bytes(i.video_bytes)));
     let dec = i.rates.decode_ms.map_or("–".to_string(), |d| format!("{d:.1} ms"));
     let rtt = i.rtt_ms.map_or("–".to_string(), |r| format!("{r:.1} ms"));
     v.push(format!("{:>3.0} fps   decode {dec}   rtt {rtt}", i.rates.fps));
@@ -212,6 +222,42 @@ mod tests {
     }
 
     #[test]
+    fn video_total_is_independent_of_the_sampling_clock() {
+        let before = Counters { t_us: 1_000_000, bytes: 1_000, ..Default::default() };
+        for t_us in [before.t_us, 0, 2_000_000] {
+            let now = Counters { t_us, bytes: 1_200_000, ..Default::default() };
+            let info = HudInfo {
+                host_name: "PC".into(),
+                rates: rates(&before, &now),
+                video_bytes: now.bytes,
+                ..Default::default()
+            };
+            assert_eq!(lines(&info)[0], "Glide · PC · Video received 1.2 MB");
+            assert_eq!(info.heading(), "Glide · PC");
+        }
+    }
+
+    #[test]
+    fn video_total_only_changes_the_connected_heading() {
+        let mut info = HudInfo::default();
+        let original = lines(&info);
+        for (bytes, text) in [
+            (0, "0 bytes"),
+            (1_000, "1.0 KB"),
+            (1_200_000, "1.2 MB"),
+            (5_600_000_000, "5.6 GB"),
+            (u64::MAX, "18446744 TB"),
+        ] {
+            info.video_bytes = bytes;
+            let shown = lines(&info);
+            assert!(shown[0].ends_with(&format!(" · Video received {text}")));
+            assert_eq!(shown[1..], original[1..]);
+        }
+        info.status = Some("Reconnecting…".into());
+        assert_eq!(lines(&info)[0], "Glide · ");
+    }
+
+    #[test]
     fn hud_text() {
         let mut i = HudInfo {
             host_name: "Example-Mac".into(),
@@ -230,7 +276,7 @@ mod tests {
             ..Default::default()
         };
         let l = lines(&i);
-        assert_eq!(l[0], "Glide · Example-Mac");
+        assert_eq!(l[0], "Glide · Example-Mac · Video received 0 bytes");
         assert_eq!(l[1], " 60 fps   decode 1.8 ms   rtt 2.5 ms");
         assert_eq!(l[2], "12.3 Mbps TCP   3072x1728 HEVC 4:2:0");
         i.udp_video = true;
