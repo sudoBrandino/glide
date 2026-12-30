@@ -11,7 +11,7 @@ name: CI runner retry
 # rerun API. Release is retried only for pull-request dry runs, never for a tag release.
 on:
   workflow_run:
-    workflows: [CI, CodeQL, Release]
+    workflows: [CI, CodeQL, Release, iPhone and iPad]
     types: [completed]
 
 permissions:
@@ -24,6 +24,7 @@ jobs:
     if: >-
       (github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled') &&
       github.event.workflow_run.run_attempt < 3 &&
+      (github.event.workflow_run.name != 'iPhone and iPad' || github.event.workflow_run.event == 'workflow_dispatch') &&
       (github.event.workflow_run.name != 'Release' || github.event.workflow_run.event == 'pull_request')
     runs-on: ubuntu-latest
     timeout-minutes: 5

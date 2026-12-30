@@ -54,6 +54,13 @@ report = dict(name="CI OK", conclusion="failure", steps=[dict(failed, name=repor
 running = dict(status="in_progress", completed_at=None, conclusion=None)
 lost = dict(runner_name="Mac", labels=["macos-26-intel"], conclusion="failure", steps=[running])
 
+# A lost iPhone runner can be retried without repeating a successful iPad walk.
+ios = workflow("ios")["name"]
+assert ios in workflow("ci-retry")["on"]["workflow_run"]["workflows"]
+check(True, lost, dict(conclusion="success"), name=ios)
+check(False, lost, dict(failed, steps=[failed]), name=ios)
+check(False, lost, name=ios, newest=dict(id=43))
+
 check(True, queued, report)
 check(True, queued, lost, report)
 check(True, queued, dict(report, name="CI without a Mac (not enough to merge)"))
