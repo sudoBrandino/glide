@@ -124,14 +124,36 @@ class Desktop:
 
     def allow(self):
         """Answers GNOME's question whether the viewer may take over shortcuts, once it is there."""
-        if self.eval("Main.modalCount") != "0":
+        count = int(self.eval("Main.modalCount"))
+        assert count <= 1, f"stacked shortcut questions: {count}"
+        if count:
             self.press(28)  # Enter: Allow
             time.sleep(0.5)
 
-    def answer_questions(self, windows=1):
-        """Waits until each window of the viewer has asked that, and answers. It comes once, some time after
-        the viewer is connected; while it is there no window can have the keyboard, so nothing can be copied."""
-        wait("GNOME's questions about shortcuts", lambda: self.eval("Main.modalCount") == str(windows), 20)
+    def answer_questions(self, windows=None):
+        """Only a focused viewer asks. While the question is open no window can copy."""
+        last = None
+
+        def asked():
+            nonlocal last
+            if windows is None:
+                return self.eval("Main.modalCount") != "0"
+            # Two mapped windows don't guarantee keyboard focus after leaving the overview.
+            # Check and activate in one Shell turn so we never switch away from a question.
+            count, focused, mapped = json.loads(self.eval(f"""(() => {{
+                const wins = {windows};
+                const focused = wins.indexOf(global.display.focus_window);
+                if (Main.modalCount === 0 && focused === -1 && wins.length === 2)
+                    wins[0].activate(global.get_current_time());
+                return [Main.modalCount, focused, wins.length];
+            }})()"""))
+            if last != (count, focused, mapped):
+                last = count, focused, mapped
+                print(f"GNOME: {mapped} Glide windows, focus index {focused}, {count} modals", flush=True)
+            assert count <= 1, f"stacked shortcut questions: {count}"
+            return count == 1
+
+        wait("GNOME's question about shortcuts", asked, 20)
         wait("the questions gone", lambda: self.allow() or self.eval("Main.modalCount") == "0")
 
     def start(self, name, *cmd, env=None, **kw):
@@ -754,8 +776,7 @@ class Tests:
             count = lambda: int(self.d.eval(f"{windows}.length"))
             got = lambda: re.findall(r"Clipboard <- client .* bytes '(.*?)'", log())
             wait("both windows", lambda: count() == 2, 20)
-            # Only the focused window asks for shortcuts; GNOME does not stack two dialogs at once.
-            self.d.answer_questions(1)
+            self.d.answer_questions(windows)
             for i in (0, 1, 0):
                 self.d.eval(f"{windows}[{i}].activate(global.get_current_time())")
                 time.sleep(0.5)
