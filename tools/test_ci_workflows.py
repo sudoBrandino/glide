@@ -20,42 +20,9 @@ def step(job, name):
     return next(s["run"] for s in job["steps"] if s.get("name") == name)
 
 
-# A lost simulator must not cancel its sibling or require the other job's files.
+# Keep simulator fixtures under ios/ so edits to them do not trigger desktop packaging.
+subprocess.run([sys.executable, "ios/test_walk.py"], check=True)
 app = jobs("ios")["app"]
-assert app["strategy"] == {"fail-fast": "false", "matrix": {"device": ["iPhone", "iPad"]}}
-for name, device in [("iPhone", "iPhone"), ("iPhone (power & privacy)", "iPhone"),
-                     ("iPad", "iPad"), ("Small iPhone, largest text", "iPad")]:
-    item = next(s for s in app["steps"] if s.get("name") == name)
-    assert f"matrix.device == '{device}'" in item["if"]
-with tempfile.TemporaryDirectory() as tmp:
-    logs = Path(tmp)
-    done = "files: outgoing 0x80000001 finished: done {'id': 2147483649, 'files': 2}"
-    common = ["folders: <- get 2", done, "MouseButton L down", "MouseButton R down", "Key usage=0x29 down",
-              "Text 'g'", "Key usage=0x2B down", "Key usage=0x14 down"]
-    for device, port in [("iPad", "7420"), ("iPhone", "7520")]:
-        host = logs / f"host-{port}.log"
-        events = common + (["sound as Opus negotiated"] if device == "iPhone" else
-                           [f"Key usage={k} down" for k in ("0x11", "0x1A", "0x36")])
-        if device == "iPhone":
-            (logs / "app-iphone.log").write_text("sound: playing at 48000 Hz")
-            (logs / "host-7524.log").write_text("PrivacySwitch 1 PrivacySwitch 0 Key usage=0x21 down PowerCommand 0 PowerCommand 4")
-            (logs / "gestures-open.sent-4").touch()
-
-        def verify(lines, ok):
-            host.write_text("\n".join(lines))
-            result = subprocess.run(["bash", "ios/check-walk.sh", device, tmp], capture_output=True)
-            assert result.returncode == (0 if ok else 1), (device, lines, result)
-
-        verify(events, True)
-        verify(events[:-1], False)
-        verify(events + [common[0]], False)
-        verify([line if line != done else "files: outgoing 0x80000001 finished: timeout {}" for line in events], False)
-        verify(events + [done], False)
-        verify(events + ["has a microphone"], False)
-        if device == "iPhone":
-            (logs / "gestures-open.sent-4").unlink()
-            verify(events, False)
-        host.unlink()
 
 ci = jobs("ci")
 scan = jobs("secrets")

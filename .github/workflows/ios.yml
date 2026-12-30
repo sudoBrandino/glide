@@ -1,7 +1,7 @@
 name: iPhone and iPad
 
 # The app in ios/ (ios/README.md). Runs only when something it is made of changes, or by hand.
-# After Linux logic passes, two isolated Macs run the iPhone and iPad walks in parallel against
+# Queue both isolated Macs alongside Linux logic. Each device runs its walkthrough against
 # tools/mock_host.py. Each keeps its own logs and pictures and can be retried independently.
 # On a pull request only the logic runs: GitHub has few Macs. Start the rest by hand when it is ready.
 # Nothing is signed or uploaded to Apple.
@@ -78,7 +78,6 @@ jobs:
       fail-fast: false
       matrix:
         device: [iPhone, iPad]
-    needs: logic
     if: github.event_name != 'pull_request'
     runs-on: xcode-27
     timeout-minutes: 75
