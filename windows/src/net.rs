@@ -1382,7 +1382,9 @@ impl Connection {
                 let _ = stream.shutdown(Shutdown::Both);
                 return Err(match r {
                     Ok((HostMsg::AuthResult { code }, _)) if code != 0 => ConnectError::Rejected(code),
-                    Ok((_, tag)) => unexpected_host_message("a rejection before pairing confirmation", tag),
+                    // The prompt was already shown. A premature success or an unrelated
+                    // reply must stop this attempt, including all alternate addresses.
+                    Ok((_, tag)) => ConnectError::PairingFailed(format!("unexpected message type 0x{tag:02x} before confirmation")),
                     Err(ConnectError::Io(e)) if is_eof(&e) => ConnectError::PairingFailed("the host closed the connection".into()),
                     Err(ConnectError::Io(e)) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
                         ConnectError::PairingFailed("timed out waiting for the codes to be confirmed".into())
@@ -1406,7 +1408,7 @@ impl Connection {
             match r {
                 Ok((HostMsg::AuthResult { code: 0 }, _)) => {}
                 Ok((HostMsg::AuthResult { code }, _)) => return Err(ConnectError::Rejected(code)),
-                Ok((_, tag)) => return Err(unexpected_host_message("AuthResult", tag)),
+                Ok((_, tag)) => return Err(ConnectError::PairingFailed(format!("expected AuthResult, got message type 0x{tag:02x}"))),
                 Err(ConnectError::Io(e)) if is_eof(&e) => return Err(ConnectError::PairingFailed("the host closed the connection".into())),
                 Err(ConnectError::Io(e)) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
                     let _ = stream.shutdown(Shutdown::Both);
@@ -2178,6 +2180,17 @@ pub(crate) mod tests {
         let (r, out) = run(cfg.clone(), &auth(&viewer, None, TestUi::new(false)));
         assert!(matches!(r, Err(ConnectError::PairingCancelled)));
         assert_eq!(out, Outcome::ViewerDeclined);
+        // The host cannot approve on the viewer's behalf. Neither a premature OK nor
+        // a malformed result should trigger a second prompt via a fallback address.
+        for code in [crate::protocol::AUTH_OK, 0xff] {
+            cfg.abort_after_reveal = Some(code);
+            let ui = Arc::new(TestUi { delay: Duration::from_secs(20), ..Arc::try_unwrap(TestUi::new(true)).ok().unwrap() });
+            let (r, _) = run(cfg.clone(), &auth(&viewer, None, ui.clone()));
+            let error = r.err().expect("no local confirmation");
+            assert!(matches!(error, ConnectError::PairingFailed(_)) && error.is_final(), "{error:?}");
+            assert_eq!(ui.shown.lock().unwrap().len(), 1);
+            assert!(ui.dismissed.load(Ordering::SeqCst));
+        }
         // the Mac gives up while the PC's prompt is open: the prompt is dismissed
         cfg.abort_after_reveal = Some(crate::protocol::AUTH_TIMEOUT);
         let ui = Arc::new(TestUi { delay: Duration::from_secs(20), ..Arc::try_unwrap(TestUi::new(true)).ok().unwrap() });
