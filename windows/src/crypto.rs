@@ -243,7 +243,7 @@ mod tests {
 
     #[test]
     fn transport_counters_cannot_wrap() {
-        let key = [7; 32];
+        let key = crate::handshake::random32();
         let (mut s, mut o) = (Sealer::new(&key), Opener::new(&key));
         s.counter = u64::MAX - 1;
         o.counter = u64::MAX - 1;

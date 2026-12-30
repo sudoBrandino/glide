@@ -3184,7 +3184,7 @@ mod tests {
         let socket = TcpStream::connect(r.host.local_addr().unwrap()).unwrap();
         let (mut host, _) = r.host.accept().unwrap();
         host.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let key = [7; 32];
+        let key = crate::handshake::random32();
         let sender = Sender::with_writer(Box::new(socket.try_clone().unwrap()), Some(socket), Sealer::new(&key));
 
         let press = |down| ClientMsg::Key { hid_usage: 4, down };
@@ -3214,7 +3214,7 @@ mod tests {
     #[test]
     fn closing_an_old_sender_keeps_the_new_one_until_its_own_close() {
         use InputCmd::{Close, Connected, NewHost};
-        let sender = || Sender::with_writer(Box::new(std::io::sink()), None, Sealer::new(&[9; 32]));
+        let sender = || Sender::with_writer(Box::new(std::io::sink()), None, Sealer::new(&crate::handshake::random32()));
         let (old, new) = (sender(), sender());
         let closed = AtomicBool::new(false);
         let mut queue = InputQueue::default();
@@ -3231,9 +3231,9 @@ mod tests {
         let socket = TcpStream::connect(r.host.local_addr().unwrap()).unwrap();
         let (mut host, _) = r.host.accept().unwrap();
         host.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let key = [7; 32];
+        let key = crate::handshake::random32();
         let next = Sender::with_writer(Box::new(socket.try_clone().unwrap()), Some(socket), Sealer::new(&key));
-        let old = Sender::with_writer(Box::new(std::io::sink()), None, Sealer::new(&[9; 32]));
+        let old = Sender::with_writer(Box::new(std::io::sink()), None, Sealer::new(&crate::handshake::random32()));
         old.shutdown();
         let mut queue = InputQueue::default();
         let closed = &r.shared.input_closed;

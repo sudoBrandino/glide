@@ -1823,7 +1823,7 @@ pub(crate) mod tests {
 
     #[test]
     fn unexpected_host_message_reports_only_the_type() {
-        let key = [4; 32];
+        let key = crate::handshake::random32();
         let record = Sealer::new(&key).seal(&HostMsg::PairReveal { nonce: [77; 32] }.encode());
         let (_, tag) = read_host_record(&mut Opener::new(&key), &record[..], &mut vec![], PREAUTH_MAX_RECORD).unwrap();
         let e = unexpected_host_message("ServerHello", tag);
