@@ -17,7 +17,11 @@ Write for testers and users: say what changed for them, not how.
 
 ## [Unreleased]
 
-## [1.1.0] - 2026-12-30
+## [1.1.1] - 2026-12-30
+
+Glide 1.1.1 is the first public build of 1.1. It includes the changes from the 1.1.0 preview.
+For Secure Screens, use the Windows MSI and Glide 1.1.1 on your Mac. The ZIP and Store editions
+support ordinary desktop sessions only.
 
 On iPad, choose **More → Match iPad → Resize this Mac display** to see the whole desktop without swiping.
 Install Glide 1.1 on the Mac too. If the display has no matching resolution, Glide keeps the edges visible
@@ -29,6 +33,8 @@ Then open the same saved computer over the VPN. The VPN must have a route to tha
 Glide 1.1 uses the same protocol version as 1.0 (v2). Linux remains a preview.
 
 ### Added
+
+- Unlock a signed-in Windows PC or answer administrator prompts from a Mac. Install the all-users Windows MSI and grant each permission separately in **This computer**. Check the two words in the Mac's lock frame before entering credentials.
 
 - **Mac, iPhone and iPad:** Longer file transfers now show the speed and about how much time is left. If a transfer stalls or reconnects, the estimate disappears until enough new data arrives.
 - The desktop stats overlay shows how much each window has received. On Mac, each new stream counts its messages and UDP video datagrams. The main stream includes sound and files. Windows and Linux count encoded video only. Totals reset on reconnect and exclude network overhead, so your provider may count more.
@@ -62,6 +68,8 @@ Glide 1.1 uses the same protocol version as 1.0 (v2). Linux remains a preview.
 - **Windows app:** warns at start if both the Microsoft Store build and an MSI or zip copy of Glide are installed side by side (or if you open one while the other is already running), and identifies which build or program holds TCP port 7421 in **Settings → This computer** and `host.log` when the host cannot bind.
 
 ### Changed
+
+- Glide now requires macOS 15 Sequoia or later. Mac releases include native Apple silicon code and still run on supported Intel Macs.
 
 - Mac, Windows and Linux viewers suggest what to check when a connection or pairing fails. The Mac viewer points to Local Network settings if access is denied. Desktop diagnostics distinguish retries from sessions that never received video.
 - Mac, Windows and Linux viewers keep text sharper when the picture nearly fits at native size or a whole multiple, even with borders. Windows also keeps edges crisp between those sizes.
