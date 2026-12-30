@@ -9,6 +9,7 @@ For the others, see [a Windows PC as the host, and the viewer on a Mac](WINDOWS_
 [Session controls](WINDOWS_HOST.md#session-controls), and [Linux](LINUX_HOST.md) (preview).
 
 - [Pairing and security](#security)
+- [iPhone and iPad](#iphone-and-ipad)
 - [Every display at once](#every-display-at-once)
 - [The Mac's menu bar, settings and display mode](#host-menu-bar-and-display-mode)
 - [The Windows viewer](#the-windows-viewer)
@@ -118,6 +119,70 @@ Some fields take no paste. Click into the field, then choose **Type the clipboar
 text you copied on your own computer, up to 5000 characters. Any key or click stops it. It asks first if the text has line
 breaks or tabs, since Return can send a message or run a command. On iPhone and iPad it is in
 **More**. The other computer needs Glide 1.0 or later; GNOME and KDE on Linux don't take typed text yet.
+
+## iPhone and iPad
+
+After [pairing](../ios/README.md#first-connection), tap the computer's picture to connect. Tap the thin handle
+at the edge of the screen to open the session bar.
+
+### See the whole desktop without swiping
+
+If the edges are out of sight, choose **More → Whole picture**. This fits the entire display on your screen,
+even with an older host. You may see borders. On a landscape iPad, **More → Fill height** zooms back in
+on a wide desktop. Swipe sideways to see the edges. The iPad remembers your choice between these views.
+
+### Match a Mac to the iPad window (1.1)
+
+When viewing a Mac on the iPad itself, open **More → Match iPad**. Glide remembers your choice for that Mac.
+
+- **Fit whole desktop** keeps the whole picture in view without changing the Mac's resolution. This works
+  even on older Macs that don't offer resizing. **Use default zoom** returns to the iPad's usual zoom setting.
+- **Resize this Mac display…** keeps your current desktop. Confirm with **Match iPad and remember**.
+  The screen may flash and windows may move. Glide looks for a suitable resolution when you turn the iPad
+  or resize its window. If none fits, you see the whole desktop with borders. Glide restores the previous
+  resolution when you stop matching, switch displays or leave, unless someone changed it manually on the Mac.
+- **Fit virtual display** sizes Glide's virtual display to the window. With a physical screen attached, this
+  is a **separate desktop**. Move the windows you want onto it on the Mac. To add one, open Glide's
+  **Settings → Display** on the Mac, turn on **Use a virtual display sized to the viewer**, choose
+  **Add a Virtual Display** under **With a physical display attached**, then reconnect.
+
+If resizing is missing on a supported Mac, check Glide's **Settings → Display**. The **Don't Change** mode
+blocks resizing. For a physical screen, turn on **Restore the Mac's display mode when the viewer disconnects**.
+Mirrored screens and virtual displays with a fixed size can't be resized.
+
+### Find a computer and reconnect over a VPN
+
+For a paired computer saved under a name like `studio.local`, connect once on your home network. Away from home,
+turn on your VPN and tap the same picture. If the local name doesn't work, Glide can try `studio`, a DNS name
+and private addresses learned at home. The VPN still needs to reach the computer, and Glide checks the same
+paired key. A [meeting point](#from-anywhere-with-your-own-server) is optional.
+
+**In 1.1**, tap the magnifying glass (**Find a Computer**) or press **⌘F**. Type part of a saved name or
+address. Tap the star for favorites only. Tap a result to connect, or press **Return** when your search
+has just one match.
+
+### Files on iPhone and iPad
+
+Open **More → Files** in the session. Choose **Send files…** or **Send photos…**. If the computer
+[shares its folders](#files-window), choose **Browse** followed by its name. Tap a file to download it,
+or open a folder and use its **More** menu to send files there or create a folder.
+
+- **In 1.1**, **Search this folder** filters the listed names. Tap **Select**, then **Select All** to pick
+  every downloadable match. Check the count and tap **Download**. Selected folders include all their contents,
+  even files whose names don't match. Changing the search or refreshing the folder clears the selection.
+- Choose **Received files** here or in **Settings** to open downloads or save them to Files or Photos.
+  They stay on this device until you delete them. In 1.1, use **Search received files** to find one by name.
+- Tap the cross beside the progress to cancel. If you leave Glide for more than 20 seconds, the transfer
+  waits until you return.
+
+### Frame rate and shortcuts (1.1)
+
+- Open **Settings → Frame rate**. **Automatic** uses your screen's maximum. Try **Up to 60 fps** or
+  **Up to 30 fps** on a slower connection. The limit applies to new connections. In a session,
+  **More → Connection → Show the numbers** compares **Actual** and **Requested** frame rate and resolution.
+- For a shortcut, choose **More → Send keys**. To keep favorites handy, tap **Keyboard** in the bar, then
+  the star above the keyboard. Tap up to three shortcuts, then **Done**. Tap a pinned shortcut to send it
+  or **Edit** to change the list. Glide keeps separate lists for Mac, Windows and Linux on this device.
 
 ## Every display at once
 
@@ -304,11 +369,8 @@ Files and folders go both ways over the session's encrypted connection ([PROTOCO
   Double-click folders to open them; drag files out to get them and in to put them there, or use the buttons.
   Nothing is overwritten. It needs this version on both computers. More:
   [The files of this computer in a window](#files-window).
-- **An iPhone or iPad:** in a session, *More ▸ Files* sends files or photos, and *Browse* with the computer's name shows its folders:
-  download from them, send into them, or make a new one. What arrives is under *Received files*, there and in the app's settings; from there open it, save it to
-  Files or Photos, or delete it. It stays on the device until you delete it. The cross beside the progress cancels. Leave Glide
-  for more than 20 seconds and a transfer waits until you are back.
-  Pictures go over the clipboard, too: **Paste** in the session's bar, and *More ▸ Copy from* with the computer's name.
+- **On an iPhone or iPad**, open **More → Files** to [send, browse or download files](#files-on-iphone-and-ipad).
+  For pictures you can also use **Paste** in the session bar or **More → Copy from** with the computer's name.
 - Progress shows as a line at the bottom of the viewer; **Ctrl+Alt+Shift+X** (or the tray menu, or
   the Mac menu's *Cancel File Transfer*) cancels.
 - **If the connection is lost,** a transfer waits up to 30 minutes and goes on where it was once Glide is
