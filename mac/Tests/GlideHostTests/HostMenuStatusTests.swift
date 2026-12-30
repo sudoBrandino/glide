@@ -17,6 +17,9 @@ import Testing
         s.dialDetail = Server.waitingForPairingText
         #expect(s.menuHeadline == "Waiting for pairing")
         #expect(s.menuToolTip.contains("Pair New Viewer…") && s.menuToolTip.contains("desktop.local:7420"))
+        s.managed = .init(summary: "Managed", pairingAllowed: false)
+        #expect(!s.menuToolTip.contains("Pair New Viewer") && s.menuToolTip.contains("disabled by your organization"))
+        s.managed = nil
         s.dialDetail = "connection refused"
         #expect(s.menuHeadline == "Connecting to desktop.local:7420…")
         #expect(s.menuToolTip.contains("connection refused"))

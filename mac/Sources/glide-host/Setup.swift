@@ -351,9 +351,11 @@ struct SetupView: View {
         let s = m.status
         let open = s.pairingUntil.map { $0 > Date() } ?? false
         let detail: String
-        if let g = s.managed, g.enrolled, !g.pairingAllowed {
-            // Managed: viewers come through Glide Cloud; nothing to pair.
-            return AnyView(Row(state: .done, title: "Viewers", detail: "Managed by \(g.orgName ?? "your organization"): people connect through Glide Cloud with their work account.") {
+        if let g = s.managed, !g.pairingAllowed {
+            let org = g.orgName ?? "your organization"
+            let message = g.enrolled ? "Managed by \(org): people connect through Glide Cloud with their work account."
+                : "Pairing is turned off by \(org)."
+            return AnyView(Row(state: g.enrolled ? .done : .waiting, title: "Viewers", detail: message) {
                 EmptyView()
             })
         }

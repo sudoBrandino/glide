@@ -106,7 +106,7 @@ fn pairing_text(v: &app::View, paired: usize) -> String {
         return if v.forced { "Your organization has turned this off." } else { "Turn on the switch above first." }.into();
     }
     let Some(s) = &v.status else {
-        return "Pairing will be available when this PC is ready.".into();
+        return "Glide is starting. Pairing will be available when this PC is ready.".into();
     };
     if !s.lan_allowed || !s.pairing_allowed {
         return "Your organization has turned off pairing.".into();
@@ -576,9 +576,11 @@ mod tests {
         let mut v = view(listening());
         assert!(pairing_text(&v, 0).contains("two minutes"));
         v.status = None;
-        assert!(pairing_text(&v, 0).contains("ready"));
+        assert!(pairing_text(&v, 0).contains("starting") && pairing_text(&v, 0).contains("ready"));
         v.allow = false;
         assert!(pairing_text(&v, 0).contains("switch"));
+        v.forced = true;
+        assert!(pairing_text(&v, 0).contains("organization"));
         let s = AgentStatus { pairing_left: Some(95), ..listening() };
         let t = pairing_text(&view(s), 0);
         assert!(t.contains("Add computer") && t.contains("type the code shown there into this PC"));

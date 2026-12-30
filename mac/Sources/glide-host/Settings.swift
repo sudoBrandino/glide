@@ -1060,13 +1060,13 @@ struct SettingsView: View {
             HStack {
                 if !m.allowControl {
                     note("Turn on “Allow this computer to be controlled” to pair a new device.")
+                } else if let g = s.managed, !g.pairingAllowed {
+                    note("Pairing is turned off by \(g.orgName ?? "your organization").")
                 } else if let who = s.pairingWith {
                     note("Pairing with “\(who)”: compare the code on both screens.")
                 } else if open, let until = s.pairingUntil {
                     let left = max(0, Int(until.timeIntervalSinceNow.rounded(.up)))
                     note(String(format: "Pairing is open for %d:%02d. Connect to this Mac in Glide on the other computer. If it isn’t listed, choose Add Computer. Confirm only if the codes match.", left / 60, left % 60) + PairingAnnouncement.why(s))
-                } else if let g = s.managed, !g.pairingAllowed {
-                    note("Pairing is turned off by \(g.orgName ?? "your organization"). Others connect through Glide Cloud.")
                 } else {
                     note("Open Glide on the other computer first. After you choose Pair New Viewer, you have two minutes to connect from there.")
                 }
