@@ -61,10 +61,13 @@ pub fn local_fallbacks(target: &str, names: &[String], found_at: Option<&str>, w
     let mut out: Vec<String> = Vec::new();
     let mut push = |addr: String| {
         let p = crate::net::parse_addr(&addr);
-        let h = p.rsplit_once(':').map_or(p.as_str(), |(h, _)| h).trim().trim_end_matches('.').to_ascii_lowercase();
-        if h != saved_host && !out.iter().any(|o| o.eq_ignore_ascii_case(&p)) {
-            out.push(p);
+        let Some((host, service)) = p.rsplit_once(':') else { return false };
+        let host = host.trim().trim_end_matches('.');
+        if (host.eq_ignore_ascii_case(&saved_host) && service == port_str) || out.iter().any(|o| o.eq_ignore_ascii_case(&p)) {
+            return false;
         }
+        out.push(p);
+        true
     };
     for n in names.iter().filter(|n| !is_local_name(n)) {
         push(format_host_port(n, port));
@@ -74,8 +77,15 @@ pub fn local_fallbacks(target: &str, names: &[String], found_at: Option<&str>, w
             push(format_host_port(&ip.to_string(), port));
         }
     }
-    for ip in wake_ips.iter().copied().filter(|ip| can_change(crate::peers::canonical(*ip))).take(4) {
-        push(format_host_port(&crate::peers::canonical(ip).to_string(), port));
+    // A card often repeats the last peer IP. Count only additional routes against the limit.
+    let mut cards = 0;
+    for ip in wake_ips.iter().copied().map(crate::peers::canonical) {
+        if can_change(ip) && push(format_host_port(&ip.to_string(), port)) {
+            cards += 1;
+            if cards == 4 {
+                break;
+            }
+        }
     }
     if let Some(bare) = bare_local_name(target) {
         push(format_host_port(&bare, port));
@@ -259,6 +269,16 @@ mod tests {
         // A `.local` mDNS name keeps its last private peer IP as a VPN fallback, never Tailscale/public.
         assert_eq!(found_at("studio.local:7420", peer("10.0.1.4:7420"), None).as_deref(), Some("10.0.1.4:7420"));
         assert_eq!(found_at("studio.local:7420", peer("100.100.1.2:7420"), Some("10.0.1.4:7420")).as_deref(), Some("10.0.1.4:7420"));
+    }
+
+    #[test]
+    fn local_fallbacks_count_distinct_routes_and_keep_other_paired_ports() {
+        let wake = [4, 4, 5, 5, 6, 7, 8, 9].map(|n| IpAddr::from([10, 0, 1, n]));
+        let others = ["STUDIO.local.:7422".into(), "studio.local:7421".into()];
+        assert_eq!(
+            local_fallbacks("studio.local:7422", &[], Some("10.0.1.4:7420"), &wake, &others),
+            ["10.0.1.4:7422", "10.0.1.5:7422", "10.0.1.6:7422", "10.0.1.7:7422", "10.0.1.8:7422", "studio:7422", "studio.local:7421"]
+        );
     }
 
     #[test]

@@ -12,6 +12,25 @@ extension SessionBusyTests {
     /// tunnel, and the Mac's own sockets, with a small meeting point in memory. With the real server:
     /// windows/src/away/end_to_end.rs.
     @Suite(.serialized) struct AwayCallTests {
+        @Test func onlyAUsableReplyFromTheAskedServerFinishesASocket() {
+            let server = AwayAddress(ip: "9.9.9.9", port: 3478)!, other = AwayAddress(ip: "9.9.9.9", port: 3479)!
+            let v6 = AwayAddress(ip: "2606:4700::1", port: 3478)!
+            func id(_ n: UInt8) -> Data { Data(repeating: n, count: 12) }
+            func reply(_ n: UInt8, _ first: UInt8) -> Data {
+                Data([1, 1, 0, 12, 0x21, 0x12, 0xa4, 0x42]) + id(n) + Data([0, 1, 0, 8, 0, 1, 0xc3, 0x50, first, 0, 0, 8])
+            }
+            var pending = [server: id(1), other: id(2), v6: id(3)]
+            func accept(_ d: Data, _ from: AwayAddress) -> AwayAddress? { AwayStun.answer(d, from: from, pending: &pending) }
+            #expect(accept(reply(1, 10), other) == nil)
+            #expect(accept(reply(2, 10), server) == nil)
+            #expect(accept(reply(1, 127), server) == nil)
+            #expect(accept(reply(3, 10), v6) == nil)
+            #expect(pending.count == 3)
+            #expect(accept(reply(2, 10), other) == AwayAddress(ip: "10.0.0.8", port: 50000))
+            #expect(accept(reply(1, 11), server) == nil)
+            #expect(pending == [v6: id(3)])
+        }
+
         /// Every socket is on 127.0.0.1 only, so macOS's firewall has nothing to ask.
         @Test func throughTheServer() throws {
             AwayUdp.onlyLoopback = true

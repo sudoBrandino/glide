@@ -35,7 +35,7 @@ public final class AwayCarrier: @unchecked Sendable {
     private var shuttle: AwayUdp?
     private var appPort: UInt16 = 0
     private var mine: [AwayAddress] = []
-    private var questions: [(id: Data, server: AwayAddress, answered: Bool)] = []
+    private var questions: [AwayAddress: Data] = [:]
     /// Raised when addresses are looked for again.
     private var search = 0
     private var flushing = false
@@ -225,8 +225,9 @@ public final class AwayCarrier: @unchecked Sendable {
                 tunnel.received(Self.now(), from: .direct(from), d)
             } else if d.first == UdpVideo.marker {
                 if appPort != 0, tunnel.knows(from) { shuttle?.send(d, to: AwayAddress(ip: [127, 0, 0, 1], port: appPort)) }
-            } else if AwayStun.isMessage(d) {
-                answered(d)
+            } else if AwayStun.isMessage(d), let a = AwayStun.answer(d, from: from, pending: &questions), !mine.contains(a) {
+                mine.append(a)
+                tell()
             }
         }
         flush()
@@ -254,7 +255,7 @@ public final class AwayCarrier: @unchecked Sendable {
         tell()
 
         search += 1
-        questions = []
+        questions = [:]
         let this = search, names = line.welcome.stun
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var servers: [AwayAddress] = []
@@ -266,29 +267,19 @@ public final class AwayCarrier: @unchecked Sendable {
             let found = servers
             self?.queue.async { [weak self] in
                 guard let self, self.search == this, !self.done else { return }
-                self.questions = found.map { (AwayPair.random().prefix(AwayStun.idSize), $0, false) }
-                self.ask(this, try: 0)
+                for server in found where (server.isIPv6 ? self.udp6 : self.udp4) != nil {
+                    self.questions[server] = AwayPair.random().prefix(AwayStun.idSize)
+                }
+                self.ask(this, attempt: 0)
             }
         }
     }
 
-    private func ask(_ this: Int, try n: Int) {
-        guard search == this, !done, n < Self.stunTries.count else { return }
-        let left = questions.filter { q in !questions.contains { $0.answered && $0.server.isIPv6 == q.server.isIPv6 } }
-        guard !left.isEmpty else { return }
-        for q in left { send(AwayStun.question(q.id), to: q.server) }
-        queue.asyncAfter(deadline: .now() + Self.stunTries[n]) { [weak self] in self?.ask(this, try: n + 1) }
-    }
-
-    private func answered(_ d: Data) {
-        for i in questions.indices {
-            guard let a = AwayStun.address(d, id: questions[i].id) else { continue }
-            questions[i].answered = true
-            if a.maySend, !mine.contains(a) {
-                mine.append(a)
-                tell()
-            }
-        }
+    private func ask(_ this: Int, attempt n: Int) {
+        guard search == this, !done, !questions.isEmpty else { return }
+        guard n < Self.stunTries.count else { questions = [:]; return }
+        for (server, id) in questions { send(AwayStun.question(id), to: server) }
+        queue.asyncAfter(deadline: .now() + Self.stunTries[n]) { [weak self] in self?.ask(this, attempt: n + 1) }
     }
 
     private func tell() { tunnel.setAddresses(mine) }

@@ -148,17 +148,22 @@ connection to the server ends. A **direct** path is a pair of one local UDP sock
 2. Then each side opens one UDP socket for IPv4 and one for IPv6, if it has them, sends its own addresses on them as `Addresses`,
    asks the STUN servers for its outside address (RFC 8489 Binding, up to 3 tries each) and sends what it learns in another `Addresses`. A
    question is padded with `SOFTWARE` to 48 bytes: `glide-meet` never answers with more bytes than it was asked with.
+   For each socket, take the first usable mapping of its own address family from the queried server address and
+   port with the matching transaction ID. Other replies don't stop retries.
 3. Each side sends a small `Ping` (no padding, 34 bytes) to every address of the other: every 100 ms for 2 s, every 500 ms until 10 s
    have passed, then every 5 s. It also pings an address that a valid packet came from. It keeps at most 8 addresses that it was
-   told and 4 that it found, and drops further ones.
+   told and 4 that it found. When full, an unproven address can make room for a new one after 10 s without
+   a new advertisement or a matching `Pong`. Restarting probes alone doesn't reset that time.
 4. A `Ping` is answered with a `Pong` where it came from. When a `Pong` with the right `id` comes from the address its `Ping` went to, the
    side sends one more `Ping` there, padded to 1200 bytes (again every 250 ms, up to 4 times). Its `Pong` **proves** the path for that side:
    it works both ways and carries full packets. Nothing else does, however valid: the source of a packet can be forged, and only
-   somebody who receives at that address knows the `id`.
+   somebody who receives at that address knows the `id`. An unanswered probe expires after 2.5 s. If the entire
+   burst was lost, a fresh small round trip can start another burst once the last full probe expires.
 5. Each side chooses for itself where it sends: a proven direct path before the relay, the fastest of several. The two may
    differ for a while.
 6. On the chosen direct path a side pings every 500 ms. When no `Pong` to one of them has arrived on it for 2.5 s, the path is no longer
-   proven, the side goes back to the relay, and starts again at 2.
+   proven, the side goes back to the relay, and starts again at 2. When a path dies, including a relay whose
+   connection closes, its outstanding reliable data is queued for retransmission on the next available path.
 7. A tunnel on which nothing arrives for 10 s, or without any path for 10 s, is over.
 
 **Addresses never sent to:** port below 1024, unspecified (`0.0.0.0/8`, `::`), loopback, multicast, broadcast, link-local
