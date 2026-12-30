@@ -11,14 +11,12 @@ enum CaptureChanges {
         return max(callbackUs, previousUs + 1)
     }
 
-    /// Empty means skip this sample. Nil means use the whole image (a hybrid pixel
-    /// diff can still narrow it down). The first picture always needs a full update.
+    /// An empty list is not proof that a complete sample is unchanged. Nil means use
+    /// the whole image. A hybrid comparison can still prove that no pixels changed.
     static func regions(_ attachment: Any?, first: Bool, hybrid: Bool, size: CGSize) -> [CGRect]? {
-        guard !first, let raw = attachment as? NSArray else { return nil }
-        if raw.count == 0 { return [] }
         // Only hybrid sends patches. For highly fragmented updates, compare the
         // whole image instead of walking an unbounded list on the capture queue.
-        guard hybrid, raw.count <= 256 else { return nil }
+        guard !first, hybrid, let raw = attachment as? NSArray, (1...256).contains(raw.count) else { return nil }
         let frame = CGRect(origin: .zero, size: size)
         var rects: [CGRect] = []
         rects.reserveCapacity(raw.count)

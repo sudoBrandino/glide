@@ -704,7 +704,6 @@ final class VideoPipeline: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
               let raw = info[.status] as? Int, let status = SCFrameStatus(rawValue: raw), status == .complete,
               let pb = CMSampleBufferGetImageBuffer(sb) else { return }
         let sckRects = CaptureChanges.regions(info[.dirtyRects], first: latest == nil, hybrid: hybrid, size: frameSize)
-        if sckRects?.isEmpty == true { return }  // cursor-only update
         let us = CaptureChanges.timeUs(seconds: CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb)),
                                       callbackUs: cbUs, previousUs: latest?.us)
         // Start encoding right away; the pixel diff runs asynchronously on `diffQueue` while the

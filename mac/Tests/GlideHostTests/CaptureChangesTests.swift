@@ -7,14 +7,15 @@ import Testing
     private let size = CGSize(width: 128, height: 64)
     private let patch = CGRect(x: 8, y: 12, width: 16, height: 20)
 
-    @Test func firstFrameAndCursorOnlyUpdates() {
+    @Test func firstFrameAndEmptyListsUseTheWholeImage() {
         for hybrid in [true, false] {
             let empty = NSArray()
             #expect(CaptureChanges.regions(empty, first: true, hybrid: hybrid, size: size) == nil)
-            #expect(CaptureChanges.regions(empty, first: false, hybrid: hybrid, size: size) == [])
+            #expect(CaptureChanges.regions(empty, first: false, hybrid: hybrid, size: size) == nil)
             #expect(CaptureChanges.regions(nil, first: false, hybrid: hybrid, size: size) == nil)
         }
         let raw = [patch.dictionaryRepresentation]
+        #expect(CaptureChanges.regions(raw, first: true, hybrid: true, size: size) == nil)
         #expect(CaptureChanges.regions(raw, first: false, hybrid: false, size: size) == nil)
         #expect(CaptureChanges.regions(raw, first: false, hybrid: true, size: size) == [patch])
     }

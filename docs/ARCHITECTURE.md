@@ -117,7 +117,7 @@ else uses TCP. See [Transport and security](#transport-and-security).
   on demand for the 4:4:4 encoder.
 
 Capture runs on a single serial `glide.video` queue. The first complete sample always supplies
-a full picture. Only later can an empty list of changes indicate a cursor-only update. Missing,
+a full picture. On subsequent complete samples, missing, empty,
 malformed or overly fragmented regions fall back to the whole picture. The newest sample
 replaces any older capture still waiting for the encoder. In hybrid mode the host starts a
 pixel comparison in parallel with encoding.
