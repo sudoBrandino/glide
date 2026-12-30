@@ -496,8 +496,12 @@ final class InputInjector {
     /// capitals, and ignores any later input.
     func releaseAll(final: Bool = false) {
         endScrollGesture()
+        scroller = ScrollConverter()
         liftPen()
         for b in heldButtons.sorted() { mouseButton(b, down: false) }
+        // The next capture starts a new click sequence, with no fractional motion left over.
+        clicks.reset()
+        deltas.reset()
         for k in heldSystemKeys.sorted() { if let s = HIDKeymap.SystemKey(rawValue: k) { systemKey(s, down: false) } }
         // Before the key-ups, so a held Caps Lock key's flagsChanged doesn't post it on again.
         let capsOff = final && capsOn

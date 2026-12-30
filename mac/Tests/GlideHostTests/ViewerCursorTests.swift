@@ -29,6 +29,23 @@ import Testing
         #expect(c.visible && c.shape == nil)
     }
 
+    @Test func pairingRecoveryKeepsTheSameIDAndHonorsTheNextHostPosition() {
+        var cursor = ViewerCursor()
+        cursor.receive(clear, id: 42)
+        cursor.visible = false
+        #expect(!cursor.recover(relative: false, blocked: true))
+        #expect(cursor.recover(relative: false, blocked: false))
+        #expect(cursor.visible && cursor.shape == nil)
+        cursor.reference(42)
+        #expect(cursor.shape?.bgra == clear.bgra)
+        #expect(cursor.recover(relative: false, blocked: false))
+        cursor.visible = false
+        cursor.receive(ink, id: 42)
+        #expect(!cursor.visible && cursor.shape?.bgra == ink.bgra)
+        cursor.visible = true
+        #expect(!cursor.recover(relative: false, blocked: false))
+    }
+
     @Test func noRecoveryWhileLockedOrOnAProtectedScreen() {
         var c = ViewerCursor()
         c.receive(clear, id: 6)

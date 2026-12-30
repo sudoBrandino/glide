@@ -160,6 +160,7 @@ public struct ScrollAccumulator {
     /// Touchpad / precise points per notch (the host scrolls 48 px per precise notch, §3.6).
     public var pointsPerNotch: Double = 48
     private var rest = (x: 0.0, y: 0.0)
+    private var lastPrecise: Bool?
 
     public init() {}
 
@@ -168,14 +169,20 @@ public struct ScrollAccumulator {
     /// content down = scroll up, which is `MouseWheel` dy > 0; positive X = content right = scroll
     /// left, so dx is negated. nil when nothing reaches 1/120 notch yet.
     public mutating func add(dx: Double, dy: Double, precise: Bool) -> (dx: Float, dy: Float)? {
-        guard dx.isFinite, dy.isFinite else { return nil }
-        let k = precise ? 1 / pointsPerNotch : 1
-        rest.x += -dx * k
-        rest.y += dy * k
-        let qx = (rest.x * 120).rounded(.towardZero), qy = (rest.y * 120).rounded(.towardZero)
+        guard dx.isFinite, dy.isFinite, dx != 0 || dy != 0 else { return nil }
+        // Keep the remainder in wheel units. At 48 points per notch, each point is exactly
+        // 2.5 units. A trackpad's last fraction mustn't turn a wheel detent into 119 units.
+        let units = precise ? 120 / pointsPerNotch : 120
+        let x = -dx * units, y = dy * units
+        guard units > 0, x.isFinite, y.isFinite else { return nil }
+        if lastPrecise != precise { rest = (0, 0) }
+        lastPrecise = precise
+        rest.x += x
+        rest.y += y
+        let qx = rest.x.rounded(.towardZero), qy = rest.y.rounded(.towardZero)
         guard qx != 0 || qy != 0 else { return nil }
-        rest.x -= qx / 120
-        rest.y -= qy / 120
+        rest.x -= qx
+        rest.y -= qy
         let lim = Double(ClientMessage.maxWheelNotches) / 2
         return (Float(min(max(qx / 120, -lim), lim)), Float(min(max(qy / 120, -lim), lim)))
     }

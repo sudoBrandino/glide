@@ -50,8 +50,6 @@ final class VideoView: NSView {
     /// The files being dragged over the video can be dropped.
     private var dropAllowed = false
     private var hostShape: HostCursorShape?
-    /// The button whose down took the keyboard back: its up isn't sent either.
-    private var captureClickButton: Int?
     private var hostCursorVisible = true
     private var cursor: NSCursor = .arrow
     private static let blankCursor: NSCursor = {
@@ -207,6 +205,7 @@ final class VideoView: NSView {
     /// was kept. Main thread.
     @discardableResult
     func endStream(keepLastFrame: Bool) -> Bool {
+        resetPointer()
         let kept = formatLock.withLock { () -> Bool in
             streamHasFrame = false
             guard keepLastFrame, lastFrame != nil else {
@@ -262,6 +261,7 @@ final class VideoView: NSView {
     var pointerLocked = false {
         didSet {
             guard pointerLocked != oldValue else { return }
+            pointerState.stopScrolling()
             if pointerLocked {
                 // Over the picture, so that motion and clicks keep coming here.
                 if let w = window, let main = NSScreen.screens.first {
@@ -358,7 +358,7 @@ final class VideoView: NSView {
         }
         let p = convert(e.locationInWindow, from: nil)
         // A drag that began on the picture goes on over the controls.
-        let dragging = NSEvent.pressedMouseButtons != 0
+        let dragging = !pointerState.buttons.isEmpty
         guard dragging || releasing || takesPointer && isUnderPointer else { return }
         let onControls = input?.pointerSeen(at: p, dragging: dragging) ?? false
         guard active, videoSize.width > 0, dragging || !onControls else { return }
@@ -367,30 +367,24 @@ final class VideoView: NSView {
         input?.pointerMoved(x: n.x, y: n.y)
     }
 
-    /// Pressed here and not released yet.
-    private var heldButtons: Set<UInt8> = []
+    private var pointerState = ViewerPointer()
 
-    /// The picture goes away: whether a button was held on it. Its release won't come through here.
-    func forgetHeldButtons() -> Bool {
-        defer { heldButtons = [] }
-        return !heldButtons.isEmpty
+    /// When the picture goes away, tell the session if a button still needs releasing.
+    @discardableResult
+    func resetPointer() -> Bool {
+        defer { pointerState = ViewerPointer() }
+        return !pointerState.buttons.isEmpty
     }
 
     private func button(_ e: NSEvent, _ b: UInt8, _ down: Bool) {
         guard active else { return }
-        if down, input?.clickToCapture() == true {
-            captureClickButton = e.buttonNumber
-            return
-        }
-        if !down, captureClickButton == e.buttonNumber {
-            captureClickButton = nil
-            return
-        }
+        if down, input?.clickToCapture() == true { return }
         if b == 0, pen(e, touches: down) { return }
+        guard pointerState.button(b, down: down) else { return }
         // The driver made a click of a barrel button. While the pen counts as near, it would pull the pointer back.
         if b != 0, e.subtype == .tabletPoint { input?.penLeft() }
-        pointer(e, releasing: !down)
-        if down { heldButtons.insert(b) } else { heldButtons.remove(b) }
+        // With a locked pointer, only movement events carry relative motion.
+        if !pointerLocked { pointer(e, releasing: !down) }
         input?.mouseButton(b, down: down)
     }
 
@@ -426,13 +420,14 @@ final class VideoView: NSView {
 
     override func mouseMoved(with e: NSEvent) { if !pen(e, touches: false) { pointer(e) } }
     override func mouseExited(with e: NSEvent) {
+        pointerState.stopScrolling()
         let dragging = NSEvent.pressedMouseButtons != 0
         _ = input?.pointerSeen(at: nil, dragging: dragging)
         if !dragging { input?.penLeft() }
     }
-    override func mouseDragged(with e: NSEvent) { if !pen(e, touches: true) { pointer(e) } }
-    override func rightMouseDragged(with e: NSEvent) { pointer(e) }
-    override func otherMouseDragged(with e: NSEvent) { pointer(e) }
+    override func mouseDragged(with e: NSEvent) { if !pen(e, touches: true), pointerState.buttons.contains(0) { pointer(e) } }
+    override func rightMouseDragged(with e: NSEvent) { if pointerState.buttons.contains(1) { pointer(e) } }
+    override func otherMouseDragged(with e: NSEvent) { if let b = otherButton(e), pointerState.buttons.contains(b) { pointer(e) } }
     override func mouseDown(with e: NSEvent) { if active { button(e, 0, true) } else { super.mouseDown(with: e) } }
     override func mouseUp(with e: NSEvent) { if active { button(e, 0, false) } else { super.mouseUp(with: e) } }
     override func rightMouseDown(with e: NSEvent) { if active { button(e, 1, true) } else { super.rightMouseDown(with: e) } }
@@ -447,8 +442,32 @@ final class VideoView: NSView {
     }
 
     override func scrollWheel(with e: NSEvent) {
-        guard active else { super.scrollWheel(with: e); return }
-        input?.scrolled(dx: Double(e.scrollingDeltaX), dy: Double(e.scrollingDeltaY), precise: e.hasPreciseScrollingDeltas)
+        guard active else { pointerState.stopScrolling(); super.scrollWheel(with: e); return }
+        let p = convert(e.locationInWindow, from: nil)
+        guard takesPointer, videoSize.width > 0,
+              pointerLocked || (isUnderPointer && bounds.contains(p) && input?.isOverControls(p) != true) else {
+            pointerState.stopScrolling()
+            return
+        }
+        if e.phase.contains(.cancelled) || e.momentumPhase.contains(.cancelled) {
+            pointerState.stopScrolling()
+            return
+        }
+        let event: ViewerPointer.ScrollEvent
+        if e.momentumPhase.isEmpty && e.phase.isEmpty { event = .wheel }
+        else if e.momentumPhase.isEmpty && e.phase.contains(.began) { event = .began }
+        else { event = .continued }
+        let action = pointerState.scroll(event)
+        defer { if e.momentumPhase.contains(.ended) { pointerState.stopScrolling() } }
+        guard action != .ignore else { return }
+        // The pointer may already have been here when the picture appeared. Never use a
+        // scroll event's deltas as relative mouse motion or pull a drag back to this display.
+        if action == .position, !pointerLocked, pointerState.buttons.isEmpty {
+            let n = PointerMath.normalize(p, in: videoRect, scale: window?.backingScaleFactor ?? 2)
+            input?.pointerMoved(x: n.x, y: n.y)
+        }
+        let dx = Double(e.scrollingDeltaX), dy = Double(e.scrollingDeltaY)
+        if dx != 0 || dy != 0 { input?.scrolled(dx: dx, dy: dy, precise: e.hasPreciseScrollingDeltas) }
     }
 
     // Keys are taken by KeyCapture before they get here; don't beep for the ones it lets through

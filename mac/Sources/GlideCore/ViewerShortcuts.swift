@@ -216,7 +216,10 @@ public struct ShortcutKeyFilter {
     public init(bindings: ShortcutBindings = .ansi) { self.bindings = bindings }
 
     /// A non-modifier key went down (`flags`: the event's modifier flags).
-    public mutating func keyDown(_ code: UInt16, flags: UInt64) -> [Output] {
+    public mutating func keyDown(_ code: UInt16, flags: UInt64, isRepeat: Bool = false) -> [Output] {
+        // A key held across a focus change, a menu or a reconnect belongs to the old capture.
+        // Its repeats must neither type here nor trigger a session shortcut.
+        if isRepeat && !forwarded.contains(code) { return [] }
         if swallowed.contains(code) { return [] }  // auto-repeat of a shortcut key
         if let s = bindings.match(keyCode: code, flags: flags) {
             // The key was already down on the PC (held before the chord, now repeating): release
@@ -224,8 +227,7 @@ public struct ShortcutKeyFilter {
             var out: [Output] = []
             if forwarded.remove(code) != nil { out.append(.send(keyCode: code, down: false)) }
             swallowed.insert(code)
-            swallowed.formUnion(heldBack)
-            heldBack.removeAll()
+            discardPendingModifiers()
             out.append(.shortcut(s))
             return out
         }
@@ -274,6 +276,19 @@ public struct ShortcutKeyFilter {
         forwarded.formUnion(heldBack)
         heldBack.removeAll()
         return out
+    }
+
+    private mutating func discardPendingModifiers() {
+        swallowed.formUnion(heldBack)
+        heldBack.removeAll()
+    }
+
+    /// The screen stopped or resumed taking input. A drag can't cross the gap, and a
+    /// held-back modifier mustn't turn into a fresh tap on the new screen. Keep tracking
+    /// forwarded keys so the input gate can see their releases.
+    public mutating func screenChanged() {
+        buttons.removeAll()
+        discardPendingModifiers()
     }
 
     /// A mouse button went down or up in the session. Sends the held-back modifiers first (they

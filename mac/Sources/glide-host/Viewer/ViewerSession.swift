@@ -2085,11 +2085,16 @@ final class ViewerSession: NSObject, KeySink {
         appliedHostState = s
         if returning { recoverCursor() }
         viewerLog("the host's screen: \(s.screen), shown \(s.access.contains(.shown)), input \(s.access.contains(.input))")
-        if inputGate.setOpen(s.access.contains(.input)) {
+        let open = s.access.contains(.input)
+        if open != inputGate.isOpen {
+            keys.screenChanged()
+            for w in windows { w.video.resetPointer() }
+        }
+        if inputGate.setOpen(open) {
             channel?.send(ClientMessage.releaseAll.encoded)
             scroll.reset()
+            pcInput.forgetHeld()
             viewerPen.release()
-            if penDown { keys.mouseButton(0, down: false) }
             penDown = false
         }
         lookAtPads()
@@ -2251,6 +2256,7 @@ final class ViewerSession: NSObject, KeySink {
     private func setRelativeMouse(_ on: Bool) {
         guard on != relativeMouse else { return }
         relativeMouse = on
+        pcInput.resetMotion()
         updatePointerLock()
         if !on { recoverCursor() }
         renderControls()
@@ -2320,7 +2326,7 @@ final class ViewerSession: NSObject, KeySink {
     /// A side window's picture is over. The last one stays, dimmed.
     private func finish(_ w: SessionWindow) {
         penLeft(w)
-        if w.video.forgetHeldButtons() { releaseAll() }
+        if w.video.resetPointer() { releaseAll() }
         guard w !== main, let feed = w.feed else { return }
         feeds[feed.stream] = nil
         feed.end()
@@ -2697,6 +2703,7 @@ final class ViewerSession: NSObject, KeySink {
         hostDisplay = nil
         setRelativeMouse(false)
         pcInput = ViewerInput()
+        keys.reset()
         rttText = ""
         rttMs = nil
         scroll.reset()
@@ -2869,7 +2876,9 @@ final class ViewerSession: NSObject, KeySink {
     private func releaseAll() {
         if !secureScreenShown { send(.releaseAll) }
         secure?.forgetHeld()
+        for w in windows { w.video.resetPointer() }
         scroll.reset()
+        pcInput.forgetHeld()
         keys.reset()
         inputGate.forgetHeld()
         viewerPen.release()
@@ -2936,7 +2945,7 @@ final class ViewerSession: NSObject, KeySink {
     func sendKey(usage: UInt16, down: Bool, capsLetter: Bool, happened: TimeInterval?) {
         if let secure, !secure.key(usage, down: down, capsLetter: capsLetter, happened: happened) { return }
         if usage == ViewerInput.numLockUsage, pcInput.caps.contains(.locks) {
-            if inputGate.isOpen, pcInput.numLockKey(down: down) { syncLocks() }
+            if inputGate.key(usage, down: down), pcInput.numLockKey(down: down) { syncLocks() }
             return
         }
         if inputGate.key(usage, down: down) { send(.key(usage: usage, down: down)) }
@@ -3024,9 +3033,10 @@ final class ViewerSession: NSObject, KeySink {
     }
 
     func scrolled(dx: Double, dy: Double, precise: Bool) {
-        if capturingKeys { keys.flushModifiers() }
         guard inputReachesScreen, secure?.movedBy() != false else { return }
-        if let n = scroll.add(dx: dx, dy: dy, precise: precise) { send(pcInput.scroll(dx: n.dx, dy: n.dy, precise: precise)) }
+        guard let n = scroll.add(dx: dx, dy: dy, precise: precise) else { return }
+        if capturingKeys { keys.flushModifiers() }
+        send(pcInput.scroll(dx: n.dx, dy: n.dy, precise: precise))
     }
 
     func clickToCapture() -> Bool {
@@ -3212,6 +3222,8 @@ extension ViewerSession: SecureSessionOwner {
     func secureBlocked() {
         setBlocked(true)
         channel?.send(ClientMessage.releaseAll.encoded)
+        keys.screenChanged()
+        pcInput.forgetHeld()
         scroll.reset()
         inputGate.forgetHeld()
         viewerPen.release()
@@ -3224,6 +3236,7 @@ extension ViewerSession: SecureSessionOwner {
     func secureSetupClosed() { recoverCursor() }
 
     func secureUnblocked() {
+        keys.screenChanged()
         clipSync?.look()  // what was copied until now stays here
         setBlocked(false)
         recoverCursor()

@@ -289,6 +289,20 @@ private func viewerMessageTests() throws {
 private func near(_ a: Float, _ b: Float) -> Bool { abs(a - b) < 1e-6 }
 
 private func viewerPointerTests() {
+    var p = ViewerPointer()
+    check(!p.button(0, down: false), "pointer: the keyboard recapture click has no remote up")
+    check(p.button(0, down: true) && !p.button(0, down: true) && p.button(3, down: true)
+          && p.button(0, down: false) && p.buttons == [3], "pointer: each button owns its drag independently")
+    p = ViewerPointer()
+    check(!p.button(3, down: false) && p.button(3, down: true) && p.button(3, down: false), "pointer: late release and fresh click")
+    var input = ViewerInput()
+    input.caps = .all
+    _ = input.numLockKey(down: true)
+    _ = input.motion(dx: 0.75, dy: -0.75)
+    input.forgetHeld()
+    check(!input.numLock && input.numLockKey(down: true) && input.numLock, "viewer: Clear works after its release went elsewhere")
+    check(input.motion(dx: 0.5, dy: -0.5).isEmpty && input.motion(dx: 0.5, dy: -0.5).count == 1,
+          "pointer: a new lock starts without leftover motion")
     // Window 960x540 pt on a 2x screen showing a 1920x1080 stream 1:1.
     let r = PointerMath.fitRect(content: CGSize(width: 1920, height: 1080), in: CGRect(x: 0, y: 0, width: 960, height: 540))
     check(r == CGRect(x: 0, y: 0, width: 960, height: 540), "pointer: exact fit")
@@ -332,6 +346,13 @@ func videoRectTests() {
 }
 
 private func viewerScrollTests() {
+    var p = ViewerPointer()
+    check(p.scroll(.continued) == .ignore && p.scroll(.began) == .position && p.scroll(.continued) == .follow,
+          "scroll: position once at the start of a gesture")
+    p.stopScrolling()
+    check(p.scroll(.continued) == .ignore, "scroll: momentum doesn't follow the pointer to another window")
+    check(p.scroll(.began) == .position && p.scroll(.wheel) == .position && p.scroll(.continued) == .ignore,
+          "scroll: the wheel takes over from the trackpad")
     var s = ScrollAccumulator()
     var o = s.add(dx: 0, dy: 1, precise: false)
     check(o?.dx == 0 && o?.dy == 1, "scroll: wheel up one line -> dy +1 (scroll up)")
@@ -340,11 +361,19 @@ private func viewerScrollTests() {
     o = s.add(dx: 0, dy: -24, precise: true)
     check(o.map { near($0.dy, -0.5) } == true, "scroll: 24 pt touchpad -> half a notch")
     check(s.add(dx: 0, dy: 0.1, precise: true) == nil, "scroll: under 1/120 notch is held back")
+    o = s.add(dx: 0, dy: -1, precise: false)
+    check(o?.dy == -1, "scroll: leftover trackpad motion can't shorten a wheel notch")
+    _ = s.add(dx: 0.005, dy: 0, precise: false)
+    check(s.add(dx: 0.2, dy: 0, precise: true) == nil, "scroll: the trackpad starts without the wheel's fraction")
+    check(s.add(dx: 0, dy: 0, precise: false) == nil && s.add(dx: 0.2, dy: 0, precise: true)?.dx == -1.0 / 120,
+          "scroll: zero deltas don't interrupt slow horizontal motion")
     s.reset()
     var total: Float = 0
     for _ in 0..<48 { if let v = s.add(dx: 0, dy: 1, precise: true) { total += v.dy } }
     check(abs(total - 1) <= 1.0 / 120 + 1e-5, "scroll: 48 × 1 pt adds up to one notch (\(total))")
     check(s.add(dx: .nan, dy: 1, precise: false) == nil, "scroll: NaN ignored")
+    check(s.add(dx: .greatestFiniteMagnitude, dy: 1, precise: true) == nil && s.add(dx: 0, dy: 48, precise: true)?.dy == 1,
+          "scroll: an overflow doesn't poison later events")
 }
 
 // The Connections window's model (ViewerConnections.swift), mirroring windows/src/connections.rs.

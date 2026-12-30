@@ -169,6 +169,8 @@ final class KeyCapture {
     /// Sends the held-back Control/Option/Shift presses before a click or scroll they apply to.
     func flushModifiers() { deliver(filter.flush()) }
 
+    func screenChanged() { filter.screenChanged() }
+
     /// Modifiers that are down right now, e.g. when the window becomes key: fed to the filter as
     /// presses (duplicates are ignored there). Per-key state, so only the side really held is
     /// pressed and its later release clears it.
@@ -184,7 +186,7 @@ final class KeyCapture {
     func mouseButton(_ button: UInt8, down: Bool) { deliver(filter.pointerButton(button, down: down)) }
 
     /// One key event. Returns true when it was consumed here (sent to the host, or a shortcut).
-    func handleKey(code: UInt16, type: CGEventType, flags: UInt64, happened: TimeInterval?) -> Bool {
+    func handleKey(code: UInt16, type: CGEventType, flags: UInt64, isRepeat: Bool, happened: TimeInterval?) -> Bool {
         guard let sink else { return false }
         guard sink.capturingKeys else {
             // Whatever was held back or swallowed is moot once keys stay on this Mac.
@@ -195,7 +197,7 @@ final class KeyCapture {
         switch type {
         case .keyDown:
             if sink.stopsTyping(code, down: true) { return true }
-            deliver(filter.keyDown(code, flags: flags), caps: caps, happened: happened)
+            deliver(filter.keyDown(code, flags: flags, isRepeat: isRepeat), caps: caps, happened: happened)
             return true
         case .keyUp:
             if sink.stopsTyping(code, down: false) { return true }
@@ -242,7 +244,8 @@ final class KeyCapture {
         case .flagsChanged: type = .flagsChanged
         default: return false
         }
-        return handleKey(code: e.keyCode, type: type, flags: UInt64(e.modifierFlags.rawValue), happened: e.timestamp)
+        return handleKey(code: e.keyCode, type: type, flags: UInt64(e.modifierFlags.rawValue),
+                         isRepeat: type == .keyDown && e.isARepeat, happened: e.timestamp)
     }
 
     /// From the tap callback (main run loop).
@@ -258,7 +261,9 @@ final class KeyCapture {
         }
         let code = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
         // NSEvent knows the unit of the event's time.
-        return handleKey(code: code, type: type, flags: event.flags.rawValue, happened: NSEvent(cgEvent: event)?.timestamp)
+        return handleKey(code: code, type: type, flags: event.flags.rawValue,
+                         isRepeat: type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
+                         happened: NSEvent(cgEvent: event)?.timestamp)
     }
 }
 
