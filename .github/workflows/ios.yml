@@ -24,6 +24,11 @@ on:
       - "tools/mock_host.py"
       - ".github/workflows/ios.yml"
   workflow_dispatch:
+    inputs:
+      intel_simulator:
+        description: Use a hosted Intel Mac for the same simulator tests if Apple silicon runners are unavailable
+        type: boolean
+        default: false
 
 concurrency:
   group: ios-${{ github.ref }}
@@ -73,7 +78,7 @@ jobs:
     name: App (simulators)
     needs: logic
     if: github.event_name != 'pull_request'
-    runs-on: macos-latest
+    runs-on: ${{ inputs.intel_simulator && 'macos-26-intel' || 'macos-latest' }}
     timeout-minutes: 75
     env:
       OUT: ${{ github.workspace }}/out
