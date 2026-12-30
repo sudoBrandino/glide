@@ -26,6 +26,8 @@ once() {
 
 # Search and selection must not request downloads. Only the final Download does.
 once "$host" 'folders: <- get '
+# The host must also see the receiver acknowledge the completed download.
+once "$host" 'finished: done '
 for m in "MouseButton L down" "MouseButton R down" "Key usage=0x29 down" "Text 'g'" "Key usage=0x2B down" "Key usage=0x14 down"; do
   expect "$host" "$m"
 done

@@ -44,7 +44,9 @@ func checkFileSearch(in app: XCUIApplication, open: (String) throws -> Void, sho
     XCTAssertFalse(try button("Download 0").isEnabled)
     try button("Select All").tap()
     try button("Download 2").tap()
-    guard app.staticTexts["Received 2 items"].waitForExistence(timeout: 15) else {
+    // At 100% the receiver can still be flushing the files to disk. Give the
+    // receipt the same 60 seconds the mock host allows for FileDone.
+    guard app.staticTexts["Received 2 items"].waitForExistence(timeout: 60) else {
         throw MissingFileControl(name: "Received 2 items")
     }
     try close()
