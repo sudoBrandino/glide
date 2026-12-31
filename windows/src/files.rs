@@ -3634,7 +3634,8 @@ pub(crate) mod tests {
         fs::remove_dir_all(d).unwrap();
     }
 
-    #[cfg(unix)]
+    // Macs refuse such names.
+    #[cfg(target_os = "linux")]
     #[test]
     fn collect_known_keeps_distinct_native_names_with_the_same_lossy_text() {
         use std::os::unix::ffi::OsStrExt;
