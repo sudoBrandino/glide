@@ -7,6 +7,31 @@ import Testing
     private let ink = Data([0, 0, 0, 0, 0, 0, 0, 1])
     private let clear = Data([1, 2, 3, 0, 4, 5, 6, 0])
 
+    @Test func pairingInTheBackgroundRecoversOnceOnReturn() {
+        var cursor = ViewerCursor(hasKeyboard: false)
+        #expect(cursor.move(visible: false) == true)
+        #expect(cursor.keyboard(here: true) == true)
+        #expect(cursor.recover(relative: false, blocked: false) == true)
+        #expect(cursor.visible)
+
+        // A new hide wins even if another display of this session becomes key.
+        #expect(cursor.move(visible: false) == true)
+        #expect(cursor.keyboard(here: true) == false)
+        #expect(!cursor.visible)
+    }
+
+    @Test func foregroundStreamWaitsForAnActualReturn() {
+        var cursor = ViewerCursor(hasKeyboard: true)
+        let empty = cursor.shapes.define(8, w: 2, h: 1, hotX: 0, hotY: 0, bgra: clear)
+        #expect(empty != nil)
+        #expect(cursor.keyboard(here: true) == false)
+        #expect(cursor.keyboard(here: false) == false)
+        #expect(cursor.keyboard(here: true) == true)
+        #expect(cursor.recover(relative: false, blocked: false) == true)
+        #expect(cursor.visible && cursor.shapes.current == nil)
+        #expect(cursor.shapes.select(8) == empty)
+    }
+
     @Test func returnRestoresTheArrowWithoutForgettingReferences() {
         var c = ViewerCursor()
         let first = c.shapes.define(4, w: 2, h: 1, hotX: 1, hotY: 0, bgra: ink)
