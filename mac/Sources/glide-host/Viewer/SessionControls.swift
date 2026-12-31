@@ -4,11 +4,12 @@ import GlideCore
 // The visible controls of a session window, drawn from GlideCore's `SessionMenu`: the Controls menu,
 // the title bar's Controls button, the full-screen connection bar and the stats overlay.
 
-/// An `NSMenu` from the model's items. Every item runs `perform` with its command.
+/// The Controls pop-up adds local help. The Connection menu shares only its command submenus.
 enum SessionMenuBuilder {
-    static func menu(_ items: [SessionMenuItem], title: String = "Glide", perform: @escaping (SessionCommand) -> Void) -> NSMenu {
-        let m = NSMenu(title: title)
+    static func menu(_ items: [SessionMenuItem], perform: @escaping (SessionCommand) -> Void) -> NSMenu {
+        let m = SessionControlsMenu(title: "Glide")
         fill(m, items, perform: perform)
+        m.addShortcutReference(items)
         return m
     }
 
@@ -25,7 +26,9 @@ enum SessionMenuBuilder {
                 m.addItem(i)
             case let .submenu(which, sub):
                 let i = NSMenuItem(title: which.title, action: nil, keyEquivalent: "")
-                i.submenu = menu(sub, title: which.title, perform: perform)
+                let submenu = NSMenu(title: which.title)
+                fill(submenu, sub, perform: perform)
+                i.submenu = submenu
                 m.addItem(i)
             case let .command(command, title, checked, enabled):
                 let i = SessionCommandItem(title: title, command: command, perform: perform)
@@ -310,6 +313,6 @@ final class SessionStatsView: NSVisualEffectView {
 
     func render(_ s: SessionStats?) {
         isHidden = s == nil
-        if let s { label.stringValue = s.lines.joined(separator: "\n") }
+        if let s { label.stringValue = s.viewerOverlayLines.joined(separator: "\n") }
     }
 }

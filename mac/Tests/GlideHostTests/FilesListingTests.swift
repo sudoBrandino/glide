@@ -108,6 +108,56 @@ import Testing
         #expect(!f.list.hasQuery && f.list.matches == f.browser.entries)
     }
 
+    @Test func allWordsMatchOneNameAndOnlySelectedMatchesDownload() {
+        let f = Folder(), picked = entry(5, "Café trip.jpg")
+        f.reply([entry(2, "trip.jpg"), entry(3, "cafe.txt"), picked, entry(8, "trip-to-cafe.png")])
+        f.browser.sort(by: .size, ascending: false)
+        f.selected = [0, 1, 2, 3]
+        f.search("  TRIP\t  cafe\n")
+        #expect(f.list.matches.map(\.id) == [8, 5])
+        #expect(f.selected.isEmpty)
+        #expect(f.requests.count == 2)
+        let revision = f.list.revision
+        f.selected = [1]
+        let ids = f.list.downloadIDs(f.list.chosen(f.selected), revision: revision, in: f.browser)
+        f.browser.get(ids, into: FileManager.default.temporaryDirectory)
+        guard case let .get(_, sent)? = f.requests.last else { Issue.record("Missing get"); return }
+        #expect(sent == [picked.id])
+        f.search("trip png")
+        #expect(f.selected.isEmpty)
+        #expect(f.list.downloadIDs([picked], revision: f.list.revision, in: f.browser).isEmpty)
+        f.search("cafe trip")
+        #expect(f.list.downloadIDs([picked], revision: revision, in: f.browser).isEmpty)
+    }
+
+    @Test func quotesKeepSpacesInAPhrase() {
+        let f = Folder()
+        f.reply([entry(2, "New York.pdf"), entry(3, "New  York.pdf"), entry(4, "York-New.pdf")])
+        f.search("  \"new york\"  ")
+        #expect(f.list.matches.map(\.id) == [2])
+        f.search("“New  York”")
+        #expect(f.list.matches.map(\.id) == [3])
+    }
+
+    @Test func resultsDistinguishShownItemsFromSelectedDownloads() {
+        let f = Folder()
+        f.reply([entry(2, "trip photos", .folder), entry(3, "trip notes"), entry(4, "socket", .other)])
+        f.search("trip")
+        #expect(f.list.countText([], total: 3, downloads: true) == "2 of 3 shown · Select items to download")
+        #expect(f.list.countText([], total: 3, downloads: false) == "2 of 3 shown")
+        #expect(f.list.countText([0], total: 3, downloads: true) == "1 selected · Includes folder contents · Size unknown · 2 of 3 shown")
+        f.search("socket")
+        #expect(f.list.countText([], total: 3, downloads: true) == "1 of 3 shown")
+    }
+
+    @Test func sortingDoesNotExpandAnAmbiguousSelection() {
+        let f = Folder()
+        f.reply([entry(2, "a"), entry(2, "b"), entry(3, "c")])
+        f.selected = [0, 2]
+        f.browser.sort(by: .name, ascending: false)
+        #expect(f.list.chosen(f.selected).map(\.id) == [3])
+    }
+
     @Test func editsClearEvenWhenRowsStayTheSameButSortingKeepsIDs() {
         let f = Folder(), first = entry(4, "a.txt")
         f.reply([first, entry(6, "b.txt"), entry(2, "a.jpg")])
@@ -143,7 +193,7 @@ import Testing
         f.reply([entry(9, "other")])
         #expect(f.list.query == "notes" && f.selected.isEmpty)
         #expect(f.list.downloadIDs([file], revision: revision, in: f.browser).isEmpty)
-        f.list.made(9)
+        f.list.made(9, in: f.browser)
         #expect(f.selected.isEmpty)
     }
 
@@ -170,6 +220,8 @@ import Testing
         let f = Folder(), hidden = entry(5, "other"), visible = entry(7, "show")
         f.reply([hidden, visible, entry(7, "different")])
         f.search("show")
+        f.list.made(visible.id, in: f.browser)
+        #expect(f.selected.isEmpty)
         #expect(f.list.downloadIDs([hidden], revision: f.list.revision, in: f.browser).isEmpty)
         #expect(f.list.downloadIDs([visible], revision: f.list.revision, in: f.browser).isEmpty)
     }
@@ -181,7 +233,7 @@ import Testing
         f.selected = [0]
         f.search("item-2")
         #expect(f.list.filtering && f.selected.isEmpty && f.list.entry(at: 0) == nil)
-        f.search("item-4002")
+        f.search(".txt item-4002")
         await f.waitUntilReady()
         #expect(f.list.matches.map(\.id) == [4002])
         #expect(f.selected.isEmpty)

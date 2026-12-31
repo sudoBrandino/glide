@@ -16,9 +16,8 @@ struct PickerContents {
     }
 
     init(config: ViewerConfig, status: TailscaleStatus?, filter: String) {
-        let matches = config.connectionRows(filter: filter)
         guard let status, status.isRunning else {
-            saved = matches
+            saved = config.connectionRows(filter: filter)
             discovered = []
             presence = [:]
             return
@@ -27,19 +26,20 @@ struct PickerContents {
         for c in config.connections where c.isSupported {
             if let key = c.target?.pinKey { idsByKey[key, default: []].append(c.id) }
         }
-        var ids = Set(matches.map(\.id))
+        let words = filter.split(whereSeparator: \.isWhitespace).map(String.init)
+        var peersByPinKey: [String: [TailscaleNode]] = [:]
         var online: [String: Bool] = [:]
         var peers: [TailscaleNode] = []
         for peer in status.computers() {
             let key = peer.hostTarget(magicDNSEnabled: status.magicDNSEnabled)?.pinKey
             if let key, let savedIDs = idsByKey[key] {
                 for id in savedIDs { online[id] = (online[id] == true) || peer.online }
-                if peer.matchesFilter(filter) { ids.formUnion(savedIDs) }
-            } else if peer.matchesFilter(filter) {
+                peersByPinKey[key, default: []].append(peer)
+            } else if words.allSatisfy(peer.matchesFilter) {
                 peers.append(peer)
             }
         }
-        saved = ids.count == matches.count ? matches : config.connectionRows().filter { ids.contains($0.id) }
+        saved = config.connectionRows(filter: filter, peersByPinKey: peersByPinKey)
         discovered = peers
         presence = online
     }
@@ -67,6 +67,15 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         case cloud(CloudHost)
         /// Glide Cloud: a line of explanation (not signed in, no hosts, an error).
         case cloudInfo(String)
+
+        var computerID: String? {
+            switch self {
+            case let .row(r): return r.id
+            case let .tailscale(p): return "ts:" + p.id
+            case let .cloud(h): return "cloud:" + h.id
+            case .header, .cloudInfo: return nil
+            }
+        }
     }
 
     let window: NSWindow
@@ -97,6 +106,8 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
     private let orgButton = NSButton(title: "Sign In…", target: nil, action: nil)
     private var hostRefresh: Timer?
     private var items: [Item] = []
+    /// Only a choice made among these results can survive a refresh of an ambiguous search.
+    private var ambiguousFilter: String?
     private let load: () throws -> ViewerConfig
     private var config = ViewerConfig()
     private var editor: ConnectionEditor?
@@ -178,7 +189,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         titles.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         search.placeholderString = "Search computers"
-        search.toolTip = "Search by name, address or group (⌘F). Press Escape to clear."
+        search.toolTip = "Combine words from the name, address or group in any order (⌘F). Press Escape to clear."
         search.delegate = self
         search.sendsSearchStringImmediately = true
         search.setAccessibilityLabel("Search computers")
@@ -408,7 +419,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
 
     /// Re-reads viewer.json and redraws, keeping the selection (or selecting `select`).
     func reload(select: String? = nil, revealAdded: Bool = false) {
-        let keep = select ?? selectedRow?.id ?? selectedTailscale.map { "ts:" + $0.id } ?? selectedCloud.map { "cloud:" + $0.id }
+        let keep = items.indices.contains(table.selectedRow) ? items[table.selectedRow].computerID : nil
         // A file that can't be read is reported in the list itself, not with an alert: this runs
         // whenever the window becomes key, which closing an alert would trigger again.
         do {
@@ -469,19 +480,13 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
             items.insert(.header("Saved"), at: 0)
         }
         table.reloadData()
-        let target = items.firstIndex {
-            switch $0 {
-            case let .row(r): return r.id == keep
-            case let .tailscale(p): return "ts:" + p.id == keep
-            case let .cloud(h): return "cloud:" + h.id == keep
-            default: return false
-            }
-        } ?? items.firstIndex {
-            switch $0 {
-            case .row, .tailscale, .cloud: return true
-            default: return false
-            }
-        }
+        let computers = items.indices.filter { items[$0].computerID != nil }
+        // Don't let Return accept an automatic selection when a search has several answers,
+        // including when discovery adds a second answer after the user finished typing.
+        let ambiguous = !filter.isEmpty && computers.count > 1
+        let preferred = select ?? (ambiguous && filter != ambiguousFilter ? nil : keep)
+        ambiguousFilter = ambiguous ? filter : nil
+        let target = computers.first { items[$0].computerID == preferred } ?? (ambiguous ? nil : computers.first)
         if let target {
             table.selectRowIndexes(IndexSet(integer: target), byExtendingSelection: false)
             table.scrollRowToVisible(target)
@@ -490,7 +495,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         }
         let noComputers = filter.isEmpty && config.connections.isEmpty && !ManagedViewer.shared.isManaged && tsCount == 0
         addButton.isHidden = noComputers
-        subtitle.isHidden = !onlyFavorites && target == nil
+        subtitle.isHidden = !onlyFavorites && computers.isEmpty
         if noComputers {
             showEmpty("display.2", "Connect two computers",
                       "Open Glide on both computers. Set up the one you want to control, then add it on the other computer.", add: true)

@@ -115,7 +115,7 @@ final class FilesWindow: NSObject, @unchecked Sendable {
 
         search.placeholderString = "Search this folder"
         search.setAccessibilityLabel("Search this folder")
-        search.toolTip = "Find by name in this folder (⌘F). Press Escape to clear."
+        search.toolTip = "Find words in any order in a name (⌘F). Use quotes for a phrase. Press Escape to clear."
         search.sendsSearchStringImmediately = true
         search.target = self
         search.action = #selector(searchChanged(_:))
@@ -213,7 +213,10 @@ final class FilesWindow: NSObject, @unchecked Sendable {
             guard let f = self?.link.files else { d.done?(nil); return }
             f.want(request, into: d.dir, only: d.only, done: d.done)
         }
-        browser.onMade = { [weak self] in self?.listing.made($0) }
+        browser.onMade = { [weak self] id in
+            guard let self else { return }
+            self.listing.made(id, in: self.browser)
+        }
         listing.onChange = { [weak self] in self?.showRows($0) }
         link.onState = { [weak self] in self?.changed($0) }
         link.onFolder = { [weak self] in self?.browser.handle($0) }
@@ -277,9 +280,7 @@ final class FilesWindow: NSObject, @unchecked Sendable {
     }
 
     private func updateCounts() {
-        let selection = listing.selectionText(table.selectedRowIndexes)
-        let results = listing.filtering ? "Searching…" : "\(shown.count) of \(browser.entries.count) listed"
-        let text = [selection, listing.hasQuery ? results : nil].compactMap { $0 }.joined(separator: " · ")
+        let text = listing.countText(table.selectedRowIndexes, total: browser.entries.count, downloads: link.files?.state?.downloads == true)
         countLabel.stringValue = text
         countLabel.toolTip = text
         countLabel.isHidden = text.isEmpty
@@ -376,7 +377,9 @@ final class FilesWindow: NSObject, @unchecked Sendable {
         p.canChooseDirectories = true
         p.canCreateDirectories = true
         p.prompt = "Download"
-        p.message = "Choose where to put \(e.count == 1 ? "“\(e[0].name)”" : "\(e.count) items")."
+        let scope = listing.hasQuery && e.contains(where: FileBrowser.canOpen)
+            ? " Selected folders include files that don’t match the search." : ""
+        p.message = "Choose where to put \(e.count == 1 ? "“\(e[0].name)”" : "\(e.count) items")." + scope
         p.beginSheetModal(for: window) { [weak self] r in
             guard let self, r == .OK, let u = p.url, self.listing.revision == revision,
                   self.chosen.filter(FileBrowser.canGet) == e else { return }
@@ -636,7 +639,8 @@ extension FilesWindow: NSToolbarDelegate, NSToolbarItemValidation, NSMenuDelegat
         case .refresh: return item(id, "Refresh", "arrow.clockwise", "Look again", #selector(refresh(_:)))
         case .newFolder: return item(id, "New Folder", "folder.badge.plus", "New folder on \(label)", #selector(newFolder(_:)))
         case .upload: return item(id, "Copy to \(label)", "square.and.arrow.up", "Copy files from this Mac into this folder", #selector(upload(_:)))
-        case .download: return item(id, "Download", "square.and.arrow.down", "Download to this Mac", #selector(downloadChosen(_:)))
+        case .download: return item(id, "Download", "square.and.arrow.down",
+                                    "Download selected items to this Mac. Selected folders include all their contents.", #selector(downloadChosen(_:)))
         default: return nil
         }
     }
