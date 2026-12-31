@@ -29,10 +29,13 @@ for name, device in [("iPhone", "iPhone"), ("iPhone (power & privacy)", "iPhone"
     assert f"matrix.device == '{device}'" in item["if"]
 with tempfile.TemporaryDirectory() as tmp:
     logs = Path(tmp)
-    common = ["folders: <- get 2", "MouseButton L down", "MouseButton R down", "Key usage=0x29 down",
+    done = "files: outgoing 0x80000001 finished: done {'id': 2147483649, 'files': 2}"
+    common = ["folders: <- get 2", done, "MouseButton L down", "MouseButton R down", "Key usage=0x29 down",
               "Text 'g'", "Key usage=0x2B down", "Key usage=0x14 down"]
     for device, port in [("iPad", "7420"), ("iPhone", "7520")]:
         host = logs / f"host-{port}.log"
+        linux = logs / ("host-7424.log" if device == "iPad" else "host-7422.log")
+        key = "Key usage=0x0A down\nKey usage=0x0A up\n"
         events = common + (["sound as Opus negotiated"] if device == "iPhone" else
                            [f"Key usage={k} down" for k in ("0x11", "0x1A", "0x36")])
         if device == "iPhone":
@@ -45,14 +48,22 @@ with tempfile.TemporaryDirectory() as tmp:
             result = subprocess.run(["bash", "ios/check-walk.sh", device, tmp], capture_output=True)
             assert result.returncode == (0 if ok else 1), (device, lines, result)
 
+        linux.write_text(key.splitlines()[0])
+        verify(events, False)
+        linux.write_text(key * 2)
+        verify(events, False)
+        linux.write_text(key)
         verify(events, True)
         verify(events[:-1], False)
         verify(events + [common[0]], False)
+        verify([line if line != done else "files: outgoing 0x80000001 finished: timeout {}" for line in events], False)
+        verify(events + [done], False)
         verify(events + ["has a microphone"], False)
         if device == "iPhone":
             (logs / "gestures-open.sent-4").unlink()
             verify(events, False)
         host.unlink()
+        linux.unlink()
 
 ci = jobs("ci")
 scan = jobs("secrets")

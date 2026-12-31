@@ -126,7 +126,12 @@ class PictureModel: ObservableObject {
             // Another keyboard layout there makes other letters of them.
             if !controls.takesText, state.clipboard, !state.asksForPassword, !Preferences.usLettersSaid, text.contains(where: \.isLetter) {
                 Preferences.usLettersSaid = true
-                say("Letters go to \(state.host.theOther) as on a US keyboard. If one comes out wrong, use Paste.", seconds: 6)
+                var duration = 6.0
+                #if targetEnvironment(simulator)
+                // A single XCTest keyboard snapshot can take longer than the notice.
+                if ProcessInfo.processInfo.arguments.contains("-holdKeyboardNotice") { duration = 30 }
+                #endif
+                say("Letters go to \(state.host.theOther) as on a US keyboard. If one comes out wrong, use Paste.", seconds: duration)
             }
             return
         }

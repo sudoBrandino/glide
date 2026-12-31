@@ -8,11 +8,104 @@ final class SharedAudioTests: XCTestCase {
     private var commands: [UUID: [SharedAudio.Output]] = [:]
 
     private func audio() -> SharedAudio {
-        SharedAudio(activate: { on in self.said.append(on ? "on" : "off"); return self.works || !on },
+        SharedAudio(activate: { on, done in self.said.append(on ? "on" : "off"); done(self.works || !on) },
                     output: { id, action in self.commands[id, default: []].append(action) },
                     retry: { self.said.append("retry") })
     }
     private func seen() -> [String] { defer { said = [] }; return said }
+
+    private var starts: [(Bool) -> Void] = []
+
+    private func delayedAudio() -> SharedAudio {
+        SharedAudio(activate: { on, done in
+            self.said.append(on ? "on" : "off")
+            if on { self.starts.append(done) } else { done(true) }
+        }, output: { id, action in self.commands[id, default: []].append(action) },
+        retry: { self.said.append("retry") })
+    }
+
+    func testSlowStartOnlyPlaysForRemainingWindows() throws {
+        let s = delayedAudio()
+        s.use(a, true)
+        s.use(b, true)
+        s.suspend(a)
+        s.again()
+        XCTAssertEqual(seen(), ["on"])
+        XCTAssertTrue(commands.isEmpty)
+        try XCTUnwrap(starts.first)(true)
+        XCTAssertNil(commands[a])
+        XCTAssertEqual(commands[b], [.play])
+    }
+
+    func testDisconnectThenReconnectDuringStart() throws {
+        let s = delayedAudio()
+        s.use(a, true)
+        s.use(a, false)
+        s.use(a, true)
+        XCTAssertEqual(seen(), ["on", "off", "on"])
+        try XCTUnwrap(starts.first)(true)
+        XCTAssertTrue(commands.isEmpty)
+        try XCTUnwrap(starts.last)(true)
+        XCTAssertEqual(commands[a], [.play])
+    }
+
+    func testHeadphoneRemovalDuringStartCannotResume() throws {
+        let s = delayedAudio()
+        s.use(a, true)
+        s.mute()
+        try XCTUnwrap(starts.first)(true)
+        s.routeChanged()
+        XCTAssertEqual(seen(), ["on", "off"])
+        XCTAssertEqual(commands[a], [.mute])
+    }
+
+    func testInterruptionAndResetInvalidatePendingStarts() throws {
+        let s = delayedAudio()
+        s.use(a, true)
+        s.taken()
+        try XCTUnwrap(starts.first)(true)
+        XCTAssertTrue(commands.isEmpty)
+        s.over(resume: true)
+        let stale = try XCTUnwrap(starts.last)
+        s.reset()
+        stale(false)
+        XCTAssertEqual(seen(), ["on", "off", "on", "off", "on"])
+        XCTAssertTrue(commands.isEmpty)
+        try XCTUnwrap(starts.last)(true)
+        XCTAssertEqual(commands[a], [.play])
+    }
+
+    func testRouteAndActivationCanReturnInEitherOrder() throws {
+        let s = delayedAudio()
+        s.use(a, true)
+        s.routeUnavailable()
+        try XCTUnwrap(starts.first)(true)
+        XCTAssertTrue(commands.isEmpty)
+        s.routeChanged()
+        XCTAssertEqual(commands[a], [.play])
+        s.use(a, false)
+        s.use(b, true)
+        s.routeUnavailable()
+        s.routeChanged()
+        XCTAssertNil(commands[b])
+        try XCTUnwrap(starts.last)(true)
+        XCTAssertEqual(commands[b], [.play])
+        XCTAssertEqual(seen(), ["on", "off", "on"])
+    }
+
+    func testFailedStartWithoutRouteWaitsForRouteThenActivatesAgain() throws {
+        let s = delayedAudio()
+        s.use(a, true)
+        s.routeUnavailable()
+        try XCTUnwrap(starts.first)(false)
+        s.again()
+        XCTAssertEqual(seen(), ["on"])
+        s.routeChanged()
+        XCTAssertEqual(seen(), ["on"])
+        XCTAssertTrue(commands.isEmpty)
+        try XCTUnwrap(starts.last)(true)
+        XCTAssertEqual(commands[a], [.play])
+    }
 
     func testOneOfTwoWindowsCloses() {
         let s = audio()

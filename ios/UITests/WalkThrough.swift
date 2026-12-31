@@ -188,6 +188,7 @@ final class WalkThrough: XCTestCase {
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
         XCUIDevice.shared.orientation = isPad ? .landscapeLeft : .portrait
         try appearance("light")
+        app.launchArguments.append("-holdKeyboardNotice")
         app.launch()
         let address = app.textFields["address"]
         let surface = app.descendants(matching: .any)["surface"].firstMatch
@@ -630,7 +631,7 @@ final class WalkThrough: XCTestCase {
             guard app.keys["g"].waitForExistence(timeout: 10) else { throw Missing(what: "the letter g") }
             app.keys["g"].tap()
             let us = app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'US keyboard'")).firstMatch
-            XCTAssert(us.waitForExistence(timeout: 3), "letters may be wrong there")
+            XCTAssert(us.waitForExistence(timeout: 15), "letters may be wrong there")
             shot("us-letters-dark")
         }
 
