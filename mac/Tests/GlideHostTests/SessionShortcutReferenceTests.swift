@@ -23,6 +23,12 @@ import Testing
             #expect(all.results(for: keys).map(\.shortcut) == [shortcut])
             #expect(rows.filter { $0.keys == keys }.map(\.shortcut) == [shortcut])
         }
+        // VoiceOver's words are unique too, without symbols, and find the same row.
+        #expect(Set(rows.map(\.spokenKeys)).count == rows.count)
+        for row in rows {
+            #expect(row.spokenKeys.allSatisfy { $0.isASCII })
+            #expect(all.results(for: row.spokenKeys).map(\.shortcut) == [row.shortcut])
+        }
     }
 
     @Test func searchesActionsAndPhysicalKeys() {

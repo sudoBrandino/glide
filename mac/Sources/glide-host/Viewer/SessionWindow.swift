@@ -246,6 +246,8 @@ final class SessionWindow: NSObject, VideoViewInput {
     func close() {
         window.delegate = nil
         closed()
+        // The menu bar's Disconnect (⌃⌥⇧Q) works while it is open.
+        (window.attachedSheet as? SessionShortcutPanel)?.closeSheet()
         window.close()
     }
 

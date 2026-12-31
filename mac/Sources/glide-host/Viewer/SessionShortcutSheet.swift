@@ -20,13 +20,17 @@ final class SessionControlsMenu: NSMenu {
     @objc private func showShortcuts() {
         guard let parent = sessionWindow, parent.isVisible, parent.attachedSheet == nil, let reference else { return }
         // An attached sheet keeps search input on this Mac via ViewerSession.capturingKeys.
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
+        let panel = SessionShortcutPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 400), styleMask: [.titled], backing: .buffered, defer: false)
         panel.title = "Session Shortcuts"
-        panel.contentView = NSHostingView(rootView: SessionShortcutSheet(reference: reference) { [weak panel] in
-            if let panel { panel.sheetParent?.endSheet(panel) }
-        })
+        panel.isReleasedWhenClosed = false
+        panel.contentView = NSHostingView(rootView: SessionShortcutSheet(reference: reference) { [weak panel] in panel?.closeSheet() })
         parent.beginSheet(panel)
     }
+}
+
+/// Its own class, so that a session window that closes can end it first.
+final class SessionShortcutPanel: NSPanel {
+    func closeSheet() { sheetParent?.endSheet(self) }
 }
 
 private struct SessionShortcutSheet: View {
@@ -38,11 +42,11 @@ private struct SessionShortcutSheet: View {
     var body: some View {
         let rows = reference.results(for: query)
         VStack(alignment: .leading, spacing: 12) {
-            Text("Session Shortcuts").font(.headline)
+            Text("Session Shortcuts").font(.headline).accessibilityAddTraits(.isHeader)
             Text("Use Control + Option + Shift on this Mac, even when modifier keys are remapped.")
                 .foregroundStyle(.secondary)
             HStack {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
                 TextField("Search by action or key", text: $query)
                     .textFieldStyle(.plain)
                     .focused($searching)
@@ -65,7 +69,8 @@ private struct SessionShortcutSheet: View {
                     Spacer()
                     Text(row.keys).monospaced()
                 }
-                .accessibilityElement(children: .combine)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(row.title), \(row.spokenKeys)")
             }
             .listStyle(.inset)
             .overlay {
@@ -76,6 +81,7 @@ private struct SessionShortcutSheet: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .padding(20)
+        .frame(width: 440, height: 400)
         .onAppear { searching = true }
     }
 }

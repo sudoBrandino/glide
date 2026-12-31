@@ -7,6 +7,17 @@ struct SessionShortcutReference {
         let shortcut: ViewerShortcut
         let title: String
         var keys: String { ShortcutBindings.label(shortcut) }
+        /// The same in words, for VoiceOver.
+        var spokenKeys: String {
+            let key: String
+            switch shortcut {
+            case .openMenu: key = "Space"
+            case .nextDisplay: key = "Right Arrow"
+            case .previousDisplay: key = "Left Arrow"
+            default: key = shortcut.character.uppercased()
+            }
+            return "Control Option Shift " + key
+        }
 
         fileprivate func matches(_ word: Substring) -> Bool {
             // A single letter denotes the key, even if other actions contain that letter.

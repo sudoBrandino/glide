@@ -20,7 +20,7 @@ import Testing
         s.sound = .muted
         s.keyboardReleased = true
         s.away = .relayed
-        #expect(s.viewerOverlayLines == s.lines + ["Slow decode · Try a lower Frame Rate"])
+        #expect(s.viewerOverlayLines == s.lines + ["high decode 20.0/16.7 ms per frame · try a lower Frame Rate"])
         s.rates.decodeMs = 1000.0 / 60
         #expect(s.viewerOverlayLines == s.lines)
         s.rates.decodeMs = 10
@@ -43,18 +43,30 @@ import Testing
         disconnected.video = nil
         for s in [disconnected, stats(decodeMs: nil), stats(decodeMs: .nan), stats(decodeMs: .infinity),
                   stats(decodeMs: -1), stats(maxFps: 0), stats(fps: 0), stats(fps: .nan),
-                  stats(fps: .infinity), stats(fps: 2, decodeMs: 600)] {
+                  stats(fps: .infinity), stats(fps: 2, decodeMs: 600),
+                  stats(fps: 8, decodeMs: 200), stats(fps: 19.99, decodeMs: 60)] {
             #expect(s.viewerOverlayLines == s.lines)
         }
     }
 
     @Test func avoidsSuggestingLimitsThatWouldNotReduceTheStream() {
         var s = stats(fps: 30, decodeMs: 40, maxFps: 30)
-        #expect(s.viewerOverlayLines == s.lines + ["Slow decode · Lower Stream Resolution"])
+        #expect(s.viewerOverlayLines == s.lines + ["high decode 40.0/33.3 ms per frame · lower Stream Resolution"])
         s.view = (1920, 1080)
-        #expect(s.viewerOverlayLines == s.lines + ["Slow decode · Try pausing other video"])
+        #expect(s.viewerOverlayLines == s.lines + ["high decode 40.0/33.3 ms per frame · try pausing other video"])
         s.view = (2560, 1440)
         s.video?.width = 1920
-        #expect(s.viewerOverlayLines == s.lines + ["Slow decode · Try pausing other video"])
+        #expect(s.viewerOverlayLines == s.lines + ["high decode 40.0/33.3 ms per frame · try pausing other video"])
+    }
+
+    @Test func suggestsTheLimitThatFitsTheDecodeTime() {
+        // 40 ms doesn't fit 30 fps either: a smaller picture first, unless it is small already.
+        var s = stats(decodeMs: 40)
+        #expect(s.viewerOverlayLines.last == "high decode 40.0/16.7 ms per frame · lower Stream Resolution")
+        s.view = (1920, 1080)
+        #expect(s.viewerOverlayLines.last == "high decode 40.0/16.7 ms per frame · try a lower Frame Rate")
+        // The interval is the measured one: fewer pictures than asked for are further apart.
+        #expect(stats(fps: 40, decodeMs: 26).viewerOverlayLines.last == "high decode 26.0/25.0 ms per frame · try a lower Frame Rate")
+        #expect(stats(fps: 20, decodeMs: 51).viewerOverlayLines.last == "high decode 51.0/50.0 ms per frame · lower Stream Resolution")
     }
 }
