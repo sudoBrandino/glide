@@ -653,7 +653,7 @@ def ssh_private(text, public):
         raise SystemExit("error: 1Password gave no Ed25519 key that belongs to its public half") from None
 
 
-def onepassword_public(ask):
+def ssh_public_halves(ask):
     """The public halves in the order of the app's file, and where each item is: (vault, item)."""
     items = json.loads(ask("item", "list", "--categories", "SSH Key", "--format", "json") or b"[]")
     keys, where = [], []
@@ -668,7 +668,7 @@ def onepassword_public(ask):
 
 def onepassword_keys(ask=op):
     """The public halves in the order of the app's file, and the way to the first one's private half."""
-    keys, where = onepassword_public(ask)
+    keys, where = ssh_public_halves(ask)
     return keys, lambda: ssh_private(ask("read", "op://%s/%s/private key?ssh-format=openssh" % where[0]).decode(), keys[0][1])
 
 
@@ -706,7 +706,7 @@ class OnePassword:
             raise SystemExit(f"error: {len(mine)} accounts of 1Password fit, not one. " + ("Choose with --account: " + ", ".join(sorted(a["url"] for a in accounts)) if accounts
                              else "In its app: Settings → Developer → Integrate with 1Password CLI"))
         self.ask = lambda *args, **more: ask(*args, "--account", mine[0]["account_uuid"], **more)
-        self.keys, where = onepassword_public(self.ask)
+        self.keys, where = ssh_public_halves(self.ask)
         if len({v for v, _ in where}) != 1:
             raise SystemExit("error: the two SSH keys are in different vaults of 1Password")
         self.vault = where[0][0]
