@@ -92,6 +92,14 @@ yesterday's list for up to a year. A shorter limit would mean signing every few 
 **No release or app uses this format yet.** The Python reference and the `paired` section of
 [`update-vectors.json`](../update-vectors.json) describe how to read it. The existing file stays as it is.
 
+The Mac app contains the reader, but its key file is still read as one with single keys, so it asks for
+`glide-update.txt` and needs one signature. `AppUpdates.read` in `mac/Sources/glide-host/Updates.swift` is
+the one place that decides. The name of the list, its limits, the reader and the last check before an update
+is installed follow from it.
+
+`Glide.app/Contents/MacOS/Glide --check-update-list [FILE]` prints the keys that this copy trusts and, with a
+file, what it makes of that list, as one line of JSON. It reads no settings, asks nobody and installs nothing.
+
 `glide-update-2.txt` adds one line to the front of `glide-update.txt`:
 
 ```

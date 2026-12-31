@@ -12,8 +12,11 @@ extension Notification.Name {
 /// user chooses, and requests of the computer that controls this one.
 final class AppUpdates: UpdateSystem, @unchecked Sendable {
     static let shared = AppUpdates()
-    static let keys: UpdateKeys = Bundle.main.url(forResource: "update-keys", withExtension: "txt")
-        .flatMap { try? Data(contentsOf: $0) }.map { UpdateKeys($0) } ?? UpdateKeys()
+    static let keys = read(Bundle.main.url(forResource: "update-keys", withExtension: "txt").flatMap { try? Data(contentsOf: $0) })
+
+    /// The key file in the app. The one place that decides what a list needs: `UpdateKeys($0)` one signature,
+    /// `UpdateKeys(pairs: $0)` both. Address, limits, reader and the helper's check follow from it.
+    static func read(_ file: Data?) -> UpdateKeys { file.map { UpdateKeys($0) } ?? UpdateKeys() }
 
     /// This copy updates itself: it knows both keys, and it isn't the administrator who runs it. If not,
     /// it asks nobody anything and touches no update that it finds.
@@ -99,7 +102,7 @@ final class AppUpdates: UpdateSystem, @unchecked Sendable {
             guard r.status == 0 else { throw UpdateFolder.Problem("unpacking failed: \(r.output.trimmingCharacters(in: .whitespacesAndNewlines))") }
             unlink(f.zip.path)
             try f.keep(list: text)
-            do { try UpdateHelper.check(f.other, f, keys: keys.without(updater.memory.withdrawn), requirement: own) } catch { throw UpdateFailure(.badDownload, error.localizedDescription) }
+            do { try UpdateHelper.check(f.other, f, version: list.version, keys: keys.without(updater.memory.withdrawn), requirement: own) } catch { throw UpdateFailure(.badDownload, error.localizedDescription) }
             try f.note(UpdateJob(from: GlideVersion.version, to: list.version, app: Instance.bundlePath, before: Self.standing(), by: asked.viewer, byKey: asked.viewerKey))
         } catch {
             try? f.clear()

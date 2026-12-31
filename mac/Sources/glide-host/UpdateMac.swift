@@ -90,6 +90,9 @@ final class UpdateFetch: NSObject, URLSessionDataDelegate, @unchecked Sendable {
 
     private init(max: Int, progress: @escaping (Int) -> Bool) { self.max = max; self.progress = progress }
 
+    /// The time for all of it, however slowly it comes: a list, or an app.
+    static func seconds(_ max: Int) -> TimeInterval { max <= UpdateList.maxBytes ? 60 : 30 * 60 }
+
     /// The whole answer. Blocks; never on the main thread.
     static func get(_ url: String, max: Int, progress: @escaping (Int) -> Bool) throws -> Data {
         guard let u = URL(string: url), u.scheme == "https" else { throw UpdateFolder.Problem("not an https address") }
@@ -101,8 +104,7 @@ final class UpdateFetch: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         c.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         c.httpAdditionalHeaders = ["User-Agent": "Glide", "Accept-Language": "en"]
         c.timeoutIntervalForRequest = 30
-        // All of it, however slowly it comes.
-        c.timeoutIntervalForResource = max <= UpdateList.maxBytes ? 60 : 30 * 60
+        c.timeoutIntervalForResource = seconds(max)
         let f = UpdateFetch(max: max, progress: progress)
         let s = URLSession(configuration: c, delegate: f, delegateQueue: nil)
         defer { s.invalidateAndCancel() }
@@ -215,13 +217,25 @@ final class UpdateHelper: UpdateHands {
 
     // MARK: UpdateHands
 
-    func check(_ new: URL, _ folder: UpdateFolder) throws { try Self.check(new, folder, keys: keys, requirement: requirement) }
+    func check(_ new: URL, _ folder: UpdateFolder, _ job: UpdateJob) throws { try Self.check(new, folder, version: job.to, keys: keys, requirement: requirement) }
 
     func isWhole(_ app: URL) -> Bool { UpdateSignature.isWhole(app, requirement: requirement) }
 
-    static func check(_ new: URL, _ folder: UpdateFolder, keys: UpdateKeys, requirement: SecRequirement) throws {
-        guard let text = folder.list, let list = try? UpdateList.open(text, keys: keys) else { throw UpdateFolder.Problem("the list isn’t signed by the Glide project") }
-        guard ReleaseVersion.older(GlideVersion.version, list.version) else { throw UpdateFolder.Problem("Glide \(list.version) isn’t newer") }
+    /// `version`: the one that was prepared.
+    static func check(_ new: URL, _ folder: UpdateFolder, version: String, keys: UpdateKeys, requirement: SecRequirement, store: UpdateStore = AppUpdates.store,
+                      running: String = GlideVersion.version, now: UInt64 = UInt64(Date().timeIntervalSince1970)) throws {
+        let list: UpdateList
+        switch keys.form {
+        case .single:
+            guard let text = folder.list, let l = try? UpdateList.open(text, keys: keys) else { throw UpdateFolder.Problem("the list isn’t signed by the Glide project") }
+            guard ReleaseVersion.older(running, l.version) else { throw UpdateFolder.Problem("Glide \(l.version) isn’t newer") }
+            list = l
+        case .paired:
+            guard let text = folder.list else { throw UpdateFolder.Problem("the list is gone") }
+            // Read again: Glide may have seen a newer list since the helper started.
+            guard let saved = try? store.read() else { throw UpdateFolder.Problem("the settings can’t be read right now") }
+            list = try saved.check(prepared: text, version: version, keys: keys, running: running, now: now)
+        }
         try UpdateSignature.check(new, requirement: requirement)
         guard UpdateSignature.version(of: new) == list.version else { throw UpdateFolder.Problem("the new app isn’t Glide \(list.version)") }
     }
@@ -296,6 +310,57 @@ final class UpdateHelper: UpdateHands {
     var now: UInt64 { UInt64(Date().timeIntervalSince1970) }
     func wait(_ seconds: Double) { Thread.sleep(forTimeInterval: seconds) }
     func log(_ line: String) { updateLog(line) }
+}
+
+/// `Glide --check-update-list [FILE]`: the keys that this Glide trusts, and what it would make of a list if it
+/// had seen none before. One line of JSON, the same as from Glide.exe (windows/src/update/list.rs), because
+/// the check of a release reads both. No settings, no network, and nothing that it says changes what Glide installs.
+enum UpdateListCheck {
+    static let flag = "--check-update-list"
+
+    static func main(_ args: [String]) -> Int32 {
+        guard args.count <= 1 else {
+            FileHandle.standardError.write(Data("usage: glide-host \(flag) [FILE]\n".utf8))
+            return 2
+        }
+        // On a thread like the one that looks for updates, so that this also shows that its stack is large enough.
+        let done = DispatchSemaphore(value: 0), good = AtomicBool()
+        Thread.detachNewThread {
+            let r = report(AppUpdates.keys, args.first, running: GlideVersion.version, now: UInt64(Date().timeIntervalSince1970))
+            print(r.json)
+            good.set(r.good)
+            done.signal()
+        }
+        done.wait()
+        return good.isSet ? 0 : 1
+    }
+
+    static func report(_ keys: UpdateKeys, _ path: String?, running: String, now: UInt64) -> (json: String, good: Bool) {
+        var out: [String: Any] = ["file": keys.listName, "keys": keys.entries.map { ["name": $0.name, "ed25519": $0.ed25519, "mldsa65": $0.mldsa65 ?? NSNull()] as [String: Any] }]
+        var good = keys.isComplete
+        if let path {
+            good = false
+            do {
+                let list = try UpdateList.open(try read(path, keys.maxBytes), keys: keys)
+                out["result"] = try list.isNewer(than: running, seenNumber: 0, seenVersion: "", now: now) ? "newer" : "current"
+                (out["version"], out["signer"], good) = (list.version, list.key, true)
+            } catch let e as UpdateList.Refused {
+                out["result"] = e.rawValue
+            } catch {
+                FileHandle.standardError.write(Data("Glide: \(path): \(error.localizedDescription)\n".utf8))
+                out["result"] = "unreadable"
+            }
+        }
+        let json = try? JSONSerialization.data(withJSONObject: out, options: [.sortedKeys, .withoutEscapingSlashes])
+        return (json.map { String(decoding: $0, as: UTF8.self) } ?? "{}", good && json != nil)
+    }
+
+    /// One byte more than a list can have shows that it is too long.
+    private static func read(_ path: String, _ max: Int) throws -> Data {
+        let h = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
+        defer { try? h.close() }
+        return try h.read(upToCount: max + 1) ?? Data()
+    }
 }
 
 /// The host's global `log` (HostLog.swift), reachable from types that define their own `log`.

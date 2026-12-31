@@ -111,6 +111,115 @@ import Testing
         #expect(!AppUpdates.mustWait && !AppUpdates.isOn && !AppUpdates.shared.keys.isComplete)
     }
 
+    /// `paired` in docs/update-vectors.json.
+    private struct Vectors: Decodable {
+        struct Signer: Decodable { let ed25519: Data, mldsa65: Data }
+        struct List: Decodable { let name: String, data: Data }
+        struct Paired: Decodable { let signers: [String: Signer], cases: [List], key_files: [List] }
+        let paired: Paired
+        func list(_ name: String) throws -> Data { try #require(paired.cases.first { $0.name == name }).data }
+        func keyFile(_ name: String) throws -> Data { try #require(paired.key_files.first { $0.name == name }).data }
+    }
+    private static let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    private func vectors() throws -> Vectors { try JSONDecoder().decode(Vectors.self, from: Data(contentsOf: Self.root.appendingPathComponent("docs/update-vectors.json"))) }
+
+    /// No released list has a second signature yet. This changes together with the key file and the releases.
+    @Test func theAppStillNeedsOneSignature() throws {
+        let keys = AppUpdates.read(try Data(contentsOf: Self.root.appendingPathComponent("packaging/update-keys.txt")))
+        #expect(keys.form == .single && keys.isComplete && keys.count == 2)
+        #expect(Updater.latest(keys) == "https://github.com/sudoBrandino/glide/releases/latest/download/glide-update.txt" && keys.maxBytes == 64 * 1024)
+        #expect(AppUpdates.keys.form == .single && AppUpdates.shared.keys.form == .single)
+        // A file with pairs doesn't switch it on. It only means no updates.
+        let v = try vectors()
+        for f in [nil, try v.keyFile("two pairs"), try v.keyFile("only the first converted")] {
+            let k = AppUpdates.read(f)
+            #expect(k.form == .single && k.count == 0)
+        }
+    }
+
+    @Test func aListHasAMinute() {
+        for max in [UpdateKeys().maxBytes, UpdateKeys(pairs: Data()).maxBytes] { #expect(UpdateFetch.seconds(max) == 60) }
+        #expect(UpdateList.maxInner == 64 * 1024 && UpdateList.maxBytes == 69973)
+        #expect(UpdateFetch.seconds(UpdateList.maxBytes + 1) == 30 * 60)
+    }
+
+    private final class Second: UpdateSecond, @unchecked Sendable {
+        var keys: [String]? = []
+        func read() throws -> [String] { guard let keys else { throw CocoaError(.fileReadNoPermission) }; return keys }
+        func add(_ new: [String]) throws { keys = try read() + new }
+    }
+
+    @Test func theHelperReadsTheSettingsAgain() throws {
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let v = try vectors(), keys = UpdateKeys(pairs: try v.keyFile("two pairs")), glide = try requirement("identifier \"dev.example.glide-test\"")
+        let folder = UpdateFolder(app: try app("1.1.1", in: "Applications"))
+        try folder.make()
+        try FileManager.default.moveItem(at: app("1.2.0", in: "new"), to: folder.other)
+        try folder.keep(list: v.list("current key"))
+        let second = Second(), file = dir.appendingPathComponent("updates.json"), store = UpdateStore(file: file, second: second), now: UInt64 = 1_800_000_000
+        func check(_ version: String = "1.2.0", _ keys: UpdateKeys) throws {
+            try UpdateHelper.check(folder.other, folder, version: version, keys: keys, requirement: glide, store: store, running: "1.1.1", now: now)
+        }
+        var m = UpdateMemory()
+        _ = try m.take(v.list("current key"), keys: keys, running: "1.1.1", now: now)
+        try store.save(m)
+        try check(keys)
+        #expect(throws: UpdateFolder.Problem.self) { try check("1.2.1", keys) }
+        // The helper of today doesn't take this list, and the later one takes no other.
+        #expect(throws: UpdateFolder.Problem.self) { try check(UpdateKeys("current \(keys.names[0])\nspare \(keys.names[1])\n")) }
+
+        let first = keys.names[0]
+        m.seen[first]?.number += 1
+        try store.save(m)
+        #expect(throws: UpdateFolder.Problem.self) { try check(keys) }
+        m.seen[first]?.number -= 1
+        try store.save(m)
+        second.keys = [first]
+        #expect(throws: UpdateFolder.Problem.self) { try check(keys) }
+        second.keys = nil
+        #expect(throws: UpdateFolder.Problem.self) { try check(keys) }
+        second.keys = []
+        try check(keys)
+        // The app has to be the one in the list, too.
+        try FileManager.default.removeItem(at: folder.other)
+        try FileManager.default.moveItem(at: app("1.2.1", in: "newer"), to: folder.other)
+        #expect(throws: UpdateFolder.Problem.self) { try check(keys) }
+    }
+
+    @Test func theCommandSaysWhatAListIsWorth() throws {
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let v = try vectors(), pairs = UpdateKeys(pairs: try v.keyFile("two pairs")), now: UInt64 = 1_800_000_000
+        let a = try #require(v.paired.signers["A"]), file = dir.appendingPathComponent("list.txt")
+        func said(_ keys: UpdateKeys, _ list: Data?) throws -> (NSDictionary, Bool) {
+            if let list { try list.write(to: file) } else { try? FileManager.default.removeItem(at: file) }
+            let r = UpdateListCheck.report(keys, file.path, running: "1.1.1", now: now)
+            #expect(!r.json.contains("\n"))
+            return (try #require(try JSONSerialization.jsonObject(with: Data(r.json.utf8)) as? NSDictionary), r.good)
+        }
+        let (good, fine) = try said(pairs, try v.list("current key"))
+        let first = try #require((good["keys"] as? [NSDictionary])?.first)
+        #expect(fine && good["file"] as? String == "glide-update-2.txt" && (good["keys"] as? [Any])?.count == 2)
+        #expect(first["ed25519"] as? String == a.ed25519.base64EncodedString() && first["mldsa65"] as? String == a.mldsa65.base64EncodedString())
+        #expect(first["name"] as? String == pairs.entries.first?.name && first.count == 3)
+        #expect(good["result"] as? String == "newer" && good["version"] as? String == "1.2.0" && good["signer"] as? String == a.ed25519.base64EncodedString())
+        for (list, says) in [(try v.list("old file alone"), "format"), (try v.list("other partner"), "signature"), (Data(count: UpdateList.maxBytes + 1), "format"), (nil, "unreadable")] {
+            let (bad, fine) = try said(pairs, list)
+            #expect(!fine && bad["result"] as? String == says && bad["version"] == nil && bad["signer"] == nil && bad.count == 3)
+        }
+
+        // Without a list: whether there are keys, and with one signature no partners.
+        let none = UpdateListCheck.report(UpdateKeys(), nil, running: "1.1.1", now: now)
+        #expect(!none.good && none.json == #"{"file":"glide-update.txt","keys":[]}"#)
+        let one = Data(pairs.entries.map { "\($0.name) \($0.ed25519)\n" }.joined().utf8)
+        let old = UpdateListCheck.report(UpdateKeys(one), nil, running: "1.1.1", now: now)
+        #expect(old.good && old.json.hasPrefix(#"{"file":"glide-update.txt","keys":[{"ed25519":"\#(a.ed25519.base64EncodedString())","mldsa65":null,"name":""#))
+
+        // These tests run from no app, so there are no keys.
+        #expect(UpdateListCheck.main([]) == 1)
+        #expect(UpdateListCheck.main([file.path, "x"]) == 2)
+    }
+
     @Test func downloadsAreHttpsOnly() {
         for url in ["http://github.com/x", "file:///etc/hosts", "", "ftp://github.com/x"] {
             #expect(throws: (any Error).self) { try UpdateFetch.get(url, max: 10) { _ in true } }
