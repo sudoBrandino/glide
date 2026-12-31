@@ -4,7 +4,7 @@ import GlideCore
 import Network
 import IOKit.pwr_mgt
 
-/// One connected client: v2 handshake (Noise XX) + auth phase (pinned key or pairing, see
+/// One connected client: session handshake + auth phase (pinned key or pairing, see
 /// docs/PROTOCOL.md §2), message dispatch, video + cursor streaming.
 final class Session: @unchecked Sendable {
     let id: Int
@@ -145,6 +145,7 @@ final class Session: @unchecked Sendable {
     private(set) var grant: SessionGrant?
     /// A managed session's permissions (§6.3); nil = LAN session, unrestricted.
     var permissions: CloudPermissions? { grant?.permissions }
+    static let offerTimeout: TimeInterval = 2
     static let authTimeout: TimeInterval = 5
 
     /// Post-auth liveness, matching the Windows host (windows/src/net.rs `STREAM_READ_TIMEOUT`,
@@ -198,6 +199,7 @@ final class Session: @unchecked Sendable {
     /// Auth phase (docs/PROTOCOL.md §2.4).
     private enum Phase { case handshake, pairing, awaitHello, streaming, rejected }
     private var phase = Phase.handshake
+    private var offerAdmitted = false
     /// The viewer's static key once the handshake completed.
     private(set) var viewerKey: Data?
     private var accepted: SecureChannel.HostAccepted?
@@ -253,6 +255,7 @@ final class Session: @unchecked Sendable {
     }
     /// Ended without ever streaming (handshake/auth failed): the dialer backs off.
     var failedAuth: Bool { !authed }
+    var authenticatedHandshakeVersion: UInt16? { authed ? channel.handshakeVersion : nil }
     /// The attempt got a verdict, not just a broken connection: an AuthResult went out (rejected,
     /// busy, declined, timed out, pairing stopped) or pairing reached the code prompt. The dialer
     /// doesn't retry a Tailscale substitute's fallback address after one (DialPolicy.tryNextCandidate).
@@ -303,14 +306,27 @@ final class Session: @unchecked Sendable {
             switch st {
             case .ready:
                 self.runHandshake()
-            case .failed(let e): self.connectionLog("session \(self.id): connection failed: \(e)"); self.end(lost: true)
+            case .failed(let e):
+                // A reset may beat the pending handshake read's completion.
+                if self.phase == .handshake, self.offerAdmitted { self.chargeFailure() }
+                self.connectionLog("session \(self.id): connection failed: \(e)")
+                self.end(lost: true)
             case .cancelled: self.end(lost: true)
             default: break
             }
         }
         channel.onMessage = { [weak self] d in self?.handle(d) }
-        // Outbound (dialed) connections can sit in the viewer's accept backlog for a moment: allow longer.
-        armDeadline(Session.authTimeout * (channel.connection.state == .ready ? 2 : 1), what: "handshake")
+        // One absolute deadline through ClientHello, including the extra XXhfs round trip.
+        // Already-connected reverse and bridge sockets retain the accept-backlog allowance.
+        let preconnected = channel.connection.state == .ready
+        armDeadline(Session.authTimeout * (preconnected ? 2 : 1), what: "handshake")
+        if !preconnected, !outbound, relaySessionId == nil, away == nil {
+            channel.queue.asyncAfter(deadline: .now() + Session.offerTimeout) { [weak self] in
+                guard let self, !self.ended, !self.offerAdmitted, self.phase == .handshake else { return }
+                self.chargeFailure()
+                self.end()
+            }
+        }
         channel.onClose = { [weak self] err in
             guard let self, !self.ended else { return }
             self.hungUp = err == nil
@@ -327,7 +343,7 @@ final class Session: @unchecked Sendable {
             // After a refusal or a goodbye it was ended here.
             self.end(lost: self.phase != .rejected)
         }
-        if channel.connection.state == .ready {
+        if preconnected {
             // Outbound (dialer) connection: already connected; re-arm on our queue and handshake now.
             channel.queue.async { self.channel.connection.stateUpdateHandler?(.ready) }
         } else {
@@ -356,21 +372,26 @@ final class Session: @unchecked Sendable {
 
     // MARK: Handshake + auth phase (docs/PROTOCOL.md §1–2)
 
+    /// nil means the host is no longer accepting this connection. Managed and Away
+    /// sessions cannot pair, even when a local pairing window is open.
+    private func handshakeFlags() -> UInt8? {
+        guard !ended, !isPaused(), LANGate.admits(relaySessionId: relaySessionId, lanAllowed: lanAllowed()) else { return nil }
+        return relaySessionId == nil && away == nil && PairingController.shared.window.isOpen() ? GlideHandshake.hostFlagPairingOpen : 0
+    }
+
     private func runHandshake() {
         let pc = PairingController.shared
         let addr = address
         let outbound = outbound
         channel.acceptHandshake(identity: settings.identity, admission: { [weak self] in
-            if self?.isPaused() == true { return (GlideHandshake.statusPaused, 0) }
-            // A bridged managed session: pairing is never open over the relay.
-            if self?.relaySessionId != nil { return (GlideHandshake.statusOK, 0) }
-            if let self, !LANGate.admits(relaySessionId: nil, lanAllowed: self.lanAllowed()) { return (GlideHandshake.statusPaused, 0) }
-            if !outbound, let left = pc.backoff.blocked(addr) {
+            guard let flags = self?.handshakeFlags() else { return (GlideHandshake.statusPaused, 0) }
+            if !outbound, self?.relaySessionId == nil, let left = pc.backoff.blocked(addr) {
                 PeerLog.line(addr, "session \(self?.id ?? 0): \(addr) is rate-limited (\(Int(left.rounded(.up))) s left); refusing")
                 return (GlideHandshake.statusRateLimited, 0)
             }
-            return (GlideHandshake.statusOK, self?.away == nil && pc.window.isOpen() ? GlideHandshake.hostFlagPairingOpen : 0)
-        }) { [weak self] result in
+            self?.offerAdmitted = true
+            return (GlideHandshake.statusOK, flags)
+        }, refreshFlags: { [weak self] in self?.handshakeFlags() }) { [weak self] result in
             guard let self, !self.ended else { return }
             switch result {
             case .failure(SecureChannel.HandshakeFailure.v1Viewer):
@@ -768,6 +789,7 @@ final class Session: @unchecked Sendable {
             }
             // From here on the viewer is in, whichever of the two it said. Nothing is asked of one and not of the other.
             authed = true
+            if let revision = authenticatedHandshakeVersion { log("session \(id): host handshake v\(revision)") }
             phase = .streaming
             channel.maxRecordBytes = RecordCipher.maxRecord
             startLivenessWatchdog()

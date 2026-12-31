@@ -65,7 +65,6 @@ on:
       - VERSION
       - tools/release.sh
       - tools/test_ci_workflows.py
-      - tools/glide_update.py
       - tools/test_mac_packaging.py
       - tools/disk_image.py
       - mac/Resources/disk-image/**
@@ -94,6 +93,15 @@ on:
       - windows/tests/release-secure-msi.ps1
       - windows/tests/test-release-files.ps1
       - windows/tests/offered_caps.py
+      - tools/glide_*.py
+      - tools/gen_xxhfs.py
+      - tools/test_glide_mlkem.py
+      - tools/test_xxhfs.py
+      - docs/mlkem768-vectors.json
+      - docs/xxhfs-vectors.json
+      - tools/mock_host.py
+      - tools/probe_viewer.py
+      - tools/requirements.txt
       - .github/workflows/release.yml
 
 concurrency:
@@ -172,6 +180,8 @@ jobs:
         run: |
           python -m pip install --only-binary=:all: --require-hashes -r tools/requirements.txt
           python3 tools/glide_noise.py
+          python3 tools/test_glide_mlkem.py
+          python3 tools/test_xxhfs.py
           python3 tools/gen_vectors.py "$RUNNER_TEMP/v.json"
           cmp "$RUNNER_TEMP/v.json" docs/test-vectors.json
           python3 tools/gen_vectors.py --check docs/test-vectors-rust.json

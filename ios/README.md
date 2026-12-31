@@ -63,6 +63,10 @@ that: `git checkout ios/Kit/Package.resolved` brings it back. CI fails without t
 
 ## TestFlight
 
+**Hold builds with bundled ML-KEM** until the seller has completed the
+[export compliance steps](AppStore.md#encryption). Xcode Cloud blocks archives
+while the declaration is missing. Local builds and tests can continue.
+
 Select Xcode 27.3 (27C47) for the distribution workflow. Xcode Cloud builds, signs and numbers what goes to TestFlight; no key or password is in this repository or with its
 maintainers. Such a build is started by hand and never by a pull request. Build only from the public `main`: the
 source of every build that somebody gets has to be public.

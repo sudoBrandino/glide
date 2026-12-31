@@ -120,10 +120,10 @@ private func secureVectorTests(_ path: String) {
                                             ephemeral: priv(s["broker_ephemeral"]), nonce: hex(s["broker_nonce"]))
             let second = try b.writeMsg2(flags: UInt8(s["broker_flags"] as? Int ?? 0))
             _ = try v.readMsg2(Data(second.dropFirst(10)), preambleVersion: 1)
-            let third = v.writeMsg3(flags: UInt8(s["viewer_flags"] as? Int ?? 0))
+            let third = try v.writeMsg3(flags: UInt8(s["viewer_flags"] as? Int ?? 0))
             try b.readMsg3(Data(third.dropFirst(2)))
             check(Array(flights.prefix(3)) == [first, second, third], "secure vectors, \(kind): the handshake's bytes")
-            let e = v.finish()
+            let e = try v.finish()
             let sas = GlideHandshake.sasText(GlideHandshake.sasCode(handshakeHash: e.handshakeHash, viewerNonce: v.nonce, hostNonce: b.nonce, suite: .secure))
             check(e.handshakeHash == hex(s["handshake_hash"]) && sas == s["sas"] as? String
                   && GlideHandshake.commitment(b.nonce, suite: .secure) == hex(s["commitment"]), "secure vectors, \(kind): hash, code, commitment")
@@ -187,7 +187,7 @@ private final class TestBroker {
             let n = Int(input[0]) | Int(input[1]) << 8
             let (_, info) = try! hs.readMsg3(Data(input[2 ..< 2 + n]))
             input = Data(input.dropFirst(2 + n))
-            let e = hs.finish()
+            let e = try! hs.finish()
             (seal, open) = (RecordCipher(key: e.sendKey), RecordCipher(key: e.recvKey))
             pairRequest = info.pairRequest
             code = GlideHandshake.sasCode(handshakeHash: e.handshakeHash, viewerNonce: info.nonce, hostNonce: hs.nonce, suite: .secure)

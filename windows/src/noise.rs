@@ -1,19 +1,17 @@
-//! Noise_XX_25519_ChaChaPoly_SHA256 (Noise Protocol Framework, revision 34), both roles.
-//!
-//! Hand-written on the primitives the viewer already uses (x25519-dalek, chacha20poly1305,
-//! hkdf/sha2) so the MinGW and MSVC builds need no new crates. Checked against the official
-//! vectors in docs/noise-vectors.json (cacophony, noise-c, snow) and against the Python and Swift
-//! implementations through docs/test-vectors*.json. Platform independent.
+//! Noise XX and XXhfs, both roles. The patterns share their X25519, ChaChaPoly, SHA-256
+//! and HKDF operations. Only XXhfs uses the single-use ML-KEM-768 adapter.
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use hkdf::Hkdf;
 use zeroize::{Zeroize, Zeroizing};
 use crate::crypto::os_rng;
+use crate::mlkem;
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 pub const PROTOCOL_NAME: &[u8] = b"Noise_XX_25519_ChaChaPoly_SHA256";
+pub const HFS_PROTOCOL_NAME: &[u8] = b"Noise_XXhfs_25519+MLKEM768_ChaChaPoly_SHA256";
 pub const DHLEN: usize = 32;
 pub const HASHLEN: usize = 32;
 pub const TAGLEN: usize = 16;
@@ -26,7 +24,7 @@ pub enum NoiseError {
     Short,
     /// write/read called out of turn.
     State,
-    /// The peer sent a low-order (all-zero shared secret) public key.
+    /// Low-order X25519 point or invalid KEM input.
     BadKey,
 }
 
@@ -103,13 +101,13 @@ impl Drop for SymmetricState {
 }
 
 impl SymmetricState {
-    fn new() -> Self {
-        // Protocol name is exactly 32 bytes: h = name (no padding / hashing needed, but handle both).
+    fn new(protocol_name: &[u8]) -> Self {
+        // XX fits exactly. XXhfs needs the long-name hash before MixHash(prologue).
         let mut h = [0u8; HASHLEN];
-        if PROTOCOL_NAME.len() <= HASHLEN {
-            h[..PROTOCOL_NAME.len()].copy_from_slice(PROTOCOL_NAME);
+        if protocol_name.len() <= HASHLEN {
+            h[..protocol_name.len()].copy_from_slice(protocol_name);
         } else {
-            h = Sha256::digest(PROTOCOL_NAME).into();
+            h = Sha256::digest(protocol_name).into();
         }
         SymmetricState { h, ck: h, cs: CipherState::empty() }
     }
@@ -152,7 +150,14 @@ fn dh(sk: &StaticSecret, pk: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, NoiseErro
     Ok(Zeroizing::new(*ss.as_bytes()))
 }
 
-/// XX handshake: `-> e`, `<- e, ee, s, es`, `-> s, se`.
+/// Single use, only between e1 and ekem1. Box the private key to keep ordinary XX small.
+enum Hfs {
+    Initiator(Box<mlkem::KeyPair>),
+    Responder(Vec<u8>),
+}
+
+/// XX: `-> e`, `<- e, ee, s, es`, `-> s, se`.
+/// XXhfs: `-> e, e1`, `<- e, ee, ekem1, s, es`, `-> s, se`.
 pub struct HandshakeXX {
     initiator: bool,
     s: StaticSecret,
@@ -161,14 +166,56 @@ pub struct HandshakeXX {
     rs: Option<[u8; 32]>,
     ss: SymmetricState,
     step: u8,
+    hfs: Option<Hfs>,
+    #[cfg(test)]
+    fixture_encapsulation: Option<Box<([u8; mlkem::CIPHERTEXT_LEN], mlkem::SharedSecret)>>,
 }
 
 impl HandshakeXX {
-    /// `ephemeral`: fixed ephemeral key (tests/vectors); None = fresh random.
+    /// Unit tests can fix the ephemeral key for vectors. Production always uses fresh randomness.
     pub fn new(initiator: bool, s: StaticSecret, prologue: &[u8], ephemeral: Option<StaticSecret>) -> Self {
-        let mut ss = SymmetricState::new();
+        Self::start(initiator, s, prologue, if cfg!(test) { ephemeral } else { None }, None)
+    }
+
+    pub(crate) fn new_hfs(initiator: bool, s: StaticSecret, prologue: &[u8]) -> Self {
+        let hfs = if initiator { Hfs::Initiator(Box::new(mlkem::KeyPair::generate())) } else { Hfs::Responder(Vec::new()) };
+        Self::start(initiator, s, prologue, None, Some(hfs))
+    }
+
+    /// Carry only the long-term identity across the selection. In particular the trial e
+    /// is dropped and a new e is drawn by the next write_message.
+    pub(crate) fn restart_hfs(&mut self, prologue: &[u8]) {
+        *self = Self::new_hfs(true, self.s.clone(), prologue);
+    }
+
+    fn start(initiator: bool, s: StaticSecret, prologue: &[u8], ephemeral: Option<StaticSecret>, hfs: Option<Hfs>) -> Self {
+        let mut ss = SymmetricState::new(if hfs.is_some() { HFS_PROTOCOL_NAME } else { PROTOCOL_NAME });
         ss.mix_hash(prologue);
-        HandshakeXX { initiator, s, e: ephemeral, re: None, rs: None, ss, step: 0 }
+        HandshakeXX {
+            initiator, s, e: ephemeral, re: None, rs: None, ss, step: 0, hfs,
+            #[cfg(test)]
+            fixture_encapsulation: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fix_hfs_initiator(&mut self, e: StaticSecret, seed: [u8; 64]) {
+        self.e = Some(e);
+        self.hfs = Some(Hfs::Initiator(Box::new(mlkem::KeyPair::from_seed(seed))));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fix_hfs_responder(&mut self, e: StaticSecret, ct: [u8; mlkem::CIPHERTEXT_LEN], secret: mlkem::SharedSecret) {
+        self.e = Some(e);
+        self.fixture_encapsulation = Some(Box::new((ct, secret)));
+    }
+
+    fn encapsulate(&mut self, pk: &[u8]) -> Result<([u8; mlkem::CIPHERTEXT_LEN], mlkem::SharedSecret), NoiseError> {
+        #[cfg(test)]
+        if let Some(fixed) = self.fixture_encapsulation.take() {
+            return Ok(*fixed);
+        }
+        mlkem::encapsulate(pk).map_err(|_| NoiseError::BadKey)
     }
 
     fn ephemeral(&mut self) -> [u8; 32] {
@@ -177,12 +224,18 @@ impl HandshakeXX {
     }
 
     pub fn write_message(&mut self, payload: &[u8]) -> Result<Vec<u8>, NoiseError> {
+        // If any token fails, leave this state unusable. In particular, never restart in
+        // classical XX after consuming the KEM state in message 2.
+        let step = std::mem::replace(&mut self.step, u8::MAX);
         let mut out = Vec::with_capacity(96 + payload.len() + TAGLEN);
-        match (self.initiator, self.step) {
+        match (self.initiator, step) {
             (true, 0) => {
                 let e = self.ephemeral();
                 self.ss.mix_hash(&e);
                 out.extend_from_slice(&e);
+                if let Some(Hfs::Initiator(kp)) = &self.hfs {
+                    out.extend(self.ss.encrypt_and_hash(&kp.public_key()));
+                }
             }
             (false, 1) => {
                 let e = self.ephemeral();
@@ -191,6 +244,11 @@ impl HandshakeXX {
                 let re = self.re.ok_or(NoiseError::State)?;
                 let ee = dh(self.e.as_ref().unwrap(), &re)?;
                 self.ss.mix_key(&*ee);
+                if let Some(Hfs::Responder(pk)) = self.hfs.take() {
+                    let (ct, secret) = self.encapsulate(&pk)?;
+                    out.extend(self.ss.encrypt_and_hash(&ct));
+                    self.ss.mix_key(&*secret);
+                }
                 let spub = *PublicKey::from(&self.s).as_bytes();
                 out.extend(self.ss.encrypt_and_hash(&spub));
                 let es = dh(&self.s, &re)?;
@@ -206,12 +264,13 @@ impl HandshakeXX {
             _ => return Err(NoiseError::State),
         }
         out.extend(self.ss.encrypt_and_hash(payload));
-        self.step += 1;
+        self.step = step + 1;
         Ok(out)
     }
 
     pub fn read_message(&mut self, msg: &[u8]) -> Result<Vec<u8>, NoiseError> {
-        let rest: &[u8] = match (self.initiator, self.step) {
+        let step = std::mem::replace(&mut self.step, u8::MAX);
+        let rest: &[u8] = match (self.initiator, step) {
             (false, 0) => {
                 if msg.len() < DHLEN {
                     return Err(NoiseError::Short);
@@ -219,10 +278,18 @@ impl HandshakeXX {
                 let re: [u8; 32] = msg[..DHLEN].try_into().unwrap();
                 self.ss.mix_hash(&re);
                 self.re = Some(re);
-                &msg[DHLEN..]
+                let rest = &msg[DHLEN..];
+                if let Some(Hfs::Responder(pk)) = &mut self.hfs {
+                    let (e1, payload) = rest.split_at_checked(mlkem::PUBLIC_KEY_LEN).ok_or(NoiseError::Short)?;
+                    *pk = self.ss.decrypt_and_hash(e1)?;
+                    payload
+                } else {
+                    rest
+                }
             }
             (true, 1) => {
-                if msg.len() < DHLEN + DHLEN + 2 * TAGLEN {
+                let kem_len = if self.hfs.is_some() { mlkem::CIPHERTEXT_LEN + TAGLEN } else { 0 };
+                if msg.len() < DHLEN + kem_len + DHLEN + 2 * TAGLEN {
                     return Err(NoiseError::Short);
                 }
                 let re: [u8; 32] = msg[..DHLEN].try_into().unwrap();
@@ -230,11 +297,18 @@ impl HandshakeXX {
                 self.re = Some(re);
                 let ee = dh(self.e.as_ref().ok_or(NoiseError::State)?, &re)?;
                 self.ss.mix_key(&*ee);
-                let rs: [u8; 32] = self.ss.decrypt_and_hash(&msg[DHLEN..DHLEN + DHLEN + TAGLEN])?.try_into().unwrap();
+                let (ekem1, rest) = msg[DHLEN..].split_at(kem_len);
+                if let Some(Hfs::Initiator(kp)) = self.hfs.take() {
+                    let ct = self.ss.decrypt_and_hash(ekem1)?;
+                    let secret = kp.decapsulate(&ct).map_err(|_| NoiseError::BadKey)?;
+                    self.ss.mix_key(&*secret);
+                    // Implicit rejection is resolved by authenticating s and the payload below.
+                }
+                let rs: [u8; 32] = self.ss.decrypt_and_hash(&rest[..DHLEN + TAGLEN])?.try_into().unwrap();
                 self.rs = Some(rs);
                 let es = dh(self.e.as_ref().unwrap(), &rs)?;
                 self.ss.mix_key(&*es);
-                &msg[DHLEN + DHLEN + TAGLEN..]
+                &rest[DHLEN + TAGLEN..]
             }
             (false, 2) => {
                 if msg.len() < DHLEN + 2 * TAGLEN {
@@ -249,8 +323,13 @@ impl HandshakeXX {
             _ => return Err(NoiseError::State),
         };
         let payload = self.ss.decrypt_and_hash(rest)?;
-        self.step += 1;
+        self.step = step + 1;
         Ok(payload)
+    }
+
+    pub(crate) fn abort(&mut self) {
+        self.step = u8::MAX;
+        self.hfs = None;
     }
 
     pub fn is_finished(&self) -> bool {
@@ -259,15 +338,17 @@ impl HandshakeXX {
 
     /// The peer's static public key (known after message 2 for the initiator, 3 for the responder).
     pub fn remote_static(&self) -> Option<[u8; 32]> {
-        self.rs
+        if matches!(self.step, 2 | 3) { self.rs } else { None }
     }
 
     pub fn handshake_hash(&self) -> [u8; 32] {
+        assert!(self.is_finished());
         self.ss.h
     }
 
     /// Transport keys after the handshake: (send, receive) for this side.
     pub fn split(&self) -> (CipherState, CipherState) {
+        assert!(self.is_finished());
         let (c1, c2) = self.ss.split();
         if self.initiator {
             (c1, c2)
@@ -343,6 +424,8 @@ mod tests {
         let mut ini = HandshakeXX::new(true, StaticSecret::random_from_rng(&mut os_rng()), b"p", None);
         let mut res = HandshakeXX::new(false, StaticSecret::random_from_rng(&mut os_rng()), b"p", None);
         assert_eq!(ini.read_message(&[0; 64]), Err(NoiseError::State));
+        assert_eq!(ini.write_message(&[]), Err(NoiseError::State));
+        let mut ini = HandshakeXX::new(true, StaticSecret::random_from_rng(&mut os_rng()), b"p", None);
         let m1 = ini.write_message(&[]).unwrap();
         res.read_message(&m1).unwrap();
         let mut m2 = res.write_message(b"hi").unwrap();

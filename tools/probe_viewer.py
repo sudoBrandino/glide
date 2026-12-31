@@ -45,6 +45,8 @@ def load_key(path):
 
 
 class Viewer:
+    deadline = None
+
     def __init__(self, addr, key):
         host, port = addr.rsplit(":", 1)
         self.sock = socket.create_connection((host.strip("[]"), int(port)), timeout=10)
@@ -52,13 +54,7 @@ class Viewer:
         self.key, self.lock = key, threading.Lock()
 
     def exact(self, n):
-        buf = bytearray()
-        while len(buf) < n:
-            chunk = self.sock.recv(n - len(buf))
-            if not chunk:
-                raise EOFError("the host closed the connection")
-            buf += chunk
-        return bytes(buf)
+        return gn.recv_exact(self.sock, n, self.deadline)
 
     def send(self, pt):
         with self.lock:
@@ -70,39 +66,41 @@ class Viewer:
             raise ValueError(f"bad record length {n}")
         return self.rx.decrypt_with_ad(b"", self.exact(n))
 
-    def handshake(self, pair, yes, name):
-        pre = gn.client_preamble()
-        hs = gn.HandshakeXX(True, self.key, pre)
-        self.sock.sendall(pre + gn.frame(hs.write_message()))
-        h = self.exact(gn.HOST_PREAMBLE_LEN)
-        version, status = struct.unpack("<HH", h[4:])
-        if h[:4] != gn.MAGIC_V2 or status != gn.ST_OK or version != gn.VERSION:
-            raise ValueError(f"refused: version {version}, status {status}")
-        (n,) = struct.unpack("<H", self.exact(2))
-        if n > gn.MAX_HANDSHAKE_MSG:
-            raise ValueError(f"handshake message too large ({n})")
-        negotiated, flags, commit = gn.parse_msg2_payload(hs.read_message(self.exact(n)))
-        if negotiated != version:
-            raise ValueError("handshake version mismatch")
+    def handshake(self, pair, yes, name, *, pinned_host=None):
+        try:
+            with gn.pre_auth(self):
+                self.handshake_version = self._handshake(pair, yes, name, pinned_host)
+        except Exception:
+            self.tx = self.rx = self.handshake_version = None
+            self.sock.close()
+            raise
+
+    def _handshake(self, pair, yes, name, pinned_host):
         n_v = os.urandom(32)
-        self.sock.sendall(gn.frame(hs.write_message(gn.msg3_payload(gn.VIEWER_FLAG_PAIR_REQUEST if pair else 0, n_v, name))))
+        hs, flags, commit = gn.viewer_handshake(
+            self.key, self.exact, self.sock.sendall, gn.VIEWER_FLAG_PAIR_REQUEST if pair else 0,
+            n_v, name, pinned_host=pinned_host)
+        version = gn.HFS_VERSION if hs.hfs else gn.LEGACY_VERSION
         self.tx, self.rx = hs.split()
         if not pair:
-            return
+            return version
         m = self.recv(gn.PAIR_REVEAL_MAX_RECORD)
         if len(m) != 33 or m[0] != gn.MSG_PAIR_REVEAL:
             raise ValueError(f"pairing refused: {m[:2].hex()} (window open: {bool(flags & gn.HOST_FLAG_PAIRING_OPEN)})")
         if gn.commitment(m[1:]) != commit:
             raise ValueError("the host's commitment doesn't match")
+        self.deadline = time.monotonic() + 120
         print(f"code {gn.sas_text(gn.sas_code(hs.handshake_hash(), n_v, m[1:]))}", flush=True)
         ok = yes or input("Does the host show the same code? [y/N] ").strip().lower() == "y"
+        if time.monotonic() >= self.deadline:
+            raise TimeoutError("pairing timed out")
         self.send(bytes([gn.MSG_PAIR_CONFIRM, ok]))
         if not ok:
             raise ValueError("pairing declined locally")
-        self.sock.settimeout(120)
         m = self.recv(gn.AUTH_RESULT_MAX_RECORD)
         if m != bytes([gn.MSG_AUTH_RESULT, gn.AUTH_OK]):
             raise ValueError(f"not paired: {m[:2].hex()}")
+        return version
 
 
 def short(b):
@@ -115,6 +113,7 @@ def main():
     ap.add_argument("steps", nargs="?", default="")
     ap.add_argument("--seconds", type=float, default=5, help="stay connected this long at least")
     ap.add_argument("--key", help="this viewer's key file, made if missing (default: a new key each time)")
+    ap.add_argument("--host-key", type=bytes.fromhex, help="require this host X25519 public key (hex) before msg3")
     ap.add_argument("--pair", action="store_true")
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--no-privacy", action="store_true", help="like a viewer older than clipboard privacy")
@@ -125,7 +124,8 @@ def main():
     ap.add_argument("--video", help="write the received H.264 here")
     a = ap.parse_args()
     v = Viewer(a.host, load_key(a.key))
-    v.handshake(a.pair, a.yes, "probe viewer")
+    v.handshake(a.pair, a.yes, "probe viewer", pinned_host=a.host_key)
+    print(json.dumps({"got": "Handshake", "version": v.handshake_version}), flush=True)
     caps = CAP_H264 | CAP_AUDIO_PCM | CAP_HOST_STATE | mh.CAP_CLIPBOARD | (0 if a.no_privacy else mh.CAP_CLIPBOARD_PRIVACY) | mh.CAP_DISPLAYS | mh.CAP_INPUT_EXT | pads.CAP_POINTER_INPUT | (mh.CAP_FILES | mh.CAP_FILE_CLIP if a.files else 0) | (gs.CAP_STREAMS if a.streams else 0)
     v.send(b"\x01" + struct.pack("<HIHHBB", gn.VERSION, caps, 1920, 1080, 0, 60) + gn.pstr("probe viewer"))
     v.sock.settimeout(0.2)

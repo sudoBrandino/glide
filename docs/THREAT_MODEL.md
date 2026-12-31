@@ -28,12 +28,47 @@ mechanism is specified in [`PROTOCOL.md`](PROTOCOL.md) §1–2; how to report a 
 |---|---|---|
 | Passive observer on the network | See every byte | All traffic after the handshake is encrypted and authenticated (ChaCha20-Poly1305 with Noise XX keys, forward secret). See *What leaks* below |
 | Active attacker on the network (spoofing, ARP poisoning, a rogue Wi-Fi AP) | Read, drop, change or inject traffic; impersonate either side | Mutual authentication against pinned static keys. A man in the middle can't complete a handshake with a paired peer. During pairing it has one chance in 10⁶ per attempt, and every failed attempt shows two different codes (§2.4) |
-| Unpaired peer that can reach the port | Open TCP connections, send anything | Before the handshake: at most 1 KiB per handshake message, a 5 s deadline, a cap on pending sessions (total and per address or /64; a pairing in progress, dialed and relay sessions are never evicted, and a rate-limited peer can't push anyone out), and a per-address backoff (1 s doubling to 60 s; a whole IPv6 /64 once 8 of its addresses fail within 10 minutes, except link-local addresses and ones that completed a session in the last 24 hours). Until authenticated: 64 KiB records. An unknown key is refused unless the user opened the pairing window *and* confirms the code on both screens |
+| Unpaired peer that can reach the port | Open TCP connections, send anything | Before authentication, [per-message limits](#session-handshake-revisions), a 5 s deadline, a cap on pending sessions (total and per address or /64; a pairing in progress, dialed and relay sessions are never evicted, and a rate-limited peer can't push anyone out), and a per-address backoff (1 s doubling to 60 s; a whole IPv6 /64 once 8 of its addresses fail within 10 minutes, except link-local addresses and ones that completed a session in the last 24 hours). Until authenticated: 64 KiB records. An unknown key is refused unless the user opened the pairing window *and* confirms the code on both screens |
 | Paired viewer | Full control of the Mac (by design) | Can't go beyond the protocol: file names are sanitized, files land only in the download folder and never overwrite anything, clipboard and image sizes are capped, malformed messages are dropped |
 | Compromised or malicious host | Send the viewer arbitrary video, cursor images, clipboard content, audio and files | Treated as untrusted input by the viewer: same size caps and name sanitizing, bounded caches; received files get Mark-of-the-Web (not on drives that can't store it, and a paste cancelled right after a file can leave that one without) and are never opened; files copied on the host reach the PC only when a program there reads them from the clipboard (a paste, or any local program that asks for the contents; nothing on the host's side can start it), with the same name rules, and a file whose SHA-256 doesn't match fails the paste; it can't make the viewer send input it didn't produce. It can still drop files into `Downloads\Glide` without a prompt (`file_receive`, on by default) and keep the viewer busy |
 | Meeting point, if one is set, and whoever runs it or has its link | See both computers' internet addresses, when they are connected, and sizes and timing of what it carries; block or delay; invent or replay calls | It holds no key of either computer. Only a paired viewer's call opens, and inside runs the same handshake with pinned keys. See [below](#meeting-point) |
 | Another local user on either machine | Read world-readable files, connect to local sockets | Key files and the host's control socket are owner-only (0600 / 0700, DPAPI on Windows) |
 | Code running as the same user | Everything that user can do | Out of scope: it can read the key files, use the control socket, or simply replace the app |
+
+## Session handshake revisions
+
+Glide 1.1.1 uses revision 2. The following describes the **unreleased** revision 3
+of the ordinary session handshake. Application messages still use protocol version 2.
+
+- **What changes.** Revision 3 combines fresh X25519 and ML-KEM-768 secrets to protect
+  session contents against passive recording and later decryption. This includes files,
+  desktop records and the UDP media keys delivered inside the session. It applies in either
+  connection direction, including the inner session over Away or a Cloud relay. It does
+  nothing for past recordings, sessions with older software, traffic timing or packet sizes.
+- **What stays classical.** The identity keys and pins still use X25519. Authentication
+  still depends on that algorithm. The design does not address an active adversary able
+  to impersonate either identity with a quantum computer. Away discovery and its outer
+  tunnel, Cloud control messages and the separate Secure Screens handshake do not gain
+  independent post-quantum protection. Secure Screens records travel inside the session.
+- **Negotiation.** The viewer offers both revisions. The host must select the highest
+  supported revision in range. Revision 2 authenticates the original client preamble,
+  including the offered range. Revision 3 binds the full offer and the host selection.
+  Both check the selected revision inside the encrypted host response. A network
+  intermediary can interrupt a connection. It cannot make two upgraded peers complete
+  revision 2 by rewriting the offer. Failures never authorize a reduced offer. A genuine
+  legacy peer with the pinned key can still use revision 2, including after a rollback.
+- **Resource limits.** The trial message is 32 bytes. Only after admission and selection
+  of revision 3 can the host read a 1,216-byte first message and the viewer read a
+  1,235-byte second message. Check those exact lengths before allocating. Revision 2,
+  the final message and the separate Secure Screens exchange retain the 1,024-byte cap.
+  The extra round trip must fit the existing handshake deadline, including on a Mac
+  host's preconnected reverse and bridge sockets, which retain ten seconds total. An unpaired peer can
+  still cause a key encapsulation, so rate limits and concurrent handshake caps matter.
+- **Evidence.** [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final) specifies the KEM.
+  [Noise HFS](https://github.com/noiseprotocol/noise_hfs_spec/blob/025f0f60cb3b94ad75b68e3a4158b9aac234f8cb/noise_hfs.md)
+  is an unofficial extension. The wire format is fixed in [§1](PROTOCOL.md#1-handshake).
+  Published primitive vectors and cross-language transcript checks test interoperability.
+  They provide neither a proof of this composition nor an audit of its implementations.
 
 ## What pairing protects
 
@@ -648,7 +683,7 @@ rests on:
 
 ## Untrusted input, by side
 
-- **Host** (from any peer): handshake messages (≤ 1 KiB each), records (≤ 64 KiB until
+- **Host** (from any peer): [bounded handshake messages](#session-handshake-revisions), records (≤ 64 KiB until
   authenticated, ≤ 32 MiB after), input events (non-finite or absurd coordinates and wheel
   deltas are dropped; at most 10 fingers, one pen and 16 controllers, whose messages have fixed sizes),
   extra displays (a limit on their number and pixels per second; a wrapped message is taken only from a

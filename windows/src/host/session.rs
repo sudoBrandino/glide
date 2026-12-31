@@ -2829,6 +2829,7 @@ pub(crate) mod tests {
                 viewer_key: [3; 32],
                 viewer_name: "test".into(),
                 hello,
+                handshake_version: crate::handshake::VERSION,
                 paired_now: false,
                 conn_id: 1,
                 rtt: 1000,

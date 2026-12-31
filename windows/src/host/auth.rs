@@ -1,5 +1,5 @@
-//! Host side of the Glide v2 handshake and auth phase (docs/PROTOCOL.md §1–§2.5) over a blocking
-//! TCP stream: ClientPreamble + msg1 → admission (rate limit, version) → HostPreamble + msg2 →
+//! Host side of the Glide session handshake and auth phase (docs/PROTOCOL.md §1–§2.5) over a blocking
+//! TCP stream: offer → admission (rate limit, version) → selection → optional XXhfs msg1 → msg2 →
 //! msg3 → transport keys → paired key (ClientHello) or pairing (PairReveal, both users confirm,
 //! AuthResult 0) or rejection (AuthResult 1–5). Platform independent; the PC-side confirmation is
 //! behind `LocalConfirm` (a dialog on Windows, a script in tests).
@@ -9,6 +9,7 @@ use crate::cloud::grants::{Grant, GrantStore};
 use crate::crypto::{CryptoError, Opener, Sealer};
 use crate::handshake::*;
 use crate::identity::Identity;
+use crate::net::write_handshake;
 use crate::peers::{backoff_key, canonical, Backoff};
 use crate::protocol::{ClientMsg, HostMsg, AUTH_BUSY, AUTH_DECLINED, AUTH_OK, AUTH_PAIRING_CLOSED, AUTH_TIMEOUT, AUTH_UNKNOWN_VIEWER};
 use std::io::{Read, Write};
@@ -297,6 +298,8 @@ pub struct Authed {
     /// Sanitized (`display_name`).
     pub viewer_name: String,
     pub hello: Hello,
+    /// The authenticated session handshake revision, independent of hello.version.
+    pub handshake_version: u16,
     /// This connection paired the viewer.
     pub paired_now: bool,
     pub conn_id: u64,
@@ -314,8 +317,10 @@ pub struct Authed {
 pub enum Failure {
     /// A Glide v1 viewer; it got the v1-style "unsupported version 2" answer.
     V1Viewer,
-    /// HostPreamble status != 0 was sent (1 version, 3 rate limited).
+    /// HostPreamble status != 0 was sent (1 version, 2 paused, 3 rate limited).
     Refused(u16),
+    /// The host stopped accepting this connection after sending a successful selection.
+    PausedAfterSelection,
     /// AuthResult(code != 0) was sent.
     Rejected(u8),
     /// The viewer's user declined the pairing.
@@ -334,6 +339,7 @@ impl std::fmt::Display for Failure {
         match self {
             Failure::V1Viewer => write!(f, "Glide v1 viewer (told to update)"),
             Failure::Refused(s) => write!(f, "refused with HostPreamble status {s}"),
+            Failure::PausedAfterSelection => write!(f, "host paused during handshake"),
             Failure::Rejected(c) => write!(f, "rejected with AuthResult {c}"),
             Failure::ViewerDeclined => write!(f, "pairing declined on the viewer"),
             Failure::Busy => write!(f, "busy with a managed session (AuthResult 5)"),
@@ -350,7 +356,10 @@ impl Failure {
     /// pair is as likely the real viewer as the attacker; the window's failure budget and
     /// contention rule limit retries instead).
     pub fn charged(&self) -> bool {
-        !matches!(self, Failure::Refused(_) | Failure::ViewerDeclined | Failure::Busy | Failure::PairingStopped | Failure::Rejected(AUTH_BUSY))
+        !matches!(
+            self,
+            Failure::Refused(_) | Failure::PausedAfterSelection | Failure::ViewerDeclined | Failure::Busy | Failure::PairingStopped | Failure::Rejected(AUTH_BUSY)
+        )
     }
 }
 
@@ -379,18 +388,6 @@ impl Read for Deadline<'_> {
 
 fn read_exact(s: &TcpStream, until: Instant, buf: &mut [u8]) -> Result<(), Failure> {
     Deadline { s, until }.read_exact(buf).map_err(|e| err(format!("read: {e}")))
-}
-
-fn read_frame(s: &TcpStream, until: Instant) -> Result<Vec<u8>, Failure> {
-    let mut l = [0u8; 2];
-    read_exact(s, until, &mut l)?;
-    let n = u16::from_le_bytes(l) as usize;
-    if n > MAX_HANDSHAKE_MSG {
-        return Err(err(format!("handshake message too large ({n} bytes)")));
-    }
-    let mut m = vec![0u8; n];
-    read_exact(s, until, &mut m)?;
-    Ok(m)
 }
 
 fn read_record(s: &TcpStream, opener: &mut Opener, until: Instant, max: usize) -> Result<Vec<u8>, String> {
@@ -442,13 +439,16 @@ pub fn accept(stream: TcpStream, peer: IpAddr, ctx: &HostCtx) -> Result<Authed, 
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let r = accept_inner(&stream, peer, ctx, id, Via::Network);
     match r {
-        Ok((sealer, opener, viewer_key, viewer_name, hello, paired_now, grant, rtt)) => {
+        Ok((sealer, opener, viewer_key, viewer_name, hello, paired_now, grant, rtt, handshake_version)) => {
             ctx.backoff.lock().unwrap().succeeded(peer);
             if let Some(s) = ctx.log_budget.lock().unwrap().flush(Instant::now()) {
                 super::log(&s);
             }
             let _ = stream.set_read_timeout(None);
-            Ok(Authed { stream, sealer, opener, peer, viewer_key, viewer_name, hello, paired_now, conn_id: id, rtt, grant, audit: None, away: None })
+            Ok(Authed {
+                stream, sealer, opener, peer, viewer_key, viewer_name, hello, handshake_version, paired_now,
+                conn_id: id, rtt, grant, audit: None, away: None,
+            })
         }
         Err(f) => {
             let now = Instant::now();
@@ -478,9 +478,12 @@ pub fn accept_relay(stream: TcpStream, session_id: &str, ctx: &HostCtx) -> Resul
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     match accept_inner(&stream, peer, ctx, id, Via::Relay(session_id)) {
-        Ok((sealer, opener, viewer_key, viewer_name, hello, paired_now, grant, rtt)) => {
+        Ok((sealer, opener, viewer_key, viewer_name, hello, paired_now, grant, rtt, handshake_version)) => {
             let _ = stream.set_read_timeout(None);
-            Ok(Authed { stream, sealer, opener, peer, viewer_key, viewer_name, hello, paired_now, conn_id: id, rtt, grant, audit: None, away: None })
+            Ok(Authed {
+                stream, sealer, opener, peer, viewer_key, viewer_name, hello, handshake_version, paired_now,
+                conn_id: id, rtt, grant, audit: None, away: None,
+            })
         }
         Err(f) => {
             super::log(&format!("conn {id}: managed handshake failed after {} ms: {f}", started.elapsed().as_millis()));
@@ -501,9 +504,12 @@ pub fn accept_away(stream: TcpStream, viewer: &[u8; 32], ctx: &HostCtx) -> Resul
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     match accept_inner(&stream, peer, ctx, id, Via::Away(viewer)) {
-        Ok((sealer, opener, viewer_key, viewer_name, hello, paired_now, grant, rtt)) => {
+        Ok((sealer, opener, viewer_key, viewer_name, hello, paired_now, grant, rtt, handshake_version)) => {
             let _ = stream.set_read_timeout(None);
-            Ok(Authed { stream, sealer, opener, peer, viewer_key, viewer_name, hello, paired_now, conn_id: id, rtt, grant, audit: None, away: None })
+            Ok(Authed {
+                stream, sealer, opener, peer, viewer_key, viewer_name, hello, handshake_version, paired_now,
+                conn_id: id, rtt, grant, audit: None, away: None,
+            })
         }
         Err(f) => {
             super::log(&format!("conn {id}: meeting point handshake failed after {} ms: {f}", started.elapsed().as_millis()));
@@ -523,7 +529,7 @@ enum Via<'a> {
     Away(&'a [u8; 32]),
 }
 
-type Accepted = (Sealer, Opener, [u8; 32], String, Hello, bool, Option<Grant>, u64);
+type Accepted = (Sealer, Opener, [u8; 32], String, Hello, bool, Option<Grant>, u64, u16);
 
 fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, via: Via) -> Result<Accepted, Failure> {
     let relay = if let Via::Relay(session) = via { Some(session) } else { None };
@@ -553,7 +559,7 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, via: Via) -
         return Err(err("not a Glide viewer (bad magic)"));
     }
     read_exact(s, first, &mut pre[4..]).map_err(preamble)?;
-    let msg1 = read_frame(s, first).map_err(|e| err(format!("waiting for msg1: {e}")))?;
+    let msg1 = read_fixed_frame(&mut Deadline { s, until: first }, TRIAL_MSG1_LEN).map_err(|e| err(format!("waiting for msg1: {e}")))?;
     // Admission, before any DH.
     if blocked().is_some() {
         // Logged by `accept`, within the log budget.
@@ -563,29 +569,42 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, via: Via) -
     // LAN mode turned off (managed mode) after this connection was accepted: answer "paused"
     // before any DH, like a host that isn't taking connections (not charged). So is one that was
     // stopped at its computer.
-    if (ctx.stopped)() || relay.is_none() && !ctx.lan_allowed() {
+    let paused = || (ctx.stopped)() || relay.is_none() && !ctx.lan_allowed();
+    if paused() {
         write_all(s, &host_preamble(VERSION, ST_PAUSED))?;
         return Err(Failure::Refused(ST_PAUSED));
     }
     let mut hs = match HostHandshake::read_first(ctx.identity.secret(), &pre, &msg1, None, None) {
         Ok(h) => h,
-        Err(HsError::Status { status, .. }) => {
-            write_all(s, &host_preamble(VERSION, status))?;
+        Err(HsError::Status { version, status }) => {
+            write_all(s, &host_preamble(version, status))?;
             return Err(Failure::Refused(status));
         }
         Err(e) => return Err(err(format!("handshake: {e}"))),
     };
+    if let Some(selection) = hs.hfs_selection() {
+        write_handshake(s, &selection, until).map_err(err)?;
+        let msg = read_fixed_frame(&mut Deadline { s, until }, HFS_MSG1_LEN).map_err(|e| err(format!("waiting for XXhfs msg1: {e}")))?;
+        // A full round trip may have passed since admission. Status 0 is already on
+        // the wire, so close without a second preamble or charging a policy change.
+        if paused() {
+            return Err(Failure::PausedAfterSelection);
+        }
+        hs.read_hfs_msg1(&msg).map_err(|e| err(format!("handshake: {e}")))?;
+    }
     let n_h = hs.nonce;
     // A relay or a meeting point's connection never pairs: its msg2 says the window is closed.
     let open = network && ctx.local_pairing_allowed() && ctx.window.is_open(Instant::now());
     // A low-order ephemeral key in msg1 fails the `ee` DH here: a charged handshake error.
     let msg2 = hs.write_msg2(if open { HOST_FLAG_PAIRING_OPEN } else { 0 }).map_err(|e| err(format!("handshake: {e}")))?;
+    // Estimate only msg2 → msg3, independent of the time spent waiting for e, e1.
     let sent = Instant::now();
-    write_all(s, &msg2)?;
+    write_handshake(s, &msg2, until).map_err(err)?;
     // EOF here = the viewer has another key pinned for this address (or its pairing gate said no).
-    let msg3 = read_frame(s, until).map_err(|e| err(format!("viewer left after msg2 ({e})")))?;
+    let msg3 = read_bounded_frame(&mut Deadline { s, until }).map_err(|e| err(format!("viewer left after msg2 (read: {e})")))?;
     let rtt = sent.elapsed().min(Duration::from_secs(2)).as_micros() as u64;
     let (vkey, info) = hs.read_msg3(&msg3).map_err(|e| err(format!("handshake: {e}")))?;
+    let revision = hs.version();
     let est = hs.finish();
     let mut sealer = Sealer::new(est.send_key());
     let mut opener = Opener::new(est.recv_key());
@@ -706,7 +725,8 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, via: Via) -
     }
     let pt = read_record(s, &mut opener, hello_until, PREAUTH_MAX_RECORD).map_err(|e| err(format!("waiting for ClientHello: {e}")))?;
     let hello = Hello::decode(&pt).map_err(err)?;
-    Ok((sealer, opener, vkey, name, hello, paired_now, grant, rtt))
+    super::log(&format!("conn {id}: authenticated session handshake revision {revision}"));
+    Ok((sealer, opener, vkey, name, hello, paired_now, grant, rtt, revision))
 }
 
 /// Releases connection `id`'s claim on the pairing window when dropped; `paired` closes the window.
@@ -1166,6 +1186,7 @@ mod tests {
         let h = thread::spawn(move || {
             let (s, peer) = l.accept().unwrap();
             accept(s, peer.ip(), &c2).map(|mut au| {
+                assert_eq!((au.handshake_version, au.hello.version), (HFS_VERSION, 2));
                 let cfg =
                     crate::protocol::VideoConfig { width: 1920, height: 1080, codec: crate::protocol::Codec::H264, chroma: 0, color: 0, scale: 1.5 };
                 let m = HostMsg::ServerHello { version: 2, host_name: "WIN-PC".into(), config: cfg };
@@ -1311,11 +1332,10 @@ mod tests {
         s.write_all(&v.first_flight()).unwrap();
         let mut pre = [0u8; HOST_PREAMBLE_LEN];
         s.read_exact(&mut pre).unwrap();
-        let ver = parse_host_preamble(&pre).unwrap();
-        let mut l2 = [0u8; 2];
-        s.read_exact(&mut l2).unwrap();
-        let mut m2 = vec![0u8; u16::from_le_bytes(l2) as usize];
-        s.read_exact(&mut m2).unwrap();
+        let (ver, extra) = v.read_selection(&pre).unwrap();
+        assert_eq!(ver, HFS_VERSION);
+        s.write_all(&extra.unwrap()).unwrap();
+        let m2 = read_msg2_frame(&mut s, ver).unwrap();
         v.read_msg2(&m2, ver).unwrap();
         s.write_all(&v.write_msg3(VIEWER_FLAG_PAIR_REQUEST)).unwrap();
         (s, v.finish(), h)
@@ -1552,7 +1572,7 @@ mod tests {
     fn low_order_attempt(addr: std::net::SocketAddr, e: &[u8; 32]) -> Vec<u8> {
         let mut c = TcpStream::connect(addr).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        c.write_all(&[crate::handshake::client_preamble().to_vec(), crate::handshake::frame(e)].concat()).unwrap();
+        c.write_all(&[SESSION.client_preamble().to_vec(), crate::handshake::frame(e)].concat()).unwrap();
         let mut got = Vec::new();
         let _ = c.read_to_end(&mut got);
         got
@@ -1592,26 +1612,7 @@ mod tests {
         }
         *ctx.backoff.lock().unwrap() = Backoff::default();
         // An honest viewer still gets msg2 (a leaked slot would close it at once: "too many handshakes").
-        let viewer = Identity::generate();
-        // A slot is given back just after its close: retry (refused attempts take no slot) until a
-        // generous deadline.
-        let end = Instant::now() + Duration::from_secs(30);
-        let ok = loop {
-            *ctx.backoff.lock().unwrap() = Backoff::default();
-            let mut c = TcpStream::connect(addr).unwrap();
-            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-            let mut v = crate::handshake::ViewerHandshake::new(viewer.secret(), "t", None, None);
-            let _ = c.write_all(&v.first_flight());
-            let mut b = [0u8; crate::handshake::HOST_PREAMBLE_LEN];
-            if c.read_exact(&mut b).is_ok() && b == crate::handshake::host_preamble(VERSION, ST_OK) {
-                break true;
-            }
-            if Instant::now() >= end {
-                break false;
-            }
-            thread::sleep(Duration::from_millis(5));
-        };
-        assert!(ok, "listener blocked after low-order handshakes");
+        assert!(honest_viewer_eventually_gets_msg2(addr, &ctx), "listener blocked after low-order handshakes");
     }
 
     /// Opens a connection to `addr` and reads the HostPreamble it gets within `wait`, if any.
@@ -1625,8 +1626,7 @@ mod tests {
         let viewer = Identity::generate();
         let mut c = TcpStream::connect(addr).unwrap();
         let mut v = crate::handshake::ViewerHandshake::new(viewer.secret(), "t", None, None);
-        c.write_all(&v.first_flight()).unwrap();
-        preamble_within(&mut c, Duration::from_secs(10)) == Some(crate::handshake::host_preamble(VERSION, ST_OK))
+        crate::net::read_host_key(&mut c, &mut v, Instant::now() + Duration::from_secs(10)).is_ok_and(|(_, info)| info.version == HFS_VERSION)
     }
 
     /// Like `honest_viewer_gets_msg2`, retried (with the backoff forgotten) until slots given back
@@ -1691,6 +1691,15 @@ mod tests {
 
     #[test]
     fn one_address_holds_at_most_four_slots() {
+        check_address_slots(false);
+    }
+
+    #[test]
+    fn waiting_for_hfs_msg1_still_holds_each_slot() {
+        check_address_slots(true);
+    }
+
+    fn check_address_slots(after_selection: bool) {
         let (ctx, _) = ctx(Some(true));
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
@@ -1698,9 +1707,17 @@ mod tests {
         thread::spawn(move || serve(l, c2, Arc::new(|_| {})));
         // The accept loop takes slots in connection order, on its own thread: by the time it gets
         // to the fifth connection the four before it hold their slots (no sleep needed).
-        let held: Vec<TcpStream> = (0..MAX_PREAUTH_PER_ADDRESS).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        let mut held: Vec<TcpStream> = (0..MAX_PREAUTH_PER_ADDRESS).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        if after_selection {
+            // Leave all four peers waiting for the second viewer flight.
+            for s in &mut held {
+                let mut v = ViewerHandshake::new(Identity::generate().secret(), "pending", None, None);
+                s.write_all(&v.first_flight()).unwrap();
+                assert_eq!(preamble_within(s, PREAUTH_TIMEOUT), Some(host_preamble(HFS_VERSION, ST_OK)));
+            }
+        }
         // The fifth is refused a slot: closed without a HostPreamble even though it sends a valid
-        // first flight (with a slot it would get the preamble and msg2). No timing involved.
+        // first flight (with a slot it would get a selection).
         let mut c = TcpStream::connect(addr).unwrap();
         let viewer = Identity::generate();
         let mut v = crate::handshake::ViewerHandshake::new(viewer.secret(), "t", None, None);
@@ -1821,6 +1838,133 @@ mod tests {
         assert!(!ctx.trust.is_paired(&viewer.public()), "no trust after the org turned pairing off");
     }
 
+    fn start_auth(ctx: &Arc<HostCtx>) -> (TcpStream, thread::JoinHandle<Result<Authed, Failure>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let c = ctx.clone();
+        let host = thread::spawn(move || {
+            let (stream, peer) = l.accept().unwrap();
+            accept(stream, peer.ip(), &c)
+        });
+        (s, host)
+    }
+
+    fn select_hfs(s: &mut TcpStream, v: &mut ViewerHandshake) -> Vec<u8> {
+        s.write_all(&v.first_flight()).unwrap();
+        let mut selection = [0; HOST_PREAMBLE_LEN];
+        s.read_exact(&mut selection).unwrap();
+        let (version, extra) = v.read_selection(&selection).unwrap();
+        assert_eq!(version, HFS_VERSION);
+        extra.unwrap()
+    }
+
+    #[test]
+    fn old_viewer_reaches_a_new_host_and_keeps_its_pin() {
+        let (ctx, _) = ctx(None);
+        let viewer = Identity::generate();
+        ctx.trust.add("old", &viewer.public()).unwrap();
+        let (mut s, host) = start_auth(&ctx);
+        let mut v = ViewerHandshake::legacy(viewer.secret(), "old", None, None);
+        s.write_all(&v.first_flight()).unwrap();
+        let mut selection = [0; HOST_PREAMBLE_LEN];
+        s.read_exact(&mut selection).unwrap();
+        assert_eq!(selection, host_preamble(VERSION, ST_OK));
+        let m2 = read_msg2_frame(&mut s, VERSION).unwrap();
+        assert_eq!(v.read_msg2(&m2, VERSION).unwrap().0, ctx.identity.public());
+        let mut out = v.write_msg3(0);
+        out.extend(Sealer::new(v.finish().send_key()).seal(&hello().encode()));
+        s.write_all(&out).unwrap();
+        let a = host.join().unwrap().unwrap();
+        assert_eq!((a.handshake_version, a.hello.version), (VERSION, 2));
+        assert_eq!(a.viewer_key, viewer.public());
+    }
+
+    #[test]
+    fn pause_or_lan_off_after_selection_closes_without_a_second_preamble_or_charge() {
+        static STOPPED: AtomicBool = AtomicBool::new(false);
+        for stop in [false, true] {
+            let (mut ctx, _) = ctx(None);
+            Arc::get_mut(&mut ctx).unwrap().stopped = || STOPPED.load(Ordering::SeqCst);
+            let (mut s, host) = start_auth(&ctx);
+            let mut v = ViewerHandshake::new(Identity::generate().secret(), "viewer", None, None);
+            let mut msg1 = select_hfs(&mut s, &mut v);
+            if stop {
+                STOPPED.store(true, Ordering::SeqCst);
+            } else {
+                ctx.set_policy(false, false);
+            }
+            // A bad real e would be charged if DH ran before the policy recheck.
+            msg1[2..34].fill(0);
+            s.write_all(&msg1).unwrap();
+            assert_eq!(s.read(&mut [0]).unwrap(), 0);
+            drop(s);
+            let f = host.join().unwrap().err().unwrap();
+            assert_eq!(f, Failure::PausedAfterSelection);
+            assert!(!f.charged());
+            assert!(ctx.backoff.lock().unwrap().blocked(IpAddr::from([127, 0, 0, 1]), Instant::now()).is_none());
+        }
+    }
+
+    #[test]
+    fn pairing_flag_and_rtt_start_at_msg2_after_the_extra_round_trip() {
+        for was_open in [true, false] {
+            let (ctx, _) = ctx(None);
+            let viewer = Identity::generate();
+            ctx.trust.add("paired", &viewer.public()).unwrap();
+            if was_open {
+                assert!(ctx.open_pairing(Duration::from_secs(30)));
+            }
+            let (mut s, host) = start_auth(&ctx);
+            let mut v = ViewerHandshake::new(viewer.secret(), "viewer", None, None);
+            let msg1 = select_hfs(&mut s, &mut v);
+            if was_open {
+                ctx.close_pairing();
+            } else {
+                assert!(ctx.open_pairing(Duration::from_secs(30)));
+            }
+            thread::sleep(Duration::from_millis(100));
+            let after_wait = Instant::now();
+            // Split the length itself, then cross an Away stream-fragment boundary.
+            for chunk in [&msg1[..1], &msg1[1..1164], &msg1[1164..]] {
+                s.write_all(chunk).unwrap();
+            }
+            let m2 = read_msg2_frame(&mut s, HFS_VERSION).unwrap();
+            let (key, info) = v.read_msg2(&m2, HFS_VERSION).unwrap();
+            assert_eq!(key, ctx.identity.public());
+            assert_eq!(info.pairing_open(), !was_open);
+            let mut out = v.write_msg3(0);
+            out.extend(Sealer::new(v.finish().send_key()).seal(&hello().encode()));
+            s.write_all(&out).unwrap();
+            let a = host.join().unwrap().unwrap();
+            assert_eq!((a.handshake_version, a.hello.version), (HFS_VERSION, 2));
+            assert!(a.rtt <= after_wait.elapsed().as_micros() as u64, "RTT included the wait for hybrid msg1");
+        }
+    }
+
+    #[test]
+    fn stalled_or_truncated_hfs_msg1_is_charged() {
+        for disconnect in [true, false] {
+            let (mut ctx, _) = ctx(None);
+            Arc::get_mut(&mut ctx).unwrap().preauth_timeout = Duration::from_millis(500);
+            let (mut s, host) = start_auth(&ctx);
+            let mut v = ViewerHandshake::new(Identity::generate().secret(), "viewer", None, None);
+            let msg1 = select_hfs(&mut s, &mut v);
+            s.write_all(&msg1[..10]).unwrap();
+            if disconnect {
+                s.shutdown(Shutdown::Write).unwrap();
+            }
+            let start = Instant::now();
+            assert_eq!(s.read(&mut [0]).unwrap(), 0);
+            assert!(start.elapsed() < Duration::from_secs(2));
+            drop(s);
+            let f = host.join().unwrap().err().unwrap();
+            assert!(matches!(&f, Failure::Error(why) if why.contains("XXhfs msg1")), "{f}");
+            assert!(f.charged());
+            assert!(ctx.backoff.lock().unwrap().blocked(IpAddr::from([127, 0, 0, 1]), Instant::now()).is_some());
+        }
+    }
+
     #[test]
     fn preauth_deadline_and_bad_peers() {
         let (c, _) = ctx(Some(true));
@@ -1863,17 +2007,25 @@ mod tests {
         big.extend_from_slice(&2000u16.to_le_bytes());
         let (f, _) = attempt(&big);
         assert!(matches!(f, Failure::Error(ref e) if e.contains("too large")), "{f:?}");
+        // Malformed version ranges close without a status or selection.
+        for (max, min) in [(2u16, 3u16), (3, 0)] {
+            let mut flight = ViewerHandshake::new(Identity::generate().secret(), "x", None, None).first_flight();
+            flight[4..6].copy_from_slice(&max.to_le_bytes());
+            flight[6..8].copy_from_slice(&min.to_le_bytes());
+            let (f, got) = attempt(&flight);
+            assert!(matches!(f, Failure::Error(_)) && got.is_empty());
+        }
         // Unsupported version range → status 1.
         let mut p = client_preamble();
-        p[4..6].copy_from_slice(&3u16.to_le_bytes());
-        p[6..8].copy_from_slice(&3u16.to_le_bytes());
+        p[4..6].copy_from_slice(&4u16.to_le_bytes());
+        p[6..8].copy_from_slice(&4u16.to_le_bytes());
         let mut v = ViewerHandshake::new(Identity::generate().secret(), "x", None, None);
         let ff = v.first_flight();
         let mut flight = p.to_vec();
         flight.extend_from_slice(&ff[CLIENT_PREAMBLE_LEN..]);
         let (f, got) = attempt(&flight);
         assert_eq!(f, Failure::Refused(ST_UNSUPPORTED_VERSION));
-        assert_eq!(&got[..], &host_preamble(VERSION, ST_UNSUPPORTED_VERSION));
+        assert_eq!(&got[..], &host_preamble(HFS_VERSION, ST_UNSUPPORTED_VERSION));
     }
 
     /// The host side reproduces the Python reference transcript (docs/test-vectors.json): with
@@ -1945,6 +2097,7 @@ mod tests {
         let h = thread::spawn(move || {
             let (stream, b) = bridge::open(host_ws, &|| {}).unwrap();
             let r = accept_relay(stream, &sid, &c2).map(|mut au| {
+                assert_eq!((au.handshake_version, au.hello.version), (HFS_VERSION, 2));
                 let cfg = crate::protocol::VideoConfig { width: 1280, height: 720, codec: crate::protocol::Codec::H264, chroma: 0, color: 0, scale: 1.0 };
                 let m = HostMsg::ServerHello { version: 2, host_name: "WIN-PC".into(), config: cfg };
                 (&au.stream).write_all(&au.sealer.seal(&m.encode())).unwrap();

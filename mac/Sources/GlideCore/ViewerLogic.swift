@@ -389,7 +389,7 @@ public enum ViewerStatusText {
     public static func refused(status: UInt16, version: UInt16, host: String) -> String {
         switch status {
         case GlideHandshake.statusUnsupportedVersion:
-            return "\(host) speaks Glide protocol v\(version); this viewer speaks v\(GlideHandshake.version). Update the older side."
+            return "\(host) reported handshake v\(version). This viewer supports v\(GlideHandshake.legacyVersion) and v\(GlideHandshake.hybridVersion). Update the older side."
         case GlideHandshake.statusPaused: return "\(host) isn't accepting connections. Resume Glide there if paused, or ask its administrator about local access."
         case GlideHandshake.statusRateLimited: return "\(host) blocked new attempts after too many failures. Wait a moment before trying again."
         default: return "\(host) refused the connection (status \(status)). Check whether Glide allows connections there."

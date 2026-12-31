@@ -58,11 +58,14 @@ the review may have no second computer at hand.
 
 ## Encryption
 
-The answer to Apple's export question is "none of these algorithms", and `ITSAppUsesNonExemptEncryption` in Info.plist is
-NO, so that Apple doesn't ask with every build. The reason: everything is encrypted with what the system brings
-(CryptoKit: X25519, ChaCha20-Poly1305, SHA-256), put together by the published Noise protocol, and the source is public.
-If the app ever gets encryption from anywhere else, the seller has to answer again. Look at the French rules before
-the app is offered in the App Store in France.
+**Hold uploads that include the bundled ML-KEM provider.** Before sending such a build
+to TestFlight or App Review, the seller must reassess Apple's
+[export compliance questions](https://developer.apple.com/help/app-store-connect/manage-app-information/overview-of-export-compliance/)
+for the actual binary and its distribution territories. Record the determination and any
+required documentation before setting `ITSAppUsesNonExemptEncryption`. The previous
+answer relied on using only system cryptography. A build that links mlkem-native also
+includes an implementation of ML-KEM-768 outside CryptoKit. Do not copy the earlier
+answer to that build or change the existing submission.
 
 ## Open before the App Store
 

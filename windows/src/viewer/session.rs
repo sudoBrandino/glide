@@ -3523,6 +3523,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let session = {
             let (a, h, stop) = (accept(s, peer.ip(), &ctx).unwrap(), handover.clone(), stop.clone());
+            assert_eq!((a.handshake_version, a.hello.version), (crate::handshake::HFS_VERSION, 2));
             thread::spawn(move || run_busy(a, Some(h), stop))
         };
         r.until("the host has it", |_| settings::current(&theirs).link().as_ref() == Some(&server.link));
@@ -3549,6 +3550,7 @@ mod tests {
                 let (ctx, stop, over) = (ctx.clone(), stop.clone(), over.clone());
                 move |s, tunnel, viewer| {
                     let mut a = accept_away(s, &viewer, &ctx).unwrap();
+                    assert_eq!((a.handshake_version, a.hello.version), (crate::handshake::HFS_VERSION, 2));
                     a.away = Some(tunnel);
                     run_busy(a, Some(handover.clone()), stop.clone());
                     over.store(true, Ordering::SeqCst);

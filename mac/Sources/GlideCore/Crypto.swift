@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-/// Glide v2 handshake (docs/PROTOCOL.md §1–2): version preambles, Noise XX with Glide's payloads,
+/// Glide session handshake (docs/PROTOCOL.md §1–2): version preambles, Noise XX or XXhfs,
 /// the pairing commitment and the Short Authentication String. Sans-IO engines for both roles:
 /// `GlideHandshake.Host` (responder, glide-host) and `GlideHandshake.Viewer` (initiator,
 /// glide-probe and tests). `SecureChannel` does the I/O.
@@ -9,11 +9,17 @@ public enum GlideHandshake {
     public static let magic = Data("GLD2".utf8)
     /// v1 (password) magic: only recognized to answer v1 peers with a clear error.
     public static let magicV1 = Data("GLD1".utf8)
+    /// Application protocol, independent of the session handshake revision.
     public static let version: UInt16 = 2
+    public static let legacyVersion: UInt16 = 2
+    public static let hybridVersion: UInt16 = 3
     public static let clientPreambleSize = 24
     public static let hostPreambleSize = 8
-    /// Upper bound for one framed handshake message (real ones are < 400 bytes).
+    /// Only the two fixed-size XXhfs frames can exceed the ordinary handshake limit.
     public static let maxMessage = 1024
+    public static let hybridMsg1Size = Noise.dhLen + GlideMLKEM768.publicKeySize
+    public static let hybridMsg2Size = Noise.dhLen + GlideMLKEM768.ciphertextSize + Noise.tagLen
+        + Noise.dhLen + Noise.tagLen + 35 + Noise.tagLen
     /// v1 sizes (ClientHandshake / HostHandshake).
     public static let v1ClientSize = 54
     public static let v1HostSize = 70
@@ -35,16 +41,20 @@ public enum GlideHandshake {
     public struct Suite: Sendable {
         public let magic: Data
         public let version: UInt16
+        let minimum: UInt16
         /// Comes before the ClientPreamble in the Noise prologue.
         let prologue: Data
         let commitLabel: Data
         let sasLabel: Data
 
         /// The ordinary session (§1–2).
-        public static let session = Suite(magic: GlideHandshake.magic, version: GlideHandshake.version, prologue: Data(),
+        public static let session = Suite(magic: GlideHandshake.magic, version: hybridVersion, minimum: legacyVersion, prologue: Data(),
                                           commitLabel: Data("glide-v2 pair commit".utf8), sasLabel: Data("glide-v2 sas".utf8))
+        /// Explicit old peers in the package's interoperability tests.
+        package static let legacySession = Suite(magic: session.magic, version: legacyVersion, minimum: legacyVersion,
+                                                prologue: session.prologue, commitLabel: session.commitLabel, sasLabel: session.sasLabel)
         /// The inner connection of secure screens (§10.2).
-        public static let secure = Suite(magic: Data("GLS1".utf8), version: 1, prologue: Data("glide secure screens v1".utf8),
+        public static let secure = Suite(magic: Data("GLS1".utf8), version: 1, minimum: 1, prologue: Data("glide secure screens v1".utf8),
                                          commitLabel: Data("glide-secure-v1 pair commit".utf8), sasLabel: Data("glide-secure-v1 sas".utf8))
     }
 
@@ -60,7 +70,8 @@ public enum GlideHandshake {
             case .noise(let e): return "\(e)"
             case .badMagic(true): return "peer speaks Glide protocol v1"
             case .badMagic(false): return "peer is not speaking the Glide protocol"
-            case let .status(v, s): return "handshake refused (status \(s), version \(v))"
+            case let .status(v, s) where s == statusUnsupportedVersion: return "unsupported handshake version \(v)"
+            case let .status(_, s): return "handshake refused (status \(s))"
             case .malformed(let s): return "malformed handshake: \(s)"
             case .versionMismatch: return "handshake version mismatch"
             }
@@ -69,7 +80,7 @@ public enum GlideHandshake {
 
     public static func clientPreamble(_ suite: Suite = .session) -> Data {
         var w = ByteWriter(capacity: clientPreambleSize)
-        w.bytes(suite.magic); w.u16(suite.version); w.u16(suite.version); w.bytes(Data(count: 16))
+        w.bytes(suite.magic); w.u16(suite.version); w.u16(suite.minimum); w.bytes(Data(count: 16))
         return w.data
     }
 
@@ -81,22 +92,48 @@ public enum GlideHandshake {
 
     /// Host side: (max, min) versions of a ClientPreamble.
     public static func parseClientPreamble(_ p: Data, suite: Suite = .session) throws -> (max: UInt16, min: UInt16) {
-        guard p.count >= clientPreambleSize else { throw HandshakeError.malformed("short preamble") }
+        guard p.count == clientPreambleSize else { throw HandshakeError.malformed("client preamble length") }
         var r = ByteReader(p)
         let m = try r.bytes(4)
         guard m == suite.magic else { throw HandshakeError.badMagic(v1: m == magicV1) }
-        return (try r.u16(), try r.u16())
+        let mx = try r.u16(), mn = try r.u16()
+        guard mn > 0, mn <= mx else { throw HandshakeError.malformed("version range") }
+        return (mx, mn)
     }
 
     /// Viewer side: the negotiated version (status must be 0).
     public static func parseHostPreamble(_ p: Data, suite: Suite = .session) throws -> UInt16 {
+        guard p.count == hostPreambleSize else { throw HandshakeError.malformed("host preamble length") }
         var r = ByteReader(p)
         let m = try r.bytes(4)
         guard m == suite.magic else { throw HandshakeError.badMagic(v1: m == magicV1) }
         let v = try r.u16(), st = try r.u16()
         guard st == statusOK else { throw HandshakeError.status(version: v, status: st) }
-        guard v == suite.version else { throw HandshakeError.status(version: v, status: statusUnsupportedVersion) }
+        guard (suite.minimum...suite.version).contains(v) else { throw HandshakeError.status(version: v, status: statusUnsupportedVersion) }
         return v
+    }
+
+    /// Use the same framing rules before a read allocates a body and before each write.
+    enum FrameSize {
+        case ordinary, exact(Int)
+        static let trial = FrameSize.exact(Noise.dhLen)
+        static let hybridFirst = FrameSize.exact(hybridMsg1Size)
+        static func second(_ version: UInt16) -> FrameSize {
+            version == hybridVersion ? .exact(hybridMsg2Size) : .ordinary
+        }
+
+        func check(_ n: Int) throws {
+            switch self {
+            case .ordinary where (1...maxMessage).contains(n): return
+            case .exact(let size) where n == size: return
+            default: throw HandshakeError.malformed("handshake message length")
+            }
+        }
+
+        func encode(_ message: Data) throws -> Data {
+            try check(message.count)
+            return GlideHandshake.frame(message)
+        }
     }
 
     /// `u16 length || message`.
@@ -110,7 +147,7 @@ public enum GlideHandshake {
     /// reports "unsupported protocol version 2" instead of a crypto failure.
     public static func v1Rejection() -> Data {
         var w = ByteWriter(capacity: v1HostSize)
-        w.bytes(magicV1); w.u16(version); w.bytes(Data(count: v1HostSize - 6))
+        w.bytes(magicV1); w.u16(legacyVersion); w.bytes(Data(count: v1HostSize - 6))
         return w.data
     }
 
@@ -187,92 +224,165 @@ public enum GlideHandshake {
         public let remoteStatic: Data
     }
 
-    static func establish(_ hs: Noise.HandshakeXX) -> Established {
-        let (s, r) = hs.split()
-        return Established(sendKey: SymmetricKey(data: s.key!), recvKey: SymmetricKey(data: r.key!),
-                           handshakeHash: hs.handshakeHash, remoteStatic: hs.rs!)
+    /// Clear the exchange on *any* error, including framing and payload errors after
+    /// Noise authentication. A caller cannot resume a failed offer or split its keys.
+    private final class Exchange {
+        var current: Noise.HandshakeXX?
+
+        init(_ hs: Noise.HandshakeXX) { current = hs }
+
+        func use<T>(_ operation: (Noise.HandshakeXX) throws -> T) throws -> T {
+            guard let current else { throw HandshakeError.noise(.state) }
+            do { return try operation(current) }
+            catch {
+                self.current = nil
+                if let e = error as? Noise.NoiseError { throw HandshakeError.noise(e) }
+                throw error
+            }
+        }
+
+        func finish() throws -> Established {
+            try use { hs in
+                let (s, r) = try hs.split()
+                guard let send = s.key, let recv = r.key, let remote = hs.rs else { throw Noise.NoiseError.state }
+                current = nil
+                return Established(sendKey: SymmetricKey(data: send), recvKey: SymmetricKey(data: recv),
+                                   handshakeHash: hs.handshakeHash, remoteStatic: remote)
+            }
+        }
     }
 
     /// Host (responder) engine.
     public final class Host {
-        let suite: Suite
-        let hs: Noise.HandshakeXX
+        private let suite: Suite
+        private let exchange: Exchange
+        public let version: UInt16
+        /// When present, write these eight bytes alone before waiting for XXhfs msg1.
+        public let selection: Data?
         /// The host's pairing nonce n_h (committed in msg2, revealed in PairReveal).
         public let nonce: Data
         public private(set) var viewer: ViewerInfo?
         public private(set) var viewerKey: Data?
 
-        /// Validates ClientPreamble + msg1 (unframed). Throws `.status(…unsupportedVersion)` if no
-        /// common version.
+        /// Validates ClientPreamble + trial msg1 (unframed) and selects the highest common version.
         public init(_ suite: Suite = .session, identity: Curve25519.KeyAgreement.PrivateKey, preamble: Data, msg1: Data,
                     ephemeral: Curve25519.KeyAgreement.PrivateKey? = nil, nonce: Data? = nil) throws {
             self.suite = suite
             let (mx, mn) = try parseClientPreamble(preamble, suite: suite)
-            guard mn <= suite.version && suite.version <= mx else {
+            version = min(mx, suite.version)
+            guard version >= max(mn, suite.minimum) else {
                 throw HandshakeError.status(version: suite.version, status: statusUnsupportedVersion)
             }
-            hs = Noise.HandshakeXX(initiator: false, s: identity, prologue: suite.prologue + preamble.prefix(clientPreambleSize), ephemeral: ephemeral)
+            try FrameSize.trial.check(msg1.count)
             self.nonce = nonce ?? randomBytes(32)
-            do {
-                guard try hs.readMessage(msg1).isEmpty else { throw HandshakeError.malformed("msg1 payload must be empty") }
-            } catch let e as Noise.NoiseError { throw HandshakeError.noise(e) }
+            if version == hybridVersion {
+                let reply = hostPreamble(suite, version: version, status: statusOK)
+                selection = reply
+                let prologue = preamble + frame(msg1) + reply
+                exchange = Exchange(Noise.HandshakeXX(initiator: false, s: identity, prologue: prologue, ephemeral: ephemeral, hybrid: true))
+            } else {
+                selection = nil
+                exchange = Exchange(Noise.HandshakeXX(initiator: false, s: identity, prologue: suite.prologue + preamble, ephemeral: ephemeral))
+                _ = try exchange.use { try $0.readMessage(msg1) }
+            }
         }
 
-        /// HostPreamble || frame(msg2).
+        public func readHybridMsg1(_ msg1: Data) throws {
+            try exchange.use { hs in
+                guard selection != nil, hs.step == 0 else { throw Noise.NoiseError.state }
+                try FrameSize.hybridFirst.check(msg1.count)
+                guard try hs.readMessage(msg1).isEmpty else { throw HandshakeError.malformed("msg1 payload must be empty") }
+            }
+        }
+
+        /// In XXhfs the preamble was already sent. In XX it precedes frame(msg2).
         public func writeMsg2(flags: UInt8) throws -> Data {
-            let p = HostInfo(version: suite.version, flags: flags, commitment: commitment(nonce, suite: suite)).encoded
-            do { return hostPreamble(suite, status: statusOK) + frame(try hs.writeMessage(p)) }
-            catch let e as Noise.NoiseError { throw HandshakeError.noise(e) }
+            try exchange.use { hs in
+                let p = HostInfo(version: version, flags: flags, commitment: commitment(nonce, suite: suite)).encoded
+                let prefix = selection == nil ? hostPreamble(suite, version: version, status: statusOK) : Data()
+                return try prefix + FrameSize.second(version).encode(hs.writeMessage(p))
+            }
         }
 
         /// Processes msg3 (unframed): the viewer's static key and info.
         @discardableResult
         public func readMsg3(_ m: Data) throws -> (key: Data, info: ViewerInfo) {
-            let p: Data
-            do { p = try hs.readMessage(m) } catch let e as Noise.NoiseError { throw HandshakeError.noise(e) }
-            let info = try ViewerInfo.decode(p)
-            viewer = info
-            viewerKey = hs.rs
-            return (hs.rs!, info)
+            try exchange.use { hs in
+                guard hs.step == 2 else { throw Noise.NoiseError.state }
+                try FrameSize.ordinary.check(m.count)
+                let info = try ViewerInfo.decode(hs.readMessage(m))
+                guard let key = hs.rs else { throw Noise.NoiseError.state }
+                viewer = info
+                viewerKey = key
+                return (key, info)
+            }
         }
 
-        public func finish() -> Established { precondition(hs.isFinished); return establish(hs) }
+        public func finish() throws -> Established { try exchange.finish() }
     }
 
-    /// Viewer (initiator) engine (glide-probe, tests).
+    /// Viewer (initiator) engine.
     public final class Viewer {
-        let hs: Noise.HandshakeXX
-        let preamble: Data
+        private let suite: Suite
+        private let identity: Curve25519.KeyAgreement.PrivateKey
+        private let exchange: Exchange
+        private let offer: Data
+        private let name: String
         public let nonce: Data
-        let name: String
+        public private(set) var selectedVersion: UInt16?
         public private(set) var host: HostInfo?
 
         public init(_ suite: Suite = .session, identity: Curve25519.KeyAgreement.PrivateKey, name: String,
                     ephemeral: Curve25519.KeyAgreement.PrivateKey? = nil, nonce: Data? = nil) {
-            preamble = clientPreamble(suite)
-            hs = Noise.HandshakeXX(initiator: true, s: identity, prologue: suite.prologue + preamble, ephemeral: ephemeral)
+            self.suite = suite
+            self.identity = identity
+            let preamble = clientPreamble(suite)
+            let trial = Noise.HandshakeXX(initiator: true, s: identity, prologue: suite.prologue + preamble, ephemeral: ephemeral)
+            // The first unkeyed XX write is infallible. It contains only the fresh X25519 key.
+            offer = preamble + (try! FrameSize.trial.encode(trial.writeMessage()))
+            exchange = Exchange(trial)
             self.nonce = nonce ?? randomBytes(32)
             self.name = name
+            if suite.magic == Suite.secure.magic { selectedVersion = suite.version }
         }
 
         /// ClientPreamble || frame(msg1).
-        public func firstFlight() -> Data { preamble + frame(try! hs.writeMessage(Data())) }
+        public func firstFlight() -> Data { offer }
+
+        /// Process the complete host preamble exactly once. Only v3 needs another write.
+        public func readSelection(_ reply: Data) throws -> Data? {
+            try exchange.use { _ in
+                guard selectedVersion == nil else { throw Noise.NoiseError.state }
+                let v = try parseHostPreamble(reply, suite: suite)
+                selectedVersion = v
+                guard v == hybridVersion else { return nil }
+                let hs = Noise.HandshakeXX(initiator: true, s: identity, prologue: offer + reply, hybrid: true)
+                exchange.current = hs
+                return try FrameSize.hybridFirst.encode(hs.writeMessage())
+            }
+        }
 
         public func readMsg2(_ m: Data, preambleVersion: UInt16) throws -> (key: Data, info: HostInfo) {
-            let p: Data
-            do { p = try hs.readMessage(m) } catch let e as Noise.NoiseError { throw HandshakeError.noise(e) }
-            let info = try HostInfo.decode(p)
-            guard info.version == preambleVersion else { throw HandshakeError.versionMismatch }
-            host = info
-            return (hs.rs!, info)
+            try exchange.use { hs in
+                guard selectedVersion == preambleVersion else { throw HandshakeError.versionMismatch }
+                try FrameSize.second(preambleVersion).check(m.count)
+                let info = try HostInfo.decode(hs.readMessage(m))
+                guard info.version == preambleVersion else { throw HandshakeError.versionMismatch }
+                guard let key = hs.rs else { throw Noise.NoiseError.state }
+                host = info
+                return (key, info)
+            }
         }
 
         /// frame(msg3).
-        public func writeMsg3(flags: UInt8) -> Data {
-            frame(try! hs.writeMessage(ViewerInfo(flags: flags, nonce: nonce, name: name).encoded))
+        public func writeMsg3(flags: UInt8) throws -> Data {
+            try exchange.use { hs in
+                guard host != nil else { throw Noise.NoiseError.state }
+                return try FrameSize.ordinary.encode(hs.writeMessage(ViewerInfo(flags: flags, nonce: nonce, name: name).encoded))
+            }
         }
 
-        public func finish() -> Established { precondition(hs.isFinished); return establish(hs) }
+        public func finish() throws -> Established { try exchange.finish() }
     }
 }
 

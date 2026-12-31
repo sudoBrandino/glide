@@ -387,13 +387,14 @@ fn fuzz_handshake() {
     let all: Vec<Vec<u8>> = [&t.preambles, &t.msg1, &t.msg2, &t.msg3].into_iter().flatten().cloned().collect();
     let (mut rng, _seed) = fuzz_rng(1);
     let identity = StaticSecret::from([0x42; 32]);
-    for _ in 0..iters() {
+    for i in 0..iters() {
         let k = rng.below(t.msg1.len());
         let pre = if rng.below(4) == 0 { mutate(&t.preambles[k], &mut rng, &all) } else { t.preambles[k].clone() };
         guard("parse_client_preamble", &pre, || {
             let _ = handshake::parse_client_preamble(&pre);
         });
-        let hp = mutate(&handshake::host_preamble(2, 0), &mut rng, &all);
+        let version = if i % 2 == 0 { handshake::VERSION } else { handshake::HFS_VERSION };
+        let hp = mutate(&handshake::host_preamble(version, 0), &mut rng, &all);
         guard("parse_host_preamble", &hp, || {
             if let Ok(a) = <[u8; handshake::HOST_PREAMBLE_LEN]>::try_from(hp.as_slice()) {
                 let _ = handshake::parse_host_preamble(&a);
@@ -407,11 +408,12 @@ fn fuzz_handshake() {
         guard("ViewerInfo::decode", &p3, || {
             let _ = ViewerInfo::decode(&p3);
         });
-        // Viewer (the real attack surface): its own msg1, then a mutated msg2 from the "host".
+        // Keep the legacy corpus alongside the paired, framed exchanges below.
         let m2 = mutate(&t.msg2[k], &mut rng, &all);
         guard("ViewerHandshake::read_msg2", &m2, || {
             let mut v = ViewerHandshake::new(identity.clone(), "fuzz", None, None);
             let _ = v.first_flight();
+            assert_eq!(v.read_selection(&handshake::host_preamble(2, 0)), Ok((2, None)));
             let _ = v.read_msg2(&m2, 2);
         });
         // Host engine (tests/tooling): mutated msg1, or a real msg1 followed by a mutated msg3.
@@ -436,6 +438,118 @@ fn fuzz_handshake() {
             let mut o = Opener::new(&[1; 32]);
             let _ = o.read_record_max(&mut std::io::Cursor::new(&framed), &mut Vec::new(), 64 * 1024);
         });
+    }
+}
+
+const FRAME_CASES: usize = 8;
+
+/// Keep some mutations inside the body so that validation reaches the handshake
+/// engine. Change the declared length independently, without resizing to match it.
+pub(crate) fn mutate_handshake_frame(frame: &[u8], round: usize, rng: &mut Rng) -> Vec<u8> {
+    let len = frame.len() - 2;
+    assert_eq!(u16::from_le_bytes([frame[0], frame[1]]) as usize, len);
+    let mut wire = frame.to_vec();
+    match round % FRAME_CASES {
+        0 | 4 => wire[2 + rng.below(len)] ^= 1 << rng.below(8),
+        1 => wire[..2].copy_from_slice(&((len - 1) as u16).to_le_bytes()),
+        2 => wire[..2].copy_from_slice(&((len + 1) as u16).to_le_bytes()),
+        3 => wire.truncate(rng.below(frame.len())),
+        5 => wire[..2].copy_from_slice(&(rng.next() as u16).to_le_bytes()),
+        6 => return mutate(frame, rng, &[]),
+        _ => {} // A valid frame must still get through.
+    }
+    wire
+}
+
+/// Check the production reader's result *and* how much of the input it consumed.
+fn check_handshake_frame(
+    wire: &[u8],
+    exact: Option<usize>,
+    read: impl FnOnce(&mut &[u8]) -> std::io::Result<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    use std::io::ErrorKind::{InvalidData, UnexpectedEof};
+    let mut rest = wire;
+    let result = read(&mut rest);
+    let Some(header) = wire.first_chunk::<2>() else {
+        assert_eq!(result.unwrap_err().kind(), UnexpectedEof);
+        return None;
+    };
+    let n = usize::from(u16::from_le_bytes(*header));
+    let body = &wire[2..];
+    if !exact.map_or(n <= handshake::MAX_HANDSHAKE_MSG, |expected| n == expected) {
+        assert_eq!(result.unwrap_err().kind(), InvalidData);
+        assert_eq!(rest, body, "invalid length consumed body bytes");
+        return None;
+    }
+    if body.len() < n {
+        assert_eq!(result.unwrap_err().kind(), UnexpectedEof);
+        return None;
+    }
+    let msg = result.unwrap();
+    assert_eq!(msg, body[..n]);
+    assert_eq!(rest, &body[n..]);
+    Some(msg)
+}
+
+#[test]
+fn fuzz_handshake_frames() {
+    use handshake::{
+        read_bounded_frame, read_fixed_frame, read_msg2_frame, CLIENT_PREAMBLE_LEN, HFS_MSG1_LEN, HFS_MSG2_LEN, HFS_VERSION,
+        HOST_PREAMBLE_LEN, TRIAL_MSG1_LEN, VERSION,
+    };
+    let (mut rng, _seed) = fuzz_rng(0x4846);
+    // Generate matching peers so mutations late in msg2 reach the corresponding
+    // decoder. Budget these like fuzz_sign_in, which also does complete exchanges.
+    for round in 0..iters().div_ceil(30) {
+        for version in [VERSION, HFS_VERSION] {
+            let mut v = ViewerHandshake::new(StaticSecret::from([1; 32]), "fuzz", None, None);
+            let offer = v.first_flight();
+            let (pre, trial) = offer.split_at(CLIENT_PREAMBLE_LEN);
+            let wire = mutate_handshake_frame(trial, round, &mut rng);
+            guard("trial msg1", &wire, || {
+                let _ = check_handshake_frame(&wire, Some(TRIAL_MSG1_LEN), |r| read_fixed_frame(r, TRIAL_MSG1_LEN));
+            });
+            let start = if version == VERSION { HostHandshake::read_first_legacy } else { HostHandshake::read_first };
+            let host = || start(StaticSecret::from([2; 32]), pre, &trial[2..], None, None).unwrap();
+            let mut h = host();
+            let selection = handshake::host_preamble(version, handshake::ST_OK);
+            let (selected, extra) = v.read_selection(&selection).unwrap();
+            assert_eq!(selected, version);
+            if let Some(first) = extra {
+                assert_eq!(h.hfs_selection(), Some(selection));
+                let wire = mutate_handshake_frame(&first, round, &mut rng);
+                guard("XXhfs msg1", &wire, || {
+                    if let Some(msg) = check_handshake_frame(&wire, Some(HFS_MSG1_LEN), |r| read_fixed_frame(r, HFS_MSG1_LEN)) {
+                        let mut other = host();
+                        if other.read_hfs_msg1(&msg).is_ok() {
+                            let _ = other.write_msg2(0);
+                        }
+                    }
+                });
+                // Keep the original exchange valid for the independent msg2 mutation.
+                h.read_hfs_msg1(&first[2..]).unwrap();
+            }
+            let reply = h.write_msg2(0).unwrap();
+            let second = if version == VERSION { &reply[HOST_PREAMBLE_LEN..] } else { &reply[..] };
+            let wire = mutate_handshake_frame(second, round, &mut rng);
+            let authenticated = guard("ViewerHandshake framed msg2", &wire, || {
+                let exact = (version == HFS_VERSION).then_some(HFS_MSG2_LEN);
+                let Some(msg) = check_handshake_frame(&wire, exact, |r| read_msg2_frame(r, version)) else { return false };
+                let ok = v.read_msg2(&msg, version).is_ok();
+                assert_eq!(ok, msg == second[2..]);
+                ok
+            });
+            if authenticated {
+                let third = v.write_msg3(0);
+                // Each cycle has an unchanged msg2, so walk msg3 cases one cycle at a time.
+                let wire = mutate_handshake_frame(&third, round / FRAME_CASES, &mut rng);
+                guard("HostHandshake framed msg3", &wire, || {
+                    if let Some(msg) = check_handshake_frame(&wire, None, |r| read_bounded_frame(r)) {
+                        assert_eq!(h.read_msg3(&msg).is_ok(), msg == third[2..]);
+                    }
+                });
+            }
+        }
     }
 }
 

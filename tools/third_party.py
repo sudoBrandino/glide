@@ -84,6 +84,8 @@ NOT_BUILT = {("libdbus-sys", "vendor"): "vendored"}
 
 # What cargo doesn't know: (name, license, where it is from, packages, texts).
 OTHERS = [
+    ("mlkem-native 2.1.0", "MIT", "https://github.com/pq-code-package/mlkem-native/tree/v2.1.0",
+     [MAC], ["ios/Glide/mlkem-native-LICENSE.txt"]),
     # With the crates it is built from: addr2line, adler2, cfg-if, compiler_builtins, foldhash, gimli,
     # hashbrown, libc, memchr, miniz_oxide, object, rustc-demangle. All but these texts: Apache-2.0.
     ("Rust's standard library", "Apache-2.0, MIT and Unicode-3.0", "https://github.com/rust-lang/rust",
@@ -328,13 +330,12 @@ def build():
         RULE,
         "",
         "Glide's packages also contain the work of others, listed here with the licenses it comes under.",
-        "The app for the Mac contains none: it uses only what comes with macOS.",
         "",
         "This file is made by tools/third_party.py. The Rust libraries include those that only help to",
         "build Glide's code. Glide for Linux uses FFmpeg, PipeWire and xkbcommon from your system.",
         "",
     ]
-    for package in BUILDS:
+    for package in (*BUILDS, MAC):
         out += [RULE, "", f"In Glide for {package}", ""]
         for name, version, license, packages, url in rows:
             if package in packages:

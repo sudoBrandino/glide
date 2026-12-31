@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Glide v2 mock host (docs/PROTOCOL.md), for testing the Windows client without the Mac host.
 
-- Security v2 (§1–2): Noise XX handshake (tools/glide_noise.py) with its own persistent key
+- Session security (§1–2): Noise XXhfs or legacy XX (tools/glide_noise.py) with its own persistent key
   (--key-file), a paired-viewer list (--paired-file), pairing (--pair SECONDS opens the window;
   the 6-digit code is printed; --pair-confirm yes|no|ask decides the Mac side), and the
   ChaCha20-Poly1305 record layer. A v1 viewer gets the "unsupported version 2" reply;
@@ -3755,6 +3755,8 @@ KEPT = {}
 
 
 class Session:
+    deadline = None
+
     def __init__(self, sock, addr, args, streams, trust, listener=None):
         self.listener = listener
         self.udp = None
@@ -3794,13 +3796,7 @@ class Session:
         self.pointer_on = 0  # §13: the stream whose display the pointer is on
 
     def recv_exact(self, n):
-        buf = bytearray()
-        while len(buf) < n:
-            chunk = self.sock.recv(n - len(buf))
-            if not chunk:
-                raise EOFError("peer closed")
-            buf += chunk
-        return bytes(buf)
+        return gn.recv_exact(self.sock, n, self.deadline)
 
     def send_msg(self, pt):
         with self.lock:
@@ -3808,12 +3804,6 @@ class Session:
             self.send_ctr += 1
             ct = self.s2c.encrypt(nonce, pt, b"")
             self.sock.sendall(struct.pack("<I", len(ct)) + ct)
-
-    def recv_frame(self):
-        (n,) = struct.unpack("<H", self.recv_exact(2))
-        if n > gn.MAX_HANDSHAKE_MSG:
-            raise ValueError(f"handshake message too large ({n})")
-        return self.recv_exact(n)
 
     def recv_msg(self, max_record=32 << 20):
         (n,) = struct.unpack("<I", self.recv_exact(4))
@@ -3826,8 +3816,20 @@ class Session:
         return pt
 
     def handshake(self):
-        """v2 handshake + auth phase (docs/PROTOCOL.md §1–2). Returns the ClientHello plaintext,
+        """Session handshake + auth phase (docs/PROTOCOL.md §1–2). Returns the ClientHello plaintext,
         or None if the viewer was rejected / the pairing failed."""
+        hello = None
+        try:
+            with gn.pre_auth(self):
+                hello = self._handshake()
+                return hello
+        finally:
+            if hello is None:
+                self.s2c = self.c2s = None
+
+    def _handshake(self):
+        auth_deadline = self.deadline
+        self.deadline = min(auth_deadline, time.monotonic() + 2)
         magic = self.recv_exact(4)
         if magic == gn.MAGIC_V1:
             self.recv_exact(50)
@@ -3837,23 +3839,25 @@ class Session:
         if magic != gn.MAGIC_V2:
             raise ValueError(f"bad magic {magic!r}")
         preamble = magic + self.recv_exact(gn.CLIENT_PREAMBLE_LEN - 4)
-        hi, lo = struct.unpack("<HH", preamble[4:8])
-        msg1 = self.recv_frame()
-        if not lo <= gn.VERSION <= hi:
-            self.sock.sendall(gn.host_preamble(gn.VERSION, gn.ST_UNSUPPORTED_VERSION))
-            log(f"{self.addr}: viewer speaks versions {lo}..{hi}; refused")
-            return None
-        hs = gn.HandshakeXX(False, self.trust.key, preamble)
-        if hs.read_message(msg1) != b"":
-            raise ValueError("msg1 payload must be empty")
         n_h = os.urandom(32)
-        flags = gn.HOST_FLAG_PAIRING_OPEN if self.trust.window_open() else 0
-        self.sock.sendall(gn.host_preamble() + gn.frame(hs.write_message(gn.msg2_payload(flags, n_h))))
+
+        def admission():
+            # The two-second first-flight limit ends after the trial, even on revision 3.
+            self.deadline = auth_deadline
+            return gn.ST_OK, gn.HOST_FLAG_PAIRING_OPEN if self.trust.window_open() else 0
+
+        hs = gn.host_response(self.trust.key, preamble, self.recv_exact, self.sock.sendall, admission, n_h)
+        if hs is None:
+            log(f"{self.addr}: handshake offer refused")
+            return None
+        sent = time.monotonic()
         try:
-            vflags, n_v, name = gn.parse_msg3_payload(hs.read_message(self.recv_frame()))
+            msg3 = gn.read_frame(self.recv_exact)
         except EOFError:
             log(f"{self.addr}: viewer hung up after msg2 (it has a different host key pinned?)")
-            return None
+            raise
+        rtt_ms = (time.monotonic() - sent) * 1000
+        vflags, n_v, name = gn.parse_msg3_payload(hs.read_message(msg3))
         vkey = hs.rs
         send, recv = hs.split()
         self.s2c, self.c2s = ChaCha20Poly1305(send.k), ChaCha20Poly1305(recv.k)
@@ -3874,22 +3878,25 @@ class Session:
                 code = gn.sas_code(hs.handshake_hash(), n_v, n_h)
                 log(f"{self.addr}: PAIRING with {name!r} ({fp}) — code {gn.sas_text(code)}")
                 self.send_msg(bytes([gn.MSG_PAIR_REVEAL]) + n_h)
-                self.sock.settimeout(90)
+                self.deadline = time.monotonic() + 60
                 if not gn.parse_pair_confirm(self.recv_msg(gn.PAIR_CONFIRM_MAX_RECORD)):
                     log(f"{self.addr}: the viewer declined the code")
                     return None
                 if not self.trust.confirm(code, name):
                     return reject(gn.AUTH_DECLINED, "declined on the (mock) Mac")
+                if time.monotonic() >= self.deadline:
+                    return reject(gn.AUTH_TIMEOUT, "pairing timed out")
                 self.trust.add(name, vkey)
                 log(f"{self.addr}: paired {name!r} ({fp}); saved to {self.args.paired_file}")
                 self.send_msg(bytes([gn.MSG_AUTH_RESULT, gn.AUTH_OK]))
             finally:
                 self.trust.pairing_busy = False
-                self.sock.settimeout(None)
+            self.deadline = time.monotonic() + 5
         elif not self.trust.is_paired(vkey):
             return reject(gn.AUTH_UNKNOWN_VIEWER, f"unknown viewer {name!r} ({fp})")
         hello = self.recv_msg(64 * 1024)
-        log(f"{self.addr}: viewer {name!r} ({fp}) authenticated")
+        version = gn.HFS_VERSION if hs.hfs else gn.LEGACY_VERSION
+        log(f"{self.addr}: viewer {name!r} ({fp}) authenticated, session v{version}, msg2 RTT {rtt_ms:.1f} ms")
         return hello
 
     def pick_stream(self, caps, mode):

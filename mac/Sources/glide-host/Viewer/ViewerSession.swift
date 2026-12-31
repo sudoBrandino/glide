@@ -1660,7 +1660,7 @@ final class ViewerSession: NSObject, KeySink {
             case SecureChannel.ViewerFailure.hostKeyChanged: reason = "host key changed"
             case SecureChannel.ViewerFailure.hostPairingClosed: reason = "host pairing closed"
             case SecureChannel.ViewerFailure.hostIsV1: reason = "closed before host preamble"
-            case let GlideHandshake.HandshakeError.status(version, status): reason = "host refused (status \(status), version \(version))"
+            case GlideHandshake.HandshakeError.status: reason = String(describing: e)
             default: reason = "handshake failed (error \((e as NSError).code))"
             }
             viewerLog("\(attemptLog): \(reason)")
@@ -1851,6 +1851,7 @@ final class ViewerSession: NSObject, KeySink {
                 ch.close()
                 return
             }
+            if let revision = ch.handshakeVersion { viewerLog("viewer handshake v\(revision)") }
             gate.startPinging(ch, udp: udp)
             log.start(atUs: hostTimeMicros())
             feed.decoder.reset(cfg)

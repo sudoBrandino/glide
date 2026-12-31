@@ -1,12 +1,12 @@
 import CryptoKit
 import Foundation
 
-/// Noise_XX_25519_ChaChaPoly_SHA256 (Noise Protocol Framework, revision 34), both roles, built on
-/// CryptoKit primitives (Curve25519.KeyAgreement, ChaChaPoly, SHA256, HMAC-based HKDF).
+/// Noise XX and XXhfs, both roles, using CryptoKit and GlideMLKEM768.
 /// Checked against the official vectors in docs/noise-vectors.json (cacophony, noise-c, snow) and
 /// against the Python and Rust implementations through docs/test-vectors*.json (glide-selftest).
 public enum Noise {
     public static let protocolName = Data("Noise_XX_25519_ChaChaPoly_SHA256".utf8)
+    static let hybridName = Data("Noise_XXhfs_25519+MLKEM768_ChaChaPoly_SHA256".utf8)
     public static let dhLen = 32
     public static let tagLen = 16
 
@@ -83,7 +83,7 @@ public enum Noise {
         var ck: Data
         var cs = CipherState(key: nil)
 
-        init() {
+        init(protocolName: Data = Noise.protocolName) {
             if protocolName.count <= 32 {
                 h = protocolName + Data(count: 32 - protocolName.count)
             } else {
@@ -114,37 +114,91 @@ public enum Noise {
     }
 
     /// XX: `-> e`, `<- e, ee, s, es`, `-> s, se`.
+    /// XXhfs adds e1 after the first e, and ekem1 immediately after ee.
     public final class HandshakeXX {
         public let initiator: Bool
-        let s: Curve25519.KeyAgreement.PrivateKey
-        var e: Curve25519.KeyAgreement.PrivateKey?
+        private let s: Curve25519.KeyAgreement.PrivateKey
+        private var e: Curve25519.KeyAgreement.PrivateKey?
+        private let hybrid: Bool
+        private var kem: GlideMLKEM768.PrivateKey?
+        private var remoteKEM: Data?
         public private(set) var re: Data?
         public private(set) var rs: Data?
-        var ss = SymmetricState()
+        private var ss: SymmetricState
         public private(set) var step = 0
 
         /// `ephemeral`: fixed ephemeral key (tests/vectors); nil = fresh random.
-        public init(initiator: Bool, s: Curve25519.KeyAgreement.PrivateKey, prologue: Data, ephemeral: Curve25519.KeyAgreement.PrivateKey? = nil) {
+        public convenience init(initiator: Bool, s: Curve25519.KeyAgreement.PrivateKey, prologue: Data, ephemeral: Curve25519.KeyAgreement.PrivateKey? = nil) {
+            self.init(initiator: initiator, s: s, prologue: prologue, ephemeral: ephemeral, hybrid: false)
+        }
+
+        init(initiator: Bool, s: Curve25519.KeyAgreement.PrivateKey, prologue: Data, ephemeral: Curve25519.KeyAgreement.PrivateKey? = nil, hybrid: Bool) {
             self.initiator = initiator
             self.s = s
             self.e = ephemeral
+            self.hybrid = hybrid
+            ss = SymmetricState(protocolName: hybrid ? hybridName : protocolName)
             ss.mixHash(prologue)
         }
+
+        #if DEBUG
+        /// Replay the public reference transcript without changing the provider's random encapsulation.
+        func setTestKey(_ key: GlideMLKEM768.PrivateKey) {
+            precondition(initiator && hybrid && step == 0)
+            kem = key
+        }
+        #endif
 
         private func ephemeral() -> Data {
             if e == nil { e = Curve25519.KeyAgreement.PrivateKey() }
             return e!.publicKey.rawRepresentation
         }
 
+        /// An authentication or provider failure terminates the exchange, including implicit
+        /// rejection detected when opening the static key or payload after ekem1.
+        private func advance(_ body: () throws -> Data) throws -> Data {
+            do {
+                let result = try body()
+                step += 1
+                if isFinished { e = nil }
+                return result
+            } catch {
+                step = -1
+                e = nil
+                kem = nil
+                remoteKEM = nil
+                re = nil
+                rs = nil
+                ss = SymmetricState()
+                throw error
+            }
+        }
+
         public func writeMessage(_ payload: Data = Data()) throws -> Data {
+            try advance { try write(payload) }
+        }
+
+        private func write(_ payload: Data) throws -> Data {
             var out = Data()
             switch (initiator, step) {
             case (true, 0):
                 let ep = ephemeral(); ss.mixHash(ep); out += ep
+                if hybrid {
+                    let key = try kem ?? GlideMLKEM768.PrivateKey()
+                    kem = key
+                    out += ss.encryptAndHash(key.publicKey)
+                }
             case (false, 1):
                 guard let re else { throw NoiseError.state }
                 let ep = ephemeral(); ss.mixHash(ep); out += ep
                 ss.mixKey(try dh(e!, re))
+                if hybrid {
+                    guard let remoteKEM else { throw NoiseError.state }
+                    let result = try GlideMLKEM768.encapsulate(remoteKEM)
+                    out += ss.encryptAndHash(result.ciphertext)
+                    ss.mixKey(result.sharedSecret)
+                    self.remoteKEM = nil
+                }
                 out += ss.encryptAndHash(s.publicKey.rawRepresentation)
                 ss.mixKey(try dh(s, re))
             case (true, 2):
@@ -155,25 +209,39 @@ public enum Noise {
                 throw NoiseError.state
             }
             out += ss.encryptAndHash(payload)
-            step += 1
             return out
         }
 
         public func readMessage(_ msg: Data) throws -> Data {
+            try advance { try read(msg) }
+        }
+
+        private func read(_ msg: Data) throws -> Data {
             let m = Data(msg)  // zero-based indices
             var rest: Data
             switch (initiator, step) {
             case (false, 0):
-                guard m.count >= dhLen else { throw NoiseError.short }
+                let end = dhLen + (hybrid ? GlideMLKEM768.publicKeySize : 0)
+                guard m.count >= end else { throw NoiseError.short }
                 re = m.prefix(dhLen); ss.mixHash(re!)
-                rest = m.dropFirst(dhLen)
+                if hybrid { remoteKEM = try ss.decryptAndHash(m.subdata(in: dhLen ..< end)) }
+                rest = m.dropFirst(end)
             case (true, 1):
-                guard m.count >= dhLen + dhLen + 2 * tagLen, let e else { throw m.count < 96 ? NoiseError.short : NoiseError.state }
+                let start = dhLen + (hybrid ? GlideMLKEM768.ciphertextSize + tagLen : 0)
+                let end = start + dhLen + tagLen
+                guard m.count >= end + tagLen else { throw NoiseError.short }
+                guard let e else { throw NoiseError.state }
                 re = m.prefix(dhLen); ss.mixHash(re!)
                 ss.mixKey(try dh(e, re!))
-                rs = try ss.decryptAndHash(m.subdata(in: dhLen ..< dhLen + dhLen + tagLen))
+                if hybrid {
+                    guard let kem else { throw NoiseError.state }
+                    self.kem = nil
+                    let ciphertext = try ss.decryptAndHash(m.subdata(in: dhLen ..< start))
+                    ss.mixKey(try kem.decapsulate(ciphertext))
+                }
+                rs = try ss.decryptAndHash(m.subdata(in: start ..< end))
                 ss.mixKey(try dh(e, rs!))
-                rest = m.dropFirst(dhLen + dhLen + tagLen)
+                rest = m.dropFirst(end)
             case (false, 2):
                 guard m.count >= dhLen + 2 * tagLen, let e else { throw m.count < 64 ? NoiseError.short : NoiseError.state }
                 rs = try ss.decryptAndHash(m.prefix(dhLen + tagLen))
@@ -182,16 +250,15 @@ public enum Noise {
             default:
                 throw NoiseError.state
             }
-            let payload = try ss.decryptAndHash(Data(rest))
-            step += 1
-            return payload
+            return try ss.decryptAndHash(Data(rest))
         }
 
         public var isFinished: Bool { step == 3 }
         public var handshakeHash: Data { ss.h }
 
         /// Transport ciphers for this side: (send, receive).
-        public func split() -> (send: CipherState, recv: CipherState) {
+        public func split() throws -> (send: CipherState, recv: CipherState) {
+            guard isFinished else { throw NoiseError.state }
             let (c1, c2) = ss.split()
             return initiator ? (c1, c2) : (c2, c1)
         }

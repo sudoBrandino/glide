@@ -86,7 +86,12 @@ elif cmd == "codesign":
         print("designated")
     sys.exit(fail == args[0])
 elif cmd == "plutil":
-    if args[0] != "-lint":
+    if args[1:2] == ["ITSAppUsesNonExemptEncryption"]:
+        import plistlib
+        assert args[:5] == ["-extract", "ITSAppUsesNonExemptEncryption", "raw", "-expect", "bool"]
+        value = plistlib.loads(Path(args[5]).read_bytes()).get(args[1])
+        sys.exit(type(value) is not bool)
+    elif args[0] != "-lint":
         print(json.loads(Path(args[-1]).read_text())[args[1]])
 elif cmd == "ditto":
     src, dest = map(Path, args[-2:])
@@ -176,6 +181,25 @@ class Packaging(unittest.TestCase):
         for check in [TOOLS / "check-xcode.sh", TOOLS.parent / "ios/ci_scripts/ci_pre_xcodebuild.sh"]:
             self.run_script(check, success=True)
             self.run_script(check, fail="beta", diagnostic="27C47")
+
+    def test_cloud_archive_needs_a_boolean_export_declaration(self):
+        import plistlib
+        scripts = self.root / "ios/ci_scripts"
+        scripts.mkdir(parents=True)
+        (self.root / "tools").mkdir()
+        check = scripts / "ci_pre_xcodebuild.sh"
+        shutil.copy(TOOLS.parent / "ios/ci_scripts" / check.name, check)
+        shutil.copy(TOOLS / "check-xcode.sh", self.root / "tools")
+        self.env["CI_XCODE_CLOUD"] = "TRUE"
+        for action, value, allowed in [("analyze", None, True), ("build", None, True),
+                                       ("build-for-testing", None, True), ("test-without-building", None, True),
+                                       ("", None, False), ("unknown", None, False),
+                                       ("archive", None, False), ("archive", "false", False),
+                                       ("archive", False, True), ("archive", True, True)]:
+            self.env["CI_XCODEBUILD_ACTION"] = action
+            flags = {} if value is None else {"ITSAppUsesNonExemptEncryption": value}
+            (scripts.parent / "Info.plist").write_bytes(plistlib.dumps(flags))
+            self.run_script(check, success=allowed, diagnostic=None if allowed else "distribution is on hold")
 
     def test_apple_silicon_in_nested_code(self):
         app = self.root / "Test Glide.app"

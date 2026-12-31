@@ -87,7 +87,7 @@ RUNS = {
     "secure": [*SECURE, "windows/Cargo.toml", "windows/Cargo.lock", "windows/build.rs", "windows/rust-toolchain.toml",
                "windows/.cargo/", "windows/res/", "windows/assets/fonts/", "windows/src/lib.rs", "windows/src/annexb.rs",
                "windows/src/crypto.rs", "windows/src/handshake.rs", "windows/src/hid.rs", "windows/src/host/input.rs",
-               "windows/src/noise.rs", "windows/src/util.rs"],
+               "windows/src/noise.rs", "windows/src/mlkem.rs", "windows/src/util.rs"],
     # Secure screens on the older Windows too, the only machine with a mouse pointer
     "secure_both": [*SECURE, "windows/assets/fonts/"],
     "msix": ["packaging/windows/msix/", "packaging/windows/package.ps1", "packaging/windows/build-msix.ps1", "tools/make_icon.py",
@@ -194,6 +194,7 @@ def selftest():
         ("rust windows exes", "packaging/windows/wix/Glide.wxs"),
         ("secure secure_both", "windows/tests/secure-services.ps1"),
         ("rust linux windows exes secure", "windows/src/noise.rs"),
+        ("rust linux windows exes secure", "windows/src/mlkem.rs"),
         ("rust linux windows exes secure", "windows/Cargo.lock"),
         ("rust linux windows exes", "windows/src/viewer/session.rs"),
         ("windows", "windows/tests/any_pc.py"),

@@ -143,6 +143,8 @@ jobs:
       - name: Regenerate and compare
         run: |
           python3 tools/glide_noise.py                                # official Noise vectors
+          python3 tools/test_glide_mlkem.py
+          python3 tools/test_xxhfs.py
           python3 tools/gen_vectors.py "$RUNNER_TEMP/v.json"
           cmp "$RUNNER_TEMP/v.json" docs/test-vectors.json
           python3 tools/gen_vectors.py --check docs/test-vectors-rust.json  # Rust transcript, replayed in Python
@@ -264,7 +266,7 @@ jobs:
           swiftc -O tools/compare.swift -o "$RUNNER_TEMP/glide-compare"
           for f in tools/*.sh install.sh packaging/macos/uninstall.sh packaging/macos/scripts/host/{common.sh,preinstall,postinstall}; do bash -n "$f"; done
           plutil -lint packaging/macos/*.plist packaging/macos/*.entitlements packaging/mdm/*.mobileconfig packaging/mdm/*.plist
-          python3 -m py_compile tools/mock_host.py tools/gen_vectors.py tools/glide_noise.py
+          python3 -m py_compile tools/mock_host.py tools/gen_vectors.py tools/glide_noise.py tools/glide_mlkem.py
       - name: Signing (provisioning profiles, restricted-entitlement guard, launch check on stand-ins; signs ad hoc)
         id: signing
         background: true
@@ -380,11 +382,14 @@ jobs:
         # The interfaces Glide uses there aren't promised to stay. Arch has the newest GNOME.
         # The last step with target/debug/Glide: from here on it has the test hooks.
         run: |
-          pacman -S --noconfirm --needed gnome-shell wireplumber wl-clipboard python-gobject python-cryptography
+          pacman -S --noconfirm --needed gnome-shell wireplumber wl-clipboard python-gobject python-pip
+          # Use Arch's GObject bindings and the pinned reference host in one interpreter.
+          python3 -m venv --system-site-packages /tmp/glide-gnome
+          /tmp/glide-gnome/bin/python -m pip install --only-binary=:all: --require-hashes -r ../tools/requirements.txt
           cargo build --locked --features linux-desktop,test-hooks --bin Glide
           install -Dm755 target/debug/Glide /tmp/hooks/Glide
           useradd -m tester
-          runuser -u tester -- python3 -W ignore ../tools/test_gnome.py /tmp/hooks/Glide
+          runuser -u tester -- /tmp/glide-gnome/bin/python -W ignore ../tools/test_gnome.py /tmp/hooks/Glide
 
   # The package for Arch, built with makepkg as on somebody's own computer. Its release build shares
   # nothing with the tests above, so it has a machine of its own.
