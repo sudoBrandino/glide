@@ -15,7 +15,8 @@ On Mac, clicking the picture or switching back to the session also resumes sendi
 keys to the other computer.
 
 For more shortcuts on Windows or Linux, open **Settings → Keyboard and mouse** and
-press **Ctrl+F** to search by action or key. On Mac, see **Settings → General → Session shortcuts**.
+press **Ctrl+F** to search by action or key. In Settings, press **F6** to move between the sidebar
+and the first setting on the page. On Mac, see **Settings → General → Session shortcuts**.
 On iPhone or iPad, open **Session controls → More → Send keys** to send a shortcut.
 
 ## Find a computer
