@@ -377,14 +377,16 @@ public final class FileIncoming {
         }
     }
 
-    /// Makes every received file durable, once per transfer (not per file): flushes the volume
-    /// holding `root` (data and metadata, all subfolders), or, where that isn't supported (some
-    /// network volumes), each completed file and the download folder. Call before Done.
+    /// Before Done, flush the volume or, when unavailable, the completed files and download folder.
     public func syncToDisk() throws {
         let rfd = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         if rfd < 0 { throw errnoText("flush failed") }
         defer { Darwin.close(rfd) }
+        // The simulator shares its Mac's volume. Waiting for unrelated writes there can
+        // outlast FileDone's deadline. Exercise the same per-file path in the Linux tests.
+        #if !targetEnvironment(simulator) && !os(Linux)
         if syncVolume(rfd) == 0 { return }
+        #endif
         for p in completed {
             let f = Darwin.open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
             if f < 0 { throw errnoText("flush failed") }
