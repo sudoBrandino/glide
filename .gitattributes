@@ -7,4 +7,6 @@ brand/tokens.ts                       linguist-generated
 brand/contrast-report.json            linguist-generated
 packaging/windows/msix/Assets/**      linguist-generated
 docs/*vectors*.json                   linguist-generated
+docs/mldsa65-wycheproof.json          linguist-generated
+mac/Sources/GlideCore/CGlideMLDSA/mldsa/** linguist-vendored
 THIRD_PARTY_NOTICES.txt               linguist-generated text eol=lf
