@@ -209,28 +209,8 @@ private struct FavoriteKeys: View {
         let favorites = ShortcutFavorites(host, saved: saved)
         if editing || favorites.pinned.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 0) {
-                    ForEach(favorites.choices) { key in
-                        let pinned = favorites.pinned.contains(key)
-                        Button {
-                            var current = ShortcutFavorites(host, saved: saved)
-                            current.toggle(key)
-                            editing = true
-                            saved = current.saved
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: pinned ? "star.fill" : "star").font(.subheadline)
-                                label(key)
-                            }
-                            .padding(.horizontal, 10)
-                            .frame(minHeight: 44, maxHeight: .infinity)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(!pinned && favorites.pinned.count == ShortcutFavorites.limit)
-                        .accessibilityLabel("\(pinned ? "Unpin" : "Pin") \(key.spoken)")
-                        .accessibilityValue(key.title)
-                    }
+                HStack(spacing: 4) {
+                    ForEach(favorites.editingChoices) { key in choice(key, favorites) }
                 }
             }
             Button {
@@ -261,12 +241,62 @@ private struct FavoriteKeys: View {
         }
     }
 
+    private func choice(_ key: NamedKeys, _ favorites: ShortcutFavorites) -> some View {
+        let index = favorites.pinned.firstIndex(of: key)
+        let pinned = index != nil
+        let earlier = index.map { $0 > 0 } ?? false
+        let later = index.map { $0 + 1 < favorites.pinned.count } ?? false
+        return HStack(spacing: 0) {
+            if earlier { moveButton(key, .earlier) }
+            Button {
+                var current = ShortcutFavorites(host, saved: saved)
+                current.toggle(key)
+                editing = true
+                saved = current.saved
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: pinned ? "star.fill" : "star").font(.subheadline)
+                    label(key)
+                }
+                .padding(.horizontal, 10)
+                .frame(minHeight: 44, maxHeight: .infinity)
+                .contentShape(Rectangle())
+            }
+            .disabled(!pinned && favorites.pinned.count == ShortcutFavorites.limit)
+            .accessibilityLabel("\(pinned ? "Unpin" : "Pin") \(key.spoken)")
+            .accessibilityValue(index.map { "\(key.title), \($0 + 1) of \(favorites.pinned.count)" } ?? key.title)
+            .accessibilityActions {
+                if earlier { Button("Move earlier") { move(key, .earlier) } }
+                if later { Button("Move later") { move(key, .later) } }
+            }
+            if later { moveButton(key, .later) }
+        }
+        .buttonStyle(.plain)
+        .background(pinned ? Theme.ink.opacity(0.08) : .clear, in: Capsule())
+    }
+
+    private func moveButton(_ key: NamedKeys, _ direction: ShortcutFavorites.Move) -> some View {
+        Button { move(key, direction) } label: {
+            Image(systemName: direction == .earlier ? "chevron.backward" : "chevron.forward")
+                .font(.subheadline.bold())
+                .touchTarget()
+        }
+        .accessibilityLabel("Move \(key.spoken) \(direction == .earlier ? "earlier" : "later")")
+    }
+
+    private func move(_ key: NamedKeys, _ direction: ShortcutFavorites.Move) {
+        var current = ShortcutFavorites(host, saved: saved)
+        current.move(key, direction)
+        saved = current.saved
+    }
+
     private func buttons(_ favorites: ShortcutFavorites) -> some View {
         HStack(spacing: 0) {
             ForEach(favorites.pinned) { key in
                 Button {
-                    guard model.showsKeyboard, model.acceptsKeys,
-                          let strokes = favorites.strokes(for: key, state: model.state, latch: model.controls.latch) else { return }
+                    let current = ShortcutFavorites(host, saved: saved)
+                    guard !editing, model.showsKeyboard, model.acceptsKeys,
+                          let strokes = current.strokes(for: key, state: model.state, latch: model.controls.latch) else { return }
                     model.controls.press(strokes)
                 } label: {
                     label(key)
