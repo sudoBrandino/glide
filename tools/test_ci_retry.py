@@ -21,7 +21,7 @@ gh() {
   case "$*" in
     "api --paginate repos/example/glide/actions/runs/42/attempts/2/jobs?per_page=100")
       printf '%s\n' "$PAGES" ;;
-    "api -X GET repos/example/glide/actions/workflows/7/runs -f branch=$BRANCH -f event=pull_request -F per_page=1")
+    "api -X GET repos/example/glide/actions/workflows/7/runs -f branch=$BRANCH -f event=$EVENT -F per_page=1")
       printf '%s\n' "$NEWEST" ;;
     "run rerun 42 --failed --repo example/glide")
       echo RERUN
@@ -38,7 +38,8 @@ def check(expected, *jobs, name="CI", conclusion="failure", newest=None, refused
     run = dict(id=42, run_attempt=2, status="completed", conclusion=conclusion)
     run.update(newest or {})
     env = dict(REPO="example/glide", RUN_ID="42", ATTEMPT="2", WORKFLOW_ID="7", WORKFLOW=name,
-               CONCLUSION=conclusion, EVENT="pull_request", BRANCH="feature/$(false)&test",
+               CONCLUSION=conclusion, EVENT="workflow_dispatch" if name == ios else "pull_request",
+               BRANCH="feature/$(false)&test",
                PAGES="\n".join(map(json.dumps, pages)), NEWEST=json.dumps(dict(workflow_runs=[run])),
                REFUSED=str(int(refused)))
     result = subprocess.run([shell, "-c", stub + script], env={**os.environ, **env}, capture_output=True, text=True)
@@ -60,6 +61,17 @@ assert ios in workflow("ci-retry")["on"]["workflow_run"]["workflows"]
 check(True, lost, dict(conclusion="success"), name=ios)
 check(False, lost, dict(failed, steps=[failed]), name=ios)
 check(False, lost, name=ios, newest=dict(id=43))
+
+# The iPhone runner in run 52911589267 disappeared during the walk. GitHub
+# left later steps pending, including the artifact upload and cleanup.
+pending = dict(status="pending", started_at=None, completed_at=None, conclusion=None)
+iphone = dict(lost, labels=["xcode-27"], steps=[dict(status="completed", conclusion="success"),
+                                              running, pending, pending])
+check(True, iphone, dict(conclusion="success"), name=ios)
+check(False, dict(iphone, steps=[pending]), name=ios)
+check(False, dict(iphone, steps=[failed, running, pending]), name=ios)
+check(False, dict(iphone, steps=[running, dict(pending, started_at="2026-01-01T00:00:00Z")]), name=ios)
+check(False, dict(iphone, steps=[running, dict(pending, conclusion="failure")]), name=ios)
 
 check(True, dict(lost, labels=["xcode-27"]), report)
 check(True, queued, report)

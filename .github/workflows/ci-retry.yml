@@ -49,6 +49,10 @@ jobs:
             | jq -ers --arg run "$CONCLUSION" --arg workflow "$WORKFLOW" '
             def passed: .conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral";
             def interrupted: .status == "in_progress" and .completed_at == null and .conclusion == null;
+            # GitHub can mark later steps pending when the runner disconnects.
+            def unstarted:
+              (.status == "queued" or .status == "pending") and
+              .started_at == null and .completed_at == null and .conclusion == null;
             # Only the failure of the reporting step in ci.yml reflects the other jobs.
             def report:
               $workflow == "CI" and (.name == "CI OK" or .name == "CI without a Mac (not enough to merge)")
@@ -70,7 +74,7 @@ jobs:
               then "unacquired"
               elif (.runner_name // "") != "" and any(.labels[]?; startswith("macos-") or . == "xcode-27")
                 and any(.steps[]?; interrupted)
-                and all(.steps[]; passed or interrupted or (.status == "queued" and .conclusion == null))
+                and all(.steps[]; passed or interrupted or unstarted)
                 and (($run == "failure" and .conclusion == "failure") or (.conclusion == "cancelled" and reached_limit))
               then "lost" else "other" end;
             [.[].jobs[]] as $jobs
