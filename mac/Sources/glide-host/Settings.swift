@@ -1000,9 +1000,11 @@ struct SettingsView: View {
                 } header: {
                     Text("Permissions")
                 } footer: {
-                    note("Allow one permission at a time.")
-                    if m.control == .missing && !MacPermission.control.clearsFirst {
-                        note("Already on for the mouse and keyboard? Remove Glide’s old entry with − and add it again with +.")
+                    VStack(alignment: .leading, spacing: 4) {
+                        note("Allow one permission at a time.")
+                        if m.control == .missing && !MacPermission.control.clearsFirst {
+                            note("Already on for the mouse and keyboard? Remove Glide’s old entry with − and add it again with +.")
+                        }
                     }
                 }
                 if firstPair { pairedDevices }

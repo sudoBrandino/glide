@@ -196,16 +196,16 @@ struct ScreenRecordingRepair: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             if Instance.isAppBundle, !Instance.isTranslocated, !MoveToApplications.isNeeded {
-                if let note = MacPermission.screen.note { Text(note) }
+                if let note = MacPermission.screen.note { Text(note).foregroundStyle(.secondary) }
                 Button("Show This Copy in Finder") {
                     NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
                 }
                 .buttonStyle(.link)
             } else {
-                Text("Quit Glide and open Glide.app from Applications before allowing Screen Recording.")
+                Text("Move Glide to Applications and open it there before you allow Screen Recording.").foregroundStyle(.secondary)
             }
         }
-        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        .font(.callout).fixedSize(horizontal: false, vertical: true)
     }
 }
 

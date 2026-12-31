@@ -125,6 +125,8 @@ final class FilesWindow: NSObject, @unchecked Sendable {
         countLabel.textColor = .secondaryLabelColor
         countLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         countLabel.lineBreakMode = .byTruncatingTail
+        // Truncates before it makes the window or this side of it wider.
+        countLabel.setContentCompressionResistancePriority(.init(400), for: .horizontal)
         let find = NSStackView(views: [search, countLabel])
         find.edgeInsets = NSEdgeInsets(top: 6, left: 8, bottom: 6, right: 10)
         (window as? FilesPanel)?.onFind = { [weak self] clear in
