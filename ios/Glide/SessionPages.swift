@@ -81,7 +81,7 @@ struct RoundButton: View {
     }
 }
 
-/// The words of a button at the bottom. Blue only for the one thing to do.
+/// Blue only for the one thing to do. Keep disabled labels like “Trying…” readable.
 struct PillButton: ButtonStyle {
     var isBlue = true
     var fills = false
@@ -92,9 +92,9 @@ struct PillButton: ButtonStyle {
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 22).padding(.vertical, 8)
             .frame(maxWidth: fills ? .infinity : nil, minHeight: 50)
-            .background(isBlue ? Theme.accent : Theme.quiet, in: RoundedRectangle(cornerRadius: 25))
-            .foregroundStyle(isBlue ? .white : Theme.ink)
-            .opacity(!enabled ? 0.4 : configuration.isPressed ? 0.7 : 1)
+            .background(isBlue && enabled ? Theme.actionFill : Theme.quiet, in: RoundedRectangle(cornerRadius: 25))
+            .foregroundStyle(!enabled ? Theme.faint : isBlue ? .white : Theme.ink)
+            .opacity(configuration.isPressed ? 0.7 : 1)
             .contentShape(Rectangle())
     }
 }
@@ -143,13 +143,13 @@ struct StatusPage: View {
                 ZStack {
                     Text(title).opacity(isBusy ? 0 : 1)
                     HStack(spacing: 8) {
-                        ProgressView()
+                        ProgressView().tint(Theme.ink)
                         Text("Trying…")
                     }
                     .opacity(isBusy ? 1 : 0)
                 }
             }
-            .buttonStyle(PillButton(isBlue: !isBusy)).disabled(isBusy).keyboardShortcut(.defaultAction)
+            .buttonStyle(PillButton()).disabled(isBusy).keyboardShortcut(.defaultAction)
             .accessibilityLabel(title)
             .accessibilityValue(isBusy ? "Trying to connect" : "")
             .accessibilityIdentifier("try-now")

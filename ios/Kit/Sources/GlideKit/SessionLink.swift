@@ -2114,6 +2114,7 @@ public final class SessionLink: @unchecked Sendable {
         let sample = meter.sample(at: hostTimeMicros())
         var s = SessionStats(computer: state.name)
         s.video = state.video
+        s.streamBytes = sample.bytes
         s.rates = lastSample.timeUs == 0 ? SessionRates() : SessionRates.between(lastSample, sample)
         s.rttMs = rttMs
         s.udp = videoOnUdp

@@ -176,7 +176,9 @@ struct ComputerList: View {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(c.name).font(.headline)
+                        .accessibilityHidden(c.name == c.target?.host || c.name == c.address)
                     Text(c.address).font(.subheadline).foregroundStyle(Theme.faint)
+                        .accessibilityLabel(c.spokenAddress)
                     if app.silent.contains(c.id) { Text("Didn’t answer").font(.subheadline) }
                 }
                 .fixedSize(horizontal: false, vertical: true)
@@ -283,7 +285,10 @@ private struct ComputerTile<Actions: View>: View {
     // For an unrenamed host on two ports, the address alone already includes the name.
     private var title: String { duplicate && computer.name == computer.target?.host ? computer.address : computer.name }
     private var needsAddress: Bool { duplicate && title != computer.address }
-    private var label: String { needsAddress ? "\(title), \(computer.address)" : title }
+    private var label: String {
+        guard duplicate else { return title }
+        return needsAddress ? "\(title), \(computer.spokenAddress)" : computer.spokenAddress
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -301,7 +306,9 @@ private struct ComputerTile<Actions: View>: View {
                 if !down { DispatchQueue.main.async { press.forget() } }
             })
             .contextMenu { actions }
-            .accessibilityLabel(label).accessibilityValue(when).accessibilityHint("Connects")
+            .accessibilityLabel(label)
+            .accessibilityValue(duplicate && when == computer.address ? "" : when)
+            .accessibilityHint("Connects")
             .accessibilityIdentifier("computer")
             Button(action: details) {
                 Group {

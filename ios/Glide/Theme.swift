@@ -11,6 +11,8 @@ extension View {
 /// Glide's colors (brand/tokens.json).
 enum Theme {
     static let accent = color(dark: 0x4F7DFF, light: 0x2450E0)
+    // Use the deeper blue in dark mode when the label is white.
+    static let actionFill = color(dark: 0x3A64E6, light: 0x2450E0)
 
     // The pages: plain black or white, so that a picture grows without a change of room.
     static let page = color(dark: 0x000000, light: 0xFFFFFF)

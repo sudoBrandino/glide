@@ -30,13 +30,46 @@ final class ComputerSearchTests: XCTestCase {
         }
     }
 
+    func testAllWordsMustMatchTheSameComputerInAnyOrder() {
+        var search = ComputerSearch()
+        let studio = SavedConnection(name: "Café Studio", address: "münchen.local:7420")
+        let list = [desk, studio, twin, laptop]
+        for query in ["  MUNCHEN\t cafe  ", "studio\nCAFÉ", ":7420 stu", "local mun"] {
+            search.query = query
+            XCTAssertEqual(search.results(in: list).submission, studio, query)
+        }
+        search.query = "cafe 192.0.2"
+        XCTAssertTrue(search.results(in: list).matches.isEmpty)
+    }
+
+    func testMultipleWordsStillNeedOneVisibleMatchForReturn() {
+        var search = ComputerSearch()
+        search.query = "CAFE :742"
+        let list = [twin, laptop, desk]
+        XCTAssertEqual(search.results(in: list).matches, [twin, desk])
+        XCTAssertNil(search.results(in: list).submission)
+        search.favoritesOnly = true
+        XCTAssertEqual(search.results(in: list).submission, desk)
+    }
+
+    func testSpokenAddressOnlyAnnouncesExplicitPorts() {
+        XCTAssertEqual(desk.spokenAddress, "desk.example, port 7420")
+        XCTAssertEqual(twin.spokenAddress, "2001:db8::1, port 7421")
+        XCTAssertEqual(laptop.spokenAddress, laptop.address)
+        let ipv6 = SavedConnection(name: "Café", address: "2001:db8::7421")
+        XCTAssertEqual(ipv6.spokenAddress, ipv6.address)
+    }
+
     func testReturnNeedsUnambiguousText() {
         var search = ComputerSearch()
         search.favoritesOnly = true
-        for query in ["", " \n", "unknown"] {
+        for query in ["", " \n", "\t\u{00a0} "] {
             search.query = query
+            XCTAssertEqual(search.results(in: [desk, twin]).matches, [desk])
             XCTAssertNil(search.results(in: [desk, twin]).submission)
         }
+        search.query = "unknown"
+        XCTAssertNil(search.results(in: [desk, twin]).submission)
         search.query = "Café"
         XCTAssertNil(search.results(in: [desk, SavedConnection(name: "Café upstairs", address: "192.0.2.11", favorite: true)]).submission)
     }

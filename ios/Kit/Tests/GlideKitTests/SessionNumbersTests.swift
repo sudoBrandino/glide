@@ -28,6 +28,35 @@ final class SessionNumbersTests: XCTestCase {
         XCTAssertNil(numbers.route)
     }
 
+    func testDataReceivedUsesDecimalBytesEvenBeforeTheFirstRate() {
+        var stats = SessionStats(computer: "Desk")
+        stats.video = VideoConfig(width: 800, height: 600, codec: .h264, chroma: .yuv420, scale: 1)
+        XCTAssertNil(SessionNumbers(stats).received)
+        let cases: [(UInt64, String)] = [(0, "0 bytes"), (999, "999 bytes"), (1_000, "1.0 KB"),
+                                         (1_200_000, "1.2 MB"), (5_600_000_000, "5.6 GB"), (1_000_000_000_000, "1.0 TB")]
+        for (bytes, text) in cases {
+            stats.streamBytes = bytes
+            XCTAssertEqual(SessionNumbers(stats).received, text)
+        }
+    }
+
+    func testDataReceivedGrowsAndStartsOverOnReconnect() throws {
+        let host = try MockHost(["--pair", "60", "--pair-confirm", "yes"])
+        let c = Client(host)
+        XCTAssertTrue(c.pair())
+        XCTAssertTrue(until(3) { (c.stats?.streamBytes ?? 0) > 0 })
+        let first = try XCTUnwrap(c.stats?.streamBytes)
+        XCTAssertTrue(until(3) { (c.stats?.streamBytes ?? 0) > first })
+        let before = try XCTUnwrap(c.stats?.streamBytes)
+
+        c.link.reconnect()
+        XCTAssertTrue(until(5) { c.phases.filter { $0 == .streaming }.count == 2 })
+        XCTAssertTrue(until(3) {
+            guard let bytes = c.stats?.streamBytes else { return false }
+            return bytes > 0 && bytes < before
+        })
+    }
+
     func testTransportDoesNotDetermineTheRoute() {
         var stats = SessionStats(computer: "Desk")
         stats.video = VideoConfig(width: 800, height: 600, codec: .h264, chroma: .yuv420, scale: 1)

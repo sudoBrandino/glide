@@ -167,6 +167,7 @@ private struct StatsView: View {
                 row("Actual", numbers.actual)
                 row("Requested", numbers.requested)
                 row("Video", numbers.video)
+                if let received = numbers.received { row("Received", received) }
                 if let route = numbers.route { row("From anywhere", route) }
                 row("Round trip", numbers.roundTrip)
                 row("Decode", numbers.decode)
