@@ -1,3 +1,3 @@
 ### Added
 
-- On Windows and Linux, the stats overlay flags high decode time and shows how much of each frame interval it uses.
+- On Windows and Linux, the stats overlay says how busy the decoder is when it barely keeps up with a moving picture.

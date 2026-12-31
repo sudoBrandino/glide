@@ -2627,7 +2627,11 @@ fn update_hud(hwnd: HWND, latency: Option<crate::latency::Summary>, kb_released:
     let info = source.hud_info(rates, audio_hud(), latency, !kb_released);
     let lines = hud::lines(&info);
     if source.pane == Pane::Main {
-        let diagnostic = hud::diagnostic_lines(&info, &lines);
+        // Keep the connection's time and total out of the GLIDE_EXIT_AFTER diagnostic.
+        let mut diagnostic = lines.clone();
+        if info.status.is_none() {
+            diagnostic.remove(1);
+        }
         STATE.with(|s| s.borrow_mut().last_hud = diagnostic);
     }
     views::send(hwnd, RenderCmd::Hud(Some(lines)));

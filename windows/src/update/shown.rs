@@ -120,8 +120,8 @@ fn failure(k: &Known) -> Option<Shown> {
     Some(Shown { title: words::here(step).into(), text: k.doing.why.clone(), problem: true, buttons: vec![(retry, "Try again".into())], close: Some(Do::Dismiss), ..Default::default() })
 }
 
-/// ByHand also covers portable copies that can't update themselves. Only name the MSI
-/// when its registered path matches this program. Settings refreshes on every tick.
+/// Whether the MSI installed this program. Without it, a copy that is updated by hand may be a portable
+/// one in a folder that Glide can't write to. Asked once: Settings looks at every tick.
 fn this_is_msi() -> bool {
     #[cfg(windows)]
     {
@@ -129,14 +129,15 @@ fn this_is_msi() -> bool {
         *MSI.get_or_init(|| std::env::current_exe().is_ok_and(|exe| crate::win::glide_app::msi_installed(&exe)))
     }
     #[cfg(not(windows))]
-    false
+    {
+        false
+    }
 }
 
 fn external_card(k: &Known, msi: bool) -> Option<Card> {
-    let (source, text) = words::owner(k.who, msi)?;
+    let (title, text) = words::owner(k.who, msi)?;
     let buttons = if k.who == Updates::ByHand { vec![site()] } else { vec![] };
-    let state = Shown { title: format!("Glide {} ({source})", k.running), text: text.into(), buttons, ..Default::default() };
-    Some(Card { state, ..Default::default() })
+    Some(Card { state: Shown { title: title.into(), text: text.into(), buttons, ..Default::default() }, ..Default::default() })
 }
 
 pub fn card(k: &Known) -> Card {
@@ -235,6 +236,7 @@ pub mod tests {
         add("updated", Updates::Itself, Doing::default(), Memory { news: Some(news), ..yes }, None);
         add("store", Updates::Store, Doing::default(), Memory::default(), None);
         add("by-hand", Updates::ByHand, Doing::default(), Memory::default(), None);
+        with(Updates::ByHand, Doing::default(), Memory::default(), None, |k| all.push(("msi", external_card(k, true).unwrap(), None)));
         all
     }
 
@@ -264,13 +266,11 @@ pub mod tests {
         with(Updates::ByHand, Doing::default(), Memory::default(), Some(list()), |k| {
             let msi = external_card(k, true).unwrap();
             let manual = external_card(k, false).unwrap();
-            assert!(msi.state.title.contains("all-users MSI"));
-            assert!(msi.state.text.contains("full MSI") && msi.state.text.contains("Uninstalling first"));
+            assert!(msi.state.title.contains("MSI") && msi.state.text.contains("Uninstalling first"));
             assert!(!msi.state.text.contains("ZIP"));
-            assert!(!manual.state.title.contains("MSI") && !manual.state.title.contains("portable"));
+            assert!(!manual.state.title.contains("MSI") && !manual.state.text.contains("MSI"));
             assert!(manual.state.text.contains("For a portable copy") && manual.state.text.contains("ZIP"));
             for c in [msi, manual] {
-                assert!(c.state.title.contains(k.running));
                 assert_eq!(c.state.buttons, [site()]);
                 assert!(c.daily.is_none() && c.notes.is_none());
             }
@@ -287,13 +287,13 @@ pub mod tests {
             with(who, Doing::default(), Memory::default(), Some(list()), |k| {
                 let c = card(k);
                 assert_eq!(external_card(k, true), Some(c.clone()));
-                assert!(c.state.title.contains(k.running) && c.state.text.contains(action));
+                assert!(c.state.text.contains(action));
                 assert!(c.state.buttons.is_empty() && c.daily.is_none() && c.notes.is_none());
             });
         }
     }
 
-    /// A self-updating copy already shows its version under About Glide.
+    /// Its version is under About Glide, once.
     #[test]
     fn up_to_date() {
         for (looked, says) in [(0, "hasn’t looked"), (5, "up to date")] {

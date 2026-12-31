@@ -406,7 +406,7 @@ mod tests {
     #[test]
     fn pictures() {
         let mut p = Panels::default();
-        let numbers: Vec<String> = ["Glide · Studio Mac", " 60 fps   decode 3.1 ms   rtt 2.4 ms", "24.6 Mbps UDP   3840x2160 HEVC 4:2:0", "mode hybrid [4:4:4]   sharp 12   rects 311", "view 2560x1440   Direct3D 11", "audio 58 ms   underruns 0"].map(String::from).into();
+        let numbers: Vec<String> = ["Glide · Studio Mac", " 60 fps   decode 15.5 ms   rtt 2.4 ms   decoder 93% busy", "24.6 Mbps UDP   3840x2160 HEVC 4:2:0", "mode hybrid [4:4:4]   sharp 12   rects 311", "view 2560x1440   Direct3D 11", "audio 58 ms   underruns 0"].map(String::from).into();
         for scale in [1.0, 1.5] {
             save(&format!("session-bar-{scale}"), &p.bar(&bar(), scale, 3840));
             save(&format!("session-bar-menu-{scale}"), &p.bar(&Bar { label: "Studio Mac".into(), connected: true, hover: Some(Part::Menu), ..Default::default() }, scale, 3840));

@@ -1566,6 +1566,13 @@ mod tests {
                 }
                 show("narrow", (640.0, 480.0), view(), vec![]);
                 let mut v = view();
+                v.group = Some("Office".into());
+                v.set_rows(rows(), None);
+                show("group", (640.0, 480.0), v, vec![]);
+                let mut v = view();
+                (v.group, v.sheet) = (Some("Office".into()), Some(Sheet::Groups { fresh: true }));
+                show("groups", size, v, vec![]);
+                let mut v = view();
                 v.edit(Some("d".into()), Draft { name: "\u{5de}\u{5e9}\u{5e8}\u{5d3} Mac 12".into(), group: "Office".into(), ..Default::default() });
                 show("small-edit", (640.0, 480.0), v, vec![vec![key(Key::Tab, Modifiers::NONE)], vec![key(Key::A, Modifiers::COMMAND)]]);
                 let mut v = view();
@@ -1828,6 +1835,9 @@ mod tests {
         assert_eq!(v.rows.len(), 1);
         assert_eq!(v.rows[0].name, "Desk 0");
         assert!(press(&mut w, &mut v, vec![]).is_empty());
+        // The only match in the group, although another group has one too.
+        let id_shown = v.rows[0].id.clone();
+        assert_eq!(press(&mut w, &mut v, vec![key(Key::Enter, Modifiers::NONE)]), [Action::Connect { id: id_shown, view_only: false }]);
         let at = w.place(id("group-filter")).center();
         assert!(press_at(&mut w, &mut v, at).is_empty());
         let at = w.place(id("groups").with("clear")).center();

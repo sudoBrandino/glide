@@ -16,8 +16,8 @@ pub struct Level {
 const SLOWEST: u8 = 30;
 const RATES: [u8; 4] = [120, 60, 45, SLOWEST];
 const WIDTHS: [u32; 3] = [1920, 1600, 1280];
-/// Busier than this is too busy: pictures wait for each other.
-const BEHIND: f64 = 0.9;
+/// Busier than this is too busy: pictures wait for each other. The stats overlay says so too.
+pub const BEHIND: f64 = 0.9;
 /// How long it has to be: a program starting is no reason.
 const BEHIND_FOR: u32 = 3;
 /// How busy a level may be expected to get when going down to it, and when going up to it.

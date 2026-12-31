@@ -63,20 +63,20 @@ pub fn here(step: UpdateStep) -> &'static str {
     }
 }
 
-/// In Settings, how this copy gets updates and what to do next.
+/// Who updates Glide, when it isn't Glide, and what to do for it. `msi`: this copy is the MSI's.
 pub fn owner(u: Updates, msi: bool) -> Option<(&'static str, &'static str)> {
     match u {
         Updates::Itself | Updates::NotFromViewers => None,
-        Updates::Homebrew => Some(("Homebrew", "In Terminal, run brew upgrade --cask glide-host")),
-        Updates::Store => Some(("Microsoft Store", "Open the Microsoft Store to check for updates.")),
-        Updates::Organization => Some(("managed by your organization", "Ask your administrator for updates.")),
-        Updates::Packages => Some(("Linux package", "Run install.sh again or install the newer glide-remote-desktop package.")),
+        Updates::Homebrew => Some(("Homebrew updates Glide", "In Terminal, run brew upgrade --cask glide-host")),
+        Updates::Store => Some(("The Microsoft Store updates Glide", "Open the Microsoft Store to check for updates.")),
+        Updates::Organization => Some(("Your organization updates Glide", "Ask your administrator for updates.")),
+        Updates::Packages => Some(("Your package manager updates Glide", "Run install.sh again or install the newer glide-remote-desktop package.")),
         Updates::ByHand if msi => Some((
-            "all-users MSI",
-            "Open the version link below the download buttons to get the full MSI. Verify it and run it over this installation. Uninstalling first removes Secure Screens access.",
+            "Update Glide with the newer MSI",
+            "On the website, the version link below the download buttons leads to it. Verify it and run it over this installation. Uninstalling first removes Secure Screens access.",
         )),
         Updates::ByHand => Some((
-            "manual updates",
+            "This copy doesn’t update itself",
             "Use the same installer as before. For a portable copy, quit Glide from the tray, verify the new ZIP and extract it into the same folder.",
         )),
     }

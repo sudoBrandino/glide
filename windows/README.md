@@ -190,8 +190,10 @@ Glide remembers the Macs it connects to; each session window shows one of them.
 - **Search** (Ctrl+F or Alt+S) matches all words on the same computer, in any order. Try `office 10.0`
   for a group and part of an address. Tailscale peers also match tailnet names, IPs and tags.
   Organization hosts match the organization name and tags. The count includes all visible results.
+- **All groups**, beside the search, shows only the saved computers of one group, by its exact name. A search
+  for the name also finds other computers. Search and favorites work within the group.
 - **Favorite** (Alt+T) stars the selected saved connection without switching sessions. Use
-  **Favorites only** (Alt+F) with or without a search. **Clear** (Alt+L) resets both filters.
+  **Favorites only** (Alt+F) with or without a search. **Clear** (Alt+L) resets all three filters.
   These filters apply only while the window is open.
 - **Tray**: up to 10 saved connections (favorites first, then the most recently used); a check
   marks the open ones. Pick one to connect.
@@ -220,7 +222,7 @@ Windows has to do `src/win/settings.rs` and `src/win/this_computer.rs`.
 A change is checked, saved and in use at once. Typed text counts on Enter, or when another field or
 place gets the keyboard; Esc puts it back, and otherwise closes the window. Unpair, Remove, Reset and
 Repair ask first. Ctrl+Tab and Ctrl+Page Down go to the next place, Ctrl+Shift+Tab and Ctrl+Page Up
-back.
+back. Press F6 to move between the sidebar and the first setting on the page.
 
 | Place | Settings (config key) |
 |---|---|
@@ -445,7 +447,9 @@ To turn off transfers, use `"file_transfer": false` in the viewer or `"files": {
 - **Stats HUD** (off by default): a small translucent panel in the top-left corner. It shows:
   - host name;
   - how long this connection has lasted and the video received in this window;
-  - fps, decode ms and RTT;
+  - fps, decode ms and RTT; and, while the picture moves, how busy the decoder is once decoding takes
+    more than 90 % of the time. That is measured, not compared with the frame rate that was asked for.
+    A smaller stream resolution can help;
   - Mbps and the video size and codec;
   - the mode and the current layer (4:2:0/4:4:4), with sharp and rect frame counts;
   - the view size, the decoder, and the Mac's display mode and preference;
