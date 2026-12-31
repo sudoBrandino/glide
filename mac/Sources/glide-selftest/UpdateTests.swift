@@ -21,18 +21,40 @@ private struct UpdateVectors: Decodable {
     struct Paired: Decodable {
         struct Contexts: Decodable { let list: String, proof: String }
         struct Signer: Decodable { let ed25519: Data, mldsa65: Data }
-        struct List: Decodable { let name: String, data: Data, signer: String? }
+        struct List: Decodable { let name: String, keys: String, data: Data, running: String, now: UInt64, result: String, signer: String? }
         struct Proof: Decodable { let data: Data, keys: String, good: Bool }
-        let contexts: Contexts, signers: [String: Signer], cases: [List], proofs: [Proof]
+        struct KeyFile: Decodable { let name: String, data: Data, keys: String }
+        struct Step: Decodable { let data: Data, keys: String, running: String, now: UInt64, result: String, withdrawn: [String], seen: [String: Seen] }
+        struct History: Decodable { let name: String, steps: [Step] }
+        let contexts: Contexts, signers: [String: Signer], cases: [List], proofs: [Proof], key_files: [KeyFile], histories: [History]
+
+        /// "AB": the pairs of A and B.
+        func pairs(_ names: String) -> UpdateKeys {
+            UpdateKeys(pairs: Data(names.map { n in "\(n) \(signers["\(n)"]!.ed25519.base64EncodedString()) \(signers["\(n)"]!.mldsa65.base64EncodedString())\n" }.joined().utf8))
+        }
     }
     let paired: Paired
     let histories: [History], mac_zips: [MacZip], key_files: [KeyFile]
     let keys: String, cases: [Case], messages: [Message], versions_in_order: [String], not_versions: [String]
 }
 
+/// An ML-DSA-65 key for tests. Glide can only check such signatures, macOS 26 also makes them.
+private struct Partner {
+    let key: Data, sign: (Data) -> Data
+
+    init?() {
+        guard #available(macOS 26, *), let k = try? MLDSA65.PrivateKey() else { return nil }
+        key = k.publicKey.rawRepresentation
+        sign = { try! k.signature(for: $0, context: Data("glide-update-mldsa65-v1".utf8)) }
+    }
+}
+
+/// The partners of every `FakeRelease`'s two keys. nil: its lists have one signature.
+private var partners: (key: Partner, spare: Partner)?
+
 /// A release that GitHub could have, signed with a key of its own.
 private final class FakeRelease: UpdateSystem {
-    let zip = Data("the new app".utf8), key = Curve25519.Signing.PrivateKey(), spare = Curve25519.Signing.PrivateKey(), keys: UpdateKeys
+    let zip = Data("the new app".utf8), key = Curve25519.Signing.PrivateKey(), spare = Curve25519.Signing.PrivateKey(), keys: UpdateKeys, second = partners
     var list = Data(), served: Data?
     var updater: Updater!
     private let lock = NSLock()
@@ -51,10 +73,14 @@ private final class FakeRelease: UpdateSystem {
     var cancels = false
     /// How much later it is.
     var later: UInt64 = 0
+    /// The lists that it was asked for, and whether it has the one for these keys.
+    var lists: [String] = [], hasList = true
     private(set) var prepared: String?, restarted: UpdateAsked?
 
     init(running: String, version: String = "1.2.0", store: UpdateStore? = nil) {
-        keys = UpdateKeys("current \(key.publicKey.rawRepresentation.base64EncodedString())\nspare \(spare.publicKey.rawRepresentation.base64EncodedString())\n")
+        let (a, b) = (key.publicKey.rawRepresentation.base64EncodedString(), spare.publicKey.rawRepresentation.base64EncodedString())
+        keys = second.map { UpdateKeys(pairs: Data("current \(a) \($0.key.key.base64EncodedString())\nspare \(b) \($0.spare.key.base64EncodedString())\n".utf8)) }
+            ?? UpdateKeys("current \(a)\nspare \(b)\n")
         list = make(version, number: UInt64(Date().timeIntervalSince1970))
         updater = Updater(store: store, running: running, keys: keys, now: now, quiet: 0.04)
     }
@@ -65,14 +91,21 @@ private final class FakeRelease: UpdateSystem {
         let files = mac.map { #"{"for":"\#($0)","name":"Glide-\#(v)-\#($0).zip","size":\#(zip.count),"sha256":"\#(hash)"}"# }.joined(separator: ",")
         let body = Data(#"{"type":"glide-update","version":"\#(v)","date":"2027-01-15","number":\#(number),"files":[\#(files)],"notes":[{"kind":"new","text":"Several screens."}]}"#.utf8)
         let signature = try! (isSpare ? spare : key).signature(for: Data("glide-update-v1\n".utf8) + body)
-        return Data("glide-update-v1 \(signature.base64EncodedString())\n".utf8) + body
+        let inner = Data("glide-update-v1 \(signature.base64EncodedString())\n".utf8) + body
+        guard let second else { return inner }
+        return Data("glide-update-mldsa65-v1 \((isSpare ? second.spare : second.key).sign(inner).base64EncodedString())\n".utf8) + inner
     }
 
     var now: UInt64 { UInt64(Date().timeIntervalSince1970) + later }
     func get(_ url: String, max: Int, progress: @escaping (Int) -> Bool) throws -> Data {
         gets += 1
         if offline { throw UpdateFailure(.unchecked, "no network") }
-        if url == Updater.latest { return list }
+        if url.contains("/latest/") {
+            lists.append(String(url.split(separator: "/").last ?? ""))
+            guard hasList, url == Updater.latest(keys) else { throw UpdateFailure(.unchecked, "GitHub has no such file") }
+            if max != keys.maxBytes { check(false, "the limit for this list") }
+            return list
+        }
         got.append(String(url.split(separator: "/").last ?? ""))
         guard url == "https://github.com/sudoBrandino/glide/releases/download/v1.2.0/Glide-1.2.0-\(system).zip", progress(1) else { throw UpdateFailure(.badDownload, "not found") }
         return served ?? zip
@@ -133,11 +166,20 @@ private let laptop = UpdateAsked.viewer("Laptop", key: "the laptop’s key")
 func updateTests(vectorsDir: URL) throws {
     print("Updates")
     try vectorTests(vectorsDir)
-    memoryTests()
-    unreadTests()
-    withdrawnTests()
+    let vectors = try JSONDecoder().decode(UpdateVectors.self, from: Data(contentsOf: vectorsDir.appendingPathComponent("update-vectors.json")))
+    pairedTests(vectors)
+    stackTests(vectors.paired)
+    let releaseTests = { memoryTests(); unreadTests(); withdrawnTests(); flowTests(); lookTests() }
+    releaseTests()
+    // All of it again with lists that need both signatures, which no Glide asks for yet.
+    if let key = Partner(), let spare = Partner() {
+        print("Updates with both signatures")
+        partners = (key, spare)
+        releaseTests()
+        preparedTests()
+        partners = nil
+    } else { print("  --   only macOS 26 and later can sign the lists for the tests with both signatures") }
     updateViewerTests()
-    flowTests()
     proofTests()
     ownerTests()
     exchangeTests()
@@ -167,7 +209,7 @@ private func signatureTests(_ dir: URL, _ paired: UpdateVectors.Paired) throws {
     }
     check(count == 210 && count == vectors.numberOfTests && wrong.isEmpty, "\(count) ML-DSA-65 Wycheproof cases \(wrong)")
 
-    // Exercise both contexts with the reference signatures. The updater still reads the original format.
+    // Exercise both contexts with the reference signatures.
     let list = Data(paired.contexts.list.utf8), proof = Data(paired.contexts.proof.utf8)
     let signed = paired.cases.filter { $0.signer != nil }
     check(signed.count >= 4, "ML-DSA-65 signed lists from the reference")
@@ -192,6 +234,194 @@ private func signatureTests(_ dir: URL, _ paired: UpdateVectors.Paired) throws {
               && UpdateSignature65.verify(publicKey: key.mldsa65, message: key.ed25519, context: proof, signature: sig)
               && !UpdateSignature65.verify(publicKey: key.mldsa65, message: key.ed25519, context: list, signature: sig),
               "ML-DSA-65 proof for \(name) covers the raw Ed25519 key")
+    }
+}
+
+private func result(_ body: () throws -> Bool) -> String {
+    do { return try body() ? "newer" : "current" } catch { return (error as? UpdateList.Refused)?.rawValue ?? "\(error)" }
+}
+
+/// The reader for both signatures, against the reference: `paired` in the vectors.
+private func pairedTests(_ v: UpdateVectors) {
+    let p = v.paired
+    func both(_ k: UpdateKeys) -> [[String?]] { k.entries.map { [$0.ed25519, $0.mldsa65] } }
+    var wrong = p.key_files.filter { f in both(UpdateKeys(pairs: f.data)) != (f.keys.isEmpty ? [] : both(p.pairs(f.keys))) }.map(\.name)
+    check(p.key_files.count >= 21 && p.pairs("AB").isComplete && wrong.isEmpty, "\(p.key_files.count) files with pairs as in the reference \(wrong)")
+    // Neither parser takes the other's file, and what it can't read never leads to the other one.
+    check(p.key_files.allSatisfy { !UpdateKeys($0.data).isComplete || $0.name == "two fields" } && UpdateKeys(pairs: Data(v.keys.utf8)).count == 0, "one form of key file each")
+    for f in p.key_files where f.keys.isEmpty {
+        let n = NoWeb(UpdateKeys(pairs: f.data))
+        n.updater.look(n, quiet: false)
+        n.updater.install(n, .here)
+        check(n.keys.form == .paired && n.said == nil && n.updater.doing == UpdateDoing(), "asks nobody and installs nothing: \(f.name)")
+    }
+    check((p.pairs("AB").listName, p.pairs("AB").maxBytes) == ("glide-update-2.txt", 69973) && (UpdateKeys(v.keys).listName, UpdateKeys(v.keys).maxBytes) == ("glide-update.txt", 65536), "each form has its list and its limit")
+
+    wrong = []
+    for c in p.cases {
+        var signer: String?
+        let got = result {
+            let l = try UpdateList.open(c.data, keys: p.pairs(c.keys))
+            let isNewer = try l.isNewer(than: c.running, seenNumber: 0, seenVersion: "", now: c.now)
+            signer = l.key
+            return isNewer
+        }
+        if got != c.result || signer != c.signer.map({ p.signers[$0]!.ed25519.base64EncodedString() }) { wrong.append("\(c.name): \(got), not \(c.result)") }
+        // The reader of today takes none of these files, whatever its keys are.
+        if c.name != "old file alone", (try? UpdateList.open(c.data, keys: UpdateKeys(v.keys))) != nil { wrong.append("\(c.name): taken with one signature") }
+    }
+    check(p.cases.count >= 33 && wrong.isEmpty, "\(p.cases.count) lists with both signatures as in the reference \(wrong)")
+    let old = v.cases.filter { (try? UpdateList.open($0.data, keys: p.pairs("AB"))) != nil }.map(\.name)
+    check(old.isEmpty, "a list with one signature never counts \(old)")
+
+    // The same with the settings on the disk and the second place, both read again before every step.
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent("glide-updates-\(UUID().uuidString).json")
+    defer { try? FileManager.default.removeItem(at: file) }
+    for h in p.histories {
+        try? FileManager.default.removeItem(at: file)
+        let kept = Kept(), store = UpdateStore(file: file, second: kept)
+        var bad: [Int] = []
+        for (i, s) in h.steps.enumerated() {
+            guard var m = try? store.read() else { bad.append(i); break }
+            let got = result { try m.take(s.data, keys: p.pairs(s.keys), running: s.running, now: s.now) != nil }
+            try? store.save(m)
+            let seen = s.seen.mapValues { UpdateMemory.Seen(number: $0.number, version: $0.version) }
+            let saved = try? UpdateMemory.read(file)
+            if got != s.result || saved?.seen != seen || saved?.withdrawn.sorted() != s.withdrawn || kept.keys?.sorted() != s.withdrawn { bad.append(i) }
+        }
+        check(bad.isEmpty, "both signatures, in the settings and the second place: \(h.name) \(bad)")
+    }
+    check(p.histories.count >= 10, "\(p.histories.count) histories with both signatures")
+}
+
+/// The longest list, on threads with half of the stack that macOS gives a new one: the list that was kept
+/// (any thread may be the first to ask), the look, and what the helper does.
+private func stackTests(_ p: UpdateVectors.Paired) {
+    let c = p.cases.first { $0.name == "exactly 64 KiB inside" }!, keys = p.pairs(c.keys)
+    func small(_ what: String, _ work: @escaping () -> Bool) {
+        final class Answer: @unchecked Sendable { var ok = false }
+        let done = DispatchSemaphore(value: 0), answer = Answer()
+        let t = Thread { answer.ok = work(); done.signal() }
+        t.stackSize = 256 << 10
+        t.start()
+        check(done.wait(timeout: .now() + 30) == .success && answer.ok, "256 KiB of stack are enough for \(what)")
+    }
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent("glide-updates-\(UUID().uuidString).json")
+    defer { try? FileManager.default.removeItem(at: file) }
+    let store = UpdateStore(file: file, second: Kept())
+    check(c.data.count == UpdateList.maxBytes, "the longest list")
+    small("a look") {
+        let web = OneList(c.data, now: c.now), u = Updater(store: store, running: c.running, keys: keys, now: c.now)
+        (web.keys, web.updater) = (keys, u)
+        u.look(web, quiet: false)
+        return web.asked == ["https://github.com/sudoBrandino/glide/releases/latest/download/glide-update-2.txt"] && u.newer(offer: false)?.version == "1.2.0"
+    }
+    small("the list that was kept") { Updater(store: store, running: c.running, keys: keys, now: c.now).newer(offer: false)?.version == "1.2.0" }
+    small("the helper") { (try? store.read().check(prepared: c.data, version: "1.2.0", keys: keys, running: c.running, now: c.now))?.version == "1.2.0" }
+}
+
+/// GitHub with one file, at a time of its own.
+private final class OneList: UpdateSystem {
+    let list: Data, now: UInt64
+    var keys = UpdateKeys(), updater: Updater!, asked: [String] = []
+    init(_ list: Data, now: UInt64) { self.list = list; self.now = now }
+    func get(_ url: String, max: Int, progress: @escaping (Int) -> Bool) throws -> Data {
+        asked.append(url)
+        guard list.count <= max else { throw UpdateFailure(.unchecked, "too long") }
+        return list
+    }
+    func inUse(_ asked: UpdateAsked) -> Bool { true }
+    func prepare(_ text: Data, _ list: UpdateList, zip: Data, asked: UpdateAsked) throws { check(false, "prepared") }
+    func restart(_ asked: UpdateAsked) throws -> Bool { check(false, "restarted"); return false }
+    func forget() {}
+    func changed() {}
+    func log(_ line: String) {}
+}
+
+/// Which file is asked for, and what happens to a list that was kept but is no use.
+private func lookTests() {
+    let name = partners == nil ? "glide-update.txt" : "glide-update-2.txt"
+    var f = FakeRelease(running: "1.1.0")
+    f.hasList = false
+    f.updater.look(f, quiet: false)
+    f.updater.install(f, .here)
+    check(f.last == .unchecked && f.lists == [name, name] && f.restarted == nil, "\(name) is missing: couldn’t check, and no other name is asked for")
+    check(f.updater.memory == UpdateMemory(), "and nothing is remembered")
+
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent("glide-updates-\(UUID().uuidString).json")
+    defer { try? FileManager.default.removeItem(at: file) }
+    for look in [true, false, nil] {
+        f = FakeRelease(running: "1.1.0")
+        var m = UpdateMemory()
+        _ = try? m.take(f.list, keys: f.keys, running: "1.1.0", now: f.now)
+        (m.look, m.fromViewers, m.told) = (look, false, "1.2.0")
+        // With one signature, from a Glide that knew no partners. Else simply damaged.
+        m.list = f.second == nil ? Data("rubbish".utf8) : m.list.dropFirst(4437)
+        let store = UpdateStore(file: file, second: Kept())
+        try? store.save(m)
+        let u = Updater(store: store, running: "1.1.0", keys: f.keys, now: f.now)
+        // Only with pairs: what is installed today waits for the next day.
+        if partners != nil { m.looked = 0 }
+        check(u.newer(offer: false) == nil && u.memory == m && m.isDue(now: f.now) == (partners != nil && look == true), "a kept list that is no use, look=\(look.map { "\($0)" } ?? "not asked")")
+    }
+}
+
+/// The helper's last check, right before the exchange, with the settings as they are then.
+private func preparedTests() {
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent("glide-updates-\(UUID().uuidString).json")
+    defer { try? FileManager.default.removeItem(at: file) }
+    /// Prepares 1.1.0, lets `meanwhile` happen, and lets the helper work. Why it didn't install it.
+    func helped(_ f: FakeRelease, _ list: Data, to version: String = "1.1.0", _ meanwhile: @escaping (UpdateStore, Kept) -> Void = { _, _ in }) -> String? {
+        try? FileManager.default.removeItem(at: file)
+        let kept = Kept(), store = UpdateStore(file: file, second: kept), m = FakeMac(.good)
+        var memory = UpdateMemory()
+        _ = try? memory.take(list, keys: f.keys, running: "1.0.0", now: f.now)
+        try? store.save(memory)
+        m.list = list
+        m.lastCheck = { folder, job in
+            guard let text = folder.list else { throw UpdateFolder.Problem("no list") }
+            _ = try store.read().check(prepared: text, version: job.to, keys: f.keys, running: job.from, appleSilicon: false, now: f.now)
+        }
+        try? m.prepare(to: version)
+        // As late as it can be: Glide has just ended.
+        m.onQuit = { meanwhile(store, kept) }
+        try? m.help()
+        let why = m.folder.job?.why
+        check(why == nil ? m.installed == "1.1.0" : m.installed == "1.0.0" && m.running == "1.0.0", "all of it or nothing")
+        return why
+    }
+    func saved(_ store: UpdateStore, _ f: FakeRelease, _ list: Data) {
+        guard var m = try? store.read() else { return check(false, "the settings are read") }
+        _ = try? m.take(list, keys: f.keys, running: "1.0.0", now: f.now)
+        try? store.save(m)
+    }
+    let f = FakeRelease(running: "1.0.0"), now = f.now, good = f.make("1.1.0", number: now)
+    check(helped(f, good) == nil, "what was prepared is installed")
+    let not: [(String, String?, String)] = [
+        ("a newer list was seen since", helped(f, good) { s, _ in saved(s, f, f.make("1.2.0", number: now + 1)) }, "out of date"),
+        ("its key was withdrawn since", helped(f, good) { s, _ in saved(s, f, f.make("0.9.0", number: 5, spare: true)) }, "isn’t signed"),
+        ("only the second place knows that", helped(f, good) { _, k in k.keys = [f.key.publicKey.rawRepresentation.base64EncodedString()] }, "isn’t signed"),
+        ("the second place can’t be read", helped(f, good) { _, k in k.keys = nil }, ""),
+        ("the note names another version", helped(f, good, to: "1.1.1"), "not for 1.1.1"),
+        ("nothing for a Mac", helped(f, f.make("1.1.0", number: now, mac: ["linux-x64"])), "no download"),
+        ("only for Apple silicon, on Intel", helped(f, f.make("1.1.0", number: now, mac: ["macos-arm64"])), "no download"),
+        ("one signature", helped(f, good.dropFirst(4437)), "can’t be read"),
+        ("the version that runs", helped(f, f.make("1.0.0", number: now), to: "1.0.0"), "isn’t newer"),
+    ]
+    for (what, why, says) in not { check(why.map { says.isEmpty || $0.contains(says) } == true, "not installed: \(what) (\(why ?? "it was"))") }
+
+    // After the exchange nobody needs a list, or a key that still counts.
+    for kind in [FakeMac.Kind.good, .deaf] {
+        let m = FakeMac(kind)
+        try? m.prepare()
+        var cut = false
+        m.hook = { _ in if !cut, m.installed == "1.1.0" { cut = true; throw UpdateFinish.PowerCut() } }
+        try? m.help()
+        unlink(m.folder.url.appendingPathComponent("list.txt").path)
+        m.lastCheck = { _, _ in throw UpdateFolder.Problem("the key was withdrawn") }
+        m.running = nil
+        let news = try? m.boot()
+        check(cut && m.folder.list == nil && m.installed == (kind == .good ? "1.1.0" : "1.0.0") && m.running == m.installed && news?.news == true && !m.folder.exists, "\(kind): the rest works without a list")
     }
 }
 
@@ -567,6 +797,10 @@ private final class FakeMac: UpdateHands {
     /// The version that runs.
     var running: String?
     var stubborn = false, forged = false
+    /// The signed list, and a real last check of it.
+    var list = Data("list".utf8), lastCheck: (UpdateFolder, UpdateJob) throws -> Void = { _, _ in }
+    /// Something that happens while Glide ends.
+    var onQuit: () -> Void = {}
     var clock = 0.0
     var hook: (String) throws -> Void = { _ in }
     /// So often the old app can't be put back.
@@ -601,15 +835,15 @@ private final class FakeMac: UpdateHands {
     var installed: String? { Self.version(folder.app) }
 
     /// What the app does up to the restart.
-    func prepare() throws {
+    func prepare(to version: String = "1.1.0") throws {
         var f = folder
         f.step = hook
         try f.make()
         try f.write(Data("zip".utf8), to: f.zip)
         try hook("unpacking")
         Self.put("1.1.0", f.other)
-        try f.keep(list: Data("list".utf8))
-        try f.note(UpdateJob(from: "1.0.0", to: "1.1.0", app: f.app.path, before: before, by: "Laptop"))
+        try f.keep(list: list)
+        try f.note(UpdateJob(from: "1.0.0", to: version, app: f.app.path, before: before, by: "Laptop"))
     }
 
     func help() throws {
@@ -652,12 +886,13 @@ private final class FakeMac: UpdateHands {
 
     // The new version is as `kind` says; the old one is always fine.
     private var isNew: Bool { running == "1.1.0" }
-    func check(_ app: URL, _ folder: UpdateFolder) throws {
+    func check(_ app: URL, _ folder: UpdateFolder, _ job: UpdateJob) throws {
         if forged || Self.version(app) != "1.1.0" { throw UpdateFolder.Problem("not from the Glide project") }
+        try lastCheck(folder, job)
     }
     func isWhole(_ app: URL) -> Bool { Self.version(app) == "1.0.0" }
     var now: UInt64 { 1_800_000_000 + UInt64(clock) }
-    func quit() -> Bool { if stubborn { return false }; running = nil; return true }
+    func quit() -> Bool { if stubborn { return false }; running = nil; onQuit(); return true }
     func end() { running = nil }
     func start() {
         triedToStart = triedToStart || installed == nil
@@ -739,9 +974,9 @@ private func exchangeTests() {
 
     // Somebody installs a Glide by hand while an update isn't over: another version, the same one again
     // or an older one. It is never replaced, and nothing is said about the update.
-    var tried = 0, wrongs: [String] = []
-    for kind in [FakeMac.Kind.good, .silent, .deaf, .dies] {
-        for version in ["1.2.0", "1.1.0", "0.9.0"] {
+    for (version, what) in [("1.2.0", "another version"), ("1.1.0", "the same version"), ("1.0.0", "the old version"), ("0.9.0", "an older version")] {
+        var tried = 0, wrongs: [String] = []
+        for kind in [FakeMac.Kind.good, .silent, .deaf, .dies] {
             for at in [0.0, 0.5, 5, 30] {
                 let m = FakeMac(kind == .dies && version == "1.1.0" ? .silent : kind)
                 try? m.prepare()
@@ -752,7 +987,7 @@ private func exchangeTests() {
                 let id = UpdateFolder.id(m.folder.app)
                 let news = try? m.boot()
                 if m.installed != version || UpdateFolder.id(m.folder.app) != id || m.running != version || news?.news != false || m.folder.exists {
-                    wrongs.append("\(kind), \(version) at \(at): \(m.installed ?? "a mix"), \(m.running ?? "nothing runs"), \(String(describing: news))")
+                    wrongs.append("\(kind) at \(at): \(m.installed ?? "a mix"), \(m.running ?? "nothing runs"), \(String(describing: news))")
                 }
             }
             // After a power cut at every step.
@@ -770,11 +1005,20 @@ private func exchangeTests() {
                 if kind == .dies, version == "1.1.0" { continue }
                 tried += 1
                 for _ in 0..<2 { m.running = nil; _ = try? m.boot(); m.clock += 600 }
-                if m.installed != version || UpdateFolder.id(m.folder.app) != id || m.running != version || m.folder.exists { wrongs.append("\(kind), \(version) after \(first)") }
+                if m.installed != version || UpdateFolder.id(m.folder.app) != id || m.running != version || m.folder.exists { wrongs.append("\(kind) after \(first)") }
             }
         }
+        check(tried >= 20 && wrongs.isEmpty, "\(what) installed by hand during an update, \(tried) times: it stays \(wrongs.prefix(5))")
     }
-    check(tried > 60 && wrongs.isEmpty, "installed by hand meanwhile, \(tried) times: it stays \(wrongs.prefix(5))")
+    // Before the helper starts, another version ends the update. The one that was there is only the same one again.
+    for (version, then) in [("1.2.0", "1.2.0"), ("1.0.0", "1.1.0")] {
+        let m = FakeMac(.good)
+        try? m.prepare()
+        m.install(version)
+        m.running = version
+        try? m.help()
+        check(m.installed == then && m.running == then && m.folder.job?.phase == (version == then ? .dropped : .done), "\(version) installed by hand over a prepared update: \(then) runs")
+    }
 
     // Glide is removed while the helper works.
     let removed = FakeMac(.silent)
