@@ -336,6 +336,8 @@ pub(crate) struct Shared {
     unanswered_us: AtomicU64,
     /// Status text shown in the window while not connected.
     pub(crate) status: Mutex<Option<String>>,
+    /// One connection clock for all windows, including displays opened later.
+    hud_started_us: AtomicU64,
     pub(crate) quit: AtomicBool,
     /// The screen the window is on (`view_size::screen`), and what this connection's host was told of it.
     pub(crate) screen: Mutex<ViewerScreen>,
@@ -512,6 +514,7 @@ impl Shared {
             clock: Mutex::new(None),
             unanswered_us: AtomicU64::new(0),
             status: Mutex::new(Some(initial_status)),
+            hud_started_us: AtomicU64::new(0),
             quit: AtomicBool::new(false),
             screen: Mutex::default(),
             sent_screen: Mutex::default(),
@@ -651,6 +654,7 @@ impl Shared {
             chroma: cfg.chroma_name().to_string(),
             decoder: feed.decoder_desc.lock().unwrap().clone(),
             rates,
+            session_secs: now_us().saturating_sub(self.hud_started_us.load(Ordering::Relaxed)) / 1_000_000,
             video_bytes: feed.stats.video_received(),
             rtt_ms: self.clock.lock().unwrap().as_ref().and_then(|c| c.lock().unwrap().last_rtt_ms),
             mode: Some(Mode::from_u8(self.mode.load(Ordering::Relaxed))),
@@ -1977,6 +1981,7 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     *shared.local_close.lock().unwrap() = None;
     // Viewer windows can survive reconnects. Take their baselines before the first frame,
     // even with the overlay hidden. Leave the running counters alone.
+    shared.hud_started_us.store(now_us(), Ordering::Relaxed);
     shared.stats.start_video_total();
     for side in shared.panes.lock().unwrap().sides() {
         side.feed.stats.start_video_total();

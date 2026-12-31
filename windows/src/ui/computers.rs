@@ -350,7 +350,7 @@ impl Computers {
             self.search_keys.chosen = None;
             self.search_keys.submit = false;
             ctx.memory_mut(|m| m.request_focus(id("search")));
-            select_all(ctx, id("search"), &self.search);
+            w::select_all(ctx, id("search"), &self.search);
             return None;
         }
         if hit(Modifiers::COMMAND, Key::N) || alt(Key::A) {
@@ -1142,7 +1142,7 @@ impl Computers {
             };
             if fresh {
                 to.request_focus();
-                select_all(ctx, to.id, if to.id == name.id { &f.draft.name } else { &f.draft.address });
+                w::select_all(ctx, to.id, if to.id == name.id { &f.draft.name } else { &f.draft.address });
             }
             let in_field = [address.as_ref(), Some(&name), group.as_ref()].into_iter().flatten().any(|e| e.has_focus() || e.lost_focus());
             (y - r.top(), (ready, in_field, offer_connect && !f.waits))
@@ -1211,12 +1211,6 @@ fn aside(r: &Row, open: bool, app: bool) -> (String, Tone) {
     } else {
         (last_used(&r.last_used), Tone::Idle)
     }
-}
-
-fn select_all(ctx: &Context, field: Id, text: &str) {
-    let mut s = egui::TextEdit::load_state(ctx, field).unwrap_or_default();
-    s.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()))));
-    egui::TextEdit::store_state(ctx, field, s);
 }
 
 /// The favorites filter.
@@ -1724,6 +1718,30 @@ mod tests {
         assert_eq!(v.search, "Office 10.0");
         v.set_rows(vec![rows().remove(3)], None);
         assert_eq!(press(&mut w, &mut v, vec![]), [Action::Connect { id: "d".into(), view_only: false }]);
+    }
+
+    #[test]
+    fn search_return_counts_saved_names_with_tailscale_addresses() {
+        use crate::tailscale::{parse_status_json, picker_rows};
+        let status = parse_status_json(r#"{
+            "BackendState":"Running", "Self":{"ID":"me"}, "CurrentTailnet":{"MagicDNSEnabled":true},
+            "Peer":{"desk":{"DNSName":"desk.example.ts.net.", "TailscaleIPs":["100.64.0.10"], "OS":"macOS", "Online":true}}
+        }"#).unwrap();
+        let mut cfg = crate::config::Config::default();
+        let desk = crate::connections::add(&mut cfg, &Draft { name: "Work desk".into(), address: "desk.example.ts.net".into(), favorite: true, ..Draft::new_default() }).unwrap();
+        crate::connections::add(&mut cfg, &Draft { name: "Work laptop".into(), address: "100.64.0.11".into(), ..Draft::new_default() }).unwrap();
+        let (mut w, mut v) = (Window::new(DARK, (960.0, 640.0), 1.0), Computers::new(facts()));
+        let refresh = |v: &mut Computers| v.set_rows(picker_rows(&cfg, Some(&status), &v.search, v.favorites, std::time::UNIX_EPOCH), None);
+        refresh(&mut v);
+        let enter = key(Key::Enter, Modifiers::NONE);
+        let find = vec![key(Key::F, Modifiers::COMMAND), Event::Text("work 100.64.0.1".into()), enter.clone()];
+        assert_eq!(press(&mut w, &mut v, find), [Action::Filter]);
+        refresh(&mut v);
+        assert!(press(&mut w, &mut v, vec![]).is_empty(), "both computers match");
+        assert_eq!(v.rows.len(), 2);
+        assert_eq!(press(&mut w, &mut v, vec![key(Key::F, Modifiers::ALT)]), [Action::Filter]);
+        refresh(&mut v);
+        assert_eq!(press(&mut w, &mut v, vec![enter]), [Action::Connect { id: desk, view_only: false }]);
     }
 
     #[test]

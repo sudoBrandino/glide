@@ -281,6 +281,7 @@ pub struct Settings {
     pub draft: Draft,
     place: Place,
     shortcuts_open: bool,
+    shortcut_filter: String,
     error: Option<(Field, String)>,
     /// What just happened, at the bottom, until `ui`'s time.
     toast: Option<(String, bool, f64)>,
@@ -302,9 +303,36 @@ fn id(s: &'static str) -> Id {
     Id::NULL.with(("settings", s))
 }
 
+fn matches_shortcut(query: &str, keys: &str, spoken: &str, action: Hotkey, about: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    // Some menu commands have different names in the reference.
+    let names = match action {
+        Hotkey::ToggleFullscreen => "fullscreen",
+        Hotkey::ToggleKeyboardCapture => "release capture",
+        Hotkey::ToggleMute => "audio",
+        Hotkey::ToggleHud => "stats overlay hud",
+        Hotkey::CycleMode => "stream mode",
+        Hotkey::RequestKeyframe => "keyframe",
+        Hotkey::ToggleRelativeMouse => "relative mouse",
+        _ => "",
+    };
+    let text = format!("{keys} {spoken} {about} {names}").to_ascii_lowercase();
+    let chord = query.contains('+') || ["ctrl ", "alt ", "shift "].iter().any(|k| query.starts_with(k));
+    query.split(['+', ' ']).all(|word| {
+        // A single letter means the key, even if it also occurs in "Ctrl" or "Shift".
+        if (query == word || chord) && matches!(word.as_bytes(), [b'a'..=b'z']) {
+            keys.rsplit('+').next().is_some_and(|key| key.eq_ignore_ascii_case(word))
+        } else {
+            text.contains(word)
+        }
+    })
+}
+
 impl Settings {
     pub fn new(facts: Facts, draft: Draft, place: Place) -> Settings {
-        Settings { facts, typed: draft.clone(), draft, place, shortcuts_open: false, error: None, toast: None, fresh_toast: false, ask: None, copied: None, sent: None, link: Default::default() }
+        Settings { facts, typed: draft.clone(), draft, place, shortcuts_open: false, shortcut_filter: String::new(), error: None, toast: None, fresh_toast: false, ask: None, copied: None, sent: None, link: Default::default() }
     }
 
     pub fn places(&self) -> Vec<Place> {
@@ -411,7 +439,26 @@ impl Settings {
 
     fn keys(&mut self, ctx: &Context, out: &mut Vec<Action>) {
         let hit = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        let search = id("shortcuts").with("search");
+        // consume_key alone would also match the session's Ctrl+Alt+Shift+F.
+        if self.place == Place::Input && ctx.input(|i| i.events.iter().any(|e| {
+            matches!(e, egui::Event::Key { key: Key::F, pressed: true, modifiers, .. } if modifiers.matches_exact(Modifiers::CTRL))
+        })) {
+            hit(Modifiers::CTRL, Key::F);
+            self.shortcuts_open = true;
+            ctx.memory_mut(|m| m.request_focus(search));
+            w::select_all(ctx, search, &self.shortcut_filter);
+            // Paged down from the field, it still has the focus: bring it back into view all the same.
+            ctx.data_mut(|d| d.remove::<Option<Id>>(id("at")));
+        }
         if hit(Modifiers::NONE, Key::Escape) {
+            if self.place == Place::Input && self.shortcuts_open
+                && (!self.shortcut_filter.is_empty() || ctx.memory(|m| m.has_focus(search) || m.had_focus_last_frame(search)))
+            {
+                self.shortcut_filter.clear();
+                ctx.memory_mut(|m| m.request_focus(id("shortcuts")));
+                return;
+            }
             // Out of a field first, which puts back what it held.
             if self.typing() || self.error.is_some() {
                 self.draft = self.typed.clone();
@@ -926,6 +973,7 @@ impl Settings {
         let c = p.colors();
         let mut card = Card::new(p);
         let me = id("shortcuts");
+        let search = me.with("search");
         card.row(H_CONTROL, |ui, r| {
             let icon = if self.shortcuts_open { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT };
             let button = Button::new("Session shortcuts", Kind::Quiet).icon(icon).show(ui, me, r);
@@ -933,11 +981,13 @@ impl Settings {
                 self.shortcuts_open = !self.shortcuts_open;
                 if self.shortcuts_open {
                     ui.scroll_to_rect(r.expand(12.0), Some(egui::Align::TOP));
+                } else {
+                    self.shortcut_filter.clear();
                 }
             }
             ui.ctx().accesskit_node_builder(me, |n| n.set_expanded(self.shortcuts_open));
-            // The reference has no tab stops of its own. Let the keyboard page through it.
-            if self.shortcuts_open && button.has_focus() {
+            // Page through the read-only rows from either the button or the search field.
+            if self.shortcuts_open && (button.has_focus() || ui.memory(|m| m.has_focus(search))) {
                 let page = (ui.clip_rect().height() - 48.0).max(1.0);
                 for (key, delta) in [(Key::PageDown, -page), (Key::PageUp, page)] {
                     if ui.input_mut(|i| i.consume_key(Modifiers::NONE, key)) {
@@ -952,6 +1002,25 @@ impl Settings {
                 let about = "Glide handles these shortcuts here, even when Ctrl works as Command on a Mac.";
                 8.0 + w::paragraph(ui, me.with("about"), r.min + vec2(0.0, 8.0), about, Type::Caption, c.muted, r.width())
             });
+            card.row(H_CONTROL, |ui, r| {
+                let r = r.translate(vec2(0.0, 12.0));
+                let clear = !self.shortcut_filter.is_empty();
+                let edit = TextField { value: &mut self.shortcut_filter, hint: "Action or keys", name: "Search session shortcuts", limit: 100, icon: Some(icons::SEARCH), error: false, trailing: if clear { 22.0 } else { 0.0 } }.show(ui, search, r);
+                if clear {
+                    let at = Rect::from_center_size(pos2(r.right() - 18.0, r.center().y), vec2(26.0, 26.0));
+                    if w::icon_button(ui, me.with("clear"), at, Some(icons::CLOSE), "Clear the search", true, false).clicked() {
+                        self.shortcut_filter.clear();
+                        edit.request_focus();
+                    }
+                }
+                if edit.changed() {
+                    // Bring the first results back into view after paging down.
+                    ui.scroll_to_rect(r.expand(12.0), Some(egui::Align::TOP));
+                }
+                H_CONTROL + 12.0
+            });
+            let query = self.shortcut_filter.trim().to_ascii_lowercase();
+            let mut found = false;
             for &(usage, action, about) in hotkeys::TABLE {
                 // The Linux viewer recognizes these chords but has no action for them yet.
                 if self.facts.system == System::Linux && matches!(action, Hotkey::CycleMode | Hotkey::LatencyTest | Hotkey::ToggleRelativeMouse) {
@@ -960,8 +1029,13 @@ impl Settings {
                 if action == Hotkey::CycleMode && !self.facts.has444 {
                     continue;
                 }
+                let keys = hotkeys::accelerator(usage);
+                let spoken = keys.replace('←', "Left arrow").replace('→', "Right arrow");
+                if !matches_shortcut(&query, &keys, &spoken, action, about) {
+                    continue;
+                }
+                found = true;
                 card.row(0.0, |ui, r| {
-                    let keys = hotkeys::accelerator(usage);
                     let key = w::wrapped_rows(ui.painter(), &keys, Type::Mono, c.accent_ink, r.width(), usize::MAX);
                     let top = r.min + vec2(0.0, 12.0);
                     let offset = if r.width() >= 400.0 && key.size().x <= 160.0 {
@@ -976,9 +1050,15 @@ impl Settings {
                     // Read the keys and their purpose together, including the arrow names.
                     let row = Rect::from_min_size(top, vec2(r.width(), height));
                     ui.interact(row, me.with(usage), Sense::hover()).widget_info(|| {
-                        let spoken = keys.replace('←', "Left arrow").replace('→', "Right arrow");
                         WidgetInfo::labeled(Role::Label, true, format!("{spoken} — {about}"))
                     });
+                    height + 12.0
+                });
+            }
+            if !found {
+                card.row(0.0, |ui, r| {
+                    let height = w::paragraph(ui, me.with("none"), r.min + vec2(0.0, 12.0), "No matching shortcuts", Type::Body, c.muted, r.width());
+                    ui.ctx().accesskit_node_builder(me.with("none"), |n| n.set_live(egui::accesskit::Live::Polite));
                     height + 12.0
                 });
             }
@@ -1662,6 +1742,50 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn session_shortcuts_filter_by_action_and_keys_without_editing_settings() {
+        let mut w = Window::new(LIGHT, (360.0, 420.0), 1.0);
+        let mut v = view(Place::Input);
+        let draft = v.draft.clone();
+        let me = id("shortcuts");
+        let search = me.with("search");
+        w.settle(|ui| assert!(v.ui(ui).is_empty()));
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        assert!(press(&mut w, &mut v, Key::F, ctrl | Modifiers::ALT | Modifiers::SHIFT).is_empty());
+        assert!(!v.shortcuts_open);
+        assert!(press(&mut w, &mut v, Key::F, ctrl).is_empty());
+        assert!(w.surface.ctx.memory(|m| m.has_focus(search)));
+        for (query, key) in [
+            ("stats overlay", "+H"), ("MuTe", "+A"), ("F11", "+F"), ("Alt+Enter", "+F"),
+            ("Ctrl + Alt + Shift + K", "+K"), ("r", "+R"), ("←", "+Left arrow"), ("right arrow", "+Right arrow"),
+            ("refresh a blurry picture", "+R"), ("Ctrl+Alt+Shift+H", "+H"),
+            ("shift h", "+H"),
+        ] {
+            w.frame(0.05, vec![Event::Text(query.into())], |ui| assert!(v.ui(ui).is_empty()));
+            let nodes = w.described(|ui| assert!(v.ui(ui).is_empty()));
+            let rows: Vec<_> = nodes.iter().filter(|n| n.role() == Role::Label).filter_map(|n| n.value()).filter(|s| s.starts_with("Ctrl+Alt+Shift+")).collect();
+            assert_eq!(rows.len(), 1, "{query}: {rows:?}");
+            assert!(rows[0].starts_with(&format!("Ctrl+Alt+Shift{key} —")), "{query}: {rows:?}");
+            let clear = w.place(me.with("clear")).center();
+            assert!(click(&mut w, &mut v, clear).is_empty());
+            assert!(v.shortcut_filter.is_empty() && w.surface.ctx.memory(|m| m.has_focus(search)));
+        }
+        // Ctrl+F again starts a new search.
+        w.frame(0.05, vec![Event::Text("mute".into())], |ui| assert!(v.ui(ui).is_empty()));
+        assert!(press(&mut w, &mut v, Key::F, ctrl).is_empty());
+        v.facts.system = System::Linux;
+        w.frame(0.05, vec![Event::Text("relative mouse".into())], |ui| assert!(v.ui(ui).is_empty()));
+        let nodes = w.described(|ui| assert!(v.ui(ui).is_empty()));
+        assert_eq!(v.shortcut_filter, "relative mouse");
+        assert!(nodes.iter().any(|n| n.value() == Some("No matching shortcuts")));
+        assert!(!nodes.iter().any(|n| n.value().is_some_and(|s| s.starts_with("Ctrl+Alt+Shift+"))));
+        assert!(press(&mut w, &mut v, Key::Escape, Modifiers::NONE).is_empty());
+        assert!(v.shortcut_filter.is_empty() && w.surface.ctx.memory(|m| m.has_focus(me)));
+        assert_eq!(v.draft, draft);
+        assert!(!v.typing());
+        assert_eq!(press(&mut w, &mut v, Key::Escape, Modifiers::NONE), [Action::Close]);
+    }
+
+    #[test]
     fn session_shortcuts_page_from_the_keyboard_in_a_narrow_window() {
         let mut w = Window::new(DARK, (360.0, 360.0), 1.5);
         let mut v = view(Place::Input);
@@ -1672,7 +1796,9 @@ pub(crate) mod tests {
         assert!(w.surface.ctx.memory(|m| m.has_focus(me)));
         assert!(press(&mut w, &mut v, Key::Space, Modifiers::NONE).is_empty());
         assert!(v.shortcuts_open);
-        let mut bottom = w.place(me.with("about")).bottom();
+        let search = me.with("search");
+        assert!(w.place(search).top() >= w.place(me.with("about")).bottom());
+        let mut bottom = w.place(search).bottom();
         for &(usage, ..) in hotkeys::TABLE {
             let row = w.place(me.with(usage));
             assert!(row.top() >= bottom && row.right() <= w.size.0, "{row:?}");
@@ -1688,6 +1814,14 @@ pub(crate) mod tests {
         assert!(w.surface.ctx.memory(|m| m.has_focus(me)));
         assert!(press(&mut w, &mut v, Key::PageUp, Modifiers::NONE).is_empty());
         assert!(w.place(me.with(hotkeys::TABLE.last().unwrap().0)).bottom() > w.size.1);
+        assert!(press(&mut w, &mut v, Key::Tab, Modifiers::NONE).is_empty());
+        assert!(w.surface.ctx.memory(|m| m.has_focus(search)));
+        assert!(press(&mut w, &mut v, Key::PageDown, Modifiers::NONE).is_empty());
+        assert!(w.place(search).top() < 84.0);
+        assert!(press(&mut w, &mut v, Key::F, Modifiers::CTRL | Modifiers::COMMAND).is_empty());
+        assert!(w.place(search).top() >= 84.0 && w.place(search).bottom() <= w.size.1);
+        assert!(press(&mut w, &mut v, Key::Tab, Modifiers::SHIFT).is_empty());
+        assert!(w.surface.ctx.memory(|m| m.has_focus(me)));
         assert!(press(&mut w, &mut v, Key::Enter, Modifiers::NONE).is_empty());
         assert!(!v.shortcuts_open);
         assert!(w.surface.ctx.memory(|m| m.has_focus(me)));
