@@ -1,14 +1,12 @@
 # Using Glide
 
-Everything Glide does once it's installed, and every setting. To install it, start with
-[INSTALL.md](INSTALL.md); to build it yourself, see [BUILDING.md](BUILDING.md).
-
-The computer being controlled is the *host*. The one in front of you is the *viewer*. Mac, Windows and Linux can be
-either. This page grew around a Mac that is used from a Windows PC, and says so where a step belongs to one system.
-For the others, see [a Windows PC as the host, and the viewer on a Mac](WINDOWS_HOST.md), with its
-[Session controls](WINDOWS_HOST.md#session-controls), and [Linux](LINUX_HOST.md) (preview).
+The computer you control is the *host*. The device in front of you is the *viewer*. Mac, Windows and
+Linux can be either. iPhone and iPad are viewers. Start with [installation](INSTALL.md) or
+[building from source](BUILDING.md). For platform details, see [Windows hosts](WINDOWS_HOST.md),
+[Mac viewer controls](WINDOWS_HOST.md#session-controls) and [Linux](LINUX_HOST.md) (preview).
 
 - [Pairing and security](#security)
+- [Find a computer or shortcut](#find-a-computer-or-shortcut)
 - [iPhone and iPad](#iphone-and-ipad)
 - [Choosing a video bitrate](#choosing-between-responsiveness-and-detail)
 - [Every display at once](#every-display-at-once)
@@ -54,6 +52,23 @@ To unpair: **Unpair…** in Glide's computer list on the viewer, and on the host
 in the menu-bar icon → *Paired Viewers ▸ name ▸ Unpair…* (or `glide-host --unpair NAME`).
 
 Keep Glide on a network you trust, and don't forward its port to the internet.
+
+## Find a computer or shortcut
+
+In **Computers**, search by name or address. On a desktop, you can also search by group.
+
+- **Windows and Linux** — Press **Ctrl+F**. Combine words in any order, even with **Favorites**
+  on. For example, `work 100.64` can match a saved name and part of its Tailscale address. Press
+  **Enter** to connect to a single match. If several match, select one with the arrow keys first.
+- **Mac** — Press **⌘F**. **Escape** in the field or filtered list clears the search and returns
+  to the selected computer without changing **Favorites only**.
+- **iPhone and iPad** — Tap **Find a Computer** (magnifying glass) or press **⌘F**. Combine parts
+  of the saved name and address in any order, such as `studio 192.168`. Tap the star for favorites
+  only. Tap a result to connect, or press **Return** when your search has just one match.
+
+To look up a session shortcut on Windows or Linux, open **Settings → Keyboard and mouse** and press
+**Ctrl+F**. Search **Session shortcuts** by action (`stats overlay`) or keys (`shift h`). **Escape**
+clears the search.
 
 ## Host menu bar and display mode
 
@@ -205,31 +220,32 @@ picture to connect. If the same computer answers with its paired key, you won't 
 If you see **Same computer as**, tap the new entry's name and choose **Combine with**. Glide keeps
 the original entry and tries both addresses.
 
-**In 1.1**, tap the magnifying glass (**Find a Computer**) or press **⌘F**. Type part of a saved name or
-address. Tap the star for favorites only. Tap a result to connect, or press **Return** when your search
-has just one match.
-
 ### Files on iPhone and iPad
 
 Open **More → Files** in the session. Choose **Send files…** or **Send photos…**. If the computer
 [shares its folders](#files-window), choose **Browse** followed by its name. Tap a file to download it,
 or open a folder and use its **More** menu to send files there or create a folder.
 
-- **In 1.1**, **Search this folder** filters the listed names. Tap **Select**, then **Select All** to pick
+- **Search this folder** filters the listed names. Tap **Select**, then **Select All** to pick
   every downloadable match. Check the count and tap **Download**. Selected folders include all their contents,
   even files whose names don't match. Changing the search or refreshing the folder clears the selection.
 - Choose **Received files** here or in **Settings** to open downloads or save them to Files or Photos.
-  They stay on this device until you delete them. In 1.1, use **Search received files** to find one by name.
+  They stay on this device until you delete them. Each time you open the list, tap **Newest first**
+  to change the order. You can sort by arrival, name or size in either direction, even while using
+  **Search received files**. Clear the search to see **Delete all**.
 - Tap the cross beside the progress to cancel. If you leave Glide for more than 20 seconds, the transfer
   waits until you return.
 
-### Frame rate and shortcuts (1.1)
+### Frame rate, connection stats and shortcuts
+<a id="frame-rate-and-shortcuts-11"></a>
 
 - Under **Settings → Quality and sound**, **Frame rate** and **Resolution** start on **Automatic**.
   For new sessions, try **Up to 60 fps** or **Up to 30 fps**, or limit each picture to 2560 or 1920 pixels
   wide. Glide requests at most 30 fps in Low Power Mode or when the device gets too hot. It returns to
-  your chosen limit when both conditions clear. **More → Connection → Show the numbers** compares
-  **Actual** and **Requested** frame rate and resolution.
+  your chosen limit when both conditions clear.
+- **More → Connection → Show the numbers** compares **Actual** and **Requested** frame rate and
+  resolution. **Received** counts data across all displays, including sound and files. It excludes
+  network overhead and resets on reconnect.
 - If the picture freezes, try **More → Connection → Refresh the picture**. If it keeps freezing,
   turn off **Settings → Connection → Use UDP for video** to try TCP for new sessions. By default
   Glide tries UDP and falls back to TCP.
@@ -243,7 +259,7 @@ or open a folder and use its **More** menu to send files there or create a folde
 
 On a Windows or Linux viewer, open **Picture** in the session menu and look under **Video bitrate per display**.
 On a Mac, open **Controls → Video Bitrate**. Glide applies the choice during the session and remembers it
-for future connections. On iPhone and iPad, [adjust resolution and frame rate](#frame-rate-and-shortcuts-11) instead.
+for future connections. On iPhone and iPad, [adjust resolution and frame rate](#frame-rate-connection-stats-and-shortcuts) instead.
 
 | Preset | Target per display | When to use it |
 |---|---|---|
@@ -252,9 +268,17 @@ for future connections. On iPhone and iPad, [adjust resolution and frame rate](#
 | Balanced | 20 Mbps | For everyday work and video when the connection has room for more detail. |
 | High detail | 60 Mbps | For fine detail in motion on a fast network. If input starts to lag, lower the target. |
 
-These targets apply to video on each display. Actual traffic varies with the scene and connection.
-Use **Stats overlay** to see the current rate. If the computer struggles to show a large picture,
-try a smaller **Stream resolution** too. On Linux, this control requires hardware decoding.
+Actual traffic varies with the scene and connection. Open the stats overlay to check the current
+rate and delay. See [how Glide measures latency](LATENCY.md).
+
+- **Windows and Linux** — Choose **Picture → Stats overlay** or press **Ctrl+Alt+Shift+H**.
+  The **session** clock shows elapsed time across all windows (hours, minutes, seconds).
+  The **video received** total counts only that window's video bytes. Both reset on reconnect.
+- **Mac** — Choose **Controls → Stats Overlay**. **Stream received** shows the data received
+  for that window's current stream.
+
+If the computer struggles to show a large picture, try a smaller **Stream resolution** too.
+On Linux, this control requires hardware decoding.
 
 On a Windows viewer, **Stream mode** controls color detail separately. **Fast** favors responsiveness,
 **Hybrid** sharpens text when the screen settles, and **Sharp** keeps full color detail in motion.
@@ -360,6 +384,10 @@ After a restart, Glide waits up to 10 minutes and connects again by itself. That
 help: if the disk or the account asks for a password first, somebody has to type it at the computer. That is likely if
 the screen there is hidden when you restart, because the computer locks first.
 
+On Windows, sign in at the PC after a restart or sign-out. In a direct session, a paired Mac can
+[unlock an existing Windows session or answer administrator prompts](WINDOWS_HOST.md#secure-screens)
+if you enabled those permissions on the PC.
+
 A **Mac** asks once, on its own screen, whether Glide may control *loginwindow*. Allow it there, or later in System
 Settings → Privacy & Security → **Automation**. On **Linux**, only what the system allows without a password is in
 the menu.
@@ -440,15 +468,16 @@ Files and folders go both ways over the session's encrypted connection ([PROTOCO
   text or pictures, also not after unlocking. What you copy on the other computer still arrives.
 - **A Mac that controls a PC** sends and gets files too, by drag, from the Controls menu or with ⌃⌥⇧V: see
   [WINDOWS_HOST.md](WINDOWS_HOST.md#file-transfer).
-- **A window with the files of another computer** (Mac, Windows or Linux), on a Mac: right-click a paired computer in the list and
-  choose *Show Files*, or *Files ▸ Show Files on the PC* (for a Mac or Linux computer: *on the Other Computer*) in a session's Controls menu. Its screen isn't needed.
-  Double-click folders to open them; drag files out to get them and in to put them there, or use the buttons.
-  Nothing is overwritten. It needs this version on both computers. More:
-  [The files of this computer in a window](#files-window).
+- **On a Mac**, right-click a paired computer and choose **Show Files** to browse without opening its
+  screen. During a session, use **Controls → Files → Show Files on the PC** (or **…on the Other Computer**).
+  Double-click a folder to open it. Drag files out to download them or in to upload them.
+  Beside **Search this folder**, Glide shows the selection count and download size. If the download
+  includes a folder, it says **Size unknown**. See [which folders are shared](#files-window).
 - **On an iPhone or iPad**, open **More → Files** to [send, browse or download files](#files-on-iphone-and-ipad).
   For pictures you can also use **Paste** in the session bar or **More → Copy from** with the computer's name.
-- Progress shows as a line at the bottom of the viewer; **Ctrl+Alt+Shift+X** (or the tray menu, or
-  the Mac menu's *Cancel File Transfer*) cancels.
+- On Windows and Linux, a transfer of only empty files shows the file count and **0 bytes** in the
+  progress line. Press **Ctrl+Alt+Shift+X** to cancel or use the tray menu on Windows. On a Mac,
+  choose **Cancel File Transfer**.
 - **If the connection is lost,** a transfer waits up to 30 minutes and goes on where it was once Glide is
   connected again. Disconnecting, quitting Glide, cancelling, or changing the file that is being sent ends it.
   A paste into a folder goes on too, if the connection is back within a minute.
@@ -586,16 +615,16 @@ Tailscale or on one address takes no server from others. Computers that an organ
 
 ## Mac reference
 
-**Permissions.** The host needs **Screen Recording** to capture and **Accessibility** to inject
-input (on macOS 27 it has [another name](INSTALL.md#23-grant-screen-recording-and-accessibility)). Grant both to *Glide*, not to Terminal:
+**Permissions.** On the Mac you control, open **Glide → Settings → This Computer**. Choose **Allow…**
+for **Screen Recording** first, then for [mouse and keyboard access](INSTALL.md#23-grant-screen-recording-and-accessibility).
+To request both from Terminal, use the path to your installed copy so macOS grants access to Glide.
 
 ```sh
 open -n -a ~/Applications/Glide.app --args --request-permissions
 ```
 
-This prompts for both permissions and waits until they are granted. A new Screen Recording grant
-only takes effect after the host restarts. The LaunchAgent restarts it on its own, or you can run
-`launchctl kickstart -k gui/$(id -u)/<bundle id>`.
+The command waits up to 10 minutes for access. A new Screen Recording grant takes effect
+after Glide restarts. If offered, choose **Restart Glide** when you're ready to end open sessions.
 
 **Configuration** is stored in `~/Library/Application Support/Glide/host.json` (mode 0600):
 
@@ -678,13 +707,19 @@ The host's key is `host-key` in the same folder (0600; created on first start). 
   `launchctl bootout gui/$(id -u)/<bundle id>`. Bring it back with
   `tools/install-host.sh`. Running `glide-probe` against the live host also takes over the active
   session.
-- **Black screen or "capture unavailable" in the log.** The display is asleep, locked or being
-  reconfigured. The host keeps the session open, wakes the display and retries every 2 s. Mouse
-  and keyboard input also wake it. While the host runs, it prevents idle *system* sleep. While a
-  viewer is connected, it also prevents *display* sleep.
-- **"Screen recording NOT granted" or no input.** Click **Fix Permissions…** in the Mac menu bar.
-  Use **Allow…** beside each missing permission, then **Restart Glide** if offered. If a switch already
-  looks on after an update, [remove the old entry and add Glide again](INSTALL.md#23-grant-screen-recording-and-accessibility).
+- **Black screen or “capture unavailable” on a Mac host.** Check **Screen Recording** first. If
+  access is granted, the display may be asleep or changing modes. Glide keeps the session open,
+  wakes the display and retries every 2 seconds.
+- **Screen Recording is on but Glide still asks for it.** The switch may belong to another copy or
+  an older version. Choose **Fix Permissions…** in Glide's Mac menu bar. If prompted, move Glide to
+  Applications and open it there first. Choose **Show This Copy in Finder** to locate the running app.
+  Click **Allow…** beside Screen Recording. In System Settings, remove the old Glide entry with **−**,
+  click **+**, add the copy you located and switch it on. Choose **Restart Glide** if offered.
+- **I can see the Mac but can't control it.** Follow the [mouse and keyboard permission steps](INSTALL.md#23-grant-screen-recording-and-accessibility)
+  on that Mac. The setting's name depends on your macOS version.
+- **The pointer disappeared after pairing from a Mac.** If pairing finished while you were in
+  another app, switch back to the Glide session to restore the pointer on the remote desktop.
+  The other computer can hide it again.
 - **⌘Tab or ⌘Space stays on the Mac.** In **Glide → Settings → General → Keyboard permissions**,
   allow mouse and keyboard access (Accessibility on earlier macOS versions) and switch back to
   the session. If macOS asks for Input Monitoring, you can also grant it there. You can still connect
