@@ -558,9 +558,9 @@ final class SessionTests: XCTestCase {
     }
 
     func testKeepsNoPictureOfAComputerThatDoesNotSay() throws {
-        let (_, c) = try session()
+        let (host, c) = try session()
+        XCTAssertTrue(until(5) { c.frames > 0 }, "\(c.state)\n\(c.log)\n\(host.log)")
         Thread.sleep(forTimeInterval: 6)
-        XCTAssertGreaterThan(c.frames, 0)
         XCTAssertEqual(c.pictures, [])
     }
 

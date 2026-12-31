@@ -62,7 +62,15 @@ final class MockHost: @unchecked Sendable {
     }
 
     /// It stands still: connections to it are taken by the system, and nobody answers.
-    func freeze(_ on: Bool) { if let process { kill(process.processIdentifier, on ? SIGSTOP : SIGCONT) } }
+    /// Returns once it does: a busy computer can let it answer a little longer after the signal.
+    func freeze(_ on: Bool) {
+        guard let process else { return }
+        kill(process.processIdentifier, on ? SIGSTOP : SIGCONT)
+        guard on else { return }
+        var info = siginfo_t()
+        // WNOWAIT leaves the end of the process to `Process`.
+        while waitid(P_PID, id_t(process.processIdentifier), &info, WSTOPPED | WEXITED | WNOWAIT) == -1, errno == EINTR {}
+    }
 
     enum Failure: Error { case didNotStart(String) }
 
