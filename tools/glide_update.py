@@ -687,6 +687,16 @@ def op_quiet(*args, input=None):
     return r.stdout
 
 
+def no_core_dumps():
+    """If a program crashes, the system can write its memory into a file, with a key in it. Not for this one, and not for
+    those that it starts: they inherit both limits, and can't raise them again."""
+    try:
+        import resource
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (ImportError, OSError, ValueError):
+        raise SystemExit("error: can't switch off core dumps on this system, and one could leave a private key on the disk. Nothing was made. Use a Mac or Linux") from None
+
+
 class OnePassword:
     """Where the ML-DSA-65 keys are. `new_keys` knows no more about the place than `signers`, `find`, `create`,
     `seed` and `lost`, so that another one can take its place.
@@ -1962,6 +1972,22 @@ def selftest_new_keys(program):
                           "no version": full.replace("1.3.0", "1.3")}.items():
             assert refuses(read_record, text.encode()), why
 
+    # The commands themselves, each with an `op` that notes its limits for core dumps and fails. The shell before it allows
+    # as much as it can, or a limit that is 0 anyway would hide a missing call.
+    with tempfile.TemporaryDirectory() as d:
+        with open(os.path.join(d, "op"), "w") as f:
+            f.write('#!/bin/sh\n(ulimit -Sc; ulimit -Hc) > "$0.limits"\nexit 1\n')
+        os.chmod(f.name, 0o755)
+        for more in ([], ["--rehearse"]):
+            r = subprocess.run(["sh", "-c", 'ulimit -Sc "$(ulimit -Hc)"; exec "$@"', "sh", sys.executable, "-IB", os.path.abspath(__file__), "new-keys", "--1password", *more],
+                               env={**os.environ, "PATH": d + os.pathsep + os.environ["PATH"]}, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            assert r.returncode == 1 and "What it says isn't shown" in r.stderr, r.stderr
+            with open(f.name + ".limits") as limits:
+                assert limits.read() == "0\n0\n", "a program that is started could leave a core dump"
+            os.unlink(f.name + ".limits")
+    with mock.patch.dict(sys.modules, {"resource": None}):
+        assert "core dumps" in refuses(no_core_dumps)
+
     class Vault:
         """What `op` does, as its documentation says. It checks that nobody asks for too much, and errors repeat the input."""
         def __init__(self, own="AB", have=(), role=("Glide update key", "Glide spare key")):
@@ -2079,6 +2105,11 @@ def selftest_new_keys(program):
                 said.write("".join(traceback.format_exception(e)))
         text = said.getvalue()
         assert not any(form in text for x in vault.secrets for form in (b64(x), x.hex(), repr(x)[2:-1])), "a seed was shown"
+        for folder, _, names in os.walk(directory or ""):
+            for name in names:
+                with open(os.path.join(folder, name), "rb") as f:
+                    written = f.read()
+                assert not any(form in written for x in vault.secrets for form in (x, b64(x).encode(), x.hex().encode(), x.hex().upper().encode())), f"a seed in {name}"
         return text, result, why
 
     def good(result, names, vault, old=()):
@@ -2116,7 +2147,8 @@ def selftest_new_keys(program):
             text, _, why = go(gone, **state)
             assert "is gone" in why and len(gone.items) == 1, why
     with tempfile.TemporaryDirectory() as d:
-        result = go(v, directory=d)[1]
+        result = go(Vault(), directory=d)[1]
+        assert sorted(os.listdir(d)) == ["update-keys-check.txt", "update-keys.txt"], "something else in the folder"
         for name, x in zip(("update-keys.txt", "update-keys-check.txt"), result):
             with open(os.path.join(d, name), "rb") as f:
                 assert f.read() == x.encode()
@@ -2326,6 +2358,7 @@ def main():
             raise SystemExit(f"error: the apps would refuse this list ({e})")
         print(f"{o.file}: Glide {found['version']}, {len(found['notes'])} notes, signed by a key the apps know")
     elif o.cmd == "new-keys":
+        no_core_dumps()  # before the first program is started
         if o.rehearse:
             rehearse(Rehearsal(o.account))
         else:
