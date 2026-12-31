@@ -51,6 +51,39 @@ import Testing
         }
     }
 
+    @Test func selectionTotalsUseVisibleDownloadableFilesOnly() {
+        let f = Folder()
+        f.reply([entry(9, "hidden"), entry(400, "a.txt"), entry(600, "b.txt", .linkToFile), entry(7, "c.txt", .other)])
+        f.search(".txt")
+        #expect(f.list.selectionText([]) == nil)
+        #expect(f.list.selectionText([0, 1]) == "2 selected · 1.0 KB")
+        #expect(f.list.selectionText([0, 1, 2]) == "3 selected · 1 skipped · 1.0 KB")
+        #expect(f.list.selectionText([2]) == "1 selected · Can’t download")
+        #expect(f.list.selectionText([0, 3]) == nil)
+        #expect(f.requests.count == 2)
+    }
+
+    @Test func foldersNeverGiveAPartialSize() {
+        let f = Folder()
+        f.reply([entry(2, "a", .folder), entry(3, "b", .linkToFolder), entry(4, "c")])
+        #expect(f.list.selectionText([0]) == "1 selected · Size unknown")
+        #expect(f.list.selectionText([1, 2]) == "2 selected · Size unknown")
+        #expect(f.requests.count == 2)
+    }
+
+    @Test func emptyFilesAndOverflowAreDistinct() {
+        let f = Folder()
+        var empty = entry(2, "a"), huge = entry(3, "b"), one = entry(4, "c")
+        empty.size = 0
+        huge.size = .max
+        one.size = 1
+        f.reply([empty, huge, one, entry(5, "d")])
+        #expect(f.list.selectionText([0]) == "1 selected · 0 bytes")
+        #expect(f.list.selectionText([2]) == "1 selected · 1 byte")
+        #expect(f.list.selectionText([1]) == "1 selected · " + FileOffers.byteText(.max))
+        #expect(f.list.selectionText([1, 2, 3]) == "3 selected · Size unknown")
+    }
+
     @Test func matchesOnlyNamesAndUsesVisibleRowsForTransfers() throws {
         let f = Folder(), photo = entry(40, "Café", .folder), file = entry(8, "cafe.jpg")
         f.reply([entry(2, "Archive", .folder), entry(3, "a.txt"), photo, file, entry(9, "Cafe socket", .other)])
@@ -86,6 +119,7 @@ import Testing
         f.browser.sort(by: .size, ascending: false)
         #expect(f.list.matches.map(\.id) == [6, 4])
         #expect(f.selected == [1])
+        #expect(f.list.selectionText(f.selected) == "1 selected · 4 bytes")
         #expect(f.list.downloadIDs([first], revision: revision, in: f.browser) == [4])
         f.search("txt")
         #expect(f.selected.isEmpty)
@@ -103,6 +137,7 @@ import Testing
         f.selected = [0]
         f.browser.reload()
         #expect(f.selected.isEmpty && f.list.entry(at: 0) == nil)
+        #expect(f.list.selectionText([0]) == nil)
         f.reply([file], more: true)
         #expect(f.list.chosen([0]).isEmpty)
         f.reply([entry(9, "other")])

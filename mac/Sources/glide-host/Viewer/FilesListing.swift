@@ -22,6 +22,24 @@ final class FilesListing {
 
     func chosen(_ rows: IndexSet) -> [FolderEntry] { rows.compactMap(entry(at:)) }
 
+    /// Only files and file links have a listed size. Never present a subtotal as the download size.
+    func selectionText(_ rows: IndexSet) -> String? {
+        guard !rows.isEmpty else { return nil }
+        var bytes: UInt64? = 0
+        var skipped = 0
+        for row in rows {
+            guard let e = entry(at: row) else { return nil }
+            guard FileBrowser.canGet(e) else { skipped += 1; continue }
+            guard let total = bytes, e.kind == .file || e.kind == .linkToFile else { bytes = nil; continue }
+            let (sum, overflow) = total.addingReportingOverflow(e.size)
+            bytes = overflow ? nil : sum
+        }
+        let selected = "\(rows.count) selected"
+        if skipped == rows.count { return selected + " · Can’t download" }
+        let size = bytes.map { $0 == 1 ? "1 byte" : FileOffers.byteText($0) } ?? "Size unknown"
+        return selected + (skipped == 0 ? "" : " · \(skipped) skipped") + " · " + size
+    }
+
     /// FileBrowser.get uses IDs against the full folder. Reject a stale or ambiguous ID, even if
     /// one of the entries with that number happens to be visible.
     func downloadIDs(_ entries: [FolderEntry], revision: Int, in browser: FileBrowser) -> [UInt32] {
