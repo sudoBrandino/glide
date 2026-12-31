@@ -87,7 +87,7 @@ OTHERS = [
     ("mlkem-native 2.1.0", "MIT", "https://github.com/pq-code-package/mlkem-native/tree/v2.1.0",
      [MAC], ["ios/Glide/mlkem-native-LICENSE.txt"]),
     ("mldsa-native 2.1.0", "MIT", "https://github.com/pq-code-package/mldsa-native/tree/v2.1.0",
-     [MAC], ["mldsa-native.txt"]),
+     [WINDOWS, LINUX, MAC], ["mldsa-native.txt"]),
     # With the crates it is built from: addr2line, adler2, cfg-if, compiler_builtins, foldhash, gimli,
     # hashbrown, libc, memchr, miniz_oxide, object, rustc-demangle. All but these texts: Apache-2.0.
     ("Rust's standard library", "Apache-2.0, MIT and Unicode-3.0", "https://github.com/rust-lang/rust",

@@ -17,6 +17,8 @@ change, read [CONTRIBUTING.md](../CONTRIBUTING.md) as well.
 - **Rust:** For the Windows builds, run Cargo from `windows/` so rustup picks the
   [pinned toolchain and GNU target](../windows/rust-toolchain.toml). Cross-compiling also needs
   MinGW-w64 (`brew install mingw-w64` or `sudo apt install gcc-mingw-w64-x86-64`).
+  All Rust app builds need a C11 compiler for the target. Keep the shared
+  [ML-DSA-65 sources](../mac/Sources/GlideCore/CGlideMLDSA/) in partial checkouts, including on Windows and Linux.
 
 ## Mac app
 

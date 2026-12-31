@@ -778,6 +778,7 @@ name = "glide-client"
 version = "1.1.1"
 dependencies = [
  "accesskit_windows",
+ "cc",
  "chacha20poly1305",
  "dbus",
  "ed25519-dalek",
@@ -788,6 +789,7 @@ dependencies = [
  "hkdf",
  "libc",
  "miniz_oxide 0.9.1",
+ "ml-dsa",
  "ml-kem",
  "opus-pure",
  "pipewire",
@@ -1144,6 +1146,21 @@ checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
 dependencies = [
  "adler2",
  "simd-adler32",
+]
+
+[[package]]
+name = "ml-dsa"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38e28827319205698f363692c269e81a627ed8a4817b0e2e94e26a062c39614f"
+dependencies = [
+ "crypto-common",
+ "ctutils",
+ "hybrid-array",
+ "module-lattice",
+ "pkcs8",
+ "shake",
+ "signature",
 ]
 
 [[package]]
@@ -1772,6 +1789,9 @@ name = "signature"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
+dependencies = [
+ "digest",
+]
 
 [[package]]
 name = "simd-adler32"

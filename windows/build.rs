@@ -5,7 +5,7 @@
 //! - windows-gnu: MinGW `windres` (`WINDRES` overrides; `<arch>-w64-mingw32-windres` when cross-compiling).
 //! - windows-msvc: `rc.exe` from the Windows SDK via the `embed-resource` crate.
 //!
-//! Non-Windows targets (unit tests on macOS/Linux) skip this entirely.
+//! All targets build the shared ML-DSA-65 verifier. Only Windows needs the resources.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -23,6 +23,15 @@ const BINS: [(&str, &str); 3] = [
 const SECURE: (&str, &str) = ("glide-secure", "Glide service for the lock screen and administrator prompts");
 
 fn main() {
+    let verifier = Path::new("../mac/Sources/GlideCore/CGlideMLDSA");
+    println!("cargo:rerun-if-changed={}", verifier.display());
+    cc::Build::new()
+        .std("c11")
+        .include(verifier.join("include"))
+        .include(verifier.join("mldsa"))
+        .file(verifier.join("GlideMLDSA.c"))
+        .compile("glide_mldsa65");
+
     for f in FILES {
         println!("cargo:rerun-if-changed=res/{f}");
     }
