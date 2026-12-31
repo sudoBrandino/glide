@@ -51,11 +51,12 @@ public struct SessionNumbers {
     public static func decodeAdvice(for stats: SessionStats, state: LinkState) -> String? {
         // Compare with the time between the pictures that arrive ("Actual"), at most the requested rate, as the
         // Mac viewer does. A film at 24 fps leaves more time than the limit of 60 it runs under, and a lower
-        // limit wouldn't change it. Below 4 fps the screen counts as still (`SessionLog`: gaps over 250 ms).
+        // limit wouldn't change it. Only continuous motion counts (docs/LATENCY.md: 20 fps and up): a second with
+        // a few single frames says little about the decoder.
         let rates = stats.rates
         guard state.phase == .streaming, state.hasVisibleWindow, state.silence == nil, state.noPicture == nil,
               let video = stats.video, video == state.video, video.width > 0, video.height > 0,
-              rates.fps.isFinite, rates.fps >= 4, rates.mbps.isFinite, rates.mbps > 0,
+              rates.fps.isFinite, rates.fps >= 20, rates.mbps.isFinite, rates.mbps > 0,
               stats.maxFps > 0, let ms = rates.decodeMs, ms.isFinite,
               ms > 1000 / min(rates.fps, Double(stats.maxFps)) else { return nil }
 

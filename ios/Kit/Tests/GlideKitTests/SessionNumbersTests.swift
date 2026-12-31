@@ -79,9 +79,21 @@ final class SessionNumbersTests: XCTestCase {
         stats.rates.fps = 62
         stats.rates.decodeMs = 16.5
         XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
-        // Frames that pile up are slow at any rate.
+    }
+
+    func testDecodeAdviceNeedsContinuousMotion() {
+        let (active, state) = activePicture()
+        var stats = active
         stats.rates.fps = 10
         stats.rates.decodeMs = 120
+        XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state), "slower than its interval, but too few frames to judge")
+        stats.rates.fps = 20.0.nextDown
+        XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+        stats.rates.fps = 20
+        XCTAssertNotNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+        stats.rates.decodeMs = 50
+        XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state), "exactly the interval at 20 fps")
+        stats.rates.decodeMs = 50.0.nextUp
         XCTAssertNotNil(SessionNumbers.decodeAdvice(for: stats, state: state))
     }
 
@@ -99,7 +111,7 @@ final class SessionNumbersTests: XCTestCase {
         let (active, state) = activePicture()
         var stats = active
         stats.rates.decodeMs = 1500
-        for fps in [-1.0, 0, 1, 3.99, .nan, .infinity] {
+        for fps in [-1.0, 0, 1, 5, 19.99, .nan, .infinity] {
             stats.rates.fps = fps
             XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
         }
