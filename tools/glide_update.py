@@ -10,6 +10,8 @@ the signature in, checks it, and is the reference for what the apps decide about
   glide_update.py wrap list.json signature > glide-update.txt
   glide_update.py check --dir DIST --keys packaging/update-keys.txt VERSION glide-update.txt
   glide_update.py keys packaging/update-keys.txt [public.txt]   are there two different keys, and are they those?
+  glide_update.py new-keys --1password [--dir OUT]     makes the ML-DSA-65 keys that are missing and shows the public files (not in use yet)
+  glide_update.py new-keys --1password --rehearse      tries 1Password out with one worthless item
   glide_update.py --vectors docs/update-vectors.json   test vectors for the apps (needs cryptography and OpenSSL 3.5+)
   glide_update.py --selftest
 
@@ -651,17 +653,151 @@ def ssh_private(text, public):
         raise SystemExit("error: 1Password gave no Ed25519 key that belongs to its public half") from None
 
 
-def onepassword_keys(ask=op):
-    """The public halves in the order of the app's file, and the way to the first one's private half."""
+def ssh_public_halves(ask):
+    """The public halves in the order of the app's file, and where each item is: (vault, item)."""
     items = json.loads(ask("item", "list", "--categories", "SSH Key", "--format", "json") or b"[]")
     keys, where = [], []
     for name, title in ITEMS:
         found = [i for i in items if i["title"] == title]
         if len(found) != 1:
             raise SystemExit(f"error: 1Password has {len(found)} SSH keys with the name “{title}”, not one")
-        where.append(f"op://{found[0]['vault']['id']}/{found[0]['id']}")
-        keys.append((name, ssh_public(ask("read", where[-1] + "/public key").decode())))
-    return keys, lambda: ssh_private(ask("read", where[0] + "/private key?ssh-format=openssh").decode(), keys[0][1])
+        where.append((found[0]["vault"]["id"], found[0]["id"]))
+        keys.append((name, ssh_public(ask("read", "op://%s/%s/public key" % where[-1]).decode())))
+    return keys, where
+
+
+def onepassword_keys(ask=op):
+    """The public halves in the order of the app's file, and the way to the first one's private half."""
+    keys, where = ssh_public_halves(ask)
+    return keys, lambda: ssh_private(ask("read", "op://%s/%s/private key?ssh-format=openssh" % where[0]).decode(), keys[0][1])
+
+
+def op_quiet(*args, input=None):
+    """`op` for the ML-DSA-65 keys. Nothing that it prints is ever shown, errors neither: they can repeat what it
+    was given. Settings of the shell that would lead to another account or to an old answer don't count."""
+    keep = ("OP_BIOMETRIC_UNLOCK_ENABLED", "OP_CONFIG_DIR", "OP_SESSION")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("OP_") or k.startswith(keep)}
+    try:
+        r = subprocess.run(["op", *args, "--cache=false"], env=env, capture_output=True, **({"stdin": subprocess.DEVNULL} if input is None else {"input": input}))
+    except OSError:
+        raise SystemExit("error: needs 1Password's command-line tool (on a Mac: brew install 1password-cli)") from None
+    if r.returncode:
+        raise SystemExit("error: 1Password didn't do it, or you said no. What it says isn't shown here, because it could contain a part of a key. "
+                         "In its app: Settings → Developer → Integrate with 1Password CLI")
+    return r.stdout
+
+
+def no_core_dumps():
+    """If a program crashes, the system can write its memory into a file, with a key in it. Not for this one, and not for
+    those that it starts: they inherit both limits, and can't raise them again."""
+    try:
+        import resource
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (ImportError, OSError, ValueError):
+        raise SystemExit("error: can't switch off core dumps on this system, and one could leave a private key on the disk. Nothing was made. Use a Mac or Linux") from None
+
+
+class OnePassword:
+    """Where the ML-DSA-65 keys are. `new_keys` knows no more about the place than `signers`, `find`, `create`,
+    `seed` and `lost`, so that another one can take its place.
+
+    Each key is an item of its own next to the two SSH keys, which stay as they are. It is found by its tag and by the
+    Ed25519 key it belongs to, never by its name. So when the spare moves up, only the SSH keys get other names.
+    Nothing here changes or deletes an item, or asks for a whole one: that would bring the seed along. Every call names
+    the account, and every one about an item its vault. Only the search looks everywhere, for an item that was moved."""
+    TAG = "glide-update-mldsa65"
+    TITLE = "Glide ML-DSA-65 key for "
+
+    def __init__(self, account=None, ask=op_quiet, wait=time.sleep):
+        self.wait = wait
+        accounts = self._json(ask("account", "list", "--format", "json"))
+        mine = [a for a in accounts if account in (None, a["url"], a["account_uuid"], a["user_uuid"])]
+        if len(mine) != 1:
+            raise SystemExit(f"error: {len(mine)} accounts of 1Password fit, not one. " + ("Choose with --account: " + ", ".join(sorted(a["url"] for a in accounts)) if accounts
+                             else "In its app: Settings → Developer → Integrate with 1Password CLI"))
+        self.ask = lambda *args, **more: ask(*args, "--account", mine[0]["account_uuid"], **more)
+        self.keys, where = ssh_public_halves(self.ask)
+        if len({v for v, _ in where}) != 1:
+            raise SystemExit("error: the two SSH keys are in different vaults of 1Password")
+        self.vault = where[0][0]
+
+    @staticmethod
+    def _json(answer):
+        try:
+            return json.loads(answer or b"[]")
+        except ValueError:
+            raise SystemExit("error: 1Password gave an answer of another kind") from None
+
+    def _list(self, *more):
+        return self._json(self.ask("item", "list", *more, "--format", "json"))
+
+    def _field(self, item, label, kind="STRING", size=32):
+        """The bytes in one field. There must be exactly one with this name, written as `create` does it."""
+        try:
+            got = self._json(self.ask("item", "get", item["id"], "--vault", item["vault"]["id"], "--fields", f"label={label}", "--format", "json",
+                                      *(["--reveal"] if kind == "CONCEALED" else [])))
+        except SystemExit:
+            raise SystemExit(f"error: 1Password didn't give the field “{label}” of the item “{item['title']}”: it isn't there, or you said no. Nothing was changed") from None
+        got = got if isinstance(got, list) else [got]
+        try:
+            if len(got) != 1 or (got[0]["label"], got[0]["type"]) != (label, kind):
+                raise ValueError
+            raw = base64.b64decode(got[0]["value"], validate=True)
+            if len(raw) != size or b64(raw) != got[0]["value"]:
+                raise ValueError
+            return raw
+        except (ValueError, KeyError, TypeError):
+            raise SystemExit(f"error: the item “{item['title']}” in 1Password doesn't have exactly one field “{label}” as this tool writes it. Nothing was changed") from None
+
+    def title(self, ed):
+        return self.TITLE + b64(ed)[:8]
+
+    def lost(self, ed):
+        return f"“{self.title(ed)}” with the tag {self.TAG} and {b64(ed)} in its field ed25519, in the vault {self.vault}"
+
+    def signers(self):
+        """[(name, Ed25519 key)] of the first key and the spare."""
+        return self.keys
+
+    def find(self, ed):
+        """(item, ML-DSA-65 key) of the partner of `ed`, or None if there is none. Reads only what is public."""
+        tagged = [i for i in self._list("--tags", self.TAG, "--include-archive") if self.TAG in i.get("tags", [])]
+        found = [i for i in tagged if self._field(i, "ed25519") == ed]
+        if not found:
+            if any(i["title"] == self.title(ed) for i in self._list("--categories", "Secure Note", "--include-archive")):
+                raise SystemExit(f"error: “{self.title(ed)}” in 1Password has lost its tag or belongs to another key. Look at it: it must be {self.lost(ed)}")
+            return None
+        if len(found) != 1:
+            raise SystemExit(f"error: 1Password has {len(found)} items for one key, not one. It must be {self.lost(ed)}. Delete none before you know which one is in a release")
+        if found[0]["vault"]["id"] != self.vault:
+            raise SystemExit(f"error: “{found[0]['title']}” is in another vault of 1Password. Move it back: it must be {self.lost(ed)}")
+        if found[0]["id"] not in [i["id"] for i in self._list("--tags", self.TAG)]:
+            raise SystemExit(f"error: “{found[0]['title']}” is in the archive of 1Password. Take it out again: it must be {self.lost(ed)}")
+        return found[0], self._field(found[0], "mldsa65", size=ML_KEY)
+
+    def create(self, ed, public, seed):
+        """A new item, found again as `find` will find it from now on. The seed goes through a pipe."""
+        field = lambda label, raw, kind="STRING": {"id": label, "label": label, "type": kind, "value": b64(raw)}
+        item = {"title": self.title(ed), "category": "SECURE_NOTE", "tags": [self.TAG],
+                "fields": [field("ed25519", ed), field("mldsa65", public), field("seed", seed, "CONCEALED")]}
+        again = f"Wait a minute and run the same command again: it looks for the item first and goes on with it. It is {self.lost(ed)}"
+        try:
+            made = json.loads(self.ask("item", "create", "-", "--vault", self.vault, "--format", "json", input=json.dumps(item).encode()))["id"]
+        except (SystemExit, KeyboardInterrupt, ValueError, KeyError, TypeError):
+            raise SystemExit(f"error: it isn't clear whether 1Password made the item. {again}") from None
+        for _ in range(5):
+            found = self.find(ed)
+            if found:
+                break
+            self.wait(2)
+        else:
+            raise SystemExit(f"error: 1Password made the item and doesn't show it yet. {again}")
+        if found[0]["id"] != made or found[1] != public:
+            raise SystemExit(f"error: 1Password gives back something else than it was given. Nothing was changed. Look at the item: {self.lost(ed)}")
+        return found
+
+    def seed(self, found):
+        return self._field(found[0], "seed", "CONCEALED")
 
 
 # --- a release on GitHub ---------------------------------------------------------------------------
@@ -675,6 +811,15 @@ def gh(*args):
     if r.returncode:
         raise SystemExit(f"error: gh {' '.join(args[:3])} failed")
     return r.stdout
+
+
+def download(tag, sha, system, directory, ask):
+    """One file of a release, built by this repository's release workflow, from this tag and this commit, on GitHub's machines."""
+    name = NAMES[system].format(tag[1:])
+    ask("release", "download", tag, "--repo", REPO, "--dir", directory, "--pattern", name)
+    ask("attestation", "verify", os.path.join(directory, name), "--repo", REPO, "--source-ref", f"refs/tags/{tag}",
+        "--source-digest", sha, "--signer-workflow", f"{REPO}/.github/workflows/release.yml", "--deny-self-hosted-runners")
+    return os.path.join(directory, name)
 
 
 def fetch(tag, directory, commit=None, number=None, date=None, ask=gh, own=None):
@@ -705,11 +850,8 @@ def fetch(tag, directory, commit=None, number=None, date=None, ask=gh, own=None)
         raise SystemExit(f"error: {newest} is out already, so {tag} is not a new version")
     if not draft and newest != tag:
         raise SystemExit(f"error: {newest} is newer than {tag}: only the newest release gets a new list")
-    for name in (NAMES[s] for s in RELEASED):
-        ask("release", "download", tag, "--repo", REPO, "--dir", directory, "--pattern", name.format(version))
-        # Built by this repository's release workflow, from this tag and this commit, on GitHub's machines.
-        ask("attestation", "verify", os.path.join(directory, name.format(version)), "--repo", REPO, "--source-ref", f"refs/tags/{tag}",
-            "--source-digest", sha, "--signer-workflow", f"{REPO}/.github/workflows/release.yml", "--deny-self-hosted-runners")
+    for system in RELEASED:
+        download(tag, sha, system, directory, ask)
     payload = make(directory, text("CHANGELOG.md"), version, number or int(time.time()), date or today())
     return payload, keys, sha
 
@@ -752,6 +894,223 @@ def release(tag, key, upload=True, ask=gh, confirm=input, vault=op):
             with open(path, "rb") as f, open(FILE_NAME, "wb") as out:
                 out.write(f.read())
         print(f"{FILE_NAME}: signed with the key “{found['key']}”" + (f", in {tag}. Publish the release now." if upload else ", in this folder."))
+
+
+# --- key sets over time, and new ML-DSA-65 keys -------------------------------------------------------
+
+RECORD = "packaging/update-key-sets.txt"
+# The key file of 1.0.0 and 1.1.1. No other file without ML-DSA-65 keys counts as a key set.
+LEGACY = (("current", "nDAEkTM1UV9eQbK1iJVSehRDOfGPRrZ7yPDRrOqQico="), ("spare", "TrSZH61hsPiDs9yN2pEcWR/ar36+caeO0Jm5kDwYSqo="))
+
+
+def key_set(data, where):
+    """[(Ed25519 key in base64, SHA-256 of the ML-DSA-65 key or None)] of a key file, the first signer first."""
+    pairs = read_pairs(data)
+    if pairs:
+        return [(b64(e), hashlib.sha256(m).hexdigest()) for _, e, m in pairs]
+    try:
+        if tuple((n, b64(k)) for n, k in read_keys(data)) == LEGACY:
+            return [(k, None) for _, k in LEGACY]
+    except SystemExit:
+        pass
+    raise SystemExit(f"error: the key file {where} has neither two complete pairs nor exactly the keys of 1.1.1")
+
+
+def continuity(published, new):
+    """May a release have the key set `new` after `published`, every set that was ever in a release, oldest first?
+    "same", "spare" (another spare), "promoted" (the spare moves up), "by hand" (two new pairs: no installed copy
+    takes it) or "refused: …". A published Ed25519 key never gets another partner: this would look right
+    everywhere but on the computers that are already installed."""
+    eds, partners = [e for e, _ in new], [p for _, p in new]
+    if len(new) != 2 or None in partners or len(set(eds)) != 2 or len(set(partners)) != 2:
+        return "refused: it needs two different pairs"
+    known = {pair for s in published for pair in s}
+    for e, p in new:
+        if any(q and (k == e) != (q == p) for k, q in known):
+            return "refused: a published key would get another partner"
+    last, ever = [e for e, _ in published[-1]], {e for e, _ in known}
+    if eds == last:
+        return "same"
+    if eds[0] in last and eds[1] not in ever:
+        return ("spare", "promoted")[last.index(eds[0])]
+    return "refused: another order, or a key that was dropped, can't come back" if ever & set(eds) else "by hand"
+
+
+def list_name(number):
+    """The name of the list that the copies with this key set ask for. The first set is number 1."""
+    return FILE_NAME if number == 1 else f"glide-update-{number}.txt"
+
+
+def record_line(number, version, keys):
+    return " ".join([list_name(number), version, *(f"{e} {p or '-'}" for e, p in keys)]) + "\n"
+
+
+def read_record(data):
+    """[(first version, key set)]: every set that was ever in a release. Same text rules as the key file. A line is the
+    name of the list that this set reads, the first version, and for both signers the Ed25519 key and the SHA-256 of
+    the ML-DSA-65 key, or - for the one set that has none."""
+    out = []
+    lines = [line.partition("#")[0].split() for line in data.decode("ascii").split("\n")] if KEY_FILE.fullmatch(data) else []
+    for f in filter(None, lines):
+        try:
+            _, version, e1, p1, e2, p2 = f
+            keys = [(e, None if p == "-" else p) for e, p in ((e1, p1), (e2, p2))]
+            good = record_line(len(out) + 1, version, keys).split() == f and version_key(version) and (not out or version_key(out[-1][0]) < version_key(version))
+            good = good and all(b64(base64.b64decode(e, validate=True)) == e and is_key(base64.b64decode(e)) and (p is None or HASH.fullmatch(p)) for e, p in keys)
+        except ValueError:
+            good = False
+        # The first line is that of 1.0.0. After it a line is only there because something changed, in an allowed way.
+        if good and out:
+            change = continuity([k for _, k in out], keys)
+            good = not change.startswith("refused") and (change != "same" or out[-1][1] != keys)
+        elif good:
+            good = keys == [(k, None) for _, k in LEGACY]
+        if not good:
+            raise SystemExit(f"error: line {len(out) + 1} of {RECORD} is wrong")
+        out.append((version, keys))
+    if not out:
+        raise SystemExit(f"error: {RECORD} can't be read")
+    return out
+
+
+def last_release(ask=gh):
+    """(version, key set) of the newest published release, out of its finished Mac download. Neither 1Password nor the
+    next release has a say in it."""
+    found = json.loads(ask("release", "view", "--repo", REPO, "--json", "tagName,isDraft,isPrerelease"))
+    tag = found["tagName"]
+    if found["isDraft"] or found["isPrerelease"] or tag[:1] != "v" or not VERSION.fullmatch(tag[1:]):
+        raise SystemExit(f"error: {tag} is not a published release")
+    api = lambda path, *more: ask("api", f"repos/{REPO}/{path}", *more)
+    sha = api(f"commits/refs/tags/{tag}", "--jq", ".sha").decode().strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", sha) or api(f"compare/main...{sha}", "--jq", ".status").decode().strip() not in ("identical", "behind"):
+        raise SystemExit(f"error: {tag} is not on main")
+    with tempfile.TemporaryDirectory() as d:
+        path = download(tag, sha, "macos-universal", d, ask)
+        with open(path, "rb") as f:
+            wrong = mac_zip(f.read())
+        if wrong:
+            raise SystemExit(f"error: the Mac download of {tag}: {wrong}")
+        with zipfile.ZipFile(path) as z:
+            try:
+                inside = z.read("Glide.app/Contents/Resources/update-keys.txt")
+            except KeyError:
+                raise SystemExit(f"error: the Mac download of {tag} has no key file") from None
+    if inside != api(f"contents/{KEYS}?ref={sha}", "-H", "Accept: application/vnd.github.raw+json"):
+        raise SystemExit(f"error: the key file in the Mac download of {tag} is not the one at its tag. Make and sign nothing")
+    return tag[1:], key_set(inside, f"in {tag}")
+
+
+def key_history(ask=gh):
+    """(version, every key set up to the newest release with its first version, partners on main that no release has yet)."""
+    version, published = last_release(ask)
+    sha = ask("api", f"repos/{REPO}/commits/main", "--jq", ".sha").decode().strip()
+    main = lambda path: ask("api", f"repos/{REPO}/contents/{path}?ref={sha}", "-H", "Accept: application/vnd.github.raw+json")
+    record = read_record(main(RECORD))
+    so_far = [(v, k) for v, k in record if version_key(v) <= version_key(version)]
+    if not so_far or so_far[-1][1] != published:
+        raise SystemExit(f"error: the last line of {RECORD} up to {version} is not the key set that is in {version}")
+    waiting = {e: p for keys in (*(k for _, k in record[len(so_far):]), key_set(main(KEYS), "on main")) for e, p in keys if p}
+    return version, so_far, waiting
+
+
+def made_public(program, seed):
+    try:
+        return ml_public(program, seed)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise SystemExit("error: OpenSSL made no public key from this seed") from None
+
+
+def new_keys(store, ask=gh, confirm=input, random=os.urandom, directory=None):
+    """Gives each signer in `store` its ML-DSA-65 key, if it may have a new one, and shows the public files. It signs no
+    list and never replaces a key. If it breaks off, the next run goes on with what is there."""
+    program = paired_openssl()
+    files = [os.path.join(directory, os.path.basename(KEYS)), os.path.join(directory, "update-keys-check.txt")] if directory else []
+    if directory and (not os.path.isdir(directory) or any(map(os.path.lexists, files))):
+        raise SystemExit(f"error: {directory} must be a folder without {' and '.join(map(os.path.basename, files))}")
+    version, history, waiting = key_history(ask)
+    published = [k for _, k in history]
+    known = {**waiting, **{e: p for keys in published for e, p in keys if p}}
+    own, found, new = store.signers(), [], []
+    digest = lambda key: hashlib.sha256(key).hexdigest()
+    for name, ed in own:
+        item, e = store.find(ed), b64(ed)
+        if known.get(e) and not item:
+            raise SystemExit(f"error: the ML-DSA-65 key of “{name}” is gone, and a release or main has its public half already. No new one is made: every copy that knows the old one would refuse it.\n"
+                             f"Looked for: {store.lost(ed)}.\nLook in the other vaults, the archive and what was deleted, and put it back. "
+                             "If it can't be found, this pair is lost (docs/RELEASING.md, “If a pair is lost or leaks”).")
+        if known.get(e) and digest(item[1]) != known[e]:
+            raise SystemExit(f"error: the ML-DSA-65 key of “{name}” is not the one in the release or on main. Nothing was changed. Looked at: {store.lost(ed)}")
+        found.append(item)
+        new.append((e, digest(item[1]) if item else f"new for {e}"))
+    change = continuity(published, new)
+    if change.startswith("refused"):
+        raise SystemExit(f"error: these keys can't follow those of {version} ({change.removeprefix('refused: ')}). Nothing was made.\nIn {version}:\n"
+                         + "".join(f"  {e}\n" for e, _ in published[-1]) + f"Yours:\n{key_lines(own)}")
+
+    print(f"The newest release is {version}. Its key file is the one at its tag and in {RECORD}.\n")
+    print({"same": "The next release keeps the two signers.", "spare": "The next release gets another spare.",
+           "promoted": "In the next release the spare moves up and signs.", "by hand": "THE NEXT RELEASE STARTS ANEW with two new signers."}[change])
+    for (name, ed), item in zip(own, found):
+        print(f"  {name} {b64(ed)}: " + (f"has its ML-DSA-65 key (“{item[0]['title']}”)" if item else "GETS A NEW ML-DSA-65 KEY"))
+    away = [(v, i) for i, (v, keys) in enumerate(history, 1) if new[0][0] not in [e for e, _ in keys]]
+    word = "yes"
+    if away:
+        print("\nThese copies don't know the key that will sign, so they can't take the new list:")
+        for v, i in away:
+            print(f"  Glide {v} and later" + (f", before {history[i][0]}" if i < len(history) else "") + f" ({list_name(i)})")
+        word = "everybody installs the next version by hand" if change == "by hand" else "some copies can't take the new list"
+    count = found.count(None)
+    print(f"\nThis {f'makes {count} new item' + 's' * (count > 1) if count else 'makes nothing new'} and reads both ML-DSA-65 private keys once, to prove that they fit.")
+    if confirm(f"Go on? Type “{word}”: ").strip() != word:
+        raise SystemExit("nothing was made")
+
+    pairs, proof = [], ""
+    for (name, ed), item in zip(own, found):
+        seed = None
+        if not item:
+            if store.find(ed):
+                raise SystemExit("error: there is an item now that wasn't there before. Is this running twice? Run it again")
+            seed = random(32)
+            item = store.create(ed, made_public(program, seed), seed)
+        kept = store.seed(item)
+        if seed not in (None, kept) or made_public(program, kept) != item[1]:
+            raise SystemExit(f"error: the private key that was read back isn't the one of “{name}”. Nothing was changed. Don't use this item: {store.lost(ed)}")
+        pairs.append((name, ed, item[1]))
+        try:
+            proof += f"{b64(ed)} {b64(ml_sign(program, kept, ed, PAIR_CONTEXT))}\n"
+        except (OSError, ValueError, subprocess.SubprocessError):
+            raise SystemExit("error: OpenSSL made no proof. The keys are there: run the same command again") from None
+    keys = "".join(f"{n} {b64(e)} {b64(m)}\n" for n, e, m in pairs)
+    final = key_set(keys.encode(), "that was made")
+    if read_pairs(keys.encode()) != pairs or continuity(published, final) != change or not check_proofs(proof.encode(), pairs, paired_verify(program)):
+        raise SystemExit("error: the public files don't fit together. Use nothing of this")
+    print(f"\nAll of this is public. The lines of {KEYS}:\n\n{keys}\npackaging/update-keys-check.txt:\n\n{proof}")
+    if final != published[-1]:
+        print(f"The new last line of {RECORD}, with the version of the next release:\n\n{record_line(len(history) + 1, 'X.Y.Z', final)}")
+    for path, text in zip(files, (keys, proof)):
+        with open(path, "x", encoding="ascii", newline="\n") as f:
+            f.write(text)
+        print(f"Also in {path}")
+    return keys, proof
+
+
+class Rehearsal(OnePassword):
+    TAG = "glide-update-rehearsal"
+    TITLE = "Glide rehearsal, worthless, delete me: "
+
+
+def rehearse(store, confirm=input, random=os.urandom):
+    """One item with a worthless key goes the way of the real ones: is 1Password as `OnePassword` expects it?"""
+    program = paired_openssl()
+    if confirm("This makes one worthless item in 1Password and reads it back. Type “yes”: ").strip() != "yes":
+        raise SystemExit("nothing was made")
+    ed, seed = random(32), random(32)
+    if store.find(ed):
+        raise SystemExit("error: 1Password shows an item that can't be there")
+    item = store.create(ed, made_public(program, seed), seed)
+    if store.seed(item) != seed:
+        raise SystemExit(f"error: 1Password gave back another private key. Don't make real keys. The item is {store.lost(ed)}")
+    print(f"1Password works as expected. Now delete the item: {store.lost(ed)}")
 
 
 # --- the messages of PROTOCOL.md §3.11 -----------------------------------------------------------
@@ -1346,6 +1705,7 @@ def selftest():
     program = paired_openssl()
     v = vectors(program)
     selftest_paired(program, v["paired"])
+    selftest_new_keys(program)
     want = {"a newer version": "newer", "signed with the spare key": "newer", "signed with another key": "signature", "the running version": "current",
             "a list behind the last one": "old", "nothing newer in an older list": "old", "something newer in an older list": "newer",
             "one byte changed": "signature", "signed without the first line": "signature", "another version's file": "format", "too long": "format",
@@ -1556,6 +1916,377 @@ def selftest_release(d, raws, log):
         assert not uploaded
 
 
+def selftest_new_keys(program):
+    """`continuity`, the record, and `new_keys` against a GitHub and a 1Password that are a few answers."""
+    import contextlib, io, traceback
+    from unittest import mock
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    ed = {n: Ed25519PrivateKey.generate().public_key().public_bytes_raw() for n in "ABCD"}
+    seeds = {n: os.urandom(32) for n in ("A", "B", "B2", "C", "D")}
+    ml = {n: ml_public(program, x) for n, x in seeds.items()}
+    digest = lambda key: hashlib.sha256(key).hexdigest()
+    pair = lambda n: (b64(ed[n[0]]), digest(ml[n]))
+    bare = [(b64(ed[n]), None) for n in "AB"]
+    AB, BC, AC, CD = ([pair(n) for n in x] for x in ("AB", "BC", "AC", "CD"))
+
+    for so_far, new, want in (
+            ([bare], AB, "same"), ([bare], BC, "promoted"), ([bare], AC, "spare"), ([bare, AB], AB, "same"), ([bare, AB], BC, "promoted"),
+            ([bare, AB], AC, "spare"), ([bare, AB, BC], CD, "promoted"), ([bare, AB], CD, "by hand"), ([bare, AB], AB[::-1], "refused"),
+            ([bare, AB, BC], AB, "refused"), ([bare, AB, BC], [pair("C"), pair("A")], "refused"), ([bare, AB], [pair("B2"), pair("C")], "refused"),
+            ([bare, AB], [pair("A"), pair("B2")], "refused"), ([bare, AB], [(b64(ed["D"]), digest(ml["A"])), pair("C")], "refused"), ([bare, AB], bare, "refused"),
+            ([bare, AB, bare], [pair("B2"), pair("C")], "refused"), ([bare, AB], AB[:1], "refused"), ([bare, AB], [pair("A"), pair("A")], "refused"),
+            # More than in the design.
+            ([bare], CD, "by hand"), ([bare], AB[::-1], "refused"), ([bare], [pair("C"), pair("B")], "refused"), ([bare, AB, BC], BC, "same"),
+            ([bare, AB, BC], [pair("B"), pair("D")], "spare"), ([bare, AB, BC], [pair("B"), pair("A")], "refused"), ([bare, AB, AC], [pair("C"), pair("B")], "refused"),
+            ([bare, AB, AC], CD, "promoted"), ([bare, AB, BC], [pair("D"), pair("A")], "refused"), ([bare, AB], [pair("A"), (b64(ed["C"]), digest(ml["B"]))], "refused"),
+            ([bare, AB], [pair("A"), (b64(ed["C"]), digest(ml["A"]))], "refused"), ([bare, AB], [pair("A"), (b64(ed["B"]), None)], "refused"), ([bare, AB], AB + [pair("C")], "refused"),
+            ([bare, AB, BC, CD], [pair("D"), pair("A")], "refused"), ([bare], [(b64(ed["A"]), digest(ml["B"])), (b64(ed["B"]), digest(ml["A"]))], "same")):
+        assert continuity(so_far, new).split(":")[0] == want, (want, continuity(so_far, new))
+
+    texts = lambda *names: "".join(f"{role} {b64(ed[n[0]])} {b64(ml[n])}\n" for role, n in zip(("current", "spare"), names)).encode()
+    bare_file = "".join(f"{role} {e}\n" for role, (e, _) in zip(("current", "spare"), bare)).encode()
+    record = lambda *sets: "# A comment\n" + "".join(record_line(i, v, k) for i, (v, k) in enumerate(sets, 1))
+    first, second, third = ("1.0.0", bare), ("1.2.0", AB), ("1.3.0", BC)
+    legacy = tuple((role, e) for role, (e, _) in zip(("current", "spare"), bare))
+    here = mock.patch.dict(globals(), {"LEGACY": legacy})
+    tried = mock.patch.dict(globals(), {"paired_openssl": lambda: program})  # not again for each of the runs below
+
+    def refuses(f, *a, **more):
+        try:
+            f(*a, **more)
+        except SystemExit as e:
+            return str(e)
+        raise AssertionError("it went through")
+
+    with here:
+        assert key_set(bare_file, "") == bare and key_set(texts("A", "B"), "") == AB
+        for other in (b"", bare_file[::-1], bare_file.replace(b"spare", b"other"), b"".join(bare_file.splitlines(True)[::-1]), texts("A"), texts("A", "A"),
+                      bare_file.splitlines(True)[0] + texts("A", "B").splitlines(True)[1], bare_file + texts("C")):
+            refuses(key_set, other, "")
+        assert read_record(record(first, second, third).encode()) == [first, second, third]
+        full = record(first, second, third)
+        for why, text in {"nothing": "", "no first line": record(second), "another first set": record(("1.0.0", [bare[1], bare[0]])), "a line twice": record(first, second, ("1.3.0", AB)),
+                          "older": record(first, ("1.0.0", AB)), "no pairs later": record(first, second, ("1.3.0", bare)), "a new partner": record(first, second, ("1.3.0", [pair("B2"), pair("C")])),
+                          "another name": full.replace("glide-update-3", "glide-update-4"), "a field too many": full.rstrip("\n") + " x\n", "one field less": full.rsplit(" ", 1)[0], "in capitals": full.replace(AB[0][1], AB[0][1].upper()),
+                          "no key": full.replace(bare[1][0], b64(bytes(32))), "one half": record(first, ("1.2.0", [AB[0], bare[1]])), "not ASCII": full.replace("A comment", "\u00e9"),
+                          "no version": full.replace("1.3.0", "1.3")}.items():
+            assert refuses(read_record, text.encode()), why
+
+    # The commands themselves, each with an `op` that notes its limits for core dumps and fails. The shell before it allows
+    # as much as it can, or a limit that is 0 anyway would hide a missing call.
+    with tempfile.TemporaryDirectory() as d:
+        with open(os.path.join(d, "op"), "w") as f:
+            f.write('#!/bin/sh\n(ulimit -Sc; ulimit -Hc) > "$0.limits"\nexit 1\n')
+        os.chmod(f.name, 0o755)
+        for more in ([], ["--rehearse"]):
+            r = subprocess.run(["sh", "-c", 'ulimit -Sc "$(ulimit -Hc)"; exec "$@"', "sh", sys.executable, "-IB", os.path.abspath(__file__), "new-keys", "--1password", *more],
+                               env={**os.environ, "PATH": d + os.pathsep + os.environ["PATH"]}, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            assert r.returncode == 1 and "What it says isn't shown" in r.stderr, r.stderr
+            with open(f.name + ".limits") as limits:
+                assert limits.read() == "0\n0\n", "a program that is started could leave a core dump"
+            os.unlink(f.name + ".limits")
+    with mock.patch.dict(sys.modules, {"resource": None}):
+        assert "core dumps" in refuses(no_core_dumps)
+
+    class Vault:
+        """What `op` does, as its documentation says. It checks that nobody asks for too much, and errors repeat the input."""
+        def __init__(self, own="AB", have=(), role=("Glide update key", "Glide spare key")):
+            self.own, self.role, self.items, self.asked, self.before, self.hook, self.secrets = own, role, [], [], None, lambda what: None, set(seeds.values())
+            for n in have:
+                self.add(ed[n[0]], ml[n], seeds[n])
+
+        def add(self, e, public, seed, **other):
+            fields = [dict(label=x, type=t, value=b64(raw)) for x, t, raw in (("ed25519", "STRING", e), ("mldsa65", "STRING", public), ("seed", "CONCEALED", seed))]
+            self.items.append({"id": f"m{len(self.items)}", "title": OnePassword.TITLE + b64(e)[:8], "vault": {"id": "v"}, "tags": [OnePassword.TAG], "category": "SECURE_NOTE",
+                               "fields": fields, "archived": False, **other})
+
+        def run(self, args, input):
+            flag = lambda n: args[args.index(n) + 1] if n in args else None
+            assert args[-1] == "--cache=false"
+            if args[:2] == ["account", "list"]:
+                return [{"url": f"{a}.example", "account_uuid": a, "user_uuid": "u" + a, "email": "x"} for a in getattr(self, "accounts", ["acc"])]
+            assert flag("--account") == "acc", args
+            if args[0] == "read":
+                n = int(args[1].removeprefix("op://v/i").removesuffix("/public key"))
+                blob = b"".join(len(x).to_bytes(4, "big") + x for x in (b"ssh-ed25519", ed[self.own[n]]))
+                return f"ssh-ed25519 {b64(blob)}\n"
+            what = args[1]
+            if what == "list" and flag("--categories") == "SSH Key":
+                return [{"id": f"i{n}", "title": t, "vault": {"id": "v"}} for n, t in enumerate(self.role)]
+            if what == "list":
+                assert flag("--tags") or flag("--categories") == "Secure Note", args
+                self.hook("list")
+                return [{k: i[k] for k in ("id", "title", "vault", "tags", "category")} for i in self.items if (not i["archived"] or "--include-archive" in args)
+                        and not i.get("hidden") and (flag("--tags") is None or any(t.split("/")[0] == flag("--tags") for t in i["tags"]))]
+            if what == "create":
+                assert args[2] == "-" and flag("--vault") == "v"
+                new = json.loads(input)
+                self.secrets.add(base64.b64decode(new["fields"][2]["value"]))
+                self.hook("before")
+                self.items.append({**new, "id": f"m{len(self.items)}", "vault": {"id": "v"}, "archived": False})
+                self.hook("made")
+                return self.items[-1]
+            assert what == "get" and flag("--fields").startswith("label=") and "," not in flag("--fields"), f"a whole item: {args}"
+            label = flag("--fields").removeprefix("label=")
+            assert (label == "seed") == ("--reveal" in args)
+            self.asked.append(label)
+            self.hook(label)
+            item = next(i for i in self.items if i["id"] == args[2] and i["vault"]["id"] == flag("--vault"))
+            got = [f for f in item["fields"] if f["label"] == label]
+            if not got:
+                raise OSError("no such field")
+            return got if len(got) > 1 else got[0]
+
+        def __call__(self, cmd, **how):
+            """In the place of subprocess.run: every program that is started passes here."""
+            env = how.get("env") or {}
+            shown = repr(cmd) + repr(env)
+            assert not any(form in shown for x in self.secrets for form in (b64(x), x.hex(), repr(x)[2:-1])), "a seed in an argument or the environment"
+            if cmd[0] != "op":
+                return started(cmd, **how)
+            assert how["capture_output"] and not any(k.startswith("OP_") and k != "OP_SESSION_x" for k in env)
+            try:
+                out = self.run(cmd[1:], how.get("input"))
+                return subprocess.CompletedProcess(cmd, 0, (out if isinstance(out, str) else json.dumps(out)).encode(), b"")
+            except OSError:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"error: " + b"".join(b64(x).encode() for x in self.secrets) + (how.get("input") or b""))
+
+    started = subprocess.run
+    sha, tip = "ab" * 20, "cd" * 20
+
+    def github(**other):
+        said = {"tag": "v1.1.1", "draft": False, "pre": False, "status": "behind", "keys": bare_file, "main": bare_file, "record": record(first), "attested": True, **other}
+        said.setdefault("inside", said["keys"])
+
+        def ask(*a):
+            tag = said["tag"]
+            if a[:2] == ("release", "view"):
+                return json.dumps({"tagName": tag, "isDraft": said["draft"], "isPrerelease": said["pre"]}).encode()
+            if a[:2] == ("release", "download"):
+                assert a[2] == tag and a[a.index("--pattern") + 1] == f"Glide-{tag[1:]}-macos-universal.zip"
+                with zipfile.ZipFile(os.path.join(a[a.index("--dir") + 1], a[a.index("--pattern") + 1]), "w") as z:
+                    for name in ("", "Contents/", "Contents/Resources/", *(["Contents/Resources/update-keys.txt"] if said["inside"] is not None else [])):
+                        i = zipfile.ZipInfo("Glide.app/" + name)
+                        i.create_system, i.external_attr = 3, (0o100644 if name.endswith("txt") else 0o040755) << 16
+                        z.writestr(i, said["inside"] if name.endswith("txt") else b"")
+                return b""
+            if a[:2] == ("attestation", "verify"):
+                need = {"--source-digest": sha, "--source-ref": f"refs/tags/{tag}", "--repo": REPO, "--signer-workflow": f"{REPO}/.github/workflows/release.yml"}
+                assert all(a[a.index(k) + 1] == x for k, x in need.items()) and "--deny-self-hosted-runners" in a
+                if not said["attested"]:
+                    raise SystemExit("error: gh attestation verify failed")
+                return b""
+            return {f"commits/refs/tags/{tag}": sha.encode(), f"compare/main...{sha}": said["status"].encode(), "commits/main": tip.encode(), f"contents/{KEYS}?ref={sha}": said["keys"],
+                    f"contents/{KEYS}?ref={tip}": said["main"], f"contents/{RECORD}?ref={tip}": said["record"].encode()}[a[1].removeprefix(f"repos/{REPO}/")]
+        return ask
+
+    def go(vault, typed="yes", account=None, directory=None, store=OnePassword, **other):
+        """(what it printed, the files or None, why it stopped). No seed may be in any of it."""
+        said, result, why = io.StringIO(), None, ""
+        vault.asked.clear()
+
+        def confirm(question):
+            vault.before = list(vault.asked)
+            assert "seed" not in vault.before
+            print(question)
+            return typed
+
+        def random(n):
+            seed = os.urandom(n)
+            vault.secrets.add(seed)
+            return seed
+        settings = {"OP_ACCOUNT": "other", "OP_DEBUG": "true", "OP_SERVICE_ACCOUNT_TOKEN": "x", "OP_INCLUDE_ARCHIVE": "true", "OP_SESSION_x": "y"}
+        with here, tried, mock.patch.object(subprocess, "run", vault), mock.patch.dict(os.environ, settings), contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            try:
+                place = store(account, wait=lambda _: vault.hook("wait"))
+                result = rehearse(place, confirm) if store is Rehearsal else new_keys(place, github(**other), confirm, random, directory)
+            except SystemExit as e:
+                why = str(e)
+                said.write("".join(traceback.format_exception(e)))
+        text = said.getvalue()
+        assert not any(form in text for x in vault.secrets for form in (b64(x), x.hex(), repr(x)[2:-1])), "a seed was shown"
+        for folder, _, names in os.walk(directory or ""):
+            for name in names:
+                with open(os.path.join(folder, name), "rb") as f:
+                    written = f.read()
+                assert not any(form in written for x in vault.secrets for form in (x, b64(x).encode(), x.hex().encode(), x.hex().upper().encode())), f"a seed in {name}"
+        return text, result, why
+
+    def good(result, names, vault, old=()):
+        """The files fit, each key has one item, and those in `old` are the ones from before."""
+        keys, proof = result
+        pairs = read_pairs(keys.encode())
+        assert [(n, e) for n, e, _ in pairs] == [(role, ed[n]) for role, n in zip(("current", "spare"), names)]
+        assert len(proof.splitlines()) == 2
+        for verify in (paired_verify(program), crypto_verify):
+            assert check_proofs(proof.encode(), pairs, verify)
+        for (_, e, m), n in zip(pairs, names):
+            mine = [i["fields"] for i in vault.items if i["fields"][0]["value"] == b64(e)]
+            assert len(mine) == 1 and mine[0][1]["value"] == b64(m) and (m == ml[n]) == (n in old)
+            assert ml_public(program, base64.b64decode(mine[0][2]["value"])) == m
+        return pairs
+
+    # The first time. After it, the same command makes nothing and shows the same keys.
+    v = Vault()
+    text, result, why = go(v)
+    assert not why, why
+    pairs = good(result, "AB", v)
+    assert v.before == [] and len(v.items) == 2 and all(x in text for x in result) and text.count("GETS A NEW") == 2
+    line = record_line(2, "X.Y.Z", [(b64(e), digest(m)) for _, e, m in pairs])
+    assert line in text
+    was = json.dumps(v.items)
+    text, again, why = go(v)
+    assert not why and again[0] == result[0] and json.dumps(v.items) == was and v.before == ["ed25519", "ed25519", "mldsa65"] * 2 and "makes nothing new" in text
+    # The public files are merged, and the release with them isn't out yet.
+    merged = {"main": result[0].encode(), "record": record(first) + line.replace("X.Y.Z", "1.2.0")}
+    assert go(v, **merged)[1][0] == result[0]
+    for n in (0, 1):
+        gone = Vault()
+        gone.items = [i for k, i in enumerate(json.loads(was)) if k != n]
+        for state in (merged, {"main": merged["main"]}, {"record": merged["record"]}):
+            text, _, why = go(gone, **state)
+            assert "is gone" in why and len(gone.items) == 1, why
+    with tempfile.TemporaryDirectory() as d:
+        result = go(Vault(), directory=d)[1]
+        assert sorted(os.listdir(d)) == ["update-keys-check.txt", "update-keys.txt"], "something else in the folder"
+        for name, x in zip(("update-keys.txt", "update-keys-check.txt"), result):
+            with open(os.path.join(d, name), "rb") as f:
+                assert f.read() == x.encode()
+        v = Vault()
+        assert "folder without" in go(v, directory=d)[2] and not v.items
+
+    # Later. AB is in 1.2.0, BC in 1.3.0.
+    at2 = dict(tag="v1.2.0", keys=texts("A", "B"), main=texts("A", "B"), record=record(first, second))
+    at3 = dict(tag="v1.3.0", keys=texts("B", "C"), main=texts("B", "C"), record=record(first, second, third))
+    some, all_ = "some copies can't take the new list", "everybody installs the next version by hand"
+    for own, have, old, typed, state, count, words in (
+            ("AB", "AB", "AB", "yes", at2, 2, "keeps the two signers"), ("BC", "AB", "B", "yes", at2, 3, "moves up"), ("AC", "AB", "A", "yes", at2, 3, "another spare"),
+            ("BC", "", "", "yes", {}, 2, "moves up"), ("AC", "", "", "yes", {}, 2, "another spare"), ("BC", "B", "B", "yes", {}, 2, "moves up"),
+            ("CD", "ABC", "C", some, at3, 4, "Glide 1.0.0 and later, before 1.2.0 (glide-update.txt)\n  Glide 1.2.0 and later, before 1.3.0 (glide-update-2.txt)\n\n"),
+            ("CD", "AB", "", all_, at2, 4, "Glide 1.2.0 and later (glide-update-2.txt)")):
+        v = Vault(own, have)
+        text, result, why = go(v, typed, **state)
+        assert not why and words in text and len(v.items) == count, (own, state.get("tag"), why, text)
+        good(result, own, v, old)
+        assert ("The new last line" in text) == (own != "AB")
+        if typed != "yes":
+            v = Vault(own, have)
+            assert go(v, "yes", **state)[2] == "nothing was made" and len(v.items) == len(have)
+
+    # Each of these stops before anything is made, and before a seed is asked for.
+    def change(n=0, **other):
+        return lambda v: v.items[n].update(other)
+
+    def field(n, k, **other):
+        return lambda v: v.items[n]["fields"][k].update(other)
+    another = Vault("AB", ["A", "B2"])
+    stops = {
+        "nothing was made": [(Vault(), {"typed": t}) for t in ("", "no", "Yes", "yes please")],
+        "is gone": [(Vault("AB", h), at2) for h in ("", "A", "B")] + [(Vault("BC", "A"), at2)],
+        "is not the one in the release": [(another, at2), (Vault("BC", ["A", "B2"]), at2)],
+        "can't follow those of": [(Vault("BA", "AB"), at2), (Vault("AB", "ABC"), at3), (Vault("CA", "ABC"), at3), (Vault("BA"), {}), (Vault("CB"), {}), (Vault("AA"), {})],
+        "accounts of 1Password": [(Vault(), {"account": "nobody"})],
+        "is not the one at its tag": [(Vault(), {"inside": bare_file + b"\n"}), (Vault("AB", "AB"), {**at2, "inside": texts("A", "B2")})],
+        "has no key file": [(Vault(), {"inside": None})],
+        "neither two complete pairs": [(Vault(), {"keys": x}) for x in (bare_file.splitlines(True)[0], bare_file.replace(b64(ed["B"]).encode(), b64(ed["C"]).encode()), texts("A") + bare_file.splitlines(True)[1])]
+        + [(Vault(), {"main": b"rubbish\n"})],
+        "is not a published release": [(Vault(), x) for x in ({"draft": True}, {"pre": True}, {"tag": "v1.2.0-rc.1"}, {"tag": "1.2.0"})],
+        "is not on main": [(Vault(), {"status": "diverged"})],
+        "attestation": [(Vault(), {"attested": False})],
+        "the last line of": [(Vault("AB", "AB"), {**at2, "record": record(first)}), (Vault("AB", "AB"), {**at2, "record": record(first, ("1.2.0", AC))}), (Vault(), {"tag": "v0.9.0"})],
+        "can't be read": [(Vault(), {"record": ""})]}
+    wrong = {"another vault": change(vault={"id": "w"}), "in the archive": change(archived=True), "lost its tag": change(tags=[]), "2 items for one key": lambda v: v.add(ed["A"], ml["A"], seeds["A"]),
+             "field “ed25519”": lambda v: v.items[0]["fields"].pop(0), "field “mldsa65”": lambda v: v.items[0]["fields"].pop(1)}
+    more = {"lost its tag": [change(tags=[OnePassword.TAG + "/old"]), field(0, 0, value=b64(ed["D"]))], "2 items for one key": [lambda v: v.add(ed["A"], ml["B2"], seeds["B2"], vault={"id": "w"})],
+            "field “ed25519”": [lambda v: v.items[0]["fields"].append(v.items[0]["fields"][0]), field(0, 0, type="CONCEALED")],
+            "field “mldsa65”": [lambda v: v.items[0]["fields"].append(v.items[0]["fields"][1]), field(0, 1, value=b64(ml["A"][:-1])), field(0, 1, value=b64(ml["A"]) + "\n"), field(0, 1, value=None)]}
+    for words, what in wrong.items():
+        for spoil in [what, *more.get(words, [])]:
+            for state in ({}, at2):  # a key that no release has, and one that is known
+                v = Vault("AB", "AB")
+                spoil(v)
+                stops.setdefault(words, []).append((v, state))
+    for words, cases in stops.items():
+        for v, how in cases:
+            was = json.dumps(v.items)
+            why = go(v, **how)[2]
+            assert words in why and json.dumps(v.items) == was and "seed" not in v.asked, (words, why)
+    def breaks(step, count, how):
+        left = [count]
+
+        def hook(what):
+            if what == step:
+                left[0] -= 1
+                if left[0] == 0:
+                    raise how
+        return hook
+
+    # `op` fails at the search, and its error has private keys in it: `go` looks for them in all that is shown.
+    v = Vault("AB", "AB")
+    v.hook = breaks("list", 1, OSError("no"))
+    assert "What it says isn't shown" in go(v)[2]
+    v = Vault()
+    v.accounts = ["acc", "other"]
+    assert "acc.example, other.example" in go(v)[2] and not v.items and go(v, account="acc.example")[1]
+
+    # It breaks off at each step of a run that makes both keys. The next run goes on, and there is never a second item.
+    for step, count, how, kept in [(s, n, h, n - (s == "before")) for s in ("before", "made") for n in (1, 2) for h in (OSError("no"), KeyboardInterrupt())] + [("seed", 1, OSError("no"), 1), ("seed", 2, OSError("no"), 2)]:
+        v = Vault()
+        v.hook = breaks(step, count, how)
+        text, result, why = go(v)
+        assert result is None and why and len(v.items) == kept, (step, count, why)
+        assert ("isn't clear" in why) == (step != "seed"), why
+        was, v.hook = json.dumps(v.items), lambda what: None
+        text, result, why = go(v)
+        assert not why and len(v.items) == 2 and json.dumps(v.items).startswith(was[:-1]), (step, why)
+        good(result, "AB", v)
+    # 1Password shows a new item only after a while, or not in time.
+    for patience, wants in ((3, ""), (9, "doesn't show it yet")):
+        v, waited = Vault(), [0]
+
+        def slow(what):
+            if what == "made":
+                v.items[-1]["hidden"], waited[0] = True, 0
+            if what == "wait":
+                waited[0] += 1
+                v.items[-1]["hidden"] = waited[0] < patience
+        v.hook = slow
+        why = go(v)[2]
+        assert wants in why and bool(why) == bool(wants) and len(v.items) == (1 if wants else 2), why
+    # It keeps something else than it was given. This stops every later run too, and nothing is made in its place.
+    for k, value, words in ((2, b64(seeds["D"]), "read back isn't the one"), (2, "x", "one field “seed”"), (1, b64(ml["D"]), "gives back something else")):
+        v = Vault()
+
+        def spoil(what):
+            if what == "made":
+                v.items[-1]["fields"][k]["value"] = value
+        v.hook = spoil
+        assert words in go(v)[2] and len(v.items) == 1
+        v.hook = lambda what: None
+        assert go(v)[2] and len(v.items) == 1
+    v = Vault()
+    v.hook = lambda what: what == "made" and v.items[-1].update(tags=[])
+    assert "lost its tag" in go(v)[2] and "lost its tag" in go(v)[2] and len(v.items) == 1
+    # Another run made one in the meantime.
+    v = Vault()
+    with mock.patch.object(OnePassword, "find", lambda self, e, n=iter((None, None, ("item", b""))): next(n)):
+        assert "wasn't there before" in go(v)[2] and not v.items
+
+    v = Vault()
+    text, _, why = go(v, store=Rehearsal)
+    assert not why and "works as expected" in text and [i["tags"] for i in v.items] == [[Rehearsal.TAG]] and Rehearsal.TITLE in v.items[0]["title"]
+    assert go(v)[1] and len(v.items) == 3, "it is in nobody's way"
+    assert go(Vault(), "no", store=Rehearsal)[2] == "nothing was made"
+
+    # The files of this repository. A copy of the tool elsewhere has none.
+    root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+    if os.path.isdir(os.path.join(root, "packaging")):
+        with open(os.path.join(root, RECORD), "rb") as f, open(os.path.join(root, KEYS), "rb") as g:
+            record_here = read_record(f.read())
+            assert record_here[0][0] == "1.0.0" and record_here[-1][1] == key_set(g.read(), "here"), "the record's last line is not the key file"
+    print(f"new keys: {sum(map(len, stops.values()))} ways to stop, and breaking off at every step: OK")
+
+
 def main():
     if sys.argv[1:2] == ["--vectors"]:
         v = vectors()  # Keep the existing file if this machine can't make the signatures.
@@ -1594,6 +2325,11 @@ def main():
     a.add_argument("--keys", required=True)
     a.add_argument("version")
     a.add_argument("file")
+    a = sub.add_parser("new-keys")
+    a.add_argument("--1password", dest="vault", action="store_true", required=True, help="next to the SSH keys “%s” and “%s”" % (ITEMS[0][1], ITEMS[1][1]))
+    a.add_argument("--account", help="which account of 1Password, by its address or ID; only needed if there are several")
+    a.add_argument("--dir", help="also write the two public files into this folder")
+    a.add_argument("--rehearse", action="store_true", help="only try 1Password out, with one worthless item")
     a = sub.add_parser("keys")
     a.add_argument("file")
     a.add_argument("own", nargs="?", help="it must have exactly the keys in this one")
@@ -1621,6 +2357,12 @@ def main():
         except Refused as e:
             raise SystemExit(f"error: the apps would refuse this list ({e})")
         print(f"{o.file}: Glide {found['version']}, {len(found['notes'])} notes, signed by a key the apps know")
+    elif o.cmd == "new-keys":
+        no_core_dumps()  # before the first program is started
+        if o.rehearse:
+            rehearse(Rehearsal(o.account))
+        else:
+            new_keys(OnePassword(o.account), directory=o.dir)
     elif o.cmd == "keys":
         keys = read_keys(read(o.file))
         if len(keys) < 2:
