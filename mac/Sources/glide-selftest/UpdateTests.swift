@@ -1015,6 +1015,7 @@ private func exchangeTests() {
         let m = FakeMac(.good)
         try? m.prepare()
         m.install(version)
+        m.running = version
         try? m.help()
         check(m.installed == then && m.running == then && m.folder.job?.phase == (version == then ? .dropped : .done), "\(version) installed by hand over a prepared update: \(then) runs")
     }
