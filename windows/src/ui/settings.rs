@@ -319,7 +319,7 @@ fn matches_shortcut(query: &str, keys: &str, spoken: &str, action: Hotkey, about
         _ => "",
     };
     let text = format!("{keys} {spoken} {about} {names}").to_ascii_lowercase();
-    let chord = query.contains('+') || query.starts_with("ctrl ");
+    let chord = query.contains('+') || ["ctrl ", "alt ", "shift "].iter().any(|k| query.starts_with(k));
     query.split(['+', ' ']).all(|word| {
         // A single letter means the key, even if it also occurs in "Ctrl" or "Shift".
         if (query == word || chord) && matches!(word.as_bytes(), [b'a'..=b'z']) {
@@ -447,6 +447,9 @@ impl Settings {
             hit(Modifiers::CTRL, Key::F);
             self.shortcuts_open = true;
             ctx.memory_mut(|m| m.request_focus(search));
+            w::select_all(ctx, search, &self.shortcut_filter);
+            // Paged down from the field, it still has the focus: bring it back into view all the same.
+            ctx.data_mut(|d| d.remove::<Option<Id>>(id("at")));
         }
         if hit(Modifiers::NONE, Key::Escape) {
             if self.place == Place::Input && self.shortcuts_open
@@ -1755,6 +1758,7 @@ pub(crate) mod tests {
             ("stats overlay", "+H"), ("MuTe", "+A"), ("F11", "+F"), ("Alt+Enter", "+F"),
             ("Ctrl + Alt + Shift + K", "+K"), ("r", "+R"), ("←", "+Left arrow"), ("right arrow", "+Right arrow"),
             ("refresh a blurry picture", "+R"), ("Ctrl+Alt+Shift+H", "+H"),
+            ("shift h", "+H"),
         ] {
             w.frame(0.05, vec![Event::Text(query.into())], |ui| assert!(v.ui(ui).is_empty()));
             let nodes = w.described(|ui| assert!(v.ui(ui).is_empty()));
@@ -1765,9 +1769,13 @@ pub(crate) mod tests {
             assert!(click(&mut w, &mut v, clear).is_empty());
             assert!(v.shortcut_filter.is_empty() && w.surface.ctx.memory(|m| m.has_focus(search)));
         }
+        // Ctrl+F again starts a new search.
+        w.frame(0.05, vec![Event::Text("mute".into())], |ui| assert!(v.ui(ui).is_empty()));
+        assert!(press(&mut w, &mut v, Key::F, ctrl).is_empty());
         v.facts.system = System::Linux;
         w.frame(0.05, vec![Event::Text("relative mouse".into())], |ui| assert!(v.ui(ui).is_empty()));
         let nodes = w.described(|ui| assert!(v.ui(ui).is_empty()));
+        assert_eq!(v.shortcut_filter, "relative mouse");
         assert!(nodes.iter().any(|n| n.value() == Some("No matching shortcuts")));
         assert!(!nodes.iter().any(|n| n.value().is_some_and(|s| s.starts_with("Ctrl+Alt+Shift+"))));
         assert!(press(&mut w, &mut v, Key::Escape, Modifiers::NONE).is_empty());
@@ -1810,6 +1818,8 @@ pub(crate) mod tests {
         assert!(w.surface.ctx.memory(|m| m.has_focus(search)));
         assert!(press(&mut w, &mut v, Key::PageDown, Modifiers::NONE).is_empty());
         assert!(w.place(search).top() < 84.0);
+        assert!(press(&mut w, &mut v, Key::F, Modifiers::CTRL | Modifiers::COMMAND).is_empty());
+        assert!(w.place(search).top() >= 84.0 && w.place(search).bottom() <= w.size.1);
         assert!(press(&mut w, &mut v, Key::Tab, Modifiers::SHIFT).is_empty());
         assert!(w.surface.ctx.memory(|m| m.has_focus(me)));
         assert!(press(&mut w, &mut v, Key::Enter, Modifiers::NONE).is_empty());

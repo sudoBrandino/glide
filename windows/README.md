@@ -444,6 +444,7 @@ To turn off transfers, use `"file_transfer": false` in the viewer or `"files": {
   - **System menu:** the main items are also in the window's system menu (title-bar right-click, or Alt+Space while the keyboard is released): Glide menu…, Stream mode ▸, Video bitrate ▸, Stream resolution ▸, Mute audio, Stats overlay, Fullscreen, Refresh picture, Reconnect, Settings….
 - **Stats HUD** (off by default): a small translucent panel in the top-left corner. It shows:
   - host name;
+  - how long this connection has lasted and the video received in this window;
   - fps, decode ms and RTT;
   - Mbps and the video size and codec;
   - the mode and the current layer (4:2:0/4:4:4), with sharp and rect frame counts;

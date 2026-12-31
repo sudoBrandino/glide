@@ -350,7 +350,7 @@ impl Computers {
             self.search_keys.chosen = None;
             self.search_keys.submit = false;
             ctx.memory_mut(|m| m.request_focus(id("search")));
-            select_all(ctx, id("search"), &self.search);
+            w::select_all(ctx, id("search"), &self.search);
             return None;
         }
         if hit(Modifiers::COMMAND, Key::N) || alt(Key::A) {
@@ -1142,7 +1142,7 @@ impl Computers {
             };
             if fresh {
                 to.request_focus();
-                select_all(ctx, to.id, if to.id == name.id { &f.draft.name } else { &f.draft.address });
+                w::select_all(ctx, to.id, if to.id == name.id { &f.draft.name } else { &f.draft.address });
             }
             let in_field = [address.as_ref(), Some(&name), group.as_ref()].into_iter().flatten().any(|e| e.has_focus() || e.lost_focus());
             (y - r.top(), (ready, in_field, offer_connect && !f.waits))
@@ -1211,12 +1211,6 @@ fn aside(r: &Row, open: bool, app: bool) -> (String, Tone) {
     } else {
         (last_used(&r.last_used), Tone::Idle)
     }
-}
-
-fn select_all(ctx: &Context, field: Id, text: &str) {
-    let mut s = egui::TextEdit::load_state(ctx, field).unwrap_or_default();
-    s.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()))));
-    egui::TextEdit::store_state(ctx, field, s);
 }
 
 /// The favorites filter.

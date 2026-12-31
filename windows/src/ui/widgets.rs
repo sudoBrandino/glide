@@ -804,6 +804,13 @@ pub fn field_menu_open(ctx: &Context) -> bool {
     ctx.data(|d| d.get_temp::<(Id, Rect)>(Id::NULL.with("field-menu"))).is_some()
 }
 
+/// What is typed next replaces what the field holds.
+pub fn select_all(ctx: &Context, field: Id, text: &str) {
+    let mut s = egui::TextEdit::load_state(ctx, field).unwrap_or_default();
+    s.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()))));
+    egui::TextEdit::store_state(ctx, field, s);
+}
+
 fn field_menu(ui: &mut Ui, e: &Response, value: &str, range: Option<egui::text::CCursorRange>) {
     let me = Id::NULL.with("field-menu");
     let ctx = ui.ctx().clone();

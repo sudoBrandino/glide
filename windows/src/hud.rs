@@ -99,13 +99,6 @@ pub struct HudInfo {
     pub display: Option<String>,
 }
 
-impl HudInfo {
-    /// The heading without the on-screen connection statistics.
-    pub(crate) fn heading(&self) -> String {
-        format!("Glide · {}", self.host_name)
-    }
-}
-
 fn ms(v: Option<f64>) -> String {
     v.map_or("–".to_string(), |x| format!("{x:.1}"))
 }
@@ -139,25 +132,18 @@ pub fn latency_lines(l: &crate::latency::Summary, test: bool) -> Vec<String> {
     v
 }
 
-/// The HUD text, one entry per line.
+/// The HUD text, one entry per line. While connected, the second is the connection's time and total.
 pub fn lines(i: &HudInfo) -> Vec<String> {
     let mut v = Vec::with_capacity(8);
+    v.push(format!("Glide · {}", i.host_name));
     if let Some(s) = &i.status {
-        v.push(i.heading());
         v.extend(s.lines().map(String::from));
         v.push(format!("view {}x{}", i.view.0, i.view.1));
         return v;
     }
-    // Put the variable-length name last so a long one can't push the stats off the card.
+    // Not in the heading: its digits differ in width, so a running clock would move the rest of it.
     let s = i.session_secs;
-    v.push(format!(
-        "Glide · Session {:02}:{:02}:{:02} · Video received {} · {}",
-        s / 3600,
-        s / 60 % 60,
-        s % 60,
-        crate::files::human_bytes(i.video_bytes),
-        i.host_name
-    ));
+    v.push(format!("session {:02}:{:02}:{:02}   video received {}", s / 3600, s / 60 % 60, s % 60, crate::files::human_bytes(i.video_bytes)));
     let dec = i.rates.decode_ms.map_or("–".to_string(), |d| format!("{d:.1} ms"));
     let rtt = i.rtt_ms.map_or("–".to_string(), |r| format!("{r:.1} ms"));
     v.push(format!("{:>3.0} fps   decode {dec}   rtt {rtt}", i.rates.fps));
@@ -244,14 +230,13 @@ mod tests {
                 video_bytes: now.bytes,
                 ..Default::default()
             };
-            assert_eq!(lines(&info)[0], "Glide · Session 01:02:03 · Video received 1.2 MB · PC");
-            assert_eq!(info.heading(), "Glide · PC");
+            assert_eq!(lines(&info)[..2], ["Glide · PC", "session 01:02:03   video received 1.2 MB"]);
         }
     }
 
     #[test]
-    fn session_time_precedes_long_names_and_does_not_wrap_at_24_hours() {
-        let mut info = HudInfo { host_name: "W".repeat(400), ..Default::default() };
+    fn session_time_does_not_wrap_at_24_hours() {
+        let mut info = HudInfo::default();
         for (seconds, time) in [
             (59, "00:00:59"),
             (60, "00:01:00"),
@@ -261,12 +246,12 @@ mod tests {
             (360_001, "100:00:01"),
         ] {
             info.session_secs = seconds;
-            assert!(lines(&info)[0].starts_with(&format!("Glide · Session {time} · Video received 0 bytes · W")));
+            assert_eq!(lines(&info)[1], format!("session {time}   video received 0 bytes"));
         }
     }
 
     #[test]
-    fn video_total_only_changes_the_connected_heading() {
+    fn video_total_only_changes_its_own_line_while_connected() {
         let mut info = HudInfo::default();
         let original = lines(&info);
         for (bytes, text) in [
@@ -278,11 +263,11 @@ mod tests {
         ] {
             info.video_bytes = bytes;
             let shown = lines(&info);
-            assert!(shown[0].contains(&format!(" · Video received {text} · ")));
-            assert_eq!(shown[1..], original[1..]);
+            assert_eq!(shown[1], format!("session 00:00:00   video received {text}"));
+            assert_eq!((&shown[0], &shown[2..]), (&original[0], &original[2..]));
         }
         info.status = Some("Reconnecting…".into());
-        assert_eq!(lines(&info)[0], "Glide · ");
+        assert_eq!(lines(&info), ["Glide · ", "Reconnecting…", "view 0x0"]);
     }
 
     #[test]
@@ -304,27 +289,27 @@ mod tests {
             ..Default::default()
         };
         let l = lines(&i);
-        assert_eq!(l[0], "Glide · Session 00:00:00 · Video received 0 bytes · Example-Mac");
-        assert_eq!(l[1], " 60 fps   decode 1.8 ms   rtt 2.5 ms");
-        assert_eq!(l[2], "12.3 Mbps TCP   3072x1728 HEVC 4:2:0");
+        assert_eq!(l[..2], ["Glide · Example-Mac", "session 00:00:00   video received 0 bytes"]);
+        assert_eq!(l[2], " 60 fps   decode 1.8 ms   rtt 2.5 ms");
+        assert_eq!(l[3], "12.3 Mbps TCP   3072x1728 HEVC 4:2:0");
         i.udp_video = true;
-        assert!(lines(&i)[2].contains("Mbps UDP"));
-        assert_eq!(l[3], "mode hybrid [4:4:4]   sharp 12   rects 340");
-        assert_eq!(l[4], "view 3072x1728   hw NV12 + AYUV");
+        assert!(lines(&i)[3].contains("Mbps UDP"));
+        assert_eq!(l[4], "mode hybrid [4:4:4]   sharp 12   rects 340");
+        assert_eq!(l[5], "view 3072x1728   hw NV12 + AYUV");
         i.display = Some("1920×1080 Retina (automatic)".into());
-        assert_eq!(lines(&i)[4], "view 3072x1728   hw NV12 + AYUV   display 1920×1080 Retina (automatic)");
+        assert_eq!(lines(&i)[5], "view 3072x1728   hw NV12 + AYUV   display 1920×1080 Retina (automatic)");
         i.display = None;
-        assert_eq!(l.len(), 5);
+        assert_eq!(l.len(), 6);
         i.showing_sharp = false;
         i.decode_errors = 2;
         i.keyboard_captured = false;
         i.rtt_ms = None;
         i.rates.decode_ms = None;
         let l = lines(&i);
-        assert!(l[1].contains("decode –") && l[1].contains("rtt –"));
-        assert!(l[3].contains("[4:2:0]"));
-        assert!(l[4].ends_with("2 decode errors"));
-        assert!(l[5].contains("keyboard released"));
+        assert!(l[2].contains("decode –") && l[2].contains("rtt –"));
+        assert!(l[4].contains("[4:2:0]"));
+        assert!(l[5].ends_with("2 decode errors"));
+        assert!(l[6].contains("keyboard released"));
         i.keyboard_captured = true;
         i.audio = Some(AudioHud { streaming: true, e2e_ms: Some(41.6), underruns: 3, ..Default::default() });
         assert_eq!(lines(&i).last().unwrap(), "audio 42 ms   underruns 3");
