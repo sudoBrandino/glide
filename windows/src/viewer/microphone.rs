@@ -583,12 +583,30 @@ mod tests {
         }
 
         /// Turned on, and a program records.
+        #[track_caller]
         fn on(&mut self) -> Arc<Voice> {
+            self.answer();
+            self.opened("microphone activation")
+        }
+
+        #[track_caller]
+        fn answer(&mut self) {
             self.mic.on_msg(&SoundMsg::Caps { flags: SOUND_CAPS_MICROPHONE });
             self.mic.toggle();
             assert_eq!(self.sent(), config(true));
             self.host(MIC_RECORDING, 0);
-            self.device.recv_timeout(SOON).unwrap().unwrap()
+        }
+
+        #[track_caller]
+        fn opened(&self, stage: &str) -> Arc<Voice> {
+            match self.device.recv_timeout(SOON) {
+                Ok(Some(voice)) => voice,
+                Ok(None) => panic!("{stage}: expected device open after MIC_RECORDING, got close"),
+                Err(e) => panic!(
+                    "{stage}: expected device open after MIC_RECORDING, got {e:?} (phase {:?})",
+                    self.mic.voice.state().phase
+                ),
+            }
         }
 
         /// It went off by itself, and everybody knows.
@@ -599,6 +617,7 @@ mod tests {
             why
         }
 
+        #[track_caller]
         fn sent(&mut self) -> ClientMsg {
             let mut record = self.wire.recv_timeout(SOON).expect("a message");
             while record.len() < 4 || record.len() < 4 + u32::from_le_bytes(record[..4].try_into().unwrap()) as usize {
@@ -685,7 +704,8 @@ mod tests {
     #[test]
     fn a_host_cannot_keep_it_waiting() {
         let mut t = Test::new(true);
-        t.on();
+        t.answer();
+        t.opened("first activation before off/on");
         t.mic.toggle();
         t.mic.toggle();
         assert_eq!((t.sent(), t.sent()), (config(false), config(true)));
@@ -699,14 +719,24 @@ mod tests {
         assert_eq!(t.sent(), config(false));
 
         let mut t = Test::with(true, SHORT, Lock::Open);
+        // look() asks for this lock outside the voice mutex, before checking the
+        // deadline. Observe Asked first. The click still starts the real 50 ms timer.
+        let desk = t.desk.clone();
+        let gate = desk.lock.lock().unwrap();
         t.mic.on_msg(&SoundMsg::Caps { flags: SOUND_CAPS_MICROPHONE });
         t.mic.toggle();
-        assert_eq!((t.sent(), t.mic.sign()), (config(true), Some(false)));
+        let pending = (t.sent(), t.mic.sign());
+        drop(gate);
+        assert_eq!(pending, (config(true), Some(false)), "unanswered request before watchdog check");
         assert!(t.is_off().contains("doesn’t answer"));
         t.host(MIC_RECORDING, 0);
         assert!(t.device.recv_timeout(SHORT).is_err(), "too late");
-        // An answer in time counts for as long as it is on.
-        t.on();
+        // This time deliver the answer before the watchdog checks. Release it
+        // before waiting for the device, which needs a successful lock check.
+        let gate = desk.lock.lock().unwrap();
+        t.answer();
+        drop(gate);
+        t.opened("second activation after late answer");
         assert!(t.wire.recv_timeout(SHORT * 3).is_err() && t.mic.sign() == Some(true));
     }
 
