@@ -354,7 +354,8 @@ impl Panels {
     /// The numbers, the computer's name on top.
     pub fn stats(&mut self, lines: &[String], scale: f32, most: u32) -> Picture {
         const STEP: f32 = 19.0;
-        let room = (most as f32 / scale - 40.0).max(120.0);
+        // It stands away from the window's edge: 12 points on Linux, up to 24 pixels on Windows.
+        let room = most as f32 / scale - 28.0 - (24.0 / scale).max(12.0);
         let lines: Vec<String> = lines.iter().take(LINES).map(|l| one_line(l)).collect();
         self.picture(scale, |p, c| {
             let style = |i: usize| if i == 0 { (Type::Label, c.text) } else { (Type::Mono, c.text.gamma_multiply(0.88)) };
@@ -496,6 +497,23 @@ mod tests {
                 assert_eq!(b.part_at(narrow.inner[2] as i32, narrow.inner[2] as i32 - 5, scale), Part::Close);
             }
         }
+    }
+
+    /// The narrowest window that Windows allows is 176 pixels wide inside, at 150 %.
+    #[test]
+    fn the_numbers_stay_in_a_narrow_window() {
+        let mut p = Panels::default();
+        let lines = ["Glide · Studio Mac", "session 00:00:23   video received 1.2 MB"].map(String::from);
+        for (scale, window) in [(1.0f32, 120), (1.25, 150), (1.5, 176), (1.5, 218), (2.0, 240), (3.0, 360)] {
+            let edge = (12.0 * scale).max(24.0) as u32;
+            let narrow = p.stats(&lines, scale, window);
+            save(&format!("session-stats-narrow-{scale}-{window}"), &narrow);
+            assert!(narrow.w + edge <= window + 1, "{scale}: {} of {window}", narrow.w);
+            // Shortened, not cut off: what comes after the "…" makes no difference.
+            let more = [lines[0].clone(), format!("{} and more", lines[1])];
+            assert!(p.stats(&more, scale, window).pixels == narrow.pixels, "{scale}: {window}");
+        }
+        assert!(p.stats(&lines, 1.5, 1920).w > 400, "a wide window shows all of it");
     }
 
     /// In a narrow window it has as much to say as in a wide one.
