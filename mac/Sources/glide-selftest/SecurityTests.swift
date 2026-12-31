@@ -44,7 +44,7 @@ func noiseVectorTests(_ path: String) throws {
                     ok = ok && ini.isFinished && res.isFinished && ini.handshakeHash == res.handshakeHash
                     if let h = v["handshake_hash"] as? String { ok = ok && ini.handshakeHash.hex == h }
                     let rsExpected = try key(s("resp_static")).publicKey.rawRepresentation; ok = ok && ini.rs == rsExpected
-                    ti = ini.split(); tr = res.split()
+                    ti = try ini.split(); tr = try res.split()
                 }
             } else if initSends {
                 let out = ti!.send.encrypt(ad: Data(), pt)
@@ -62,7 +62,8 @@ func noiseVectorTests(_ path: String) throws {
     // Tampering, order, prologue binding, low-order keys.
     let a = Noise.HandshakeXX(initiator: true, s: .init(), prologue: Data("p".utf8))
     let b = Noise.HandshakeXX(initiator: false, s: .init(), prologue: Data("p".utf8))
-    check((try? a.readMessage(Data(count: 64))) == nil, "read out of turn rejected")
+    let early = Noise.HandshakeXX(initiator: true, s: .init(), prologue: Data())
+    check((try? early.readMessage(Data(count: 64))) == nil && (try? early.writeMessage()) == nil, "read out of turn ends the exchange")
     _ = try b.readMessage(try a.writeMessage())
     var m2 = try b.writeMessage(Data("hi".utf8))
     m2[40] ^= 1
@@ -101,19 +102,20 @@ func transcriptTests(_ path: String) throws {
         let (vk, vinfo) = try host.readMsg3(msg3)
         check(vk == vs.publicKey.rawRepresentation && vinfo.name == s("viewer_name") && vinfo.nonce.hex == s("viewer_nonce")
               && vinfo.flags == UInt8(sess["viewer_flags"] as! Int), "\(tag): host reads the viewer's key, name, nonce, flags")
-        let he = host.finish()
+        let he = try host.finish()
         check(he.handshakeHash.hex == s("handshake_hash"), "\(tag): handshake hash")
         check(he.recvKey.withUnsafeBytes { Data($0) }.hex == s("c2s_key") && he.sendKey.withUnsafeBytes { Data($0) }.hex == s("s2c_key"), "\(tag): transport keys (host)")
 
         // Viewer engine (glide-probe) produces the viewer's bytes.
-        let viewer = GlideHandshake.Viewer(identity: vs, name: s("viewer_name"), ephemeral: try key(s("viewer_ephemeral")), nonce: Data(hex: s("viewer_nonce"))!)
+        let viewer = GlideHandshake.Viewer(.legacySession, identity: vs, name: s("viewer_name"), ephemeral: try key(s("viewer_ephemeral")), nonce: Data(hex: s("viewer_nonce"))!)
         check(viewer.firstFlight() == flights[0], "\(tag): viewer writes ClientPreamble + msg1 byte for byte")
-        let ver = try GlideHandshake.parseHostPreamble(flights[1].prefix(8))
+        let ver = try GlideHandshake.parseHostPreamble(flights[1].prefix(8), suite: .legacySession)
+        check(try viewer.readSelection(flights[1].prefix(8)) == nil, "\(tag): legacy viewer needs no extra write")
         let (hk, hinfo) = try viewer.readMsg2(flights[1].dropFirst(10), preambleVersion: ver)
         check(hk == hs.publicKey.rawRepresentation && hinfo.commitment.hex == s("commitment") && hinfo.flags == UInt8(sess["host_flags"] as! Int), "\(tag): viewer reads the host key + commitment")
-        let f3 = viewer.writeMsg3(flags: UInt8(sess["viewer_flags"] as! Int))
+        let f3 = try viewer.writeMsg3(flags: UInt8(sess["viewer_flags"] as! Int))
         check(f3 == GlideHandshake.frame(msg3) && flights[2].prefix(f3.count) == f3, "\(tag): viewer writes msg3 byte for byte")
-        let ve = viewer.finish()
+        let ve = try viewer.finish()
         check(ve.sendKey.withUnsafeBytes { Data($0) } == he.recvKey.withUnsafeBytes { Data($0) } && ve.recvKey.withUnsafeBytes { Data($0) } == he.sendKey.withUnsafeBytes { Data($0) } && ve.handshakeHash == he.handshakeHash, "\(tag): both sides agree")
         let sas = GlideHandshake.sasCode(handshakeHash: he.handshakeHash, viewerNonce: vinfo.nonce, hostNonce: host.nonce)
         check(GlideHandshake.sasText(sas) == s("sas") && GlideHandshake.commitment(host.nonce).hex == s("commitment"), "\(tag): SAS \(s("sas")) + commitment")
@@ -144,6 +146,7 @@ func transcriptTests(_ path: String) throws {
 }
 
 func wireUnitTests() throws {
+    try hybridHandshakeTests()
     print("handshake framing:")
     // sealParts (header + body sent as two writes) is byte for byte the same record as seal().
     let partsKey = SymmetricKey(data: Data((0 ..< 32).map { UInt8($0) }))
@@ -155,18 +158,18 @@ func wireUnitTests() throws {
     }
     check(sameRecords && whole.counter == split.counter, "sealParts header + body == seal() (5 sizes, same counters)")
     let cp = GlideHandshake.clientPreamble()
-    check(cp.hex == "474c443202000200" + String(repeating: "00", count: 16), "ClientPreamble bytes")
+    check(cp.hex == "474c443203000200" + String(repeating: "00", count: 16), "ClientPreamble bytes")
     check(cp.count + 2 + 32 >= GlideHandshake.v1ClientSize, "first flight ≥ 54 bytes (a v1 host fails fast on the magic)")
-    check((try GlideHandshake.parseHostPreamble(GlideHandshake.hostPreamble(status: 0))) == 2, "HostPreamble ok")
+    check((try GlideHandshake.parseHostPreamble(GlideHandshake.hostPreamble(status: 0))) == 3, "HostPreamble ok")
     do { _ = try GlideHandshake.parseHostPreamble(GlideHandshake.hostPreamble(status: 3)); check(false, "status 3 must throw") }
     catch GlideHandshake.HandshakeError.status(_, let st) { check(st == 3, "HostPreamble status 3 = rate limited") }
     let v1 = GlideHandshake.v1Rejection()
     check(v1.count == 70 && v1.prefix(6).hex == "474c44310200", "v1 rejection: GLD1 + version 2, 70 bytes")
     do { _ = try GlideHandshake.parseClientPreamble(Data("GLD1".utf8) + Data(count: 20)); check(false, "v1 preamble must throw") }
     catch GlideHandshake.HandshakeError.badMagic(let isV1) { check(isV1, "ClientPreamble with GLD1 → badMagic(v1)") }
-    // Version range negotiation: a viewer that only speaks v3+ is refused with status 1.
-    var w = ByteWriter(); w.bytes(GlideHandshake.magic); w.u16(4); w.u16(3); w.bytes(Data(count: 16))
-    do { _ = try GlideHandshake.Host(identity: .init(), preamble: w.data, msg1: Data(count: 32)); check(false, "v3-only viewer must be refused") }
+    // Version range negotiation: a viewer that only speaks v4+ is refused with status 1.
+    var w = ByteWriter(); w.bytes(GlideHandshake.magic); w.u16(4); w.u16(4); w.bytes(Data(count: 16))
+    do { _ = try GlideHandshake.Host(identity: .init(), preamble: w.data, msg1: Data(count: 32)); check(false, "v4-only viewer must be refused") }
     catch GlideHandshake.HandshakeError.status(_, let st) { check(st == 1, "no common version → status 1") }
     let long = GlideHandshake.ViewerInfo(flags: 1, nonce: Data(count: 32), name: String(repeating: "é", count: 200))
     let back = try GlideHandshake.ViewerInfo.decode(long.encoded)
@@ -361,7 +364,7 @@ func pairingLogicTests() {
     check(decoded == list && list[0].paired == "1970-01-12T13:46:40Z", "paired list: JSON round trip, ISO 8601 dates")
 }
 
-/// SecureChannel over loopback TCP: v2 host ↔ v2 viewer, a v1 viewer, a rate-limited viewer.
+/// SecureChannel over loopback TCP: v3 host ↔ v3 viewer, a v1 viewer, a rate-limited viewer.
 func channelTests() throws {
     print("secure channel (loopback):")
     let q = DispatchQueue(label: "selftest.channel")
@@ -387,7 +390,7 @@ func channelTests() throws {
     _ = ready.wait(timeout: .now() + 15)
     let port = listener.port!
 
-    // 1. v2 viewer (SecureChannel client side) ↔ host: pairing request, then records both ways.
+    // 1. v3 viewer (SecureChannel client side) ↔ host: pairing request, then records both ways.
     let viewerKey = Curve25519.KeyAgreement.PrivateKey()
     var viewerResult: Result<SecureChannel.ViewerConnected, Error>?
     let viewerDone = DispatchSemaphore(value: 0)
@@ -409,7 +412,7 @@ func channelTests() throws {
     let vch = pairingViewer()
     if case .success(let acc)? = hostResult, case .success(let vc)? = viewerResult {
         check(acc.viewerKey == viewerKey.publicKey.rawRepresentation && acc.info.name == "loopback-viewer" && acc.info.pairRequest, "host learns the viewer's key + pair request")
-        check(vc.hostKey == hostKey.publicKey.rawRepresentation && vc.hostInfo.pairingOpen && vc.pairing, "viewer learns the host key + pairing-open flag")
+        check(vc.hostInfo.version == 3 && vc.hostKey == hostKey.publicKey.rawRepresentation && vc.hostInfo.pairingOpen && vc.pairing, "viewer learns the host key + pairing-open flag")
         check(acc.handshakeHash == vc.handshakeHash && GlideHandshake.commitment(acc.hostNonce) == vc.hostInfo.commitment, "same handshake hash; commitment opens")
         // records
         let got = DispatchSemaphore(value: 0)

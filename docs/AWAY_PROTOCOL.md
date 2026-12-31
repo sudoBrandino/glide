@@ -10,6 +10,18 @@ There are three layers. **Meeting messages** (§3) go between an app and the ser
 (§4) go between the two apps, through the server or directly. **Glide's session** (PROTOCOL.md §1 on) runs
 inside the tunnel, unchanged, from `ClientPreamble` on.
 
+**Unreleased session handshake v3.** [PROTOCOL.md §1.5](PROTOCOL.md#15-session-handshake-v3-unreleased)
+applies only to that third layer. Each screen or files-only session negotiates independently
+over the reliable byte stream, whether the tunnel is direct or relayed. Only an already paired
+viewer may connect (§5). The viewer checks the pinned host key and the host requires the viewer
+key that opened the ring. Neither side may pair through the tunnel.
+
+Only a session that negotiates 3 uses the proposed hybrid key exchange. Away stays at v1.
+Discovery, boxes, rings, answers, address exchange, tunnel encryption and meeting-point metadata
+keep their existing protections and limitations. In particular, the tunnel keys below still
+come from the paired X25519 identities and the nonces in the ring and answer. The session
+contributes no key material to them.
+
 ## 1. The link
 
 `https://HOST[:PORT]/#KEY`
@@ -137,6 +149,11 @@ A packet holds one or more frames, back to back. An unknown or malformed frame d
   to acknowledge, at once when one is missing, and after 5 ms otherwise.
 - Each direction is one stream of bytes, with offsets under 2^63. Data past the credit, or that contradicts `Finish`, closes the tunnel.
 
+The proposed session v3 msg1 and msg2 are **1218** and **1237** bytes including their length
+fields. Each spans multiple `Stream` frames. Reassemble by offset before parsing the session
+bytes. The 1200-byte packet limit and the `Data` message limit stay in force. A change of path
+within the tunnel continues the same stream and never restarts negotiation.
+
 ### 4.3 Paths
 
 The **relay** path is `Data` through the server. It works from the start (unless the server doesn't relay, §3.2) until the
@@ -209,6 +226,11 @@ travel on the direct path as they are, beside the tunnel's packets: they have th
 and ports in `UdpOffer` and `UdpAnswer` mean nothing here and are ignored. Without a direct path the datagrams are dropped,
 and §9.7's fallback puts the video back into the tunnel. With every display at once (§13 there) this is the main stream's
 video; that of the other displays stays in the tunnel.
+
+The host sends fresh random video keys in the session's encrypted `UdpOffer` record. If the
+session selects the proposed v3 handshake, it protects that key delivery too. The `0xC1`
+datagrams retain their own encryption. They use neither the `0xC5` tunnel keys nor keys
+derived from the session handshake.
 
 ## 5. Rules for the apps
 

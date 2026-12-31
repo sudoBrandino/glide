@@ -14,6 +14,16 @@ expect() {  # expect ok|fail DESCRIPTION COMMAND...
   "$@" >/dev/null 2>&1 || got=fail
   if [[ "$got" == "$want" ]]; then echo "ok: $what"; else echo "FAIL: $what (got $got)"; fails=$((fails + 1)); fi
 }
+# Verify the specific hold, even with unfolded changelog entries that also block tags.
+held() {
+  local output
+  output="$(env "$@" "$ROOT/tools/release.sh" check 2>&1)" && return 1
+  [[ "$output" == *"session revision 3 is on hold"* ]]
+}
+expect ok "branch checks can run" env GITHUB_REF=refs/heads/test GLIDE_RELEASE_STRICT=0 "$ROOT/tools/release.sh" check
+expect ok "tag builds stop before signing" held GITHUB_REF="refs/tags/v$V" GLIDE_RELEASE_STRICT=0
+expect ok "strict local checks stop too" held GITHUB_REF= GLIDE_RELEASE_STRICT=1
+
 all=("Glide-$V-macos-universal.zip" "Glide-$V-macos-universal.dmg" "Glide-$V-macos-universal.pkg"
      "Glide-$V-windows-x64.zip" "Glide-$V-windows-x64.msi"
      "Glide-$V-arch-linux-x64.pkg.tar.zst" "Glide-$V-linux-x64.deb" "Glide-$V-linux-x64.rpm")

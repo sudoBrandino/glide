@@ -114,6 +114,9 @@ cmd_check() {
   # Releasing from a tag: everything under [Unreleased] must have been folded into [$VERSION],
   # or the release notes silently miss it.
   if [[ "${GITHUB_REF:-}" == refs/tags/* || "${GLIDE_RELEASE_STRICT:-0}" == 1 ]]; then
+    # Temporary release hold. A missing or renamed section must not clear it by accident.
+    grep -Fxq '### 1.5 Session handshake v3' "$ROOT/docs/PROTOCOL.md" \
+      || die "session revision 3 is on hold for desktop releases. See docs/RELEASING.md"
     [[ -z "$(changelog_section Unreleased | { grep -v '^###' || true; } | tr -d '[:space:]')" ]] \
       || die "CHANGELOG.md still has entries under [Unreleased]; fold them into [$VERSION] before tagging"
     [[ "$entries" == 0 ]] \

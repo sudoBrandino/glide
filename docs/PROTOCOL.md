@@ -1,9 +1,9 @@
 # Glide wire protocol — v2
 
-Status: draft, implemented by `mac/` (host) and `windows/` (client).
-Everything here is normative; if code and this file disagree, fix one of them.
-Security v2 (this document's §1–2) replaced the v1 password handshake; v1 is described at the end
-of §2 as "legacy, removed".
+This is the normative draft for v2, implemented by `mac/` and `windows/`. Its handshake
+(§1.1–1.4) replaced the v1 password handshake (§2.7). **Section 1.5 is an unreleased
+proposal** for revision 3 of the ordinary session handshake. Both revisions use the v2
+records, authentication and application messages in §2 onward.
 
 ## Conventions
 
@@ -107,9 +107,9 @@ sees the wrong magic and closes at once instead of waiting for its auth timeout.
 The host decides the status after reading ClientPreamble + msg1 and **before any DH**. Status ≠ 0
 is unauthenticated; the viewer only uses it for its status text and retry timing.
 
-**Version negotiation.** The host picks the highest version in `[min, max]` it supports (only 2
-exists). The negotiated version is repeated inside msg2's encrypted payload; the viewer aborts if
-it differs from the preamble's (downgrade of the plaintext preamble is detected).
+**Version negotiation.** The host picks the highest version in `[min, max]` it supports. A
+v2-only host picks 2 for the 3/2 offer in §1.5. The negotiated version is repeated inside
+msg2's encrypted payload. The viewer aborts if it differs from the preamble's.
 
 ### 1.3 Payloads
 
@@ -141,6 +141,163 @@ After msg3 both sides run Noise `Split()`: the first key encrypts viewer→host 
 host→viewer (`s2c`). `h` = Noise `GetHandshakeHash()` (32 bytes) after msg3. Rekeying is not used.
 
 Low-order public keys (all-zero DH output) are rejected by all implementations.
+
+### 1.5 Session handshake v3 (unreleased)
+
+This revision adds an ephemeral ML-KEM-768 exchange to X25519 in the ordinary `GLD2` session.
+It applies to direct and reverse connections (§0), including separate files-only sessions
+(§15.1), and to the session carried by a [Cloud relay](ENTERPRISE.md) or an
+[Away tunnel](AWAY_PROTOCOL.md). The viewer still writes first. A host-key probe that stops
+after msg2 follows the same negotiation up to that point.
+
+#### Offer and selection
+
+A v3 viewer always starts with a valid v2 first flight. It offers maximum 3 and minimum 2
+on every attempt, with a fresh X25519 ephemeral for the trial XX msg1. The v2 Noise prologue
+is the exact ClientPreamble sent, including the offered range. A v2-only viewer sends 2 and 2.
+The selection is the HostPreamble from §1.2.
+
+```
+ClientPreamble = "GLD2" ‖ u16 max ‖ u16 min ‖ 16 zero bytes
+offer          = ClientPreamble ‖ u16 32 ‖ trial msg1                  (58 bytes)
+selection      = "GLD2" ‖ u16 version ‖ u16 status                     (8 bytes)
+```
+
+For a 3/2 offer the first 26 bytes are fixed. Append the fresh 32-byte trial public key.
+
+```
+47 4c 44 32 03 00 02 00   00 00 00 00 00 00 00 00   00 00 00 00 00 00 00 00   20 00
+```
+
+Keep §1.2 admission and §2.5 limits. Check the preamble, range and trial frame length
+before doing DH or KEM work. Reject malformed offers, including `min = 0`, `min > max` or a trial msg1
+length other than 32. A host may still close for lack of a slot or refuse a throttled peer
+early. A nonzero status ends the attempt as in §1.2. It is unauthenticated. On success the
+host **must select the highest common revision**. A viewer rejects an unknown selection or
+one outside its offer.
+
+| Viewer offer (max/min) | v2-only host | v3 host |
+|----|----|----|
+| 2/2 | 2 | 2 |
+| 3/2 | 2 | 3 |
+| 4/2 | 2 | 3 |
+
+Send zeros in the 16 reserved bytes. Accept and authenticate the actual bytes received,
+even if nonzero. Select `min(max, 3)` if it is at least `max(min, 2)`. Otherwise refuse
+with status 1 and highest revision 3. Ignore the version field for statuses 2 and 3.
+The legacy reply to a v1 viewer still reports 2 (§2.6). Revision 4 is unassigned.
+Only record the negotiated revision as authenticated after the handshake succeeds.
+
+- **2** — Continue the trial XX handshake. The host sends `47 4c 44 32 02 00 00 00` and
+  framed v2 msg2 together (§1.2). Use the original 24 bytes as the prologue even for a
+  3/2 offer. The v2 framing and 1024-byte limit still apply.
+- **3** — The host sends only `47 4c 44 32 03 00 00 00` and waits. Discard the trial Noise
+  state. Start a fresh XXhfs handshake on the same stream. Each side uses the exact bytes
+  it sent or received for the **66-byte prologue** `offer ‖ selection`, including the trial
+  length and public key, with no other prefix. The trial secret has no further use.
+
+Never retry with a reduced offer, including after refusal, timeout, disconnect or provider
+failure. Changing a 3/2 offer to 2/2 breaks transcript authentication even on the v2 path.
+Changing the selected revision makes the peers run different handshakes. A network peer
+can still interrupt a session. No minimum revision is stored with a pin. An older binary
+with the same identity can still complete v2.
+
+#### XXhfs wire sequence
+
+Use [Noise revision 34](https://noiseprotocol.org/noise.html) with the XXhfs pattern from
+[Noise HFS revision 1](https://github.com/noiseprotocol/noise_hfs_spec/blob/025f0f60cb3b94ad75b68e3a4158b9aac234f8cb/noise_hfs.md),
+an **unofficial draft** dated 2018-11-17. Glide fixes the KEM name and the exact ASCII
+protocol name `Noise_XXhfs_25519+MLKEM768_ChaChaPoly_SHA256` (no terminator). Initialize
+`h` and `ck` to SHA-256 of that name (longer than 32 bytes), then `MixHash` the prologue once.
+Generate fresh independent X25519 ephemerals for both sides and a fresh ML-KEM key pair for
+the viewer. Never reuse the trial ephemeral.
+
+```
+viewer → host   offer
+host → viewer   selection (3, 0)
+viewer → host   u16 1216 ‖ msg1                 -> e, e1
+host → viewer   u16 1235 ‖ msg2                 <- e, ee, ekem1, s, es
+viewer → host   u16 len  ‖ msg3                 -> s, se
+                ---- v2 transport records (§2) from here ----
+```
+
+Lengths count only the Noise message. Require **exactly 1216 and 1235 bytes** for msg1 and
+msg2 respectively. Check each length before allocating or reading its body. These are the
+only exceptions to the 1024-byte limit. Read across stream fragments and leave any following
+record for §2. There is no second HostPreamble. The exchange adds one round trip and 2322
+bytes over v2 (1218 for the new first message with its length and 1104 more in msg2). Keep
+the existing pre-authentication deadline and slot through the extra round trip.
+On the LAN the two-second initial offer limit does not restart. The host waits for
+the new msg1 within the five-second total budget. As in v2, the Mac host allows ten
+seconds total on already connected reverse and bridge sockets to cover the time
+spent in the viewer's accept queue. An inbound peer that stalls or leaves after
+selection counts as a failed attempt (§2.5). Before encapsulation, check the host's
+pause and network policies again. Close without charging if the host now refuses
+the connection. Read the current pairing state for msg2. Measure round-trip time
+from msg2 to msg3, excluding the extra exchange.
+
+Both update helpers perform the same exchange through msg2 to check the host's
+pinned identity. An older helper still offers 2/2 when checking a newer host.
+Keep that path to avoid rolling back a successful upgrade.
+
+Offsets start at zero within each Noise message and include both endpoints. The 66-byte
+prologue includes the trial length as part of `offer`. The three length prefixes below
+stay outside Noise.
+
+| Message | Length bytes (hex) | Wire fields in order |
+|----|----|----|
+| msg1 | `c0 04` | 0–31 viewer ephemeral, 32–1215 ML-KEM encapsulation key |
+| msg2 | `d3 04` | 0–31 host ephemeral, 32–1135 encrypted KEM ciphertext, 1136–1183 encrypted host static, 1184–1234 encrypted HostInfo |
+| msg3 | `u16 len` | 0–47 encrypted viewer static, 48 through the end encrypted viewer payload |
+
+1. **msg1** carries the viewer's 32-byte ephemeral X25519 public key, then `e1`. Apply
+   `EncryptAndHash` to the 1184-byte ML-KEM encapsulation key. It goes in clear because
+   there is no cipher key yet. Process the empty Noise payload too, including its hash step.
+2. **msg2** starts with the host's 32-byte ephemeral X25519 public key. After `ee`, the host
+   encapsulates to the viewer's validated key. For `ekem1` it calls `EncryptAndHash` on
+   the 1088-byte KEM ciphertext (1104 bytes on the wire). The viewer calls
+   `DecryptAndHash` before decapsulating. Both call `MixKey` on the 32-byte KEM shared
+   secret **before** `s`. Then come the encrypted host static key (48 bytes), `es` and
+   the encrypted §1.3 payload (35 bytes plus a 16-byte tag). Require exactly 35 plaintext
+   bytes starting with `03 00` (`HostInfo.version = 3`). Check the host key and pairing
+   policy before msg3.
+3. **msg3** uses the existing encrypted viewer static key and §1.3 payload, with the
+   1024-byte frame limit. Finish with §1.4 `Split()` and take `h` after msg3. Keep the
+   `glide-v2 pair commit` and `glide-v2 sas` labels and §2.4 confirmation rules. The SAS
+   uses this handshake's `h`. Pins stay X25519 and need no rotation. `ClientHello`,
+   `FilesHello` and `ServerHello` still carry version **2**.
+
+Use an established [FIPS 203 ML-KEM-768](https://csrc.nist.gov/pubs/fips/203/final) provider.
+Reject noncanonical encapsulation keys and all-zero DH outputs. An invalid full-length KEM
+ciphertext can yield a replacement secret through implicit rejection. Decapsulation alone
+cannot establish success. Require the subsequent Noise authentication checks and the existing
+peer authorization checks. On any error close and discard the failed state without exposing
+its keys or accepting application data.
+
+#### Threat model and review limits
+
+The goal is confidentiality of a completed v3 session against a passive observer who records
+it now and can recover X25519 secrets later. It depends on the security of ML-KEM-768, the
+Noise HFS construction and the symmetric primitives, as well as fresh randomness and
+uncompromised endpoints. Authentication remains classical. An active quantum adversary
+able to defeat X25519 during the exchange is outside this model. Earlier recordings and
+sessions that select 2 get no additional protection. Traffic sizes, timing and routing
+metadata remain observable.
+
+- Cloud carries the handshake and records as an ordered byte stream across relay frames.
+  Its control plane, tickets and grant checks are unchanged. Each endpoint still requires
+  the key named for the other by the grant. Away retains its own tunnel keys and paired-only
+  admission. Neither carrier permits pairing.
+- UDP video (§9.1) uses independent random path keys delivered in session records.
+  Secure Screens (§10.2) keeps its separate classical broker handshake. Only the outer
+  session carrying its bytes can negotiate this revision.
+
+The combined construction has no published proof. The HFS draft is unstable. This revision fixes the bytes above even if the draft changes.
+FIPS 203 specifies the primitive. It does not validate a provider build or this protocol. The Rust
+[`ml-kem` 0.3.8 package](https://github.com/RustCrypto/KEMs/blob/9bcd024f0d18641e967ce1e05e86acad31b4ddaf/ml-kem/README.md#L56-L60)
+reports no independent audit. The vectors (§4) check interoperability only. Release
+requires cross-implementation testing and independent review of the handshake and its
+integration, including provider use and failure handling.
 
 ## 2. Record layer and authentication
 
@@ -337,6 +494,13 @@ NNNNNN`); a typed code is compared by the host, so a mismatch declines (AuthResu
   confirmed (see Contention/Closing above).
 
 ### 2.5 Rate limiting
+
+For both revisions 2 and 3, a direct inbound LAN viewer has two seconds to send
+its entire 58-byte offer. This limit is new on the Mac and includes older viewers.
+It runs inside the five-second authentication budget (§1.5). A timeout, reset
+or hangup after admission counts even if the host is now paused. A host that
+closes the connection because its policy changed at the check before msg2
+does not count that refusal against the viewer.
 
 The host counts failed attempts per address (IPv4-mapped IPv6 as IPv4): handshake errors,
 timeouts, AuthResult 1–4, a viewer hanging up after msg2 (not AuthResult 5, and not a pairing
@@ -1439,8 +1603,19 @@ UpdateState {downloading, 40 %, 1.3.0}  4a 02 28 05 00 31 2e 33 2e 30
   cleaning, generated by `tools/glide_clipboard.py --vectors`; CI regenerates and compares it, and
   `glide-selftest` and `cargo test` check it.
 
-Swift replays both transcripts as host and as viewer byte for byte; Rust replays the Python one;
+Swift replays both v2 transcripts as host and as viewer byte for byte; Rust replays the Python one;
 `tools/gen_vectors.py --check docs/test-vectors-rust.json` replays the Rust one in Python.
+
+**Unreleased v3 fixtures (§1.5).** Keep the v2 and `GLS1` vectors unchanged. All inputs in
+these additional fixtures, including private keys, are public test data.
+
+- `docs/mlkem768-vectors.json` is a NIST ACVP ML-KEM-768 **key generation** case
+  (`tgId` 2, `tcId` 26). The seed `d ‖ z` must produce the encapsulation key `ek`.
+- `docs/xxhfs-vectors.json` specifies a separate Glide pairing transcript from the Python
+  reference. Replay the captured KEM ciphertext with the fixture key. A fresh randomized
+  encapsulation will differ. Compare the offer, selection, prologue, three Noise messages,
+  final hash, both transport keys, commitment, SAS and records across Python, Rust and Swift.
+  Fixed inputs and replay of the captured secret belong only in tests.
 
 ## 5. Clipboard sync (v1.1)
 
@@ -2801,8 +2976,9 @@ each stream: this section describes one of them, and its messages are about that
    section and its switch is on (§9.9).
 2. The host offers a path with `UdpOffer` only if the viewer set bit 19, its own switch is on, it
    has a bound UDP socket, and the session is **direct**: not relayed by Glide Cloud
-   (ENTERPRISE.md) and not reached over a loopback peer address. The first offer follows
-   `ServerHello` and the other caps messages.
+   (ENTERPRISE.md) and not reached over a loopback peer address. For Away, judge the tunnel's
+   direct path instead of its local bridge ([Away §4.5](AWAY_PROTOCOL.md#45-udp-video-on-the-direct-path)).
+   The first offer follows `ServerHello` and the other caps messages.
 3. The viewer answers every `UdpOffer` with a `UdpAnswer`. Status 0 accepts: the viewer has bound
    a UDP socket of the same address family as the TCP connection, on any port, and reports that
    port. Status 1 declines; the video stays on TCP. A viewer that accepts a new offer while it
@@ -2829,8 +3005,9 @@ each stream: this section describes one of them, and its messages are about that
   the host's UDP socket. A host serves every session from one socket and drops a datagram whose
   `conn_id` it doesn't know before any crypto.
 - `key_h2c` and `key_c2h` are fresh 32-byte keys from the CSPRNG, one per direction and per path.
-  They travel inside the TCP session's records, so they're as secret and authentic as the session
-  itself. Neither depends on the Noise keys.
+  The host sends them in an encrypted `UdpOffer` record. The selected handshake (§1) protects
+  that delivery. Neither key is derived from Noise. The datagrams themselves use §9.2 even
+  with the proposed v3 handshake or on an Away direct path.
 - `max_datagram` is the largest UDP payload either side sends on the path, in bytes. Version 1
   hosts send **1200**: that fits the IPv6 minimum MTU (1280), and so Tailscale and other tunnels,
   with no path MTU discovery.
@@ -3194,7 +3371,10 @@ text only.
 
 ### 10.2 Inner handshake
 
-As in §1 and §2.1, with these differences:
+Use the original XX exchange (§1.1–1.4) and §2.1 with the differences below. The proposed
+v3 negotiation (§1.5) applies only to the ordinary viewer–agent session that carries
+`SecureData`. The agent terminates that session and can record the inner stream. Protection
+against that agent still depends on the separate classical viewer–broker handshake.
 
 - Both preambles start with `"GLS1"` instead of `"GLD2"`, and the versions are 1.
 - The Noise prologue is the 23 ASCII bytes `glide secure screens v1`, then the 24-byte ClientPreamble. A

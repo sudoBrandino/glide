@@ -9,7 +9,10 @@ let package = Package(
         .executable(name: "glide-probe", targets: ["glide-probe"]),
     ],
     targets: [
-        .target(name: "GlideCore"),
+        .target(name: "CGlideMLKEM", path: "Sources/GlideCore/CGlideMLKEM", sources: ["GlideMLKEM.c"],
+                cSettings: [.headerSearchPath("mlkem")],
+                linkerSettings: [.linkedFramework("Security", .when(platforms: [.macOS]))]),
+        .target(name: "GlideCore", dependencies: ["CGlideMLKEM"], exclude: ["CGlideMLKEM"]),
         // Objective-C shim for the private CGVirtualDisplay classes (runtime lookup, no private
         // symbols linked; docs/VIRTUAL_DISPLAY.md). Builds with the Command Line Tools.
         .target(name: "CGlideVirtualDisplay",

@@ -431,6 +431,7 @@ final class FilesLink {
         case let .serverHello(_, name, _):
             guard door.helloSent, !door.open else { return ch.close() }
             door.open = true
+            if let revision = ch.handshakeVersion { viewerLog("viewer handshake v\(revision)") }
             ch.maxRecordBytes = RecordCipher.maxRecord
             lastPong.now()
             DispatchQueue.main.async { [weak self] in self?.greeted(now, CloudText.deviceName(name)) }

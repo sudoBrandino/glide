@@ -774,10 +774,10 @@ private func exchangeTests() {
     if let held { close(held) }
 }
 
-/// The knock against a host that is only its first two messages.
+/// The knock stops once the host has authenticated msg2, in either handshake revision.
 private func knockTests() {
     let id = Curve25519.KeyAgreement.PrivateKey(), key = GlideHandshake.fingerprint(id.publicKey.rawRepresentation)
-    func host(_ answer: @escaping (Data) -> Data) -> UInt16 {
+    func host(_ suite: GlideHandshake.Suite = .session, answer: ((Data) -> Data)? = nil) -> UInt16 {
         #if canImport(Darwin)
         let kind = SOCK_STREAM
         #else
@@ -793,24 +793,38 @@ private func knockTests() {
         }
         Thread.detachNewThread {
             let c = accept(s, nil, nil)
-            var buf = [UInt8](repeating: 0, count: 200), got = Data()
-            while got.count < GlideHandshake.clientPreambleSize + 2 + 32 { let n = recv(c, &buf, buf.count, 0); if n <= 0 { break }; got.append(contentsOf: buf[..<n]) }
-            let out = answer(got)
-            _ = out.withUnsafeBytes { send(c, $0.baseAddress, out.count, 0) }
-            close(c)
-            close(s)
+            defer { close(c); close(s) }
+            func read(_ n: Int) -> Data {
+                var buf = [UInt8](repeating: 0, count: 200), got = Data()
+                while got.count < n {
+                    let count = recv(c, &buf, min(n - got.count, buf.count), 0)
+                    if count <= 0 { break }
+                    got.append(contentsOf: buf[..<count])
+                }
+                return got
+            }
+            func write(_ out: Data) {
+                _ = out.withUnsafeBytes { send(c, $0.baseAddress, out.count, 0) }
+            }
+            let got = read(58)
+            if let answer { write(answer(got)); return }
+            guard let h = try? GlideHandshake.Host(suite, identity: id, preamble: got.prefix(24), msg1: Data(got.dropFirst(26))) else { return }
+            if let selection = h.selection {
+                write(selection)
+                let first = read(1218)
+                guard first.prefix(2) == Data([0xc0, 0x04]), (try? h.readHybridMsg1(Data(first.dropFirst(2)))) != nil else { return }
+            }
+            if let second = try? h.writeMsg2(flags: 0) { write(second) }
         }
         return UInt16(bigEndian: a.sin_port)
     }
     func standing(_ port: UInt16, _ key: String) -> UpdateStanding { var s = UpdateStanding(); (s.port, s.key) = (port, key); return s }
-    let good: (Data) -> Data = { got in
-        let n = GlideHandshake.clientPreambleSize
-        guard let h = try? GlideHandshake.Host(identity: id, preamble: got.prefix(n), msg1: Data(got.dropFirst(n + 2))), let m = try? h.writeMsg2(flags: 0) else { return Data() }
-        return m
-    }
-    check(UpdateKnock.locked(out: standing(host(good), key)) == nil, "a viewer gets in")
-    check(UpdateKnock.locked(out: standing(host(good), "0000")) != nil, "another host answers")
+    check(UpdateKnock.locked(out: standing(host(), key)) == nil, "the updater verifies a v3 host")
+    check(UpdateKnock.locked(out: standing(host(.legacySession), key)) == nil, "the updater verifies a v2 host")
+    check(UpdateKnock.locked(out: standing(host(), "0000")) != nil, "another host answers")
     check(UpdateKnock.locked(out: standing(host { _ in GlideHandshake.hostPreamble(status: GlideHandshake.statusRateLimited) }, key)) == nil, "a host that is careful is a host")
+    check(UpdateKnock.locked(out: standing(host { _ in GlideHandshake.hostPreamble(status: GlideHandshake.statusPaused) }, key)) != nil, "a paused host refused the proof")
+    check(UpdateKnock.locked(out: standing(host { _ in GlideHandshake.hostPreamble(status: 0) }, key)) != nil, "a selection alone does not prove the host key")
     check(UpdateKnock.locked(out: standing(host { _ in Data("HTTP/1.1 200 OK".utf8) }, key)) != nil, "something else answers")
     check(UpdateKnock.locked(out: standing(host { _ in Data() }, key)) != nil && UpdateKnock.locked(out: standing(1, key)) != nil, "nobody answers")
 }

@@ -1,11 +1,11 @@
-//! TCP transport: connect + v2 handshake (Noise XX, key pinning, pairing — docs/PROTOCOL.md
+//! TCP transport: connect + session handshake (Noise XX or XXhfs, key pinning, pairing — docs/PROTOCOL.md
 //! §1–2), a shared encrypted writer (single send counter), a dedicated receive thread, and a
 //! 1 Hz ping thread with RTT / clock-offset tracking. Platform independent (std::net only).
 
 use crate::util::StopFlag;
 use crate::crypto::{CryptoError, Opener, Sealer};
 use crate::handshake::{
-    commitment, fingerprint, parse_host_preamble, sas_code, sas_text, HsError, ViewerHandshake, HOST_PREAMBLE_LEN, VIEWER_FLAG_PAIR_REQUEST,
+    commitment, fingerprint, read_msg2_frame, sas_code, sas_text, HsError, ViewerHandshake, HOST_PREAMBLE_LEN, VIEWER_FLAG_PAIR_REQUEST,
 };
 use crate::identity::Identity;
 use crate::protocol::{ClientMsg, HostMsg, VideoConfig};
@@ -824,7 +824,7 @@ impl ConnectError {
                 format!("{host} closed the connection before the handshake. Check that Glide accepts LAN connections and that the address and port are correct")
             }
             ConnectError::Refused { status: 1, version } => {
-                format!("{host} speaks Glide protocol v{version}; this viewer speaks v{} — update the older side", crate::handshake::VERSION)
+                format!("{host} and this viewer could not agree on a Glide handshake version (host reported v{version}). Update the older side")
             }
             ConnectError::Refused { status: 2, .. } => format!("{host} isn't accepting connections. Resume Glide there if paused, or ask its administrator about local access"),
             ConnectError::Refused { status: 3, .. } => format!("{host} blocked new attempts after too many failures. Wait a moment before trying again"),
@@ -931,10 +931,34 @@ pub fn parse_addr(s: &str) -> String {
     }
 }
 
-/// The handshake up to the host's key: -> ClientPreamble, msg1; <- HostPreamble, msg2. Nothing
-/// about this viewer is sent yet (Noise XX sends the initiator's static key in msg3).
-fn read_host_key(stream: &mut TcpStream, hs: &mut ViewerHandshake, preauth: Instant) -> Result<([u8; 32], crate::handshake::HostInfo), ConnectError> {
-    if let Err(e) = stream.write_all(&hs.first_flight()) {
+/// The handshake's additional writes share the read deadline, including after short writes.
+/// Restore the socket's timeout for subsequent user confirmation and streaming.
+pub(crate) fn write_handshake(mut s: &TcpStream, mut data: &[u8], until: Instant) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    let previous = s.write_timeout()?;
+    let result = (|| {
+        while !data.is_empty() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            s.set_write_timeout(Some(left.max(Duration::from_millis(1))))?;
+            match s.write(data) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(n) => data = &data[n..],
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    })();
+    result.and(s.set_write_timeout(previous))
+}
+
+/// Shared by every viewer path and the update probe. The optional XXhfs exchange uses the
+/// original deadline. Neither pattern sends the viewer's static identity until msg3.
+pub(crate) fn read_host_key(stream: &mut TcpStream, hs: &mut ViewerHandshake, preauth: Instant) -> Result<([u8; 32], crate::handshake::HostInfo), ConnectError> {
+    if let Err(e) = write_handshake(stream, &hs.first_flight(), preauth) {
         // Already closed by the peer (e.g. a connection the Mac gave up on while it waited in
         // the listen backlog): like closing before the preamble, nothing came from the host.
         return Err(if is_eof(&e) || e.kind() == std::io::ErrorKind::BrokenPipe { ConnectError::ClosedBeforeHandshake } else { ConnectError::Io(e) });
@@ -958,13 +982,18 @@ fn read_host_key(stream: &mut TcpStream, hs: &mut ViewerHandshake, preauth: Inst
         return Err(ConnectError::HostIsV1);
     }
     reading.read_exact(&mut pre[4..]).map_err(closed)?;
-    let version = match parse_host_preamble(&pre) {
+    let (version, extra) = match hs.read_selection(&pre) {
         Ok(v) => v,
         Err(HsError::BadMagic { v1: true }) => return Err(ConnectError::HostIsV1),
         Err(HsError::Status { version, status }) => return Err(ConnectError::Refused { status, version }),
         Err(e) => return Err(ConnectError::Handshake(e)),
     };
-    let msg2 = read_frame(&mut timed(stream, preauth))?;
+    if let Some(msg1) = extra {
+        write_handshake(stream, &msg1, preauth)?;
+    }
+    let msg2 = read_msg2_frame(&mut timed(stream, preauth), version).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::InvalidData { ConnectError::Protocol(e.to_string()) } else { ConnectError::Io(e) }
+    })?;
     hs.read_msg2(&msg2, version).map_err(ConnectError::Handshake)
 }
 
@@ -982,19 +1011,6 @@ pub fn check_host_key(mut stream: TcpStream, pinned: [u8; 32], timeout: Duration
         (presented, _) if presented == pinned => Ok(()),
         (presented, _) => Err(ConnectError::HostKeyChanged { pinned, presented }),
     }
-}
-
-/// One `u16 length || message` handshake frame.
-fn read_frame(r: &mut impl Read) -> Result<Vec<u8>, ConnectError> {
-    let mut len = [0u8; 2];
-    r.read_exact(&mut len)?;
-    let n = u16::from_le_bytes(len) as usize;
-    if n > crate::handshake::MAX_HANDSHAKE_MSG {
-        return Err(ConnectError::Protocol(format!("handshake message too large ({n} bytes)")));
-    }
-    let mut m = vec![0u8; n];
-    r.read_exact(&mut m)?;
-    Ok(m)
 }
 
 /// Largest record body before the session is authenticated (ServerHello carries a name; the
@@ -1335,7 +1351,7 @@ impl Connection {
         if !pairing {
             out.extend(sealer.seal(&hello.encode()));
         }
-        stream.write_all(&out)?;
+        write_handshake(&stream, &out, preauth)?;
         let mut reader = BufReader::with_capacity(1 << 20, stream.try_clone().map_err(ConnectError::Io)?);
         let mut buf = Vec::new();
         let mut hello_deadline = preauth;
@@ -1448,6 +1464,7 @@ impl Connection {
         reader.get_ref().set_read_timeout(Some(STREAM_READ_TIMEOUT)).map_err(ConnectError::Io)?;
         let sender = Sender::new(stream, sealer, WRITE_TIMEOUT).map_err(ConnectError::Io)?;
         turn.won()?;
+        crate::viewer_log!("authenticated session handshake revision {}", info.version);
         Ok(Connection {
             sender,
             host_name,
@@ -1853,15 +1870,58 @@ pub(crate) mod tests {
     #[test]
     fn key_check_hangs_up_before_msg3() {
         let host = Identity::generate();
-        let (r, out) = check_dialed(HostCfg::new(host.clone()), host.public());
-        assert!(r.is_ok(), "{r:?}");
-        assert!(matches!(&out, Outcome::Closed(why) if why.starts_with("viewer left before msg3")), "nothing about this PC is sent: {out:?}");
-        let other = Identity::generate();
-        let (r, out) = check_dialed(HostCfg::new(other.clone()), host.public());
-        assert!(matches!(r, Err(ConnectError::HostKeyChanged { presented, .. }) if presented == other.public()), "{r:?}");
-        assert!(matches!(out, Outcome::Closed(_)));
+        for legacy in [true, false] {
+            let (r, out) = check_dialed(HostCfg { legacy, ..HostCfg::new(host.clone()) }, host.public());
+            assert!(r.is_ok(), "{r:?}");
+            assert!(matches!(&out, Outcome::Closed(why) if why.starts_with("viewer left before msg3")), "nothing about this PC is sent: {out:?}");
+            let other = Identity::generate();
+            let (r, out) = check_dialed(HostCfg { legacy, ..HostCfg::new(other.clone()) }, host.public());
+            assert!(matches!(r, Err(ConnectError::HostKeyChanged { presented, .. }) if presented == other.public()), "{r:?}");
+            assert!(matches!(out, Outcome::Closed(_)));
+        }
         let (r, _) = check_dialed(HostCfg { status: 3, ..HostCfg::new(host.clone()) }, host.public());
         assert!(matches!(r, Err(ConnectError::Refused { status: 3, .. })), "{r:?}");
+    }
+
+    #[test]
+    fn probe_rejects_bad_hybrid_length_without_reading_or_retrying() {
+        use crate::handshake::{host_preamble, read_fixed_frame, HFS_MSG1_LEN, HFS_MSG2_LEN, HFS_VERSION, ST_OK};
+        for size in [HFS_MSG2_LEN - 1, HFS_MSG2_LEN + 1] {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap();
+            let h = thread::spawn(move || {
+                let mut s = TcpStream::connect(addr).unwrap();
+                s.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+                let mut offer = [0; 58];
+                s.read_exact(&mut offer).unwrap();
+                assert_eq!(&offer[..24], &crate::handshake::client_preamble());
+                for byte in host_preamble(HFS_VERSION, ST_OK) {
+                    s.write_all(&[byte]).unwrap();
+                }
+                read_fixed_frame(&mut s, HFS_MSG1_LEN).unwrap();
+                s.write_all(&(size as u16).to_le_bytes()).unwrap();
+                assert_eq!(s.read(&mut [0]).unwrap(), 0, "no retry or identity after a malformed length");
+            });
+            let result = check_host_key(l.accept().unwrap().0, [0; 32], HANDSHAKE_TIMEOUT);
+            assert!(matches!(result, Err(ConnectError::Protocol(_))), "{result:?}");
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn handshake_write_respects_expired_deadline_and_restores_timeout() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (mut other, _) = l.accept().unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        let before = s.write_timeout().unwrap();
+        let e = write_handshake(&s, &[1], Instant::now()).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        write_handshake(&s, &[2], Instant::now() + HANDSHAKE_TIMEOUT).unwrap();
+        assert_eq!(s.write_timeout().unwrap(), before);
+        let mut b = [0];
+        other.read_exact(&mut b).unwrap();
+        assert_eq!(b, [2]);
     }
 
     #[derive(Clone, Default)]
@@ -1972,14 +2032,15 @@ pub(crate) mod tests {
     #[test]
     fn paired_viewer_connects_without_prompt() {
         let (host, viewer) = (Identity::generate(), Identity::generate());
-        let mut cfg = HostCfg::new(host.clone());
-        cfg.paired = vec![viewer.public()];
-        let ui = TestUi::new(true);
-        let (r, out) = run(cfg, &auth(&viewer, Some(host.public()), ui.clone()));
-        let c = r.unwrap();
-        assert_eq!((c.host_name.as_str(), c.host_key, c.paired), ("fake", host.public(), false));
-        assert_eq!(out, Outcome::Streaming { viewer_key: viewer.public(), name: "test-pc".into(), paired_now: false });
-        assert!(ui.shown.lock().unwrap().is_empty(), "no pairing prompt for a pinned host");
+        for legacy in [true, false] {
+            let cfg = HostCfg { legacy, paired: vec![viewer.public()], ..HostCfg::new(host.clone()) };
+            let ui = TestUi::new(true);
+            let (r, out) = run(cfg, &auth(&viewer, Some(host.public()), ui.clone()));
+            let c = r.unwrap();
+            assert_eq!((c.host_name.as_str(), c.host_key, c.paired), ("fake", host.public(), false));
+            assert_eq!(out, Outcome::Streaming { viewer_key: viewer.public(), name: "test-pc".into(), paired_now: false });
+            assert!(ui.shown.lock().unwrap().is_empty(), "no pairing prompt for a pinned host");
+        }
     }
 
     #[test]
@@ -2277,6 +2338,17 @@ pub(crate) mod tests {
         // 0.8 has one app on the Mac: no "Glide Host" in what the user reads.
         assert!(!ConnectError::HostIsV1.user_message("mac").contains("Glide Host"));
         assert!(ConnectError::HostIsV1.user_message("mac").ends_with("Update Glide there"));
+        // Unsupported version reports the highest supported handshake revision.
+        for legacy in [false, true] {
+            let mut cfg = HostCfg::new(host.clone());
+            cfg.status = crate::handshake::ST_UNSUPPORTED_VERSION;
+            cfg.legacy = legacy;
+            let (r, _) = run(cfg, &auth(&viewer, None, TestUi::new(true)));
+            let e = r.err().unwrap();
+            let highest = if legacy { 2 } else { 3 };
+            assert!(matches!(e, ConnectError::Refused { status: 1, version } if version == highest));
+            assert!(e.user_message("mac").contains(&format!("host reported v{highest}")));
+        }
         // rate limited / paused
         for st in [crate::handshake::ST_RATE_LIMITED, crate::handshake::ST_PAUSED] {
             let mut cfg = HostCfg::new(host.clone());

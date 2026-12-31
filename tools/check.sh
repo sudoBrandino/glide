@@ -106,6 +106,8 @@ vector_check() {
   t="$(mktemp -d)"
   trap 'rm -rf "$t"' RETURN
   python3 tools/glide_noise.py >/dev/null
+  python3 tools/test_glide_mlkem.py
+  python3 tools/test_xxhfs.py
   python3 tools/gen_vectors.py "$t/v.json" >/dev/null
   cmp "$t/v.json" docs/test-vectors.json
   python3 tools/gen_vectors.py --check docs/test-vectors-rust.json >/dev/null

@@ -9,7 +9,8 @@ import GlideCore
 // reference encodings of PROTOCOL.md §3–6. Each input is mutated (bit flips, boundary integers,
 // truncation, insertion, splicing) and fed to the decoders; the property is "throws or returns",
 // never a trap. Decoded values must re-encode to something that decodes again, and sanitized file
-// names must be safe. Deterministic: GLIDE_FUZZ_SEED / GLIDE_FUZZ_ITERS reproduce or extend a run.
+// names must be safe. GLIDE_FUZZ_SEED / GLIDE_FUZZ_ITERS reproduce or extend the mutation
+// schedule. The in-memory session exchanges use fresh keys.
 
 /// SplitMix64: tiny, seedable, identical on every platform.
 struct FuzzRNG {
@@ -105,6 +106,70 @@ func componentIsSafe(_ c: String) -> Bool {
     guard !c.isEmpty, c != ".", c != "..", c.utf8.count <= FileNames.maxComponentBytes + 1 else { return false }  // +1: step 5 "_"
     guard let last = c.unicodeScalars.last, last != ".", last != " " else { return false }
     return !c.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F || bad.contains($0.value) }
+}
+
+/// Mutate one body per exchange so earlier messages always reach the intended reader.
+/// A changed msg1 may parse and reach encapsulation, but cannot authenticate on the viewer.
+private func fuzzSessionFrames(_ suite: GlideHandshake.Suite, iters: Int, corpus: [Data], rng: inout FuzzRNG) throws {
+    typealias G = GlideHandshake
+    let vk = Curve25519.KeyAgreement.PrivateKey(), hk = Curve25519.KeyAgreement.PrivateKey()
+    let hybrid = suite.version == G.hybridVersion
+    let rounds = 10 + min(iters, 128) // Bound fresh key generation even on extended fuzz runs.
+    var controls = 0
+    for i in 0..<(rounds * 3) {
+        fuzzIteration = i
+        let target = i % 3 + 1
+        var changed = false, wrongLength = false
+        func input(_ number: Int, _ body: Data, _ lengths: ClosedRange<Int>) -> Data {
+            guard number == target else { return body }
+            var m = Data(body)
+            switch i / 3 {
+            case 0: break // clean control for each reader
+            case 1: m.removeLast()
+            case 2: m.append(0)
+            case 3: m = Data()
+            case 4: m = Data(count: 1)
+            case 5: m = Data(count: 1024)
+            case 6: m = Data(count: 1025)
+            case 7: m = Data(count: Int(UInt16.max))
+            case 8: m[m.count / 2] ^= 1 // inside the v3 KEM public key or encrypted ciphertext
+            case 9: m[m.count - 1] ^= 1 // v3 msg2 still reaches decapsulation
+            default: m = mutate(m, &rng, corpus: corpus)
+            }
+            changed = m != body
+            wrongLength = !lengths.contains(m.count)
+            return m
+        }
+
+        do {
+            let viewer = G.Viewer(suite, identity: vk, name: "fuzz")
+            let offer = viewer.firstFlight(), trial = offer.dropFirst(26)
+            let host = try G.Host(identity: hk, preamble: offer.prefix(24),
+                                  msg1: hybrid ? trial : input(1, trial, 32...32))
+            guard host.version == suite.version else { throw G.HandshakeError.versionMismatch }
+            if let reply = host.selection {
+                guard let first = try viewer.readSelection(reply) else { throw G.HandshakeError.versionMismatch }
+                try host.readHybridMsg1(input(1, first.dropFirst(2), 1216...1216))
+            }
+            let reply = try host.writeMsg2(flags: 1)
+            if !hybrid { _ = try viewer.readSelection(reply.prefix(8)) }
+            let second = input(2, reply.dropFirst(hybrid ? 2 : 10), hybrid ? 1235...1235 : 1...1024)
+            _ = try viewer.readMsg2(second, preambleVersion: host.version)
+            let third = try viewer.writeMsg3(flags: 1)
+            _ = try host.readMsg3(input(3, third.dropFirst(2), 1...1024))
+            if changed {
+                check(false, "fuzz: v\(suite.version) accepted changed msg\(target) at iteration \(i)")
+                return
+            }
+            if i < 3 { controls += 1 }
+        } catch G.HandshakeError.malformed(let reason) {
+            // A size violation must fail in framing, before any Noise or provider operation.
+            if !wrongLength { throw G.HandshakeError.malformed(reason) }
+        } catch {
+            if !changed || wrongLength { throw error }
+        }
+    }
+    check(controls == 3, "fuzz: v\(suite.version) msg1, msg2 and msg3, \(rounds) cases each, frame limits and authentication")
 }
 
 func fuzzTests(vectorsDir docs: URL) {
@@ -282,6 +347,7 @@ func fuzzTests(vectorsDir docs: URL) {
         // Viewer: a mutated msg2 after its own msg1.
         let v = GlideHandshake.Viewer(identity: identity, name: "fuzz")
         _ = v.firstFlight()
+        _ = try? v.readSelection(GlideHandshake.hostPreamble(version: 2, status: 0))
         _ = try? v.readMsg2(mutate(f.msg2, &rng, corpus: msgCorpus), preambleVersion: 2)
         // Records: any mutation must fail authentication.
         if let body = recordBodies.randomElement(using: &rng) {
@@ -290,6 +356,13 @@ func fuzzTests(vectorsDir docs: URL) {
         }
     }
     check(hsOK >= 0, "fuzz: \(iters) mutated handshakes/records, no trap, no forged record accepted")
+
+    var sessionRNG = FuzzRNG(state: fuzzSeed)
+    for suite in [GlideHandshake.Suite.legacySession, .session] {
+        fuzzStage = UnsafePointer(strdup("session v\(suite.version)"))
+        do { try fuzzSessionFrames(suite, iters: iters, corpus: msgCorpus, rng: &sessionRNG) }
+        catch { check(false, "fuzz: v\(suite.version) frame validation at iteration \(fuzzIteration): \(error)") }
+    }
 
     // MARK: file names: mutated vector paths and random strings over a hostile alphabet
     fuzzStage = UnsafePointer(strdup("paths"))

@@ -331,6 +331,9 @@ pub(crate) struct Shared {
     pub(crate) pin_fallback: Option<String>,
     /// Current connection's writer; None while disconnected.
     pub(crate) sender: Mutex<Option<Sender>>,
+    /// The renderer can reject the initial codec before the input queue has its sender.
+    #[cfg(any(windows, test))]
+    pending_codec: Mutex<Option<crate::decoding::Next>>,
     pub(crate) clock: Mutex<Option<Arc<Mutex<ClockSync>>>>,
     /// Silence measured by the session thread, including the wait for the very first Pong.
     unanswered_us: AtomicU64,
@@ -511,6 +514,8 @@ impl Shared {
             pin_target: connector.pin_target.clone(),
             pin_fallback: connector.pin_fallback.clone(),
             sender: Mutex::new(None),
+            #[cfg(any(windows, test))]
+            pending_codec: Mutex::new(None),
             clock: Mutex::new(None),
             unanswered_us: AtomicU64::new(0),
             status: Mutex::new(Some(initial_status)),
@@ -824,6 +829,25 @@ impl Shared {
             let sent = *self.sent_view.lock().unwrap();
             self.send_view(sent);
         }
+    }
+
+    /// Keep the pending lock across the sender check. Either the renderer sees the
+    /// published sender, or Extras::ready takes its request after publication.
+    #[cfg(any(windows, test))]
+    pub(crate) fn codec_sender(&self, next: crate::decoding::Next) -> Option<Sender> {
+        use crate::decoding::Next;
+        let mut pending = self.pending_codec.lock().unwrap();
+        let sender = self.sender.lock().unwrap().clone();
+        if sender.is_none() && *pending != Some(Next::H264) {
+            // If HEVC itself failed, dropping only 4:4:4 won't help.
+            *pending = Some(next);
+        }
+        sender
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn take_pending_codec(&self) -> Option<crate::decoding::Next> {
+        self.pending_codec.lock().unwrap().take()
     }
 
     /// Send `msg` to the current connection, if there is one.
@@ -1976,6 +2000,9 @@ pub(crate) fn run_connection(s: &Session, mut conn: Connection, sk: SkSetup) -> 
     // New configuration: resets the base decoder and canvas (sharp layer follows via SharpLayerConfig).
     // Frames carry this connection's generation: a late callback from the last one is ignored.
     let generation = tx.reset_keyframe_requests();
+    // Discard any late request from the previous connection before starting this decoder.
+    #[cfg(any(windows, test))]
+    shared.take_pending_codec();
     tx.send(RenderCmd::Config { cfg, restart: false });
     shared.latency.lock().unwrap().reset();
     *shared.local_close.lock().unwrap() = None;
@@ -3183,6 +3210,25 @@ mod tests {
     }
 
     #[test]
+    fn decoder_fallback_survives_the_gap_before_sender_publication() {
+        use crate::decoding::Next;
+        let r = Rig::new(true, false);
+        let shared = &r.shared;
+        // Decoder creation can fail while the session is still setting up.
+        assert!(shared.codec_sender(Next::Fast).is_none());
+        assert_eq!(shared.take_pending_codec(), Some(Next::Fast));
+        assert!(shared.codec_sender(Next::H264).is_none());
+        assert!(shared.codec_sender(Next::Fast).is_none());
+        let sender = Sender::with_writer(Box::new(std::io::sink()), None, Sealer::new(&crate::handshake::random32()));
+        *shared.sender.lock().unwrap() = Some(sender);
+        // Ready takes the stronger request once. Later failures act immediately.
+        assert_eq!(shared.take_pending_codec(), Some(Next::H264));
+        assert_eq!(shared.take_pending_codec(), None);
+        assert!(shared.codec_sender(Next::H264).is_some());
+        assert_eq!(shared.take_pending_codec(), None);
+    }
+
+    #[test]
     fn input_batch_preserves_clicks_releases_and_connection_boundaries() {
         use InputCmd::{Close, Connected, Gate, Msg, NewHost};
         let r = Rig::new(true, false);
@@ -3523,6 +3569,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let session = {
             let (a, h, stop) = (accept(s, peer.ip(), &ctx).unwrap(), handover.clone(), stop.clone());
+            assert_eq!((a.handshake_version, a.hello.version), (crate::handshake::HFS_VERSION, 2));
             thread::spawn(move || run_busy(a, Some(h), stop))
         };
         r.until("the host has it", |_| settings::current(&theirs).link().as_ref() == Some(&server.link));
@@ -3549,6 +3596,7 @@ mod tests {
                 let (ctx, stop, over) = (ctx.clone(), stop.clone(), over.clone());
                 move |s, tunnel, viewer| {
                     let mut a = accept_away(s, &viewer, &ctx).unwrap();
+                    assert_eq!((a.handshake_version, a.hello.version), (crate::handshake::HFS_VERSION, 2));
                     a.away = Some(tunnel);
                     run_busy(a, Some(handover.clone()), stop.clone());
                     over.store(true, Ordering::SeqCst);

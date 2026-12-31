@@ -8,7 +8,7 @@ let coreFiles = [
     "AnnexB", "Away/AwayAddress", "Away/AwayCall", "Away/AwayCarrier", "Away/AwayFlow", "Away/AwayKeys", "Away/AwayLine", "Away/AwayLink", "Away/AwayLocal",
     "Away/AwayRanges", "Away/AwaySettings", "Away/AwaySockets", "Away/AwayStun", "Away/AwayTunnel", "Away/AwayWire", "Bytes", "Channel", "Cloud/CloudText", "Cloud/CloudTypes", "Cloud/CloudWebSocket", "Cloud/JSONValue", "ClipboardFormatted", "ClipboardLogic", "ClipboardPNG", "ClipboardTyping", "ConfigFile", "Crypto", "DialPolicy", "DirectWay", "DisplayModePolicy", "Displays", "DropFolder",
     "FileBacklog", "FileBrowser", "FileClipHost", "FileKept", "FileNames", "FilePaste", "FileTransfer", "FileWaits",
-    "FindAgain", "HIDKeymap", "HostInputGate", "InputLogic", "JitterBuffer", "KeptClips", "LogText", "MediaRecovery", "Messages", "Nearby", "Noise", "Pads", "Pairing", "Pins", "Power",
+    "FindAgain", "GlideMLKEM768", "HIDKeymap", "HostInputGate", "InputLogic", "JitterBuffer", "KeptClips", "LogText", "MediaRecovery", "Messages", "Nearby", "Noise", "Pads", "Pairing", "Pins", "Power",
     "SecureInputGate", "SecureLink", "SecureOuter", "SecureScreens", "SecureScreensText", "SecureWire", "SecurityKeys", "SessionLog", "SoundMessages",
     "SessionStats", "StreamLimits", "Streams", "Tailscale", "TouchPen", "Unfinished", "UdpVideo", "UdpVideoReceiver", "UdpViewer", "UpdateWire", "USBDriverIndex", "USBIP", "USBRedirect", "Version", "VideoBacklog", "VideoSendQueue", "ViewSize",
     "ViewerConfig", "ViewerDisplays", "ViewerFiles", "ViewerInput", "ViewerLogic", "ViewerPads", "ViewerPanes", "ViewerPower", "ViewerSessionOverlay", "ViewerShortcuts",
@@ -22,12 +22,12 @@ let core: [Target] = [
     .target(name: "Network", path: "Linux/Network"),
     .target(name: "DarwinStandIn", path: "Linux/DarwinStandIn"),
     .target(name: "CoreGraphics", path: "Linux/CoreGraphics"),
-    .target(name: "GlideCore", dependencies: standIns.map { .init(stringLiteral: $0) }, path: "Core", sources: coreFiles + ["Linux"],
+    .target(name: "GlideCore", dependencies: ["CGlideMLKEM"] + standIns.map { .init(stringLiteral: $0) }, path: "Core", sources: coreFiles + ["Linux"],
             swiftSettings: [.unsafeFlags(["-module-alias", "Darwin=DarwinStandIn", "-Xfrontend", "-import-module", "-Xfrontend", "Darwin"])]),
 ]
 #else
 let dependencies: [Package.Dependency] = []
-let core: [Target] = [.target(name: "GlideCore", path: "Core", sources: coreFiles + ["Audio", "OpusCodec", "SoundCodec", "UdpSocket", "ViewerSound"].map { "GlideCore/\($0).swift" })]
+let core: [Target] = [.target(name: "GlideCore", dependencies: ["CGlideMLKEM"], path: "Core", sources: coreFiles + ["Audio", "OpusCodec", "SoundCodec", "UdpSocket", "ViewerSound"].map { "GlideCore/\($0).swift" })]
 #endif
 
 let package = Package(
@@ -36,6 +36,9 @@ let package = Package(
     products: [.library(name: "GlideKit", targets: ["GlideKit", "GlideCore"])],
     dependencies: dependencies,
     targets: core + [
+        .target(name: "CGlideMLKEM", path: "Core/GlideCore/CGlideMLKEM", sources: ["GlideMLKEM.c"],
+                cSettings: [.headerSearchPath("mlkem")],
+                linkerSettings: [.linkedFramework("Security", .when(platforms: [.iOS, .macOS]))]),
         .target(name: "GlideKit", dependencies: ["GlideCore"]),
         .testTarget(name: "GlideKitTests", dependencies: ["GlideKit"]),
     ],

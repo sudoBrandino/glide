@@ -151,8 +151,8 @@ public final class SecureLink {
         guard !pairing || info.pairingOpen else { throw End.windowClosed }
         brokerKey = key
         if pairing { out.append(.attempt) }
-        out.append(.send(hs.writeMsg3(flags: pairing ? GlideHandshake.viewerFlagPairRequest : 0)))
-        let est = hs.finish()
+        out.append(.send(try hs.writeMsg3(flags: pairing ? GlideHandshake.viewerFlagPairRequest : 0)))
+        let est = try hs.finish()
         (seal, open, hash) = (RecordCipher(key: est.sendKey), RecordCipher(key: est.recvKey), est.handshakeHash)
         phase = pairing ? .revealing : .starting
         until = now + Self.answerTime

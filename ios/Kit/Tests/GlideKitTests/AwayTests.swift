@@ -106,6 +106,7 @@ final class AwayTests: XCTestCase {
         XCTAssertFalse(c.phases.contains(.idle), "one attempt: \(c.phases)")
         XCTAssertFalse(c.phases.contains(.pairing))
         XCTAssertTrue(c.log.contains("connected from anywhere"), "\(c.log)")
+        XCTAssertTrue(c.log.contains("viewer handshake v3"), "the inner session negotiated v3 through the meeting point")
         XCTAssertNil(pin(store, Self.nowhere)?.foundAt, "the tunnel's end says nothing about where the computer is")
         // Both ways.
         c.link.send(.key(0x04, down: true))

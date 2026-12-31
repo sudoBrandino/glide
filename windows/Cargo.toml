@@ -40,6 +40,8 @@ required-features = ["secure-screens"]
 [dependencies]
 zeroize = "1.9"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
+# FIPS 203 ML-KEM-768. Keep zeroize on for the ephemeral decapsulation key.
+ml-kem = { version = "=0.3.8", features = ["zeroize"] }
 chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }  # 0.10 zeroized keys unconditionally; keep that
 hkdf = "0.13.0"
 sha2 = "0.11.1"
@@ -211,6 +213,8 @@ linux-desktop = [
 ]
 
 [dev-dependencies]
+# Expose deterministic encapsulation for the published NIST test inputs only.
+ml-kem = { version = "=0.3.8", features = ["hazmat"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }

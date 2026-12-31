@@ -14,6 +14,12 @@ on:
       - "mac/Sources/GlideCore/**"
       - "mac/Sources/glide-host/Viewer/Decoder.swift"
       - "mac/Sources/glide-host/Viewer/SoundPlayer.swift"
+      - "tools/mock_host.py"
+      - "tools/glide_noise.py"
+      - "tools/glide_mlkem.py"
+      - "tools/requirements.txt"
+      - "docs/mlkem768-vectors.json"
+      - "docs/xxhfs-vectors.json"
       - "tools/check-xcode.sh"
       - ".github/workflows/ios.yml"
   pull_request:
@@ -22,6 +28,11 @@ on:
       - "!ios/**.md"
       - "mac/Sources/GlideCore/**"
       - "tools/mock_host.py"
+      - "tools/glide_noise.py"
+      - "tools/glide_mlkem.py"
+      - "tools/requirements.txt"
+      - "docs/mlkem768-vectors.json"
+      - "docs/xxhfs-vectors.json"
       - "tools/check-xcode.sh"
       - ".github/workflows/ios.yml"
   workflow_dispatch:
@@ -49,6 +60,13 @@ jobs:
             docs
             tools
             windows/assets
+      # GlideKit launches the Python reference host through /usr/bin/env.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install the mock host dependencies
+        run: |
+          python3 -m pip install --only-binary=:all: --require-hashes -r tools/requirements.txt
       - name: Check simulator selection
         run: python3 ios/choose_simulator.py --selftest
       - name: Swift toolchain

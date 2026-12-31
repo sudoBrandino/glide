@@ -42,21 +42,31 @@ ASKS = f"""<node><interface name="org.freedesktop.portal.RemoteDesktop"><propert
 IDLE = 8
 # The viewer's windows, the first one first.
 WINDOWS = "global.get_window_actors().map(a => a.meta_window).filter(w => w.title?.endsWith('Glide')).sort((a, b) => a.get_stable_sequence() - b.get_stable_sequence())"
-# Every question of GNOME's opens late, after another of the viewer's windows has come to the front.
-LATE = """import('resource:///org/gnome/shell/ui/modalDialog.js').then(({ModalDialog}) => {
-    const p = ModalDialog.prototype, open = p.open;
-    global.glideLate = {asked: 0, end: () => { p.open = open; }};
-    p.open = function (...how) {
-        global.glideLate.asked++;
-        const late = () => {
-            const other = %s.find(w => !w.has_focus());
-            if (!other)
-                return setTimeout(late, 50);
-            other.activate(global.get_current_time());
-            setTimeout(() => open.apply(this, how), 400);
+# The second window may already have focus by the time GNOME asks about the first.
+# Switch away from the window that requested shortcuts, regardless of current focus.
+LATE = """import('resource:///org/gnome/shell/ui/inhibitShortcutsDialog.js').then(({InhibitShortcutsDialog}) => {
+    const p = InhibitShortcutsDialog.prototype, init = p._init;
+    const state = global.glideLate = {asked: [], end: () => {
+        p._init = init;
+        delete global.glideLate;
+    }};
+    p._init = function (window) {
+        init.call(this, window);
+        const open = this._dialog.open.bind(this._dialog);
+        this._dialog.open = (...how) => {
+            state.asked.push(window.get_stable_sequence());
+            const late = () => {
+                if (global.glideLate !== state)
+                    return;
+                const other = %s.find(w => w !== window);
+                if (!other)
+                    return setTimeout(late, 50);
+                other.activate(global.get_current_time());
+                setTimeout(() => global.glideLate === state && open(...how), 400);
+            };
+            late();
+            return true;
         };
-        late();
-        return true;
     };
 })""" % WINDOWS
 SECRET = """
@@ -804,12 +814,13 @@ class Tests:
             for asked in (1, 2):
                 wait(f"question {asked}", lambda: self.d.eval("Main.modalCount") != "0", 20)
                 time.sleep(2.5)  # for one on top of it: longer than a window waits for another's (`ASKING`)
-                got = [int(self.d.eval(n)) for n in ("Main.modalCount", "global.glideLate.asked")]
-                assert got == [1, asked], f"stacked shortcut questions: {got[0]} open, {got[1]} asked, not {asked}"
+                count, windows = json.loads(self.d.eval("[Main.modalCount, global.glideLate.asked]"))
+                assert count == 1 and len(windows) == asked, f"stacked shortcut questions: {count} open, windows {windows}, expected {asked}"
+                assert len(set(windows)) == asked, f"asked twice about the same window: {windows}"
                 self.d.allow()
-                wait("the question gone", lambda: self.d.eval("Main.modalCount") == "0" or int(self.d.eval("global.glideLate.asked")) > asked)
+                wait("the question gone", lambda: self.d.eval("Main.modalCount") == "0" or int(self.d.eval("global.glideLate.asked.length")) > asked)
             time.sleep(1)
-            assert [self.d.eval(n) for n in ("Main.modalCount", "global.glideLate.asked")] == ["0", "2"], "asked again"
+            assert json.loads(self.d.eval("[Main.modalCount, global.glideLate.asked.length]")) == [0, 2], "asked again"
             assert v.poll() is None, "the viewer ended by itself"
         finally:
             self.d.eval("global.glideLate.end()")

@@ -9,6 +9,9 @@ public final class SecureChannel: @unchecked Sendable {
 
     public let connection: NWConnection
     public let queue: DispatchQueue
+    /// Set on the channel queue after the Noise exchange succeeds. Callers report
+    /// this only after the peer passes authorization and the application hello.
+    public private(set) var handshakeVersion: UInt16?
     private var sendCipher: RecordCipher?
     private var recvCipher: RecordCipher?
     private let sendLock = NSLock()
@@ -177,7 +180,8 @@ public final class SecureChannel: @unchecked Sendable {
     public enum HandshakeFailure: Error, CustomStringConvertible {
         /// A Glide v1 (password) viewer; it was sent the v1-style "unsupported version 2" reply.
         case v1Viewer
-        /// Answered with HostPreamble status != 0 (rate limited, paused, version).
+        /// Refused before authentication. After a v3 selection a policy change closes
+        /// the connection without sending a second preamble.
         case refused(UInt16)
         public var description: String {
             switch self {
@@ -198,14 +202,14 @@ public final class SecureChannel: @unchecked Sendable {
         public let rttUs: UInt64
     }
 
-    private func readFrame(_ done: @escaping (Result<Data, Error>) -> Void) {
+    private func readFrame(_ size: GlideHandshake.FrameSize = .ordinary, _ done: @escaping (Result<Data, Error>) -> Void) {
         readExactly(2) { [self] res in
             switch res {
             case .failure(let e): done(.failure(e))
             case .success(let h):
                 let n = Int(h[h.startIndex]) | Int(h[h.startIndex + 1]) << 8
-                guard n <= GlideHandshake.maxMessage else { done(.failure(GlideHandshake.HandshakeError.malformed("handshake message too large"))); return }
-                if n == 0 { done(.success(Data())); return }
+                // Check the two large, fixed-length frames before requesting any body bytes.
+                do { try size.check(n) } catch { done(.failure(error)); return }
                 readExactly(n, done)
             }
         }
@@ -213,9 +217,11 @@ public final class SecureChannel: @unchecked Sendable {
 
     /// Host (responder) side. `admission` runs after the ClientPreamble + msg1 arrived and before
     /// any DH: it returns the HostPreamble status (0 = continue; e.g. 3 = rate limited) and the
-    /// msg2 flags (pairing window open).
+    /// msg2 flags (pairing window open). After the extra v3 round trip, `refreshFlags`
+    /// checks policy again without a second admission. nil from the callback means paused.
     public func acceptHandshake(identity: Curve25519.KeyAgreement.PrivateKey,
                                 admission: @escaping () -> (status: UInt16, flags: UInt8),
+                                refreshFlags: (() -> UInt8?)? = nil,
                                 completion: @escaping (Result<HostAccepted, Error>) -> Void) {
         readExactly(4) { [self] res in
             guard case .success(let magic) = res else { if case .failure(let e) = res { completion(.failure(e)) }; return }
@@ -235,7 +241,7 @@ public final class SecureChannel: @unchecked Sendable {
             readExactly(GlideHandshake.clientPreambleSize - 4) { [self] res in
                 guard case .success(let rest) = res else { if case .failure(let e) = res { completion(.failure(e)) }; return }
                 let preamble = magic + rest
-                readFrame { [self] res in
+                readFrame(.trial) { [self] res in
                     guard case .success(let msg1) = res else { if case .failure(let e) = res { completion(.failure(e)) }; return }
                     let (status, flags) = admission()
                     if status != GlideHandshake.statusOK {
@@ -249,25 +255,50 @@ public final class SecureChannel: @unchecked Sendable {
                         writeRaw(GlideHandshake.hostPreamble(status: st)) { _ in completion(.failure(HandshakeFailure.refused(st))) }
                         return
                     } catch { completion(.failure(error)); return }
-                    let flight: Data
-                    do { flight = try host.writeMsg2(flags: flags) } catch { completion(.failure(error)); return }
-                    let sentAt = clock()
-                    writeRaw(flight)
-                    readFrame { [self] res in
-                        switch res {
-                        case .failure(let e): completion(.failure(e))
-                        case .success(let msg3):
+                    guard let selection = host.selection else {
+                        sendHostReply(host, flags: flags, completion: completion)
+                        return
+                    }
+                    writeRaw(selection) { [self] error in
+                        if let error { completion(.failure(error)); return }
+                        readFrame(.hybridFirst) { [self] result in
                             do {
-                                let rtt = UInt64(min(max(clock() - sentAt, 0), 2) * 1e6)
-                                let (key, info) = try host.readMsg3(msg3)
-                                let est = host.finish()
-                                sendCipher = RecordCipher(key: est.sendKey)
-                                recvCipher = RecordCipher(key: est.recvKey)
-                                completion(.success(HostAccepted(viewerKey: key, info: info, hostNonce: host.nonce, handshakeHash: est.handshakeHash, rttUs: rtt)))
+                                try host.readHybridMsg1(result.get())
+                                var current = flags
+                                if let refreshFlags {
+                                    guard let fresh = refreshFlags() else {
+                                        completion(.failure(HandshakeFailure.refused(GlideHandshake.statusPaused)))
+                                        return
+                                    }
+                                    current = fresh
+                                }
+                                sendHostReply(host, flags: current, completion: completion)
                             } catch { completion(.failure(error)) }
                         }
                     }
                 }
+            }
+        }
+    }
+
+    private func sendHostReply(_ host: GlideHandshake.Host, flags: UInt8,
+                               completion: @escaping (Result<HostAccepted, Error>) -> Void) {
+        let flight: Data
+        do { flight = try host.writeMsg2(flags: flags) } catch { completion(.failure(error)); return }
+        // Measure the same final round trip in either revision. Session owns the absolute deadline.
+        let sentAt = clock()
+        writeRaw(flight) { [self] error in
+            if let error { completion(.failure(error)); return }
+            readFrame { [self] result in
+                do {
+                    let rtt = UInt64(min(max(clock() - sentAt, 0), 2) * 1e6)
+                    let (key, info) = try host.readMsg3(result.get())
+                    let est = try host.finish()
+                    handshakeVersion = host.version
+                    sendCipher = RecordCipher(key: est.sendKey)
+                    recvCipher = RecordCipher(key: est.recvKey)
+                    completion(.success(HostAccepted(viewerKey: key, info: info, hostNonce: host.nonce, handshakeHash: est.handshakeHash, rttUs: rtt)))
+                } catch { completion(.failure(error)) }
             }
         }
     }
@@ -308,33 +339,57 @@ public final class SecureChannel: @unchecked Sendable {
                                  requireOpenPairingWindow: Bool = false, known: Set<Data> = [], proved: ((@escaping () -> Void) -> Void)? = nil,
                                  completion: @escaping (Result<ViewerConnected, Error>) -> Void) {
         let v = GlideHandshake.Viewer(identity: identity, name: name)
-        writeRaw(v.firstFlight())
-        readExactly(GlideHandshake.hostPreambleSize) { [self] res in
-            guard case .success(let pre) = res else { completion(.failure(ViewerFailure.hostIsV1)); return }
-            let ver: UInt16
-            do { ver = try GlideHandshake.parseHostPreamble(pre) } catch { completion(.failure(error)); return }
-            readFrame { [self] res in
-                switch res {
-                case .failure(let e): completion(.failure(e))
-                case .success(let msg2):
+        readHostReply(v) { [self] result in
+            do {
+                let (key, info) = try result.get()
+                let verdict = Pins.judge(key, pinned: pinned, known: known, pairAsked: requestPairing)
+                if verdict == .refused { completion(.failure(ViewerFailure.hostKeyChanged(pinned: pinned ?? Data(), presented: key))); return }
+                let pairing = verdict == .pair
+                if pairing && requireOpenPairingWindow && !info.pairingOpen {
+                    completion(.failure(ViewerFailure.hostPairingClosed(hostKey: key))); return
+                }
+                let goOn = { [self] in
                     do {
-                        let (key, info) = try v.readMsg2(msg2, preambleVersion: ver)
-                        let verdict = Pins.judge(key, pinned: pinned, known: known, pairAsked: requestPairing)
-                        if verdict == .refused { completion(.failure(ViewerFailure.hostKeyChanged(pinned: pinned ?? Data(), presented: key))); return }
-                        let pairing = verdict == .pair
-                        if pairing && requireOpenPairingWindow && !info.pairingOpen {
-                            completion(.failure(ViewerFailure.hostPairingClosed(hostKey: key))); return
-                        }
-                        let goOn = { [self] in
-                            writeRaw(v.writeMsg3(flags: pairing ? GlideHandshake.viewerFlagPairRequest : 0))
-                            let est = v.finish()
+                        let third = try v.writeMsg3(flags: pairing ? GlideHandshake.viewerFlagPairRequest : 0)
+                        let est = try v.finish()
+                        writeRaw(third) { [self] error in
+                            if let error { completion(.failure(error)); return }
+                            handshakeVersion = info.version
                             sendCipher = RecordCipher(key: est.sendKey)
                             recvCipher = RecordCipher(key: est.recvKey)
                             if pairing { sendLock.withLock { viewerPairing = .reveal } }
                             completion(.success(ViewerConnected(hostKey: key, hostInfo: info, viewerNonce: v.nonce, handshakeHash: est.handshakeHash, pairing: pairing, known: verdict == .known)))
                         }
-                        if let proved, pinned != nil { proved(goOn) } else { goOn() }
                     } catch { completion(.failure(error)) }
+                }
+                if let proved, pinned != nil { proved(goOn) } else { goOn() }
+            } catch { completion(.failure(error)) }
+        }
+    }
+
+    private func readHostReply(_ viewer: GlideHandshake.Viewer,
+                               completion: @escaping (Result<(key: Data, info: GlideHandshake.HostInfo), Error>) -> Void) {
+        writeRaw(viewer.firstFlight()) { [self] error in
+            // An immediate hangup can reach the send or the read first. Both
+            // mean the host closed before we received a selection.
+            if error != nil { completion(.failure(ViewerFailure.hostIsV1)); return }
+            readExactly(GlideHandshake.hostPreambleSize) { [self] result in
+                guard case .success(let pre) = result else { completion(.failure(ViewerFailure.hostIsV1)); return }
+                let first: Data?
+                do { first = try viewer.readSelection(pre) } catch { completion(.failure(error)); return }
+                guard let version = viewer.selectedVersion else { completion(.failure(GlideHandshake.HandshakeError.versionMismatch)); return }
+                let readSecond = { [self] in
+                    readFrame(.second(version)) { result in
+                        completion(Result { try viewer.readMsg2(result.get(), preambleVersion: version) })
+                    }
+                }
+                if let first {
+                    writeRaw(first) { error in
+                        if let error { completion(.failure(error)); return }
+                        readSecond()
+                    }
+                } else {
+                    readSecond()
                 }
             }
         }

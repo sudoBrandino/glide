@@ -1,4 +1,4 @@
-//! Test-only loopback host: the host side of the v2 handshake, pairing and ServerHello over a
+//! Test-only loopback host: the host side of the session handshake, pairing and ServerHello over a
 //! real TCP stream (docs/PROTOCOL.md §1–2), with knobs for every rejection path.
 
 use crate::crypto::{Opener, Sealer};
@@ -20,6 +20,8 @@ pub struct HostCfg {
     pub confirm_delay: Duration,
     /// HostPreamble status to answer with (0 = proceed).
     pub status: u16,
+    /// Explicit v2-only peer for compatibility tests.
+    pub legacy: bool,
     /// Behave like a v1 host: read 54 bytes, then close.
     pub v1: bool,
     /// Send AuthResult(code) right after PairReveal (host declines/times out before the viewer answers).
@@ -42,6 +44,7 @@ impl HostCfg {
             confirm: true,
             confirm_delay: Duration::ZERO,
             status: ST_OK,
+            legacy: false,
             v1: false,
             abort_after_reveal: None,
             stall_after_msg3: None,
@@ -62,14 +65,6 @@ pub enum Outcome {
     Closed(String),
 }
 
-fn frame_in(s: &mut TcpStream) -> std::io::Result<Vec<u8>> {
-    let mut l = [0u8; 2];
-    s.read_exact(&mut l)?;
-    let mut m = vec![0u8; u16::from_le_bytes(l) as usize];
-    s.read_exact(&mut m)?;
-    Ok(m)
-}
-
 pub fn serve(s: TcpStream, cfg: &HostCfg) -> Outcome {
     serve_with(s, cfg, |_, _, _| {})
 }
@@ -85,25 +80,36 @@ pub fn serve_with(mut s: TcpStream, cfg: &HostCfg, stream: impl FnOnce(TcpStream
     if let Err(e) = s.read_exact(&mut pre) {
         return Outcome::Closed(e.to_string());
     }
-    let msg1 = match frame_in(&mut s) {
+    let msg1 = match read_fixed_frame(&mut s, TRIAL_MSG1_LEN) {
         Ok(m) => m,
         Err(e) => return Outcome::Closed(e.to_string()),
     };
     if cfg.status != ST_OK {
-        let _ = s.write_all(&host_preamble(VERSION, cfg.status));
+        let highest = if cfg.legacy { VERSION } else { HFS_VERSION };
+        let _ = s.write_all(&host_preamble(highest, cfg.status));
         return Outcome::Refused(cfg.status);
     }
-    let mut h = match HostHandshake::read_first(cfg.identity.secret(), &pre, &msg1, None, None) {
+    let start = if cfg.legacy { HostHandshake::read_first_legacy } else { HostHandshake::read_first };
+    let mut h = match start(cfg.identity.secret(), &pre, &msg1, None, None) {
         Ok(h) => h,
         Err(e) => return Outcome::Closed(e.to_string()),
     };
+    if let Some(selection) = h.hfs_selection() {
+        let m1 = match s.write_all(&selection).and_then(|_| read_fixed_frame(&mut s, HFS_MSG1_LEN)) {
+            Ok(m) => m,
+            Err(e) => return Outcome::Closed(e.to_string()),
+        };
+        if let Err(e) = h.read_hfs_msg1(&m1) {
+            return Outcome::Closed(e.to_string());
+        }
+    }
     let n_h = h.nonce;
     let msg2 = match h.write_msg2(if cfg.pairing_open { HOST_FLAG_PAIRING_OPEN } else { 0 }) {
         Ok(m) => m,
         Err(e) => return Outcome::Closed(e.to_string()),
     };
     s.write_all(&msg2).unwrap();
-    let msg3 = match frame_in(&mut s) {
+    let msg3 = match read_bounded_frame(&mut s) {
         Ok(m) => m,
         Err(e) => return Outcome::Closed(format!("viewer left before msg3: {e}")),
     };

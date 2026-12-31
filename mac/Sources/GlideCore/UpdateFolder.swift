@@ -370,13 +370,40 @@ public enum UpdateKnock {
         let fd = socket(a.pointee.ai_family, SOCK_STREAM, 0)
         guard fd >= 0 else { throw UpdateFolder.Problem(errno: place) }
         defer { close(fd) }
+        var noPipe: Int32 = 1
+        guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noPipe, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
+            throw UpdateFolder.Problem(errno: place)
+        }
         var t = timeval(tv_sec: seconds, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &t, socklen_t(MemoryLayout<timeval>.size))
         guard connect(fd, a.pointee.ai_addr, a.pointee.ai_addrlen) == 0 else { throw UpdateFolder.Problem(errno: place) }
+        // Both revisions share one budget, including all partial reads and writes.
+        let until = DispatchTime.now() + .seconds(seconds)
+        func limit(_ option: Int32) throws {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < until.uptimeNanoseconds else { throw UpdateFolder.Problem("\(place) timed out") }
+            let us = max(1, (until.uptimeNanoseconds - now) / 1000)
+            var remaining = timeval(tv_sec: Int(us / 1_000_000), tv_usec: Int32(us % 1_000_000))
+            guard setsockopt(fd, SOL_SOCKET, option, &remaining, socklen_t(MemoryLayout<timeval>.size)) == 0 else {
+                throw UpdateFolder.Problem(errno: place)
+            }
+        }
+        func write(_ bytes: Data) throws {
+            try bytes.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                var offset = 0
+                while offset < raw.count {
+                    try limit(SO_SNDTIMEO)
+                    let sent = send(fd, raw.baseAddress!.advanced(by: offset), raw.count - offset, 0)
+                    guard sent > 0 else { throw UpdateFolder.Problem(errno: place) }
+                    offset += sent
+                }
+            }
+        }
         func read(_ n: Int) throws -> Data {
             var out = Data(), buf = [UInt8](repeating: 0, count: n)
             while out.count < n {
+                try limit(SO_RCVTIMEO)
                 let got = recv(fd, &buf, n - out.count, 0)
                 guard got > 0 else { throw UpdateFolder.Problem("\(place) didn’t answer like Glide") }
                 out.append(contentsOf: buf[..<got])
@@ -384,13 +411,13 @@ public enum UpdateKnock {
             return out
         }
         let viewer = GlideHandshake.Viewer(identity: Curve25519.KeyAgreement.PrivateKey(), name: "")
-        let first = viewer.firstFlight()
-        guard first.withUnsafeBytes({ send(fd, $0.baseAddress, first.count, 0) }) == first.count else { throw UpdateFolder.Problem(errno: place) }
+        try write(viewer.firstFlight())
         do {
-            let version = try GlideHandshake.parseHostPreamble(read(GlideHandshake.hostPreambleSize))
+            if let first = try viewer.readSelection(read(GlideHandshake.hostPreambleSize)) { try write(first) }
+            guard let version = viewer.selectedVersion else { throw GlideHandshake.HandshakeError.versionMismatch }
             let len = try read(2)
             let n = Int(len[0]) | Int(len[1]) << 8
-            guard (1...GlideHandshake.maxMessage).contains(n) else { throw UpdateFolder.Problem("\(place) didn’t answer like Glide") }
+            try GlideHandshake.FrameSize.second(version).check(n)
             return GlideHandshake.fingerprint(try viewer.readMsg2(read(n), preambleVersion: version).key)
         } catch GlideHandshake.HandshakeError.status(_, GlideHandshake.statusRateLimited) { return nil }
     }

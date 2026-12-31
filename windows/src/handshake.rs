@@ -1,22 +1,28 @@
-//! Glide v2 handshake framing and payloads (docs/PROTOCOL.md §1): version preambles, the Noise XX
+//! Glide session handshake framing and payloads: version preambles, the Noise XX or XXhfs
 //! messages with Glide's payloads, the pairing commitment and the Short Authentication String.
 //!
 //! Sans-IO: `ViewerHandshake` (initiator, used by `net`) and `HostHandshake` (responder, used by
-//! tests, the transcript generator and the loopback fake host) only turn bytes into bytes.
+//! host::auth) only turn bytes into bytes. GLS1 continues to use its own fixed suite.
 //! Platform independent.
 
-use crate::noise::{public_key, CipherState, HandshakeXX, NoiseError};
+use crate::noise::{public_key, CipherState, HandshakeXX, NoiseError, DHLEN, TAGLEN};
 use sha2::{Digest, Sha256};
+use std::io::{self, Read};
 use x25519_dalek::StaticSecret;
 
 pub const MAGIC_V2: &[u8; 4] = b"GLD2";
 /// v1 (password) protocol magic: only recognized to give a clear error.
 pub const MAGIC_V1: &[u8; 4] = b"GLD1";
 pub const VERSION: u16 = 2;
+pub const HFS_VERSION: u16 = 3;
 pub const CLIENT_PREAMBLE_LEN: usize = 24;
 pub const HOST_PREAMBLE_LEN: usize = 8;
-/// Upper bound for one framed handshake message (DoS bound; real ones are < 400 bytes).
+/// Ordinary frames, including msg3 in both versions. Only the two fixed XXhfs frames exceed it.
 pub const MAX_HANDSHAKE_MSG: usize = 1024;
+pub const TRIAL_MSG1_LEN: usize = DHLEN;
+pub const HFS_MSG1_LEN: usize = DHLEN + crate::mlkem::PUBLIC_KEY_LEN;
+const MSG2_LEN: usize = DHLEN + DHLEN + TAGLEN + 35 + TAGLEN;
+pub const HFS_MSG2_LEN: usize = MSG2_LEN + crate::mlkem::CIPHERTEXT_LEN + TAGLEN;
 /// v1 sizes, for answering a v1 peer with an understandable error.
 pub const V1_CLIENT_HS_LEN: usize = 54;
 pub const V1_HOST_HS_LEN: usize = 70;
@@ -153,7 +159,9 @@ impl From<NoiseError> for HsError {
 }
 
 pub fn client_preamble() -> [u8; CLIENT_PREAMBLE_LEN] {
-    SESSION.client_preamble()
+    let mut p = SESSION.client_preamble();
+    p[4..6].copy_from_slice(&HFS_VERSION.to_le_bytes());
+    p
 }
 
 pub fn host_preamble(version: u16, status: u16) -> [u8; HOST_PREAMBLE_LEN] {
@@ -162,21 +170,77 @@ pub fn host_preamble(version: u16, status: u16) -> [u8; HOST_PREAMBLE_LEN] {
 
 /// Parse a HostPreamble. Ok(version) only for status 0.
 pub fn parse_host_preamble(p: &[u8; HOST_PREAMBLE_LEN]) -> Result<u16, HsError> {
-    SESSION.parse_host_preamble(p)
+    if p == &host_preamble(HFS_VERSION, ST_OK) {
+        Ok(HFS_VERSION)
+    } else {
+        SESSION.parse_host_preamble(p)
+    }
 }
 
 /// Host side: parse a ClientPreamble; returns (max, min) versions.
 pub fn parse_client_preamble(p: &[u8]) -> Result<(u16, u16), HsError> {
-    SESSION.parse_client_preamble(p)
+    let (max, min) = SESSION.parse_client_preamble(p)?;
+    // Send zero reserved bytes. Accept and bind all bytes received, as a v2 host does.
+    if p.len() != CLIENT_PREAMBLE_LEN {
+        return Err(HsError::Malformed("invalid client preamble"));
+    }
+    if min == 0 || max < min {
+        return Err(HsError::Malformed("invalid version range"));
+    }
+    Ok((max, min))
 }
 
 /// `u16 length || message` (handshake messages only).
 pub fn frame(msg: &[u8]) -> Vec<u8> {
     assert!(msg.len() <= MAX_HANDSHAKE_MSG);
+    length_prefixed(msg)
+}
+
+fn frame_hfs(msg: &[u8], expected: usize) -> Result<Vec<u8>, HsError> {
+    if msg.len() != expected {
+        return Err(HsError::Malformed("invalid XXhfs output size"));
+    }
+    Ok(length_prefixed(msg))
+}
+
+fn length_prefixed(msg: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(2 + msg.len());
     v.extend_from_slice(&(msg.len() as u16).to_le_bytes());
     v.extend_from_slice(msg);
     v
+}
+
+/// Only the trial and the two new frames have fixed lengths. The v2 and msg3 reader
+/// retains its original bound, including when the selected pattern is XXhfs.
+pub(crate) fn read_fixed_frame(r: &mut impl Read, expected: usize) -> io::Result<Vec<u8>> {
+    read_frame_body(r, Some(expected))
+}
+
+pub(crate) fn read_bounded_frame(r: &mut impl Read) -> io::Result<Vec<u8>> {
+    read_frame_body(r, None)
+}
+
+fn read_frame_body(r: &mut impl Read, exact: Option<usize>) -> io::Result<Vec<u8>> {
+    let mut len = [0; 2];
+    r.read_exact(&mut len)?;
+    let n = usize::from(u16::from_le_bytes(len));
+    if n > exact.unwrap_or(MAX_HANDSHAKE_MSG) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("handshake message too large ({n} bytes)")));
+    }
+    if exact.is_some_and(|size| n != size) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("handshake message too short ({n} bytes)")));
+    }
+    let mut body = vec![0; n];
+    r.read_exact(&mut body)?;
+    Ok(body)
+}
+
+pub fn read_msg2_frame(r: &mut impl Read, version: u16) -> io::Result<Vec<u8>> {
+    match version {
+        VERSION => read_bounded_frame(r),
+        HFS_VERSION => read_fixed_frame(r, HFS_MSG2_LEN),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported handshake version")),
+    }
 }
 
 pub fn commitment(n_h: &[u8; 32]) -> [u8; 32] {
@@ -204,6 +268,10 @@ pub fn random32() -> [u8; 32] {
     let mut b = [0u8; 32];
     getrandom::fill(&mut b).expect("OS random number generator unavailable");
     b
+}
+
+fn session_nonce(fixed: Option<[u8; 32]>) -> [u8; 32] {
+    if cfg!(test) { fixed.unwrap_or_else(random32) } else { random32() }
 }
 
 /// msg2 payload: `u16 version`, `u8 flags`, `32 commitment`.
@@ -291,27 +359,48 @@ impl Established {
     }
 }
 
+/// Keep the actual offer until the single selection. GLS1 has no negotiation step.
+enum Reply {
+    Fixed,
+    Offer(Vec<u8>),
+    Selected(u16),
+    Consumed,
+}
+
 /// Viewer (initiator) side.
 pub struct ViewerHandshake {
     hs: HandshakeXX,
     preamble: [u8; CLIENT_PREAMBLE_LEN],
+    reply: Reply,
     nonce: [u8; 32],
     name: String,
     host: Option<HostInfo>,
 }
 
 impl ViewerHandshake {
-    /// `ephemeral` / `nonce`: fixed values for vectors; None = random.
+    /// Only unit tests use the supplied ephemeral and nonce for vectors.
+    /// Other builds ignore both arguments and generate fresh values.
     pub fn new(identity: StaticSecret, name: &str, ephemeral: Option<StaticSecret>, nonce: Option<[u8; 32]>) -> Self {
         Self::with_suite(&SESSION, identity, name, ephemeral, nonce)
     }
 
+    /// Explicit 2/2 viewer for legacy transcripts and compatibility tests.
+    #[cfg(test)]
+    pub fn legacy(identity: StaticSecret, name: &str, ephemeral: Option<StaticSecret>, nonce: Option<[u8; 32]>) -> Self {
+        Self::start(&SESSION, identity, name, ephemeral, nonce, false)
+    }
+
     pub fn with_suite(suite: &Suite, identity: StaticSecret, name: &str, ephemeral: Option<StaticSecret>, nonce: Option<[u8; 32]>) -> Self {
-        let preamble = suite.client_preamble();
+        Self::start(suite, identity, name, ephemeral, nonce, suite.magic == MAGIC_V2)
+    }
+
+    fn start(suite: &Suite, identity: StaticSecret, name: &str, ephemeral: Option<StaticSecret>, nonce: Option<[u8; 32]>, negotiate: bool) -> Self {
+        let preamble = if negotiate { client_preamble() } else { suite.client_preamble() };
         ViewerHandshake {
             hs: HandshakeXX::new(true, identity, &suite.noise_prologue(&preamble), ephemeral),
             preamble,
-            nonce: nonce.unwrap_or_else(random32),
+            reply: if negotiate { Reply::Offer(Vec::new()) } else { Reply::Fixed },
+            nonce: session_nonce(nonce),
             name: name.to_string(),
             host: None,
         }
@@ -320,16 +409,66 @@ impl ViewerHandshake {
     /// ClientPreamble || frame(msg1).
     pub fn first_flight(&mut self) -> Vec<u8> {
         let m1 = self.hs.write_message(&[]).expect("msg1");
+        assert_eq!(m1.len(), TRIAL_MSG1_LEN);
         let mut v = self.preamble.to_vec();
         v.extend(frame(&m1));
+        if let Reply::Offer(offer) = &mut self.reply {
+            offer.clone_from(&v);
+        }
         v
+    }
+
+    /// A nonzero status or unknown selection consumes the offer, even on an old host.
+    fn select(&mut self, pre: &[u8; HOST_PREAMBLE_LEN]) -> Result<u16, HsError> {
+        let Reply::Offer(mut offer) = std::mem::replace(&mut self.reply, Reply::Consumed) else {
+            return Err(NoiseError::State.into());
+        };
+        if offer.is_empty() {
+            return Err(NoiseError::State.into());
+        }
+        let version = parse_host_preamble(pre)?;
+        if version == HFS_VERSION {
+            offer.extend_from_slice(pre);
+            self.hs.restart_hfs(&offer);
+        }
+        self.reply = Reply::Selected(version);
+        Ok(version)
+    }
+
+    /// Send the returned frame immediately, then read msg2 without a second preamble.
+    pub fn read_selection(&mut self, pre: &[u8; HOST_PREAMBLE_LEN]) -> Result<(u16, Option<Vec<u8>>), HsError> {
+        let version = self.select(pre)?;
+        let extra = if version == HFS_VERSION { Some(self.write_hfs_msg1()?) } else { None };
+        Ok((version, extra))
+    }
+
+    fn write_hfs_msg1(&mut self) -> Result<Vec<u8>, HsError> {
+        let msg = self.hs.write_message(&[])?;
+        frame_hfs(&msg, HFS_MSG1_LEN)
     }
 
     /// Process msg2 (unframed). Returns the host's static key and info.
     pub fn read_msg2(&mut self, msg2: &[u8], preamble_version: u16) -> Result<([u8; 32], HostInfo), HsError> {
+        match std::mem::replace(&mut self.reply, Reply::Consumed) {
+            Reply::Fixed => {}
+            Reply::Selected(version) => {
+                if version != preamble_version {
+                    return Err(HsError::VersionMismatch);
+                }
+                if (version == HFS_VERSION && msg2.len() != HFS_MSG2_LEN) || (version == VERSION && msg2.len() > MAX_HANDSHAKE_MSG) {
+                    return Err(HsError::Malformed("invalid msg2 size"));
+                }
+            }
+            _ => return Err(NoiseError::State.into()),
+        }
         let p = self.hs.read_message(msg2)?;
+        if preamble_version == HFS_VERSION && p.len() != 35 {
+            self.hs.abort();
+            return Err(HsError::Malformed("invalid XXhfs msg2 payload"));
+        }
         let info = HostInfo::decode(&p)?;
         if info.version != preamble_version {
+            self.hs.abort();
             return Err(HsError::VersionMismatch);
         }
         self.host = Some(info.clone());
@@ -338,6 +477,7 @@ impl ViewerHandshake {
 
     /// frame(msg3).
     pub fn write_msg3(&mut self, flags: u8) -> Vec<u8> {
+        assert!(self.host.is_some(), "msg2 has not been authenticated");
         let p = ViewerInfo { flags, nonce: self.nonce, name: self.name.clone() }.encode();
         frame(&self.hs.write_message(&p).expect("msg3"))
     }
@@ -359,6 +499,7 @@ impl ViewerHandshake {
 /// Host (responder) side: the Windows host (`host::auth`), the test host, vectors and tooling.
 pub struct HostHandshake {
     suite: &'static Suite,
+    version: u16,
     hs: HandshakeXX,
     pub nonce: [u8; 32],
     pub viewer: Option<ViewerInfo>,
@@ -366,6 +507,8 @@ pub struct HostHandshake {
 
 impl HostHandshake {
     /// Reads ClientPreamble + msg1 (unframed). Returns the host after msg1.
+    /// Only unit tests use the supplied ephemeral and nonce for vectors.
+    /// Other builds ignore both arguments and generate fresh values.
     pub fn read_first(
         identity: StaticSecret,
         preamble: &[u8],
@@ -376,7 +519,51 @@ impl HostHandshake {
         Self::read_first_with(&SESSION, identity, preamble, msg1, ephemeral, nonce)
     }
 
+    /// Explicit old host for tests. It binds the received 3/2 preamble even when answering 2.
+    #[cfg(test)]
+    pub fn read_first_legacy(
+        identity: StaticSecret,
+        preamble: &[u8],
+        msg1: &[u8],
+        ephemeral: Option<StaticSecret>,
+        nonce: Option<[u8; 32]>,
+    ) -> Result<HostHandshake, HsError> {
+        Self::read_fixed(&SESSION, identity, preamble, msg1, ephemeral, nonce)
+    }
+
     pub fn read_first_with(
+        suite: &'static Suite,
+        identity: StaticSecret,
+        preamble: &[u8],
+        msg1: &[u8],
+        ephemeral: Option<StaticSecret>,
+        nonce: Option<[u8; 32]>,
+    ) -> Result<HostHandshake, HsError> {
+        if suite.magic == MAGIC_V2 {
+            let (max, min) = parse_client_preamble(preamble)?;
+            if msg1.len() != TRIAL_MSG1_LEN {
+                return Err(HsError::Malformed("invalid trial msg1 size"));
+            }
+            let selected = max.min(HFS_VERSION);
+            if selected < min.max(VERSION) {
+                return Err(HsError::Status { version: HFS_VERSION, status: ST_UNSUPPORTED_VERSION });
+            }
+            if selected == HFS_VERSION {
+                // The sole valid frame prefix is u16le(32), so rebuilding the prefix here
+                // preserves all 58 bytes, including the unmodified offered range.
+                let mut prologue = preamble.to_vec();
+                prologue.extend(frame(msg1));
+                prologue.extend(host_preamble(HFS_VERSION, ST_OK));
+                return Ok(HostHandshake {
+                    suite, version: HFS_VERSION, hs: HandshakeXX::new_hfs(false, identity, &prologue),
+                    nonce: session_nonce(nonce), viewer: None,
+                });
+            }
+        }
+        Self::read_fixed(suite, identity, preamble, msg1, ephemeral, nonce)
+    }
+
+    fn read_fixed(
         suite: &'static Suite,
         identity: StaticSecret,
         preamble: &[u8],
@@ -393,28 +580,55 @@ impl HostHandshake {
         if !p.is_empty() {
             return Err(HsError::Malformed("msg1 payload must be empty"));
         }
-        Ok(HostHandshake { suite, hs, nonce: nonce.unwrap_or_else(random32), viewer: None })
+        Ok(HostHandshake { suite, version: suite.version, hs, nonce: session_nonce(nonce), viewer: None })
     }
 
-    /// HostPreamble || frame(msg2). Fails (HsError::Noise(BadKey)) when msg1's ephemeral key is
-    /// a low-order point: msg1 is unauthenticated input, so this must never panic.
+    /// The handshake revision. Only report this after successful authentication.
+    pub fn version(&self) -> u16 {
+        self.version
+    }
+
+    /// Send this alone before reading e, e1. A fixed suite or v2 sends its preamble with msg2.
+    pub fn hfs_selection(&self) -> Option<[u8; HOST_PREAMBLE_LEN]> {
+        (self.suite.magic == MAGIC_V2 && self.version == HFS_VERSION).then(|| host_preamble(HFS_VERSION, ST_OK))
+    }
+
+    pub fn read_hfs_msg1(&mut self, msg: &[u8]) -> Result<(), HsError> {
+        if self.hfs_selection().is_none() || msg.len() != HFS_MSG1_LEN {
+            self.hs.abort();
+            return Err(HsError::Malformed("unexpected XXhfs msg1 or invalid size"));
+        }
+        let payload = self.hs.read_message(msg)?;
+        debug_assert!(payload.is_empty());
+        Ok(())
+    }
+
+    /// Frame msg2, including the preamble only when no selection was sent. Invalid X25519
+    /// or KEM inputs from unauthenticated peers must return BadKey without panicking.
     pub fn write_msg2(&mut self, flags: u8) -> Result<Vec<u8>, HsError> {
-        let p = HostInfo { version: self.suite.version, flags, commitment: self.suite.commitment(&self.nonce) }.encode();
+        let p = HostInfo { version: self.version, flags, commitment: self.suite.commitment(&self.nonce) }.encode();
         let m2 = self.hs.write_message(&p)?;
-        let mut v = self.suite.host_preamble(self.suite.version, ST_OK).to_vec();
+        if self.hfs_selection().is_some() {
+            return frame_hfs(&m2, HFS_MSG2_LEN);
+        }
+        let mut v = self.suite.host_preamble(self.version, ST_OK).to_vec();
         v.extend(frame(&m2));
         Ok(v)
     }
 
     pub fn read_msg3(&mut self, msg3: &[u8]) -> Result<([u8; 32], ViewerInfo), HsError> {
+        if msg3.len() > MAX_HANDSHAKE_MSG {
+            self.hs.abort();
+            return Err(HsError::Malformed("msg3 too large"));
+        }
         let p = self.hs.read_message(msg3)?;
-        let v = ViewerInfo::decode(&p)?;
+        let v = ViewerInfo::decode(&p).inspect_err(|_| self.hs.abort())?;
         self.viewer = Some(v.clone());
         Ok((self.hs.remote_static().unwrap(), v))
     }
 
     pub fn finish(self) -> Established {
-        assert!(self.hs.is_finished());
+        assert!(self.viewer.is_some() && self.hs.is_finished());
         let (send, recv) = self.hs.split();
         Established { send, recv, handshake_hash: self.hs.handshake_hash(), remote_static: self.hs.remote_static().unwrap() }
     }
@@ -446,6 +660,9 @@ pub(crate) fn low_order_points() -> Vec<[u8; 32]> {
 pub fn identity_public(s: &StaticSecret) -> [u8; 32] {
     public_key(s)
 }
+
+#[cfg(test)]
+mod hfs_tests;
 
 #[cfg(test)]
 mod tests {
@@ -480,13 +697,13 @@ mod tests {
         static OTHER: Suite = Suite { magic: b"TST1", version: 1, prologue: b"another kind", commit_label: b"other commit", sas_label: b"other sas" };
         let (viewer, host) = (sk(&"11".repeat(32)), sk(&"22".repeat(32)));
         let run = |v_suite: &'static Suite, h_suite: &'static Suite, patch: bool| -> Result<(u32, u32), HsError> {
-            let mut v = ViewerHandshake::with_suite(v_suite, viewer.clone(), "t", None, None);
+            let mut v = ViewerHandshake::start(v_suite, viewer.clone(), "t", None, None, false);
             let mut first = v.first_flight();
             if patch {
                 first[..CLIENT_PREAMBLE_LEN].copy_from_slice(&h_suite.client_preamble());
             }
             let (pre, msg1) = (&first[..CLIENT_PREAMBLE_LEN], &first[CLIENT_PREAMBLE_LEN + 2..]);
-            let mut h = HostHandshake::read_first_with(h_suite, host.clone(), pre, msg1, None, None)?;
+            let mut h = HostHandshake::read_fixed(h_suite, host.clone(), pre, msg1, None, None)?;
             let m2 = h.write_msg2(0)?;
             let (_, info) = v.read_msg2(&m2[HOST_PREAMBLE_LEN + 2..], h_suite.version)?;
             assert_eq!(info.commitment, h_suite.commitment(&h.nonce));
@@ -514,7 +731,7 @@ mod tests {
     fn run_session(viewer_static: &str, host_static: &str, inp: &Value) -> Value {
         let g = |k: &str| inp[k].as_str().unwrap().to_string();
         let pairing = g("kind") == "pairing";
-        let mut v = ViewerHandshake::new(sk(viewer_static), &g("viewer_name"), Some(sk(&g("viewer_ephemeral"))), Some(b32(&g("viewer_nonce"))));
+        let mut v = ViewerHandshake::legacy(sk(viewer_static), &g("viewer_name"), Some(sk(&g("viewer_ephemeral"))), Some(b32(&g("viewer_nonce"))));
         let f1 = v.first_flight();
         let msg1 = f1[CLIENT_PREAMBLE_LEN + 2..].to_vec();
         let mut h = HostHandshake::read_first(sk(host_static), &f1[..CLIENT_PREAMBLE_LEN], &msg1, Some(sk(&g("host_ephemeral"))), Some(b32(&g("host_nonce"))))
@@ -673,14 +890,15 @@ mod tests {
     #[test]
     fn preambles_and_payloads() {
         let p = client_preamble();
-        assert_eq!(hex(&p), "474c443202000200".to_string() + &"00".repeat(16));
-        assert_eq!(parse_client_preamble(&p), Ok((2, 2)));
+        assert_eq!(hex(&p), "474c443203000200".to_string() + &"00".repeat(16));
+        assert_eq!(parse_client_preamble(&p), Ok((3, 2)));
         // First flight is long enough that a v1 host (reads exactly 54 bytes) fails fast on the magic.
         let mut v = ViewerHandshake::new(StaticSecret::random_from_rng(&mut crate::crypto::os_rng()), "x", None, None);
         assert!(v.first_flight().len() >= V1_CLIENT_HS_LEN);
         assert_eq!(parse_host_preamble(&host_preamble(2, ST_OK)), Ok(2));
         assert_eq!(parse_host_preamble(&host_preamble(2, ST_RATE_LIMITED)), Err(HsError::Status { version: 2, status: 3 }));
-        assert_eq!(parse_host_preamble(&host_preamble(3, ST_OK)), Err(HsError::Status { version: 3, status: 1 }));
+        assert_eq!(parse_host_preamble(&host_preamble(3, ST_OK)), Ok(3));
+        assert_eq!(parse_host_preamble(&host_preamble(4, ST_OK)), Err(HsError::Status { version: 4, status: 1 }));
         let mut v1 = [0u8; 8];
         v1[..4].copy_from_slice(MAGIC_V1);
         assert_eq!(parse_host_preamble(&v1), Err(HsError::BadMagic { v1: true }));
@@ -698,7 +916,7 @@ mod tests {
 
     #[test]
     fn low_order_ephemeral_in_msg1_is_an_error_not_a_panic() {
-        let pre = client_preamble();
+        let pre = SESSION.client_preamble();
         for (i, e) in low_order_points().iter().enumerate() {
             let id = StaticSecret::random_from_rng(&mut crate::crypto::os_rng());
             let mut h = HostHandshake::read_first(id, &pre, e, None, None).unwrap();
@@ -708,7 +926,7 @@ mod tests {
 
     #[test]
     fn version_mismatch_inside_msg2_is_detected() {
-        let mut v = ViewerHandshake::new(StaticSecret::random_from_rng(&mut crate::crypto::os_rng()), "x", None, None);
+        let mut v = ViewerHandshake::legacy(StaticSecret::random_from_rng(&mut crate::crypto::os_rng()), "x", None, None);
         let f1 = v.first_flight();
         let mut h = HostHandshake::read_first(StaticSecret::random_from_rng(&mut crate::crypto::os_rng()), &f1[..24], &f1[26..], None, None).unwrap();
         let f2 = h.write_msg2(0).unwrap();

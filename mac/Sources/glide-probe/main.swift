@@ -425,6 +425,7 @@ ch.onMessage = { d in
         case .authResult(let c):
             print("host rejected this probe: \(c) (pair it: glide-host --pair, then run the probe again)"); exit(1)
         case let .serverHello(_, name, cfg):
+            if let revision = ch.handshakeVersion { print("viewer handshake v\(revision)") }
             lock.lock(); stats.hostName = name; stats.config = cfg; lock.unlock()
             decoder.reset(codec: cfg.codec)
             print("connected to '\(name)': \(cfg.width)x\(cfg.height) \(cfg.codec) chroma \(cfg.chroma)")

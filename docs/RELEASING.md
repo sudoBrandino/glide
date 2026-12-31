@@ -7,6 +7,24 @@ want [DEPLOYMENT.md](DEPLOYMENT.md).
 
 ## Desktop and iOS checks
 
+**Desktop releases are on hold for session revision 3.** Tag builds and
+`GLIDE_RELEASE_STRICT=1 tools/release.sh check` stop before signing. Branch
+builds and packaging rehearsals still run. Keep the hold until the release
+review covers mixed versions with 1.1.1 in both roles, upgrades and rollback
+on Mac and Windows, direct and relayed connections, file transfers, UDP video,
+and reconnecting on slow networks with packet loss. Record the tested revisions
+and results. In the release PR, remove the temporary check in `tools/release.sh`
+and its cases in `tools/test-release-verify.sh`, and update the unreleased
+designation in [the protocol](PROTOCOL.md#15-session-handshake-v3-unreleased).
+The iOS upload decision is separate.
+
+Before each release and provider update, the release maintainer checks the
+[mlkem-native advisories](https://github.com/pq-code-package/mlkem-native/security/advisories)
+and [releases](https://github.com/pq-code-package/mlkem-native/releases) against the
+[vendored revision](../mac/Sources/GlideCore/CGlideMLKEM/README.md). Record the result
+with the release checks. Cargo audit does not cover the bundled C sources.
+For iOS, follow the [export compliance steps](../ios/AppStore.md#encryption) before uploading.
+
 Use Xcode 27.3 (27C47) for Mac and iOS distribution. On a build Mac select it for
 the current shell with `export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`
 (adjust the path for a versioned installation) and run `tools/check-xcode.sh`.

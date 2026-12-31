@@ -174,6 +174,7 @@ extension SessionBusyTests {
             #expect(link.files?.state?.shows == true)
             let s = try #require(sessions.get.first)
             #expect(s.filesOnly && s.away != nil && meeting.bytes > 0)
+            #expect(s.authenticatedHandshakeVersion == 3)
             #expect(sessions.get.count == 1, "one call was enough")
             link.end()
             try await until("the session is over") { ended.get == 1 }

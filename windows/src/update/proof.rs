@@ -1,11 +1,11 @@
 //! What a new version has to prove after it started (docs/design/UPDATES.md): it is the right one,
 //! nothing about this computer changed, and if it could be controlled, somebody can get in.
 
-use crate::handshake::{self as hs, HsError, ViewerHandshake};
+use crate::handshake::{self as hs, ViewerHandshake};
+use crate::net::{read_host_key, ConnectError};
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How a computer stands: before an update, and what the new version answers when it is asked. Read
 /// by another version than the one that wrote it, so fields may be missing or new.
@@ -69,24 +69,11 @@ fn knock(addr: SocketAddr, wait: Duration) -> Result<Option<String>, String> {
     let mut s = TcpStream::connect_timeout(&addr, wait).map_err(err)?;
     s.set_read_timeout(Some(wait)).and_then(|_| s.set_write_timeout(Some(wait))).map_err(err)?;
     let mut h = ViewerHandshake::new(crate::identity::Identity::generate().secret(), "", None, None);
-    s.write_all(&h.first_flight()).map_err(err)?;
-    let mut pre = [0u8; hs::HOST_PREAMBLE_LEN];
-    s.read_exact(&mut pre).map_err(err)?;
-    let version = match hs::parse_host_preamble(&pre) {
-        Ok(v) => v,
-        Err(HsError::Status { status: hs::ST_RATE_LIMITED, .. }) => return Ok(None),
-        Err(e) => return Err(format!("{addr}: {e}")),
-    };
-    let mut len = [0u8; 2];
-    s.read_exact(&mut len).map_err(err)?;
-    let len = usize::from(u16::from_le_bytes(len));
-    if len > hs::MAX_HANDSHAKE_MSG {
-        return Err(format!("{addr}: not a Glide host"));
+    match read_host_key(&mut s, &mut h, Instant::now() + wait) {
+        Ok((key, _)) => Ok(Some(hs::fingerprint(&key))),
+        Err(ConnectError::Refused { status: hs::ST_RATE_LIMITED, .. }) => Ok(None),
+        Err(e) => Err(format!("{addr}: {e}")),
     }
-    let mut msg = vec![0u8; len];
-    s.read_exact(&mut msg).map_err(err)?;
-    let (key, _) = h.read_msg2(&msg, version).map_err(|e| format!("{addr}: {e}"))?;
-    Ok(Some(hs::fingerprint(&key)))
 }
 
 /// Can somebody get in? Tries each address, and wants the host that has `key`.
@@ -149,22 +136,28 @@ mod tests {
     #[test]
     fn knocks_at_a_host() {
         use crate::handshake::HostHandshake;
+        use std::io::{Read, Write};
         let id = crate::identity::Identity::generate();
         let print = id.fingerprint();
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         let host = std::thread::spawn(move || {
-            for status in [hs::ST_OK, hs::ST_RATE_LIMITED, hs::ST_PAUSED] {
+            for (legacy, status) in [(true, hs::ST_OK), (false, hs::ST_OK), (false, hs::ST_RATE_LIMITED), (false, hs::ST_PAUSED)] {
                 let (mut s, _) = l.accept().unwrap();
                 let mut pre = [0u8; hs::CLIENT_PREAMBLE_LEN];
-                let mut len = [0u8; 2];
                 s.read_exact(&mut pre).unwrap();
-                s.read_exact(&mut len).unwrap();
-                let mut m1 = vec![0u8; u16::from_le_bytes(len).into()];
-                s.read_exact(&mut m1).unwrap();
+                assert_eq!(pre, hs::client_preamble());
+                let m1 = hs::read_fixed_frame(&mut s, hs::TRIAL_MSG1_LEN).unwrap();
                 if status == hs::ST_OK {
-                    let mut h = HostHandshake::read_first(id.secret(), &pre, &m1, None, None).unwrap();
+                    let start = if legacy { HostHandshake::read_first_legacy } else { HostHandshake::read_first };
+                    let mut h = start(id.secret(), &pre, &m1, None, None).unwrap();
+                    assert_eq!(h.hfs_selection().is_some(), !legacy);
+                    if let Some(selection) = h.hfs_selection() {
+                        s.write_all(&selection).unwrap();
+                        h.read_hfs_msg1(&hs::read_fixed_frame(&mut s, hs::HFS_MSG1_LEN).unwrap()).unwrap();
+                    }
                     s.write_all(&h.write_msg2(0).unwrap()).unwrap();
+                    assert_eq!(s.read(&mut [0]).unwrap(), 0, "the update probe must stop before msg3");
                 } else {
                     s.write_all(&hs::host_preamble(hs::VERSION, status)).unwrap();
                 }
@@ -172,7 +165,8 @@ mod tests {
         });
         let now = |key: &str| Standing { listening: vec![format!("0.0.0.0:{}", addr.port())], key: key.into(), ..before() };
         let wait = Duration::from_secs(5);
-        reachable(&now(&print), wait).unwrap();
+        reachable(&now(&print), wait).unwrap(); // v2
+        reachable(&now(&print), wait).unwrap(); // v3
         reachable(&now(&print), wait).unwrap(); // refuses us for a moment: it works
         assert!(reachable(&now(&print), wait).is_err(), "paused");
         host.join().unwrap();

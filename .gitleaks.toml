@@ -38,6 +38,19 @@ regexes = [
   '''^d3e0724213e3d07125d6821bb8ec069eb4e9f220f1e8dd93a29cb1a953a37b47$''',
 ]
 
+# The public test KEM secret and split keys replayed by tools/gen_xxhfs.py.
+[[allowlists]]
+description = "XXhfs transcript test keys"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^docs/xxhfs-vectors\.json$''']
+regexTarget = "secret"
+regexes = [
+  '''^e9d412cb5252327ed66ec1c2e0b5457550c88e27982bb53165d03c6d8c4fbc03$''',
+  '''^a3bac1adbda8ea5e9613664a232c3d4dacd6caac3c5e5ed7f4a694d8c472c9e6$''',
+  '''^72b0482431d1a41c0aa1cb6e31078c1d171d8d0e3969b5d67d9cdb06f08f795c$''',
+]
+
 # The same for the inner connection of secure screens (docs/PROTOCOL.md §10): fixed keys that
 # tools/glide_secure.py writes. CI regenerates the file and compares it.
 [[allowlists]]

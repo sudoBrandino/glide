@@ -63,6 +63,8 @@ def host_answers(exe):
         else:
             sys.exit("the host doesn't listen")
         v.handshake(False, True, "check")
+        if v.handshake_version != gn.HFS_VERSION:
+            sys.exit("the packaged host did not select session revision 3")
         v.send(b"\x01" + struct.pack("<HIHHBB", gn.VERSION, H264 | HOST_STATE | SECURE_SCREENS, 1280, 720, 0, 60) + gn.pstr("check"))
         v.sock.settimeout(6)
         got, until = [], time.monotonic() + 6
@@ -90,11 +92,10 @@ def viewer_caps(exe):
         c.sock, _ = server.accept()
         c.sock.settimeout(20)
         preamble = c.exact(gn.CLIENT_PREAMBLE_LEN)
-        frame = lambda: c.exact(struct.unpack("<H", c.exact(2))[0])
-        hs = gn.HandshakeXX(False, key, preamble)
-        hs.read_message(frame())
-        c.sock.sendall(gn.host_preamble() + gn.frame(hs.write_message(gn.msg2_payload(0, os.urandom(32)))))
-        hs.read_message(frame())
+        hs = gn.host_response(key, preamble, c.exact, c.sock.sendall, lambda: (gn.ST_OK, 0), os.urandom(32))
+        if hs is None or not hs.hfs or preamble != gn.client_preamble(3, 2):
+            sys.exit("the packaged viewer did not offer session revisions 3/2")
+        hs.read_message(gn.read_frame(c.exact))
         c.tx, c.rx = hs.split()
         hello = c.recv()
         if hello[0] != 0x01:
