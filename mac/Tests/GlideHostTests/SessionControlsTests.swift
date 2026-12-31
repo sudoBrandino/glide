@@ -52,6 +52,21 @@ import Testing
         #expect(!zip(items, items.dropFirst()).contains { $0 == .separator && $1 == .separator })
     }
 
+    @MainActor @Test func shortcutReferenceBelongsOnlyToTheControlsPopup() throws {
+        _ = NSApplication.shared
+        let items = SessionMenu.build(state { $0.secureScreens = true; $0.inputReachesScreen = false })
+        let menu = SessionMenuBuilder.menu(items) { _ in Issue.record("The reference must not run a session command") }
+        let title = "Session Shortcuts…"
+        let reference = try #require(menu.item(withTitle: title))
+        #expect(reference.isEnabled && reference.keyEquivalent.isEmpty)
+        #expect(reference.target === menu)
+        #expect(menu.items.compactMap(\.submenu).allSatisfy { $0.item(withTitle: title) == nil })
+        #expect(menu.item(withTitle: SecureScreensText.menu)?.state == .on)
+        let quit = try #require(menu.item(withTitle: "Disconnect"))
+        #expect(quit.keyEquivalent == ViewerShortcut.disconnect.character)
+        #expect(quit.keyEquivalentModifierMask == [.control, .option, .shift])
+    }
+
     @Test func bitrateChoicesMatchTheRequestedRates() {
         #expect(BitratePreset.allCases.map(\.kbps) == [0, 6_000, 20_000, 60_000])
         for selected in BitratePreset.allCases {
