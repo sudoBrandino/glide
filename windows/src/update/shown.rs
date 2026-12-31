@@ -120,10 +120,28 @@ fn failure(k: &Known) -> Option<Shown> {
     Some(Shown { title: words::here(step).into(), text: k.doing.why.clone(), problem: true, buttons: vec![(retry, "Try again".into())], close: Some(Do::Dismiss), ..Default::default() })
 }
 
+/// ByHand also covers portable copies that can't update themselves. Only name the MSI
+/// when its registered path matches this program. Settings refreshes on every tick.
+fn this_is_msi() -> bool {
+    #[cfg(windows)]
+    {
+        static MSI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *MSI.get_or_init(|| std::env::current_exe().is_ok_and(|exe| crate::win::glide_app::msi_installed(&exe)))
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+fn external_card(k: &Known, msi: bool) -> Option<Card> {
+    let (source, text) = words::owner(k.who, msi)?;
+    let buttons = if k.who == Updates::ByHand { vec![site()] } else { vec![] };
+    let state = Shown { title: format!("Glide {} ({source})", k.running), text: text.into(), buttons, ..Default::default() };
+    Some(Card { state, ..Default::default() })
+}
+
 pub fn card(k: &Known) -> Card {
-    if !ours(k.who) {
-        let buttons = if k.who == Updates::ByHand { vec![site()] } else { vec![] };
-        return Card { state: Shown { title: words::owner(k.who).unwrap_or_default().into(), buttons, ..Default::default() }, ..Default::default() };
+    if let Some(c) = external_card(k, k.who == Updates::ByHand && this_is_msi()) {
+        return c;
     }
     let look = vec![(Do::Look, "Look now".to_string())];
     let state = working(k).or_else(|| failure(k).map(|f| Shown { close: None, ..f })).unwrap_or_else(|| match k.newer {
@@ -241,7 +259,41 @@ pub mod tests {
         }
     }
 
-    /// Its version is under About Glide, once.
+    #[test]
+    fn manual_updates_only_name_the_msi_for_a_matching_install() {
+        with(Updates::ByHand, Doing::default(), Memory::default(), Some(list()), |k| {
+            let msi = external_card(k, true).unwrap();
+            let manual = external_card(k, false).unwrap();
+            assert!(msi.state.title.contains("all-users MSI"));
+            assert!(msi.state.text.contains("full MSI") && msi.state.text.contains("Uninstalling first"));
+            assert!(!msi.state.text.contains("ZIP"));
+            assert!(!manual.state.title.contains("MSI") && !manual.state.title.contains("portable"));
+            assert!(manual.state.text.contains("For a portable copy") && manual.state.text.contains("ZIP"));
+            for c in [msi, manual] {
+                assert!(c.state.title.contains(k.running));
+                assert_eq!(c.state.buttons, [site()]);
+                assert!(c.daily.is_none() && c.notes.is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn the_update_owner_takes_precedence_over_the_installer() {
+        for (who, action) in [
+            (Updates::Store, "Microsoft Store"),
+            (Updates::Organization, "administrator"),
+            (Updates::Packages, "glide-remote-desktop"),
+        ] {
+            with(who, Doing::default(), Memory::default(), Some(list()), |k| {
+                let c = card(k);
+                assert_eq!(external_card(k, true), Some(c.clone()));
+                assert!(c.state.title.contains(k.running) && c.state.text.contains(action));
+                assert!(c.state.buttons.is_empty() && c.daily.is_none() && c.notes.is_none());
+            });
+        }
+    }
+
+    /// A self-updating copy already shows its version under About Glide.
     #[test]
     fn up_to_date() {
         for (looked, says) in [(0, "hasn’t looked"), (5, "up to date")] {
