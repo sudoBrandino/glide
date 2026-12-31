@@ -169,8 +169,8 @@ public struct UpdateFolder {
 
 /// What the helper needs of the Mac.
 public protocol UpdateHands: AnyObject {
-    /// `app` is the one that the signed list names: list, signature, version.
-    func check(_ app: URL, _ folder: UpdateFolder) throws
+    /// `app` is the one that the signed list names, and the one of `job`: list, signature, version.
+    func check(_ app: URL, _ folder: UpdateFolder, _ job: UpdateJob) throws
     /// Nothing is missing or changed in the old app.
     func isWhole(_ app: URL) -> Bool
     /// Ends the Glide that runs, the way a person does, and whatever would start it again. False: it doesn't end.
@@ -275,7 +275,7 @@ public struct UpdateFinish {
         }
         do {
             // Nothing that was checked before counts: this is the moment that matters.
-            try hands.check(folder.other, folder)
+            try hands.check(folder.other, folder, job)
             guard installed() == job.from else { try drop(&job); return false }
             (job.oldID, job.newID) = (UpdateFolder.id(folder.app), UpdateFolder.id(folder.other))
             job.phase = .proving
