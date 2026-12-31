@@ -12,6 +12,8 @@ const dist = join(site, 'dist');
 execFileSync('node', [join(site, 'build.mjs')]);
 const html = readFileSync(join(dist, 'index.html'), 'utf8');
 const css = readFileSync(join(dist, 'styles.css'), 'utf8');
+const plainText = (markup) => markup.replace(/<[^>]+>|&nbsp;/g, ' ').replace(/\s+/g, ' ');
+const copy = plainText(html);
 
 const redirect = (location) => async () => new Response(null, { status: 302, headers: location ? { Location: location } : {} });
 
@@ -48,7 +50,35 @@ test('the version is read only from this repository’s release tag', async () =
 
 test('releases still contain the files we link to', () => {
   const check = readFileSync(join(repo, 'tools/test-release-verify.sh'), 'utf8');
-  for (const file of ['windows-x64.zip', 'macos-universal.dmg']) assert.ok(check.includes(`Glide-$V-${file}`), file);
+  for (const file of ['windows-x64.zip', 'windows-x64.msi', 'macos-universal.dmg']) assert.ok(check.includes(`Glide-$V-${file}`), file);
+});
+
+test('the Mac download and system requirements agree on the public minimum', () => {
+  assert.match(copy, /Download for Mac macOS 15 or later/);
+  assert.match(copy, /What you need macOS 15 or later/);
+  assert.doesNotMatch(copy, /macOS 14\b/);
+});
+
+test('Windows downloads distinguish ordinary sessions from Secure Screens', () => {
+  assert.match(copy, /Download for Windows Windows 10 or 11, 64-bit ZIP/);
+  assert.match(copy, /Windows ZIP and Microsoft Store app support ordinary sessions only/);
+  assert.match(copy, /Windows ZIP and MSI are unsigned/);
+  assert.ok(html.includes('href="https://github.com/sudoBrandino/glide/releases/latest">all-users MSI'));
+  assert.doesNotMatch(copy, /Not yet Administrator prompts|somebody there has to answer it/);
+
+  const section = html.match(/<div id="secure-screens">(.*?)<\/div>/s)?.[1] ?? '';
+  assert.ok(section.includes('docs/WINDOWS_HOST.md#secure-screens'));
+  const details = plainText(section);
+  for (const requirement of ['Glide 1.1.1 on both computers', 'paired Mac', 'direct connection with control enabled',
+    'all-users MSI', 'unlock a signed-in Windows session', 'answer administrator prompts',
+    'each permission separately', 'off by default', 'sign in at the PC first']) {
+    assert.ok(details.includes(requirement), requirement);
+  }
+});
+
+test('the iPhone and iPad app is in testing without a public download', () => {
+  assert.match(copy, /iPhone and iPad [^.]*in testing and can’t be downloaded yet/);
+  assert.doesNotMatch(html, /href="(?:https:\/\/(?:apps|testflight)\.apple\.com|\/download\/i(?:os|phone|pad))/i);
 });
 
 test('the clip answers byte ranges, which Safari needs to play it', async () => {

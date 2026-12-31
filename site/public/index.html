@@ -52,10 +52,10 @@
     <div class="start">
       <p>Glide is one remote desktop for all your computers, Mac, Windows or Linux: screen, sound, clipboard and files, sent directly from one to the other. Free and open source.</p>
       <div class="get">
-        <a class="button pc" href="/download/windows"><b>Download for Windows</b><span>Windows 10 or 11, 64-bit</span></a>
+        <a class="button pc" href="/download/windows"><b>Download for Windows</b><span>Windows 10 or 11, 64-bit ZIP</span></a>
         <a class="button mac" href="/download/mac"><b>Download for Mac</b><span>macOS 15 or later</span></a>
       </div>
-      <p class="note">You need it on both computers. Windows also has it in the <a href="https://apps.microsoft.com/detail/9P877TKWC1LW">Microsoft Store</a>, and <a href="https://github.com/sudoBrandino/glide/blob/main/docs/LINUX_HOST.md">Linux is a preview</a>. <a href="https://github.com/sudoBrandino/glide/releases/latest"><span id="version">See what’s in the latest version</span></a>.</p>
+      <p class="note">Install Glide on both computers. The Windows ZIP and <a href="https://apps.microsoft.com/detail/9P877TKWC1LW">Microsoft Store</a> app support ordinary sessions only. <a href="#secure-screens">Secure Screens</a> requires the all-users MSI. <a href="https://github.com/sudoBrandino/glide/blob/main/docs/LINUX_HOST.md">Linux is a preview</a>. <a href="https://github.com/sudoBrandino/glide/releases/latest"><span id="version">See what’s in the latest version</span></a>.</p>
     </div>
   </section>
 
@@ -117,8 +117,11 @@
     <ol>
       <li>
         <h3>Install it on each</h3>
-        <p><b>Mac:</b> <a href="/download/mac">download the .dmg</a>, drag Glide to Applications and open it. <b>Windows:</b> get it from the <a href="https://apps.microsoft.com/detail/9P877TKWC1LW">Microsoft Store</a>, or <a href="/download/windows">download the .zip</a>, extract it to a folder you’ll keep and run <b>Glide.exe</b>. <b>Linux</b> (preview): <a href="https://github.com/sudoBrandino/glide/blob/main/docs/LINUX_HOST.md">packages for Omarchy, Arch, Ubuntu, Debian and Fedora</a>.</p>
-        <div class="warn"><p><b>Windows will warn you</b> about the .zip, not about the app from the Store: SmartScreen shows an unknown publisher. Click <b>More info</b>, then <b>Run anyway</b>. If <b>Smart App Control</b> in Windows 11 blocks it, there’s no such button: use the app from the <a href="https://apps.microsoft.com/detail/9P877TKWC1LW">Microsoft Store</a>, which is signed by Microsoft.</p><p><b>Updating a Mac from Glide 0.9?</b> Do it when you’re at that Mac: macOS asks for Glide’s two permissions once more. If Glide is already switched on in macOS’s list, that was for the old version: select it, remove it with the minus button, then click plus and choose Glide in Applications. Open Glide once after updating, before you restart.</p></div>
+        <p><b>Mac:</b> <a href="/download/mac">download the .dmg</a>, drag Glide to Applications and open it. <b>Windows:</b> get Glide from the <a href="https://apps.microsoft.com/detail/9P877TKWC1LW">Microsoft Store</a>, or <a href="/download/windows">download the ZIP</a>, extract it to a folder you’ll keep and run <b>Glide.exe</b>. To unlock the PC or answer administrator prompts from a Mac, choose the <a href="https://github.com/sudoBrandino/glide/releases/latest">all-users MSI on the release page</a> instead. <b>Linux</b> (preview): <a href="https://github.com/sudoBrandino/glide/blob/main/docs/LINUX_HOST.md">packages for Omarchy, Arch, Ubuntu, Debian and Fedora</a>.</p>
+        <div class="warn">
+          <p><b>The Windows ZIP and MSI are unsigned.</b> <a href="https://github.com/sudoBrandino/glide/blob/main/docs/INSTALL.md#1-verify-the-download">Verify the download</a> before running it. If SmartScreen shows an unknown publisher, click <b>More info</b>, then <b>Run anyway</b>. If <b>Smart App Control</b> blocks it, you can use the signed Store app for ordinary sessions only.</p>
+          <p><b>Updating a Mac from Glide 0.9?</b> Do it when you’re at that Mac: macOS asks for Glide’s two permissions once more. If Glide is already switched on in macOS’s list, that was for the old version: select it, remove it with the minus button, then click plus and choose Glide in Applications. Open Glide once after updating, before you restart.</p>
+        </div>
       </li>
       <li>
         <h3>On the one you want to use</h3>
@@ -138,7 +141,7 @@
         <pre tabindex="0"><code>curl -fsSL https://raw.githubusercontent.com/sudoBrandino/glide/main/install.sh | bash</code></pre>
         <h4>Mac, with Homebrew</h4>
         <pre tabindex="0"><code>brew install --cask sudobrandino/glide/glide-host &amp;&amp; glide-setup</code></pre>
-        <h4>Windows, in PowerShell</h4>
+        <h4>Windows, in PowerShell (ZIP edition)</h4>
         <pre tabindex="0"><code>irm https://raw.githubusercontent.com/sudoBrandino/glide/main/install.ps1 | iex</code></pre>
         <p>Both scripts check the download’s checksum. Read <a href="https://github.com/sudoBrandino/glide/blob/main/install.sh">install.sh</a> or <a href="https://github.com/sudoBrandino/glide/blob/main/install.ps1">install.ps1</a> first.</p>
       </details>
@@ -149,18 +152,22 @@
   <section class="today wrap" id="today" aria-labelledby="today-title">
     <div>
       <h2 id="today-title">What works today</h2>
-      <p>Glide is young, also at 1.0. Its author uses it every day on one Apple silicon Mac and one PC with an NVIDIA graphics card. It works well there and has had little testing elsewhere. Much in 1.0 is new.</p>
+      <p>Glide’s author uses it every day on one Apple silicon Mac and one PC with an NVIDIA graphics card. It works well there and has had little testing elsewhere.</p>
     </div>
     <dl>
       <div><dt>A Mac from a Windows PC</dt><dd><b>Works,</b> in daily use.</dd></div>
       <div><dt>A Windows PC from a Mac</dt><dd><b>Works.</b> Newer than the other way round, and tried with one Mac and one PC.</dd></div>
+      <div id="secure-screens">
+        <dt>Windows lock screen and administrator prompts</dt>
+        <dd>With Glide 1.1.1 on both computers, a paired Mac can unlock a signed-in Windows session or answer administrator prompts. You need a direct connection with control enabled and the all-users MSI on the PC. Both permissions are off by default. <a href="https://github.com/sudoBrandino/glide/blob/main/docs/WINDOWS_HOST.md#secure-screens">Set up Secure Screens</a> at the PC and grant each permission separately. After a restart or sign-out, sign in at the PC first.</dd>
+      </div>
       <div><dt>Two Macs, or two PCs</dt><dd><b>New.</b> Not yet tried with two real ones.</dd></div>
       <div><dt>Linux, either way</dt><dd><b>Preview</b> for <a href="https://github.com/sudoBrandino/glide/blob/main/docs/LINUX_HOST.md">Omarchy, GNOME and KDE Plasma</a>. So far tried with a Mac on the other side and Linux in a virtual machine.</dd></div>
       <div><dt>Sharp text in full color</dt><dd><b>From</b> a Mac with Apple silicon, or a PC with an NVIDIA graphics card. <b>On</b> most Macs with Apple silicon, or a PC with a recent NVIDIA or Intel graphics card and Microsoft’s HEVC Video Extensions.</dd></div>
       <div><dt>A Mac without a monitor</dt><dd><b>Works, and is new.</b> It passes its self-test on real hardware and is still being checked in everyday use.</dd></div>
       <div><dt>Hiding the other screen</dt><dd>On a Mac, on Windows 10 version 2004 or later, and on Linux only with Hyprland or Sway. Not yet tried on real computers. <a href="https://github.com/sudoBrandino/glide/blob/main/docs/USER_GUIDE.md#hide-the-screen">What can still show</a>.</dd></div>
       <div><dt>Also new</dt><dd>Every display at once, a PC without a graphics card, touch, pens and game controllers, and your microphone on a Linux PC. Not yet tried on real computers and devices. <a href="https://github.com/sudoBrandino/glide/blob/main/README.md#what-works-today">What each can do</a>.</dd></div>
-      <div><dt>Not yet</dt><dd>Administrator prompts and sign-in screens on Windows: Glide says when the PC shows one, and somebody there has to answer it. An app for iPhone and iPad is in testing and can’t be downloaded yet.</dd></div>
+      <div><dt>iPhone and iPad</dt><dd>The app is in testing and can’t be downloaded yet.</dd></div>
       <div><dt>Not supported</dt><dd>Android, or more than one viewer at a time.</dd></div>
       <div><dt>What you need</dt><dd>macOS 15 or later, 64-bit Windows 10 or 11, or Linux with Omarchy, GNOME or KDE Plasma. On Windows, a graphics card that decodes HEVC and Microsoft’s HEVC Video Extensions make the picture better.</dd></div>
     </dl>
