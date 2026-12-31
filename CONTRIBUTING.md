@@ -14,20 +14,25 @@ problems privately, as described in [SECURITY.md](SECURITY.md), not in a public 
 | Path | What |
 |---|---|
 | `mac/` | Glide for the Mac (host and viewer in one process): a Swift package with `GlideCore` (protocol, crypto, logic), `glide-host` (the app's executable; viewer code in `Viewer/`), `glide-probe` and `glide-selftest` |
-| `windows/` | Glide for Windows and Linux (host and viewer): a Rust crate. Everything outside `src/win/` and `src/linux/` is platform-independent and unit-tested |
+| `ios/` | [iPhone and iPad viewer](ios/README.md), sharing `GlideCore` with the Mac |
+| `windows/` | Glide for Windows and Linux (host and viewer): a Rust crate. The default Linux build is headless. Use `linux-desktop` for the desktop app |
 | `docs/PROTOCOL.md` | The wire protocol. It is **normative**: the code follows the document |
 | `docs/*.json` | Test vectors that both implementations are checked against |
 | `tools/` | The Python reference implementation and vector generator, a mock host, and packaging scripts |
 
 ## Setup
 
-- **Mac app:** macOS 15 or later, with Swift 6 from Xcode or the Command Line Tools.
-- **Windows and Linux app:** Rust. With rustup, `windows/rust-toolchain.toml` picks the version CI uses and its
-  Windows target; without it, use the current stable. To cross-compile from macOS or Linux you also need MinGW-w64
-  (`brew install mingw-w64`, or `apt install gcc-mingw-w64-x86-64`) and the Rust target
-  `x86_64-pc-windows-gnu`.
-- **Vector checks:** Python 3 with the pinned dependencies:
-  `pip install --require-hashes -r tools/requirements.txt`.
+- **Mac:** The app runs on macOS 15 or later. Swift 6 from Xcode or the Command Line Tools
+  builds the package. To package Glide.app or build the iPhone and iPad app (iOS/iPadOS 17+),
+  use stable Xcode 27.3 (27C47) on macOS 26.6 or later. Set `DEVELOPER_DIR` to Xcode's
+  `Contents/Developer` directory and run `tools/check-xcode.sh`.
+- **Windows 10/11 x64 and Linux:** Run Cargo from `windows/` so rustup uses the
+  [pinned Rust version and Windows GNU target](windows/rust-toolchain.toml).
+  For cross-compilation, install MinGW-w64 (`brew install mingw-w64` or
+  `sudo apt install gcc-mingw-w64-x86-64`). See [Building Glide](docs/BUILDING.md)
+  for native Windows builds, Linux desktop dependencies and Secure Screens packaging.
+- **Vector checks:** In a Python virtual environment (CI uses Python 3.12), run
+  `python3 -m pip install --only-binary=:all: --require-hashes -r tools/requirements.txt`.
 
 You can work on the Windows and Linux app without a Mac: `tools/mock_host.py` plays the host's side of the
 protocol (see [`windows/README.md`](windows/README.md)).
@@ -43,35 +48,37 @@ Without a pull request, `gh workflow run ci.yml --ref <branch> -f without_mac=tr
 on a pushed branch; it doesn't count as `CI OK`. Use it for a branch that is finished, not for every push: the
 machines are shared, so start one run at a time, and none while a pull request waits for them.
 
-`tools/check.sh` does that for you: it works out what changed against `origin/main` (commits and
+Run `tools/check.sh` locally. It works out what changed against `origin/main` (commits and
 uncommitted files) and runs the matching gates (version check, shellcheck, the vector checks,
 `cargo clippy` for both targets and `cargo test`), then prints a PASS / FAIL line per gate.
-`--all` runs every gate, `--full` adds the release builds, `glide-selftest` and `swift test`. It
+`--all` selects all areas. `--full` adds release builds and, on macOS, `glide-selftest` and `swift test`. It
 never runs the installer, `launchctl` or `--selftest-ui`. `tools/pr-map.sh` prints a review map of
 your branch (diffstat by area, sensitive paths touched) to paste into the pull request.
 
 ```sh
-# 1. Mac app: release build. With only the Command Line Tools installed, the native build system
-#    is required; with Xcode, plain `swift build -c release` also works.
-cd mac && swift build -c release --build-system native
+# Run each check from the repository root.
+# 1. Mac Swift package (native backend for Command Line Tools)
+(cd mac && swift build -c release --build-system native)
 
-# 2. Mac app: protocol self-test against the vectors (run from mac/)
-.build/release/glide-selftest ../docs/test-vectors.json
+# 2. Mac protocol self-test after step 1, then host unit tests with Xcode
+(cd mac && .build/release/glide-selftest ../docs/test-vectors.json)
+(cd mac && swift test)
 
-# 3. Windows and Linux app: unit tests (they run on macOS, Linux and Windows)
-cd ../windows && cargo test
+# 3. Rust unit tests on macOS, Linux or Windows
+(cd windows && cargo test --locked)
 
-# 4. Windows app: build
-cargo build --target x86_64-pc-windows-gnu
+# 4. Windows cross-build on macOS or Linux
+(cd windows && cargo build --locked --release --target x86_64-pc-windows-gnu)
 
-# 5. Test vectors: the Python reference must reproduce the committed files (run from the repo root)
-cd .. && python3 tools/glide_noise.py
+# 5. Core protocol vectors
+python3 tools/glide_noise.py
 python3 tools/gen_vectors.py /tmp/glide-vectors.json && cmp /tmp/glide-vectors.json docs/test-vectors.json
 python3 tools/gen_vectors.py --check docs/test-vectors-rust.json
 ```
 
-The Mac app has no XCTest target, because XCTest is not available with the Command Line Tools alone.
-Its tests live in the `glide-selftest` executable; add yours there.
+Add protocol checks to `mac/Sources/glide-selftest/` and host unit tests to
+[`mac/Tests/GlideHostTests/`](mac/Tests/GlideHostTests) (Swift Testing).
+For the packaged Mac viewer with Secure Screens, run `tools/make-host-app.sh --selftest`.
 
 ## Protocol changes
 
@@ -104,9 +111,9 @@ Never edit a vectors file by hand to make a test pass.
 
 ## Versions and releases
 
-The version lives in the `VERSION` file. `windows/Cargo.toml` and
-`mac/Sources/GlideCore/Version.swift` carry copies that `tools/version.sh check` keeps in step
-(CI runs it, and `cargo test` fails on a mismatch). Never edit the copies by hand:
+The version lives in `VERSION`. CI runs `tools/version.sh check` to compare it with
+`windows/Cargo.toml`, `windows/Cargo.lock`, `mac/Sources/GlideCore/Version.swift` and
+`packaging/linux/arch/PKGBUILD`. Use the script to update all copies together.
 
 ```sh
 tools/version.sh               # print the version
@@ -119,12 +126,13 @@ To cut a release (maintainers):
    the entries of `changelog.d/` under `[Unreleased]` in `CHANGELOG.md`, move them under a new
    `## [X.Y.Z] - YYYY-MM-DD` heading, update the links at the bottom, and merge that through a
    pull request.
-2. Optionally build locally first: `tools/release.sh` writes both zips, `RELEASE_NOTES.md` and
-   `SHA256SUMS` to `dist/release/X.Y.Z/`. It runs the host selftest and `cargo test` first, and
-   reads `.dev/build.env` like the other packaging scripts. Leave `GLIDE_BUNDLE_ID` at its default
-   for a public build.
+2. For a local rehearsal on a Mac with MinGW-w64, `tools/release.sh` **clears and rebuilds**
+   `dist/release/X.Y.Z/` by default. It builds the Mac packages and portable Windows ZIP.
+   It reads `.dev/build.env`. Keep the default `GLIDE_BUNDLE_ID` for public builds.
+   See [Releasing Glide](docs/RELEASING.md) for the separate Windows MSI and Linux builds.
 3. Check signing in the protected `release` environment. Mac releases require Developer ID
-   signing and Apple notarization. Check the Windows signer for both executables and the MSI.
+   signing and Apple notarization. Check the Windows signer for the portable and MSI executables
+   and the MSI itself.
    Only with explicit approval for one unsigned Windows release, follow the
    [signing exception procedure](docs/RELEASING.md#releasing-without-production-signing)
    to bind `GLIDE_UNSIGNED_WINDOWS_FOR` to the exact tag and full commit SHA before tagging.
@@ -133,9 +141,9 @@ To cut a release (maintainers):
    `git tag -a vX.Y.Z -m "Glide X.Y.Z" && git push origin vX.Y.Z`. The
    [release workflow](.github/workflows/release.yml) checks that the tag matches `VERSION` and
    is on `main` and runs the tests, then **waits for your approval** of the `release`
-   environment (Actions → the run → *Review deployments*). After that it checks signing, builds,
-   signs and tests both artifacts, and creates a **draft** GitHub Release with the notes from
-   `CHANGELOG.md` (opening with an "Unsigned/self-signed build" notice under the override).
+   environment (Actions → the run → *Review deployments*). The workflow checks signing,
+   verifies the desktop packages and creates a **draft** GitHub Release with the notes from
+   `CHANGELOG.md` and a warning if Windows signing was waived.
 5. Download the draft's files, check them (see [`docs/INSTALL.md`](docs/INSTALL.md) and
    [`docs/RELEASING.md`](docs/RELEASING.md#checking-a-release)), and publish the draft on the
    Releases page. Publishing updates the Homebrew tap (stable versions only).
