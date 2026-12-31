@@ -4,8 +4,8 @@ set -euo pipefail
 device=$1
 out=$2
 case "$device" in
-  iPhone) host="$out/host-7520.log" ;;
-  iPad) host="$out/host-7420.log" ;;
+  iPhone) host="$out/host-7520.log"; linux="$out/host-7422.log" ;;
+  iPad) host="$out/host-7420.log"; linux="$out/host-7424.log" ;;
   *) echo "Unknown simulator: $device" >&2; exit 2 ;;
 esac
 
@@ -28,6 +28,9 @@ once() {
 once "$host" 'folders: <- get '
 # The host must also see the receiver acknowledge the completed download.
 once "$host" 'finished: done '
+# The Linux host takes physical keys only. The warning alone doesn't prove g arrived.
+once "$linux" 'Key usage=0x0A down'
+once "$linux" 'Key usage=0x0A up'
 for m in "MouseButton L down" "MouseButton R down" "Key usage=0x29 down" "Text 'g'" "Key usage=0x2B down" "Key usage=0x14 down"; do
   expect "$host" "$m"
 done
