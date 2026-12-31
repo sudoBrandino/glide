@@ -3861,15 +3861,18 @@ pub(crate) mod tests {
         fs::write(src.join("b.txt"), b"second").unwrap();
         let t = ByHand::new(&dir);
         t.viewer.send_paths(vec![src.join("a.txt"), src.join("b.txt")]);
+        // The viewer goes on only after the host's answer, which may take a while on a busy computer.
+        let end = Instant::now() + Duration::from_secs(10);
         loop {
-            let m = t.from_viewer.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(Instant::now() < end, "the first file doesn't arrive");
+            while let Ok(m) = t.from_host.try_recv() {
+                t.viewer.on_message(m);
+            }
+            let Ok(m) = t.from_viewer.recv_timeout(Duration::from_millis(20)) else { continue };
             let first = matches!(m, FileMsg::End { index: 0, .. });
             t.host.on_message(m);
             if first {
                 break;
-            }
-            while let Ok(m) = t.from_host.recv_timeout(Duration::from_millis(20)) {
-                t.viewer.on_message(m);
             }
         }
         assert!(t.viewer.cancel_all());
