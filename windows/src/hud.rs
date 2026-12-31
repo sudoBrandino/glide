@@ -20,15 +20,28 @@ pub struct Rates {
     pub mbps: f64,
     /// Mean decode (+ canvas copy) time per decoded frame, ms. None if nothing was decoded.
     pub decode_ms: Option<f64>,
+    /// The part of the sample that went into decoding, 1 at most. None while too little moves to say.
+    pub decode_busy: Option<f64>,
 }
 
+/// An extra tick right after another one says too little about how busy decoding is.
+const BUSY_SAMPLE_US: u64 = 250_000;
+/// So does a still screen: with fewer pictures a second there is no motion to keep up with.
+const BUSY_FPS: f64 = 20.0;
+
 pub fn rates(prev: &Counters, now: &Counters) -> Rates {
-    let dt = (now.t_us.saturating_sub(prev.t_us) as f64 / 1e6).max(0.001);
+    let elapsed = now.t_us.saturating_sub(prev.t_us);
+    let dt = (elapsed as f64 / 1e6).max(0.001);
     let dec = now.decoded.saturating_sub(prev.decoded);
+    let took = now.decode_us.saturating_sub(prev.decode_us) as f64;
+    let moves = elapsed >= BUSY_SAMPLE_US && dec as f64 / dt >= BUSY_FPS;
     Rates {
         fps: now.presented.saturating_sub(prev.presented) as f64 / dt,
         mbps: now.bytes.saturating_sub(prev.bytes) as f64 * 8.0 / dt / 1e6,
-        decode_ms: (dec > 0).then(|| now.decode_us.saturating_sub(prev.decode_us) as f64 / dec as f64 / 1000.0),
+        decode_ms: (dec > 0).then_some(took / dec as f64 / 1000.0),
+        // Of the time, not of the pictures shown: a decoder that is behind gets several at once, and
+        // only the newest is shown. One that began before the sample counts whole, hence the limit.
+        decode_busy: moves.then(|| (took / elapsed as f64).min(1.0)),
     }
 }
 
@@ -146,7 +159,9 @@ pub fn lines(i: &HudInfo) -> Vec<String> {
     v.push(format!("session {:02}:{:02}:{:02}   video received {}", s / 3600, s / 60 % 60, s % 60, crate::files::human_bytes(i.video_bytes)));
     let dec = i.rates.decode_ms.map_or("–".to_string(), |d| format!("{d:.1} ms"));
     let rtt = i.rtt_ms.map_or("–".to_string(), |r| format!("{r:.1} ms"));
-    v.push(format!("{:>3.0} fps   decode {dec}   rtt {rtt}", i.rates.fps));
+    // Measured, whatever frame rate was asked for. At the end, so that the numbers before it stay in place.
+    let busy = i.rates.decode_busy.filter(|&b| b > crate::pace::BEHIND).map_or(String::new(), |b| format!("   decoder {:.0}% busy", b * 100.0));
+    v.push(format!("{:>3.0} fps   decode {dec}   rtt {rtt}{busy}", i.rates.fps));
     let path = if i.udp_video { "UDP" } else { "TCP" };
     v.push(format!("{:.1} Mbps {path}   {}x{} {} {}", i.rates.mbps, i.video.0, i.video.1, i.codec, i.chroma));
     let layer = match i.mode {
@@ -219,6 +234,32 @@ mod tests {
     }
 
     #[test]
+    fn says_how_busy_the_decoder_is_only_when_it_barely_keeps_up() {
+        let line = |ms: u64, decoded: u64, presented: u64, decode_ms: u64| {
+            let before = Counters { t_us: 1_000_000, decoded: 7, presented: 7, bytes: 0, decode_us: 9_000 };
+            let now = Counters { t_us: before.t_us + ms * 1000, decoded: 7 + decoded, presented: 7 + presented, bytes: 0, decode_us: 9_000 + decode_ms * 1000 };
+            lines(&HudInfo { rates: rates(&before, &now), rtt_ms: Some(2.5), ..Default::default() })[2].clone()
+        };
+        assert_eq!(line(500, 30, 30, 465), " 60 fps   decode 15.5 ms   rtt 2.5 ms   decoder 93% busy");
+        // Behind: two arrive at once, and one of them is shown.
+        assert_eq!(line(500, 30, 15, 480), " 30 fps   decode 16.0 ms   rtt 2.5 ms   decoder 96% busy");
+        // The first of them began before the sample.
+        assert_eq!(line(500, 10, 10, 520), " 20 fps   decode 52.0 ms   rtt 2.5 ms   decoder 100% busy");
+        for (ms, decoded, decode_ms, why) in [
+            (500, 30, 450, "keeps up"),
+            (500, 15, 233, "as slow, but half as many"),
+            (500, 9, 490, "hardly anything moves"),
+            (500, 0, 0, "nothing moves"),
+            (100, 12, 99, "an extra tick"),
+            (0, 30, 490, "no time at all"),
+            (5000, 300, 2400, "a window that was hidden"),
+        ] {
+            let l = line(ms, decoded, decoded, decode_ms);
+            assert!(l.ends_with("rtt 2.5 ms"), "{why}: {l}");
+        }
+    }
+
+    #[test]
     fn connection_stats_are_independent_of_the_sampling_clock() {
         let before = Counters { t_us: 1_000_000, bytes: 1_000, ..Default::default() };
         for t_us in [before.t_us, 0, 2_000_000] {
@@ -278,7 +319,7 @@ mod tests {
             codec: "HEVC".into(),
             chroma: "4:2:0".into(),
             decoder: "hw NV12 + AYUV".into(),
-            rates: Rates { fps: 59.6, mbps: 12.34, decode_ms: Some(1.84) },
+            rates: Rates { fps: 59.6, mbps: 12.34, decode_ms: Some(1.84), decode_busy: Some(0.11) },
             rtt_ms: Some(2.5),
             mode: Some(Mode::Hybrid),
             showing_sharp: true,

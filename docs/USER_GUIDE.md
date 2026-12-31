@@ -61,6 +61,7 @@ In **Computers**, search by name or address. On a desktop, you can also search b
 - **Windows and Linux:** press **Ctrl+F**. Combine words in any order, even with **Favorites**
   on. For example, `work 100.64` can match a saved name and part of its Tailscale address. Press
   **Enter** to connect to a single match. If several match, select one with the arrow keys first.
+  If you use groups, choose **All groups** beside the search to see only one of them.
 - **Mac:** press **⌘F**. **Escape** in the field or filtered list clears the search and returns
   to the selected computer without changing **Favorites only**.
 - **iPhone and iPad:** tap **Find a Computer** (magnifying glass) or press **⌘F**. Combine parts

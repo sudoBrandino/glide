@@ -15,7 +15,7 @@ use egui::{pos2, vec2, Align2, Color32, Context, Event, EventFilter, Id, Key, Mo
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
-    /// The search or the favorites filter changed: set `rows` again.
+    /// A list filter changed: set `rows` again.
     Filter,
     Refresh,
     Connect { id: String, view_only: bool },
@@ -80,7 +80,7 @@ pub struct Facts {
     pub in_use: Option<String>,
     /// The app: the computers it is still connecting to.
     pub opening: Vec<String>,
-    /// The groups in use, for the form.
+    /// All saved groups, even when the list is filtered.
     pub groups: Vec<String>,
     /// The computers in this network that wait to be paired, while one is being added. None: not looking.
     pub nearby: Option<Vec<Near>>,
@@ -98,6 +98,7 @@ pub struct Near {
 
 enum Sheet {
     Form(Box<Form>),
+    Groups { fresh: bool },
     /// A question with one thing to do, or something to read (no action).
     Ask(Ask<Action>),
 }
@@ -126,6 +127,7 @@ pub struct Computers {
     pub facts: Facts,
     pub search: String,
     pub favorites: bool,
+    group: Option<String>,
     /// The selected computer's id.
     pub selected: Option<String>,
     sheet: Option<Sheet>,
@@ -136,6 +138,8 @@ pub struct Computers {
     reveal: bool,
     /// Give the list the keyboard.
     focus_list: bool,
+    /// Return focus to the filter once the modal layer has closed.
+    focus_group: bool,
     search_keys: SearchKeys,
     /// What was typed on the list just now, to find a name by it.
     typed: (String, f64),
@@ -198,7 +202,12 @@ impl Computers {
 
     /// Show these rows. Selects `prefer` if it is among them, else what was selected, else the one
     /// in use, else the first.
-    pub fn set_rows(&mut self, rows: Vec<Row>, prefer: Option<String>) {
+    pub fn set_rows(&mut self, mut rows: Vec<Row>, prefer: Option<String>) {
+        // Both platforms have applied search and Favorites. Discovery and organization
+        // headings can share a saved group's name, but aren't members of that group.
+        if let Some(group) = &self.group {
+            rows.retain(|r| is_saved(r) && r.group.eq_ignore_ascii_case(group));
+        }
         let has = |id: &String| rows.iter().any(|r| r.id == *id);
         let before = self.selected.take();
         let moved = prefer.is_some();
@@ -269,6 +278,7 @@ impl Computers {
     pub fn clear_filters(&mut self) {
         self.search.clear();
         self.favorites = false;
+        self.group = None;
         self.search_keys = SearchKeys::default();
     }
 
@@ -286,8 +296,8 @@ impl Computers {
             self.sidebar(ui, Rect::from_min_size(win.min, vec2(side, win.height())), &mut out);
         }
         self.content(ui, Rect::from_min_max(pos2(win.left() + side, win.top()), win.max), side == 0.0, &mut out);
-        self.finish_search(&ctx, search_key, &mut out);
         self.sheets(&ctx, &mut out);
+        self.finish_search(&ctx, search_key, &mut out);
         out
     }
 
@@ -520,7 +530,7 @@ impl Computers {
         let width = (area.width() - 2.0 * pad).min(920.0);
         let left = area.left() + ((area.width() - width) / 2.0).max(pad).round();
         let right = left + width;
-        let filtered = self.favorites || !self.search.trim().is_empty();
+        let filtered = self.favorites || self.group.is_some() || !self.search.trim().is_empty();
         let nothing = self.rows.is_empty() && !filtered;
 
         // Title and actions.
@@ -568,13 +578,18 @@ impl Computers {
             return;
         }
 
-        // Search and favorites.
+        // Search, saved group and favorites.
         let y = below + 8.0;
         let chip = "Favorites";
         let chip_w = 40.0 + w::line(ui.painter(), chip, Type::Label, c.text, 200.0).size().x + 14.0;
-        let field = Rect::from_min_max(pos2(left, y), pos2(right - chip_w - 8.0, y + H_CONTROL));
+        let groups = self.group.is_some() || !self.facts.groups.is_empty();
+        let group_width = (width * 0.26).clamp(116.0, 184.0);
+        let group_right = right - chip_w - 8.0;
+        let field_right = if groups { group_right - group_width - 8.0 } else { group_right };
+        let field = Rect::from_min_max(pos2(left, y), pos2(field_right, y + H_CONTROL));
         let clear = !self.search.is_empty();
-        let e = TextField { value: &mut self.search, hint: "Search by name, address or group", name: "Search computers", limit: 511, icon: Some(icons::SEARCH), error: false, trailing: if clear { 22.0 } else { 0.0 } }.show(ui, id("search"), field);
+        let hint = if field.width() < 290.0 { "Search computers" } else { "Search by name, address or group" };
+        let e = TextField { value: &mut self.search, hint, name: "Search computers", limit: 511, icon: Some(icons::SEARCH), error: false, trailing: if clear { 22.0 } else { 0.0 } }.show(ui, id("search"), field);
         if e.changed() {
             out.push(Action::Filter);
         }
@@ -584,6 +599,23 @@ impl Computers {
                 self.search.clear();
                 e.request_focus();
                 out.push(Action::Filter);
+            }
+        }
+        let focus_group = std::mem::take(&mut self.focus_group);
+        if groups {
+            let at = Rect::from_min_size(pos2(group_right - group_width, y), vec2(group_width, H_CONTROL));
+            let label = self.group.as_ref().map(|g| format!("Group: {g}"));
+            let button = match &label {
+                Some(label) => Button::new(label, Kind::Secondary),
+                None => Button::new("All groups", Kind::Secondary).icon(icons::CHEVRON_DOWN),
+            }.show(ui, id("group-filter"), at);
+            w::described(ui, button.id, "Filter by saved group");
+            w::tooltip(ui, &button, label.as_deref().unwrap_or("Filter by saved group"));
+            if focus_group {
+                button.request_focus();
+            }
+            if button.clicked() {
+                self.sheet = Some(Sheet::Groups { fresh: true });
             }
         }
         if toggle(ui, id("favorites"), Rect::from_min_max(pos2(right - chip_w, y), pos2(right, y + H_CONTROL)), chip, self.favorites).clicked() {
@@ -605,7 +637,9 @@ impl Computers {
 
         let list = Rect::from_min_max(pos2(left, y + H_CONTROL + 14.0), pos2(right, area.bottom() - foot));
         if self.rows.is_empty() {
-            let (title, text) = if self.search.trim().is_empty() {
+            let (title, text) = if self.group.is_some() {
+                ("No computer matches", "Try another group or clear the filters.")
+            } else if self.search.trim().is_empty() {
                 ("No favorites yet", "Choose the star on a computer to keep it here and at the top of the list.")
             } else {
                 ("No computer matches", "Try another name, address or group.")
@@ -954,6 +988,7 @@ impl Computers {
     fn sheets(&mut self, ctx: &Context, out: &mut Vec<Action>) {
         let Some(mut sheet) = self.sheet.take() else { return };
         let close = match &mut sheet {
+            Sheet::Groups { fresh } => self.group_picker(ctx, std::mem::take(fresh), out),
             Sheet::Ask(a) => {
                 let (close, chosen) = a.show(ctx, id("ask"));
                 out.extend(chosen);
@@ -968,11 +1003,60 @@ impl Computers {
             }
         };
         if close {
-            self.focus_list = true;
+            self.focus_group = matches!(sheet, Sheet::Groups { .. });
+            self.focus_list = !self.focus_group;
             ctx.request_repaint();
         } else {
             self.sheet = Some(sheet);
         }
+    }
+
+    fn group_picker(&mut self, ctx: &Context, fresh: bool, out: &mut Vec<Action>) -> bool {
+        let me = id("groups");
+        let title = "Filter by saved group";
+        let choices = |ui: &mut Ui, r: Rect| {
+            let c = Palette::of(ctx);
+            w::heading(ui, me.with("title"), pos2(r.left(), r.top() + 11.0), Align2::LEFT_CENTER, title, Type::Heading);
+            let mut y = r.top() + 42.0;
+            let mut chosen = None;
+            for (i, group) in self.facts.groups.iter().enumerate() {
+                let selected = self.group.as_ref().is_some_and(|g| g.eq_ignore_ascii_case(group));
+                // Names may differ only at the end. Keep the full choice visible.
+                let text = w::wrapped_rows(ui.painter(), group, Type::Label, if selected { c.on_accent } else { c.text }, r.width() - 24.0, usize::MAX);
+                let at = Rect::from_min_size(pos2(r.left(), y), vec2(r.width(), H_CONTROL.max(text.size().y + 12.0)));
+                let b = Button::new("", if selected { Kind::Primary } else { Kind::Secondary }).show(ui, me.with(("group", group)), at);
+                ui.painter().galley(at.center() - text.size() * 0.5, text, c.text);
+                w::spoken(ui, b.id, format!("Show group {group}"));
+                if selected {
+                    w::described(ui, b.id, "Selected");
+                }
+                if fresh && (i == 0 || selected) {
+                    b.request_focus();
+                }
+                if b.clicked() {
+                    chosen = Some(group.clone());
+                }
+                y = at.bottom() + 6.0;
+            }
+            (y - r.top(), chosen)
+        };
+        let (chosen, buttons) = w::sheet(ctx, me, 420.0, title, choices, |_| vec![
+            (me.with("cancel"), Button::new("Cancel", Kind::Secondary)),
+            (me.with("clear"), Button::new("Clear group filter", Kind::Secondary)),
+        ]);
+        if fresh && self.facts.groups.is_empty() {
+            buttons[1].request_focus();
+        }
+        let cancel = buttons[0].clicked() || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        if !cancel && chosen.is_none() && !buttons[1].clicked() {
+            return false;
+        }
+        if !cancel && self.group != chosen {
+            self.group = chosen;
+            out.push(Action::Filter);
+        }
+        w::sheet_closed(ctx, me);
+        true
     }
 
     /// Returns whether to close it.
@@ -1482,6 +1566,13 @@ mod tests {
                 }
                 show("narrow", (640.0, 480.0), view(), vec![]);
                 let mut v = view();
+                v.group = Some("Office".into());
+                v.set_rows(rows(), None);
+                show("group", (640.0, 480.0), v, vec![]);
+                let mut v = view();
+                (v.group, v.sheet) = (Some("Office".into()), Some(Sheet::Groups { fresh: true }));
+                show("groups", size, v, vec![]);
+                let mut v = view();
                 v.edit(Some("d".into()), Draft { name: "\u{5de}\u{5e9}\u{5e8}\u{5d3} Mac 12".into(), group: "Office".into(), ..Default::default() });
                 show("small-edit", (640.0, 480.0), v, vec![vec![key(Key::Tab, Modifiers::NONE)], vec![key(Key::A, Modifiers::COMMAND)]]);
                 let mut v = view();
@@ -1688,6 +1779,86 @@ mod tests {
             assert_eq!(there("connect"), r.supported, "{}", r.name);
             assert_eq!(there("more"), !v.menu_items(r).is_empty(), "{}", r.name);
         }
+    }
+
+    #[test]
+    fn group_picker_filters_saved_computers_without_connecting() {
+        let (mut w, mut v) = (Window::new(DARK, (700.0, 440.0), 1.0), view());
+        let enter = key(Key::Enter, Modifiers::NONE);
+        press(&mut w, &mut v, vec![]);
+        w.surface.ctx.memory_mut(|m| m.request_focus(id("group-filter")));
+        assert!(press(&mut w, &mut v, vec![enter.clone()]).is_empty());
+        let all = w.described(|ui| _ = v.ui(ui));
+        assert!(all.iter().any(|n| n.role() == Role::Button && n.label() == Some("Show group Office")));
+        assert_eq!(press(&mut w, &mut v, vec![enter.clone()]), [Action::Filter]);
+        assert!(w.surface.ctx.memory(|m| m.has_focus(id("group-filter"))));
+
+        let mut candidates = rows();
+        candidates[0].name = "Office".into();
+        candidates[1].group = "Home Office".into();
+        candidates[3].group = "OFFICE".into();
+        candidates[6].group = "Office".into();
+        candidates.push(Row { id: format!("{}desk", crate::cloud::viewer::ROW_PREFIX), ..candidates[3].clone() });
+        v.set_rows(candidates, Some("a".into()));
+        assert_eq!(v.rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["d", "e", "f"]);
+        assert_eq!(v.selected.as_deref(), Some("d"));
+        assert!(press(&mut w, &mut v, vec![enter]).is_empty());
+        assert!(press(&mut w, &mut v, vec![key(Key::Escape, Modifiers::NONE)]).is_empty());
+        assert_eq!(v.group.as_deref(), Some("Office"));
+        assert_eq!(press(&mut w, &mut v, vec![key(Key::L, Modifiers::ALT)]), [Action::Filter]);
+        assert!(v.group.is_none());
+    }
+
+    #[test]
+    fn group_picker_combines_with_search_and_favorites() {
+        let mut cfg = crate::config::Config::default();
+        for (i, group) in ["Home Office", "Home Office", "Office"].into_iter().enumerate() {
+            crate::connections::add(&mut cfg, &Draft { name: format!("Desk {i}"), address: format!("10.0.0.{}", i + 1), group: group.into(), favorite: i != 1, ..Draft::new_default() }).unwrap();
+        }
+        let (mut w, mut v) = (Window::new(DARK, (560.0, 440.0), 1.0), Computers::new(facts()));
+        v.facts.groups = crate::connections::groups(&cfg);
+        let refresh = |v: &mut Computers| v.set_rows(crate::tailscale::picker_rows(&cfg, None, &v.search, v.favorites, std::time::UNIX_EPOCH), None);
+        refresh(&mut v);
+        press(&mut w, &mut v, vec![]);
+        let at = w.place(id("group-filter")).center();
+        assert!(press_at(&mut w, &mut v, at).is_empty());
+        let at = w.place(id("groups").with(("group", "Home Office"))).center();
+        assert_eq!(press_at(&mut w, &mut v, at), [Action::Filter]);
+        refresh(&mut v);
+        let find = vec![key(Key::F, Modifiers::COMMAND), Event::Text("desk".into()), key(Key::Enter, Modifiers::NONE)];
+        assert_eq!(press(&mut w, &mut v, find), [Action::Filter]);
+        refresh(&mut v);
+        assert_eq!(v.rows.len(), 2);
+        assert!(press(&mut w, &mut v, vec![]).is_empty(), "ambiguous within the group");
+        assert_eq!(press(&mut w, &mut v, vec![key(Key::F, Modifiers::ALT)]), [Action::Filter]);
+        refresh(&mut v);
+        assert_eq!(v.rows.len(), 1);
+        assert_eq!(v.rows[0].name, "Desk 0");
+        assert!(press(&mut w, &mut v, vec![]).is_empty());
+        // The only match in the group, although another group has one too.
+        let id_shown = v.rows[0].id.clone();
+        assert_eq!(press(&mut w, &mut v, vec![key(Key::Enter, Modifiers::NONE)]), [Action::Connect { id: id_shown, view_only: false }]);
+        let at = w.place(id("group-filter")).center();
+        assert!(press_at(&mut w, &mut v, at).is_empty());
+        let at = w.place(id("groups").with("clear")).center();
+        assert_eq!(press_at(&mut w, &mut v, at), [Action::Filter]);
+        refresh(&mut v);
+        assert!(v.group.is_none() && v.favorites && v.search == "desk");
+        assert_eq!(v.rows.len(), 2);
+    }
+
+    #[test]
+    fn a_removed_group_stays_empty_until_the_filter_is_cleared() {
+        let (mut w, mut v) = (Window::new(DARK, (560.0, 440.0), 1.0), view());
+        v.group = Some("Office".into());
+        v.facts.groups.clear();
+        v.set_rows(vec![rows().remove(0)], None);
+        assert!(v.rows.is_empty() && v.selected.is_none());
+        let all = w.described(|ui| _ = v.ui(ui));
+        assert!(all.iter().any(|n| n.label() == Some("Group: Office")));
+        let at = w.place(id("show-all")).center();
+        assert_eq!(press_at(&mut w, &mut v, at), [Action::Filter]);
+        assert!(v.group.is_none());
     }
 
     #[test]

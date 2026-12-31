@@ -42,9 +42,11 @@ pub fn owner_there(u: Updates) -> Option<&'static str> {
 
 /// `glide update` on Linux: Glide never replaces what a package manager put there.
 pub const LINUX: &str = concat!(
-    "This is Glide ",
-    env!("CARGO_PKG_VERSION"),
-    ". Your package manager updates it, as the package glide-remote-desktop.\nHow: https://github.com/sudoBrandino/glide/blob/main/docs/LINUX_HOST.md#update"
+    "Glide ", env!("CARGO_PKG_VERSION"), "\n",
+    "This command doesn’t check for or install updates.\n",
+    "To update, rerun install.sh or use your package manager to install the\n",
+    "glide-remote-desktop package from the latest release.\n",
+    "https://github.com/sudoBrandino/glide/blob/main/docs/LINUX_HOST.md#update"
 );
 
 /// On this computer, why there is no update.
@@ -61,15 +63,22 @@ pub fn here(step: UpdateStep) -> &'static str {
     }
 }
 
-/// Who updates Glide, when it isn't Glide.
-pub fn owner(u: Updates) -> Option<&'static str> {
+/// Who updates Glide, when it isn't Glide, and what to do for it. `msi`: this copy is the MSI's.
+pub fn owner(u: Updates, msi: bool) -> Option<(&'static str, &'static str)> {
     match u {
         Updates::Itself | Updates::NotFromViewers => None,
-        Updates::Homebrew => Some("Homebrew updates Glide: brew upgrade --cask glide-host"),
-        Updates::Store => Some("The Microsoft Store updates Glide."),
-        Updates::Organization => Some("Your organization updates Glide."),
-        Updates::Packages => Some("Your package manager updates Glide."),
-        Updates::ByHand => Some("New versions are at getglide.dev."),
+        Updates::Homebrew => Some(("Homebrew updates Glide", "In Terminal, run brew upgrade --cask glide-host")),
+        Updates::Store => Some(("The Microsoft Store updates Glide", "Open the Microsoft Store to check for updates.")),
+        Updates::Organization => Some(("Your organization updates Glide", "Ask your administrator for updates.")),
+        Updates::Packages => Some(("Your package manager updates Glide", "Run install.sh again or install the newer glide-remote-desktop package.")),
+        Updates::ByHand if msi => Some((
+            "Update Glide with the newer MSI",
+            "On the website, the version link below the download buttons leads to it. Verify it and run it over this installation. Uninstalling first removes Secure Screens access.",
+        )),
+        Updates::ByHand => Some((
+            "This copy doesn’t update itself",
+            "Use the same installer as before. For a portable copy, quit Glide from the tray, verify the new ZIP and extract it into the same folder.",
+        )),
     }
 }
 
@@ -95,6 +104,14 @@ pub const FAILED_BEFORE: &str = "It didn’t run well here before, so the old ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_update_reports_the_version_and_explains_the_next_step() {
+        assert_eq!(LINUX.lines().next(), Some(concat!("Glide ", env!("CARGO_PKG_VERSION"))));
+        assert!(LINUX.contains("doesn’t check for or install updates"));
+        assert!(LINUX.contains("install.sh") && LINUX.contains("glide-remote-desktop"));
+        assert!(LINUX.ends_with("docs/LINUX_HOST.md#update"));
+    }
 
     #[test]
     fn says_who_and_what() {

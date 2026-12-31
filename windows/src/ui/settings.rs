@@ -26,6 +26,10 @@ pub enum Place {
 }
 
 impl Place {
+    fn nav_id(self) -> Id {
+        id("place").with(self.title())
+    }
+
     fn title(self) -> &'static str {
         match self {
             Place::ThisComputer => "This computer",
@@ -410,6 +414,7 @@ impl Settings {
         let win = ctx.content_rect();
         ui.painter().rect_filled(win, 0.0, c.bg);
         let before = self.place;
+        let mut enter_page = false;
         if let Some(mut a) = self.ask.take() {
             let (done, chosen) = a.show(&ctx, id("ask"));
             out.extend(chosen);
@@ -417,12 +422,16 @@ impl Settings {
                 self.ask = Some(a);
             }
         } else if !w::field_menu_open(&ctx) {
-            self.keys(&ctx, &mut out);
+            enter_page = self.keys(&ctx, &mut out);
         }
         let side = if win.width() >= 660.0 { SIDE } else { 64.0 };
         self.sidebar(ui, Rect::from_min_size(win.min, vec2(side, win.height())), &mut out);
         if before != self.place && self.typing() {
             out.push(Action::Save);
+        }
+        if enter_page {
+            // Start Tab traversal after the sidebar so disabled and absent controls are skipped.
+            ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::Next));
         }
         let area = Rect::from_min_max(pos2(win.left() + side, win.top()), win.max);
         self.page(ui, area, &mut out);
@@ -437,14 +446,27 @@ impl Settings {
         out
     }
 
-    fn keys(&mut self, ctx: &Context, out: &mut Vec<Action>) {
+    /// Returns true when focus should go to the first control on the page.
+    fn keys(&mut self, ctx: &Context, out: &mut Vec<Action>) -> bool {
         let hit = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
-        let search = id("shortcuts").with("search");
         // consume_key alone would also match the session's Ctrl+Alt+Shift+F.
-        if self.place == Place::Input && ctx.input(|i| i.events.iter().any(|e| {
-            matches!(e, egui::Event::Key { key: Key::F, pressed: true, modifiers, .. } if modifiers.matches_exact(Modifiers::CTRL))
-        })) {
-            hit(Modifiers::CTRL, Key::F);
+        let exact = |m, k| ctx.input(|i| i.events.iter().any(|e| {
+            matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. } if *key == k && modifiers.matches_exact(m))
+        })) && hit(m, k);
+        let places = self.places();
+        if exact(Modifiers::NONE, Key::F6) || exact(Modifiers::SHIFT, Key::F6) {
+            let in_sidebar = |&f: &Id| (self.facts.back && f == id("back")) || places.iter().any(|p| f == p.nav_id());
+            return ctx.memory_mut(|m| {
+                if let Some(f) = m.focused().filter(in_sidebar) {
+                    m.surrender_focus(f);
+                    return true;
+                }
+                m.request_focus(self.place.nav_id());
+                false
+            });
+        }
+        let search = id("shortcuts").with("search");
+        if self.place == Place::Input && exact(Modifiers::CTRL, Key::F) {
             self.shortcuts_open = true;
             ctx.memory_mut(|m| m.request_focus(search));
             w::select_all(ctx, search, &self.shortcut_filter);
@@ -457,7 +479,7 @@ impl Settings {
             {
                 self.shortcut_filter.clear();
                 ctx.memory_mut(|m| m.request_focus(id("shortcuts")));
-                return;
+                return false;
             }
             // Out of a field first, which puts back what it held.
             if self.typing() || self.error.is_some() {
@@ -472,14 +494,17 @@ impl Settings {
                 out.push(Action::Close);
             }
         }
-        let places = self.places();
         let at = places.iter().position(|p| *p == self.place).unwrap_or(0);
         // With Shift first: without it, Shift is allowed too.
         if hit(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab) || hit(Modifiers::CTRL, Key::PageUp) {
             self.place = places[(at + places.len() - 1) % places.len()];
         } else if hit(Modifiers::CTRL, Key::Tab) || hit(Modifiers::CTRL, Key::PageDown) {
             self.place = places[(at + 1) % places.len()];
+        } else {
+            return false;
         }
+        ctx.memory_mut(|m| m.request_focus(self.place.nav_id()));
+        false
     }
 
     /// Something typed isn't saved yet.
@@ -509,7 +534,7 @@ impl Settings {
         }
         for p in self.places() {
             let at = Rect::from_min_size(pos2(r.left() + 12.0, y), vec2(r.width() - 24.0, w::NAV));
-            let resp = w::nav(ui, id("place").with(p.title()), at, p.title(), p.icon(), p == self.place);
+            let resp = w::nav(ui, p.nav_id(), at, p.title(), p.icon(), p == self.place);
             if !wide {
                 w::tooltip(ui, &resp, p.title());
             }
@@ -1700,6 +1725,89 @@ pub(crate) mod tests {
         w.frame(0.05, vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }], |ui| out.extend(v.ui(ui)));
         w.settle(|ui| out.extend(v.ui(ui)));
         out
+    }
+
+    #[test]
+    fn section_shortcuts_move_focus_with_the_page() {
+        let mut w = Window::new(LIGHT, (520.0, 420.0), 1.0);
+        let mut v = view(Place::General);
+        v.facts.host = None;
+        let draft = v.draft.clone();
+        w.settle(|ui| assert!(v.ui(ui).is_empty()));
+        assert!(press(&mut w, &mut v, Key::Tab, Modifiers::NONE).is_empty());
+        assert!(w.surface.ctx.memory(|m| m.has_focus(Place::General.nav_id())));
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        for (key, modifiers, place) in [
+            (Key::Tab, ctrl, Place::Picture),
+            (Key::Tab, ctrl | Modifiers::SHIFT, Place::General),
+            (Key::PageUp, ctrl, Place::Advanced),
+            (Key::PageDown, ctrl, Place::General),
+        ] {
+            assert!(press(&mut w, &mut v, key, modifiers).is_empty());
+            assert_eq!(v.place, place);
+            assert_eq!(w.surface.ctx.memory(|m| m.focused()), Some(place.nav_id()));
+            assert!(press(&mut w, &mut v, Key::Enter, Modifiers::NONE).is_empty());
+            assert_eq!(v.place, place);
+        }
+        assert_eq!(v.draft, draft);
+    }
+
+    #[test]
+    fn f6_moves_between_the_section_and_its_first_available_control() {
+        let mut w = Window::new(DARK, (520.0, 420.0), 1.5);
+        let mut v = view(Place::General);
+        v.facts.system = System::Linux;
+        v.facts.back = true;
+        v.facts.signin.enabled = false;
+        let draft = v.draft.clone();
+        w.settle(|ui| assert!(v.ui(ui).is_empty()));
+        assert!(press(&mut w, &mut v, Key::Tab, Modifiers::NONE).is_empty());
+        assert!(w.surface.ctx.memory(|m| m.has_focus(id("back"))));
+        assert!(press(&mut w, &mut v, Key::F6, Modifiers::NONE).is_empty());
+        assert!(w.surface.ctx.memory(|m| m.has_focus(id("pin"))));
+        assert!(press(&mut w, &mut v, Key::F6, Modifiers::SHIFT).is_empty());
+        assert!(w.surface.ctx.memory(|m| m.has_focus(Place::General.nav_id())));
+        assert_eq!(v.draft, draft);
+    }
+
+    #[test]
+    fn f6_brings_the_first_control_back_into_view() {
+        let mut w = Window::new(LIGHT, (520.0, 420.0), 1.0);
+        let mut v = view(Place::Input);
+        let draft = v.draft.clone();
+        w.settle(|ui| assert!(v.ui(ui).is_empty()));
+        assert!(press(&mut w, &mut v, Key::F, Modifiers::CTRL).is_empty());
+        assert!(press(&mut w, &mut v, Key::PageDown, Modifiers::NONE).is_empty());
+        assert!(w.place(id("ctrl")).bottom() < 84.0);
+        assert!(press(&mut w, &mut v, Key::F6, Modifiers::ALT).is_empty());
+        assert!(w.surface.ctx.memory(|m| m.has_focus(id("shortcuts").with("search"))));
+        assert!(press(&mut w, &mut v, Key::F6, Modifiers::NONE).is_empty());
+        assert!(w.surface.ctx.memory(|m| m.has_focus(Place::Input.nav_id())));
+        assert!(press(&mut w, &mut v, Key::F6, Modifiers::NONE).is_empty());
+        assert!(w.surface.ctx.memory(|m| m.has_focus(id("ctrl"))));
+        let at = w.place(id("ctrl"));
+        assert!(at.top() >= 84.0 && at.bottom() <= w.size.1, "{at:?}");
+        assert_eq!(v.draft, draft);
+    }
+
+    #[test]
+    fn f6_leaves_a_field_like_tab_and_stays_out_of_dialogs() {
+        let mut w = Window::new(LIGHT, (520.0, 420.0), 1.0);
+        let mut v = view(Place::Advanced);
+        v.facts.system = System::Linux;
+        w.settle(|ui| assert!(v.ui(ui).is_empty()));
+        assert!(press(&mut w, &mut v, Key::F6, Modifiers::NONE).is_empty());
+        assert!(press(&mut w, &mut v, Key::F6, Modifiers::NONE).is_empty());
+        assert!(w.surface.ctx.memory(|m| m.has_focus(id("size-limit"))));
+        w.frame(0.05, vec![Event::Text("1".into())], |ui| assert!(v.ui(ui).is_empty()));
+        assert!(v.typing());
+        assert_eq!(press(&mut w, &mut v, Key::F6, Modifiers::NONE), [Action::Save]);
+        assert!(w.surface.ctx.memory(|m| m.has_focus(Place::Advanced.nav_id())));
+        v.saved(v.draft.clone(), None);
+        v.ask("Reset?".into(), "Start over?".into(), "Reset", Action::Reset);
+        w.settle(|ui| assert!(v.ui(ui).is_empty()));
+        assert!(press(&mut w, &mut v, Key::F6, Modifiers::NONE).is_empty());
+        assert!(w.surface.ctx.memory(|m| m.has_focus(id("ask").with("no"))));
     }
 
     #[test]

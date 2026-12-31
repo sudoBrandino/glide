@@ -44,6 +44,10 @@ frames arrive, and their decode times say nothing about motion. It matters which
   device could keep up if the host sent that many frames. The host may send fewer, which leaves
   more time for each. Windows and Linux don't show the limit.
 
+On Windows and Linux, the overlay adds `decoder 93% busy` after `rtt` while the picture keeps moving and
+decoding takes more than 90% of the time. They decode one frame after the other, so `decode` stays
+at or below the time each frame has, even when the decoder can't keep up.
+
 If decoding is slow, try a smaller stream resolution. On a Mac you can also lower **Controls → Frame Rate**.
 iPhone and iPad have both under **Settings → Quality and sound**, for new sessions. A high number doesn't prove
 that frames were dropped: decoding one frame can overlap the next.
