@@ -694,8 +694,33 @@ final class WalkThrough: XCTestCase {
         pause(1)
         shot("large-add-keyboard")
         XCTAssert(address.isHittable, "the field is above the keyboard")
-        address.typeText(Self.env["HOST"] ?? "127.0.0.1:7520")
-        app.navigationBars.buttons["Connect"].tap()
+        let hint = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Use the address shown in Glide")).firstMatch
+        let connect = app.navigationBars.buttons["Connect"]
+        // The prompt and full address are hidden from VoiceOver to avoid reading
+        // the field twice. Check the room they occupy above the next label.
+        let promptSpace = hint.frame.minY - address.frame.maxY
+        address.typeText("x")
+        let shortSpace = hint.frame.minY - address.frame.maxY
+        XCTAssertGreaterThan(promptSpace, shortSpace + 44, "the prompt wraps below the first line")
+        let longAddress = "x-studio-office.local"
+        address.typeText(String(longAddress.dropFirst()))
+        XCTAssertEqual(address.value as? String, longAddress)
+        XCTAssertTrue(connect.isEnabled)
+        XCTAssertGreaterThan(hint.frame.minY - address.frame.maxY, shortSpace + 44, "the full address wraps below the editor")
+        shot("large-add-long-address")
+        address.typeText(":0")
+        let issue = app.staticTexts["address-issue"]
+        XCTAssertTrue(issue.waitForExistence(timeout: 3))
+        XCTAssertEqual(issue.label, "Use a port from 1 to 65535, or leave it out.")
+        XCTAssertGreaterThan(issue.frame.height, address.frame.height, "the error gets multiple lines")
+        XCTAssertFalse(connect.isEnabled)
+        shot("large-add-invalid-port")
+        address.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: (longAddress + ":0").count))
+        let host = Self.env["HOST"] ?? "127.0.0.1:7520"
+        address.typeText(host)
+        guard address.value as? String == host else { return XCTFail("expected only the mock host address") }
+        XCTAssertFalse(issue.exists)
+        connect.tap()
         let match = app.buttons["pairing-yes"]
         guard match.waitForExistence(timeout: 30) else { return XCTFail("no pairing code") }
         shot("large-pairing")

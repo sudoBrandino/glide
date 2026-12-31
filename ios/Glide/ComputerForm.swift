@@ -18,19 +18,14 @@ struct AddSheet: View {
                 VStack(alignment: .leading, spacing: 28) {
                     // Keep the field still as results arrive, including while typing.
                     VStack(alignment: .leading, spacing: 6) {
-                        TextField("Address", text: $draft.address, prompt: Text("Computer name or IP address").foregroundStyle(Theme.faint))
-                            .font(.title2.weight(.semibold))
-                            .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-                            .focused($types).submitLabel(.go).onSubmit(finish)
-                            .touchTarget()
-                            .accessibilityLabel("Computer address")
-                            .accessibilityIdentifier("address")
+                        addressField
                         if let issue = draft.addressIssue {
-                            Text(issue).font(.subheadline).accessibilityIdentifier("address-issue")
+                            Text(issue).accessibilityIdentifier("address-issue")
                         } else {
-                            Text(DeviceWords.address).font(.subheadline).foregroundStyle(Theme.faint)
+                            Text(DeviceWords.address).foregroundStyle(Theme.faint)
                         }
                     }
+                    .font(.subheadline).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
                     NearbyComputers(nearby: nearby, first: false, pair: pair)
                 }
                 .fixedSize(horizontal: false, vertical: true)
@@ -51,6 +46,39 @@ struct AddSheet: View {
         }
         .tint(Theme.accent)
         .onAppear { if focusAddress { types = true } }
+    }
+
+    // Keep a single-line editor so Go submits. Its native placeholder can't wrap.
+    private var addressField: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            let editorFont = Font.title2.weight(.semibold)
+            let prompt = Text("Computer name or IP address")
+            ZStack(alignment: .topLeading) {
+                if draft.address.isEmpty {
+                    prompt.foregroundStyle(Theme.faint).fixedSize(horizontal: false, vertical: true)
+                        .touchTarget().onTapGesture { types = true }.accessibilityHidden(true)
+                }
+                TextField("", text: $draft.address)
+                    .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .focused($types).submitLabel(.go).onSubmit(finish)
+                    .touchTarget()
+                    .accessibilityLabel("Computer address")
+                    .accessibilityHint(prompt)
+                    .accessibilityIdentifier("address")
+            }
+            .font(editorFont)
+            // A long paste must never push an error out of reach. Only show a
+            // second, wrapping copy for a valid address that needs horizontal scrolling.
+            if draft.target != nil {
+                ViewThatFits(in: .horizontal) {
+                    Text(verbatim: draft.address).font(editorFont).fixedSize().hidden().frame(height: 0)
+                    Text(verbatim: draft.address).monospaced()
+                        .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 6)
+                }
+                .privacySensitive().accessibilityHidden(true)
+            }
+        }
     }
 
     private func finish() { if draft.target != nil { add(draft) } }
