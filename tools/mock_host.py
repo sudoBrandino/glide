@@ -3930,8 +3930,6 @@ class Session:
                 if time.monotonic() >= self.deadline:
                     return reject(gn.AUTH_TIMEOUT, "pairing timed out")
                 if identity:
-                    if not self.trust.window_open():
-                        return reject(gn.AUTH_PAIRING_CLOSED, "pairing closed")
                     self.trust.add(name, vkey, shown if both else None)
                 else:
                     self.trust.add(name, vkey)

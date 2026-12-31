@@ -648,9 +648,9 @@ host     Y = SHA-256(M_host)    context "glide identity v1 host"   (22 bytes)
 
 `h` is the 32-byte Noise hash after msg3. Each S is the 32-byte X key for the logical
 role, even when the host dialed. The viewer signs first and need not know the host's M key.
-Send the full M key every time. The checker hashes the received key, compares with any
-saved hash as below, then verifies with that same public key. Each signature speaks only
-for its sender's flags.
+Send the full M key every time. The checker hashes the received key and verifies the
+signature with that same public key. In ordinary sessions B compares any saved hash
+before verification. Each signature speaks only for its sender's flags.
 
 #### Existing pairings
 
@@ -722,6 +722,8 @@ may receive 6. A retains the existing behavior for 1 and 5.
 
 #### New pairing
 
+A new pairing ignores the saved M key entry and the ordinary-session table, even if
+the entry is `required`. A successful save replaces that entry.
 For a 7/3 exchange the order after msg3 is fixed.
 
 | Sender | Records in order | Receiver |

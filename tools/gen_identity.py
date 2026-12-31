@@ -71,7 +71,7 @@ def handshake(name, revision, host_flags, viewer_flags, kem_seed, ciphertext):
                 c2s_key=c2s.k.hex(), s2c_key=s2c.k.hex(), records=[])
 
 
-def records(case, program, viewer_r, host_r, fault=None):
+def records(case, program, viewer_flags=0, host_flags=0, *, fault=None, sender="viewer", source=None):
     tx = {role: gn.CipherState(bytes.fromhex(case[k])) for role, k in (("viewer", "c2s_key"), ("host", "s2c_key"))}
     transcript = gi.Transcript(*(bytes.fromhex(case[k]) for k in ("handshake_hash", "viewer_x", "host_x")))
 
@@ -84,12 +84,21 @@ def records(case, program, viewer_r, host_r, fault=None):
         key = seed(role + " M")
         public = gi.MLDSA65PrivateKey.from_seed_bytes(key).public_key().public_bytes_raw()
         message = transcript.content(role, public, flags, viewer_hash)
-        context = gi.CONTEXT["host" if fault == "wrong role" else role]
+        other = "host" if role == "viewer" else "viewer"
+        context = gi.CONTEXT[other if role == sender and fault == "wrong role" else role]
         signature = update._pkeyutl(program, update.ml_private(key), message, context,
                                     "-pkeyopt", "deterministic:1").stdout
+        if role == sender and fault == "bad signature":
+            signature = bytes([signature[0] ^ 1]) + signature[1:]
         body = bytes([gi.PROOF, flags]) + public + signature
-        emit(role, body[:-1] if fault == "wrong length" else body, context=context.decode(), signed=message.hex())
+        if role == sender and fault == "wrong length":
+            body = body[:-1]
+        emit(role, body, context=context.decode(), signed=message.hex())
         return gi.digest(public)
+
+    def copy_proof(role, original):
+        # Keep the exact signed bytes. Seal with the recipient exchange's key and counter.
+        emit(role, bytes.fromhex(original["plaintext"]), context=original["context"], signed=original["signed"])
 
     pair, both = case["viewer_flags"] & 1, case["viewer_flags"] & 2
     if fault == "wrong order":
@@ -97,10 +106,16 @@ def records(case, program, viewer_r, host_r, fault=None):
         return
     if pair:
         emit("host", b"\x09" + bytes.fromhex(case["host_nonce"]))
+        if fault == "proof before confirm":
+            proof("viewer", viewer_flags)
+            return
         emit("viewer", b"\x0a\x01")
-    if both or fault == "unsolicited proof":
-        viewer_hash = proof("viewer", viewer_r)
-        if fault in ("wrong length", "wrong role", "unsolicited proof"):
+    if sender == "viewer" and source:
+        copy_proof("viewer", source)
+        return
+    if both or (sender == "viewer" and fault == "unsolicited proof"):
+        viewer_hash = proof("viewer", viewer_flags)
+        if sender == "viewer" and fault:
             return
     hello = gen_vectors.client_hello("viewer")
     if pair:
@@ -110,8 +125,16 @@ def records(case, program, viewer_r, host_r, fault=None):
     if fault and fault.startswith("AuthResult"):
         emit("host", bytes([8, int(fault[-1])]))
         return
+    if fault == "reflection":
+        copy_proof("host", case["records"][0])
+        return
+    if sender == "host" and source:
+        copy_proof("host", source)
+        return
     if both:
-        proof("host", host_r, viewer_hash)
+        proof("host", host_flags, viewer_hash)
+        if fault:
+            return
     if pair:
         emit("viewer", hello)
     emit("host", gen_vectors.server_hello("host"))
@@ -132,32 +155,73 @@ def vectors():
             case = exchange(f"{host}/{viewer} viewer R={vr} host R={hr}", host, viewer)
             records(case, program, vr, hr)
             accepted.append(case)
+    case = exchange("signed unknown bits", 6, 2)
+    records(case, program, 0x80, 0x81)
+    accepted.append(case)
+
     for name, rev, hf, vf, reason in [
         ("revision 2 host bit", 2, 2, 0, "identity bit outside revision 3"),
         ("revision 2 viewer bit", 2, 0, 2, "identity bit outside revision 3"),
         ("bit2 without bit1", 3, 4, 0, "pair bit alone"),
         ("session offer only 3/3", 3, 3, 3, "proof without offer"),
         ("no offer", 3, 0, 2, "proof without offer"),
-        ("only host offers", 3, 6, 0, "proof required"),
     ]:
-        case = exchange(name, hf, vf, rev)
-        if name == "only host offers":
-            case["at_host"] = "required"
-        refused.append(dict(case, error=reason))
+        refused.append(dict(exchange(name, hf, vf, rev), error=reason))
+    for name, rev, hf, checker in [
+        ("only host offers", 3, 6, "at_host"),
+        ("host requires proof in revision 2", 2, 0, "at_host"),
+        ("viewer requires proof but no offer", 3, 0, "at_viewer"),
+        ("viewer requires proof in revision 2", 2, 0, "at_viewer"),
+    ]:
+        case = exchange(name, hf, 0, rev)
+        case[checker] = "required"
+        if checker == "at_viewer":
+            case["stop_before"] = "msg3"
+        refused.append(dict(case, error="proof required"))
     for name, hf, vf, reason in [
         ("unsolicited proof", 0, 0, "wrong order at hello"),
         ("wrong role", 6, 2, "bad signature"),
         ("wrong length", 6, 2, "wrong length for proof"),
-        ("wrong order", 7, 3, "unexpected success"),
-        *((f"AuthResult {c}", 6, 2, f"AuthResult {c}") for c in (1, 5, 6)),
+        ("proof before confirm", 7, 3, "wrong length for confirm"),
     ]:
         case = exchange(name, hf, vf)
-        records(case, program, 0, 0, name)
+        records(case, program, fault=name)
+        refused.append(dict(case, error=reason))
+
+    # Each role checks its peer independently. Reuse the first session's valid
+    # proofs for the cross-handshake cases, never its transport ciphertext.
+    for sender, checker, index in [("viewer", "at_host", 0), ("host", "at_viewer", 2)]:
+        original = accepted[0]["records"][index]
+        for fault, reason in [("bad signature", "bad signature"), ("other handshake", "bad signature"),
+                              ("different key", "different key")]:
+            case = exchange(f"{sender} {fault}", 6, 2)
+            if fault == "different key":
+                case[checker] = "stored"
+            records(case, program, fault=fault, sender=sender,
+                    source=original if fault == "other handshake" else None)
+            refused.append(dict(case, error=reason))
+
+        case = exchange(f"bad {sender} pairing proof", 7, 3)
+        records(case, program, fault="bad signature", sender=sender)
+        refused.append(dict(case, error="bad signature"))
+
+    for name, hf, vf, fault, reason in [
+        ("wrong order", 7, 3, "wrong order", "unexpected success"),
+        *((f"AuthResult {c}", 6, 2, f"AuthResult {c}", f"AuthResult {c}") for c in (1, 5, 6)),
+        ("host reflects viewer proof", 6, 2, "reflection", "bad signature"),
+        ("host wrong role", 6, 2, "wrong role", "bad signature"),
+        ("host wrong length", 6, 2, "wrong length", "wrong length for proof or refusal"),
+        ("unsolicited host proof", 0, 0, "unsolicited proof", "wrong order at answer"),
+    ]:
+        case = exchange(name, hf, vf)
+        records(case, program, fault=fault, sender="host",
+                source=accepted[0]["records"][2] if fault == "unsolicited proof" else None)
         refused.append(dict(case, error=reason))
 
     return {
         "_comment": "Proposed. No version sends or expects this. Public test keys only. Hex bytes. "
-                    "Noise messages omit lengths. Records include lengths. A refusal stops at the first error.",
+                    "Noise messages omit lengths. Records include lengths. Saved entries use a 32-byte zero hash. "
+                    "With stop_before, later handshake bytes are fixture data only and must not be sent.",
         "viewer_static": seed("viewer").hex(), "host_static": seed("host").hex(),
         "viewer_m_seed": seed("viewer M").hex(), "host_m_seed": seed("host M").hex(),
         "kem_seed": control["kem_seed"], "kem_ciphertext": control["kem_ciphertext"],

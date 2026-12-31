@@ -43,8 +43,9 @@ def replay(case, records=None, **options):
     t = gi.Transcript(*(raw(case[k]) for k in ("handshake_hash", "viewer_x", "host_x")))
     if records is None:
         records = [(r["sender"], raw(r["record"])) for r in case["records"]]
-    if case.get("at_host") == "required":
-        options["at_host"] = REQUIRED
+    for checker in ("at_host", "at_viewer"):
+        if checker in case:
+            options[checker] = gi.Entry(bytes(32), case[checker] == "required")
     return gi.read_exchange(t, case["revision"], case["host_flags"], case["viewer_flags"],
                             raw(case["msg2_payload"])[3:], records,
                             raw(case["c2s_key"]), raw(case["s2c_key"]), **options)
@@ -67,6 +68,7 @@ class Vectors(unittest.TestCase):
                 self.assertEqual(case["sas"], gn.sas_text(gn.sas_code(h, raw(case["viewer_nonce"]), raw(case["host_nonce"]))))
                 entries = replay(case)
                 sid = {}
+                flags = []
                 counters = {"viewer": 0, "host": 0}
                 for rec in case["records"]:
                     role = rec["sender"]
@@ -77,7 +79,8 @@ class Vectors(unittest.TestCase):
                         continue
                     self.assertEqual(len(msg), 5263)
                     self.assertEqual(len(raw(rec["record"])), 5283)
-                    sid[role] = gi.Entry(hashlib.sha256(msg[2:1954]).digest(), bool(msg[1]))
+                    flags.append(msg[1])
+                    sid[role] = gi.Entry(hashlib.sha256(msg[2:1954]).digest(), bool(msg[1] & 1))
                     y = sid[role].key_hash if role == "host" else bytes(32)
                     expected = h + raw(case["viewer_x"]) + raw(case["host_x"]) + sid["viewer"].key_hash + y + msg[1:2]
                     self.assertEqual(rec["context"], "glide identity v1 " + role)
@@ -85,11 +88,12 @@ class Vectors(unittest.TestCase):
                     self.assertEqual(len(expected), 161)
                     gi.MLDSA65PublicKey.from_public_bytes(msg[2:1954]).verify(msg[1954:], expected, rec["context"].encode())
                 self.assertEqual(entries, (sid.get("viewer"), sid.get("host")))
-                seen.add((hf, vf, *(int(e.required) for e in entries if e)))
+                seen.add((hf, vf, *flags))
                 bodies = [(r["sender"], raw(r["plaintext"])) for r in case["records"]]
                 self.assertEqual(seal(case, bodies), [(r["sender"], raw(r["record"])) for r in case["records"]])
         expected = {(2, 2, 0, 0), (3, 2, 0, 0), (7, 2, 0, 0), (3, 1), (7, 1)}
         expected.update((hf, vf, v, h) for hf, vf in [(6, 2), (7, 3)] for v, h in product(range(2), repeat=2))
+        expected.add((6, 2, 0x80, 0x81))
         self.assertEqual(seen, expected)
         all_cases = VECTORS["accepted"] + VECTORS["refused"]
         self.assertEqual(len({c["handshake_hash"] for c in all_cases}), len(all_cases))
@@ -97,9 +101,36 @@ class Vectors(unittest.TestCase):
     def test_refusals(self):
         for case in VECTORS["refused"]:
             with self.subTest(case["name"]):
+                if case.get("stop_before") == "msg3":
+                    with self.assertRaisesRegex(gi.Refusal, "proof required"):
+                        gi.viewer_flags("B", case["revision"], case["host_flags"], entry=REQUIRED)
                 with self.assertRaises(ValueError) as caught:
                     replay(case)
                 self.assertEqual(str(caught.exception), case["error"])
+
+    def test_copied_proofs(self):
+        cases = {c["name"]: c for c in VECTORS["refused"]}
+        original = VECTORS["accepted"][0]
+        for role, index in (("viewer", 0), ("host", 2)):
+            replayed = cases[f"{role} other handshake"]
+            self.assertNotEqual(original["handshake_hash"], replayed["handshake_hash"])
+            self.assertEqual(original["records"][index]["plaintext"], replayed["records"][-1]["plaintext"])
+        reflected = cases["host reflects viewer proof"]["records"]
+        self.assertEqual(reflected[0]["plaintext"], reflected[-1]["plaintext"])
+
+    def test_bad_host_signature(self):
+        for prefix in ("6/2", "7/3"):
+            case = next(c for c in VECTORS["accepted"] if c["name"].startswith(prefix))
+            bodies = [(r["sender"], raw(r["plaintext"])) for r in case["records"]]
+            changed = [(role, flip(msg, 1954) if role == "host" and msg[0] == 11 else msg)
+                       for role, msg in bodies]
+            with self.assertRaisesRegex(gi.Refusal, "bad signature"):
+                replay(case, seal(case, changed))
+
+    def test_pair_replaces_both_entries(self):
+        for case in VECTORS["accepted"]:
+            if case["viewer_flags"] & 1:
+                self.assertEqual(replay(case, at_host=REQUIRED, at_viewer=REQUIRED), replay(case))
 
     def test_every_position(self):
         kinds = [HELLO, ANSWER, b"\x08\0", b"\x09" + bytes(32), b"\x0a\x01", b"\x0b" + bytes(5262)]
@@ -400,6 +431,52 @@ class MockSessions(unittest.TestCase):
             with self.assertRaisesRegex(gi.Refusal, "AuthResult 1"):
                 gi.read(lambda n: gn.recv_exact(sock, n), hs.split()[1], "answer")
             self.assertIsNone(done.result())
+
+    def test_window_expires_after_reveal(self):
+        trust = self.host("B", paired=False)
+        with self.link(trust) as (sock, host, done):
+            t, tx, read, _ = self.start(sock, trust, pairing=True)
+            trust.pair_until = 0
+            sock.sendall(gn.record(tx, b"\x0a\x01") + gn.record(tx, t.make("viewer", self.m)))
+            self.assertEqual(read("verdict"), b"\x08\0")
+            t.check("host", read("proof"), "B", viewer_hash=self.viewer_hash)
+            sock.sendall(gn.record(tx, HELLO))
+            self.assertEqual(done.result(), HELLO)
+            self.assertTrue(trust.is_paired(self.pub))
+
+    def test_unpaired_viewer(self):
+        for level in ("A", "B"):
+            trust = self.host(level, paired=False)
+            with self.link(trust) as (sock, host, done):
+                t, tx, read, _ = self.start(sock, trust)
+                sock.sendall(gn.record(tx, t.make("viewer", self.m)) + gn.record(tx, HELLO))
+                with self.assertRaisesRegex(gi.Refusal, "AuthResult 1"):
+                    read("proof or refusal")
+                self.assertIsNone(done.result())
+                self.assertEqual(host.recv_ctr, 0)
+                self.assertNotIn(self.pub, trust.entries)
+
+    def test_bad_pairing_proof(self):
+        trust = self.host("B", paired=False)
+        with self.link(trust) as (sock, host, done):
+            t, tx, read, _ = self.start(sock, trust, pairing=True)
+            sock.sendall(gn.record(tx, b"\x0a\x01") + gn.record(tx, flip(t.make("viewer", self.m), 1954)))
+            with self.assertRaisesRegex(gi.Refusal, "AuthResult 3"):
+                read("verdict")
+            self.assertIsNone(done.result())
+            self.assertFalse(trust.is_paired(self.pub))
+            self.assertNotIn(self.pub, trust.entries)
+
+    def test_session_offer_cannot_enable_pairing_proof(self):
+        trust = self.host("A", paired=False)
+        with self.link(trust) as (sock, host, done):
+            _, hf, _ = gn.viewer_handshake(self.x, lambda n: gn.recv_exact(sock, n), sock.sendall,
+                                           3, os.urandom(32), "viewer", pinned_host=trust.pub)
+            self.assertEqual(hf, 3)
+            sock.shutdown(socket.SHUT_WR)
+            with self.assertRaisesRegex(ValueError, "proof without offer"):
+                done.result()
+            self.assertEqual(host.send_ctr, 0)
 
     def test_bad_signature(self):
         for level in ("A", "B"):
