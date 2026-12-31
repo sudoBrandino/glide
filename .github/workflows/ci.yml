@@ -281,6 +281,10 @@ jobs:
         run: |
           GLIDE_APP_OUT="$RUNNER_TEMP/Glide.app" tools/make-host-app.sh
           echo "MAC_BIN=$PWD/mac/.build/release" >> "$GITHUB_ENV"
+      # What update-check.yml asks the finished app before a release goes out. The key file goes into the app after its
+      # own self-test, so only this shows what is really in it.
+      - name: Glide says which update keys it has
+        run: python3 -I tools/glide_update.py program --keys packaging/update-keys.txt "$RUNNER_TEMP/Glide.app/Contents/MacOS/Glide"
       - name: Tool checks passed
         wait: tools
       - name: Signing checks passed
