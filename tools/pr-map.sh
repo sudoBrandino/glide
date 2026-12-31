@@ -16,7 +16,7 @@ set -euo pipefail
 #   mac  is skipped only when every path is for Windows or Linux or the server's: windows/, packaging/{windows,linux}/,
 #        install.ps1, meet/ (the Mac doesn't build it; the viewer's tests run it, so it counts as rust),
 #        and THIRD_PARTY_NOTICES.txt, which changes with the Rust crates
-#   rust (the Linux and Windows viewer jobs) is skipped only when every path is Mac-only: mac/,
+#   rust (the Linux and Windows viewer jobs) is skipped only when every path is Mac-only: mac/ except CGlideMLDSA,
 #        packaging/{macos,mdm,homebrew}/, install.sh
 areas() {
   local p mac=false rust=false any=false
@@ -32,6 +32,7 @@ areas() {
       *) mac=true ;;
     esac
     case "$p" in
+      mac/Sources/GlideCore/CGlideMLDSA/*) rust=true ;;
       mac/*|packaging/macos/*|packaging/mdm/*|packaging/homebrew/*|install.sh) ;;
       *) rust=true ;;
     esac
@@ -72,7 +73,7 @@ fi
 # Sensitive paths: label <TAB> extended regex, matched against the lower-cased path. Keep in step
 # with .github/pull_request_template.md and .github/CODEOWNERS.
 rules="$(cat <<'EOF'
-Crypto / Noise	(^|/)(noise|crypto)\.(rs|swift)$|^tools/glide_noise\.py$|^docs/noise-vectors\.json$
+Crypto / Noise	(^|/)(noise|crypto|mldsa)\.(rs|swift)$|^mac/sources/glidecore/cglidemldsa/|^tools/glide_noise\.py$|^docs/noise-vectors\.json$
 Auth / pairing / trust / identity	(^|/)(auth|trust|trustcli|pairing|identity|signin)\.(rs|swift)$
 File transfer	(^|/)(files|filetransfer|filenames|hostfiles)\.(rs|swift)$
 Clipboard privacy	(^|/)(clipboard|clipboardlogic|clipboardsync)\.(rs|swift)$|^docs/clipboard-privacy-vectors\.json$

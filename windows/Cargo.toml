@@ -90,6 +90,8 @@ pipewire = { version = "0.10", features = ["v0_3_49"], optional = true }
 ffmpeg-sys-next = { version = "9.1", default-features = false, features = ["avcodec", "swscale"], optional = true }
 
 [build-dependencies]
+# Compile the same portable ML-DSA-65 verifier as the Mac for Cargo's target.
+cc = "=1.11.1"
 # MSVC targets only: compiles res/glide.rc with rc.exe (the GNU target uses MinGW windres directly).
 embed-resource = "3"
 
@@ -213,6 +215,8 @@ linux-desktop = [
 ]
 
 [dev-dependencies]
+# An independent check of the shared C verifier against the same test vectors.
+ml-dsa = { version = "=0.1.3", default-features = false, features = ["alloc"] }
 # Expose deterministic encapsulation for the published NIST test inputs only.
 ml-kem = { version = "=0.3.8", features = ["hazmat"] }
 

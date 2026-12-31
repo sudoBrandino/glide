@@ -7,6 +7,8 @@ pub mod flow;
 pub mod get;
 pub mod list;
 pub mod memory;
+#[cfg(test)]
+mod mldsa;
 pub mod proof;
 pub mod shown;
 pub mod swap;

@@ -42,6 +42,8 @@ MAC_TOOLS = ["packaging/macos/", "packaging/mdm/", "packaging/homebrew/", "tools
              "tools/make-host-app.sh", "tools/notarize.sh", "tools/test-install.sh", "tools/test-login-item.sh",
              "tools/test-mac-sign.sh", "tools/test_mac_packaging.py"]
 MAC = ["mac/", "install.sh", *MAC_TOOLS]
+# windows/build.rs compiles the same verifier for every Rust app target.
+MLDSA = "mac/Sources/GlideCore/CGlideMLDSA/"
 # On Linux only: the modules are `cfg(target_os = "linux")`.
 LINUX = ["windows/src/linux/", "windows/src/host/linux/", "windows/src/host/uinput.rs", "windows/src/viewer/joysticks.rs",
          "packaging/linux/", "tools/test_gnome.py"]
@@ -78,13 +80,14 @@ SKIPS = {
 }
 # Read after all, by a test in the job named.
 READS = {
-    "rust": ["brand/tokens.json", "mac/Package.swift", "packaging/windows/wix/"],  # ui/theme.rs, secure/mod.rs, secure/rights.rs
-    "linux": ["brand/app-icons/glide-app-icon-windows.svg",  # packaging/linux/arch/PKGBUILD
+    "rust": [MLDSA, "brand/tokens.json", "mac/Package.swift", "packaging/windows/wix/"],  # ui/theme.rs, secure/mod.rs, secure/rights.rs
+    "linux": [MLDSA, "brand/app-icons/glide-app-icon-windows.svg",  # packaging/linux/arch/PKGBUILD
               "windows/src/host/win/encoder_state.rs", "windows/src/win/usb_setup.rs"],  # clippy: tests/host_encoder.rs, firewall.rs
-    "windows": ["mac/Tests/GlideHostTests/Streams/", "packaging/windows/wix/"],  # host/win/sharp_tests.rs, secure/rights.rs
+    "windows": [MLDSA, "mac/Tests/GlideHostTests/Streams/", "packaging/windows/wix/"],  # host/win/sharp_tests.rs, secure/rights.rs
+    "exes": [MLDSA],
 }
 RUNS = {
-    "secure": [*SECURE, "windows/Cargo.toml", "windows/Cargo.lock", "windows/build.rs", "windows/rust-toolchain.toml",
+    "secure": [*SECURE, MLDSA, "windows/Cargo.toml", "windows/Cargo.lock", "windows/build.rs", "windows/rust-toolchain.toml",
                "windows/.cargo/", "windows/res/", "windows/assets/fonts/", "windows/src/lib.rs", "windows/src/annexb.rs",
                "windows/src/crypto.rs", "windows/src/handshake.rs", "windows/src/hid.rs", "windows/src/host/input.rs",
                "windows/src/noise.rs", "windows/src/mlkem.rs", "windows/src/util.rs"],
@@ -169,6 +172,7 @@ def selftest():
         ("mac mac_tests", "mac/Sources/glide-host/App.swift", "changelog.d/x.md"),
         ("mac mac_tests", "install.sh"),
         ("mac mac_tests rust", "mac/Package.swift"),
+        (host + " secure", MLDSA + "mldsa/src/sign.c"),
         ("mac_tests", "mac/Tests/GlideHostTests/StartAtLoginTests.swift"),
         ("mac_tests windows", "mac/Tests/GlideHostTests/Streams/clip.h265"),
         ("mac", "tools/mac-sign.sh", "tools/compare.swift", "packaging/macos/uninstall.sh"),

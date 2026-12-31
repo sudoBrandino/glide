@@ -43,9 +43,13 @@ for name, job in ci.items():
 
 # The public packages and the updater rehearsal use separate builds of the same three programs.
 for producer, consumer, artifact in [("cross", "packages", "glide-windows-x64"), ("cross-update", "update", "update-test")]:
-    upload, = [s["with"] for s in ci[producer]["steps"] if s.get("uses", "").startswith("actions/upload-artifact@")]
-    download, = [s["with"] for s in ci[consumer]["steps"] if s.get("uses", "").startswith("actions/download-artifact@")]
-    assert upload["name"] == download["name"] == artifact and "pattern" not in download
+    uploads = [s["with"] for s in ci[producer]["steps"] if s.get("uses", "").startswith("actions/upload-artifact@")]
+    downloads = [s["with"] for s in ci[consumer]["steps"] if s.get("uses", "").startswith("actions/download-artifact@")]
+    expected = [artifact] if producer == "cross" else ["mingw-library-tests", artifact]
+    assert sorted(s["name"] for s in uploads) == sorted(s["name"] for s in downloads) == expected
+    assert all("pattern" not in s for s in downloads)
+    assert len({s["path"] for s in downloads}) == len(downloads)
+    upload, = [s for s in uploads if s["name"] == artifact]
     assert sorted(Path(p).name for p in upload["path"].splitlines()) == ["Glide.exe", "glide-client.exe", "glide-host.exe"]
 
 release = jobs("release")
