@@ -18,7 +18,7 @@ struct AddSheet: View {
                 VStack(alignment: .leading, spacing: 28) {
                     // Keep the field still as results arrive, including while typing.
                     VStack(alignment: .leading, spacing: 6) {
-                        TextField("Address", text: $draft.address, prompt: Text("Computer name or IP address"))
+                        TextField("Address", text: $draft.address, prompt: Text("Computer name or IP address").foregroundStyle(Theme.faint))
                             .font(.title2.weight(.semibold))
                             .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                             .focused($types).submitLabel(.go).onSubmit(finish)
@@ -41,7 +41,12 @@ struct AddSheet: View {
             .navigationTitle("Add a Computer").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { CloseButton { dismiss() }.keyboardShortcut(.cancelAction) }
-                ToolbarItem(placement: .confirmationAction) { Button("Connect", action: finish).disabled(draft.target == nil) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Connect", action: finish)
+                        .buttonStyle(PillButton(inToolbar: true))
+                        .disabled(draft.target == nil)
+                        .accessibilityShowsLargeContentViewer { Text("Connect") }
+                }
             }
         }
         .tint(Theme.accent)
