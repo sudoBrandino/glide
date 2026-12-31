@@ -164,6 +164,24 @@ USB redirection has two policies of its own (ADMX, no MSI property), both strict
 set in both scopes, a device must be in both; a malformed entry allows nothing)
 ([PROTOCOL.md §8.7](PROTOCOL.md#87-local-switches)).
 
+#### Secure Screens policy
+
+In 1.1.1, only the all-users Windows MSI includes the two Secure Screens services. A fresh install
+leaves both disabled. The Microsoft Store edition and the ZIP used by `install.ps1` support
+ordinary desktop sessions only.
+
+Secure Screens requires a direct connection from the Glide 1.1.1 Mac app to a signed-in
+Windows session. Glide Cloud, **From anywhere** and view-only sessions can't use it.
+Neither `ALLOWCONTROL` nor `HOSTAUTOSTART` grants access. At the PC, a Windows administrator
+approves [setup](WINDOWS_HOST.md#allow-a-mac). For each Mac, the person at the PC can allow
+unlocking the current Windows session, answering administrator prompts, or both.
+
+The machine policy `SecureScreens` (REG_DWORD under `HKLM\SOFTWARE\Policies\Glide`) controls
+whether setup and use are allowed. With `CloudURL` present in that key, the default is off.
+Without it, local setup is allowed by default. A value of `0` blocks access. A value of `1`
+allows local setup and use by approved Macs. The 1.1.1 ADMX and MSI properties don't expose
+this setting.
+
 ### 4.2 Intune
 
 1. **App:** Apps → Windows → Add → **Line-of-business app** → upload the MSI. Command-line
@@ -255,7 +273,13 @@ The host's menu bar menu says "Managed by <organization>" once it has enrolled.
 Get-ItemProperty HKLM:\SOFTWARE\Policies\Glide
 Get-ItemProperty HKLM:\SOFTWARE\Glide\Installer
 Get-NetFirewallRule -DisplayName 'Glide*' | Format-Table DisplayName, Profile, Enabled
+Get-Service GlideSecure, GlideSecureBroker | Format-Table Name, StartType, Status
 ```
+
+For the 1.1.1 MSI, `SecureScreens = 1` under **Installer** means the components are installed.
+Expect both services to be **Disabled** and **Stopped** on a fresh install. After successful
+setup, check **Settings → This computer → Administrator prompts and lock screen** in the
+Windows account used for setup to see each Mac and its permissions.
 
 **Console:** the devices appear under Devices with their platform, version and tags. Start a test
 session from a viewer (sign in when it asks), and check that the audit log shows
@@ -284,6 +308,12 @@ carries over because the code requirement doesn't change between releases. The W
 fixed UpgradeCode makes every release replace the previous one (MajorUpgrade); keep the same
 properties, or none (they are remembered).
 
+**Windows Secure Screens.** Deploy the complete newer all-users MSI over the existing install
+so it can preserve access. Leave *Uninstall* unchecked for supersedence. The MSI doesn't
+support repair or modification. Don't replace individual programs with files from the ZIP.
+If Glide reports incompatible versions, update the Mac app as well. [Verify](#6-verify)
+the services and permissions after the upgrade.
+
 An org setting `min_app_version` in the console makes older apps refuse managed sessions with
 "update required".
 
@@ -303,7 +333,10 @@ controlled* off. Then remove the
 configuration profiles in the MDM. Revoke the devices in the console so their enrollment can't
 be reused.
 
-**Windows:** uninstall the MSI (Intune: assign *Uninstall*; ConfigMgr: an uninstall deployment;
+**Windows.** Uninstalling the MSI removes both services and revokes Secure Screens access for
+every Mac. After reinstalling, [set up each Mac again](WINDOWS_HOST.md#recover-or-remove-access).
+
+Uninstall the MSI (Intune: assign *Uninstall*; ConfigMgr: an uninstall deployment;
 GPO: remove the package with *Immediately uninstall*), or by hand:
 
 ```powershell

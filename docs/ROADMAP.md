@@ -2,6 +2,9 @@
 
 ## Feature status
 
+As of Glide 1.1.1, a checked box means the feature is implemented. Some still need live testing.
+See [What works today](../README.md#what-works-today) for the combinations tried.
+
 | Feature | Status |
 |---|---|
 | Protocol + reference crypto vectors (Python, Swift, Rust all agree) | done |
@@ -14,7 +17,7 @@
 | Either side connects: both listen and dial once they know the other's address (one-way firewalls), auto-redial | done |
 | One signed `Glide.app` (control other computers; allow this Mac to be controlled) + LaunchAgent (stable TCC grants), `host.json` config | done |
 | Power management: no idle sleep while hosting, display kept awake during a session | done |
-| Wake a sleeping computer; lock, sleep, sign out, restart and shut down from the viewer; privacy screen | done (needs checks on real hardware, §12) |
+| Wake a sleeping computer; lock, sleep, sign out, restart and shut down from the viewer; privacy screen | built, real hardware checks pending (§12) |
 | CI: Swift build + selftest, Rust tests, Windows cross-build artifact, vector check | done |
 | Clipboard sync (text + images, both directions) | done |
 | Audio (SCK system audio → PCM → WASAPI, jitter buffer) | done (§3.2) |
@@ -23,17 +26,17 @@
 | Multiple Mac displays: display picker (viewer menu, Ctrl+Alt+Shift+←/→, Mac menu bar), hot-plug fallback, remembered choice | done (§3.5) |
 | Native input: smooth touchpad scrolling, relative mouse for games/3D, lock-key sync, media keys | done (§3.6) |
 | Game controllers, touch and pen as what they are (controllers not yet on a Mac being controlled) | built, not yet tried with real devices (§3.10, §11, [design](design/CONTROLLERS.md)) |
-| Viewer UX | in progress |
+| Viewer UX: setup, Connections, Settings, hotkeys and stats | done |
 | Host UX: menu-bar item, automatic display mode, auth-gated session replacement | done |
 | Security v2: Noise XX, key pinning, pairing with a code confirmed on both screens | done (PROTOCOL.md §1–2) |
-| Virtual display matching the viewer (pixels and refresh rate) on a headless Mac (or beside your monitors, opt-in); physical displays never mirrored | done (needs a live-session check on real hardware) |
+| [Mac virtual display](VIRTUAL_DISPLAY.md) sized to the viewer | built, hardware self-test passed on macOS 27.3. Live session checks remain |
 | Video over encrypted UDP on direct connections, falling back to TCP | done in 0.9 (§9; forward error correction later) |
 | From anywhere through a small server of your own ([meet/](../meet/README.md)), which introduces the computers and relays where they can't connect directly | built, not yet tried between real home networks. No public server |
-| Any computer to any other: Mac, Windows and Linux, each as host and viewer | built; [which pairs were tried](../README.md#what-works-today) |
+| Mac, Windows and Linux as hosts and viewers | built, [Linux is a preview](LINUX_HOST.md) |
 | Computers that wait to be paired show up in the same network | built, not yet tried between two real computers |
 | Every display at once, each in its own window | built, not yet tried with several real monitors |
-| Administrator prompts and sign-in screens of a Windows PC | in progress ([design](design/SECURE_DESKTOP.md)) |
-| iPhone and iPad app | in testing |
+| [Secure Screens](WINDOWS_HOST.md#secure-screens) from a packaged Mac viewer over a direct connection | shipped in 1.1.1 with the all-users Windows MSI. Unlocking a signed-in session and answering administrator prompts are separate opt-ins. After restart or sign-out, sign in locally first |
+| [iPhone and iPad viewer](../ios/README.md) | in testing |
 
 ## Security v2 (done)
 
@@ -80,7 +83,7 @@ Done:
   - Color-matched layers: BT.709 tagging, so there are no seams between patches and sharp pixels.
   - Encode takes about 10–12 ms at 2560×1440 and about 18 ms at 4K.
 - [x] **App bundle and LaunchAgent:**
-  - The signed `Glide.app` (`Glide Host.app` up to 0.7) keeps its privacy (TCC) grants across rebuilds.
+  - Signing `Glide.app` with a stable identity preserves its privacy (TCC) grants across rebuilds.
   - `tools/make-host-app.sh` and `tools/install-host.sh` build and install it.
   - `--request-permissions`.
   - `host.json` stores the connect target (`--set-connect`) and, since security v2, the paired
@@ -114,25 +117,25 @@ Merged feature branches:
 
 - [x] Viewer UX (merged): config file, hotkeys, stats HUD, tray, window placement, listen-mode
   admission control, then the setup dialog, Connections and Settings windows
-- [x] Host UX (merged): menu-bar status item, automatic display-mode policy (crisp 1x / Retina
-  HiDPI to match the viewer, restore on disconnect), auth-gated session replacement, pending
+- [x] Host UX (merged): menu-bar status item, display mode controls (Automatic leaves physical
+  displays unchanged), auth-gated session replacement, pending
   connections evict-oldest with a per-source limit
 
-Next:
+Features and outstanding checks:
 
 - [x] **Security v2** (see the top of this file)
-- [ ] **Virtual display** that matches the viewer (CGVirtualDisplay), for example a 4K monitor →
-  1920×1080 HiDPI at 120 Hz. This drops the BetterDisplay dependency and the need to switch modes
-  with `tools/display-mode.swift`. It is merged and on by default for a headless Mac (opt-in
-  beside your monitors); physical displays are never mirrored
-  ([DISPLAY_MANAGEMENT.md](DISPLAY_MANAGEMENT.md), [VIRTUAL_DISPLAY.md](VIRTUAL_DISPLAY.md)). The
-  self-test passes on real hardware (macOS 27.3). It still needs a live session (lid close and
-  open, restore and reconnect) before it can be marked done.
-- [ ] **A screen that fits the viewer on PCs and Hyprland**: built, with its own tests; still to be checked on a
-  real PC. GNOME, KDE and a PC without a monitor follow ([design](design/FITTED_SCREEN.md))
+- [x] **Mac virtual display** matching the viewer's size and refresh rate. On by default when
+  headless, opt-in alongside physical displays. Glide never mirrors them.
+  [Display settings](DISPLAY_MANAGEMENT.md) · [Hardware self-test](VIRTUAL_DISPLAY.md#self-test)
+- [ ] Check a live Mac session through lid close and reopen, display restoration and reconnect.
+- [x] **A screen that fits the viewer** on [Windows](WINDOWS_HOST.md#a-screen-that-fits-yours)
+  and [Hyprland](LINUX_HOST.md#a-screen-that-fits-yours). Windows needs a monitor or a dummy plug.
+  Hyprland can create a screen without one. GNOME and KDE lack automatic fitting.
+- [ ] Check screen fitting on real PCs ([design](design/FITTED_SCREEN.md)).
 - [x] **UDP video transport**, because TCP head-of-line blocking hurts on loss: NACK, pacing and rate
   control shipped in 0.9; FEC may follow. [Design](design/UDP_VIDEO.md), PROTOCOL.md §9
-- [x] Multi-monitor support and a display picker (PROTOCOL.md §3.5), and every display at once, each in its own window
+- [x] Display picker (PROTOCOL.md §3.5) and every display at once, each in its own window.
+  Still to check with several real monitors.
 - [ ] Glass-to-glass latency measurement on the real LAN
 - [x] Clipboard: delayed-render virtual files on Windows paste (Explorer Ctrl+V of Mac files, PROTOCOL.md §6.7)
 - [x] Clipboard: paste PC files in Finder (macOS 15 or later)
@@ -140,10 +143,10 @@ Next:
   they don't stall video
 - [x] Send files and folders to the Mac from either the tray or the Glide menu
 - [x] Windows Connections: multi-word search and a favorites filter
-- [ ] File transfer: OLE `IDropTarget` (drop feedback, virtual files from Outlook/zip) and resume of
-  interrupted transfers
+- [x] [File transfer](USER_GUIDE.md#file-transfer) on Windows accepts drops from Outlook and open ZIP files.
+- [x] Transfers can resume after a lost connection when both ends support it (PROTOCOL.md §6.9).
 - [x] Audio: Opus (codec 2) for slow or distant connections, chosen by itself (PROTOCOL.md §3.2)
-- [x] Microphone of the viewer for programs on a Linux host (PROTOCOL.md §14)
+- [x] Microphone of the viewer for programs on a Linux host (PROTOCOL.md §14). Still to check on real computers.
 - [ ] Microphone on Mac and Windows hosts: an audio server plug-in, a signed driver ([design/MICROPHONE.md](design/MICROPHONE.md))
 
 ## v2 — beyond the LAN
@@ -152,12 +155,13 @@ Next:
   ([TAILSCALE.md](TAILSCALE.md))
 - [x] **Glide Cloud managed mode:** SSO, policies, audit and relayed sessions without open ports
   ([ENTERPRISE.md](ENTERPRISE.md))
-- [x] **Reverse direction (preview):** a Mac viewer controlling a Windows host
-  ([WINDOWS_HOST.md](WINDOWS_HOST.md)); tested on one Mac and one PC
+- [x] **Mac viewer controlling a Windows host** ([WINDOWS_HOST.md](WINDOWS_HOST.md)).
+  Ordinary desktop sessions were tried on one Mac and one PC.
 - [x] **From anywhere, with your own small server** ([meet/](../meet/README.md)): introduces paired computers, which then connect directly where the
   routers allow it ([design/AWAY.md](design/AWAY.md)). Not yet tried between real home networks
-- [ ] **Security keys:** use a YubiKey plugged into the PC on the Mac (OTP works today; FIDO2, SSH/PIV and OpenPGP designs, blockers and plan in [SECURITY_KEYS.md](SECURITY_KEYS.md))
-- [ ] **USB redirection:** a USB device plugged into the PC (first a YubiKey) appears on the Mac as a real USB device, through usbipd-win on the PC and a virtual host controller on the Mac; needs Apple's `com.apple.developer.usb.host-controller-interface` entitlement. Design, protocol (PROTOCOL.md §8) and plan in [USB_REDIRECTION.md](USB_REDIRECTION.md)
+- [x] [SSH agent forwarding](SECURITY_KEYS.md#using-ssh-agent-forwarding) from a Windows PC to a Mac is experimental and off by default.
+- [ ] [Security keys](SECURITY_KEYS.md) for FIDO2, PIV and OpenPGP remain under study. OTP uses keyboard input and still needs a hardware check.
+- [ ] [USB redirection](USB_REDIRECTION.md) remains disabled. The Mac virtual controller needs Apple's USB host controller entitlement and real-device testing.
 
 ## Known issues
 
@@ -165,5 +169,5 @@ Next:
   low-latency mode. This is harmless and only logged.
 - Only one host process can capture at a time. A second ScreenCaptureKit stream interrupts the
   first. Stop the LaunchAgent before you run a host from the shell.
-- `swift build` with the default build backend fails on a Command Line Tools-only setup. Use
-  `--build-system native` there. It works with Xcode, which is what CI uses.
+- `swift build` can fail with only the Command Line Tools. Use `--build-system native` for the
+  Swift package. [Packaging Glide.app](BUILDING.md#mac-app) requires Xcode.

@@ -24,17 +24,29 @@ Controls a Mac, a Windows PC or a Linux computer that runs Glide. How it works a
 
 If the app asks you to start pairing, leave it open while you do that on the computer. Glide tries again automatically.
 
-Pair on the same network or over a VPN. For a computer saved with a `.local` name, connect once at home.
-Away from home, turn on a [VPN that reaches the computer](../docs/USER_GUIDE.md#find-a-computer-and-reconnect-over-a-vpn)
-and tap its picture again. You can also use your own [meeting point](../meet/README.md) under **Settings → From anywhere**
-after pairing. There is no public one.
+Pair on the same network or over a VPN. In **Computers**, tap the **picture** to connect or the
+**name** to see details. To update the saved address, edit **Address** and tap **Save**.
+
+Before leaving home, connect once on home Wi-Fi from the iPhone or iPad you'll take with you.
+Expand **Other addresses** in the computer's details if shown. Names ending in `.local` may fail
+over a VPN. Away from home, turn on a VPN that reaches the computer and tap the same picture.
+If the connection drops as you leave Wi-Fi, return to Glide and tap **Try now** between attempts.
+See [saving both addresses](../docs/USER_GUIDE.md#find-a-computer-and-reconnect-over-a-vpn) and
+[troubleshooting](../docs/USER_GUIDE.md#troubleshooting).
+
+After pairing, you can also use your own [meeting point](../meet/README.md) under **Settings → From anywhere**.
+There is no public one.
 
 ## In a session
 
-Tap the thin handle at the screen edge, then **More → Whole picture** to see the entire desktop without
-swiping. This works with older hosts. In 1.1, **More → Match iPad** also lets you
-[fit a supported Mac display to the iPad window](../docs/USER_GUIDE.md#match-a-mac-to-the-ipad-window-11).
-Choose **Resize this Mac display…** for your existing windows. An extra virtual display is a separate desktop.
+Tap the thin handle at the screen edge, then **More**.
+
+- **Whole picture** shows all four edges. **Fill height** enlarges a wide desktop on a landscape
+  iPad. Swipe sideways to see the edges. Both change only your view.
+- **[Match iPad](../docs/USER_GUIDE.md#match-a-mac-to-the-ipad-window-11)** remembers a choice for
+  one Mac. Choose **Fit whole desktop** to keep its resolution or **Resize this Mac display…** to
+  fit your existing desktop to the window on a supported Mac. An extra virtual display is a separate
+  desktop. Choose **Use default zoom** to return to the usual iPad zoom controls.
 
 The [iPhone and iPad guide](../docs/USER_GUIDE.md#iphone-and-ipad) covers finding saved computers, limiting
 frame rate and pinning shortcuts in 1.1. See also [file transfers and folder search](../docs/USER_GUIDE.md#files-on-iphone-and-ipad).

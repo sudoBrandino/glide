@@ -127,43 +127,68 @@ Glide brings no display driver of its own; [why, and what there is](design/FITTE
 
 ## Secure Screens
 
-With Glide 1.1.1 on both computers, a Mac can unlock an existing Windows session or answer
-administrator prompts. Install the **all-users MSI** on the PC. The portable ZIP and Store
-edition lack the Windows services this needs. After a restart or sign-out, someone must
-sign in at the PC first.
+With Glide 1.1.1 on both computers, you can let a paired Mac unlock your Windows session,
+answer administrator prompts, or both. **Both permissions are off by default.** You still
+need your Windows password or PIN to unlock. After a restart or sign-out, sign in at the PC first.
+
+Use the **Mac app** in a direct session with control enabled. Secure Screens is unavailable
+in Glide Cloud, **From anywhere** and Remote Desktop sessions. It doesn't give the Mac control
+of another user's desktop or of elevated apps on the ordinary desktop.
+
+| Windows edition | Secure Screens in 1.1.1 |
+|---|---|
+| All-users MSI | Includes the two Windows services, initially disabled. Set up each Mac at the PC. |
+| Portable ZIP, including installs with `install.ps1` | Ordinary desktop only |
+| Microsoft Store | Ordinary desktop only |
+
+For a new install, get `Glide-1.1.1-windows-x64.msi` from [Releases](https://github.com/sudoBrandino/glide/releases/tag/v1.1.1),
+[verify the MSI](CODE_SIGNING.md#check-a-download) and run it. If you already have the MSI,
+follow the [upgrade instructions](DEPLOYMENT.md#7-update).
+
+### Allow a Mac
 
 **Choose a Mac you trust.** Anyone controlling it could see what appears on a protected screen
-and approve changes to your PC if you grant that permission. Ordinary pairing grants neither
-permission. You can allow just unlocking, just administrator prompts, or both.
+and approve changes to your PC if you grant that permission. [Pair the Mac](#set-up-both-directions)
+first. Pairing alone grants neither permission.
 
 1. At the PC, open **Glide → Settings → This computer → Administrator prompts and lock screen**.
    Choose **Set up…**. Have a Windows administrator check the request and approve it.
    Leave **Allow another computer** open.
-2. Connect directly from the paired Mac with control enabled. In the session menu choose
-   **Administrator Prompts and Lock Screen… → Start**.
-3. At the PC, choose **Use the lock screen**, **Answer administrator prompts**, or both.
-   Enter the code shown on the Mac.
+2. Connect directly from the Mac. Choose **Controls → Administrator Prompts and Lock Screen…**.
+   **Start** becomes available when the PC reports that the setup window is open.
+3. Choose **Start** on the Mac. At the PC, check the Windows account shown, then choose
+   **Use the lock screen**, **Answer administrator prompts**, or both. Enter the code shown
+   on the Mac and choose **Continue**.
 4. Press **Ctrl+Alt+Delete on the PC's own keyboard**. The comparison code must appear
    immediately beside Glide. Compare it with the code on the Mac. Choose **It's the Same Code**
-   on the Mac only if both match. Choose **Doesn't Match** if a clock appears first, the code
-   is missing or different, or you have to press Esc to see it. After you answer on the Mac,
-   press Esc at the PC to return.
+   on the Mac only if both match. Choose **Doesn't Match** if a clock or the Windows menu
+   appears first, the code is missing or different, or you have to press Esc to see it.
+   After you answer on the Mac, press Esc at the PC to return.
 5. Remember the two words Glide shows on the Mac. **Check for the lock frame and both words
    before entering a password or PIN.** A program on the PC could imitate a sign-in screen.
-
-If Glide reports missing input, clear the field before trying again. Repeated attempts can
-pause remote input. The keyboard at the PC still works.
 
 After a remote unlock, Glide asks Windows to lock the PC when you disconnect. If Glide
 can't confirm the lock, check the PC in person. Answering an administrator prompt alone
 doesn't lock the PC when you leave.
 
-To revoke access, choose **Remove** beside the Mac under **Administrator prompts and lock screen**
-on the PC. Ordinary pairing stays in place. **Forget Administrator Prompts and Lock Screen…**
-on the Mac clears the Mac's saved trust decision only.
+### Recover or remove access
 
-Secure Screens requires a direct Mac session. It doesn't cover Glide Cloud or From anywhere
-sessions, Remote Desktop sessions, another user's desktop, or elevated apps on the ordinary desktop.
+- **Setup missing?** Check that you're running the all-users copy of Glide on the PC
+  (normally in `C:\Program Files\Glide`). If Glide says your organization turned it off,
+  ask your administrator about the [machine policy](DEPLOYMENT.md#secure-screens-policy).
+- **Turned off until Glide is updated?** If the app is older than the services, quit and
+  reopen Glide. If the warning persists or the services are older, [update with the complete MSI](DEPLOYMENT.md#7-update).
+- **Protected connection missing?** Don't enter a password or PIN, even if you choose
+  **Continue Without It**. Answer the prompt or unlock Windows at the PC.
+- **Input missing?** Clear the field before trying again. If Glide pauses remote input,
+  wait for the countdown or use the keyboard at the PC.
+- **Reinstalled Glide on the PC?** Uninstalling removes all Secure Screens permissions.
+  If the Mac reports that the protected part of Glide changed, confirm why at the PC first.
+  Only then choose **Forget Administrator Prompts and Lock Screen…** in the PC's menu in
+  the Mac's computer list and [set up the Mac again](#allow-a-mac).
+- **To revoke access**, choose **Remove** beside the Mac under **Administrator prompts and
+  lock screen** on the PC and confirm. Ordinary pairing stays in place. **Forget** on the
+  Mac only clears its saved trust decision.
 
 ## Known limits on the Windows host
 
@@ -358,6 +383,7 @@ Everything you can adjust during a session is in one **Controls** menu. Open it:
 | Enter / Exit Full Screen, Release Keyboard | As the shortcuts below |
 | Input → Relative Mouse (Games, 3D) | See [Relative mouse](#relative-mouse). Only with a PC that takes it |
 | Input → Map Mac Modifier Keys to PC Keys | See [Keyboard mapping](#keyboard-mapping) |
+| Administrator Prompts and Lock Screen… | [Set up Secure Screens](#secure-screens) for this Mac in a direct control session |
 | Pin Connection Bar | Full screen only: the bar stays |
 | Refresh Picture | Asks the PC for a whole new picture |
 | Reconnect, Disconnect, Computers…, Settings… | |

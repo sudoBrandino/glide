@@ -81,37 +81,41 @@ pipeline, and [Protocol](docs/PROTOCOL.md) specifies every byte.
 
 ## Quick start
 
-You need Glide on both computers. It takes a few minutes.
+For your first connection, put both computers on the same trusted network and sign in to each
+desktop. Keep both screens in reach. Only the computer you want to control needs to allow access.
 
-1. **Install it on each.**
-   - **Mac:** download the `.dmg` from the [latest release](https://github.com/sudoBrandino/glide/releases/latest),
-     drag Glide to Applications and open it.
-   - **Windows:** get it from the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW), which also
-     keeps it up to date, or download the `.zip`, extract it to a folder you'll keep and run `Glide.exe`.
-   - **Linux** (preview): packages for Omarchy, Arch, Ubuntu, Debian and Fedora, [with a page of their own](docs/LINUX_HOST.md).
-2. **On the computer you want to control**, choose **Set up this computer** (**Set Up This Mac…** on a Mac).
-   You can also open **Settings → This computer**. Turn on **Allow this computer to be controlled**.
-   On a Mac, click **Allow…** beside each missing permission, one at a time. If Windows asks about the firewall, allow Glide on private networks.
-   If the page offers **Repair** or **Allow Glide…**, click it.
-3. **On that same computer**, choose **Pair a computer** (**Pair New Viewer…** on a Mac).
-   You have two minutes to connect. You can reopen pairing if you need more time.
-4. **On the computer you’re sitting at**, choose **Add computer**. Select the nearby computer or type its address
-   from **This computer**, then choose **Add and connect**. If it’s already listed, including on Tailscale,
-   choose **Pair** (**Connect** on a Mac).
-5. **Check the six digits** shown where you’re sitting. If you’re controlling a Windows or Linux PC, type them
-   on that PC. If you’re controlling a Mac, compare them with the digits on the Mac. Confirm on both computers
-   only if the codes match or the PC accepts the code.
+1. **Open Glide on both computers.**
+   - **Mac:** Open the [disk image](https://getglide.dev/download/mac), drag Glide to Applications,
+     eject the disk image and open Glide from Applications.
+   - **Windows:** Get Glide from the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW)
+     or [download the ZIP](https://getglide.dev/download/windows). [Verify it](docs/INSTALL.md#1-verify-the-download),
+     extract it to a folder you'll keep and run `Glide.exe`.
+   - **Linux** (preview): [Install your distribution's package](docs/LINUX_HOST.md#install) and open Glide.
+2. **On the computer you want to control**, choose **Set up this computer** (**Set Up This Mac…**
+   on a Mac) or open **Settings → This computer**. Turn on **Allow this computer to be controlled**.
+   - On a Mac, choose **Allow…** for screen recording, restart Glide when prompted, then
+     [allow the mouse and keyboard](docs/INSTALL.md#23-grant-screen-recording-and-accessibility).
+   - If Windows asks, allow Glide on private networks. Review and approve the firewall changes
+     if Glide offers **Repair** (Windows) or **Allow Glide…** (Linux).
+3. **On that same computer**, choose **Pair a computer** (**Pair New Viewer…** on Mac).
+   You have two minutes to connect. Choose it again if time runs out.
+4. **Where you're sitting**, choose **Add computer**. Select the nearby computer or enter the
+   address shown under **This computer** on the other screen. Choose **Add and connect**.
+   If it's already in your list, choose **Pair** (**Connect** on Mac).
+5. **Check the six digits shown where you're sitting.**
+   - Controlling a **Mac**? Confirm on both screens only if the codes match.
+   - Controlling **Windows or Linux**? Type the digits on that computer. Once it accepts them,
+     confirm where you're sitting. Cancel if it rejects the code.
+
+If Linux asks which screen to share, choose it on that PC. When the other desktop opens in a
+window, try moving the pointer and opening a folder. Next time, choose **Connect**. To connect
+in the opposite direction, swap roles and repeat steps 2–5.
 
 > [!IMPORTANT]
-> **Windows warns you about the `.zip`,** because it isn't signed yet: SmartScreen shows an unknown publisher. Click
-> **More info**, then **Run anyway**. The app from the Microsoft Store opens
-> without that. On a Mac, macOS only asks once whether to open an app from the internet.
->
-> On Windows 11, **Smart App Control** can block Glide from the `.zip` without offering **Run anyway**. If it does, use the app from
-> the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW): that one is signed by Microsoft.
->
-> To check a file first, compare it with `SHA256SUMS` in the release, or run
-> `gh attestation verify <file> --repo sudoBrandino/glide`.
+> The Windows ZIP and MSI are unsigned. [Verify the download](docs/INSTALL.md#1-verify-the-download)
+> before running it. If SmartScreen then shows an unknown publisher, choose **More info → Run anyway**.
+> If Smart App Control blocks it, use the signed Store app for ordinary sessions.
+> [Secure Screens](docs/WINDOWS_HOST.md#secure-screens) requires the all-users MSI on Windows and a Mac viewer.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="brand/readme/app-windows-dark.webp">
@@ -124,10 +128,10 @@ You need Glide on both computers. It takes a few minutes.
 <br>
 
 ```sh
-# Mac, and Linux (preview)
+# Mac (enables remote control) and Linux (preview)
 curl -fsSL https://raw.githubusercontent.com/sudoBrandino/glide/main/install.sh | bash
 
-# Mac, with Homebrew
+# Mac, with Homebrew (omit && glide-setup to use this Mac only as a viewer)
 brew install --cask sudobrandino/glide/glide-host && glide-setup
 ```
 
@@ -141,8 +145,8 @@ The scripts check the download against the release's checksums. Read
 
 </details>
 
-From 1.0 on, the Mac app and the Windows `.zip` can install later versions themselves, if you say yes when Glide asks.
-The [install guide](docs/INSTALL.md) covers firewalls, updating, uninstalling and troubleshooting.
+See the install guide for [updates](docs/INSTALL.md#5-update) and
+[troubleshooting your first connection](docs/INSTALL.md#7-troubleshooting).
 
 ## What works today
 
@@ -226,9 +230,9 @@ network you trust, on Tailscale or behind your own [meeting point](meet/README.m
 <summary><b>Why does Windows warn me about it?</b></summary>
 <br>
 
-The Windows files outside the Microsoft Store aren't code-signed; the Store signs what it delivers. The Mac app is
-signed with an Apple Developer ID and notarized by Apple, so macOS opens it. Every file is built from this repository by GitHub Actions and has a
-build attestation you can check. See the [code signing policy](docs/CODE_SIGNING.md).
+Microsoft signs the Store app. The Windows executables in the ZIP and the MSI are unsigned.
+You can [verify either download](docs/INSTALL.md#1-verify-the-download) against the release
+checksums and GitHub build attestations. See the [code signing policy](docs/CODE_SIGNING.md).
 
 </details>
 

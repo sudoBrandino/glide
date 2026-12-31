@@ -1,50 +1,21 @@
 # Installing Glide
 
-This guide is for testers who install a prebuilt release from the
-[Releases page](https://github.com/sudoBrandino/glide/releases). To build from source, see
-[BUILDING.md](BUILDING.md) and [CONTRIBUTING.md](../CONTRIBUTING.md).
+Install Glide on both computers. Start with the [latest release](https://github.com/sudoBrandino/glide/releases/latest)
+and follow the [quick start](../README.md#quick-start) to make your first connection.
+To build from source, see [BUILDING.md](BUILDING.md) and [CONTRIBUTING.md](../CONTRIBUTING.md).
 
-Install Glide on every computer you want to use or to sit at. The same app does both:
-
-| Computer | Needs | Release file |
+| Computer | What to install | Other packages |
 |---|---|---|
-| **Mac** (`Glide.app`) | macOS 15 or later, Apple silicon or Intel (before 1.0: Apple silicon only) | `Glide-<version>-macos-universal.dmg` (or `.zip`) |
-| **Windows PC** (`Glide.exe`) | Windows 10/11 x64 | the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW), `Glide-<version>-windows-x64.zip` or the `.msi` |
-| **Linux PC** (preview) | Omarchy or Hyprland on Arch; GNOME or KDE Plasma on Ubuntu, Debian or Fedora | the `.pkg.tar.zst`, `.deb` or `.rpm`: [LINUX_HOST.md](LINUX_HOST.md#install) |
+| **Mac** (macOS 15+, Apple silicon or Intel) | [Universal DMG](https://getglide.dev/download/mac) | The ZIP contains the same app. The [managed installer](DEPLOYMENT.md) (`.pkg`) starts Glide for every user with remote control turned on. |
+| **Windows 10/11** (x64) | [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW) or [portable ZIP](https://getglide.dev/download/windows) | The all-users installer (`.msi`) is required for [Secure Screens](WINDOWS_HOST.md#secure-screens). |
+| **Linux** (x64, preview) | Omarchy or Arch (`.pkg.tar.zst`), Ubuntu or Debian (`.deb`), Fedora (`.rpm`) | [Linux packages and supported desktops](LINUX_HOST.md#install) |
 
-A computer can be used from others only after you turn on **Allow this computer to be controlled** there. The steps
-below take a Mac that is used from a Windows PC as the example; for a Windows PC as the one being used, see
-[WINDOWS_HOST.md](WINDOWS_HOST.md).
+**Signing.** The Mac app is signed with a Developer ID and notarized by Apple. Microsoft signs the Store app.
+**The Windows ZIP's executables and the MSI are unsigned.** [Verify the download](#1-verify-the-download)
+before running either. See the [code signing policy](CODE_SIGNING.md).
 
-To use Glide on a Linux PC (Omarchy, Arch, Ubuntu, Debian or Fedora), in either direction, see
-[LINUX_HOST.md](LINUX_HOST.md). From Glide 1.0 on, `install.sh` installs it there too.
-
-**Since 0.8 the Mac has one app, Glide.app**, for both directions. Letting other computers
-control the Mac is the switch **Settings → This Computer → Allow this computer to be
-controlled**: off on a new install, so a Mac that only controls PCs never listens, and on after
-an upgrade from a Mac that was set up as a host (it had `host.json`, or Glide started at login).
-An upgrade replaces `Glide Host.app` with `Glide.app` in the same folder and moves
-`Glide Viewer.app` to the Trash; settings, keys, pairings and the privacy grants (same bundle id
-and signature) are kept.
-
-The host and the viewer must be the same release, or at least speak the same protocol version.
-`glide-host --version` and `Glide.exe --version` print both.
-
-**Deploying to many machines?** Organizations use the `.pkg` installers (Mac) and the `.msi`
-(Windows) with an MDM, Intune, Group Policy or Configuration Manager, and connect them to Glide
-Cloud, which is still being built: see [DEPLOYMENT.md](DEPLOYMENT.md).
-
-**Signed builds.** Each release's notes say how its files are signed, and so does the
-[code signing policy](CODE_SIGNING.md).
-
-- **Windows:** the `.zip` and the `.msi` aren't code-signed, so Windows warns about an unknown publisher. The app in the
-  Microsoft Store is signed by Microsoft.
-- **Mac:** a notarized release opens without a warning, and the quarantine steps below don't apply. For one,
-  `spctl -a -vv -t exec /Applications/Glide.app` says `source=Notarized Developer ID`. The others are signed with the
-  project's own certificate, as described below.
-
-Any download can be [checked](#1-verify-the-download) against `SHA256SUMS`, and with
-`gh attestation verify <file> --repo sudoBrandino/glide`.
+The computers must speak the same protocol version. `glide-host --version` and `Glide.exe --version`
+print both the release and protocol versions.
 
 ## Before you start
 
@@ -79,17 +50,12 @@ Any download can be [checked](#1-verify-the-download) against `SHA256SUMS`, and 
 
 ## Quick install
 
-No Terminal needed. On the Mac, Glide walks you through everything below; on the PC, Glide's
-window lists your computers.
-
 **Mac**
 
-1. Download `Glide-<version>-macos-universal.dmg`, open it and drag **Glide** to
-   **Applications**. Or double-click Glide there and choose **Move to Applications**: Glide installs itself, opens
-   again, and you can skip to step 3.
-2. Open Glide from Applications. macOS asks once whether to open an app from the internet. Only before 1.0,
-   which wasn't notarized, it says it can't check it: open **System Settings → Privacy &
-   Security**, scroll down and click **Open Anyway**.
+1. Open `Glide-<version>-macos-universal.dmg` and drag **Glide** to **Applications**.
+   If you opened Glide on the disk image, choose **Move to Applications** when offered.
+2. Eject the disk image and open Glide from Applications. If you're only using this Mac
+   to control another computer, [pair from here](#41-pair-once).
 3. Glide opens to your list of computers. To control this Mac from the PC, choose **Set Up This Mac…** or open
    **Glide → Settings… → This Computer** and turn on **Allow this computer to be controlled**. Glide then
    starts at login and keeps running in the menu bar when its windows are closed. Grant each missing permission separately.
@@ -101,33 +67,19 @@ window lists your computers.
      shows how to add it with **+**.)
    - The same page shows this Mac's addresses for the viewer. If your network only lets the Mac
      reach the PC, enter the PC's address in **Settings → Advanced**.
-   - **Pair New Viewer…**, then connect from the PC: both screens show the same code; confirm on
-     both.
-
-**Set Up This Computer…** on that page opens the same steps as a checklist. While hosting is on,
-Glide shows Settings → This Computer by itself when a permission is missing. Opening a newer
-download while Glide runs offers to replace it, keeping the settings and pairings.
-
-**Signing.** From 1.0 on, releases are signed with Glide's Apple Developer ID and notarized; the ones before with the
-project's own certificate, "Glide Release Signing". macOS ties the Screen Recording and Accessibility grants to the
-certificate, so the first notarized release asks for both once more. Later updates keep them. (Builds signed ad hoc, as
-pull-request builds are, need both again after every update.) Only the Developer ID avoids Gatekeeper's question on the
-first launch.
-The first release with the bundle id `dev.brandino.glide.host` (earlier:
-`io.github.sudobrandino.glide.host`) asks for both permissions once more. After an update of
-0.9 or earlier by hand, open Glide once: macOS ties the login item to the exact build, and opening the new one
-registers it again (replacing it from inside Glide does this for you).
+   - Choose **Pair New Viewer…**, then [connect from the PC](#41-pair-once).
+     Confirm on both screens only if the codes match.
 
 **Windows**
 
-1. Get Glide from the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW). Windows doesn't warn about that
-   one, and the Store updates it. Without the Store there are two ways:
-   - Download `Glide-<version>-windows-x64.zip`, extract it into a folder you keep (for example
-     `%LOCALAPPDATA%\Glide`) and run `Glide.exe`. It adds the Start menu entry for that copy.
-   - Run the PowerShell line below (*From a terminal instead*). It installs `Glide.exe` into `%LOCALAPPDATA%\Glide`,
-     adds the Start menu entry and the firewall rule, and asks for the address of the computer you want to control.
-
-   Organizations use the `.msi` ([DEPLOYMENT.md](DEPLOYMENT.md)).
+1. Choose one edition and open Glide as your usual user.
+   - **Microsoft Store:** The Store handles updates.
+   - **Portable ZIP:** [Verify](#1-verify-the-download) and [extract the ZIP](#3-install-glide-on-the-pc),
+     or use the PowerShell command below to install the same edition.
+   - **All-users MSI:** [Verify](#1-verify-the-download) `Glide-<version>-windows-x64.msi` before
+     approving administrator access. It installs two privileged services, disabled on a fresh install.
+     To unlock a signed-in PC or answer administrator prompts from a Mac, pair normally first, then
+     [set up Secure Screens](WINDOWS_HOST.md#secure-screens). The Store and ZIP editions lack these services.
 2. Choose what you want to do on this PC.
    - **Use this PC from elsewhere.** Choose **Set up this computer** and follow [the Windows host steps](WINDOWS_HOST.md#set-up-both-directions).
    - **Control another computer from here.** Start pairing on that computer first. Choose **Add computer** here,
@@ -140,7 +92,8 @@ General). While this PC can be controlled, Glide starts at sign-in anyway, witho
 unless that switch is on. To control this PC from another computer, see
 [WINDOWS_HOST.md](WINDOWS_HOST.md).
 
-**From a terminal instead.** The scripts do the same, and suit scripted or remote installs:
+**From a terminal instead.** On a Mac, `install.sh` and `glide-setup` enable remote control.
+For a viewer-only Mac, use the DMG or omit `&& glide-setup` from the Homebrew command.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sudoBrandino/glide/main/install.sh | bash    # Mac
@@ -182,62 +135,58 @@ steps by hand.
 
 ## 1. Verify the download
 
-Each release has a `SHA256SUMS` file. Download it into the same folder as the zips (substituting `<version>` with the release tag you downloaded, such as `0.4.0`), then run:
+Save `SHA256SUMS` from the [same release](https://github.com/sudoBrandino/glide/releases) beside the downloaded package. In that folder,
+run the command for your system. Substitute your exact filename in the Windows example.
 
 ```sh
-# Mac (reports "OK" for each file you downloaded)
+# Mac: look for OK beside the file you downloaded
 shasum -a 256 -c SHA256SUMS --ignore-missing
 ```
 
 ```powershell
-# Windows PowerShell: compare the hash with the matching line in SHA256SUMS
-Get-FileHash .\Glide-<version>-windows-x64.zip -Algorithm SHA256
+# Windows PowerShell: compare the two hashes, ignoring capitalization
+$file = 'Glide-1.1.1-windows-x64.msi'
+(Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+Select-String -Path .\SHA256SUMS -SimpleMatch $file
 ```
 
-Releases built by GitHub Actions also carry a build provenance attestation. If you have the
-GitHub CLI, `gh attestation verify <zip> --repo sudoBrandino/glide` checks that the file was
-built from this repository by the release workflow. `install.sh` runs this check when `gh` is
-installed and signed in, and doesn't install a download that fails it.
+Stop if the filename is missing or the hashes differ. With the GitHub CLI, also check the build's
+origin with `gh attestation verify <file> --repo sudoBrandino/glide`. Use the original package
+before extracting it. `install.sh` runs this check when `gh` is installed and signed in.
 
 ## 2. Install the host on the Mac
 
-### 2.1 Unzip and clear the quarantine flag
+### 2.1 Keep one copy of Glide
 
-A **notarized** release (see *Signed builds* at the top) needs no extra step: unzip it and move
-it to `~/Applications`. A release that is **not notarized** is blocked by macOS when it was
-downloaded with a browser: it says the app "is damaged" or that Apple "could not verify" it. To
-allow it, remove the quarantine flag that the browser added:
+Use the [DMG instructions](#quick-install) or unzip `Glide-<version>-macos-universal.zip`
+in Finder and move `Glide.app` to Applications. Open it from there. If you turned
+on control in Settings, Glide already handles login. Skip to [permissions](#23-grant-screen-recording-and-accessibility).
 
-```sh
-cd ~/Downloads
-ditto -x -k Glide-<version>-macos-universal.zip .      # or double-click the zip in Finder
-xattr -dr com.apple.quarantine Glide.app
-mkdir -p ~/Applications
-mv Glide.app ~/Applications/
-```
-
-Install it to **`~/Applications`** (the Applications folder in your home folder), which is where
-the LaunchAgent below expects it. Only run `xattr` on files you have verified (step 1). Upgrading
-from 0.7 or earlier by hand: quit Glide Host (menu bar → Quit Until Next Login), then move
-`Glide Host.app` (and `Glide Viewer.app`, if you have it) to the Trash.
+**Wrong version opens or permissions won't stick?** Check both `/Applications` and
+`~/Applications` (Finder → Go → Go to Folder…). The install script can use either. If you see
+two copies, use **Get Info** in Finder to compare versions. Keep the copy your login item,
+Homebrew or administrator uses and [update it in place](#5-update). Finish any sessions,
+quit Glide, eject the DMG and open that copy directly in Finder. Check **Glide → About Glide**
+before moving an unused manual copy to the Trash.
 
 ### 2.2 Start it at login (LaunchAgent)
 
-While *Allow this computer to be controlled* is on, Glide runs in the background as a per-user
-LaunchAgent: it starts at login and restarts if it exits. (Turning the switch on in Settings
-registers Glide's own login item instead; the installer's LaunchAgent does the same job.) No administrator rights are needed. Pick one of the two ways below.
+Turning on control in Settings registers Glide's own login item. If you prefer a per-user
+LaunchAgent instead, choose one of the following methods. It starts Glide at login and
+restarts it if it exits.
 
-**Option A: with the installer, from the zip you downloaded.** It skips the download and does
-the rest of the guided setup:
+**A. Run the installer with the [verified ZIP](#1-verify-the-download).** Substitute your
+release number for `1.1.1` below.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sudoBrandino/glide/main/install.sh \
-  | bash -s -- --app ~/Downloads/Glide-<version>-macos-universal.zip
+  | bash -s -- --app ~/Downloads/Glide-1.1.1-macos-universal.zip
 ```
 
 From a clone of the repository, `./install.sh --app …` does the same.
 
-**Option B: by hand.** This creates the same LaunchAgent as `install.sh`. The label must be the
+**B. Create the LaunchAgent by hand.** Set `APP` below to the installed copy (for example, `/Applications/Glide.app`).
+This creates the same LaunchAgent as `install.sh`. The label must be the
 app's bundle identifier, `dev.brandino.glide.host` (releases up to 0.4.x: `io.github.sudobrandino.glide.host`). `KeepAlive` restarts the host
 whenever it exits, as long as the app is still there. The agent turns the switch on the first
 time it starts Glide:
@@ -274,8 +223,6 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/$LABEL.plist
 A Glide icon appears in the menu bar. The log is `~/Library/Logs/glide-host.log`; the first line
 of each start names the version (`starting glide-host <version> (…), protocol v2`).
 
-Run only one host at a time: a second `glide-host` interrupts the first one's screen capture.
-
 ### 2.3 Grant Screen Recording and Accessibility
 
 The host needs **Screen Recording** to capture the screen and **Accessibility** to inject the
@@ -291,9 +238,9 @@ System Settings into the list (through macOS 26), or click **+** and choose `Gli
 If you picked **Later** when macOS asked to reopen Glide, click **Restart Glide** once you can end
 your sessions. When using the install script, choose **Later** and let the installer restart Glide.
 
-If Glide is already switched on in the list and Glide still says it's missing, that was allowed for an earlier Glide with
-another signature. Switching it off and on doesn't help: click on the name **Glide**, click **−** below the list, then **+**,
-and choose Glide in Applications.
+If the switch is already on but access is missing, [check for another copy](#21-keep-one-copy-of-glide)
+or an older signature. Select the stale Glide entry, click **−**, then **+** and choose the
+installed `Glide.app` you just opened. Switch it on and restart Glide if prompted.
 
 **On macOS 27** the page **Accessibility** has another name. In 27.0 to 27.2 it is **Device Control and Data Access**, with the
 same switch. From 27.3 on it is **System & App Protection Override**, and Glide doesn't belong under **Accessibility**,
@@ -331,10 +278,10 @@ use its own **Allow…** button there. Follow any restart prompt. Both permissio
 ordinary typing in the viewer. Input Monitoring is never required to share this Mac.
 
 To bring the host prompts back from Terminal, launch the app through Launch Services so macOS attributes the
-request to Glide:
+request to Glide. Use the path to [your installed copy](#21-keep-one-copy-of-glide).
 
 ```sh
-open -n -a ~/Applications/Glide.app --args --request-permissions
+open -n -a /Applications/Glide.app --args --request-permissions
 ```
 
 Don't run the binary inside the bundle from a Terminal window for this: macOS would attribute the
@@ -360,18 +307,10 @@ PC. Allow it if the PC should be able to connect to the Mac. Only with `"listen"
    `glide-host.exe` in the zip only start `Glide.exe`, so 0.7 shortcuts and scripts keep
    working; they will be removed in a later release.)
 
-**SmartScreen.** The `.zip` isn't code-signed, so Windows may show "Windows protected your PC" on
-the first run: click **More info → Run anyway**. (The app from the Microsoft Store opens without this.) You can also clear the download mark before the first run:
-right-click the exe → **Properties** → tick **Unblock** → OK, or in PowerShell:
-
-```powershell
-Get-ChildItem "$env:LOCALAPPDATA\Glide\*.exe" | Unblock-File
-```
-
-**Smart App Control.** Where it is on (Windows 11), it can block Glide from the `.zip` because it isn't signed, and
-there is no **Run anyway** for a single app. If it does, use the app from the
-[Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW): that one is signed by Microsoft. To see whether it is on:
-**Windows Security → App & browser control → Smart App Control settings**.
+**Windows warnings.** SmartScreen may show **Unknown publisher** for the ZIP's programs or
+the MSI. [Verify the original package](#1-verify-the-download) first, then choose **More info →
+Run anyway**. If Windows 11 Smart App Control blocks it, use the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW) for ordinary
+sessions. [Smart App Control has no per-app exception](https://support.microsoft.com/en-us/windows/security/threat-malware-protection/smart-app-control-frequently-asked-questions).
 
 **Firewall.** Controlling another computer needs no inbound rule: Glide dials it. Glide listens on
 TCP 7420 only for a computer with reverse connect on (**Let the other computer connect to this PC**
@@ -529,43 +468,45 @@ Details: [VIRTUAL_DISPLAY.md](VIRTUAL_DISPLAY.md).
 
 ## 5. Update
 
-**From Glide itself** (Mac and Windows). Glide asks once whether it may look for new versions, and then says
-when there is one and what is new. **Update** installs it: Glide closes and opens again. **Settings → General** has the
-same under **Updates**, with **Look now**. It waits until nobody uses Glide on this computer, and if the new version
-doesn't run well, the old one comes back by itself. That version is offered again after three days, and
-Settings lets you try it before. Pairings, settings and "open at login" stay.
+Finish sessions and file transfers first. Update the copy you already use to keep your settings
+and pairings.
 
-On a Mac, choose **Glide → Check for Updates…** or use the same command under Glide’s menu bar icon.
-This checks once, even if daily checks are off. If the menu already shows a version, select it to read
-the release notes and choose **Update** or **Check Again**. During an update, the menu shows progress.
+- **Mac DMG or ZIP, Windows portable ZIP:** From 1.0 on, if Glide can replace its own files,
+  open **Settings → General → Updates → Look now**, then choose **Update**. On Mac you can also
+  use **Glide → Check for Updates…** or select the version already shown there. You can
+  check once with daily checks off. Glide restarts and can roll back a failed update.
+- **Microsoft Store:** Get updates through the Store.
+- **Windows all-users MSI:** [Verify](#1-verify-the-download) and run the complete newer MSI
+  over the existing installation. Uninstalling first removes Secure Screens grants. MSI repair
+  is unsupported. Replacing individual files with the ZIP breaks Secure Screens.
+- **Managed Mac PKG or Windows PC:** Your administrator [deploys the update](DEPLOYMENT.md).
+- **Linux:** Rerun `install.sh` or [install the new package](LINUX_HOST.md#update).
 
-**With Homebrew on a Mac.** Choose **Update with Homebrew…** in either menu, then **Copy Command**.
+**With Homebrew on a Mac.** In the Glide menu, choose **Update with Homebrew…**, then **Copy Command**.
 Finish sessions and file transfers and quit Glide. In Terminal, run `brew upgrade --cask glide-host`.
 If this Mac allows remote control, the copied command adds `&& glide-setup` to restore the login item
 and restart hosting after a successful upgrade. On a viewer-only Mac, just reopen Glide.
 
-**The other computer, from here.** If the computer you control has an older Glide, the session's menu has
-**Update Glide There**. It gets the new version itself, restarts Glide, and you are connected again. It doesn't
-work while somebody there uses Glide to control another computer, while files are on their way, or in a session
-through Glide Cloud. The computer shows afterwards who updated it. To forbid it there: Settings → This Computer →
-**Let paired computers update Glide here**.
+**The other computer, from here.** If the other copy supports self-updates and the session menu
+offers **Update Glide There**, choose it. Glide restarts there and reconnects. This is unavailable
+during file transfers, while that computer controls another one or in a Glide Cloud session.
+The other computer shows who updated it. To disable this there, turn off **Settings → This Computer →
+Let paired computers update Glide here**.
 
-Glide leaves updating to whatever installed it, and says so: the Microsoft Store, Homebrew, the `.msi`, the
-`.pkg`, your organization, or on Linux [the package manager](LINUX_HOST.md#update). A copy in a folder you can't
-change, or one that runs as administrator, has to be updated by hand too. The first version that can update itself
-has to be installed the old way once.
+**Upgrading a Mac from before 1.0?** Do it at the Mac. The signing certificate changed in 1.0,
+so you'll need to [grant both permissions again](#23-grant-screen-recording-and-accessibility)
+before you can control it remotely.
 
-**From 0.9 to 1.0 on a Mac: do it when you're at that Mac.** 1.0 is signed with another certificate, so macOS asks for
-both permissions once more, and until somebody allows them there, nobody can see or control it. `install.sh` says so,
-and asks first when you run it over SSH or from another computer. If Glide is already switched on in one of the two lists,
-that was for 0.9: select it, click **−**, then **+**, and choose Glide in Applications ([more](#23-grant-screen-recording-and-accessibility)). **Replacing the app by hand? Open Glide once before
-you restart:** macOS doesn't start the new app at login until it has run once.
+**Manual Mac update.** Open the new DMG while Glide is running and double-click Glide there.
+Choose **Install** when offered. Or quit Glide, replace [the existing app](#21-keep-one-copy-of-glide)
+with the copy from the DMG or ZIP, and open it once before restarting the Mac to register it at login.
 
-**With the `.dmg` on a Mac.** Open it and double-click Glide there: if Glide is running, the new one offers to take its
-place, with **Install** and its version. If you would rather drag it to Applications, quit Glide first (menu bar → **Quit
-Glide**). Otherwise macOS refuses, because the item "Glide" is in use.
+**Manual Windows ZIP update.** Quit Glide from the tray. [Verify](#1-verify-the-download) and
+extract the new ZIP into the same folder, replacing all three executables so the firewall and
+sign-in paths stay valid. For 0.7, see [section 3](#3-install-glide-on-the-pc).
 
-**With the installer.** Run the installer again (`install.sh` or `install.ps1`, see [Quick install](#quick-install)).
+**Script installs.** Rerun [the same script](#quick-install) (`install.sh` or `install.ps1`).
+On a Mac, `install.sh` also migrates the old `Glide Host.app` and its LaunchAgent from 0.7 or earlier.
 An update restarts Glide, which ends any session it
 runs: a computer controlling this one, or this one controlling another. If a session is live,
 the installer says who is connected and asks before it goes on. On a Mac, files that are being
@@ -583,30 +524,6 @@ If setup cannot replace a file or the new `Glide.exe` fails its version check, t
 to restore the previous files. If Windows blocks a restore, the error names the recovery folder.
 Keep that folder until you recover your files. Close any programs using the files and retry.
 If setup reports that settings changed during installation, it kept the newer settings.
-
-**Manual updates**
-
-1. Mac: unzip the new app and clear its quarantine flag ([2.1](#21-unzip-and-clear-the-quarantine-flag)).
-   Quit Glide (menu bar → **Quit Glide**, which unloads the LaunchAgent until the next login),
-   replace `~/Applications/Glide.app` (up to 0.7: `Glide Host.app`; when upgrading from it, also
-   point the agent's two `…/Contents/MacOS/glide-host` paths at `Glide.app/Contents/MacOS/Glide`,
-   which `install.sh` does for you), and load the agent again:
-   `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.brandino.glide.host.plist`
-   (or open Glide). Coming from 0.4.x or earlier, the agent was
-   `io.github.sudobrandino.glide.host.plist`: `install.sh` moves it to the new label for you.
-2. A release with another certificate, or signed ad hoc, counts as a new app for macOS, which may ignore the old
-   permissions. If capture or input stops working, remove *Glide* from **Screen
-   Recording** and **Accessibility** (macOS 27: [another name](#23-grant-screen-recording-and-accessibility)) in System Settings (the **−** button), then repeat
-   [2.3](#23-grant-screen-recording-and-accessibility).
-3. **Windows all-users MSI.** Run the complete newer MSI over the existing install.
-   Keep the original installation in place so the upgrade can preserve Secure Screens access.
-   The Secure Screens installer does not support repair. Uninstalling removes grants.
-   Replacing the application with the ZIP edition breaks access to protected screens.
-4. **Windows portable ZIP.** Quit Glide (tray → **Quit Glide**) and replace `Glide.exe` (and the two forwarders) at
-   the same path, so firewall rules and the sign-in entry keep applying. Coming from 0.7, see
-   *Updating from 0.7* in [section 3](#3-install-glide-on-the-pc).
-
-Pairings and settings survive updates.
 
 ## 6. Uninstall
 
@@ -681,7 +598,9 @@ Review logs before sharing them. They can include computer names and network add
 
 | Symptom | What to do |
 |---|---|
-| macOS says *Glide* "is damaged" or "can't be opened" | The quarantine flag is still set: `xattr -dr com.apple.quarantine ~/Applications/Glide.app` ([2.1](#21-unzip-and-clear-the-quarantine-flag)) |
+| macOS says Glide is damaged or can't be opened | Stop and [verify the download](#1-verify-the-download). Get a fresh copy from the latest release. See [Apple's guidance](https://support.apple.com/en-us/102445) if the warning persists. |
+| The wrong Mac version starts or permissions keep returning | [Check both Applications folders](#21-keep-one-copy-of-glide), then [remove stale permission entries](#23-grant-screen-recording-and-accessibility). |
+| No nearby computer appears | Reopen [pairing](#41-pair-once) and type the address shown under **This computer**. On Mac, check **System Settings → Privacy & Security → Local Network → Glide**. |
 | Glide isn't running after a restart | Open Glide. If you had replaced the app by hand and restarted before opening it, that was the reason ([Update](#5-update)). An installer of 0.5.0 to 0.9.6 may have turned off its entry in macOS's login items: then install a newer version with the current `install.sh`; with Homebrew, `brew upgrade` to 0.9.7 or later and then run `glide-setup`. If Glide is turned off in System Settings → General → Login Items, turn it on there |
 | No menu-bar icon | Check that the login item is loaded: `launchctl print gui/$(id -u)/dev.brandino.glide.host`, or `….glide.host.login` if you turned it on in the app. Read the log for errors |
 | Black screen, or "Screen recording NOT granted" in the log | Grant Screen Recording ([2.3](#23-grant-screen-recording-and-accessibility)), then **Restart Glide**. After an update, remove and re-add the grant |

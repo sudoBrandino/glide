@@ -156,35 +156,54 @@ to open the session bar.
 
 ### See the whole desktop without swiping
 
-If the edges are out of sight, choose **More → Whole picture**. This fits the entire display on your screen,
-even with an older host. You may see borders. On a landscape iPad, **More → Fill height** zooms back in
-on a wide desktop. Swipe sideways to see the edges. The iPad remembers your choice between these views.
+If the edges are out of sight, choose **More → Whole picture**. You may see borders. At this zoom,
+the menu offers **Zoom in** or **Fill height**. These controls only change the view on your iPhone or iPad.
+
+For larger text on a wide desktop, choose **More → Fill height** in a landscape iPad window. Swipe
+sideways to see the edges. Glide remembers the choice between **Fill height** and **Whole picture**
+under **Settings → Quality and sound → Fill height in landscape**. If filling the window would cut
+off too much of the desktop, Glide offers **Zoom in** instead.
 
 ### Match a Mac to the iPad window (1.1)
 
-When viewing a Mac on the iPad itself, open **More → Match iPad**. Glide remembers your choice for that Mac.
+When viewing a Mac on the iPad itself, open **More → Match iPad**. Glide remembers your choice for
+that Mac and uses it instead of **Fill height**. To get **Fill height** back, choose **Use default zoom**.
 
-- **Fit whole desktop** keeps the whole picture in view without changing the Mac's resolution. This works
-  even on older Macs that don't offer resizing. **Use default zoom** returns to the iPad's usual zoom setting.
-- **Resize this Mac display…** keeps your current desktop. Confirm with **Match iPad and remember**.
-  The screen may flash and windows may move. Glide looks for a suitable resolution when you turn the iPad
-  or resize its window. If none fits, you see the whole desktop with borders. Glide restores the previous
+- **Fit whole desktop** starts with the whole picture in view, even in a narrow window. It leaves the
+  Mac's resolution alone and works with older Macs.
+- **Resize this Mac display…** changes the resolution of your current desktop to fit the iPad window.
+  Confirm with **Match iPad and remember**. The screen may flash and windows may move. If you see
+  **No matching mode**, Glide shows the whole desktop with borders. Glide tries again when you
+  turn the iPad or resize its window. It restores the previous
   resolution when you stop matching, switch displays or leave, unless someone changed it manually on the Mac.
 - **Fit virtual display** sizes Glide's virtual display to the window. With a physical screen attached, this
   is a **separate desktop**. Move the windows you want onto it on the Mac. To add one, open Glide's
   **Settings → Display** on the Mac, turn on **Use a virtual display sized to the viewer**, choose
   **Add a Virtual Display** under **With a physical display attached**, then reconnect.
 
-If resizing is missing on a supported Mac, check Glide's **Settings → Display**. The **Don't Change** mode
-blocks resizing. For a physical screen, turn on **Restore the Mac's display mode when the viewer disconnects**.
-Mirrored screens and virtual displays with a fixed size can't be resized.
+If resizing is missing, check that the Mac also runs Glide 1.1 or later. On the Mac, open Glide's
+**Settings → Display**. The **Don't Change** mode blocks resizing. For a physical screen, turn on
+**Restore the Mac's display mode when the viewer disconnects**. Mirrored screens and virtual displays
+with a fixed size can't be resized.
 
 ### Find a computer and reconnect over a VPN
 
-For a paired computer saved under a name like `studio.local`, connect once on your home network. Away from home,
-turn on your VPN and tap the same picture. If the local name doesn't work, Glide can try `studio`, a DNS name
-and private addresses learned at home. The VPN still needs to reach the computer, and Glide checks the same
-paired key. A [meeting point](#from-anywhere-with-your-own-server) is optional.
+1. **On home Wi-Fi**, connect from the iPhone or iPad you'll take with you. Wait for the desktop to
+   appear so Glide can learn other addresses for that computer.
+2. **Back in Computers**, tap the computer's **name** under its picture. Expand
+   **Other addresses** if shown. These are names and IP addresses saved on this device. Opening the
+   list doesn't test them. If only `.local` names are saved, they may not work over a VPN.
+3. **Away from home**, turn on a VPN that can reach the computer and tap the same **picture**.
+   For `studio.local`, Glide can also try `studio`, a saved DNS name and private IP addresses.
+   It checks the paired key each time. A [meeting point](#from-anywhere-with-your-own-server) is optional.
+
+**To change the saved address**, tap the computer's name, edit **Address** and tap **Save**. Use a
+computer name or IP address your VPN can reach. Include the port only if you changed it. Tap the
+picture to connect. If the same computer answers with its paired key, you won't need a new code.
+
+**To add a second address**, tap **+** (**Add a Computer**), enter the address and tap **Connect**.
+If you see **Same computer as**, tap the new entry's name and choose **Combine with**. Glide keeps
+the original entry and tries both addresses.
 
 **In 1.1**, tap the magnifying glass (**Find a Computer**) or press **⌘F**. Type part of a saved name or
 address. Tap the star for favorites only. Tap a result to connect, or press **Return** when your search
@@ -211,8 +230,9 @@ or open a folder and use its **More** menu to send files there or create a folde
   wide. Glide requests at most 30 fps in Low Power Mode or when the device gets too hot. It returns to
   your chosen limit when both conditions clear. **More → Connection → Show the numbers** compares
   **Actual** and **Requested** frame rate and resolution.
-- If the picture keeps freezing, turn off **Settings → Connection → Use UDP for video** to try TCP
-  for new sessions. By default Glide tries UDP and falls back to TCP.
+- If the picture freezes, try **More → Connection → Refresh the picture**. If it keeps freezing,
+  turn off **Settings → Connection → Use UDP for video** to try TCP for new sessions. By default
+  Glide tries UDP and falls back to TCP.
 - Above the keyboard, tap **Option** for a Mac or **Ctrl** for a PC, then use the arrows to move
   by a word or backspace to delete the previous word.
 - For a shortcut, choose **More → Send keys**. To keep favorites handy, tap **Keyboard** in the bar, then
@@ -631,6 +651,20 @@ The host's key is `host-key` in the same folder (0600; created on first start). 
 
 ## Troubleshooting
 
+- **The edges are missing on iPad.** Choose [Whole picture](#see-the-whole-desktop-without-swiping).
+- **My windows disappeared after I chose Fit virtual display.** Open **Displays** and select
+  the screen with your windows. To resize that screen, use [Match iPad](#match-a-mac-to-the-ipad-window-11).
+- **The connection broke when I left Wi-Fi.** Bring Glide back to the foreground on your iPhone or
+  iPad and give cellular data and the VPN time to connect. Glide pauses automatic retries while
+  offline or in the background. Tap **Try now** between attempts or **Try again** if retries stopped.
+- **It works at home but doesn't answer over the VPN.** Tap **More help** on the connection screen.
+  Check that the computer is awake and the VPN can reach its network. If the VPN can't look up the
+  [saved name](#find-a-computer-and-reconnect-over-a-vpn), try the computer's current IP address.
+- **The computer refused the connection.** Check that Glide is running there and allows control.
+  On your iPhone or iPad, tap the computer's name. If **Address** includes a port, compare it with
+  the port in Glide on the computer.
+- **Glide says the computer has another key.** Check the address and verify why the key changed on
+  the computer itself before choosing **Pair again…**. Switching networks alone doesn't change the key.
 - **Glide or a session window closed unexpectedly on Windows.** Paste `%LOCALAPPDATA%\Glide` into
   File Explorer and open `app.log`. Look near the time it happened (times ending in `Z` are UTC).
   For a viewer or host that exited, find its process number in `app.log` and match it to `pid=` in
