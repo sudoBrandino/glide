@@ -15,7 +15,7 @@ problems privately, as described in [SECURITY.md](SECURITY.md), not in a public 
 |---|---|
 | `mac/` | Glide for the Mac (host and viewer in one process): a Swift package with `GlideCore` (protocol, crypto, logic), `glide-host` (the app's executable; viewer code in `Viewer/`), `glide-probe` and `glide-selftest` |
 | `ios/` | [iPhone and iPad viewer](ios/README.md), sharing `GlideCore` with the Mac |
-| `windows/` | Glide for Windows and Linux (host and viewer): a Rust crate. The default Linux build is headless. Use `linux-desktop` for the desktop app |
+| `windows/` | Glide for Windows and Linux (host and viewer): a Rust crate. Everything outside `src/win/` and `src/linux/` is platform-independent and unit-tested. The default Linux build is headless. Use the feature `linux-desktop` for the desktop app |
 | `docs/PROTOCOL.md` | The wire protocol. It is **normative**: the code follows the document |
 | `docs/*.json` | Test vectors that both implementations are checked against |
 | `tools/` | The Python reference implementation and vector generator, a mock host, and packaging scripts |

@@ -85,12 +85,12 @@ For your first connection, put both computers on the same trusted network and si
 desktop. Keep both screens in reach. Only the computer you want to control needs to allow access.
 
 1. **Open Glide on both computers.**
-   - **Mac** — Open the [disk image](https://getglide.dev/download/mac), drag Glide to Applications,
+   - **Mac:** Open the [disk image](https://getglide.dev/download/mac), drag Glide to Applications,
      eject the disk image and open Glide from Applications.
-   - **Windows** — Get Glide from the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW)
+   - **Windows:** Get Glide from the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW)
      or [download the ZIP](https://getglide.dev/download/windows). [Verify it](docs/INSTALL.md#1-verify-the-download),
      extract it to a folder you'll keep and run `Glide.exe`.
-   - **Linux** (preview) — [Install your distribution's package](docs/LINUX_HOST.md#install) and open Glide.
+   - **Linux** (preview): [Install your distribution's package](docs/LINUX_HOST.md#install) and open Glide.
 2. **On the computer you want to control**, choose **Set up this computer** (**Set Up This Mac…**
    on a Mac) or open **Settings → This computer**. Turn on **Allow this computer to be controlled**.
    - On a Mac, choose **Allow…** for screen recording, restart Glide when prompted, then
@@ -113,7 +113,8 @@ in the opposite direction, swap roles and repeat steps 2–5.
 
 > [!IMPORTANT]
 > The Windows ZIP and MSI are unsigned. [Verify the download](docs/INSTALL.md#1-verify-the-download)
-> before running it. If Smart App Control blocks it, use the signed Store app for ordinary sessions.
+> before running it. If SmartScreen then shows an unknown publisher, choose **More info → Run anyway**.
+> If Smart App Control blocks it, use the signed Store app for ordinary sessions.
 > [Secure Screens](docs/WINDOWS_HOST.md#secure-screens) requires the all-users MSI on Windows and a Mac viewer.
 
 <picture>

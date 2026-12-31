@@ -73,10 +73,10 @@ print both the release and protocol versions.
 **Windows**
 
 1. Choose one edition and open Glide as your usual user.
-   - **Microsoft Store** — The Store handles updates.
-   - **Portable ZIP** — [Verify](#1-verify-the-download) and [extract the ZIP](#3-install-glide-on-the-pc),
+   - **Microsoft Store:** The Store handles updates.
+   - **Portable ZIP:** [Verify](#1-verify-the-download) and [extract the ZIP](#3-install-glide-on-the-pc),
      or use the PowerShell command below to install the same edition.
-   - **All-users MSI** — [Verify](#1-verify-the-download) `Glide-<version>-windows-x64.msi` before
+   - **All-users MSI:** [Verify](#1-verify-the-download) `Glide-<version>-windows-x64.msi` before
      approving administrator access. It installs two privileged services, disabled on a fresh install.
      To unlock a signed-in PC or answer administrator prompts from a Mac, pair normally first, then
      [set up Secure Screens](WINDOWS_HOST.md#secure-screens). The Store and ZIP editions lack these services.
@@ -139,12 +139,12 @@ Save `SHA256SUMS` from the [same release](https://github.com/sudoBrandino/glide/
 run the command for your system. Substitute your exact filename in the Windows example.
 
 ```sh
-# Mac — look for OK beside the file you downloaded
+# Mac: look for OK beside the file you downloaded
 shasum -a 256 -c SHA256SUMS --ignore-missing
 ```
 
 ```powershell
-# Windows PowerShell — compare the two hashes, ignoring capitalization
+# Windows PowerShell: compare the two hashes, ignoring capitalization
 $file = 'Glide-1.1.1-windows-x64.msi'
 (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
 Select-String -Path .\SHA256SUMS -SimpleMatch $file
@@ -308,8 +308,8 @@ PC. Allow it if the PC should be able to connect to the Mac. Only with `"listen"
    working; they will be removed in a later release.)
 
 **Windows warnings.** SmartScreen may show **Unknown publisher** for the ZIP's programs or
-the MSI. [Verify the original package](#1-verify-the-download) first. If Windows 11 Smart App Control
-blocks it, use the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW) for ordinary
+the MSI. [Verify the original package](#1-verify-the-download) first, then choose **More info →
+Run anyway**. If Windows 11 Smart App Control blocks it, use the [Microsoft Store](https://apps.microsoft.com/detail/9P877TKWC1LW) for ordinary
 sessions. [Smart App Control has no per-app exception](https://support.microsoft.com/en-us/windows/security/threat-malware-protection/smart-app-control-frequently-asked-questions).
 
 **Firewall.** Controlling another computer needs no inbound rule: Glide dials it. Glide listens on
@@ -471,16 +471,16 @@ Details: [VIRTUAL_DISPLAY.md](VIRTUAL_DISPLAY.md).
 Finish sessions and file transfers first. Update the copy you already use to keep your settings
 and pairings.
 
-- **Mac DMG or ZIP, Windows portable ZIP** — From 1.0 on, if Glide can replace its own files,
+- **Mac DMG or ZIP, Windows portable ZIP:** From 1.0 on, if Glide can replace its own files,
   open **Settings → General → Updates → Look now**, then choose **Update**. On Mac you can also
   use **Glide → Check for Updates…** or select the version already shown there. You can
   check once with daily checks off. Glide restarts and can roll back a failed update.
-- **Microsoft Store** — Get updates through the Store.
-- **Windows all-users MSI** — [Verify](#1-verify-the-download) and run the complete newer MSI
+- **Microsoft Store:** Get updates through the Store.
+- **Windows all-users MSI:** [Verify](#1-verify-the-download) and run the complete newer MSI
   over the existing installation. Uninstalling first removes Secure Screens grants. MSI repair
   is unsupported. Replacing individual files with the ZIP breaks Secure Screens.
-- **Managed Mac PKG or Windows PC** — Your administrator [deploys the update](DEPLOYMENT.md).
-- **Linux** — Rerun `install.sh` or [install the new package](LINUX_HOST.md#update).
+- **Managed Mac PKG or Windows PC:** Your administrator [deploys the update](DEPLOYMENT.md).
+- **Linux:** Rerun `install.sh` or [install the new package](LINUX_HOST.md#update).
 
 **With Homebrew on a Mac.** In the Glide menu, choose **Update with Homebrew…**, then **Copy Command**.
 Finish sessions and file transfers and quit Glide. In Terminal, run `brew upgrade --cask glide-host`.
