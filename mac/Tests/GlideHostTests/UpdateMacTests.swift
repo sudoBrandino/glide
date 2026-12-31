@@ -157,14 +157,14 @@ import Testing
         try FileManager.default.moveItem(at: app("1.2.0", in: "new"), to: folder.other)
         try folder.keep(list: v.list("current key"))
         let second = Second(), file = dir.appendingPathComponent("updates.json"), store = UpdateStore(file: file, second: second), now: UInt64 = 1_800_000_000
-        func check(_ version: String = "1.2.0", _ keys: UpdateKeys) throws {
+        func check(_ keys: UpdateKeys, _ version: String = "1.2.0") throws {
             try UpdateHelper.check(folder.other, folder, version: version, keys: keys, requirement: glide, store: store, running: "1.1.1", now: now)
         }
         var m = UpdateMemory()
         _ = try m.take(v.list("current key"), keys: keys, running: "1.1.1", now: now)
         try store.save(m)
         try check(keys)
-        #expect(throws: UpdateFolder.Problem.self) { try check("1.2.1", keys) }
+        #expect(throws: UpdateFolder.Problem.self) { try check(keys, "1.2.1") }
         // The helper of today doesn't take this list, and the later one takes no other.
         #expect(throws: UpdateFolder.Problem.self) { try check(UpdateKeys("current \(keys.names[0])\nspare \(keys.names[1])\n")) }
 
