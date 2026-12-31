@@ -76,6 +76,8 @@ pub struct HudInfo {
     pub chroma: String,
     pub decoder: String,
     pub rates: Rates,
+    /// Whole seconds since this connection started, shared by all windows.
+    pub session_secs: u64,
     /// Encoded video payload for this window since the connection started.
     pub video_bytes: u64,
     pub rtt_ms: Option<f64>,
@@ -98,7 +100,7 @@ pub struct HudInfo {
 }
 
 impl HudInfo {
-    /// The heading without the on-screen connection total.
+    /// The heading without the on-screen connection statistics.
     pub(crate) fn heading(&self) -> String {
         format!("Glide · {}", self.host_name)
     }
@@ -140,13 +142,22 @@ pub fn latency_lines(l: &crate::latency::Summary, test: bool) -> Vec<String> {
 /// The HUD text, one entry per line.
 pub fn lines(i: &HudInfo) -> Vec<String> {
     let mut v = Vec::with_capacity(8);
-    v.push(i.heading());
     if let Some(s) = &i.status {
+        v.push(i.heading());
         v.extend(s.lines().map(String::from));
         v.push(format!("view {}x{}", i.view.0, i.view.1));
         return v;
     }
-    v[0].push_str(&format!(" · Video received {}", crate::files::human_bytes(i.video_bytes)));
+    // Put the variable-length name last so a long one can't push the stats off the card.
+    let s = i.session_secs;
+    v.push(format!(
+        "Glide · Session {:02}:{:02}:{:02} · Video received {} · {}",
+        s / 3600,
+        s / 60 % 60,
+        s % 60,
+        crate::files::human_bytes(i.video_bytes),
+        i.host_name
+    ));
     let dec = i.rates.decode_ms.map_or("–".to_string(), |d| format!("{d:.1} ms"));
     let rtt = i.rtt_ms.map_or("–".to_string(), |r| format!("{r:.1} ms"));
     v.push(format!("{:>3.0} fps   decode {dec}   rtt {rtt}", i.rates.fps));
@@ -222,18 +233,35 @@ mod tests {
     }
 
     #[test]
-    fn video_total_is_independent_of_the_sampling_clock() {
+    fn connection_stats_are_independent_of_the_sampling_clock() {
         let before = Counters { t_us: 1_000_000, bytes: 1_000, ..Default::default() };
         for t_us in [before.t_us, 0, 2_000_000] {
             let now = Counters { t_us, bytes: 1_200_000, ..Default::default() };
             let info = HudInfo {
                 host_name: "PC".into(),
                 rates: rates(&before, &now),
+                session_secs: 3723,
                 video_bytes: now.bytes,
                 ..Default::default()
             };
-            assert_eq!(lines(&info)[0], "Glide · PC · Video received 1.2 MB");
+            assert_eq!(lines(&info)[0], "Glide · Session 01:02:03 · Video received 1.2 MB · PC");
             assert_eq!(info.heading(), "Glide · PC");
+        }
+    }
+
+    #[test]
+    fn session_time_precedes_long_names_and_does_not_wrap_at_24_hours() {
+        let mut info = HudInfo { host_name: "W".repeat(400), ..Default::default() };
+        for (seconds, time) in [
+            (59, "00:00:59"),
+            (60, "00:01:00"),
+            (3599, "00:59:59"),
+            (3600, "01:00:00"),
+            (86_400, "24:00:00"),
+            (360_001, "100:00:01"),
+        ] {
+            info.session_secs = seconds;
+            assert!(lines(&info)[0].starts_with(&format!("Glide · Session {time} · Video received 0 bytes · W")));
         }
     }
 
@@ -250,7 +278,7 @@ mod tests {
         ] {
             info.video_bytes = bytes;
             let shown = lines(&info);
-            assert!(shown[0].ends_with(&format!(" · Video received {text}")));
+            assert!(shown[0].contains(&format!(" · Video received {text} · ")));
             assert_eq!(shown[1..], original[1..]);
         }
         info.status = Some("Reconnecting…".into());
@@ -276,7 +304,7 @@ mod tests {
             ..Default::default()
         };
         let l = lines(&i);
-        assert_eq!(l[0], "Glide · Example-Mac · Video received 0 bytes");
+        assert_eq!(l[0], "Glide · Session 00:00:00 · Video received 0 bytes · Example-Mac");
         assert_eq!(l[1], " 60 fps   decode 1.8 ms   rtt 2.5 ms");
         assert_eq!(l[2], "12.3 Mbps TCP   3072x1728 HEVC 4:2:0");
         i.udp_video = true;
