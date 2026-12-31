@@ -52,7 +52,10 @@ impl Progress {
     }
 
     fn detail(&self, now: Instant, compact: bool) -> String {
-        let pct = (100 * u128::from(self.done)).checked_div(u128::from(self.total)).unwrap_or(100);
+        let Some(pct) = (100 * u128::from(self.done)).checked_div(u128::from(self.total)) else {
+            // Byte counts can't tell us whether the receiver has verified empty files.
+            return if compact { format!("{} · 0 bytes", count_files(self.files)) } else { "0 bytes".into() };
+        };
         let of = if compact { "/" } else { " of " };
         let mut text = format!("{pct}% · {}{of}{}", human_bytes(self.done), human_bytes(self.total));
         if let Some(rate) = self.rate(now) {
@@ -137,6 +140,32 @@ mod tests {
             p.confirm((i + 1) * step, start + Duration::from_secs(i));
         }
         p
+    }
+
+    #[test]
+    fn empty_files_show_counts_without_claiming_completion() {
+        let t = Instant::now();
+        let send = Progress::new(false, 1, 0, 0);
+        assert_eq!(line_at(&[send], "the Mac", t).unwrap(), "Ctrl+Alt+Shift+X cancels · Sending 1 file to the Mac — 0 bytes");
+
+        let receive = running(t, true, 100, 900);
+        let line = line_at(&[send, send, receive], "the Mac", t + 2 * SAMPLE).unwrap();
+        assert_eq!(line, "Ctrl+Alt+Shift+X cancels · Sending 2 files · 0 bytes | Receiving 33% · 300 bytes/900 bytes · 100 B/s · ~6s left");
+    }
+
+    #[test]
+    fn last_byte_of_a_large_resume_still_counts() {
+        let t = Instant::now();
+        let mut p = Progress::new(true, 1, u64::MAX - 4, u64::MAX);
+        for i in 0..=2 {
+            p.confirm(u64::MAX - 3 + i, t + Duration::from_secs(i));
+        }
+        let detail = p.detail(t + 2 * SAMPLE, false);
+        assert!(detail.starts_with("99% · "));
+        assert!(detail.ends_with("1 B/s · about 1 sec left"));
+        p.confirm(u64::MAX, t + 3 * SAMPLE);
+        assert!(p.detail(t + 3 * SAMPLE, false).starts_with("100% · "));
+        assert_eq!(p.rate(t + 3 * SAMPLE), None);
     }
 
     #[test]
