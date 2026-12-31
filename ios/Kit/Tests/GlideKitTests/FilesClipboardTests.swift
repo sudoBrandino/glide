@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import GlideCore
 @testable import GlideKit
@@ -37,6 +38,24 @@ final class FilesClipboardTests: XCTestCase {
         return d
     }
     override func tearDown() { for f in folders { try? FileManager.default.removeItem(at: f) } }
+
+    #if targetEnvironment(simulator) || os(Linux)
+    func testDownloadFlushesEachFileWithoutSyncingTheSimulatorHostVolume() throws {
+        let root = try folder()
+        let entries = ["red.txt", "sky.txt"].map { FileEntry(path: $0, size: 1, mtimeMs: 0) }
+        let incoming = try FileIncoming(id: 1, root: root, entries: entries, rel: entries.map { [$0.path] })
+        incoming.syncVolume = { _ in XCTFail("unexpected volume flush"); return 0 }
+        let data = Data([42])
+        for index in entries.indices {
+            try incoming.chunk(index: UInt32(index), offset: 0, data: data)
+            try incoming.end(index: UInt32(index), sha256: Data(SHA256.hash(data: data)))
+        }
+        try incoming.syncToDisk()
+        // If even the last file cannot be flushed, the sender must not get FileDone.
+        try FileManager.default.removeItem(at: root.appendingPathComponent("sky.txt"))
+        XCTAssertThrowsError(try incoming.syncToDisk()) { XCTAssertTrue($0 is FileFailure) }
+    }
+    #endif
 
     private func random(_ n: Int) -> Data {
         var g = SystemRandomNumberGenerator()
