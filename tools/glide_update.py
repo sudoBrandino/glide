@@ -10,7 +10,7 @@ the signature in, checks it, and is the reference for what the apps decide about
   glide_update.py wrap list.json signature > glide-update.txt
   glide_update.py check --dir DIST --keys packaging/update-keys.txt VERSION glide-update.txt
   glide_update.py keys packaging/update-keys.txt [public.txt]   are there two different keys, and are they those?
-  glide_update.py --vectors docs/update-vectors.json   test vectors for the apps (needs cryptography)
+  glide_update.py --vectors docs/update-vectors.json   test vectors for the apps (needs cryptography and OpenSSL 3.5+)
   glide_update.py --selftest
 
 Only the last two need a Python package. Signatures are the openssl program's work, so that the release
@@ -223,6 +223,15 @@ class Memory:
 
     def look(self, data, verify, running, now):
         found = open_list(data, lambda *a: (lambda k: None if k in self.withdrawn else k)(verify(*a)))
+        return self._remember(found, running, now)
+
+    def look_paired(self, data, pairs, verify, running, now):
+        found = open_paired(data, pairs, verify, self.withdrawn)
+        self.order = [b64(ed) for _, ed, _ in pairs]
+        return self._remember(found, running, now)
+
+    def _remember(self, found, running, now):
+        """Only after opening the list with the keys still in use."""
         key = found["key"]
         if found["number"] > now + MAX_AHEAD:
             raise Refused("future")
@@ -433,6 +442,157 @@ def check(directory, keys, version, path):
     return found
 
 
+# --- second signature (reference only, no release uses it) ----------------------------------------
+
+LIST_CONTEXT = b"glide-update-mldsa65-v1"
+PAIR_CONTEXT = b"glide-update-pair-v1"
+ML_KEY = 1952
+ML_SIGNATURE = 3309
+ML_BASE64 = rb"([A-Za-z0-9+/]{4412})"
+ML_HEADER = re.compile(LIST_CONTEXT + b" " + ML_BASE64 + b"\n")
+ML_LINE = 4437  # label, space, signature and LF
+ML_SPKI = bytes.fromhex("308207b2300b0609608648016503040312038207a100")
+ML_PKCS8 = bytes.fromhex("3034020100300b060960864801650304031204228020")  # seed only
+
+
+def b64(data):
+    return base64.b64encode(data).decode("ascii")
+
+
+def read_pairs(data):
+    """Two ordered (name, Ed25519, ML-DSA-65) triples, or none. Same text rules as read_keys."""
+    if not KEY_FILE.fullmatch(data):
+        return []
+    pairs = []
+    for line in data.decode("ascii").split("\n"):
+        fields = line.partition("#")[0].split()
+        if not fields:
+            continue
+        try:
+            name, e, m = fields
+            ed, ml = (base64.b64decode(s, validate=True) for s in (e, m))
+        except ValueError:
+            return []
+        if b64(ed) != e or b64(ml) != m or not is_key(ed) or len(ml) != ML_KEY:
+            return []
+        if any(name == n or ed == a or ml == b for n, a, b in pairs):
+            return []
+        pairs.append((name, ed, ml))
+    return pairs if len(pairs) == 2 else []
+
+
+def check_proofs(data, pairs, verify):
+    """One signature of each raw Ed25519 key, in order, with the separate proof context."""
+    if len(pairs) != 2 or not KEY_FILE.fullmatch(data):
+        return False
+    lines = data.splitlines()
+    if len(lines) != len(pairs):
+        return False
+    for line, (_, ed, ml) in zip(lines, pairs):
+        key, _, sig = line.partition(b" ")
+        if key != base64.b64encode(ed) or not re.fullmatch(ML_BASE64, sig):
+            return False
+        if not verify(ml, base64.b64decode(sig), ed, PAIR_CONTEXT):
+            return False
+    return True
+
+
+def wrap_paired(inner, signature):
+    if len(signature) != ML_SIGNATURE or len(inner) > MAX_LIST:
+        raise Refused("format")
+    return LIST_CONTEXT + b" " + base64.b64encode(signature) + b"\n" + inner
+
+
+def open_paired(data, pairs, verify, withdrawn=()):
+    """Open glide-update-2.txt with read_pairs' result. The signer ID is the Ed25519 key in base64."""
+    if len(pairs) != 2 or len(data) > ML_LINE + MAX_LIST:
+        raise Refused("format")
+    data = bytes(data)
+    header = ML_HEADER.fullmatch(data[:ML_LINE])
+    if not header:
+        raise Refused("format")
+    signature, inner = base64.b64decode(header[1]), data[ML_LINE:]
+
+    def both(sig, msg):
+        for _, ed, ml in pairs:
+            if b64(ed) not in withdrawn and verify(ed, sig, msg):
+                return b64(ed) if verify(ml, signature, inner, LIST_CONTEXT) else None
+        return None
+
+    # open_list checks the exact inner header, calls both, then and only then reads JSON.
+    return open_list(inner, both)
+
+
+def ml_private(seed):
+    if len(seed) != 32:
+        raise ValueError("an ML-DSA-65 seed has 32 bytes")
+    return ML_PKCS8 + seed
+
+
+def ml_public(program, seed):
+    der = subprocess.run([program, "pkey", "-inform", "DER", "-pubout", "-outform", "DER"],
+                         input=ml_private(seed), capture_output=True, check=True).stdout
+    if not der.startswith(ML_SPKI) or len(der) != len(ML_SPKI) + ML_KEY:
+        raise ValueError("expected an ML-DSA-65 public key")
+    return der[len(ML_SPKI):]
+
+
+def _pkeyutl(program, der, msg, context, *args, signature=None):
+    """Only the message and a public signature may go to disk. The key comes through a pipe."""
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "message")
+        with open(path, "wb") as f:
+            f.write(msg)
+        cmd = [program, "pkeyutl", "-rawin", "-in", path, "-keyform", "DER", "-inkey", "/dev/stdin", *args]
+        if context:
+            cmd.extend(["-pkeyopt", "context-string:" + context.decode("ascii")])
+        if signature is not None:
+            sig = os.path.join(d, "signature")
+            with open(sig, "wb") as f:
+                f.write(signature)
+            cmd.extend(["-verify", "-pubin", "-sigfile", sig])
+        else:
+            cmd.append("-sign")
+        return subprocess.run(cmd, input=der, capture_output=True, check=signature is None)
+
+
+def ml_sign(program, seed, msg, context):
+    """Pure ML-DSA-65 with fresh randomness."""
+    if context not in (LIST_CONTEXT, PAIR_CONTEXT):
+        raise ValueError("expected a list or pair context")
+    sig = _pkeyutl(program, ml_private(seed), msg, context).stdout
+    if len(sig) != ML_SIGNATURE:
+        raise ValueError("expected an ML-DSA-65 signature")
+    return sig
+
+
+def paired_verify(program):
+    """The same executable for both algorithms. No context argument means Ed25519."""
+    def verify(key, sig, msg, context=None):
+        der = (SPKI if context is None else ML_SPKI) + key
+        return _pkeyutl(program, der, msg, context, signature=sig).returncode == 0
+    return verify
+
+
+def paired_openssl():
+    """Find a working OpenSSL before asking for any key. Probe only with public test data."""
+    import shutil
+    seed, msg = bytes(range(32)), b"Glide update test"
+    for candidate in (os.environ.get("OPENSSL"), "openssl", "/opt/homebrew/opt/openssl@3/bin/openssl", "/usr/local/opt/openssl@3/bin/openssl"):
+        if not candidate or not (path := shutil.which(candidate)):
+            continue
+        program = os.path.abspath(path)
+        try:
+            pub = ml_public(program, seed)
+            sig = ml_sign(program, seed, msg, LIST_CONTEXT)
+            verify = paired_verify(program)
+            if verify(pub, sig, msg, LIST_CONTEXT) and not verify(pub, sig, msg, PAIR_CONTEXT):
+                return program
+        except (OSError, ValueError, subprocess.CalledProcessError):
+            pass
+    raise SystemExit("error: needs OpenSSL 3.5 or newer with ML-DSA-65 (on a Mac: brew install openssl@3)")
+
+
 # --- the keys in 1Password -------------------------------------------------------------------------
 
 # The two items, of the kind "SSH key": 1Password makes that kind itself, so the private half is never in a file.
@@ -635,7 +795,7 @@ MESSAGES = [
 
 # --- test vectors --------------------------------------------------------------------------------
 
-def vectors():
+def vectors(program=None):
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
     from cryptography.exceptions import InvalidSignature
@@ -782,8 +942,175 @@ def vectors():
     assert sorted(versions, key=version_key) == versions
     return {"comment": "Generated by tools/glide_update.py --vectors. The keys are for tests only.",
             "keys": "".join(f"{n} {base64.b64encode(k).decode()}\n" for n, k in keys), "key_files": files, "cases": out, "histories": histories, "mac_zips": zips,
+            "paired": paired_vectors(program or paired_openssl(), {"A": current, "B": spare, "C": other, "D": key("later"), "B2": spare}, body, histories, verify, T),
             "messages": [{"name": n, "hex": b.hex()} for n, b in MESSAGES],
             "versions_in_order": versions, "not_versions": ["", "1", "1.2", "1.2.3.4", "01.2.3", "v1.2.3", "1.2.3-", "1.2.x", "1.2.3 "]}
+
+
+def paired_vectors(program, ed, body, histories, verify_ed, now):
+    """All keys here are public test fixtures. A and B keep the original vectors' Ed25519 keys."""
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
+    seeds = {n: hashlib.sha256(f"glide update test ML-DSA-65 {n}".encode()).digest() for n in ed}
+    ml = {n: ml_public(program, seed) for n, seed in seeds.items()}
+    for n, seed in seeds.items():
+        assert ml[n] == MLDSA65PrivateKey.from_seed_bytes(seed).public_key().public_bytes_raw()
+    ids = {n: b64(k.public_key().public_bytes_raw()) for n, k in ed.items()}
+    signers = {n: {"ed25519": ids[n], "mldsa65": b64(ml[n])} for n in ed}
+
+    def test_signature(by, msg, context):
+        # Reproduce the checked-in bytes. Only this fixture signer can request deterministic mode.
+        return _pkeyutl(program, ml_private(seeds[by]), msg, context, "-pkeyopt", "deterministic:1").stdout
+
+    def inner(by, payload):
+        return wrap(payload, ed[by].sign(message(payload)))
+
+    def outer(by, old, context=LIST_CONTEXT, over=None):
+        return wrap_paired(old, test_signature(by, old if over is None else over, context))
+
+    def encoded(version="1.2.0", number=now):
+        return (json.dumps(body(version, number), ensure_ascii=False) + "\n").encode()
+
+    def flip(data, i):
+        return data[:i] + bytes([data[i] ^ 1]) + data[i + 1:]
+
+    def other_encoding(s):
+        # Set a spare bit in the last digit without changing the decoded bytes.
+        letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        digits = s.rstrip("=")
+        return digits[:-1] + letters[letters.index(digits[-1]) + 1] + s[len(digits):]
+
+    a, b = ids["A"], ids["B"]
+    x, y = b64(ml["A"]), b64(ml["B"])
+    first, second = f"current {a} {x}\n", f"spare {b} {y}\n"
+    files = []
+
+    def key_file(name, text, keys=""):
+        files.append(dict(name=name, data=b64(text.encode()), keys=keys))
+
+    key_file("two pairs", first + second, "AB")
+    key_file("in reverse order", second + first, "BA")
+    key_file("comments and Windows lines", "# test\r\n\r\n" + first.rstrip() + " # first\r\n  " + second.rstrip(), "AB")
+    key_file("empty", "")
+    key_file("one pair", first)
+    key_file("three pairs", first + second + f"later {ids['C']} {b64(ml['C'])}\n")
+    key_file("two fields", f"current {a}\nspare {b}\n")
+    key_file("only the first converted", first + f"spare {b}\n")
+    key_file("only the second converted", f"current {a}\n" + second)
+    key_file("four fields", first + second.rstrip() + " extra\n")
+    key_file("same name", first + second.replace("spare ", "current "))
+    key_file("same Ed25519", first + f"spare {a} {y}\n")
+    key_file("same ML-DSA", first + f"spare {b} {x}\n")
+    key_file("short Ed25519", first + f"spare {b64(bytes(31))} {y}\n")
+    key_file("weak Ed25519", first + f"spare {b64(bytes(32))} {y}\n")
+    key_file("short ML-DSA", first + f"spare {b} {b64(ml['B'][:-1])}\n")
+    key_file("long ML-DSA", first + f"spare {b} {b64(ml['B'] + bytes(1))}\n")
+    key_file("noncanonical Ed25519", first + f"spare {other_encoding(b)} {y}\n")
+    key_file("noncanonical ML-DSA", first + f"spare {b} {other_encoding(y)}\n")
+    key_file("swapped fields", first + f"spare {y} {b}\n")
+    key_file("non-ASCII comment", first + second + "# é\n")
+
+    def proof(by, context=PAIR_CONTEXT):
+        return ids[by] + " " + b64(test_signature(by, base64.b64decode(ids[by]), context)) + "\n"
+
+    pa, pb = proof("A"), proof("B")
+    proofs = [dict(name=name, data=b64(text.encode()), keys="AB", good=good) for name, text, good in (
+        ("in order", pa + pb, True), ("empty", "", False), ("missing", pa, False), ("repeated", pa + pa, False),
+        ("extra", pa + pb + proof("C"), False), ("reversed", pb + pa, False), ("other partner", pa + proof("B2"), False),
+        ("list context", pa + proof("B", LIST_CONTEXT), False), ("extra space", pa + pb.replace(" ", "  "), False))]
+
+    payload = encoded()
+    old, spare = inner("A", payload), inner("B", payload)
+    good, backup = outer("A", old), outer("B", spare)
+    header = good[:ML_LINE]
+    prefix = LIST_CONTEXT + b" "
+    digits = header[len(prefix):-1]
+    sig = base64.b64decode(digits)
+    broken = inner("B", b"not JSON\n")
+    limit = payload.ljust(MAX_LIST - (len(old) - len(payload)), b" ")
+    cases = []
+
+    def case(name, data, result, signer=None, running="1.1.1"):
+        cases.append(dict(name=name, keys="AB", data=b64(data), running=running, now=now, result=result, signer=signer))
+
+    case("current key", good, "newer", "A")
+    case("spare key", backup, "newer", "B")
+    case("exactly 64 KiB inside", outer("A", inner("A", limit)), "newer", "A")
+    case("nothing newer", good, "current", "A", "1.2.0")
+    case("old file alone", old, "format")
+    case("empty", b"", "format")
+    case("first line alone", header, "format")
+    for name, chars in (("4411 characters", digits[:-1]), ("4413 characters", digits + b"A"), ("padding", digits[:-1] + b"="),
+                        ("URL alphabet", base64.urlsafe_b64encode(sig)), ("two spaces", b" " + digits), ("CR LF", digits + b"\r")):
+        case(name, prefix + chars + b"\n" + old, "format")
+    case("other label", header.replace(b"v1", b"v2") + old, "format")
+    case("first line twice", header + good, "format")
+    long_inner = sign_long(limit + b" ", ed["A"])
+    case("64 KiB plus one inside", prefix + base64.b64encode(test_signature("A", long_inner, LIST_CONTEXT)) + b"\n" + long_inner, "format")
+    case("inner CR LF", outer("A", old.replace(b"\n", b"\r\n", 1)), "format")
+    case("inner two spaces", outer("A", old.replace(b" ", b"  ", 1)), "format")
+    ed_line, _, rest = old.partition(b"\n")
+    case("inner noncanonical base64", outer("A", other_encoding(ed_line.decode()).encode() + b"\n" + rest), "format")
+    case("both right over broken JSON", outer("B", broken), "format")
+    for where, i in (("start", 0), ("middle", len(sig) // 2), ("end", len(sig) - 1)):
+        case("one bit at the " + where, wrap_paired(old, flip(sig, i)), "signature")
+    case("other partner", outer("A", spare), "signature")
+    case("B with B2's partner", outer("B2", spare), "signature")
+    case("unknown key", outer("C", inner("C", payload)), "signature")
+    case("proof context", outer("A", old, PAIR_CONTEXT), "signature")
+    case("no context", outer("A", old, b""), "signature")
+    case("without Ed25519 line", outer("A", old, over=payload), "signature")
+    case("one byte more", good + b" ", "signature")
+    case("first line of another release", header + inner("A", encoded("1.2.1")), "signature")
+    case("right ML-DSA over wrong Ed25519", outer("A", wrap(payload, flip(ed["A"].sign(message(payload)), 0))), "signature")
+    case("wrong ML-DSA over broken JSON", outer("A", broken), "signature")
+
+    # Keep each old history's exact inner bytes, clock and expected state. Translate roles to permanent IDs.
+    paired = []
+    roles = {"current": "A", "spare": "B"}
+    for h in histories:
+        steps = []
+        for original in h["steps"]:
+            raw = base64.b64decode(original["data"])
+            by = roles[open_list(raw, verify_ed)["key"]]
+            steps.append({**original, "keys": "AB", "data": b64(outer(by, raw)),
+                          "withdrawn": sorted(ids[roles[k]] for k in original["withdrawn"]),
+                          "seen": {ids[roles[k]]: value for k, value in original["seen"].items()}})
+        paired.append(dict(name=h["name"], steps=steps))
+
+    def step(keys, data, running, result, seen, withdrawn="", when=now):
+        return dict(keys=keys, data=b64(data), running=running, now=when, result=result,
+                    seen={ids[k]: dict(version=v, number=n) for k, (v, n) in seen.items()}, withdrawn=sorted(ids[k] for k in withdrawn))
+
+    def history(name, *steps):
+        paired.append(dict(name=name, steps=steps))
+
+    seen_a = {"A": ("1.2.0", now)}
+    history("a bad spare list changes nothing",
+            step("AB", good, "1.1.1", "newer", seen_a),
+            step("AB", spare, "1.1.1", "format", seen_a),
+            step("AB", outer("A", spare), "1.1.1", "signature", seen_a),
+            step("AB", outer("B", inner("D", payload)), "1.1.1", "signature", seen_a),
+            step("AB", outer("B", broken), "1.1.1", "format", seen_a),
+            step("AB", backup, "1.1.1", "future", seen_a, when=now - MAX_AHEAD - 1),
+            step("AB", good, "1.2.0", "current", seen_a))
+    b3 = outer("B", inner("B", encoded("1.3.0", now + 1)))
+    late = now + 3 * MAX_AGE
+    c4 = outer("C", inner("C", encoded("1.4.0", late)))
+    seen_b, seen_c = {"B": ("1.3.0", now + 1)}, {"C": ("1.4.0", late)}
+    history("B moves up and keeps its history",
+            step("AB", b3, "1.2.0", "newer", seen_b, "A"),
+            step("BC", backup, "1.1.1", "old", seen_b, "A"),
+            step("BC", b3, "1.3.0", "current", seen_b, "A"),
+            step("AB", good, "1.1.1", "signature", seen_b, "A"))
+    history("two key changes skipped",
+            step("AB", c4, "1.2.0", "signature", {}, when=late),
+            step("AB", b3, "1.2.0", "newer", seen_b, "A", late),
+            step("BC", c4, "1.3.0", "newer", seen_c, "AB", late),
+            step("CD", c4, "1.4.0", "current", seen_c, "AB", late))
+    history("B is unknown to AC", step("AC", backup, "1.1.1", "signature", {}))
+
+    return dict(contexts=dict(list=LIST_CONTEXT.decode(), proof=PAIR_CONTEXT.decode()), signers=signers,
+                key_files=files, proofs=proofs, cases=cases, histories=paired)
 
 
 def key_files(a, b, c):
@@ -932,8 +1259,93 @@ def sign_long(p, k):
     return MAGIC.encode() + b" " + base64.b64encode(k.sign(message(p))) + b"\n" + p
 
 
+def crypto_verify(key, sig, msg, context=None):
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PublicKey
+    try:
+        if context is None:
+            Ed25519PublicKey.from_public_bytes(key).verify(sig, msg)
+        else:
+            MLDSA65PublicKey.from_public_bytes(key).verify(sig, msg, context)
+        return True
+    except InvalidSignature:
+        return False
+
+
+def selftest_paired(program, v):
+    assert v["contexts"] == {"list": "glide-update-mldsa65-v1", "proof": "glide-update-pair-v1"}
+    signers = v["signers"]
+    assert signers["B"]["ed25519"] == signers["B2"]["ed25519"] and signers["B"]["mldsa65"] != signers["B2"]["mldsa65"]
+    raw = base64.b64decode
+
+    def pairs(keys):
+        return [(n, raw(signers[n]["ed25519"]), raw(signers[n]["mldsa65"])) for n in keys]
+
+    for group in ("cases", "key_files", "proofs", "histories"):
+        assert len({c["name"] for c in v[group]}) == len(v[group]), group
+    assert {c["name"]: c["keys"] for c in v["key_files"] if c["keys"]} == {
+        "two pairs": "AB", "in reverse order": "BA", "comments and Windows lines": "AB"}
+    for c in v["key_files"]:
+        found = read_pairs(raw(c["data"]))
+        assert [p[1:] for p in found] == [p[1:] for p in pairs(c["keys"])], c["name"]
+        if found:
+            try:
+                read_keys(raw(c["data"]))
+                raise AssertionError("the old reader took three fields")
+            except SystemExit:
+                pass
+    assert [p["name"] for p in v["proofs"] if p["good"]] == ["in order"]
+    assert {c["name"]: c["result"] for c in v["cases"] if c["signer"]} == {
+        "current key": "newer", "spare key": "newer", "exactly 64 KiB inside": "newer", "nothing newer": "current"}
+    cases = {c["name"]: c for c in v["cases"]}
+    assert len(raw(cases["exactly 64 KiB inside"]["data"])) == 69973
+    assert len(raw(cases["64 KiB plus one inside"]["data"])) == 69974
+    assert {n for n, c in cases.items() if c["result"] == "format"} == {
+        "old file alone", "empty", "first line alone", "4411 characters", "4413 characters", "padding", "URL alphabet",
+        "two spaces", "CR LF", "other label", "first line twice", "64 KiB plus one inside", "inner CR LF",
+        "inner two spaces", "inner noncanonical base64", "both right over broken JSON"}
+    assert {n for n, c in cases.items() if c["result"] == "signature"} == {
+        "one bit at the start", "one bit at the middle", "one bit at the end", "other partner", "B with B2's partner",
+        "unknown key", "proof context", "no context", "without Ed25519 line", "one byte more", "first line of another release",
+        "right ML-DSA over wrong Ed25519", "wrong ML-DSA over broken JSON"}
+    assert [[s["result"] for s in h["steps"]] for h in v["histories"]] == [
+        ["newer", "old", "newer", "signature", "newer"], ["future", "newer"], ["future", "newer"],
+        ["current", "old", "signature"], ["newer", "old", "old"], ["newer", "newer"],
+        ["newer", "format", "signature", "signature", "format", "future", "current"],
+        ["newer", "old", "current", "signature"], ["signature", "newer", "newer", "current"], ["signature"]]
+
+    for verify in (paired_verify(program), crypto_verify):
+        for p in v["proofs"]:
+            assert check_proofs(raw(p["data"]), pairs(p["keys"]), verify) == p["good"], p["name"]
+        for c in v["cases"]:
+            signer = None
+            try:
+                found = open_paired(raw(c["data"]), pairs(c["keys"]), verify)
+                signer = found["key"]
+                result = decide(found, c["running"], 0, "", c["now"])
+            except Refused as e:
+                result = str(e)
+            assert result == c["result"], (c["name"], result)
+            assert signer == (signers[c["signer"]]["ed25519"] if c["signer"] else None), c["name"]
+        for h in v["histories"]:
+            memory = Memory([])
+            for i, step in enumerate(h["steps"]):
+                try:
+                    result = memory.look_paired(raw(step["data"]), pairs(step["keys"]), verify, step["running"], step["now"])
+                except Refused as e:
+                    result = str(e)
+                assert result == step["result"], (h["name"], i, result)
+                assert sorted(memory.withdrawn) == step["withdrawn"], (h["name"], i)
+                assert {k: dict(number=n, version=s) for k, (n, s) in memory.seen.items()} == step["seen"], (h["name"], i)
+    print(f"paired: {len(cases)} cases, {len(v['histories'])} histories, {len(v['key_files'])} key files and "
+          f"{len(v['proofs'])} proofs with OpenSSL and cryptography: OK")
+
+
 def selftest():
-    v = vectors()
+    program = paired_openssl()
+    v = vectors(program)
+    selftest_paired(program, v["paired"])
     want = {"a newer version": "newer", "signed with the spare key": "newer", "signed with another key": "signature", "the running version": "current",
             "a list behind the last one": "old", "nothing newer in an older list": "old", "something newer in an older list": "newer",
             "one byte changed": "signature", "signed without the first line": "signature", "another version's file": "format", "too long": "format",
@@ -1146,8 +1558,9 @@ def selftest_release(d, raws, log):
 
 def main():
     if sys.argv[1:2] == ["--vectors"]:
+        v = vectors()  # Keep the existing file if this machine can't make the signatures.
         with open(sys.argv[2], "w", encoding="utf-8") as f:
-            json.dump(vectors(), f, ensure_ascii=False, indent=1)
+            json.dump(v, f, ensure_ascii=False, indent=1)
             f.write("\n")
         return
     if sys.argv[1:] == ["--selftest"]:
