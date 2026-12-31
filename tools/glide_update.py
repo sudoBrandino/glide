@@ -669,7 +669,7 @@ def ssh_public_halves(ask):
     return keys, where
 
 
-def onepassword_keys(ask=op):
+def ssh_keys(ask=op):
     """The public halves in the order of the app's file, and the way to the first one's private half."""
     keys, where = ssh_public_halves(ask)
     return keys, lambda: ssh_private(ask("read", "op://%s/%s/private key?ssh-format=openssh" % where[0]).decode(), keys[0][1])
@@ -967,7 +967,7 @@ def release(tag, key, upload=True, ask=gh, confirm=input, vault=op, commit=None,
     if not t.single:
         return release_paired(t, store() if store else key if isinstance(key, PipedKeys) else KeyFiles(key) if key else OnePassword(), upload, confirm, folder or FOLDER)
     if key is None:
-        own, private = onepassword_keys(vault)
+        own, private = ssh_keys(vault)
     elif isinstance(key, PipedKeys):
         own, private = None, key.ed25519
     else:
