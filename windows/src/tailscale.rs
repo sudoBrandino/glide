@@ -249,12 +249,12 @@ impl Node {
 
     /// Search a single peer outside the context of a tailnet.
     pub fn matches_filter(&self, filter: &str) -> bool {
-        self.matches_search(&crate::connections::Search::new(filter), "")
+        crate::connections::Search::new(filter).matches(self.search_fields(""))
     }
 
-    fn matches_search(&self, search: &crate::connections::Search, tailnet: &str) -> bool {
+    fn search_fields<'a>(&'a self, tailnet: &'a str) -> impl Iterator<Item = &'a str> {
         let fields = ["tailscale", tailnet, self.display_name(), &self.host_name, self.dns_name.as_deref().unwrap_or_default(), self.os.display_name()];
-        search.matches(fields.into_iter().chain(self.tailscale_ips.iter().chain(&self.tags).map(String::as_str)))
+        fields.into_iter().chain(self.tailscale_ips.iter().chain(&self.tags).map(String::as_str))
     }
 }
 
@@ -321,7 +321,7 @@ impl Status {
             .filter(|p| {
                 os_filter.is_none_or(|want| &p.os == want)
                     && (include_offline || p.online)
-                    && p.matches_search(&search, tailnet)
+                    && search.matches(p.search_fields(tailnet))
             })
             .collect();
         out.sort_by(|a, b| {
@@ -839,14 +839,15 @@ pub fn picker_rows(cfg: &Config, status: Option<&Status>, filter: &str, favorite
     }
     let mut represented = std::collections::HashSet::new();
     rows.retain_mut(|r| {
-        let matches = search.matches([r.name.as_str(), &r.address, &r.group]);
+        let saved = [r.name.as_str(), &r.address, &r.group];
         let key = crate::net::parse_addr(&r.address).to_ascii_lowercase();
-        let Some(peer) = peers.get(&key).filter(|_| r.supported) else { return matches };
+        let Some(peer) = peers.get(&key).filter(|_| r.supported) else { return search.matches(saved) };
         represented.insert(format!("{TS_ROW_PREFIX}{}", peer.id));
         let presence = if peer.online { "Online" } else { "Offline" };
         r.online = Some(peer.online);
         r.status = format!("{presence} on Tailscale · {}", r.status);
-        matches || peer.matches_search(&search, st.tailnet_name.as_deref().unwrap_or_default())
+        // One computer: a saved name and a Tailscale IP may each match a different word.
+        search.matches(saved.into_iter().chain(peer.search_fields(st.tailnet_name.as_deref().unwrap_or_default())))
     });
     if !favorites {
         rows.extend(peer_rows(st, cfg, filter, true, now).into_iter().filter(|r| !represented.contains(&r.id)));
@@ -1382,6 +1383,7 @@ mod tests {
         let mut cfg = Config::default();
         let id = find_or_save_peer(&mut cfg, "Work", "STUDIO-MAC.tail9876.ts.net:7420").unwrap();
         cfg.connections[0].favorite = true;
+        cfg.connections[0].group = Some("Office".into());
         let other = find_or_save_peer(&mut cfg, "Other port", "studio-mac.tail9876.ts.net:9000").unwrap();
         let rows = picker_rows(&cfg, Some(&st), "", false, UNIX_EPOCH);
         assert_eq!(rows.len(), 6);
@@ -1392,6 +1394,10 @@ mod tests {
         assert_eq!(rows[1].id, other);
         assert_eq!(rows[1].status, "Not paired yet");
         assert_eq!(picker_rows(&cfg, Some(&st), "100.64.0.10", false, UNIX_EPOCH), rows[..1]);
+        assert_eq!(picker_rows(&cfg, Some(&st), "100.64.0.10  WORK", true, UNIX_EPOCH), rows[..1]);
+        assert_eq!(picker_rows(&cfg, Some(&st), "office example.com", false, UNIX_EPOCH), rows[..1]);
+        assert!(picker_rows(&cfg, Some(&st), "Work 100.64.0.11", false, UNIX_EPOCH).is_empty());
+        assert!(picker_rows(&cfg, Some(&st), "Other 100.64.0.10", false, UNIX_EPOCH).is_empty());
         assert_eq!(picker_rows(&cfg, Some(&st), "Work", true, UNIX_EPOCH), rows[..1]);
         assert_eq!(picker_rows(&cfg, Some(&st), "", true, UNIX_EPOCH), rows[..1]);
         assert_eq!(picker_rows(&cfg, None, "", false, UNIX_EPOCH), crate::connections::saved_rows(&cfg, "", false, UNIX_EPOCH));

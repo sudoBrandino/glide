@@ -1727,6 +1727,30 @@ mod tests {
     }
 
     #[test]
+    fn search_return_counts_saved_names_with_tailscale_addresses() {
+        use crate::tailscale::{parse_status_json, picker_rows};
+        let status = parse_status_json(r#"{
+            "BackendState":"Running", "Self":{"ID":"me"}, "CurrentTailnet":{"MagicDNSEnabled":true},
+            "Peer":{"desk":{"DNSName":"desk.example.ts.net.", "TailscaleIPs":["100.64.0.10"], "OS":"macOS", "Online":true}}
+        }"#).unwrap();
+        let mut cfg = crate::config::Config::default();
+        let desk = crate::connections::add(&mut cfg, &Draft { name: "Work desk".into(), address: "desk.example.ts.net".into(), favorite: true, ..Draft::new_default() }).unwrap();
+        crate::connections::add(&mut cfg, &Draft { name: "Work laptop".into(), address: "100.64.0.11".into(), ..Draft::new_default() }).unwrap();
+        let (mut w, mut v) = (Window::new(DARK, (960.0, 640.0), 1.0), Computers::new(facts()));
+        let refresh = |v: &mut Computers| v.set_rows(picker_rows(&cfg, Some(&status), &v.search, v.favorites, std::time::UNIX_EPOCH), None);
+        refresh(&mut v);
+        let enter = key(Key::Enter, Modifiers::NONE);
+        let find = vec![key(Key::F, Modifiers::COMMAND), Event::Text("work 100.64.0.1".into()), enter.clone()];
+        assert_eq!(press(&mut w, &mut v, find), [Action::Filter]);
+        refresh(&mut v);
+        assert!(press(&mut w, &mut v, vec![]).is_empty(), "both computers match");
+        assert_eq!(v.rows.len(), 2);
+        assert_eq!(press(&mut w, &mut v, vec![key(Key::F, Modifiers::ALT)]), [Action::Filter]);
+        refresh(&mut v);
+        assert_eq!(press(&mut w, &mut v, vec![enter]), [Action::Connect { id: desk, view_only: false }]);
+    }
+
+    #[test]
     fn search_return_needs_one_match_or_an_explicit_choice() {
         let (mut w, mut v) = (Window::new(DARK, (960.0, 640.0), 1.0), view());
         let enter = key(Key::Enter, Modifiers::NONE);
