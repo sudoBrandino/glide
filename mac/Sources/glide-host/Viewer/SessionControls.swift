@@ -310,6 +310,6 @@ final class SessionStatsView: NSVisualEffectView {
 
     func render(_ s: SessionStats?) {
         isHidden = s == nil
-        if let s { label.stringValue = s.lines.joined(separator: "\n") }
+        if let s { label.stringValue = s.viewerOverlayLines.joined(separator: "\n") }
     }
 }
