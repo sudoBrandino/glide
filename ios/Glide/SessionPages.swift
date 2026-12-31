@@ -85,17 +85,16 @@ struct RoundButton: View {
 struct PillButton: ButtonStyle {
     var isBlue = true
     var fills = false
-    var inToolbar = false
     @Environment(\.isEnabled) private var enabled
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.body.weight(.semibold)).multilineTextAlignment(.center).lineLimit(inToolbar ? 1 : nil)
+            .font(.body.weight(.semibold)).multilineTextAlignment(.center).lineLimit(nil)
             .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, inToolbar ? 12 : 22).padding(.vertical, inToolbar ? 0 : 8)
-            .frame(maxWidth: fills ? .infinity : nil, minHeight: inToolbar ? 44 : 50)
+            .padding(.horizontal, 22).padding(.vertical, 8)
+            .frame(maxWidth: fills ? .infinity : nil, minHeight: 50)
             .background(isBlue && enabled ? Theme.actionFill : Theme.quiet, in: RoundedRectangle(cornerRadius: 25))
             .foregroundStyle(!enabled ? Theme.faint : isBlue ? .white : Theme.ink)
-            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .opacity(configuration.isPressed ? 0.7 : 1)
             .contentShape(Rectangle())
     }
 }

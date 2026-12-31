@@ -42,10 +42,10 @@ struct AddSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { CloseButton { dismiss() }.keyboardShortcut(.cancelAction) }
                 ToolbarItem(placement: .confirmationAction) {
+                    // The toolbar's own prominent style: a pill of ours would sit inside the glass around it.
                     Button("Connect", action: finish)
-                        .buttonStyle(PillButton(inToolbar: true))
+                        .buttonStyle(.borderedProminent).tint(Theme.actionFill)
                         .disabled(draft.target == nil)
-                        .accessibilityShowsLargeContentViewer { Text("Connect") }
                 }
             }
         }
