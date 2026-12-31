@@ -1,0 +1,6 @@
+# Every set of update keys that was ever in a release (docs/RELEASING.md, "The second kind of key").
+# Lines are only added, one for each change, with the release that has the new keys.
+#
+# A line: the list that these copies ask for, the first version, and for the key that signs and for the spare the
+# Ed25519 key and the SHA-256 of the ML-DSA-65 key. The first set has no ML-DSA-65 keys.
+glide-update.txt 1.0.0 nDAEkTM1UV9eQbK1iJVSehRDOfGPRrZ7yPDRrOqQico= - TrSZH61hsPiDs9yN2pEcWR/ar36+caeO0Jm5kDwYSqo= -

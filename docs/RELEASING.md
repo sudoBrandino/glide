@@ -488,6 +488,62 @@ before anything is uploaded.
 releases move from the self-signed certificate to a Developer ID, that one version has to be installed by hand, and
 macOS asks for the two permissions again. Say so in its notes.
 
+### The second kind of key
+
+**Not in use yet. Don't run `new-keys` before the reviews of this work are finished:** no release is signed with these
+keys, and no app asks for them. The format is in [design/UPDATES.md](design/UPDATES.md#a-second-signature-on-the-list).
+
+Each of the two Ed25519 keys gets an ML-DSA-65 key as its partner. The Ed25519 keys stay as they are. The partner is
+another item in the same vault of 1Password, with the tag `glide-update-mldsa65`. The tool finds it by this tag and by
+the Ed25519 key in it, not by its name. So leave the tag, the fields and the vault alone. When the spare moves up, only
+the two SSH keys get other names. With both kinds in one account, whoever gets into that account has both.
+
+On the Mac that signs, with OpenSSL 3.5 or newer (`brew upgrade openssl@3`) and a copy of the tool from a commit that you
+have read:
+
+1. `python3 -I glide_update.py new-keys --1password --rehearse` makes one worthless item, reads it back and names it.
+   Delete that item afterwards. If it ends with an error, don't go on.
+2. `python3 -I glide_update.py new-keys --1password --dir .` says what it is going to make and asks. Up to
+   there it reads only what is public. Then it makes the missing keys, reads each one back, and shows the public
+   files. With `--dir` they are in that folder too. If you use several accounts, add `--account` with the address of the right one.
+3. The public files go into a pull request: the lines of `packaging/update-keys.txt`, all of
+   `packaging/update-keys-check.txt`, and the new last line of
+   [`packaging/update-key-sets.txt`](../packaging/update-key-sets.txt) with the version of the next release.
+
+If it breaks off, run the same command again: it looks for what is there and goes on with it. It never changes or deletes
+an item. What 1Password says about an error isn't shown, because it could have a part of a key in it.
+
+**What it compares with.** The keys in the finished Mac download of the newest release, which must be the ones at its tag
+and in the last line of `update-key-sets.txt` for that version. That file has every key set that was ever in a release. Lines are only
+added to it. These changes are possible:
+
+| The new key set | Who signs that release |
+|---|---|
+| The same two pairs | the first |
+| The first pair and a new spare | the first |
+| The spare moves up, with a new spare behind it | the spare that moved up |
+| Two new pairs. Nobody can update by themselves, so the tool asks for a whole sentence | nobody that an installed copy knows |
+
+**A key that was in a release never gets another partner**, and a dropped one doesn't come back. The new set would look right
+everywhere but on the computers that are already installed: they know the old partner and refuse the release. So if the ML-DSA-65 key of a
+published pair can't be found, the tool stops and says what it looked for. Look in the other vaults, in the archive and
+under *Recently Deleted*, and put it back.
+
+### If a pair is lost or leaks
+
+For releases with ML-DSA-65 keys. A pair is lost as soon as one of its halves is.
+
+| What happened | What to do |
+|---|---|
+| A half of the first pair is lost | The spare moves up |
+| The first pair leaks, or a half of it | The same, at once |
+| A half of the spare is lost | A new spare, with the next release |
+| The spare leaks, or a half of it | A new spare, at once. If both halves leaked, somebody can take the first key out of use on a computer. That one then needs the newest version by hand |
+| Neither pair can sign | Two new pairs. Everybody installs the next version by hand |
+
+The names in 1Password say which is which: rename the SSH keys as described [above](#if-the-key-leaks-or-is-lost-or-a-list-was-signed-by-mistake), make
+a new SSH key `Glide spare key`, and run `new-keys` again.
+
 ## Getting the certificates and keys
 
 ### Apple (macOS)
