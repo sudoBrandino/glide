@@ -18,6 +18,14 @@ private struct UpdateVectors: Decodable {
     struct History: Decodable { let name: String, steps: [Step] }
     struct MacZip: Decodable { let name: String, data: Data, good: Bool }
     struct KeyFile: Decodable { let name: String, data: Data, keys: [String] }
+    struct Paired: Decodable {
+        struct Contexts: Decodable { let list: String, proof: String }
+        struct Signer: Decodable { let ed25519: Data, mldsa65: Data }
+        struct List: Decodable { let name: String, data: Data, signer: String? }
+        struct Proof: Decodable { let data: Data, keys: String, good: Bool }
+        let contexts: Contexts, signers: [String: Signer], cases: [List], proofs: [Proof]
+    }
+    let paired: Paired
     let histories: [History], mac_zips: [MacZip], key_files: [KeyFile]
     let keys: String, cases: [Case], messages: [Message], versions_in_order: [String], not_versions: [String]
 }
@@ -138,8 +146,58 @@ func updateTests(vectorsDir: URL) throws {
     offerTests()
 }
 
+private struct Wycheproof65: Decodable {
+    struct Test: Decodable { let tcId: Int, msg: String, ctx: String?, sig: String, result: String }
+    struct Group: Decodable { let publicKey: String, tests: [Test] }
+    let numberOfTests: Int, testGroups: [Group]
+}
+
+private func signatureTests(_ dir: URL, _ paired: UpdateVectors.Paired) throws {
+    let file = try Data(contentsOf: dir.appendingPathComponent("mldsa65-wycheproof.json"))
+    let vectors = try JSONDecoder().decode(Wycheproof65.self, from: file)
+    var wrong = [Int](), count = 0
+    for group in vectors.testGroups {
+        let key = Data(hex: group.publicKey)!
+        for test in group.tests {
+            let valid = UpdateSignature65.verify(publicKey: key, message: Data(hex: test.msg)!,
+                                                 context: Data(hex: test.ctx ?? "")!, signature: Data(hex: test.sig)!)
+            if (valid ? "valid" : "invalid") != test.result { wrong.append(test.tcId) }
+            count += 1
+        }
+    }
+    check(count == 210 && count == vectors.numberOfTests && wrong.isEmpty, "\(count) ML-DSA-65 Wycheproof cases \(wrong)")
+
+    // Exercise both contexts with the reference signatures. The updater still reads the original format.
+    let list = Data(paired.contexts.list.utf8), proof = Data(paired.contexts.proof.utf8)
+    let signed = paired.cases.filter { $0.signer != nil }
+    check(signed.count >= 4, "ML-DSA-65 signed lists from the reference")
+    for c in signed {
+        let key = paired.signers[c.signer!]!.mldsa65
+        let lines = c.data.split(separator: 10, maxSplits: 1)
+        let sig = Data(base64Encoded: lines[0].dropFirst(list.count + 1))!
+        let message = lines[1]
+        check(UpdateSignature65.verify(publicKey: key, message: message, context: list, signature: sig)
+              && !UpdateSignature65.verify(publicKey: key, message: message, context: proof, signature: sig)
+              && !UpdateSignature65.verify(publicKey: key, message: message.dropLast(), context: list, signature: sig),
+              "ML-DSA-65 covers the whole inner file and its context: \(c.name)")
+    }
+    let pair = paired.proofs.first { $0.good && $0.keys == "AB" }!
+    let lines = pair.data.split(separator: 10)
+    check(lines.count == 2, "proofs for both keys")
+    for (name, line) in zip(pair.keys, lines) {
+        let key = paired.signers[String(name)]!
+        let fields = line.split(separator: 32)
+        let sig = Data(base64Encoded: fields[1])!
+        check(Data(base64Encoded: fields[0]) == key.ed25519
+              && UpdateSignature65.verify(publicKey: key.mldsa65, message: key.ed25519, context: proof, signature: sig)
+              && !UpdateSignature65.verify(publicKey: key.mldsa65, message: key.ed25519, context: list, signature: sig),
+              "ML-DSA-65 proof for \(name) covers the raw Ed25519 key")
+    }
+}
+
 private func vectorTests(_ dir: URL) throws {
     let v = try JSONDecoder().decode(UpdateVectors.self, from: Data(contentsOf: dir.appendingPathComponent("update-vectors.json")))
+    try signatureTests(dir, v.paired)
     let keys = UpdateKeys(v.keys)
     check(keys.isComplete && !UpdateKeys(String(v.keys.split(separator: "\n")[0])).isComplete, "two keys, never one alone")
     check(UpdateKeys(v.keys + "third rubbish\n").count == 0, "a damaged keys file counts as none")
