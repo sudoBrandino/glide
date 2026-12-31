@@ -29,35 +29,54 @@ struct Hole {
 struct Message {
     flags: u8,
     bytes: Vec<u8>,
-    count: u16,
+    // The tail starts just past the highest index received. In-order delivery only
+    // moves this boundary, so only gaps behind it need a tree entry.
+    tail_start: u16,
+    tail: Hole,
     holes: BTreeMap<u16, Hole>,
-    // Highest index received so far: a first-pass fragment above it is forward progress.
-    top: Option<u16>,
 }
 
 impl Message {
+    fn complete(&self) -> bool {
+        self.tail_start == self.tail.end && self.holes.is_empty()
+    }
+
+    fn missing(&mut self) -> impl Iterator<Item = (u16, &mut Hole)> {
+        let tail = (self.tail_start < self.tail.end).then_some((self.tail_start, &mut self.tail));
+        self.holes.iter_mut().map(|(&first, hole)| (first, hole)).chain(tail)
+    }
+
     // Returns whether the fragment was new, and whether it was first-pass forward progress.
     // `overtaken`: a later message already arrived, so this message's first pass is over.
     fn add(&mut self, f: Fragment, size: usize, now: u64, overtaken: bool) -> Option<bool> {
-        if self.flags != f.flags & (RESYNC | INDEPENDENT) || self.bytes.len() != f.len || self.count != f.count {
+        if self.flags != f.flags & (RESYNC | INDEPENDENT) || self.bytes.len() != f.len || self.tail.end != f.count || f.index >= f.count {
             return None;
         }
-        let (&first, &hole) = self.holes.range(..=f.index).next_back()?;
-        if f.index >= hole.end {
-            return None;
-        }
-        let progress = !overtaken && f.flags & RETRANSMIT == 0 && self.top.is_none_or(|top| f.index > top);
-        self.holes.remove(&first);
+        let progress = f.index >= self.tail_start && !overtaken && f.flags & RETRANSMIT == 0;
+        let (first, hole) = if f.index >= self.tail_start {
+            let previous = (self.tail_start, self.tail);
+            self.tail_start = f.index + 1;
+            // The unsent rest of a first pass isn't missing, even if a silence NACKed it
+            // (§9.4): it stops being NACKed until a rule makes it missing anew.
+            if progress {
+                self.tail.later = None;
+                self.tail.nack = None;
+            }
+            previous
+        } else {
+            let (&first, &hole) = self.holes.range(..=f.index).next_back()?;
+            if f.index >= hole.end {
+                return None;
+            }
+            self.holes.remove(&first);
+            if f.index + 1 < hole.end {
+                self.holes.insert(f.index + 1, hole);
+            }
+            (first, hole)
+        };
         if first < f.index {
             self.holes.insert(first, Hole { end: f.index, later: hole.later.or(Some(now)), ..hole });
         }
-        if f.index + 1 < hole.end {
-            // The unsent rest of a first pass isn't missing, even if a silence NACKed it
-            // (§9.4): it stops being NACKed until a rule makes it missing anew.
-            let rest = if progress && hole.end == self.count { Hole { end: hole.end, later: None, nack: None } } else { hole };
-            self.holes.insert(f.index + 1, rest);
-        }
-        self.top = self.top.max(Some(f.index));
         let start = usize::from(f.index) * size;
         self.bytes[start..start + f.data.len()].copy_from_slice(f.data);
         Some(progress)
@@ -174,9 +193,9 @@ impl Stream {
             slot.message = Some(Message {
                 flags: f.flags & (RESYNC | INDEPENDENT),
                 bytes: vec![0; f.len],
-                count: f.count,
-                holes: BTreeMap::from([(0, Hole { end: f.count, later: slot.later, nack: slot.nack })]),
-                top: None,
+                tail_start: 0,
+                tail: Hole { end: f.count, later: slot.later, nack: slot.nack },
+                holes: BTreeMap::new(),
             });
         }
         let slot = &mut self.slots[(f.seq - self.next) as usize];
@@ -196,7 +215,7 @@ impl Stream {
     }
 
     fn is_resync_key(&self, m: &Message) -> bool {
-        m.holes.is_empty()
+        m.complete()
             && m.flags == RESYNC
             && m.bytes.first() == Some(&MSG_VIDEO_FRAME)
             && self.filter.as_ref().is_none_or(|filter| filter(&m.bytes))
@@ -208,7 +227,7 @@ impl Stream {
 
     fn drain(&mut self, now: u64) {
         loop {
-            while self.slots.front().and_then(|s| s.message.as_ref()).is_some_and(|m| m.holes.is_empty()) {
+            while self.slots.front().and_then(|s| s.message.as_ref()).is_some_and(Message::complete) {
                 let seq = self.next;
                 self.next += 1;
                 let m = self.slots.pop_front().unwrap().message.unwrap();
@@ -303,7 +322,7 @@ impl Stream {
         for (offset, slot) in self.slots.iter_mut().enumerate() {
             let seq = self.next + offset as u32;
             if let Some(m) = &mut slot.message {
-                for (&first, hole) in &mut m.holes {
+                for (first, hole) in m.missing() {
                     let at = match hole.nack {
                         Some(t) => t + retry,
                         None => hole.later.into_iter().chain(slot.later).min().map_or(tail, |t| tail.min(t + REORDER)),

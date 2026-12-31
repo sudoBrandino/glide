@@ -743,6 +743,26 @@ impl JitterBuffer {
         let ch = self.channels;
         let len = self.len();
         let end = len.saturating_sub(self.frames(SPLICE_MS) as usize);
+        // In step and at full volume, the device gets the queued samples unchanged. The queue can
+        // wrap even in the middle of a frame, so split the copy in samples, not frames.
+        let at = self.pos as usize;
+        let full_volume = self.fade_left == 0 && self.xfade_left == 0 && self.bridge == 0 && self.gain == 1.0;
+        if self.correcting == 0 && self.pos == at as f64 && full_volume {
+            let n = (out.len() / ch).min(end.saturating_sub(at));
+            if n == 0 {
+                return 0;
+            }
+            let start = at * ch;
+            let (front, back) = self.q.as_slices();
+            let first = &front[start.min(front.len())..];
+            let second = &back[start.saturating_sub(front.len())..];
+            let (a, b) = out[..n * ch].split_at_mut(first.len().min(n * ch));
+            a.copy_from_slice(&first[..a.len()]);
+            b.copy_from_slice(&second[..b.len()]);
+            self.pos += n as f64;
+            self.stats.frames_out += n as u64;
+            return n;
+        }
         let snap = self.dev * 1.5;
         let fade = self.frames(FADE_MS).max(1.0);
         let (full, whole) = (self.frames(BRIDGE_FULL_MS), self.frames(BRIDGE_MS));
@@ -931,6 +951,42 @@ mod tests {
         r.runs(500);
         assert_eq!(r.jb.stats.corrected_frames, from);
         assert!((0..4800).all(|i| r.heard[at + i] == wave(n + i)), "bit-exact");
+    }
+
+    #[test]
+    fn exact_playback_across_a_wrap_keeps_the_gap_reserve() {
+        let mut jb = JitterBuffer::new(RATE, 3, JitterParams::default());
+        let reserve = jb.frames(SPLICE_MS) as usize;
+        let samples: Vec<_> = (0..(reserve + 6) * 3).map(|i| i as f32 / 1024.0).collect();
+        // The queue wraps between the second and third channels of frame 1.
+        jb.q.extend(&samples[5..]);
+        for &s in samples[..5].iter().rev() {
+            jb.q.push_front(s);
+        }
+        assert_eq!(jb.q.as_slices().0.len(), 5);
+        jb.pos = 1.0;
+        let mut out = [9.0; 10];
+        assert_eq!(jb.play(&mut out), 3);
+        assert_eq!(&out[..9], &samples[3..12]);
+        assert_eq!(out[9], 9.0);
+        // Now entirely in the second slice, with fewer frames available than requested.
+        out.fill(9.0);
+        assert_eq!(jb.play(&mut out), 2);
+        assert_eq!(&out[..6], &samples[12..18]);
+        assert_eq!(&out[6..], &[9.0; 4]);
+        assert_eq!(jb.play(&mut out), 0);
+        assert_eq!((jb.level(), jb.stats.frames_out, jb.stats.corrected_frames), (reserve as f64, 5, 0));
+    }
+
+    #[test]
+    fn volume_recovers_even_after_the_bridge_ends() {
+        let mut jb = JitterBuffer::new(RATE, 1, JitterParams::default());
+        assert!(jb.push_samples(0, 0, &[1.0; 480], 10_000));
+        jb.gain = 0.5;
+        let mut out = [0.0; 144];
+        assert_eq!(jb.play(&mut out), out.len());
+        assert_eq!(out[0], 0.5 + 1.0 / 144.0);
+        assert_eq!(out[143], 1.0);
     }
 
     /// Late sound is covered before it costs anything the next time.

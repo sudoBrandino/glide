@@ -1243,12 +1243,13 @@ fn collect_from<'a>(paths: impl Iterator<Item = (&'a PathBuf, Option<&'a String>
                 return Ok(());
             }
         };
-        let mut ents: Vec<fs::DirEntry> = rd.filter_map(|e| e.ok()).collect();
-        ents.sort_by_key(|e| e.file_name());
-        for e in ents {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let r = format!("{rel}/{name}");
-            let Ok((m, id)) = look_at(&e.path(), known) else { continue };
+        // file_name() allocates. Sort the native names once, keeping lossy text out of path lookups.
+        let mut names: Vec<_> = rd.flatten().map(|e| e.file_name()).collect();
+        names.sort_unstable();
+        for name in names {
+            let path = dir.join(&name);
+            let Ok((m, id)) = look_at(&path, known) else { continue };
+            let r = format!("{rel}/{}", name.to_string_lossy());
             let ft = m.file_type();
             // On Windows is_symlink() also covers junctions/mount points (name-surrogate reparse points).
             if ft.is_symlink() {
@@ -1257,10 +1258,10 @@ fn collect_from<'a>(paths: impl Iterator<Item = (&'a PathBuf, Option<&'a String>
                 if depth + 1 >= MAX_DEPTH {
                     out.skipped.push(format!("{r} (too deeply nested)"));
                 } else {
-                    walk(out, &e.path(), &r, depth + 1, limits, enter, known)?;
+                    walk(out, &path, &r, depth + 1, limits, enter, known)?;
                 }
             } else if ft.is_file() {
-                add(out, e.path(), r, (&m, id), limits)?;
+                add(out, path, r, (&m, id), limits)?;
             } else {
                 out.skipped.push(format!("{r} (not a regular file)"));
             }
@@ -3609,6 +3610,53 @@ pub(crate) mod tests {
         drop(inc);
         assert!(walk_names(&root).is_empty(), "partial file and (empty) staging folder removed");
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn picked_folder_keeps_its_name_and_walks_allowed_children_in_order() {
+        let d = tmpdir("picked-order");
+        let src = d.join("original");
+        let hidden = src.join("unavailable");
+        fs::create_dir_all(&hidden).unwrap();
+        fs::create_dir(src.join("sub")).unwrap();
+        fs::write(src.join("z"), b"z").unwrap();
+        fs::write(hidden.join("x"), b"xx").unwrap();
+        fs::write(src.join("sub/a"), b"aaa").unwrap();
+        fs::write(src.join("a"), b"a").unwrap();
+
+        let name = "picked".to_string();
+        let paths = std::iter::once((&src, Some(&name)));
+        let c = collect_from(paths, &Limits::default(), &|p| p != hidden, false).unwrap();
+        let files: Vec<_> = c.files.iter().map(|f| (f.entry.path.as_str(), f.entry.size)).collect();
+        assert_eq!(files, [("picked/a", 1), ("picked/sub/a", 3), ("picked/z", 1)]);
+        assert_eq!(c.skipped, ["picked/unavailable (not available)"]);
+        assert_eq!(c.total, 5);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    // Macs refuse such names.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn collect_known_keeps_distinct_native_names_with_the_same_lossy_text() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = tmpdir("native-names");
+        let src = d.join("folder");
+        fs::create_dir(&src).unwrap();
+        let paths = [src.join(std::ffi::OsStr::from_bytes(b"\xfe")), src.join(std::ffi::OsStr::from_bytes(b"\xff"))];
+        fs::write(&paths[1], b"bb").unwrap();
+        fs::write(&paths[0], b"a").unwrap();
+
+        let c = collect_known(&[src], &Limits::default()).unwrap();
+        assert_eq!(c.files.len(), 2);
+        for (f, path) in c.files.iter().zip(&paths) {
+            assert_eq!(&f.abs, path);
+            assert_eq!(f.entry.path, "folder/\u{fffd}");
+            let file = File::open(path).unwrap();
+            let m = file.metadata().unwrap();
+            assert_eq!(f.known, file_id(&file, &m));
+            assert_eq!(f.entry.size, m.len());
+        }
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[cfg(unix)]
