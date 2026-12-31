@@ -18,11 +18,15 @@ and its cases in `tools/test-release-verify.sh`, and update the unreleased
 designation in [the protocol](PROTOCOL.md#15-session-handshake-v3-unreleased).
 The iOS upload decision is separate.
 
-Before each release and provider update, the release maintainer checks the
-[mlkem-native advisories](https://github.com/pq-code-package/mlkem-native/security/advisories)
-and [releases](https://github.com/pq-code-package/mlkem-native/releases) against the
-[vendored revision](../mac/Sources/GlideCore/CGlideMLKEM/README.md). Record the result
-with the release checks. Cargo audit does not cover the bundled C sources.
+Before each release and provider update, the release maintainer checks upstream
+advisories and releases against the revisions Glide bundles. Record the results
+with the release checks. Cargo audit does not cover these C sources.
+
+| Bundled revision | Upstream |
+|---|---|
+| [mlkem-native](../mac/Sources/GlideCore/CGlideMLKEM/README.md) | [Advisories](https://github.com/pq-code-package/mlkem-native/security/advisories) and [releases](https://github.com/pq-code-package/mlkem-native/releases) |
+| [mldsa-native](../mac/Sources/GlideCore/CGlideMLDSA/README.md) | [Advisories](https://github.com/pq-code-package/mldsa-native/security/advisories) and [releases](https://github.com/pq-code-package/mldsa-native/releases) |
+
 For iOS, follow the [export compliance steps](../ios/AppStore.md#encryption) before uploading.
 
 Use Xcode 27.3 (27C47) for Mac and iOS distribution. On a build Mac select it for
