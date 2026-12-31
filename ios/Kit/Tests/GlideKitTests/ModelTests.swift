@@ -1301,6 +1301,47 @@ final class PointerModeTests: XCTestCase {
 }
 
 final class GestureHelpTests: XCTestCase {
+    func testDirectTouchAndTrackpadExplainDifferentTargetsAndShortcuts() {
+        let direct = GestureHelp(mode: .direct), pad = GestureHelp(mode: .trackpad)
+        XCTAssertEqual(direct.action(for: .tap), "Click where you tap")
+        XCTAssertEqual(direct.action(for: .move), "Scroll")
+        XCTAssertTrue(direct.hint(for: .move)?.contains("two fingers to scroll") == true)
+        XCTAssertNil(direct.hint(for: .holdAndMove))
+        XCTAssertEqual(direct.action(for: .twoTap), "Right-click under the first finger")
+        XCTAssertEqual(direct.action(for: .pinch), "Zoom between your fingers")
+        XCTAssertEqual(pad.action(for: .tap), "Click at the pointer")
+        XCTAssertTrue(pad.hint(for: .tap)?.contains("anywhere") == true)
+        XCTAssertEqual(pad.action(for: .move), "Move the pointer")
+        XCTAssertEqual(pad.action(for: .twoMove), "Scroll")
+        XCTAssertEqual(pad.action(for: .twoTap), "Right-click at the pointer")
+        XCTAssertTrue(pad.hint(for: .holdAndMove)?.contains("second tap") == true)
+        XCTAssertEqual(pad.action(for: .pinch), "Zoom at the pointer")
+        XCTAssertTrue(pad.hint(for: .pinch)?.contains("Let go to leave") == true)
+        XCTAssertTrue(pad.controls.contains("Touch mode"))
+    }
+
+    func testOnlyTouchAndPointerExplainsTheRing() {
+        for mode in TouchMode.allCases {
+            let help = GestureHelp(mode: mode)
+            XCTAssertEqual(help.hint(for: .tap)?.contains("ring") == true, mode == .pointer)
+        }
+    }
+
+    func testMonitorOnlyOffersTrackpadGesturesUntilAnotherDisplayAppearsHere() {
+        for mode in TouchMode.allCases {
+            let remote = GestureHelp(mode: mode, picture: .monitor)
+            XCTAssertEqual(remote.mode, .trackpad)
+            XCTAssertEqual(remote.gestures, TouchGesture.allCases.filter { $0 != .pinch })
+            XCTAssertTrue(remote.hint(for: .threeTap)?.contains("Keyboard button") == true)
+            XCTAssertFalse(remote.controls.contains("Touch mode"))
+            XCTAssertTrue(remote.controls.contains("Leave"))
+            let second = GestureHelp(mode: mode, picture: .secondDisplay)
+            XCTAssertEqual(second.mode, mode)
+            XCTAssertTrue(second.gestures.contains(.pinch))
+            XCTAssertTrue(second.hint(for: .pinch)?.contains("Let go to close") == true)
+        }
+    }
+
     /// The help says what the fingers really do.
     func testEveryLineIsTrue() {
         func did(_ g: TouchGesture, _ mode: TouchMode) -> [TouchAction] {

@@ -28,6 +28,132 @@ final class SessionNumbersTests: XCTestCase {
         XCTAssertNil(numbers.route)
     }
 
+    private func activePicture() -> (SessionStats, LinkState) {
+        var stats = SessionStats(computer: "Desk")
+        stats.video = VideoConfig(width: 1920, height: 1080, codec: .hevc, chroma: .yuv420, scale: 1)
+        stats.maxFps = 60
+        stats.rates = .between(SessionCounters(), SessionCounters(timeUs: 1_000_000, frames: 60, bytes: 500_000, decodeUs: 1_200_000))
+        var state = LinkState()
+        state.phase = .streaming
+        state.video = stats.video
+        return (stats, state)
+    }
+
+    func testDecodeAdviceNamesASettingThatFitsTheMeanDecodeTime() throws {
+        let (active, state) = activePicture()
+        var stats = active
+        XCTAssertEqual(SessionNumbers(stats).decode, "20.0 ms")
+        let advice = try XCTUnwrap(SessionNumbers.decodeAdvice(for: stats, state: state))
+        XCTAssertTrue(advice.contains("Settings → Frame rate → Up to 30 fps"))
+
+        stats.maxFps = 120
+        stats.rates.fps = 118
+        stats.rates.decodeMs = 10
+        XCTAssertTrue(try XCTUnwrap(SessionNumbers.decodeAdvice(for: stats, state: state)).contains("Up to 60 fps"))
+    }
+
+    func testDecodeAdviceTurnsToResolutionWhenNoFrameRateFits() throws {
+        let (active, state) = activePicture()
+        var stats = active, wide = state
+        stats.rates.decodeMs = 35
+        stats.view = (2556, 1178)
+        XCTAssertTrue(try XCTUnwrap(SessionNumbers.decodeAdvice(for: stats, state: state)).contains("lower display resolution"), "the picture is small already")
+        stats.video?.width = 2556
+        wide.video = stats.video
+        XCTAssertTrue(try XCTUnwrap(SessionNumbers.decodeAdvice(for: stats, state: wide)).contains("Settings → Resolution → Up to 1920 wide"))
+        stats.view = (1920, 886)
+        XCTAssertTrue(try XCTUnwrap(SessionNumbers.decodeAdvice(for: stats, state: wide)).contains("lower display resolution"), "Settings has nothing lower")
+    }
+
+    /// The time between pictures counts, not the limit that was asked for: only then can a lower one help.
+    func testDecodeAdviceComparesWithTheActualRateUpToTheRequestedOne() {
+        let (active, state) = activePicture()
+        var stats = active
+        stats.rates.fps = 24
+        XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state), "20 ms leave time between the pictures of a film")
+        stats.rates.fps = 50
+        XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+        stats.rates.fps = 51
+        XCTAssertNotNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+        // A burst can come out a little above the limit.
+        stats.rates.fps = 62
+        stats.rates.decodeMs = 16.5
+        XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+    }
+
+    func testDecodeAdviceNeedsContinuousMotion() {
+        let (active, state) = activePicture()
+        var stats = active
+        stats.rates.fps = 10
+        stats.rates.decodeMs = 120
+        XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state), "slower than its interval, but too few frames to judge")
+        stats.rates.fps = 20.0.nextDown
+        XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+        stats.rates.fps = 20
+        XCTAssertNotNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+        stats.rates.decodeMs = 50
+        XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state), "exactly the interval at 20 fps")
+        stats.rates.decodeMs = 50.0.nextUp
+        XCTAssertNotNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+    }
+
+    func testDecodeAdviceRequiresStrictlyOverTheIntervalBeforeRounding() {
+        let (active, state) = activePicture()
+        var stats = active
+        let budget = 1000 / Double(stats.maxFps)
+        stats.rates.decodeMs = budget
+        XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+        stats.rates.decodeMs = budget.nextUp
+        XCTAssertNotNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+    }
+
+    func testDecodeAdviceSkipsSparseIdleAndInvalidSamples() {
+        let (active, state) = activePicture()
+        var stats = active
+        stats.rates.decodeMs = 1500
+        for fps in [-1.0, 0, 1, 5, 19.99, .nan, .infinity] {
+            stats.rates.fps = fps
+            XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+        }
+        stats = active
+        for mbps in [-1.0, 0, .nan, .infinity] {
+            stats.rates.mbps = mbps
+            XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+        }
+        stats = active
+        for ms: Double? in [nil, -1, 0, .nan, .infinity] {
+            stats.rates.decodeMs = ms
+            XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+        }
+        stats = active
+        stats.maxFps = 0
+        XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+        stats = active
+        stats.video = nil
+        XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+        stats = active
+        stats.rates = SessionRates()
+        XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+    }
+
+    func testDecodeAdviceDoesNotReuseAnOldSample() {
+        let (stats, streaming) = activePicture()
+        var state = streaming
+        for phase in [LinkState.Phase.paused, .idle, .stopped, .connecting] {
+            state.phase = phase
+            XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+        }
+        state.phase = .streaming
+        state.silence = "Connection unsteady"
+        XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+        state.silence = nil
+        state.noPicture = "Waiting for a picture"
+        XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+        state.noPicture = nil
+        state.video?.width = 1280
+        XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+    }
+
     func testDataReceivedUsesDecimalBytesEvenBeforeTheFirstRate() {
         var stats = SessionStats(computer: "Desk")
         stats.video = VideoConfig(width: 800, height: 600, codec: .h264, chroma: .yuv420, scale: 1)

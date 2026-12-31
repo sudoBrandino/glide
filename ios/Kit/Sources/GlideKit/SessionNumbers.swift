@@ -47,4 +47,28 @@ public struct SessionNumbers {
         let speed = measured && rates.mbps.isFinite && rates.mbps >= 0 ? String(format: " · %.1f Mbps", rates.mbps) : ""
         video = "\(transport)\(speed) · \(codec) \(chroma)"
     }
+
+    public static func decodeAdvice(for stats: SessionStats, state: LinkState) -> String? {
+        // Compare with the time between the pictures that arrive ("Actual"), at most the requested rate, as the
+        // Mac viewer does. A film at 24 fps leaves more time than the limit of 60 it runs under, and a lower
+        // limit wouldn't change it. Only continuous motion counts (docs/LATENCY.md: 20 fps and up): a second with
+        // a few single frames says little about the decoder.
+        let rates = stats.rates
+        guard state.phase == .streaming, state.hasVisibleWindow, state.silence == nil, state.noPicture == nil,
+              let video = stats.video, video == state.video, video.width > 0, video.height > 0,
+              rates.fps.isFinite, rates.fps >= 20, rates.mbps.isFinite, rates.mbps > 0,
+              stats.maxFps > 0, let ms = rates.decodeMs, ms.isFinite,
+              ms > 1000 / min(rates.fps, Double(stats.maxFps)) else { return nil }
+
+        let reason = "Slow decode for the actual frame rate."
+        // A limit that leaves enough time is always below the actual rate here, so it does lighten the work.
+        for limit in [FrameRateLimit.fps60, .fps30] where ms <= 1000 / Double(limit.rawValue) {
+            return "\(reason) For your next session, try Settings → Frame rate → \(limit.title)."
+        }
+        // The lowest choice in Settings. It only helps while both the request and the picture are wider.
+        if video.width > 1920, stats.view.w > 1920 {
+            return "\(reason) For your next session, try Settings → Resolution → Up to 1920 wide."
+        }
+        return "\(reason) Try a lower display resolution on the other computer."
+    }
 }

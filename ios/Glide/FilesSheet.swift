@@ -126,6 +126,7 @@ private struct FoldersSheet: View {
     @State private var pick: FilesPick?
     /// The folder that is open when the person starts to pick, for as long as they do.
     @State private var into: ((UInt32) -> Void)?
+    @State private var searching = false
     @State private var selects = false
     @State private var namesFolder = false
     @State private var name = ""
@@ -139,7 +140,7 @@ private struct FoldersSheet: View {
     var body: some View {
         NavigationStack {
             list
-                .searchable(text: $folders.listing.query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search this folder")
+                .searchable(text: $folders.listing.query, isPresented: $searching, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search this folder")
                 .autocorrectionDisabled().textInputAutocapitalization(.never)
                 .navigationTitle(browser.path.last?.name ?? model.state.name).navigationBarTitleDisplayMode(.inline)
                 .toolbarTitleMenu { way }
@@ -178,8 +179,17 @@ private struct FoldersSheet: View {
                     ForEach(listing.matches, id: \.id) { row($0) }
                 } header: {
                     // The search field can take the place of the toolbar on iPhone.
-                    if canSelect, !listing.query.isEmpty {
-                        Button { selects = true } label: { Text("Select").frame(minHeight: 44) }.textCase(nil)
+                    if searching || !listing.query.isEmpty {
+                        HStack {
+                            Menu { sortOptions } label: { Label("Sort", systemImage: "arrow.up.arrow.down").touchTarget() }
+                                .accessibilityIdentifier("folder-sort")
+                            Spacer()
+                            if canSelect {
+                                Button { selects = true } label: { Text("Select").touchTarget() }
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                        .textCase(nil)
                     }
                 } footer: {
                     if listing.omittedDuplicates { Text("Some items are hidden because the computer gave them the same number.") }
@@ -277,16 +287,18 @@ private struct FoldersSheet: View {
                     }
                 }
                 if canSelect { Button("Select", systemImage: "checkmark.circle") { selects = true } }
-                Section("Sort by") {
-                    order("Name", .name, up: true)
-                    order("Date", .date, up: false)
-                    order("Size", .size, up: false)
-                }
+                Section("Sort by") { sortOptions }
                 Toggle("Hidden files", isOn: Binding(get: { browser.showsHidden }, set: { browser.showsHidden = $0 }))
             } label: { Image(systemName: "ellipsis.circle").touchTarget() }
                 .accessibilityLabel("Folder actions").accessibilityIdentifier("folder-more")
             CloseButton { dismiss() }.keyboardShortcut(.cancelAction)
         }
+    }
+
+    @ViewBuilder private var sortOptions: some View {
+        order("Name", .name, up: true)
+        order("Date", .date, up: false)
+        order("Size", .size, up: false)
     }
 
     private func order(_ title: String, _ o: FileBrowser.Order, up: Bool) -> some View {

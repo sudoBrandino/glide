@@ -24,6 +24,38 @@ final class ShortcutFavoritesTests: XCTestCase {
         }
     }
 
+    func testMovesKeepTheEditorAndSavedRowInSyncAtTheLimit() {
+        for host in HostType.allCases {
+            var favorites = ShortcutFavorites(host, saved: "")
+            let choices = favorites.choices
+            for i in [2, 0, 3] { favorites.toggle(choices[i]) }
+            favorites.move(choices[3], .earlier)
+            XCTAssertEqual(favorites.pinned, [choices[2], choices[3], choices[0]])
+            favorites.move(choices[2], .later)
+            favorites.toggle(choices[1])
+            let restored = ShortcutFavorites(host, saved: favorites.saved)
+            XCTAssertEqual(restored.pinned, [choices[3], choices[2], choices[0]])
+            XCTAssertEqual(restored.editingChoices, restored.pinned + [choices[1]] + choices.dropFirst(4))
+        }
+    }
+
+    func testMovesIgnoreBoundariesAndRemovedPins() {
+        var favorites = ShortcutFavorites(.mac, saved: "")
+        let first = favorites.choices[0], second = favorites.choices[1]
+        favorites.move(first, .later)
+        XCTAssertTrue(favorites.pinned.isEmpty)
+        favorites.toggle(first)
+        favorites.toggle(second)
+        favorites.move(first, .earlier)
+        favorites.move(second, .later)
+        XCTAssertEqual(favorites.pinned, [first, second])
+        favorites.toggle(first)
+        favorites.move(first, .later)
+        favorites.move(second, .earlier)
+        favorites.move(second, .later)
+        XCTAssertEqual(favorites.pinned, [second])
+    }
+
     func testOnlyNamedChoicesCanBeRestored() {
         for host in HostType.allCases {
             let choices = KeyNames.shortcuts(host)

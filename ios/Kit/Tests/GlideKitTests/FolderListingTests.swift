@@ -8,8 +8,8 @@ final class FolderListingTests: XCTestCase {
     private var listing = FolderListing()
     private var sent: [FolderMessage] = []
 
-    private func entry(_ id: UInt32, _ name: String, _ kind: FolderEntry.Kind = .file) -> FolderEntry {
-        FolderEntry(id: id, kind: kind, size: 0, mtimeMs: 0, name: name)
+    private func entry(_ id: UInt32, _ name: String, _ kind: FolderEntry.Kind = .file, size: UInt64 = 0) -> FolderEntry {
+        FolderEntry(id: id, kind: kind, size: size, mtimeMs: 0, name: name)
     }
 
     private func reply(_ entries: [FolderEntry], more: Bool = false, status: UInt8 = FileStatus.ok) {
@@ -87,6 +87,51 @@ final class FolderListingTests: XCTestCase {
         XCTAssertTrue(listing.matches.isEmpty)
         XCTAssertFalse(listing.allSelected)
         XCTAssertTrue(listing.selected.isEmpty)
+    }
+
+    func testSortingSearchResultsKeepsFoldersFirstAndSelectionByID() throws {
+        reply([entry(2, "Trip 10", .folder), entry(3, "Trip 2", .linkToFolder),
+               entry(4, "Trip.jpg", size: 10), entry(5, "Trip.jpg", size: 30),
+               entry(6, "Trip.png", size: 20), entry(7, "Other", size: 100)])
+        listing.query = "trip"
+        listing.toggle(5)
+        XCTAssertEqual(listing.matches.map(\.id), [3, 2, 4, 5, 6])
+        browser.sort(by: .name, ascending: false)
+        XCTAssertEqual(listing.matches.map(\.id), [2, 3, 6, 5, 4])
+        browser.sort(by: .size, ascending: false)
+        XCTAssertEqual(listing.matches.map(\.id), [3, 2, 5, 6, 4])
+        browser.sort(by: .size, ascending: true)
+        XCTAssertEqual(listing.matches.map(\.id), [3, 2, 4, 6, 5])
+        XCTAssertEqual(listing.selected, [5])
+        XCTAssertEqual(sent.count, 2)
+
+        browser.get(Array(listing.selected), into: FileManager.default.temporaryDirectory)
+        guard case let .get(_, ids)? = sent.last else { return XCTFail("Expected a download") }
+        XCTAssertEqual(ids, [5])
+        browser.open(try XCTUnwrap(listing.matches.first))
+        guard case let .open(_, folder, _)? = sent.last else { return XCTFail("Expected a folder request") }
+        XCTAssertEqual(folder, 3)
+        XCTAssertTrue(listing.selected.isEmpty)
+        XCTAssertEqual(listing.query, "")
+    }
+
+    func testSortingDuringRefreshCannotReselectOldOrAmbiguousIDs() {
+        reply([entry(2, "Old.txt")])
+        listing.query = ".txt"
+        listing.toggleAll()
+        browser.reload()
+        browser.sort(by: .size, ascending: false)
+        listing.toggleAll()
+        XCTAssertTrue(listing.selected.isEmpty)
+        reply([entry(2, "New.txt"), entry(3, "Small.txt", size: 1)], more: true)
+        browser.sort(by: .size, ascending: true)
+        listing.toggle(2)
+        XCTAssertTrue(listing.selected.isEmpty)
+        reply([entry(3, "Hidden.jpg"), entry(4, "Large.txt", size: 20)])
+        XCTAssertEqual(listing.matches.map(\.id), [2, 4])
+        XCTAssertTrue(listing.selected.isEmpty)
+        listing.toggleAll()
+        XCTAssertEqual(listing.selected, [2, 4])
     }
 
     func testRefreshClearsBeforeReplacementAndPartialListsCannotSelectAll() {

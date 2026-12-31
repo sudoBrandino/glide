@@ -21,9 +21,22 @@ public struct ShortcutFavorites {
 
     public var saved: String { pinned.map(\.favoriteID).joined(separator: ",") }
 
+    /// Show the row in send order, then the remaining choices in catalog order.
+    public var editingChoices: [NamedKeys] { pinned + choices.filter { !pinned.contains($0) } }
+
     public mutating func toggle(_ key: NamedKeys) {
         if let i = pinned.firstIndex(of: key) { pinned.remove(at: i) }
         else if pinned.count < Self.limit, choices.contains(key) { pinned.append(key) }
+    }
+
+    public enum Move { case earlier, later }
+
+    /// Resolve the pin again in case the list changed since its move action appeared.
+    public mutating func move(_ key: NamedKeys, _ direction: Move) {
+        guard let index = pinned.firstIndex(of: key) else { return }
+        let neighbor = direction == .earlier ? index - 1 : index + 1
+        guard pinned.indices.contains(neighbor) else { return }
+        pinned.swapAt(index, neighbor)
     }
 
     /// Check again at the tap. Input or the host can change while the keyboard stays up.

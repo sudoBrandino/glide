@@ -41,7 +41,9 @@ struct SessionOverlay: View {
         .animation(.easeOut(duration: 0.12), value: model.isLeaving)
         .animation(.easeOut(duration: 0.18), value: model.transfer == nil)
         .animation(.easeOut(duration: 0.18), value: model.received)
-        .sheet(isPresented: Binding(get: { model.showsHelp }, set: { if !$0 { model.showsHelp = false } })) { GestureSheet(mode: model.isOnMonitor && model.second == nil ? .trackpad : model.mode) }
+        .sheet(isPresented: Binding(get: { model.showsHelp }, set: { if !$0 { model.showsHelp = false } })) {
+            GestureSheet(mode: model.mode, picture: model.isOnMonitor ? (model.second == nil ? .monitor : .secondDisplay) : .local)
+        }
         .modifier(FilesPages(model: model))
     }
 
@@ -64,7 +66,7 @@ struct SessionOverlay: View {
                 .background(FrameReader { model.receivedFrame = $0 })
             }
             Spacer(minLength: 0)
-            if model.showsStats, let s = model.stats { StatsView(stats: s) }
+            if model.showsStats, let s = model.stats { StatsView(stats: s, state: model.state) }
         }
         .padding(12)
         .environment(\.colorScheme, .dark)
@@ -159,6 +161,7 @@ struct HintStrip: View {
 
 private struct StatsView: View {
     var stats: SessionStats
+    var state: LinkState
     var body: some View {
         let numbers = SessionNumbers(stats)
         VStack(alignment: .leading, spacing: 6) {
@@ -171,6 +174,10 @@ private struct StatsView: View {
                 if let route = numbers.route { row("From anywhere", route) }
                 row("Round trip", numbers.roundTrip)
                 row("Decode", numbers.decode)
+            }
+            // Under the grid, so that a long line wraps and doesn't widen its columns.
+            if let advice = SessionNumbers.decodeAdvice(for: stats, state: state) {
+                Text(advice).fixedSize(horizontal: false, vertical: true).frame(maxWidth: 320, alignment: .leading)
             }
         }
         .font(.caption)
