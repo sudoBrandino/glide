@@ -1,6 +1,7 @@
 """Exercise CI decisions offline using the workflow scripts and disposable Git history."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -77,6 +78,25 @@ for platform in ("mac", "windows"):
     assert "rust-test" in dry["needs"] and dry["steps"] == signed["steps"]
 for job in ("publish", "publish-dry-run", "windows-msix", "update-list"):
     assert "rust-test" in release[job]["needs"]
+
+# The check of a draft before it is published. Only one job sees the draft, and it starts nothing out of it. The jobs
+# that start the finished programs have no rights, no secret, no checkout and nothing of the caller's.
+check_file = yaml.load(Path(".github/workflows/update-check.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+assert check_file["permissions"] == {} and set(check_file["on"]) == {"workflow_dispatch"} and set(check_file["jobs"]) == {"draft", "programs"}
+assert check_file["run-name"] == "Update check ${{ github.ref_name }} ${{ inputs.files }}"  # `publish` looks for exactly this
+draft, programs = check_file["jobs"]["draft"], check_file["jobs"]["programs"]
+assert draft["permissions"] == {"contents": "write", "attestations": "read"} and programs["permissions"] == {} and "if" not in draft and "if" not in programs
+assert not {"environment", "env", "continue-on-error"} & (set(draft) | set(programs)) and programs["needs"] == "draft"
+assert "secrets." not in json.dumps(check_file) and "github.token" not in json.dumps(programs) and "checkout" not in json.dumps(programs)
+assert [s["run"] for s in draft["steps"] if "run" in s] == ['python3 -I tools/glide_update.py hand-over "$TAG" --commit "$GITHUB_SHA" --sum "$FILES" --dir "$RUNNER_TEMP/check"']
+assert [s["run"] for s in programs["steps"] if "run" in s] == ["${{ matrix.python }} -I check/glide_update.py programs --dir check"]
+assert {m["os"].split("-")[0] for m in programs["strategy"]["matrix"]["include"]} == {"ubuntu", "macos", "windows"}
+assert not any("continue-on-error" in s or "if" in s for s in draft["steps"] + programs["steps"])
+for name in ("update-check", "update-list"):  # nothing but GitHub's own actions, each at a fixed commit
+    for job in jobs(name).values():
+        assert all(re.fullmatch("actions/[a-z-]+@[0-9a-f]{40}", s["uses"]) for s in job["steps"] if "uses" in s)
+        assert all(s["with"]["persist-credentials"] == "false" for s in job["steps"] if "actions/checkout@" in s.get("uses", ""))
+
 for job in (ci["packages"], release["windows"]):
     assert "-StrictIce" in step(job, "Build the MSI")
 for job in (ci["packages"], release["windows-msix"]):
@@ -349,6 +369,44 @@ exit 1
         assert "+fixture .env" in patch and "+fixture merge-only" in patch
         run('bash tools/check-local-state.sh "$SCAN_RANGE"', ok=False, SCAN_RANGE=span)
     run('bash tools/check-local-state.sh HEAD^..HEAD')
+
+    # A draft that is built again loses the lists that were signed for its old files, before anything else changes.
+    gh = root / "gh"
+    gh.write_text("""#!/bin/bash
+echo "$*" >> gh.log
+case "$*" in
+  *"--json isDraft"*) echo "$DRAFT"; [ -n "$DRAFT" ] ;;
+  *"--json assets"*) [ -z "$BROKEN" ] && jq -r "${@: -1}" assets.json ;;
+esac
+""")
+    gh.chmod(0o755)
+    (root / "out").mkdir()
+    (root / "out/SHA256SUMS").write_text("")
+    names = ["Glide-1.2.0-windows-x64.zip", "glide-update.txt", "glide-update-2.txt", "glide-update-13.txt", "glide-update.txt.sig", "my-glide-update.txt", "SHA256SUMS"]
+    (root / "assets.json").write_text(json.dumps({"assets": [{"name": n} for n in names]}))
+    for state, broken, ok in (("true", "", True), ("true", "1", False), ("false", "", False), ("", "", True)):
+        (root / "gh.log").write_text("")
+        run(step(release["publish"], "Create or update the draft release"), ok=ok, DRAFT=state, BROKEN=broken, TAG="v1.2.0", VERSION="1.2.0",
+            PATH=f"{root}{os.pathsep}{os.environ['PATH']}", GITHUB_STEP_SUMMARY=str(root / "summary"))
+        log = [line.split() for line in (root / "gh.log").read_text().splitlines()]
+        gone = [line[3] for line in log if line[1] == "delete-asset"]
+        assert gone == (names[1:4] if state == "true" and ok else []), (state, gone)
+        assert [line[1] for line in log if line[1] not in ("view", "delete-asset")] == (["edit", "upload"] if state else ["create"]) * ok, log
+
+    # On GitHub the two private keys go to the tool through a pipe, and into no program's environment or arguments.
+    (root / "python3").write_text("""#!/bin/bash
+{ echo "$*"; cat; env; } > python.log
+""")
+    (root / "python3").chmod(0o755)
+    sign = step(jobs("update-list")["sign"], "Sign it and upload it to the release")
+    for second in ("the second one", ""):
+        run(sign, KEY="the first one", KEY_MLDSA65=second, TAG="v1.2.0", GITHUB_SHA="0" * 40, RUNNER_TEMP="temp", PATH=f"{root}{os.pathsep}{os.environ['PATH']}")
+        said = (root / "python.log").read_text().splitlines()
+        assert said[:3] == [f"-I tools/glide_update.py release v1.2.0 --commit {'0' * 40} --key - --folder temp/lists", "the first one", second]
+        assert not any("the first one" in line or "the second one" in line for line in said[3:])
+    run(sign, ok=False, KEY="", KEY_MLDSA65="", TAG="v1.2.0")
+    for name in ("gh", "gh.log", "python3", "python.log", "assets.json"):
+        (root / name).unlink()
 
     check = step(scan["personal-paths"], "Check")
     for user in ("me", "you", "runner", "a.b-c"):

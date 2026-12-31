@@ -145,8 +145,8 @@ To cut a release (maintainers):
    verifies the desktop packages and creates a **draft** GitHub Release with the notes from
    `CHANGELOG.md` and a warning if Windows signing was waived.
 5. Download the draft's files, check them (see [`docs/INSTALL.md`](docs/INSTALL.md) and
-   [`docs/RELEASING.md`](docs/RELEASING.md#checking-a-release)), and publish the draft on the
-   Releases page. Publishing updates the Homebrew tap (stable versions only).
+   [`docs/RELEASING.md`](docs/RELEASING.md#checking-a-release)), and sign it and
+   publish it with `tools/glide_update.py` ([how](docs/RELEASING.md#with-every-release)). Publishing updates the Homebrew tap (stable versions only).
 
 Running the workflow by hand (Actions → Release → Run workflow) is a dry run: it builds everything
 and attaches the files to the run, but creates no release.

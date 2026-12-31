@@ -397,15 +397,29 @@ that the commit is on `main`, that no newer release is out, that the two files w
 `release.yml` from exactly this commit on GitHub's machines, and what is in the files. Then it shows the list and asks
 for the version. Only then it takes the private key from 1Password, hands it to openssl without writing it to a disk, checks the
 result as the apps do, and uploads it. Read the commit and the version before you type it. Close the window afterwards: for ten
-minutes it may ask 1Password again. If it ends with an error, don't publish: an upload that broke off may
-have changed the list in the draft. With `--no-upload` it leaves `glide-update.txt` in the folder instead.
+minutes it may ask 1Password again. With `--no-upload` it leaves `glide-update.txt` in the folder instead. If you use several
+accounts of 1Password and the release has [both kinds of keys](#a-release-with-both-kinds-of-keys), add `--account`.
 
-**Publish the draft only when `glide-update.txt` is in it.** A release without it can be downloaded as always, but
+Then, instead of the button on GitHub:
+
+```sh
+python3 -I glide_update.py publish vX.Y.Z
+```
+
+It needs no key. A draft can change after it was signed, so this looks at all of it once more: the commit, both downloads,
+where they were built, every file in the Windows one, and whether the list says exactly that. Then
+[*Update check*](../.github/workflows/update-check.yml) starts the finished programs on a Mac and on Windows, and asks them which
+keys they have and whether they take the list. That takes some minutes. Then it asks for the version, looks once more whether anything has changed,
+publishes the draft, and fetches the list from where every Glide gets it. If it ends with an error before `is out`, nothing was published.
+
+**Don't publish a draft without its list.** Such a release can be downloaded as always, but
 Glide says *Couldn't check* instead of offering it. What people read about the new version comes from its
 `CHANGELOG.md` section: the first sentence of every entry, or, better, a `### In short` list at its top.
 
-**After a year without a release** apps no longer take the list as fresh. The same command with the newest release's
-tag gives it a new date.
+**If the release workflow runs again** for a draft, it takes the lists away, because they were made for the old files. Sign it again.
+
+**After a year without a release** apps no longer take the list as fresh. The first command with the newest release's
+tag gives it a new date. Nothing has to be published then.
 
 **Before a release goes out**, also ask: can the version before it still read every file that this one writes? If
 the new one doesn't run well on somebody's computer, the old one comes back and has to live with those files.
@@ -451,11 +465,16 @@ the new one doesn't run well on somebody's computer, the old one comes back and 
 
 With every release, on that computer: `cd ~/glide-update-keys`, then
 `python3 -I glide_update.py release vX.Y.Z --key current.pem`. It compares the keys with `public.txt` and asks for the key's password
-at the end; the rest is the same.
+at the end; the rest is the same. For a release with [both kinds of keys](#a-release-with-both-kinds-of-keys), the ML-DSA-65
+key is next to it in `current-mldsa65.pem`, and `public.txt` has both pairs, as in `packaging/update-keys.txt`.
 
 If the key should never be on a computer with a network, `fetch` and `to-sign` make the few hundred bytes to sign on
 one computer, `openssl pkeyutl -sign -rawin -inkey current.pem -in message -out signature` signs them on the other,
 and `wrap` and `check` finish the list on the first. Give `fetch` and `check` your own `public.txt` as `--keys`.
+For a release with both kinds of keys, `wrap` once more: sign the finished `glide-update.txt` with
+`openssl pkeyutl -sign -rawin -pkeyopt context-string:glide-update-mldsa65-v1 -inkey current-mldsa65.pem -in glide-update.txt -out second`,
+make `glide-update-2.txt` with `wrap glide-update.txt second`, and give `check` both files. `fetch` puts the lists that must stay as they are into its folder.
+Upload all of them. `publish` finds out if one is missing or wrong.
 
 ### On GitHub instead
 
@@ -470,10 +489,13 @@ environment that doesn't exist makes GitHub create one without protection.
    ```sh
    openssl pkey -in current.pem | gh secret set UPDATE_SIGNING_KEY --env update-signing
    ```
+
+   For a release with [both kinds of keys](#a-release-with-both-kinds-of-keys) it needs the ML-DSA-65 key too, as `UPDATE_SIGNING_KEY_MLDSA65`.
+   With only one of the two, nothing is signed.
 3. `gh variable set GLIDE_UPDATE_SIGNING --body on`
 
 Then the run of [*Update list*](../.github/workflows/update-list.yml) waits for a second approval with every release,
-and does the same checks, except that it has no list of your own to compare the keys with. After a year without a release: `gh workflow run update-list.yml --ref vX.Y.Z` with the
+and does the same checks, except that it has no list of your own to compare the keys with. `publish` is the same. After a year without a release: `gh workflow run update-list.yml --ref vX.Y.Z` with the
 newest release's tag. To go back to signing on your own computer, set the variable to `off` and delete the secret.
 
 ### If the key leaks or is lost, or a list was signed by mistake
@@ -532,6 +554,22 @@ added to it. These changes are possible:
 everywhere but on the computers that are already installed: they know the old partner and refuse the release. So if the ML-DSA-65 key of a
 published pair can't be found, the tool stops and says what it looked for. Look in the other vaults, in the archive and
 under *Recently Deleted*, and put it back.
+
+### A release with both kinds of keys
+
+**There is none yet.** The commands are ready and stay the same two: `release` and `publish`. Which way they go depends only on
+`packaging/update-keys.txt` at the tag. With exactly the two keys of 1.1.1 it is the way with one signature. With two complete pairs
+every list needs both signatures. The tool refuses anything else, and nothing in the release changes that.
+
+- **The files.** `glide-update.txt` stays for the versions that know only that name, and `glide-update-2.txt` has it inside, with the second signature.
+  After each change of keys there is one more, `glide-update-3.txt` and so on: one for every line in
+  [`update-key-sets.txt`](../packaging/update-key-sets.txt). Copies whose keys don't know the signer keep the last list that they can read,
+  unchanged. They install that older version first and find the newest one from there. So **never delete an older
+  release or its files**. The tool says which versions have to go that way, and asks for a whole sentence if some can't get there by themselves.
+- **With these keys, both commands need OpenSSL 3.5** (`brew upgrade openssl@3`). They try that out first, before anything asks for a key.
+- **What was signed stays in `~/.glide-update`**, with what was in the release before. All of it is public. If an upload breaks off,
+  run the same command again: it goes on with those files and signs nothing. Only one of these commands runs at a time.
+- **If GitHub doesn't let anybody change a published release** (immutable releases), a list can't be renewed. Then it takes a new version.
 
 ### If a pair is lost or leaks
 

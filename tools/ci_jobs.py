@@ -30,9 +30,9 @@ def under(path, places):
     return False
 
 
-CI_TESTS = ["tools/test_ci_retry.py", "tools/test_ci_workflows.py"]
+CI_TESTS = ["tools/test_ci_retry.py", "tools/test_ci_workflows.py", "tools/test_glide_update.py"]
 # No job of ci.yml that can be skipped reads these, but for what READS names. `vectors`, which always runs,
-# checks the changelog, the licenses and the scripts, and runs the two tests of the workflows; ios.yml checks ios/.
+# checks the changelog, the licenses and the scripts, and runs the tests of the workflows and of releases; ios.yml checks ios/.
 NOBODY = ["*.md", "brand/", "site/", "ios/", ".github/ISSUE_TEMPLATE/", ".github/DISCUSSION_TEMPLATE/", ".github/codeql/",
           ".github/dependabot.yml", ".github/release.yml", ".github/CODEOWNERS", ".gitleaks.toml",
           "tools/changelog.py", "tools/third_party.py", "tools/licenses/", *CI_TESTS]
