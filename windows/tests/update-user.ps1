@@ -18,6 +18,7 @@ $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $once = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce'
 $port = 7461
 $click = "$env:TEMP\glide-update-now"
+Remove-Item Env:GLIDE_TEST_UPDATE_PAIRS -ErrorAction SilentlyContinue
 $env:GLIDE_TEST_UPDATE_KEYS = [IO.File]::ReadAllText("$Feed\keys.txt")
 $env:GLIDE_TEST_UPDATE_URL = "http://127.0.0.1:$Web/now"
 $env:GLIDE_TEST_UPDATE_NOW = $click
@@ -120,6 +121,21 @@ function Publish([string]$Release) {
     Copy-Item "$Feed\$Release\*" "$Feed\now"
 }
 $script:logged = 0
+function Remove-Lists {
+    Remove-Item "$dir\.update\glide-update.txt", "$Feed\now\*" -Force
+    $m = Read-Json $settings
+    $m.list = ''
+    [IO.File]::WriteAllText($settings, ($m | ConvertTo-Json -Depth 9))
+}
+function Check-Prepared([string]$What, [string]$Reason) {
+    $output = "$env:TEMP\helper-answer"
+    $p = Start-Process "$dir\.update\run\Glide.exe" -ArgumentList '--finish-update' -PassThru -RedirectStandardOutput $output
+    $null = $p.Handle
+    if (-not $p.WaitForExit(45000)) { throw "the helper hung during $What" }
+    $p.WaitForExit()
+    $answer = Read-Shared $output
+    Check "helper refuses $What" ($p.ExitCode -ne 0 -and $answer.Contains($Reason) -and (Get-Phase) -eq 'ready') $answer
+}
 function Install([string]$Release) {
     ''
     "---- $Release"
@@ -201,10 +217,49 @@ try {
     Check 'it went well' (-not (Get-News).why) (Get-News).why
     Check-Standing 'updated' '90.1.0'
 
+    Check 'the old reader used only the original name' ((Read-Shared $Asked) -match 'GET /now/glide-update\.txt ' -and (Read-Shared $Asked) -notmatch 'glide-update-2\.txt')
+    Stop-All
+    $env:GLIDE_TEST_UPDATE_PAIRS = [IO.File]::ReadAllText("$Feed\pairs.txt")
+    $settings = "$config\updates.json"
+    $questions = (Read-Shared $Asked).Length
+    $known = [IO.File]::ReadAllText($settings)
+    $report = "$env:TEMP\list-check"
+    $p = Start-Process "$dir\Glide.exe" -ArgumentList '--check-update-list', "$Feed\largest\glide-update-2.txt" -Wait -PassThru -RedirectStandardOutput $report
+    $answer = Read-Json $report
+    $expected = ($env:GLIDE_TEST_UPDATE_PAIRS -split '\n')[0] -split ' '
+    Check 'the command reports the keys and the signed version' ($p.ExitCode -eq 0 -and $answer.file -eq 'glide-update-2.txt' -and $answer.keys.Count -eq 2 -and
+        $answer.keys[0].mldsa65 -ceq $expected[2] -and $answer.signer -ceq $expected[1] -and $answer.result -eq 'newer' -and $answer.version -eq '90.1.1')
+    $p = Start-Process "$dir\Glide.exe" -ArgumentList '--check-update-list', "$Feed\mismatch\glide-update-2.txt" -Wait -PassThru -RedirectStandardOutput $report
+    Check 'the command rejects a mismatched pair' ($p.ExitCode -ne 0 -and (Read-Json $report).result -eq 'signature')
+    $pairs = $env:GLIDE_TEST_UPDATE_PAIRS
+    $half = ($pairs -split '\n')[0] + [char]10 + ($env:GLIDE_TEST_UPDATE_KEYS -split '\n')[1]
+    foreach ($badKeys in '# missing', $env:GLIDE_TEST_UPDATE_KEYS, $half) {
+        $env:GLIDE_TEST_UPDATE_PAIRS = $badKeys
+        $p = Start-Process "$dir\Glide.exe" -ArgumentList '--check-update-list' -Wait -PassThru -RedirectStandardOutput $report
+        Check 'incomplete pairs never select the old keys' ($p.ExitCode -ne 0 -and (Read-Json $report).keys.Count -eq 0)
+    }
+    $env:GLIDE_TEST_UPDATE_PAIRS = $pairs
+    Check 'the command writes no settings, asks nobody and installs nothing' ($known -ceq [IO.File]::ReadAllText($settings) -and (Read-Shared $Asked).Length -eq $questions -and (Get-Version) -eq '90.1.0' -and -not (Get-Glide))
+
+    Start-Glide
+    Check 'the app starts with the original cache' (Wait-For { Test-Listens } 60)
+    Install 'legacy'
+    Check 'no paired file means the check failed' (Test-Logged 'GitHub has no such file')
+    $requests = (Read-Shared $Asked).Substring($questions)
+    Check 'only the paired name was requested' ($requests -match 'GET /now/glide-update-2\.txt .* 404 ' -and $requests -notmatch 'GET /now/glide-update\.txt ') $requests
+    Install 'mismatch'
+    Check 'the wrong partner cannot promote the spare' (Test-Logged "it isn't signed by the Glide project")
+    Check 'neither store withdrew a key' ((Read-Json $settings).withdrawn.Count -eq 0 -and -not (Get-Value 'HKCU:\Software\Glide' 'WithdrawnUpdateKeys'))
+    Install 'largest'
+    Wait-Over '90.1.1'
+    Check-Standing 'maximum paired list' '90.1.1'
+    $cached = Read-Json $settings
+    Check 'the whole list survived the worker, helper and app restart' ($cached.list.Length -eq 69973 -and $cached.list -ceq [IO.File]::ReadAllText("$Feed\largest\glide-update-2.txt") -and $cached.looked -gt 0)
+
     foreach ($bad in @{ r = 'changed-zip'; w = 'the download arrived damaged' }, @{ r = 'changed-list'; w = "the list of versions can't be used" }, @{ r = 'stranger'; w = "the list of versions can't be used" }) {
         Install $bad.r
         Check "$($bad.r) is refused" (Test-Logged $bad.w) 'nothing in the log'
-        Check-Standing $bad.r '90.1.0'
+        Check-Standing $bad.r '90.1.1'
     }
 
     Install 'future'
@@ -213,7 +268,7 @@ try {
     Check 'a download that is not the signed one is refused' (Test-Logged 'the download arrived damaged') 'nothing in the log'
     Install 'honest'
     Check 'after that the same key has nothing newer' (Test-Logged 'out of date') 'nothing in the log'
-    Check-Standing 'signed by mistake' '90.1.0'
+    Check-Standing 'signed by mistake' '90.1.1'
 
     Install 'spare'
     Wait-Over '90.2.0'
@@ -269,6 +324,9 @@ try {
 
     Install 'restarted'
     Check 'the new files are there' (Wait-For { (Get-Phase) -eq 'proving' } 60) (Get-Phase)
+    Stop-All
+    Remove-Lists
+    $requests = (Read-Shared $Asked).Length
     Restart-Computer-Pretended
     # And once more, while the rest is being done.
     Check 'the helper goes on after the restart' (Wait-For { Get-Helper } 30)
@@ -277,11 +335,14 @@ try {
     Wait-Over '90.5.0'
     Check 'it went well after the restart' (-not (Get-News).why) (Get-News).why
     Check-Standing 'restarted' '90.5.0'
+    Check 'recovery used no list or network' ((Read-Shared $Asked).Length -eq $requests)
 
     # Switched off between two files: one is new, one is still the old one.
     Install 'half'
     [void](Wait-For { (Get-Phase) -eq 'proving' } 60)
     Stop-All
+    Remove-Lists
+    $requests = (Read-Shared $Asked).Length
     Move-Item "$dir\glide-client.exe" "$dir\.update\new\glide-client.exe"
     Copy-Item "$dir\.update\old\glide-client.exe" $dir
     $job = "$dir\.update\job.json"
@@ -291,6 +352,7 @@ try {
     "     why: $((Get-News).why)"
     Check 'half an exchange is taken back' ((Get-News).why)
     Check-Standing 'half' '90.5.0'
+    Check 'going back used no list or network' ((Read-Shared $Asked).Length -eq $requests)
 
     # The new Glide.exe is damaged while it has to prove itself: that is no version somebody installed.
     Install 'spoiled'
@@ -314,11 +376,62 @@ try {
     }
     Copy-Item "$dir\.update\old\README.txt" "$dir\.update\new\README.txt"
     [IO.File]::WriteAllText($job, [IO.File]::ReadAllText($job).Replace('"proving"', '"ready"'))
+    $prepared = "$env:TEMP\glide-prepared"
+    Copy-Item "$dir\.update" $prepared -Recurse
     [IO.File]::AppendAllText("$dir\.update\new\Glide.exe", 'x')
     Start-Process "$dir\.update\run\Glide.exe" -ArgumentList '--finish-update'
     Check 'a file that changed after the check is not installed' (Wait-For { (Read-Shared "$env:LOCALAPPDATA\Glide\update.log") -match 'not installed: .*changed in the meantime' }) 'nothing in the log'
     Check-Standing 'tampered' '90.5.0'
     Check 'nothing was exchanged, so nothing is said' ((Get-News).version -ne '90.7.0') (Get-News)
+
+    # Put the intact staged job back while the old app runs. Only the helper
+    # reads the changes made here. Its answer must come before any exchange.
+    Copy-Item $prepared "$dir\.update" -Recurse
+    $text = [IO.File]::ReadAllText($job)
+    $saved = [IO.File]::ReadAllText($settings)
+    $spare = (($env:GLIDE_TEST_UPDATE_PAIRS -split '\n')[1] -split ' ')[1]
+    $withdrawn = [string[]]@(Get-Value 'HKCU:\Software\Glide' 'WithdrawnUpdateKeys')
+    $staged = "$dir\.update\glide-update.txt"
+    Check 'staging kept both signatures' ([IO.File]::ReadAllText($staged) -ceq [IO.File]::ReadAllText("$Feed\tampered\glide-update-2.txt"))
+    try {
+        $later = $saved | ConvertFrom-Json
+        $later.seen.$spare.number += 1
+        [IO.File]::WriteAllText($settings, ($later | ConvertTo-Json -Depth 9))
+        Check-Prepared 'a newer list seen after staging' 'out of date'
+        [IO.File]::WriteAllText($settings, $saved)
+        Set-ItemProperty 'HKCU:\Software\Glide' WithdrawnUpdateKeys ([string[]]($withdrawn + $spare))
+        Check-Prepared 'a signer withdrawn in the registry after staging' "isn't signed"
+        Set-ItemProperty 'HKCU:\Software\Glide' WithdrawnUpdateKeys $withdrawn
+        [IO.File]::WriteAllText($job, $text.Replace('"90.7.0"', '"90.7.1"'))
+        Check-Prepared 'the wrong target version' 'the signed list is for 90.7.0'
+        [IO.File]::WriteAllText($job, $text)
+        Copy-Item "$Feed\no-windows\glide-update-2.txt" $staged -Force
+        Check-Prepared 'a list without Windows' 'nothing for Windows'
+        Copy-Item "$Feed\tampered\glide-update.txt" $staged -Force
+        Check-Prepared 'a missing second signature' "can't be read"
+    } finally {
+        Set-ItemProperty 'HKCU:\Software\Glide' WithdrawnUpdateKeys $withdrawn
+        [IO.File]::WriteAllText($settings, $saved)
+        Remove-Item "$dir\.update" -Recurse -Force
+    }
+    Check-Standing 'refused before exchange' '90.5.0'
+
+    # Change the saved number after the helper has already said "ready".
+    # It must check again once the old app is gone, immediately before swapping.
+    Copy-Item $prepared "$dir\.update" -Recurse
+    $start = New-Object Diagnostics.ProcessStartInfo
+    $start.FileName = "$dir\.update\run\Glide.exe"
+    $start.Arguments = '--finish-update'
+    $start.UseShellExecute = $false
+    $start.RedirectStandardOutput = $true
+    $helperProcess = [Diagnostics.Process]::Start($start)
+    $ready = $helperProcess.StandardOutput.ReadLineAsync()
+    if (-not $ready.Wait(30000) -or $ready.Result -ne 'ready') { throw 'the unmodified job was not ready' }
+    [IO.File]::WriteAllText($settings, ($later | ConvertTo-Json -Depth 9))
+    Get-Glide | Stop-Process -Force -ErrorAction SilentlyContinue
+    Wait-Over '90.7.0'
+    Check 'the helper read the settings again after Glide closed' ((Get-News).why -match 'out of date') (Get-News)
+    Check-Standing 'superseded while closing' '90.5.0'
 
     # Another program keeps a file open, so it can't be replaced.
     $open = New-Object IO.FileStream "$dir\glide-client.exe", 'Open', 'Read', 'Read'
@@ -364,6 +477,15 @@ try {
     Check 'the old or the new one is there' ($now -in '90.5.0', '90.9.2') $now
     Check-Standing 'helper cut off' $now
 
+    # The exact same release is put there by hand during an unfinished update.
+    Install 'same'
+    Check 'the same release is still proving' (Wait-For { (Get-Phase) -eq 'proving' } 60)
+    Stop-All
+    Expand-Archive "$Feed\same\Glide-90.9.3-windows-x64.zip" $dir -Force
+    Restart-Computer-Pretended
+    Wait-Over '90.9.3'
+    Check-Standing 'same version installed by hand' '90.9.3'
+
     # An update that was cut off, and then somebody copies another version over it.
     Install 'left'
     [void](Wait-For { (Get-Phase) -eq 'proving' } 60)
@@ -371,7 +493,7 @@ try {
     Expand-Archive "$Feed\by-hand\Glide-91.0.0-windows-x64.zip" $dir -Force
     Restart-Computer-Pretended
     Check-Standing 'installed by hand' '91.0.0'
-    Check 'it is nobody''s old version' ((Get-News).version -ne '90.9.3') (Get-News)
+    Check 'it is nobody''s old version' ((Get-News).version -ne '90.9.4') (Get-News)
 
     # The same with install.ps1, while a program runs where the helper is.
     Install 'left-too'
@@ -406,8 +528,8 @@ try {
     ''
     '---- no keys'
     Stop-All
-    $keys = $env:GLIDE_TEST_UPDATE_KEYS
-    $env:GLIDE_TEST_UPDATE_KEYS = '# no keys'
+    $keys = $env:GLIDE_TEST_UPDATE_PAIRS
+    $env:GLIDE_TEST_UPDATE_PAIRS = '# no keys'
     Copy-Item $planted "$dir\.update" -Recurse
     Copy-Item $sleeper $helper -Force
     $list = { (Get-ChildItem "$dir\.update" -Recurse -Force -File | ForEach-Object { "$($_.FullName) $((Get-FileHash $_.FullName).Hash)" }) -join "`n" }
@@ -424,7 +546,7 @@ try {
     Check 'it left the folder alone' ((& $list) -eq $before)
     Check 'it says nothing about it' ((Get-News).at -eq $news) (Get-News)
     Stop-All
-    $env:GLIDE_TEST_UPDATE_KEYS = $keys
+    $env:GLIDE_TEST_UPDATE_PAIRS = $keys
     Start-Glide
     # With the keys it tidies up: another version has been installed since.
     Check-Standing 'with the keys again' '91.1.0'

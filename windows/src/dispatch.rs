@@ -42,6 +42,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
             println!("{}", crate::version::banner());
             ExitCode::SUCCESS
         }
+        Ok(Role::CheckUpdateList(path)) => crate::update::list::check_file(path.as_deref()),
         Ok(Role::Licenses) => {
             crate::licenses::print();
             ExitCode::SUCCESS

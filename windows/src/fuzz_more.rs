@@ -213,6 +213,13 @@ pub(crate) fn update_list(data: &[u8]) {
     });
     use ed25519_dalek::Signer;
     let _ = list::open(data, keys);
+    static PAIRS: OnceLock<list::Keys> = OnceLock::new();
+    let pairs = PAIRS.get_or_init(|| {
+        let v: serde_json::Value = serde_json::from_str(include_str!("../../docs/update-vectors.json")).unwrap();
+        let file = crate::update::tests::unbase64(v["paired"]["key_files"][0]["data"].as_str().unwrap());
+        list::Keys::parse_pairs(std::str::from_utf8(&file).unwrap())
+    });
+    let _ = list::open(data, pairs);
     let signature = key.sign(&[b"glide-update-v1\n", data].concat());
     let signed = [b"glide-update-v1 ", base64(&signature.to_bytes()).as_bytes(), b"\n", data].concat();
     if let Ok(l) = list::open(&signed, keys) {
@@ -222,7 +229,7 @@ pub(crate) fn update_list(data: &[u8]) {
         }
     }
     if let Ok(s) = std::str::from_utf8(data) {
-        let _ = (Version::parse(s), list::Keys::parse(s), crate::update::get::redirect("https://github.com/a/b", s));
+        let _ = (Version::parse(s), list::Keys::parse(s), list::Keys::parse_pairs(s), crate::update::get::redirect("https://github.com/a/b", s));
     }
     let m = list::Member { name: "Glide.exe".into(), size: 100_000, sha256: [0; 32] };
     let _ = crate::update::zip::take(data, &m);
@@ -358,6 +365,11 @@ mod seeded {
             all.push(data[from..].to_vec());
         }
         assert!(all.len() > 60, "{}", all.len());
+        for c in v["paired"]["cases"].as_array().unwrap().iter().chain(v["paired"]["key_files"].as_array().unwrap()) {
+            if let Some(data) = c["data"].as_str().filter(|s| !s.is_empty()) {
+                all.push(crate::update::tests::unbase64(data));
+            }
+        }
         each("update list", 38, &all, iters() / 40, update_list);
     }
 }

@@ -959,14 +959,7 @@ pub fn finish() -> ExitCode {
         crate::viewer_log!("update: RunOnce: {e}");
     }
     let end = if job.phase == Phase::Ready {
-        // Without the settings nobody knows which of the keys still count.
-        let signed = if policy() || app::msi_installed(&dir.join("Glide.exe")) {
-            Err("this copy is managed elsewhere".into())
-        } else {
-            store().ok_or_else(|| "the settings folder isn't available".to_string())
-                .and_then(|s| s.read(memory::PATIENCE).map_err(|e| format!("the settings can’t be read: {e}")))
-                .and_then(|m| p.signed(&job, &keys, &m))
-        };
+        let signed = check_prepared(&dir, &p, &job, &keys);
         let fine = once.map_err(|e| format!("Windows wouldn’t go on with it after a restart: {e}")).and(signed).and_then(|_| p.ready(&job).map_err(|e| e.to_string()));
         // Glide waits for this word before it leaves.
         let say = |what: &str| {
@@ -984,7 +977,7 @@ pub fn finish() -> ExitCode {
             return ExitCode::FAILURE;
         }
         say(READY);
-        match exchange(&dir, &p, &mut job) {
+        match exchange(&dir, &p, &mut job, &keys) {
             Ok(()) => prove_or_back(&dir, &p, &mut job),
             // Nothing was exchanged.
             Err(why) if job.phase == Phase::Ready => {
@@ -1045,9 +1038,27 @@ fn prove_or_back(dir: &Path, p: &Place, job: &mut Job) -> End {
     back(dir, p, job, why)
 }
 
-fn exchange(dir: &Path, p: &Place, job: &mut Job) -> Result<(), String> {
+fn check_prepared(dir: &Path, p: &Place, job: &Job, keys: &Keys) -> Result<(), String> {
+    if policy() || app::msi_installed(&dir.join("Glide.exe")) {
+        return Err("this copy is managed elsewhere".into());
+    }
+    if keys.paired() && job.from != crate::update::running() {
+        return Err("the update was prepared for another version".into());
+    }
+    // Without both stores nobody knows which keys still count.
+    let store = store().ok_or("the settings folder isn't available")?;
+    let memory = store.read(memory::PATIENCE).map_err(|e| format!("the settings can’t be read: {e}"))?;
+    p.signed(job, keys, &memory)
+}
+
+fn exchange(dir: &Path, p: &Place, job: &mut Job, keys: &Keys) -> Result<(), String> {
     if !all_gone(dir, END) {
         return Err("Glide was still running".into());
+    }
+    // The old app may have saved newer state while closing. The paired reader
+    // checks again here, before swap rechecks the files. Recovery needs no list.
+    if keys.paired() {
+        check_prepared(dir, p, job, keys)?;
     }
     p.swap(job, &swap::go).map_err(|e| format!("its files couldn’t be replaced: {e}"))
 }

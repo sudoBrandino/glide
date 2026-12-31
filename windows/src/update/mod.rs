@@ -7,7 +7,6 @@ pub mod flow;
 pub mod get;
 pub mod list;
 pub mod memory;
-#[cfg(test)]
 mod mldsa;
 pub mod proof;
 pub mod shown;
@@ -23,6 +22,10 @@ pub const KEYS_FILE: &str = include_str!("../../../packaging/update-keys.txt");
 /// The way to other keys is in no other build: tests/release-files.ps1 looks for `test_mark`'s text
 /// in the finished programs before they are published.
 pub fn keys() -> list::Keys {
+    #[cfg(feature = "test-hooks")]
+    if let Some(k) = crate::util::test_hook("GLIDE_TEST_UPDATE_PAIRS") {
+        return list::Keys::parse_pairs(&k);
+    }
     #[cfg(feature = "test-hooks")]
     if let Some(k) = crate::util::test_hook("GLIDE_TEST_UPDATE_KEYS") {
         return list::Keys::parse(&k);
