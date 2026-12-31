@@ -339,10 +339,13 @@ final class SessionTests: XCTestCase {
     }
 
     func testCopyGivesUp() throws {
-        let (_, c) = try session()
+        let (host, c) = try session()
         let got = expectation(description: "gave up")
         c.link.copy { XCTAssertTrue($0.isEmpty); got.fulfill() }
         wait(for: [got], timeout: 5)
+        // A disconnect would also give an empty result.
+        XCTAssertTrue(until(5) { host.log.contains("ClipboardSwitch off") }, host.log)
+        XCTAssertTrue(host.log.contains("Key usage=0x06 down"), host.log)
     }
 
     /// A decoder that starts slowly doesn't hold up the connection: keys go on, and it isn't given up.
@@ -558,9 +561,13 @@ final class SessionTests: XCTestCase {
     }
 
     func testKeepsNoPictureOfAComputerThatDoesNotSay() throws {
-        let (_, c) = try session()
+        let (host, c) = try session()
+        // Discarding the host ends the stream, sometimes before the first frame.
+        defer { withExtendedLifetime(host) {} }
+        let before = c.frames
         Thread.sleep(forTimeInterval: 6)
-        XCTAssertGreaterThan(c.frames, 0)
+        XCTAssertGreaterThan(c.frames, before, "\(c.state)\n\(c.log)\n\(host.log)")
+        XCTAssertEqual(c.state.phase, .streaming, "\(c.phases)")
         XCTAssertEqual(c.pictures, [])
     }
 
