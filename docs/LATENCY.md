@@ -1,15 +1,61 @@
 # Latency: instrumentation, ground truth, tuning
 
-This document describes how Glide measures its end-to-end latency, what was measured offline, and
-how to run the live glass-to-glass test. The wire format is in [`PROTOCOL.md`](PROTOCOL.md) §3.4.
+If a session feels slow, start here. The rest of this page describes how Glide measures latency, what was
+measured so far and how to run the live test.
+
+## When scrolling stutters or typing feels slow
+
+1. Open **Picture → Stats overlay** on Windows or Linux (**Ctrl+Alt+Shift+H**), or
+   **Controls → Stats Overlay** on Mac. Note your current settings so you can restore them.
+2. Use one display. Scroll the same page for 10 seconds, stop, then type a few letters.
+   Compare `fps`, `Mbps`, `rtt` and `decode` during motion and at rest. Low fps on a still
+   desktop is normal. Note the video dimensions beside **UDP** or **TCP**.
+3. Try one change below and repeat the test. Leave the window size alone unless you're
+   testing fullscreen. Restore your settings if the delay persists or text looks worse.
+   Glide remembers your bitrate choice.
+
+`rtt` is the latest ping round trip. `Mbps` measures incoming traffic, so it can't tell you
+how much bandwidth is free. Windows and Linux count video payload in that window. Mac counts
+stream traffic, which can include sound and files.
+
+On Windows and Linux, look for `enc`, `net` and `scan` on the main window's
+[optional timing line](#where-the-numbers-show-up). If it's absent, use the basic stats.
+
+| What you see | What to try |
+|---|---|
+| `rtt` climbs during scrolling, or `net` rises as more video arrives | Under **Picture → Video bitrate per display** (Mac **Controls → Video Bitrate**), try **Low latency** (6 Mbps per display). Motion may look softer. If that helps, try **Balanced** (20 Mbps) for more detail. |
+| `rtt` stays high even at rest | Compare Wi-Fi with Ethernet if available. Check idle `rtt` on each before changing picture quality. |
+| `fps` falls during motion while `decode` or `enc` rises | [Compare `decode` with the frame time](#is-decoding-too-slow). For a large picture, try **Stream resolution → Up to 1920 wide** under **Picture** or **Controls**. Check that the video dimensions actually shrink. Fewer pixels can ease work at both ends but soften small text. Linux offers this with hardware decoding. |
+| `scan` rises while the other timings stay steady | On Windows, compare windowed and fullscreen (**F11**). Check whether the video size changed too. |
+
+A dash means a measurement is unavailable. Medians can hide brief stalls. Neither ping nor
+video timing measures the full delay from a keystroke to the visible result. See the
+[picture quality guide](USER_GUIDE.md#choosing-between-responsiveness-and-detail) for other settings.
+
+### Is decoding too slow?
+
+Compare `decode` with the time each frame has, 1000 ÷ fps: 16.7 ms at 60 fps, 33.3 ms at 30.
+Do this only while the picture keeps moving, at about 20 fps or more. On a still desktop few
+frames arrive, and their decode times say nothing about motion. It matters which rate you use:
+
+- **Measured rate:** `fps` in the stats overlay, **Actual** on iPhone and iPad. If `decode` stays close to
+  or above this time, decoding takes about as long as the frames are apart.
+- **Requested limit:** "up to … fps" on a Mac, **Requested** on iPhone and iPad. This tells you whether the
+  device could keep up if the host sent that many frames. The host may send fewer, which leaves
+  more time for each. Windows and Linux don't show the limit.
+
+If decoding is slow, try a smaller stream resolution. On a Mac you can also lower **Controls → Frame Rate**.
+iPhone and iPad have both under **Settings → Quality and sound**, for new sessions. A high number doesn't prove
+that frames were dropped: decoding one frame can overlap the next.
 
 ## Summary of results
 
-Measured on an M3 Pro host with an RTX 5070 Ti viewer.
+The Mac encoder tests used an M3 Pro. The offscreen Windows viewer tests used an RTX 5070 Ti.
 
 **Encode time on the host:** base layer, HEVC 4:2:0, **normal rate control (the default)**.
-Low-latency rate control is opt-in with `GLIDE_LL=1`. Offline at 2560×1440 it was about 3.5 ms
-slower and produced a softer picture (`glide-host --encode-bench`, [`LATENCY.md`](LATENCY.md)).
+The host's low-latency rate control (`GLIDE_LL=1`) is separate from the viewer's **Low latency**
+bitrate preset. Offline at 2560×1440 this encoder option was about 3.5 ms
+slower and produced a softer picture (see the [offline encoder tests](#encoder-hypothesis-c-and-a-new-finding)).
 
 | Output | Continuous motion (≥ 20 fps) | Isolated frame after idle (≤ 5 fps), e.g. one keystroke |
 |---|---|---|
@@ -17,9 +63,9 @@ slower and produced a softer picture (`glide-host --encode-bench`, [`LATENCY.md`
 | 3840×2160 | ~22 ms | ~24 ms (one change every 100 ms) |
 
 With two frames in flight (the default), capture → encoded at 3840×2160 and
-60 fps is about 24 ms p50 and keeps up with 60 fps of full-screen motion. 1080p and 1440p keep up
-with 120 fps. In fast mode the host captures at 2560 px wide while the encoder can't keep up at
-4K (`glide-host --encode-bench 4 --matrix`, [`LATENCY.md`](LATENCY.md#capture-size-frames-in-flight-and-frame-rate)).
+60 fps is about 24 ms p50 and keeps up with 60 fps of full-screen motion. At a target of
+120 fps, the [offline capture-size test](#capture-size-frames-in-flight-and-frame-rate)
+reached about 120 fps at 1080p, 112 at 1440p and 90 at 4K.
 
 The encoder PTS is now a frame counter at the nominal rate. With wall-clock timestamps,
 VideoToolbox's real-time mode paced itself by the gap since the previous frame, so the first
@@ -42,19 +88,14 @@ measurements, before the PTS change):
 | HEVC 4:4:4 every frame ("sharp" mode) | 27.7 / 42.5 ms |
 | any config, 2 frames in flight, low-latency RC | +10–20 ms (queueing); with normal RC two in flight is faster (see above) |
 
-**Latency breakdown.** Every frame carries a per-stage breakdown. It shows up in:
-
-- the viewer HUD
-- the host log and menu bar
-- `--bench`
-
-A block-code test pattern measures true glass-to-glass latency. The live LAN glass-to-glass run is still pending.
+The live LAN glass-to-glass run is still pending. The [offline results](#offline-evidence)
+cover individual stages and a mock stream without screen scan-out.
 
 ## What is measured
 
-Each video frame gets timestamps at every stage of the pipeline. The host stamps its stages with
-its own clock and sends them to the viewer in a `FrameTiming` message (0x81) right after the
-frame. The viewer adds its own stamps and joins the two sets by `frame_id`. Host times are
+When the viewer requests timing, the Mac host sends its timestamps for the main stream in
+[`FrameTiming` messages](PROTOCOL.md#34-latency-instrumentation-v14) (0x81).
+The viewer adds its own stamps and joins the two sets by `frame_id`. Host times are
 converted to viewer time with the Ping/Pong clock estimate (see [Clock sync](#clock-sync)).
 
 | Stage | From → to | Clock | Where it is stamped |
@@ -115,22 +156,27 @@ estimate with drift tracking**:
 
 ## Where the numbers show up
 
-**Viewer HUD (Ctrl+Alt+Shift+H).** A new line shows the p50 over the last 2 s:
+**Windows and Linux viewers.** When the host sends frame timings, the main window's
+stats overlay shows the median (p50) for each stage over the last two seconds.
 
 ```
 lat p50  enc 10.2  net 1.3  dec 0.2  scan 6.9  glass 21.6 ms
 ```
 
 - `enc` is capture → encoded (host).
-- `net` is enqueued → received.
-- `dec` is decode.
-- `scan` is `Present()` → scan-out.
-- `glass` is capture → scan-out. Without frame statistics, the label is `→present` instead.
+- `net` estimates the time from enqueue to receipt of the whole frame, including transfer time.
+- `dec` is median decode time. The separate `decode` beside fps is an average. On Windows
+  the GPU may still be working when this timer stops.
+- `scan` is the time from submitting the picture to reported display (DXGI on Windows,
+  Wayland presentation feedback on Linux).
+- `glass` estimates capture → scan-out when most samples have display timestamps. Otherwise
+  `→present` ends at submission. Glide calculates the total per frame. The stage medians
+  needn't add up to that total.
 
-In latency test mode, a second line shows the ground truth.
+In Windows latency test mode, a second line shows the test pattern measurement.
 
-**Viewer → host.** The Windows viewer asks for per-frame timing (`LatencyEnable`) only while
-its HUD or the latency test is on, and turns it off again when both are off, so the host doesn't
+**Viewer → host.** The Windows and Linux viewers ask for per-frame timing (`LatencyEnable`) only while
+the stats overlay or the Windows latency test is on, and turns it off again when both are off, so the host doesn't
 send a second record per video frame for nobody. While timing is on, every 2 s it sends a
 `LatencyReport` (0x82) with its p50s; when timing stops it sends one report with every field
 `0xFFFFFFFF` (not measured):
@@ -341,7 +387,7 @@ What changed because of it:
 - **Normal rate control stays the default.** Low-latency RC was slower at every size, sparse or
   continuous, and two to three times slower when pipelined. `GLIDE_LL=1` still opts in.
 - **120 fps cap** (`--fps` / `GLIDE_FPS`; the viewer's refresh rate caps it further). With two
-  in flight, 1080p and 1440p keep up with 120 fps. Native 4K reaches only about 90.
+  in flight, the test reached about 120 fps at 1080p, 112 at 1440p and 90 at native 4K.
 - **Fast and hybrid modes lower the frame rate, then the capture width, while the encoder can't
   keep up** (`CaptureSizeGovernor`): more than 15% of captures skipped during sustained motion,
   two 1 s windows in a row, takes one step. Above 60 fps the first step is 60 fps at the same
@@ -492,7 +538,7 @@ Every host restart drops the viewer for about 2 s; the viewer reconnects on its 
 
 ### 1. Instrumentation sanity check (no pattern)
 
-1. Press **Ctrl+Alt+Shift+H** and moves a window around for about 10 s. The HUD shows
+1. Press **Ctrl+Alt+Shift+H** and move a window around for about 10 s. The HUD shows
    `lat p50  enc …  net …  dec …  scan …  glass … ms`.
 2. On the Mac, the host log should show the viewer's report:
 
