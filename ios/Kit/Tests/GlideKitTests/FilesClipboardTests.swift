@@ -171,6 +171,8 @@ final class FilesClipboardTests: XCTestCase {
         c.link.enterForeground()
         host.freeze(false)
         XCTAssertEqual(copy(c)?.text, "new selection")
+        // The reply can beat the log reader. Wait for both copies to switch off before counting their keys.
+        XCTAssertTrue(until(5) { host.log.components(separatedBy: "ClipboardSwitch off").count - 1 >= 2 }, host.log)
         XCTAssertEqual(host.log.components(separatedBy: "Key usage=0x06 down").count - 1, 1, host.log)
     }
 
