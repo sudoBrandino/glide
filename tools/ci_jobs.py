@@ -30,11 +30,12 @@ def under(path, places):
     return False
 
 
+CI_TESTS = ["tools/test_ci_retry.py", "tools/test_ci_workflows.py"]
 # No job of ci.yml that can be skipped reads these, but for what READS names. `vectors`, which always runs,
-# checks the changelog, the licenses and the scripts; ios.yml checks ios/.
+# checks the changelog, the licenses and the scripts, and runs the two tests of the workflows; ios.yml checks ios/.
 NOBODY = ["*.md", "brand/", "site/", "ios/", ".github/ISSUE_TEMPLATE/", ".github/DISCUSSION_TEMPLATE/", ".github/codeql/",
           ".github/dependabot.yml", ".github/release.yml", ".github/CODEOWNERS", ".gitleaks.toml",
-          "tools/changelog.py", "tools/third_party.py", "tools/licenses/"]
+          "tools/changelog.py", "tools/third_party.py", "tools/licenses/", *CI_TESTS]
 # Mac tools and packaging. The unit tests also read install.sh.
 MAC_TOOLS = ["packaging/macos/", "packaging/mdm/", "packaging/homebrew/", "tools/compare.swift", "tools/display-mode.swift",
              "tools/disk_image.py", "tools/fill-mdm-profiles.sh", "tools/install-host.sh", "tools/mac-sign.sh",
@@ -160,6 +161,11 @@ def selftest():
         (host, "VERSION"),
         ("", "CHANGELOG.md", "docs/PROTOCOL.md", "changelog.d/x.md", "windows/README.md", ".github/workflows/codeql.yml"),
         ("", "ios/Kit/Package.swift", "site/index.html"),
+        ("", ".github/workflows/ci-retry.yml", *CI_TESTS),
+        (host, *CI_TESTS, "tools/mock_host.py"),
+        (host, "tools/test_ci_new.py"),
+        ("mac mac_tests", *CI_TESTS, "mac/Sources/glide-host/App.swift"),
+        ("rust windows exes", *CI_TESTS, "windows/src/win/app.rs"),
         ("mac mac_tests", "mac/Sources/glide-host/App.swift", "changelog.d/x.md"),
         ("mac mac_tests", "install.sh"),
         ("mac mac_tests rust", "mac/Package.swift"),
@@ -208,6 +214,10 @@ def selftest():
         assert not {"paths", "paths-ignore"}.intersection(workflow["on"][event] or {}), "CI OK must always report"
     assert "if" not in jobs["changes"] and "if" not in jobs["vectors"]
     assert jobs["ci-ok"]["if"] == "always()"
+    for test in CI_TESTS:
+        used = [(name, s) for name, job in jobs.items() for s in job["steps"] if test in json.dumps(s)]
+        assert [name for name, _ in used] == ["vectors"], f"only `vectors` may run {test}: a change to it runs nothing else"
+        assert not {"if", "continue-on-error"}.intersection(used[0][1]), f"`vectors` must always run {test}"
     for job in ("mac", "mac-tests"):
         assert "!inputs.without_mac" in jobs[job]["if"]
     assert rewritten(ci, ci) == set(), "ci.yml has a job that JOBS doesn't know"
