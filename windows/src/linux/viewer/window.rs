@@ -221,6 +221,8 @@ pub(super) struct State {
     entered: Option<u32>,
     /// It came in: it has the look of the window it came from.
     look_lost: bool,
+    /// The desktop leaves its shortcuts to this window.
+    shortcuts: bool,
     scroll: Scroll,
     xkb: Option<xkb::State>,
     outputs: Vec<Monitor>,
@@ -357,6 +359,7 @@ impl Window {
             shapes: globals.bind(&qh, 1..=1, ()).ok(),
             entered: None,
             look_lost: false,
+            shortcuts: false,
             scroll: Scroll::default(),
             xkb: None,
             outputs: bind_outputs(&globals, &qh),
@@ -543,6 +546,11 @@ impl Window {
         self.inhibitor.is_some()
     }
 
+    /// The desktop agreed to that. It doesn't say when it refuses.
+    pub fn has_shortcuts(&self) -> bool {
+        self.keeps_shortcuts() && self.st.shortcuts
+    }
+
     /// Asks the desktop to leave its own shortcuts to this window while it has the keyboard. False =
     /// the desktop doesn't offer that.
     pub fn keep_shortcuts(&mut self, on: bool) -> bool {
@@ -550,6 +558,7 @@ impl Window {
             i.destroy();
         }
         if on && self.inhibitor.is_none() {
+            self.st.shortcuts = false;
             self.inhibitor = self.inhibit.as_ref().map(|m| m.inhibit_shortcuts(&self.surface, &self.seat, &self.q.handle(), ()));
         }
         self.inhibitor.is_some() == on
@@ -737,6 +746,16 @@ impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ()> for State {
             s.resize(size, scale.max(1), qh);
             // The pointer's picture was made for the old scale.
             s.look_lost = true;
+        }
+    }
+}
+
+impl Dispatch<zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1, ()> for State {
+    fn event(s: &mut Self, _: &zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1, ev: zwp_keyboard_shortcuts_inhibitor_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match ev {
+            zwp_keyboard_shortcuts_inhibitor_v1::Event::Active => s.shortcuts = true,
+            zwp_keyboard_shortcuts_inhibitor_v1::Event::Inactive => s.shortcuts = false,
+            _ => {}
         }
     }
 }
@@ -1003,7 +1022,6 @@ delegate_noop!(State: wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
 delegate_noop!(State: zwp_idle_inhibit_manager_v1::ZwpIdleInhibitManagerV1);
 delegate_noop!(State: zwp_idle_inhibitor_v1::ZwpIdleInhibitorV1);
 delegate_noop!(State: zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1);
-delegate_noop!(State: ignore zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1);
 
 #[cfg(test)]
 mod tests {

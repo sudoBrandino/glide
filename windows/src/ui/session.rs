@@ -69,6 +69,9 @@ const CHARS: usize = 300;
 const ROWS: usize = 4;
 /// How wide the text on the card may be.
 const CARD_TEXT: f32 = 400.0;
+/// What stays free beside the card and a note in a very narrow window, and inside that card.
+const EDGE: f32 = 4.0;
+const TIGHT: f32 = 8.0;
 const LINES: usize = 24;
 const MOST: (usize, usize) = (8192, 4096);
 
@@ -294,24 +297,28 @@ impl Panels {
     /// (its center, in pixels). `most`: how wide it may be, in pixels.
     pub fn status(&mut self, s: &str, scale: f32, most: u32) -> (Picture, Option<(u32, u32)>) {
         let s = status(s);
-        let room = (most as f32 / scale - 2.0 * AROUND - 118.0).clamp(120.0, CARD_TEXT);
-        let mark = pos2(AROUND + 24.0 + 22.0, AROUND + 22.0 + 22.0);
+        let window = most as f32 / scale;
+        let beside = window - 2.0 * AROUND - 118.0;
+        // In a very narrow window the mark stands above the text, not beside it.
+        let tight = beside < 120.0;
+        let room = if tight { window - 2.0 * (EDGE + TIGHT) } else { beside.min(CARD_TEXT) };
+        let mark = Pos2::ZERO + Vec2::splat(AROUND + 22.0) + if tight { Vec2::splat(TIGHT) } else { vec2(24.0, 22.0) };
         let picture = self.picture(scale, |p, c| {
             // A narrow card is taller: what to do about it stands at the end.
             let rows = if room < CARD_TEXT { ((ROWS + 2) as f32 * CARD_TEXT / room).ceil() as usize } else { ROWS };
-            let head = wrapped_rows(p, &s.head, Type::Heading, c.text, room, rows);
+            let head = wrapped_rows(p, &s.head, if tight { Type::Label } else { Type::Heading }, c.text, room, rows);
             let rest: Vec<_> = s.rest.iter().map(|t| wrapped_rows(p, t, Type::Body, c.muted, room, rows)).collect();
             let wide = rest.iter().map(|g| g.size().x).fold(head.size().x, f32::max);
             let text_h = head.size().y + rest.iter().map(|g| g.size().y + 4.0).sum::<f32>();
-            let r = Rect::from_min_size(Pos2::ZERO + Vec2::splat(AROUND), vec2(24.0 + 44.0 + 18.0 + wide + 32.0, 44.0 + text_h.max(44.0)).ceil());
+            let size = if tight { vec2(wide.max(44.0) + 2.0 * TIGHT, 44.0 + text_h + 3.0 * TIGHT) } else { vec2(24.0 + 44.0 + 18.0 + wide + 32.0, 44.0 + text_h.max(44.0)) };
+            let r = Rect::from_min_size(Pos2::ZERO + Vec2::splat(AROUND), size.ceil());
             card(p, r, 16.0, c, 0.97);
             p.rect_filled(Rect::from_center_size(mark, Vec2::splat(44.0)), R_CARD, c.accent.gamma_multiply(0.18));
             if !s.busy {
                 icons::DESKTOP.draw(p, mark, 22.0, c.accent_ink);
             }
-            let x = mark.x + 22.0 + 18.0;
             // One or two short lines stand in the middle, beside the mark.
-            let mut y = r.top() + 22.0 + ((44.0 - text_h) / 2.0).max(0.0);
+            let (x, mut y) = if tight { (r.left() + TIGHT, mark.y + 22.0 + TIGHT) } else { (mark.x + 22.0 + 18.0, r.top() + 22.0 + ((44.0 - text_h) / 2.0).max(0.0)) };
             let h = head.size().y;
             p.galley(pos2(x, y), head, c.text);
             y += h;
@@ -340,7 +347,9 @@ impl Panels {
 
     /// What a shortcut or a menu item did, for a moment.
     pub fn note(&mut self, s: &str, scale: f32, most: u32) -> Picture {
-        let room = (most as f32 / scale - 2.0 * AROUND - 40.0).clamp(120.0, 520.0);
+        let window = most as f32 / scale;
+        // A very narrow window has no room for 120 points and the sides of the note.
+        let room = (window - 2.0 * AROUND - 40.0).clamp(120.0, 520.0).min(window - 36.0 - 2.0 * EDGE);
         let s = one_line(s);
         self.picture(scale, |p, c| {
             let g = wrapped_rows(p, &s, Type::Label, c.text, room, ROWS);
@@ -354,7 +363,8 @@ impl Panels {
     /// The numbers, the computer's name on top.
     pub fn stats(&mut self, lines: &[String], scale: f32, most: u32) -> Picture {
         const STEP: f32 = 19.0;
-        let room = (most as f32 / scale - 40.0).max(120.0);
+        // It stands away from the window's edge: 12 points on Linux, up to 24 pixels on Windows.
+        let room = most as f32 / scale - 28.0 - (24.0 / scale).max(12.0);
         let lines: Vec<String> = lines.iter().take(LINES).map(|l| one_line(l)).collect();
         self.picture(scale, |p, c| {
             let style = |i: usize| if i == 0 { (Type::Label, c.text) } else { (Type::Mono, c.text.gamma_multiply(0.88)) };
@@ -498,12 +508,55 @@ mod tests {
         }
     }
 
+    /// The narrowest window that Windows allows is 176 pixels wide inside, at 150 %.
+    #[test]
+    fn the_numbers_stay_in_a_narrow_window() {
+        let mut p = Panels::default();
+        let lines = ["Glide · Studio Mac", "session 00:00:23   video received 1.2 MB"].map(String::from);
+        for (scale, window) in [(1.0f32, 120), (1.25, 150), (1.5, 176), (1.5, 218), (2.0, 240), (3.0, 360)] {
+            let edge = (12.0 * scale).max(24.0) as u32;
+            let narrow = p.stats(&lines, scale, window);
+            save(&format!("session-stats-narrow-{scale}-{window}"), &narrow);
+            assert!(narrow.w + edge <= window + 1, "{scale}: {} of {window}", narrow.w);
+            // Shortened, not cut off: what comes after the "…" makes no difference.
+            let more = [lines[0].clone(), format!("{} and more", lines[1])];
+            assert!(p.stats(&more, scale, window).pixels == narrow.pixels, "{scale}: {window}");
+        }
+        assert!(p.stats(&lines, 1.5, 1920).w > 400, "a wide window shows all of it");
+    }
+
+    #[test]
+    fn the_card_and_notes_stay_in_a_narrow_window() {
+        let mut p = Panels::default();
+        let lost = "Connection lost — Reconnecting to Studio Mac… (it can also connect to this PC)";
+        for (scale, window) in [(1.0f32, 120), (1.5, 176), (1.5, 300), (1.0, 289), (1.0, 291), (2.0, 240), (3.0, 480)] {
+            let (card, at) = p.status(lost, scale, window);
+            save(&format!("session-narrow-card-{scale}-{window}"), &card);
+            let [x, y, w, h] = card.inner;
+            assert!(w + (2.0 * EDGE * scale) as u32 <= window + 2, "{scale}: {w} of {window}");
+            // The circle that turns is on it.
+            let (cx, cy) = at.unwrap();
+            let half = (14.0 * scale) as u32;
+            assert!(cx >= x + half && cx + half <= x + w && cy >= y + half && cy + half <= y + h, "{scale}, {window}: {cx}, {cy}");
+            // Its longest usual word isn't broken: one line, not two.
+            let word = |p: &mut Panels, s: &str| p.status(s, scale, window).0.h;
+            assert_eq!(word(&mut p, "Reconnecting"), word(&mut p, "Not"), "{scale}: {window}");
+            let idle = p.status("Not connected — press Enter", scale, window).0;
+            save(&format!("session-narrow-idle-{scale}-{window}"), &idle);
+            for note in ["Audio muted", "A display’s window couldn’t be opened"] {
+                let note = p.note(note, scale, window);
+                save(&format!("session-narrow-note-{scale}-{window}"), &note);
+                assert!(note.inner[2] + (2.0 * EDGE * scale) as u32 <= window + 2, "{scale}: {} of {window}", note.inner[2]);
+            }
+        }
+    }
+
     /// In a narrow window it has as much to say as in a wide one.
     #[test]
     fn the_card_says_it_all() {
         let mut p = Panels::default();
         let long = "HOST KEY CHANGED for studio-mac (now 8d66 e64c 4be5 188d). This could be an impersonation attempt. If you reset or reinstalled Glide, run “glide forget ADDRESS” in a terminal, then pair again";
-        for window in [320, 381, 1280] {
+        for window in [117, 289, 320, 381, 1280] {
             // Its last letter is there: without it the card looks different.
             let mut card = |s: &str| p.status(&format!("{s} — Reconnecting to studio-mac…"), 1.0, window).0.pixels;
             assert!(card(long) != card(&long[..long.len() - 1]), "{window}");

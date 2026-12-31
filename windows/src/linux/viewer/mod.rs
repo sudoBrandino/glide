@@ -53,7 +53,7 @@ use crate::viewer::{joysticks, pads, power};
 use crate::viewer::session::{self, Extras, Platform, RenderCmd, Session, Shared, SkSetup, Source, Start};
 use ask::{Command, Question, Request};
 use files::Files;
-use focus::Focus;
+use focus::{Focus, Shortcuts};
 use focused_clipboard::{Focused, Windows};
 use menu::OpenMenu;
 use keys::{Key, Keyboard, Outcome};
@@ -454,6 +454,7 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
         quit: false,
         told_shortcuts: false,
         focus: Focus::default(),
+        shortcuts: Shortcuts::default(),
         released: Cell::new(false),
         ours: 0,
         held: 0,
@@ -551,6 +552,7 @@ struct View {
     /// It was said that the desktop keeps its shortcuts.
     told_shortcuts: bool,
     focus: Focus,
+    shortcuts: Shortcuts,
     /// The host was told to let go of everything.
     released: Cell<bool>,
     /// Mouse buttons that went down on something of Glide's own, and those held on the other computer
@@ -813,8 +815,14 @@ impl View {
         let asks = w.question.is_some();
         w.window.blacken(self.met && !asks);
         // Not before there is a computer they could go to: GNOME asks the user, on top of the question about pairing.
-        // With several display windows, wait until each window has focus so GNOME doesn't stack its questions on top of each other.
-        let want_shortcuts = self.met && self.keyboard.captured && !asks && (w.window.keeps_shortcuts() || self.focus.window == Some(w.id));
+        // It asks about each window: only the one with the keyboard asks, and not while another's question is on its way.
+        if w.window.has_shortcuts() {
+            self.shortcuts.got(w.id);
+        }
+        let want_shortcuts = self.met
+            && self.keyboard.captured
+            && !asks
+            && (w.window.keeps_shortcuts() || self.focus.window == Some(w.id) && self.shortcuts.ask(w.id, Instant::now()));
         if !w.window.keep_shortcuts(want_shortcuts) && want_shortcuts && !std::mem::replace(&mut self.told_shortcuts, true) {
             crate::viewer_log!("this desktop doesn't hand over its shortcuts; keys it uses itself stay here");
         }

@@ -307,7 +307,13 @@ fn id(s: &'static str) -> Id {
     Id::NULL.with(("settings", s))
 }
 
-fn matches_shortcut(query: &str, keys: &str, spoken: &str, action: Hotkey, about: &str) -> bool {
+/// Whether the last of these keys is this letter.
+fn ends_with_key(keys: &str, letter: &str) -> bool {
+    keys.rsplit('+').next().is_some_and(|key| key.eq_ignore_ascii_case(letter))
+}
+
+/// `a_key`: the query is the key of one of the shortcuts.
+fn matches_shortcut(query: &str, a_key: bool, keys: &str, spoken: &str, action: Hotkey, about: &str) -> bool {
     if query.is_empty() {
         return true;
     }
@@ -325,9 +331,10 @@ fn matches_shortcut(query: &str, keys: &str, spoken: &str, action: Hotkey, about
     let text = format!("{keys} {spoken} {about} {names}").to_ascii_lowercase();
     let chord = query.contains('+') || ["ctrl ", "alt ", "shift "].iter().any(|k| query.starts_with(k));
     query.split(['+', ' ']).all(|word| {
-        // A single letter means the key, even if it also occurs in "Ctrl" or "Shift".
-        if (query == word || chord) && matches!(word.as_bytes(), [b'a'..=b'z']) {
-            keys.rsplit('+').next().is_some_and(|key| key.eq_ignore_ascii_case(word))
+        // A single letter means the key, even if it also occurs in "Ctrl" or "Shift". If there is no such key,
+        // it's the start of a word.
+        if (a_key || chord) && matches!(word.as_bytes(), [b'a'..=b'z']) {
+            ends_with_key(keys, word)
         } else {
             text.contains(word)
         }
@@ -1046,17 +1053,18 @@ impl Settings {
             });
             let query = self.shortcut_filter.trim().to_ascii_lowercase();
             let mut found = false;
-            for &(usage, action, about) in hotkeys::TABLE {
+            let (linux, has444) = (self.facts.system == System::Linux, self.facts.has444);
+            let here = |action: Hotkey| {
                 // The Linux viewer recognizes these chords but has no action for them yet.
-                if self.facts.system == System::Linux && matches!(action, Hotkey::CycleMode | Hotkey::LatencyTest | Hotkey::ToggleRelativeMouse) {
-                    continue;
-                }
-                if action == Hotkey::CycleMode && !self.facts.has444 {
-                    continue;
-                }
+                let missing = linux && matches!(action, Hotkey::CycleMode | Hotkey::LatencyTest | Hotkey::ToggleRelativeMouse);
+                !missing && (action != Hotkey::CycleMode || has444)
+            };
+            let shown = || hotkeys::TABLE.iter().filter(|(_, action, _)| here(*action));
+            let a_key = query.len() == 1 && shown().any(|(usage, ..)| ends_with_key(&hotkeys::accelerator(*usage), &query));
+            for &(usage, action, about) in shown() {
                 let keys = hotkeys::accelerator(usage);
                 let spoken = keys.replace('←', "Left arrow").replace('→', "Right arrow");
-                if !matches_shortcut(&query, &keys, &spoken, action, about) {
+                if !matches_shortcut(&query, a_key, &keys, &spoken, action, about) {
                     continue;
                 }
                 found = true;
@@ -1877,6 +1885,17 @@ pub(crate) mod tests {
             assert!(click(&mut w, &mut v, clear).is_empty());
             assert!(v.shortcut_filter.is_empty() && w.surface.ctx.memory(|m| m.has_focus(search)));
         }
+        // The first letter of a word isn't a key that doesn't exist: nobody hears "No matching shortcuts".
+        for (system, first) in [(System::Windows, "s"), (System::Linux, "s"), (System::Linux, "m")] {
+            v.facts.system = system;
+            w.frame(0.05, vec![Event::Text(first.into())], |ui| assert!(v.ui(ui).is_empty()));
+            let nodes = w.described(|ui| assert!(v.ui(ui).is_empty()));
+            assert_eq!(v.shortcut_filter, first);
+            assert!(nodes.iter().filter_map(|n| n.value()).filter(|s| s.starts_with("Ctrl+Alt+Shift+")).count() > 1, "{first}");
+            assert!(!nodes.iter().any(|n| n.value() == Some("No matching shortcuts")), "{first}");
+            assert!(press(&mut w, &mut v, Key::F, ctrl).is_empty());
+        }
+        v.facts.system = System::Windows;
         // Ctrl+F again starts a new search.
         w.frame(0.05, vec![Event::Text("mute".into())], |ui| assert!(v.ui(ui).is_empty()));
         assert!(press(&mut w, &mut v, Key::F, ctrl).is_empty());
