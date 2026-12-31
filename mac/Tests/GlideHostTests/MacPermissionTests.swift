@@ -82,7 +82,7 @@ import Testing
             let v = OperatingSystemVersion(majorVersion: major, minorVersion: minor, patchVersion: 0), p = MacPermission.control(on: v)
             #expect(!MacPermission.screen(on: v).clearsFirst)
             #expect(p.clearsFirst == (p.steps.first?.button == "+"), "Glide is added there in any case")
-            for q in [p, .screen(on: v)] where !q.steps.isEmpty && !q.clearsFirst { #expect(q.note?.contains(MacPermission.alreadyOn) == true) }
+            if !p.steps.isEmpty && !p.clearsFirst { #expect(p.note?.contains(MacPermission.alreadyOn) == true) }
         }
     }
 
@@ -104,6 +104,17 @@ import Testing
         for major in [14, 26, 27, 28] {
             let p = MacPermission.screen(on: .init(majorVersion: major, minorVersion: 3, patchVersion: 0))
             #expect(p.why.contains("Switch on Glide") && p.why.contains("drag") == p.steps.isEmpty && p.steps.isEmpty == (major < 27))
+        }
+    }
+
+    @Test func screenRepairPointsToTheRunningCopy() throws {
+        for major in [15, 26, 27, 28] {
+            let v = OperatingSystemVersion(majorVersion: major, minorVersion: 3, patchVersion: 0)
+            let screen = MacPermission.screen(on: v)
+            let note = try #require(screen.note)
+            #expect(note.contains("Already on?") && note.contains("another copy") && note.contains("this copy"))
+            #expect(note.contains("−") && note.contains("+") && !note.contains("Applications"))
+            #expect(MacPermission.screen(on: v, installer: true).note == note)
         }
     }
 

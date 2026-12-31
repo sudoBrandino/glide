@@ -33,7 +33,7 @@ final class PermissionDragHelper {
         guard !retry else { return }
         let alert = NSAlert()
         alert.messageText = "Couldn’t open \(permission.name)"
-        alert.informativeText = "Open \(permission.path) and choose Glide in Applications."
+        alert.informativeText = "Open \(permission.path) and choose the copy of Glide you’re running."
         alert.runModal()
     }
 
@@ -190,6 +190,25 @@ private final class KeyPanel: NSPanel {
     override var canBecomeKey: Bool { true }
 }
 
+/// The list can show an older Glide as allowed. Reveal the running bundle without
+/// guessing its location or printing a private path in the permission instructions.
+struct ScreenRecordingRepair: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if Instance.isAppBundle, !Instance.isTranslocated, !MoveToApplications.isNeeded {
+                if let note = MacPermission.screen.note { Text(note) }
+                Button("Show This Copy in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+                }
+                .buttonStyle(.link)
+            } else {
+                Text("Quit Glide and open Glide.app from Applications before allowing Screen Recording.")
+            }
+        }
+        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 /// What to click. Narrow, so that it fits beside System Settings on a small screen.
 struct PermissionSteps: View {
     let permission: MacPermission
@@ -213,7 +232,9 @@ struct PermissionSteps: View {
                 }
                 .accessibilityElement(children: .ignore).accessibilityLabel("\(i + 1). \(step.text)")
             }
-            if let note = permission.note {
+            if permission.pane == MacPermission.screen.pane {
+                ScreenRecordingRepair()
+            } else if let note = permission.note {
                 Text(note).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Button(button, action: action).keyboardShortcut(.defaultAction).accessibilityHint(permission.path)

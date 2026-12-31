@@ -133,9 +133,13 @@ public struct MacPermission: Equatable, Sendable {
     public static func screen(on v: OperatingSystemVersion, installer: Bool = false) -> MacPermission {
         let name = "Screen Recording", why = "Needed to show this Mac's screen on the other computer. Switch on Glide in the list that opens"
         let pane = "Privacy_ScreenCapture"
-        if v.majorVersion < 27 { return .init(name: name, pane: pane, steps: [], title: "Glide not in the list?", why: why + ", or drag it in if it isn't listed.") }
+        let repair = "Already on? The entry may be for another copy or an older version. Select Glide, click −, then click + and choose this copy."
+        if v.majorVersion < 27 {
+            return .init(name: name, pane: pane, steps: [], title: "Add this copy of Glide",
+                         why: why + ", or drag it in if it isn't listed.", note: repair)
+        }
         return .init(name: name, pane: pane, steps: [switchOn, Step("If asked, click", installer ? "Later" : "Quit & Reopen")], title: allow, why: why + ".",
-                     note: alreadyOn + " Not in the first list? Click + below it and choose Glide in Applications.")
+                     note: repair + " Not listed? Use + below the first list.")
     }
 
     /// Optional. The viewer can still send ordinary keystrokes through its local event monitor.
