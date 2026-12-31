@@ -1,5 +1,8 @@
 # Latency: instrumentation, ground truth, tuning
 
+If a session feels slow, start here. The rest of this page describes how Glide measures latency, what was
+measured so far and how to run the live test.
+
 ## When scrolling stutters or typing feels slow
 
 1. Open **Picture → Stats overlay** on Windows or Linux (**Ctrl+Alt+Shift+H**), or
@@ -22,12 +25,28 @@ On Windows and Linux, look for `enc`, `net` and `scan` on the main window's
 |---|---|
 | `rtt` climbs during scrolling, or `net` rises as more video arrives | Under **Picture → Video bitrate per display** (Mac **Controls → Video Bitrate**), try **Low latency** (6 Mbps per display). Motion may look softer. If that helps, try **Balanced** (20 Mbps) for more detail. |
 | `rtt` stays high even at rest | Compare Wi-Fi with Ethernet if available. Check idle `rtt` on each before changing picture quality. |
-| `fps` falls during motion while `decode` or `enc` rises | For a large picture, try **Stream resolution → Up to 1920 wide** under **Picture** or **Controls**. Check that the video dimensions actually shrink. Fewer pixels can ease work at both ends but soften small text. Linux offers this with hardware decoding. |
+| `fps` falls during motion while `decode` or `enc` rises | [Compare `decode` with the frame time](#is-decoding-too-slow). For a large picture, try **Stream resolution → Up to 1920 wide** under **Picture** or **Controls**. Check that the video dimensions actually shrink. Fewer pixels can ease work at both ends but soften small text. Linux offers this with hardware decoding. |
 | `scan` rises while the other timings stay steady | On Windows, compare windowed and fullscreen (**F11**). Check whether the video size changed too. |
 
 A dash means a measurement is unavailable. Medians can hide brief stalls. Neither ping nor
 video timing measures the full delay from a keystroke to the visible result. See the
 [picture quality guide](USER_GUIDE.md#choosing-between-responsiveness-and-detail) for other settings.
+
+### Is decoding too slow?
+
+Compare `decode` with the time each frame has, 1000 ÷ fps: 16.7 ms at 60 fps, 33.3 ms at 30.
+Do this only while the picture keeps moving, at about 20 fps or more. On a still desktop few
+frames arrive, and their decode times say nothing about motion. It matters which rate you use:
+
+- **Measured rate:** `fps` in the stats overlay, **Actual** on iPhone and iPad. If `decode` stays close to
+  or above this time, decoding takes about as long as the frames are apart.
+- **Requested limit:** "up to … fps" on a Mac, **Requested** on iPhone and iPad. This tells you whether the
+  device could keep up if the host sent that many frames. The host may send fewer, which leaves
+  more time for each. Windows and Linux don't show the limit.
+
+If decoding is slow, try a smaller stream resolution. On a Mac you can also lower **Controls → Frame Rate**.
+iPhone and iPad have both under **Settings → Quality and sound**, for new sessions. A high number doesn't prove
+that frames were dropped: decoding one frame can overlap the next.
 
 ## Summary of results
 
@@ -156,8 +175,8 @@ lat p50  enc 10.2  net 1.3  dec 0.2  scan 6.9  glass 21.6 ms
 
 In Windows latency test mode, a second line shows the test pattern measurement.
 
-**Viewer → host.** The Windows viewer asks for per-frame timing (`LatencyEnable`) only while
-its HUD or the latency test is on, and turns it off again when both are off, so the host doesn't
+**Viewer → host.** The Windows and Linux viewers ask for per-frame timing (`LatencyEnable`) only while
+the stats overlay or the Windows latency test is on, and turns it off again when both are off, so the host doesn't
 send a second record per video frame for nobody. While timing is on, every 2 s it sends a
 `LatencyReport` (0x82) with its p50s; when timing stops it sends one report with every field
 `0xFFFFFFFF` (not measured):

@@ -1,6 +1,6 @@
 # Display management on a Mac host
 
-By default, **Display Mode → Automatic** keeps the Mac’s physical resolution and the viewer
+By default, **Display Mode → Automatic** keeps the Mac's physical resolution and the viewer
 scales the picture. With no physical display online, Glide normally creates a
 [virtual display](VIRTUAL_DISPLAY.md).
 
@@ -8,17 +8,17 @@ scales the picture. With no physical display online, Glide normally creates a
 
 A wide desktop fitted into a taller window leaves bars above and below. A narrower desktop
 leaves bars at the sides. To see the whole desktop with smaller bars, turn the device or
-reshape the viewer window to match the desktop’s proportions.
+reshape the viewer window to match the desktop's proportions.
 
 - **Edges cut off on iPhone or iPad?** Choose **More → Whole picture**. To enlarge the picture,
   pinch or choose **Zoom in** or **Fill height** when offered. Pan to see the edges. These
   controls change your view without requesting a new Mac display mode.
 - **Higher stream resolution still leaves bars?** On Automatic with a physical monitor,
-  **Stream resolution** limits video detail and preserves the desktop’s shape.
-- **Want to change the Mac’s resolution?** In a desktop viewer, open **Display Mode** on
-  Mac or **Mac display mode** on Windows. **Crisp**, **Retina** and **Smooth** can switch
+  **Stream resolution** limits video detail and preserves the desktop's shape.
+- **Want to change the Mac's resolution?** In a desktop viewer, open **Display Mode** on
+  Mac or **Mac display mode** on Windows and Linux. **Crisp**, **Retina** and **Smooth** can switch
   the monitor to a supported mode for this session. An exact fit depends on the monitor.
-  Check the current mode under **Display Mode → Mac display** in the host’s Glide menu.
+  Check the current mode under **Display Mode → Mac display** in the host's Glide menu.
 
 ## Match iPad
 
@@ -27,36 +27,36 @@ When the picture is on the iPad itself, open **More → Match iPad**.
 - **Resize this Mac display…** asks macOS to fit your current desktop to the window. The
   monitor may flash and windows may move. **Match iPad and remember** saves the choice for
   this pairing and display. The resolution change is temporary.
-- **Fit virtual display** resizes Glide’s existing virtual desktop with 2× backing. To add
-  one alongside a monitor, open Glide’s **Settings → Display** on the Mac. Enable
+- **Fit virtual display** resizes Glide's existing virtual desktop with 2× backing. To add
+  one alongside a monitor, open Glide's **Settings → Display** on the Mac. Enable
   **Use a virtual display sized to the viewer**, choose **Add a Virtual Display** and reconnect.
 - **Fit whole desktop** stops matching and scales the picture locally, even on older hosts.
   **Use default zoom** stops matching and returns to your usual zoom preference.
 
 **Bars after rotation or Split View?** With matching enabled, Glide waits 0.8 seconds for
 the usable window size to settle, then requests a desktop based on its size in points.
-Turning the iPad doesn’t rotate the Mac monitor. The keyboard, pinch zoom and stream quality
-don’t trigger a new [match request](PROTOCOL.md#33-display-preference-v13).
+Turning the iPad doesn't rotate the Mac monitor. The keyboard, pinch zoom and stream quality
+don't trigger a new [match request](PROTOCOL.md#33-display-preference-v13).
 
-**No matching mode?** A physical screen needs a readable mode within 3% of the window’s aspect ratio.
+**No matching mode?** A physical screen needs a readable mode within 3% of the window's aspect ratio.
 Even a match can leave small margins. A 1024×768 desktop in 1024×748 usable points leaves about
 13 points on each side. If no mode fits, Glide shows the whole desktop and retries when the
 window shape changes. Try landscape or a wider window.
 
-**Resize option missing?** Check that you can control the Mac desktop, the display isn’t
-mirrored and **Display Mode** isn’t **Don't Change**. Physical matching also requires
+**Resize option missing?** Check that you can control the Mac desktop, the display isn't
+mirrored and **Display Mode** isn't **Don't Change**. Physical matching also requires
 **Restore Mode on Disconnect** and pauses after a manual mode change. Fixed-size virtual
-displays can’t follow the window.
+displays can't follow the window.
 
 ## Wrong monitor or missing windows
 
 Choose the monitor by name in **Displays** on iPhone or iPad, **Display** in a desktop
-viewer, or **Streamed Display** in Glide’s menu bar on the Mac. Turn off **Show All Displays**
+viewer, or **Streamed Display** in Glide's menu bar on the Mac. Turn off **Show All Displays**
 to return to one viewer window. A virtual display is a separate workspace. Select the original
 monitor to find your windows, or move them to the virtual display on the Mac.
 
 Switching monitors ends the old iPad match. Choose **Resize this Mac display…** again
-for the new monitor. On desktop, Glide applies the session’s display mode to the new screen.
+for the new monitor. On desktop, Glide applies the session's display mode to the new screen.
 
 ## Return the Mac to normal
 
@@ -66,13 +66,13 @@ for the new monitor. On desktop, Glide applies the session’s display mode to t
   enabled (the default). Choose **Automatic** while connected to restore now, or disconnect
   and allow 10 seconds for a possible reconnect. **Don't Change** leaves the current mode
   in place until then.
-- **Still at the wrong resolution?** Reconnect the original monitor if needed. In the Mac’s
+- **Still at the wrong resolution?** Reconnect the original monitor if needed. In the Mac's
   Glide menu, choose **Display Mode → Restore … Now** if a saved mode is listed. Otherwise
   choose the resolution in **System Settings → Displays**. Glide respects manual changes.
 - **Still seeing an extra display?** Choose **Settings → Display → Use Physical Displays**
   in Glide on the Mac and disconnect. Allow 10 seconds by default. With a physical screen
   online, you can also choose **Virtual Display → Remove Virtual Display Now** when idle.
-  Glide normally keeps a headless Mac’s only screen.
+  Glide normally keeps a headless Mac's only screen.
 
 ## Why: the bug this replaces
 
@@ -115,14 +115,14 @@ physical displays attached). What its documentation says, and what Glide takes f
   "Same as remote computer" ([How do I prevent Jump from changing my screen
   resolution][jump-noresize]). Glide's default for **physical** displays is that second setting:
   the viewer fits the picture, and the host can scale the capture down to meet stream and
-  codec limits (`ViewSizeLimits.captureSize`). Glide’s virtual display matches the viewer’s
-  resolution by default. Changing a physical display’s mode (Crisp, Retina, Smooth or
+  codec limits (`ViewSizeLimits.captureSize`). Glide's virtual display matches the viewer's
+  resolution by default. Changing a physical display's mode (Crisp, Retina, Smooth or
   Match iPad) is opt-in.
 - **Privacy Mode (curtain).** Jump's Privacy Mode "blanks out the host machine's physical displays
   and blocks inputs from physical keyboard and mice attached to the machine", and "will also
   automatically lock computer after a user's remote session ends"; it is turned on from the
   viewer with **Remote ▸ Privacy Mode** ([Privacy Mode for Fluid][jump-privacy]). It is a separate
-  feature from choosing which display to stream. Glide’s **Hide this Mac’s screen** is also
+  feature from choosing which display to stream. Glide's **Hide this Mac's screen** is also
   separate from fitting the picture or switching monitors.
 
 [jump-display]: https://support.jumpdesktop.com/hc/en-us/articles/45768818796813-General-Using-the-Display-menu-and-virtual-displays-in-Fluid-sessions
@@ -132,9 +132,14 @@ physical displays attached). What its documentation says, and what Glide takes f
 
 ## Glide's implementation
 
+**The rule:** Glide never mirrors, rearranges or re-modes a physical display on its own. It creates a
+virtual display by itself only while the Mac is **headless**: no physical display is online, for example a
+Mac mini with no monitor or a MacBook with its lid closed. Anything else is an explicit choice, and Glide
+restores what it changed on disconnect by default.
+
 ### Which display is streamed
 
-These defaults assume virtual displays are enabled and the viewer hasn’t selected a display.
+These defaults assume virtual displays are enabled and the viewer hasn't selected a display.
 
 | Displays online on the Mac | `whenMonitorAttached` | What Glide streams | Changed on the Mac |
 | --- | --- | --- | --- |

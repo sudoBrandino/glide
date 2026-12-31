@@ -20,15 +20,15 @@ On iPhone or iPad, open **Session controls → More → Send keys** to send a sh
 
 ## Find a computer
 
-- **Windows and Linux** — Use **Tab** and **Shift+Tab** to move between controls.
+- **Windows and Linux:** use **Tab** and **Shift+Tab** to move between controls.
   A focus outline appears as you use the keyboard. Press **Ctrl+F** and type a name.
   With one match, press **Enter** to connect. With several, use **Up** or **Down**
   to move the selection first. **Esc** clears a nonempty search and keeps focus in
   the field.
-- **Mac** — Press **Command+F** to search, then **Down** to move focus into the list.
+- **Mac:** press **Command+F** to search, then **Down** to move focus into the list.
   **Return** connects to the selection. **Esc** clears the search and returns focus
   to the list. **Command+Shift+F** toggles the favorites filter.
-- **iPhone and iPad** — With a hardware keyboard, press **Command+F** to search saved
+- **iPhone and iPad:** with a hardware keyboard, press **Command+F** to search saved
   computers. **Command+Shift+F** toggles favorites in search. **Return** connects
   only when the text you typed matches one computer.
 
@@ -38,16 +38,17 @@ Glide streams a picture of the remote desktop. Labels describe Glide's own contr
 A local screen reader doesn't receive the labels inside remote apps. To enlarge text
 in those apps, adjust zoom or text size on the other computer.
 
-- **Windows** — Screen reader labels identify the computer, as in “Connect to MacBook Pro”.
+- **Windows:** screen reader labels identify the computer, as in “Connect to MacBook Pro”.
   The computer list and settings follow Windows **Text size**, up to 225%.
-- **Linux** — Glide reads GNOME's `text-scaling-factor` through `gsettings` when
+- **Linux:** Glide reads GNOME's `text-scaling-factor` through `gsettings` when
   available, up to 200%. Glide doesn't expose the computer list or settings to
   Linux screen readers.
-- **Mac** — Computer rows include the name, computer type and status in their labels.
+- **Mac:** computer rows include the name, computer type and status in their labels.
   Some list text uses fixed font sizes.
-- **iPhone and iPad** — The remote screen has a single label and a value such as
+- **iPhone and iPad:** the remote screen has a single label and a value such as
   “Trackpad mode”. At Dynamic Type accessibility sizes, the list uses one column.
   The stats overlay limits text growth. To enlarge the picture here, use
   [Zoom in or Fill height](USER_GUIDE.md#see-the-whole-desktop-without-swiping).
 
-This guide is based on the app code. Full keyboard and screen reader coverage is unverified.
+Not every window has been tried with a screen reader or with the keyboard alone. If something can't be
+reached or read out, [open an issue](https://github.com/sudoBrandino/glide/issues/new/choose).

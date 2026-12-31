@@ -285,7 +285,7 @@ blocked. If only a Mac can reach your PC, and not the other way round, the Mac c
 | Using Glide | How it's built |
 |---|---|
 | [Install guide](docs/INSTALL.md) | [Architecture](docs/ARCHITECTURE.md) |
-| [User guide](docs/USER_GUIDE.md) · [Keyboard navigation, screen readers and larger text](docs/ACCESSIBILITY.md) | [Protocol](docs/PROTOCOL.md) and [threat model](docs/THREAT_MODEL.md) |
+| [User guide](docs/USER_GUIDE.md): features, settings, troubleshooting. Also [sending files](docs/FILE_TRANSFERS.md) and [accessibility](docs/ACCESSIBILITY.md) | [Protocol](docs/PROTOCOL.md) and [threat model](docs/THREAT_MODEL.md) |
 | [Tailscale](docs/TAILSCALE.md) | [Latency](docs/LATENCY.md): measurements and method |
 | [Displays](docs/DISPLAY_MANAGEMENT.md) and the [virtual display](docs/VIRTUAL_DISPLAY.md) | [Building from source](docs/BUILDING.md) |
 | Using [a Windows PC from a Mac](docs/WINDOWS_HOST.md), and [Linux](docs/LINUX_HOST.md) (preview) | [Windows app reference](windows/README.md) |

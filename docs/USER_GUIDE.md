@@ -14,10 +14,11 @@ Linux can be either. iPhone and iPad are viewers. Start with [installation](INST
 - [The Windows viewer](#the-windows-viewer)
 - [Game controllers, touch and pen](#game-controllers-touch-and-pen)
 - [Wake, lock, restart and hide the screen](#wake-lock-restart-and-hide-the-screen)
-- [File transfer](#file-transfer)
+- [File transfer](#file-transfer), and [recovering one that stopped](FILE_TRANSFERS.md#recover-a-transfer)
 - [Which side connects](#network-model)
 - [Mac permissions, configuration file and flags](#mac-reference)
-- [Troubleshooting](#troubleshooting)
+- [Troubleshooting](#troubleshooting), and [black bars, the wrong monitor or a changed resolution on a Mac](DISPLAY_MANAGEMENT.md)
+- [Keyboard navigation, screen readers and larger text](ACCESSIBILITY.md)
 
 New versions of Glide, on this computer and on the one you control: [Update](INSTALL.md#5-update).
 
@@ -57,12 +58,12 @@ Keep Glide on a network you trust, and don't forward its port to the internet.
 
 In **Computers**, search by name or address. On a desktop, you can also search by group.
 
-- **Windows and Linux** — Press **Ctrl+F**. Combine words in any order, even with **Favorites**
+- **Windows and Linux:** press **Ctrl+F**. Combine words in any order, even with **Favorites**
   on. For example, `work 100.64` can match a saved name and part of its Tailscale address. Press
   **Enter** to connect to a single match. If several match, select one with the arrow keys first.
-- **Mac** — Press **⌘F**. **Escape** in the field or filtered list clears the search and returns
+- **Mac:** press **⌘F**. **Escape** in the field or filtered list clears the search and returns
   to the selected computer without changing **Favorites only**.
-- **iPhone and iPad** — Tap **Find a Computer** (magnifying glass) or press **⌘F**. Combine parts
+- **iPhone and iPad:** tap **Find a Computer** (magnifying glass) or press **⌘F**. Combine parts
   of the saved name and address in any order, such as `studio 192.168`. Tap the star for favorites
   only. Tap a result to connect, or press **Return** when your search has just one match.
 
@@ -269,12 +270,13 @@ for future connections. On iPhone and iPad, [adjust resolution and frame rate](#
 | High detail | 60 Mbps | For fine detail in motion on a fast network. If input starts to lag, lower the target. |
 
 Actual traffic varies with the scene and connection. Open the stats overlay to check the current
-rate and delay. See [how Glide measures latency](LATENCY.md).
+rate and delay. If scrolling stutters or typing lags, see
+[what the numbers tell you](LATENCY.md#when-scrolling-stutters-or-typing-feels-slow).
 
-- **Windows and Linux** — Choose **Picture → Stats overlay** or press **Ctrl+Alt+Shift+H**.
+- **Windows and Linux:** choose **Picture → Stats overlay** or press **Ctrl+Alt+Shift+H**.
   The **session** clock shows elapsed time across all windows (hours, minutes, seconds).
   The **video received** total counts only that window's video bytes. Both reset on reconnect.
-- **Mac** — Choose **Controls → Stats Overlay**. **Stream received** shows the data received
+- **Mac:** choose **Controls → Stats Overlay**. **Stream received** shows the data received
   for that window's current stream.
 
 If the computer struggles to show a large picture, try a smaller **Stream resolution** too.
@@ -439,7 +441,8 @@ screen. Both apply at once.
 
 ## File transfer
 
-Files and folders go both ways over the session's encrypted connection ([PROTOCOL.md §6](PROTOCOL.md)):
+Files and folders go both ways over the session's encrypted connection ([PROTOCOL.md §6](PROTOCOL.md)).
+For the short version, and what to do when a transfer stops, see [Sending and recovering files](FILE_TRANSFERS.md).
 
 - **From a PC to a Mac it controls:** drag files or folders from Explorer onto the Glide window, or use the Glide menu's
   *Files ▸ Send files to the Mac…* / *Send folder to the Mac…* (multi-select pickers). They land in
@@ -475,9 +478,9 @@ Files and folders go both ways over the session's encrypted connection ([PROTOCO
   includes a folder, it says **Size unknown**. See [which folders are shared](#files-window).
 - **On an iPhone or iPad**, open **More → Files** to [send, browse or download files](#files-on-iphone-and-ipad).
   For pictures you can also use **Paste** in the session bar or **More → Copy from** with the computer's name.
-- On Windows and Linux, a transfer of only empty files shows the file count and **0 bytes** in the
-  progress line. Press **Ctrl+Alt+Shift+X** to cancel or use the tray menu on Windows. On a Mac,
-  choose **Cancel File Transfer**.
+- **Progress** shows as a line at the bottom of a Windows or Linux viewer. If all the files are empty, it
+  shows their count and **0 bytes**. To cancel, press **Ctrl+Alt+Shift+X** or use the tray menu on Windows. On a
+  Mac, choose **Controls → Files → Cancel File Transfer**.
 - **If the connection is lost,** a transfer waits up to 30 minutes and goes on where it was once Glide is
   connected again. Disconnecting, quitting Glide, cancelling, or changing the file that is being sent ends it.
   A paste into a folder goes on too, if the connection is back within a minute.
@@ -707,9 +710,9 @@ The host's key is `host-key` in the same folder (0600; created on first start). 
   `launchctl bootout gui/$(id -u)/<bundle id>`. Bring it back with
   `tools/install-host.sh`. Running `glide-probe` against the live host also takes over the active
   session.
-- **Black screen or “capture unavailable” on a Mac host.** Check **Screen Recording** first. If
-  access is granted, the display may be asleep or changing modes. Glide keeps the session open,
-  wakes the display and retries every 2 seconds.
+- **Black screen or "capture unavailable" on a Mac host.** Check **Screen Recording** first. If
+  access is granted, the display may be asleep, locked or changing modes. Glide keeps the session open,
+  wakes the display and retries every 2 seconds. Mouse and keyboard input also wake it.
 - **Screen Recording is on but Glide still asks for it.** The switch may belong to another copy or
   an older version. Choose **Fix Permissions…** in Glide's Mac menu bar. If prompted, move Glide to
   Applications and open it there first. Choose **Show This Copy in Finder** to locate the running app.
