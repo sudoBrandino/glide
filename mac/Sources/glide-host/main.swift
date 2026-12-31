@@ -125,6 +125,8 @@ func usage() -> Never {
            glide-host --unpair NAME|KEY     (remove a paired viewer: name, key or fingerprint prefix)
            glide-host --identity            (print this Mac's key fingerprint)
            glide-host --version             (print the version and protocol version)
+           glide-host --check-update-list [FILE] (print the keys that updates need and what this Glide makes
+                                             of a signed list, as JSON; installs and changes nothing)
            glide-host --request-permissions (prompt for Screen Recording + Accessibility, wait, exit)
            glide-host --permission-status   (print whether both are granted, without prompting; run it
                                              with `open -W -a Glide --stdout F --args …` so
@@ -193,6 +195,9 @@ if GlideAppBundle.command(argv0: CommandLine.arguments[0]) == .viewer,
     exit(0)
 }
 #endif
+
+// Reads nothing of this user's and creates nothing (UpdateMac.swift).
+if CommandLine.arguments.dropFirst().first == UpdateListCheck.flag { exit(UpdateListCheck.main(Array(CommandLine.arguments.dropFirst(2)))) }
 
 // Before anything can create it: whether host.json was already there decides the switch on an
 // upgrade (AllowControl.initial).

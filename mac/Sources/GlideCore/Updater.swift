@@ -129,10 +129,29 @@ public struct UpdateMemory: Codable, Equatable, Sendable {
     }
 
     /// The remembered list, if it has something newer than `running`.
-    func newer(keys: UpdateKeys, running: String, now: UInt64) -> UpdateList? {
-        guard let l = try? UpdateList.open(list, keys: keys.without(withdrawn)) else { return nil }
-        let s = seen[l.key] ?? Seen()
-        return (try? l.isNewer(than: running, seenNumber: s.number, seenVersion: s.version, now: now)) == true ? l : nil
+    mutating func newer(keys: UpdateKeys, running: String, now: UInt64) -> UpdateList? {
+        do {
+            let l = try UpdateList.open(list, keys: keys.without(withdrawn)), s = seen[l.key] ?? Seen()
+            return try l.isNewer(than: running, seenNumber: s.number, seenVersion: s.version, now: now) ? l : nil
+        } catch {
+            // Such as the one of a Glide that knew no pairs: the last look doesn't count either. Whether Glide
+            // may look stays as the user said.
+            if keys.form == .paired { looked = 0 }
+            return nil
+        }
+    }
+
+    /// The last check of a prepared update, right before the exchange and without a network. `self`: what is
+    /// saved now, because a newer list may have been seen or the key withdrawn since it was prepared.
+    /// `version`: the one that was prepared.
+    public func check(prepared text: Data, version: String, keys: UpdateKeys, running: String, appleSilicon: Bool = Updater.isAppleSilicon, now: UInt64) throws -> UpdateList {
+        do {
+            let l = try UpdateList.open(text, keys: keys.without(withdrawn)), s = seen[l.key] ?? Seen()
+            guard l.version == version else { throw UpdateFolder.Problem("the list is for Glide \(l.version), not for \(version)") }
+            guard try l.isNewer(than: running, seenNumber: s.number, seenVersion: s.version, now: now) else { throw UpdateFolder.Problem("Glide \(version) isn’t newer") }
+            guard l.forMac(appleSilicon: appleSilicon) != nil else { throw UpdateFolder.Problem("Glide \(version) has no download for this Mac") }
+            return l
+        } catch let e as UpdateList.Refused { throw UpdateFolder.Problem("the list can’t be used: \(e)") }
     }
 
     /// A clock that was set back doesn't make it wait for years.
@@ -270,7 +289,7 @@ public protocol UpdateSystem: AnyObject {
 
 public final class Updater: @unchecked Sendable {
     /// GitHub answers with the newest release that is published and isn't a candidate.
-    public static let latest = releases + "/latest/download/glide-update.txt"
+    public static func latest(_ keys: UpdateKeys) -> String { "\(releases)/latest/download/\(keys.listName)" }
     static let releases = "https://github.com/sudoBrandino/glide/releases"
     #if arch(arm64)
     public static let isAppleSilicon = true
@@ -419,7 +438,7 @@ public final class Updater: @unchecked Sendable {
         // Nobody knows which of the keys still count.
         guard lock.withLock({ readAgain(); return !isUnread }) else { throw Self.unread }
         let data: Data, now = s.now
-        do { data = try s.get(Self.latest, max: UpdateList.maxBytes) { _ in true } } catch { throw UpdateFailure(.unchecked, Self.text(error)) }
+        do { data = try s.get(Self.latest(s.keys), max: s.keys.maxBytes) { _ in true } } catch { throw UpdateFailure(.unchecked, Self.text(error)) }
         let before = memory
         var m = before
         let found = Result { try m.take(data, keys: s.keys, running: running, now: now) }
