@@ -145,6 +145,56 @@ fn loss_vectors() {
 }
 
 #[test]
+fn a_nacked_tail_splits_into_gaps_without_losing_retry_times() {
+    let mut s = Stream::default();
+    let rtt = Some(1000);
+    assert!(s.add(part(0, 0, 8), 1, 0, rtt));
+    assert_eq!(s.nacks(5000, rtt), [(0, 1, 7)]);
+
+    // Progress clears the tail's NACK. Both halves of the gap keep the old retry time.
+    assert!(s.add(part(0, 4, 8), 1, 5100, rtt));
+    assert!(s.add(part(0, 2, 8), 1, 5200, rtt));
+    assert!(!s.add(part(0, 2, 8), 1, 5250, rtt));
+    assert_eq!(s.nack_time(rtt), 10000);
+    assert!(s.nacks(9999, rtt).is_empty());
+    assert_eq!(s.nacks(10000, rtt), [(0, 1, 1), (0, 3, 1)]);
+    assert_eq!(s.nacks(10200, rtt), [(0, 5, 3)]);
+
+    // A repair splits the tail again, without resetting its NACK on either side.
+    assert!(s.add(Fragment { flags: RETRANSMIT, ..part(0, 6, 8) }, 1, 10300, rtt));
+    assert_eq!(s.nacks(15000, rtt), [(0, 1, 1), (0, 3, 1)]);
+    assert_eq!(s.nacks(15200, rtt), [(0, 5, 1), (0, 7, 1)]);
+}
+
+#[test]
+fn receiving_the_last_fragment_still_waits_for_earlier_gaps() {
+    let mut s = Stream::default();
+    let msg = HostMsg::VideoFrame {
+        frame_id: 47,
+        capture_time_us: 0,
+        flags: FRAME_FLAG_KEYFRAME,
+        rects: None,
+        data: (0..4000).map(|i| i as u8).collect(),
+    }
+    .encode();
+    let parts = fragments(0, RESYNC, &msg);
+    let fragment = |index: usize| {
+        let Payload::Fragment(f) = Payload::decode(&parts[index], 1151, true).unwrap() else { unreachable!() };
+        f
+    };
+    for i in [0, 2, 3] {
+        assert!(s.add(fragment(i), 1151, 0, None));
+    }
+    assert!(!s.add(fragment(3), 1151, 1, None));
+    assert!(s.ready.is_empty());
+    assert_eq!(s.nacks(2000, None), [(0, 1, 1)]);
+    assert!(s.add(fragment(1), 1151, 2100, None));
+    assert_eq!(s.ready.len(), 1);
+    assert_eq!(s.ready[0].encode(), msg);
+    assert_eq!(s.nack_time(None), u64::MAX);
+}
+
+#[test]
 fn nack_limit_retry_and_header_consistency() {
     let mut s = Stream::default();
     for i in (1..140).step_by(2) {
