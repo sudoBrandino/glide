@@ -41,7 +41,9 @@ struct SessionOverlay: View {
         .animation(.easeOut(duration: 0.12), value: model.isLeaving)
         .animation(.easeOut(duration: 0.18), value: model.transfer == nil)
         .animation(.easeOut(duration: 0.18), value: model.received)
-        .sheet(isPresented: Binding(get: { model.showsHelp }, set: { if !$0 { model.showsHelp = false } })) { GestureSheet(mode: model.isOnMonitor && model.second == nil ? .trackpad : model.mode) }
+        .sheet(isPresented: Binding(get: { model.showsHelp }, set: { if !$0 { model.showsHelp = false } })) {
+            GestureSheet(mode: model.mode, picture: model.isOnMonitor ? (model.second == nil ? .monitor : .secondDisplay) : .local)
+        }
         .modifier(FilesPages(model: model))
     }
 

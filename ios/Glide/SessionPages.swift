@@ -277,34 +277,45 @@ struct CloseButton: View {
 /// What the fingers do, for the way of touching that is chosen now.
 struct GestureSheet: View {
     var mode: TouchMode
+    var picture: GestureHelp.Picture = .local
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
+        let help = GestureHelp(mode: mode, picture: picture)
         NavigationStack {
             List {
                 Section {
-                    ForEach(TouchGesture.allCases, id: \.self) { g in
-                        let does = g.meaning(mode)
-                        ViewThatFits(in: .horizontal) {
-                            HStack(spacing: 12) {
-                                Text(g.title).lineLimit(1)
-                                Spacer(minLength: 12)
-                                Text(does.title).foregroundStyle(Theme.faint).lineLimit(1)
-                            }
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(g.title)
-                                Text(does.title).foregroundStyle(Theme.faint)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("\(g.title): \(does.title)")
+                    ForEach(help.gestures, id: \.self) { gesture in
+                        row(gesture.title, action: help.action(for: gesture), hint: help.hint(for: gesture))
                     }
-                } footer: { Text(TouchGesture.note(mode)).font(.footnote) }
+                } header: {
+                    Text(help.mode.title).accessibilityAddTraits(.isHeader)
+                } footer: { Text(help.controls).font(.footnote) }
             }
             .navigationTitle("Gestures").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .topBarTrailing) { CloseButton { dismiss() } } }
         }
         .presentationDetents([.large])
+    }
+
+    private func row(_ title: String, action: String, hint: String?) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    Text(title).lineLimit(1)
+                    Spacer(minLength: 12)
+                    Text(action).foregroundStyle(Theme.faint).lineLimit(1)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                    Text(action).foregroundStyle(Theme.faint)
+                }
+            }
+            if let hint { Text(hint).font(.footnote).foregroundStyle(Theme.faint) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(title): \(action)")
+        .accessibilityHint(Text(hint ?? ""))
     }
 }
