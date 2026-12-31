@@ -7,6 +7,7 @@
 #
 # One Glide.exe built with `test-hooks` plays all versions (update_files.py). It takes the keys made
 # here, which no released one can: tests/release-files.ps1 refuses such a build.
+# The first update uses the original keys and file. The rest require both signatures.
 #
 # For a throwaway Windows machine with Python and the package cryptography, run as administrator: it
 # adds a user without administrator rights, whose Glide it is, a firewall rule and a small disk.
@@ -20,6 +21,13 @@ $web = 7462
 New-Item -ItemType Directory $work | Out-Null
 python (Join-Path $PSScriptRoot 'update_files.py') (Resolve-Path $Exe).Path "$work\feed"
 if ($LASTEXITCODE) { throw 'no releases to install' }
+# With no overrides the finished program still trusts only the original keys.
+$report = "$work\public.json"
+Remove-Item Env:GLIDE_TEST_UPDATE_KEYS, Env:GLIDE_TEST_UPDATE_PAIRS -ErrorAction SilentlyContinue
+$p = Start-Process (Resolve-Path $Exe).Path -ArgumentList '--check-update-list' -Wait -PassThru -RedirectStandardOutput $report
+$public = Get-Content $report -Raw | ConvertFrom-Json
+if ($p.ExitCode -ne 0 -or $public.file -ne 'glide-update.txt' -or $public.keys.Count -ne 2 -or $public.keys[0].mldsa65) { throw 'unexpected update keys' }
+'ok   original reader by default'
 Copy-Item (Join-Path $PSScriptRoot 'update-user.ps1'), (Join-Path $PSScriptRoot '..\..\install.ps1') $work
 icacls $work /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
 

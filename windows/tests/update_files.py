@@ -4,15 +4,17 @@ signed with keys that are made here and forgotten.
 
   python update_files.py Glide.exe OUTDIR  (build glide-client.exe and glide-host.exe alongside Glide.exe)
 
-Every release is a folder of OUTDIR with what GitHub would serve: the zip and glide-update.txt. `old` has
-the installed files, and keys.txt the public keys.
+Every release is a folder of OUTDIR with what GitHub would serve: the zip and both list formats. `old` has
+the installed files, and keys.txt and pairs.txt have the public keys.
 """
 import base64, hashlib, json, os, sys, time, zipfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
 import glide_update as gu  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey  # noqa: E402
 
+PAIRED = "glide-update-2.txt"
 DATE = "2027-01-15"
 
 
@@ -23,7 +25,16 @@ def main(exe, out):
     if b"GLIDE-TEST-VERSION" not in glide:
         raise SystemExit("error: this Glide.exe has no test hooks, or they lost the text that shows it")
     keys = {n: Ed25519PrivateKey.generate() for n in ("current", "spare", "stranger")}
+    ml = {n: MLDSA65PrivateKey.generate() for n in keys}
     os.makedirs(out)
+    with open(os.path.join(out, "pairs.txt"), "w", newline="\n") as f:
+        for n in ("current", "spare"):
+            f.write(f"{n} {gu.b64(keys[n].public_key().public_bytes_raw())} {gu.b64(ml[n].public_key().public_bytes_raw())}\n")
+
+    def paired(folder, by, inner):
+        with open(os.path.join(out, folder, PAIRED), "wb") as f:
+            f.write(gu.wrap_paired(inner, ml[by].sign(inner, gu.LIST_CONTEXT)))
+
     with open(os.path.join(out, "keys.txt"), "w", newline="\n") as f:
         for n in ("current", "spare"):
             f.write(f"{n} {base64.b64encode(keys[n].public_key().public_bytes_raw()).decode()}\n")
@@ -47,11 +58,24 @@ def main(exe, out):
                                          "sha256": gu.sha256_file(path), "contents": inside}],
                               "notes": [{"kind": "new", "text": f"What is new in {version}."}]}).encode()
         gu.parse(payload)
-        signed = gu.wrap(payload, keys[key or signer["key"]].sign(gu.message(payload)))
+        by = key or signer["key"]
+        if folder == "largest":
+            payload = payload.ljust(gu.MAX_LIST - len(gu.wrap(b"", bytes(64))), b" ")
+        signed = gu.wrap(payload, keys[by].sign(gu.message(payload)))
         if list_changed:
             signed = signed.replace(b"What is new", b"What is nwe")
         with open(os.path.join(d, gu.FILE_NAME), "wb") as f:
             f.write(signed)
+        paired(folder, by, signed)
+        if folder == "spare":
+            os.makedirs(os.path.join(out, "mismatch"))
+            paired("mismatch", "current", signed)
+        if folder == "tampered":
+            other = json.loads(payload)
+            other["files"] = [{"for": "other"}]
+            body = json.dumps(other).encode()
+            os.makedirs(os.path.join(out, "no-windows"))
+            paired("no-windows", by, gu.wrap(body, keys[by].sign(gu.message(body))))
         if zip_changed:
             with open(path, "r+b") as f:
                 f.seek(os.path.getsize(path) // 2)
@@ -66,6 +90,10 @@ def main(exe, out):
             f.write(b)
     now = int(time.time()) - 1000
     release("good", "90.1.0", now + 1, files("90.1.0"))
+    release("largest", "90.1.1", now + 1, files("90.1.1"))
+    os.makedirs(os.path.join(out, "legacy"))
+    with open(os.path.join(out, "largest", gu.FILE_NAME), "rb") as src, open(os.path.join(out, "legacy", gu.FILE_NAME), "wb") as dst:
+        dst.write(src.read())
     release("changed-zip", "90.2.0", now + 2, files("90.2.0"), zip_changed=True)
     release("changed-list", "90.2.0", now + 2, files("90.2.0"), list_changed=True)
     release("stranger", "90.2.0", now + 2, files("90.2.0"), key="stranger")
@@ -94,7 +122,8 @@ def main(exe, out):
     release("silent-helper", "90.9.0", now + 13, files("90.9.0"))
     release("held", "90.9.1", now + 14, {**files("90.9.1"), "Glide.exe": ends})
     release("cut-off", "90.9.2", now + 15, files("90.9.2"))
-    release("left", "90.9.3", now + 16, files("90.9.3"))
+    release("same", "90.9.3", now + 16, files("90.9.3"))
+    release("left", "90.9.4", now + 16, files("90.9.4"))
     # What somebody copies there by hand meanwhile, and installs with install.ps1.
     release("by-hand", "91.0.0", now + 17, files("91.0.0"))
     release("left-too", "91.0.1", now + 18, files("91.0.1"))

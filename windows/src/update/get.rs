@@ -1,6 +1,6 @@
 //! Fetching the signed list and the download it names, and checking them.
 
-use super::list::{Download, Keys, List, Member, Refused, MAX_LIST};
+use super::list::{Download, Keys, List, Member, Refused};
 use super::memory::Memory;
 use super::zip;
 use crate::protocol::UpdateStep;
@@ -15,7 +15,11 @@ pub trait Net {
 }
 
 /// GitHub answers with the newest release that is published and isn't a candidate.
-pub const LATEST: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest/download/glide-update.txt");
+pub fn latest(keys: &Keys, base: Option<&str>) -> String {
+    let base = base.unwrap_or(concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest/download"));
+    format!("{base}/{}", keys.file_name())
+}
+
 const RELEASES: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/download");
 
 /// Redirects that are followed: GitHub sends every download to another server of its own.
@@ -98,7 +102,7 @@ pub fn look(net: &dyn Net, url: &str, keys: &Keys, m: &mut Memory, running: &str
     if !keys.complete() {
         return fail(unchecked, "this copy of Glide doesn't update itself");
     }
-    let data = net.get(url, MAX_LIST as u64, &mut |_| !cancel.load(Ordering::SeqCst)).map_err(|why| Failure { step: unchecked, why })?;
+    let data = net.get(url, keys.max_bytes() as u64, &mut |_| !cancel.load(Ordering::SeqCst)).map_err(|why| Failure { step: unchecked, why })?;
     match m.take(&data, keys, running, now) {
         Ok((l, true)) if l.windows().is_none() => {
             // Keep the signed high-water mark and any key withdrawals. This release can't be
@@ -261,7 +265,7 @@ mod tests {
         assert_eq!((r, seen), (Ok("all of it"), (1..=9).collect()));
         assert_eq!(within(long, &mut |n| n < 3, all).unwrap_err(), "stopped");
         assert_eq!(within::<()>(long, &mut |_| true, |_| Err("no network".into())).unwrap_err(), "no network");
-        assert_eq!(time_for(MAX_LIST as u64).as_secs(), 66);
+        assert_eq!(time_for(list::MAX_LIST as u64).as_secs(), 66);
     }
 
     #[test]

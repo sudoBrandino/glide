@@ -102,7 +102,6 @@ pub struct Updater {
     store: Option<Store>,
     running: String,
     keys: Keys,
-    url: String,
     /// Where downloads come from in a test.
     base: Option<String>,
     quiet: Duration,
@@ -119,7 +118,6 @@ impl Updater {
             store,
             running: running.into(),
             keys: keys.clone(),
-            url: super::test_server().map_or(get::LATEST.into(), |u| format!("{u}/glide-update.txt")),
             base: super::test_server(),
             quiet: QUIET,
             inner: Mutex::new(Inner { memory, unread, newer, ..Default::default() }),
@@ -258,7 +256,7 @@ impl Updater {
         };
         let before = m.clone();
         let keys = sys.keys();
-        let found = get::look(sys.net(), &self.url, &keys, &mut m, &self.running, super::now(), cancel);
+        let found = get::look(sys.net(), &get::latest(&keys, self.base.as_deref()), &keys, &mut m, &self.running, super::now(), cancel);
         if m != before || found.is_ok() {
             // Somebody may have answered the question meanwhile: only what the look learned.
             let (seen, withdrawn, looked, list) = (m.seen, m.withdrawn, m.looked, m.list);
@@ -526,7 +524,7 @@ mod tests {
         let signer = Signer::new();
         let zip = zip::tests::make(&[("Glide.exe", b"new", true)]);
         let web = Web::default()
-            .with(get::LATEST, signer.list("1.2.0", super::super::now(), &zip, &[("Glide.exe", b"new")]))
+            .with(&get::latest(&signer.keys, None), signer.list("1.2.0", super::super::now(), &zip, &[("Glide.exe", b"new")]))
             .with("https://github.com/sudoBrandino/glide/releases/download/v1.2.0/Glide-1.2.0-windows-x64.zip", zip);
         Fake { updater: u, signer, web, steps: Default::default(), used: AtomicU32::new(0), full: false, prepared: Default::default(), late: Default::default(), restarted: AtomicBool::new(false), windows_closed: AtomicBool::new(false), surprises: AtomicU32::new(0), cancels: Default::default(), cancel_at: None }
     }
@@ -830,7 +828,7 @@ mod tests {
         let mut f = fake(&u);
         u.look(&f, true);
         assert!(u.newer(true).is_some());
-        f.web = Web::default().with(get::LATEST, Signer::spare().list("1.0.0", 100, b"zip", &[("Glide.exe", b"new")]));
+        f.web = Web::default().with(&get::latest(&f.signer.keys, None), Signer::spare().list("1.0.0", 100, b"zip", &[("Glide.exe", b"new")]));
         u.look(&f, false);
         assert_eq!((last(&f), u.newer(false), u.memory().withdrawn.len()), (Unchecked, None, 1));
     }
@@ -848,7 +846,7 @@ mod tests {
         u.look(&f, true);
         assert!(u.newer(true).is_some());
         let before = std::fs::read(&p).unwrap();
-        f.web = Web::default().with(get::LATEST, Signer::spare().list("1.0.0", 100, b"zip", &[("Glide.exe", b"new")]));
+        f.web = Web::default().with(&get::latest(&f.signer.keys, None), Signer::spare().list("1.0.0", 100, b"zip", &[("Glide.exe", b"new")]));
         u.look(&f, false);
         assert_eq!(kept.0.lock().unwrap().as_ref().unwrap().len(), 1);
         for text in [None, Some(before)] {
@@ -903,7 +901,7 @@ mod tests {
 
         let u = updater("1.1.0");
         let mut f = fake(&u);
-        f.web = Web::default().with(get::LATEST, f.signer.list("1.2.0", 100, b"zip", &[("Glide.exe", b"new")]));
+        f.web = Web::default().with(&get::latest(&f.signer.keys, None), f.signer.list("1.2.0", 100, b"zip", &[("Glide.exe", b"new")]));
         u.install(&f, Asked::Here);
         assert_eq!((last(&f), f.restarted.load(Ordering::SeqCst)), (BadDownload, false));
         f.web = Web::default();

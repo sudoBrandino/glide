@@ -1,4 +1,4 @@
-//! Pure ML-DSA-65, using the same verifier as the Mac. Only tests use it for now.
+//! Pure ML-DSA-65, using the same verifier as the Mac.
 
 unsafe extern "C" {
     fn glide_mldsa65_verify(

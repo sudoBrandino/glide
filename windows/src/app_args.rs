@@ -10,6 +10,7 @@
 //! | `Glide.exe --host-agent [host options]` | The host core (lets other computers control this one), headless, started by the app while the switch is on. |
 //! | `Glide.exe --viewer [glide-client options]` | The old glide-client command line (what `glide-client.exe` forwards). |
 //! | `Glide.exe --privacy-guard` | Locks this computer if the host dies while its screens are black, and ends a host that hangs then (`host::privacy`). |
+//! | `Glide.exe --check-update-list [FILE]` | Print the built-in public keys and check a local file, without starting the app. |
 //! | `Glide.exe --finish-update` | The helper that installs an update, from the working folder (`win::update`). |
 //! | `Glide.exe --usb-setup …` | The elevated USB sharing step (one UAC prompt, `usb::setup`). |
 
@@ -73,6 +74,8 @@ pub enum Role {
     /// The helper of an update (`win::update`), started by the app.
     #[cfg(windows)]
     FinishUpdate,
+    /// Offline release check. No app, helper, network or settings.
+    CheckUpdateList(Option<String>),
     /// Ask the running app whether any host or viewer session is live.
     Sessions,
     /// `glide connect` without an address, with these viewer options.
@@ -157,6 +160,7 @@ pub fn role(argv: &[String]) -> Result<Role, String> {
         FROM_SWITCH_FLAG if argv.len() == 1 => return Ok(Role::App(AppLaunch { from_switch: true, this_computer: true, ..Default::default() })),
         #[cfg(windows)]
         FROM_SWITCH_FLAG => return Err(format!("{FROM_SWITCH_FLAG} takes no other options")),
+        "--check-update-list" if argv.len() <= 2 => return Ok(Role::CheckUpdateList(argv.get(1).cloned())),
         SESSIONS_FLAG if argv.len() == 1 => return Ok(Role::Sessions),
         SESSIONS_FLAG => return Err(format!("{SESSIONS_FLAG} takes no other options")),
         _ => {}
@@ -314,6 +318,9 @@ mod tests {
         assert!(role(&v(&["--sessions", "--background"])).is_err());
         assert!(role(&v(&["--background", "--sessions"])).is_err());
         assert_eq!(role(&v(&["--version"])).unwrap(), Role::Version);
+        assert_eq!(role(&v(&["--check-update-list"])).unwrap(), Role::CheckUpdateList(None));
+        assert_eq!(role(&v(&["--check-update-list", "a file"])).unwrap(), Role::CheckUpdateList(Some("a file".into())));
+        assert!(role(&v(&["--check-update-list", "file", "--background"])).is_err());
         assert_eq!(role(&v(&["--licenses"])).unwrap(), Role::Licenses);
         assert_eq!(role(&v(&["--help"])).unwrap(), Role::Help);
         assert!(role(&v(&["--nope"])).is_err());

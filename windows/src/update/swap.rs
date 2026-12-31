@@ -277,7 +277,7 @@ impl Place {
 
     /// Is what the note names what the project signed? The helper asks before it does anything.
     pub fn signed(&self, job: &Job, keys: &list::Keys, memory: &Memory) -> Result<(), String> {
-        let text = fs::read(self.work().join(LIST)).map_err(|e| format!("the signed list is gone: {e}"))?;
+        let text = list::read_file(&self.work().join(LIST), keys).map_err(|e| format!("the signed list is gone: {e}"))?;
         let l = list::open(&text, &keys.without(&memory.withdrawn)).map_err(|e| format!("the signed list can't be used: {e}"))?;
         // A prepared update can wait for a session to end, or survive a restart. Apply the
         // same freshness checks as detection, with the latest settings from disk.
