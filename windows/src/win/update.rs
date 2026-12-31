@@ -16,6 +16,7 @@ use crate::update::proof::{reachable, wrong, Standing};
 use crate::update::shown::{self, Card, Do, Known, Shown};
 use crate::update::swap::{self, resume, Access, Found, Job, OldOne, Phase, Place, Resume};
 use std::io::{self, BufRead, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,7 +26,7 @@ use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Security::Authorization::*;
 use windows::Win32::Security::*;
-use windows::Win32::Storage::FileSystem::CreateDirectoryW;
+use windows::Win32::Storage::FileSystem::{CreateDirectoryW, DELETE, FILE_FLAG_DELETE_ON_CLOSE, FILE_GENERIC_WRITE};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
 
@@ -89,8 +90,9 @@ fn keys() -> Keys {
 /// The folder can be changed without asking anybody.
 fn writable(dir: &Path) -> bool {
     let probe = dir.join(format!(".glide-{}", std::process::id()));
-    let ok = std::fs::File::options().write(true).create_new(true).open(&probe).is_ok();
-    ok && std::fs::remove_file(&probe).is_ok()
+    // Windows deletes it when it is closed, also if Glide is ended right here.
+    let access = FILE_GENERIC_WRITE | DELETE;
+    std::fs::File::options().write(true).access_mode(access.0).create_new(true).custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0).open(probe).is_ok()
 }
 
 /// Where this Glide lives, if it is one that can replace its files.
@@ -1104,6 +1106,17 @@ mod tests {
         assert!(scan.gone());
         assert!(scan.matches(exe, Some(&long.encode_utf16().collect::<Vec<_>>())));
         assert!(scan.running && !scan.gone());
+    }
+
+    #[test]
+    fn asking_whether_a_folder_can_be_changed_leaves_nothing_there() {
+        let dir = std::env::temp_dir().join(format!("glide-writable-{}", std::process::id()));
+        assert!(!writable(&dir), "there is no such folder");
+        std::fs::create_dir(&dir).unwrap();
+        let (first, second) = (writable(&dir), writable(&dir));
+        let left = std::fs::read_dir(&dir).unwrap().count();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((first, second, left), (true, true, 0));
     }
 
     /// Two copies of this test program, both waiting on their parent's pipe. Only the one
