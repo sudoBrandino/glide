@@ -62,11 +62,11 @@ The version is the one in `VERSION`, without a suffix such as `-rc.1`, which App
 `.github/workflows/ios.yml` builds the app and runs `UITests` on an iPhone and an iPad simulator against
 `tools/mock_host.py`. On a pull request it only tests the logic; the simulators run for the branch `wip/ios`, or by hand.
 
-The two simulator jobs run independently. **App (iPhone)** checks the phone and power and privacy controls.
+The two simulator jobs queue alongside the Linux logic tests. **App (iPhone)** checks the phone and power and privacy controls.
 **App (iPad)** checks the tablet and the smallest phone at the largest text size. Each job verifies the
 events received by its own mock hosts and uploads logs and screenshots as `ios-walk-DEVICE-ATTEMPT`.
 If a hosted Mac disconnects during a manual run, CI can retry the failed jobs up to twice. A failed test
 needs investigation. Rerun only the failed job when the revision is unchanged.
 
-Both simulator jobs must pass before distributing an iOS build. They run separately from desktop packaging.
+Logic and both simulator jobs must pass before distributing an iOS build. They run separately from desktop packaging.
 See [Releasing Glide](../docs/RELEASING.md#desktop-and-ios-checks).
