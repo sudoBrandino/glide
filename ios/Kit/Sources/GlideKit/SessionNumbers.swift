@@ -6,6 +6,7 @@ public struct SessionNumbers {
     public let actual: String
     public let requested: String
     public let video: String
+    public let received: String?
     public let route: String?
     public let roundTrip: String
     public let decode: String
@@ -17,6 +18,7 @@ public struct SessionNumbers {
         }
         roundTrip = ms(stats.rttMs)
         decode = ms(stats.rates.decodeMs)
+        received = stats.streamBytes.map(FileOffers.byteText)
         switch stats.away {
         case nil: route = nil
         case .direct: route = "Direct"
