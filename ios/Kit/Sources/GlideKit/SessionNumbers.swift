@@ -47,4 +47,20 @@ public struct SessionNumbers {
         let speed = measured && rates.mbps.isFinite && rates.mbps >= 0 ? String(format: " · %.1f Mbps", rates.mbps) : ""
         video = "\(transport)\(speed) · \(codec) \(chroma)"
     }
+
+    public static func decodeAdvice(for stats: SessionStats, state: LinkState) -> String? {
+        // SessionLink samples about once a second. Use the continuous-motion range in
+        // docs/LATENCY.md so an isolated frame on a quiet desktop can't trigger advice.
+        let rates = stats.rates
+        guard state.phase == .streaming, state.hasVisibleWindow, state.silence == nil, state.noPicture == nil,
+              let video = stats.video, video == state.video, video.width > 0, video.height > 0,
+              rates.fps.isFinite, rates.fps >= 20, rates.mbps.isFinite, rates.mbps > 0,
+              stats.maxFps > 0, let ms = rates.decodeMs, ms.isFinite, ms > 1000 / Double(stats.maxFps) else { return nil }
+
+        let reason = "Decode time exceeds the frame budget for \(stats.maxFps) fps."
+        for limit in [FrameRateLimit.fps60, .fps30] where ms <= 1000 / Double(limit.rawValue) {
+            return "\(reason) For your next session, try Settings → Frame rate → \(limit.title)."
+        }
+        return "\(reason) Try a lower display resolution on the other computer."
+    }
 }

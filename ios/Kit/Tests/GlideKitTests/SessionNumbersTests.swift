@@ -28,6 +28,91 @@ final class SessionNumbersTests: XCTestCase {
         XCTAssertNil(numbers.route)
     }
 
+    private func activePicture() -> (SessionStats, LinkState) {
+        var stats = SessionStats(computer: "Desk")
+        stats.video = VideoConfig(width: 1920, height: 1080, codec: .hevc, chroma: .yuv420, scale: 1)
+        stats.maxFps = 60
+        stats.rates = .between(SessionCounters(), SessionCounters(timeUs: 1_000_000, frames: 20, bytes: 500_000, decodeUs: 400_000))
+        var state = LinkState()
+        state.phase = .streaming
+        state.video = stats.video
+        return (stats, state)
+    }
+
+    func testDecodeAdviceUsesMeanMillisecondsAndRequestedLimit() throws {
+        let (active, state) = activePicture()
+        var stats = active
+        XCTAssertEqual(SessionNumbers(stats).decode, "20.0 ms")
+        let advice = try XCTUnwrap(SessionNumbers.decodeAdvice(for: stats, state: state))
+        XCTAssertTrue(advice.contains("60 fps"))
+        XCTAssertTrue(advice.contains("Settings → Frame rate → Up to 30 fps"))
+
+        stats.maxFps = 30
+        XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+        stats.rates.decodeMs = 35
+        XCTAssertTrue(try XCTUnwrap(SessionNumbers.decodeAdvice(for: stats, state: state)).contains("lower display resolution"))
+
+        stats.maxFps = 120
+        stats.rates.decodeMs = 10
+        XCTAssertTrue(try XCTUnwrap(SessionNumbers.decodeAdvice(for: stats, state: state)).contains("Up to 60 fps"))
+    }
+
+    func testDecodeAdviceRequiresStrictlyOverBudgetBeforeRounding() {
+        let (active, state) = activePicture()
+        var stats = active
+        let budget = 1000 / Double(stats.maxFps)
+        stats.rates.decodeMs = budget
+        XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+        stats.rates.decodeMs = budget.nextUp
+        XCTAssertNotNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+    }
+
+    func testDecodeAdviceSkipsSparseIdleAndInvalidSamples() {
+        let (active, state) = activePicture()
+        var stats = active
+        for fps in [-1.0, 0, 1, 5, 19.99, .nan, .infinity] {
+            stats.rates.fps = fps
+            XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+        }
+        stats = active
+        for mbps in [-1.0, 0, .nan, .infinity] {
+            stats.rates.mbps = mbps
+            XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+        }
+        stats = active
+        for ms: Double? in [nil, -1, 0, .nan, .infinity] {
+            stats.rates.decodeMs = ms
+            XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+        }
+        stats = active
+        stats.maxFps = 0
+        XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+        stats = active
+        stats.video = nil
+        XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+        stats = active
+        stats.rates = SessionRates()
+        XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+    }
+
+    func testDecodeAdviceDoesNotReuseAnOldSample() {
+        let (stats, streaming) = activePicture()
+        var state = streaming
+        for phase in [LinkState.Phase.paused, .idle, .stopped, .connecting] {
+            state.phase = phase
+            XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+        }
+        state.phase = .streaming
+        state.silence = "Connection unsteady"
+        XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+        state.silence = nil
+        state.noPicture = "Waiting for a picture"
+        XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+        state.noPicture = nil
+        state.video?.width = 1280
+        XCTAssertNil(SessionNumbers.decodeAdvice(for: stats, state: state))
+    }
+
     func testDataReceivedUsesDecimalBytesEvenBeforeTheFirstRate() {
         var stats = SessionStats(computer: "Desk")
         stats.video = VideoConfig(width: 800, height: 600, codec: .h264, chroma: .yuv420, scale: 1)

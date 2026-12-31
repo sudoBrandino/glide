@@ -66,7 +66,7 @@ struct SessionOverlay: View {
                 .background(FrameReader { model.receivedFrame = $0 })
             }
             Spacer(minLength: 0)
-            if model.showsStats, let s = model.stats { StatsView(stats: s) }
+            if model.showsStats, let s = model.stats { StatsView(stats: s, state: model.state) }
         }
         .padding(12)
         .environment(\.colorScheme, .dark)
@@ -161,6 +161,7 @@ struct HintStrip: View {
 
 private struct StatsView: View {
     var stats: SessionStats
+    var state: LinkState
     var body: some View {
         let numbers = SessionNumbers(stats)
         VStack(alignment: .leading, spacing: 6) {
@@ -173,6 +174,11 @@ private struct StatsView: View {
                 if let route = numbers.route { row("From anywhere", route) }
                 row("Round trip", numbers.roundTrip)
                 row("Decode", numbers.decode)
+                if let advice = SessionNumbers.decodeAdvice(for: stats, state: state) {
+                    Text(advice)
+                        .gridCellColumns(2)
+                        .gridCellUnsizedAxes(.horizontal)
+                }
             }
         }
         .font(.caption)
