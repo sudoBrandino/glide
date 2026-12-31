@@ -145,7 +145,8 @@ final class Session: @unchecked Sendable {
     private(set) var grant: SessionGrant?
     /// A managed session's permissions (§6.3); nil = LAN session, unrestricted.
     var permissions: CloudPermissions? { grant?.permissions }
-    static let offerTimeout: TimeInterval = 2
+    // Allow a TCP retransmission of the 58-byte offer within the same auth deadline (§2.5).
+    static let offerTimeout: TimeInterval = 2.5
     static let authTimeout: TimeInterval = 5
 
     /// Post-auth liveness, matching the Windows host (windows/src/net.rs `STREAM_READ_TIMEOUT`,

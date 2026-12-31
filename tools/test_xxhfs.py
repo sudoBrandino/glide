@@ -429,8 +429,9 @@ class Endpoints(unittest.TestCase):
         clock.monotonic.return_value = 0
         sock = Mock()
         sock.gettimeout.return_value = None
-        # Trial takes 1.5 s. XXhfs msg1 arrives 2 s later. Only the next 100 ms are RTT.
-        timings = {0: (2, 1.5), 58: (3.5, 2), 58 + 1218: (1.5, .1)}
+        # A retransmitted offer starts at 2.25 s. Its length and body share the last
+        # 250 ms. XXhfs msg1 uses the original five-second budget.
+        timings = {0: (2.5, 2.25), 24: (.25, 0), 26: (.25, 0), 58: (2.75, 2), 58 + 1218: (.75, .1)}
 
         def receive(size):
             if stream.tell() in timings:

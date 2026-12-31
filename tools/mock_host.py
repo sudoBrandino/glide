@@ -3829,7 +3829,7 @@ class Session:
 
     def _handshake(self):
         auth_deadline = self.deadline
-        self.deadline = min(auth_deadline, time.monotonic() + 2)
+        self.deadline = min(auth_deadline, time.monotonic() + 2.5)
         magic = self.recv_exact(4)
         if magic == gn.MAGIC_V1:
             self.recv_exact(50)
@@ -3842,7 +3842,7 @@ class Session:
         n_h = os.urandom(32)
 
         def admission():
-            # The two-second first-flight limit ends after the trial, even on revision 3.
+            # The first-flight limit ends after the trial, even on revision 3.
             self.deadline = auth_deadline
             return gn.ST_OK, gn.HOST_FLAG_PAIRING_OPEN if self.trust.window_open() else 0
 
