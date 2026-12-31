@@ -364,7 +364,7 @@ private struct FoldersSheet: View {
 struct ReceivedSheet: View {
     var received: ReceivedFiles
     @Environment(\.dismiss) private var dismiss
-    @State private var items: [ReceivedFiles.Item]?
+    @State private var listing = ReceivedListing()
     @State private var query = ""
     @State private var shown: URL?
     @State private var asks = false
@@ -373,15 +373,26 @@ struct ReceivedSheet: View {
     var body: some View {
         NavigationStack {
             Group {
-                if let items, !items.isEmpty {
+                if let items = listing.items, !items.isEmpty {
                     let matches = FileSearch.matching(items, by: \.name, query: query)
                     List {
                         Section {
                             if matches.isEmpty { ContentUnavailableView.search }
                             ForEach(matches) { row($0) }.onDelete { at in delete(at.map { matches[$0] }) }
+                        } header: {
+                            // Keep sorting available when search replaces the toolbar on iPhone.
+                            Picker("Sort received files", selection: $listing.order) {
+                                Text("Newest first").tag(ReceivedListing.Order.newest)
+                                Text("Oldest first").tag(ReceivedListing.Order.oldest)
+                                Text("Name (A–Z)").tag(ReceivedListing.Order.name)
+                                Text("Name (Z–A)").tag(ReceivedListing.Order.reverseName)
+                                Text("Largest first").tag(ReceivedListing.Order.largest)
+                                Text("Smallest first").tag(ReceivedListing.Order.smallest)
+                            }
+                            .pickerStyle(.menu).textCase(nil).accessibilityIdentifier("received-sort")
                         } footer: { Text("Only on this \(AppModel.shared.words.device), and not in a backup. They stay until you delete them.") }
                     }
-                } else if items != nil {
+                } else if listing.items != nil {
                     ContentUnavailableView("No files yet", systemImage: "tray", description: Text("What you download from your computers, or what they send, shows up here."))
                 } else { ProgressView().accessibilityLabel("Loading received files") }
             }
@@ -390,7 +401,7 @@ struct ReceivedSheet: View {
             .navigationTitle("Received files").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    if query.isEmpty, items?.isEmpty == false { Button("Delete all", role: .destructive) { asks = true } }
+                    if query.isEmpty, listing.items?.isEmpty == false { Button("Delete all", role: .destructive) { asks = true } }
                 }
                 ToolbarItem(placement: .topBarTrailing) { CloseButton { dismiss() }.keyboardShortcut(.cancelAction) }
             }
@@ -398,7 +409,7 @@ struct ReceivedSheet: View {
         .tint(Theme.accent)
         .quickLookPreview($shown)
         .confirmationDialog("Delete all received files from this \(AppModel.shared.words.device)?", isPresented: $asks, titleVisibility: .visible) {
-            Button("Delete all", role: .destructive) { if query.isEmpty { delete(items ?? []) } }
+            Button("Delete all", role: .destructive) { if query.isEmpty { delete(listing.items ?? []) } }
         }
         .alert(problem ?? "", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) { Button("OK") {} }
         .task { await look() }
@@ -420,7 +431,8 @@ struct ReceivedSheet: View {
 
     private func look() async {
         let received = received
-        items = await Task.detached { received.all() }.value
+        let items = await Task.detached { received.all() }.value
+        listing.update(newestFirst: items)
     }
 
     private func delete(_ gone: [ReceivedFiles.Item]) {
