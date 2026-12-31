@@ -145,6 +145,10 @@ jobs:
           python3 tools/glide_noise.py                                # official Noise vectors
           python3 tools/test_glide_mlkem.py
           python3 tools/test_xxhfs.py
+          # Proposed. No version sends or expects this.
+          python3 tools/gen_identity.py "$RUNNER_TEMP/identity.json"
+          cmp "$RUNNER_TEMP/identity.json" docs/identity-vectors.json
+          python3 tools/test_identity.py
           python3 tools/gen_vectors.py "$RUNNER_TEMP/v.json"
           cmp "$RUNNER_TEMP/v.json" docs/test-vectors.json
           python3 tools/gen_vectors.py --check docs/test-vectors-rust.json  # Rust transcript, replayed in Python

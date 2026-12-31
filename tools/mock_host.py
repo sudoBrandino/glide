@@ -2760,7 +2760,14 @@ class Trust:
     def __init__(self, args):
         self.args = args
         self.lock = threading.Lock()
-        if os.path.exists(args.key_file):
+        # Proposed. No version sends or expects this. The opt-in mock keeps all keys in memory.
+        self.identity = getattr(args, "identity", None)
+        if self.identity:
+            import glide_identity as gi
+            self.signer = gi.MLDSA65PrivateKey.generate()
+            self.entries = {}
+            self.key = X25519PrivateKey.generate()
+        elif os.path.exists(args.key_file):
             self.key = gn.priv_from(bytes.fromhex(open(args.key_file).read().strip()))
         else:
             self.key = X25519PrivateKey.generate()
@@ -2769,7 +2776,7 @@ class Trust:
             raw = self.key.private_bytes(ser.Encoding.Raw, ser.PrivateFormat.Raw, ser.NoEncryption())
             os.write(fd, (raw.hex() + "\n").encode()); os.close(fd)
         self.pub = gn.raw_pub(self.key)
-        self.paired = json.load(open(args.paired_file)) if os.path.exists(args.paired_file) else []
+        self.paired = json.load(open(args.paired_file)) if not self.identity and os.path.exists(args.paired_file) else []
         self.pair_until = time.monotonic() + args.pair if args.pair > 0 else 0
         self.pairing_busy = False
         log(f"mock host key {gn.fingerprint(self.pub)}; {len(self.paired)} paired viewer(s); "
@@ -2782,12 +2789,15 @@ class Trust:
         with self.lock:
             return any(v["key"] == key.hex() for v in self.paired)
 
-    def add(self, name, key):
+    def add(self, name, key, entry=None):
         with self.lock:
             self.paired = [v for v in self.paired if v["key"] != key.hex()]
             self.paired.append({"name": name, "key": key.hex(),
                                 "paired": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
-            json.dump(self.paired, open(self.args.paired_file, "w"), indent=2)
+            if self.identity:
+                self.entries[key] = entry
+            else:
+                json.dump(self.paired, open(self.args.paired_file, "w"), indent=2)
             self.pair_until = 0  # one viewer per window, like the real host
 
     def confirm(self, code, name):
@@ -3841,9 +3851,20 @@ class Session:
         preamble = magic + self.recv_exact(gn.CLIENT_PREAMBLE_LEN - 4)
         n_h = os.urandom(32)
 
+        # Proposed. No version sends or expects this.
+        identity = getattr(self.args, "identity", None)
+        if identity:
+            import glide_identity as gi
+        offered = 0
+
         def admission():
+            nonlocal offered
             # The first-flight limit ends after the trial, even on revision 3.
             self.deadline = auth_deadline
+            if identity:
+                revision = min(int.from_bytes(preamble[4:6], "little"), gn.HFS_VERSION)
+                offered = gi.host_flags(identity, revision, self.trust.window_open())
+                return gn.ST_OK, offered
             return gn.ST_OK, gn.HOST_FLAG_PAIRING_OPEN if self.trust.window_open() else 0
 
         hs = gn.host_response(self.trust.key, preamble, self.recv_exact, self.sock.sendall, admission, n_h)
@@ -3868,6 +3889,22 @@ class Session:
             self.send_msg(bytes([gn.MSG_AUTH_RESULT, code]))
             return None
 
+        version = gn.HFS_VERSION if hs.hfs else gn.LEGACY_VERSION
+        both = identity and gi.negotiated(version, offered, vflags)
+
+        def read_phase(phase):
+            recv.n = self.recv_ctr
+            msg = gi.read(self.recv_exact, recv, phase, announced=both)
+            self.recv_ctr = recv.n
+            return msg
+
+        def viewer_proof(entry):
+            transcript = gi.Transcript(hs.handshake_hash(), vkey, self.trust.pub)
+            first = read_phase("proof")
+            shown = transcript.check("viewer", first, identity, entry)
+            viewer_hash = gi.digest(first[2:2 + gi.PUBLIC])
+            return shown, transcript, viewer_hash
+
         if vflags & gn.VIEWER_FLAG_PAIR_REQUEST:
             if not self.trust.window_open():
                 return reject(gn.AUTH_PAIRING_CLOSED, f"viewer {name!r} ({fp}) asked to pair; window closed")
@@ -3884,18 +3921,43 @@ class Session:
                     return None
                 if not self.trust.confirm(code, name):
                     return reject(gn.AUTH_DECLINED, "declined on the (mock) Mac")
+                if both:
+                    try:
+                        shown, transcript, viewer_hash = viewer_proof(None)
+                        reply = transcript.make("host", self.trust.signer, gi.R, viewer_hash)
+                    except gi.Refusal:
+                        return reject(gn.AUTH_DECLINED, "invalid pairing proof")
                 if time.monotonic() >= self.deadline:
                     return reject(gn.AUTH_TIMEOUT, "pairing timed out")
-                self.trust.add(name, vkey)
-                log(f"{self.addr}: paired {name!r} ({fp}); saved to {self.args.paired_file}")
+                if identity:
+                    if not self.trust.window_open():
+                        return reject(gn.AUTH_PAIRING_CLOSED, "pairing closed")
+                    self.trust.add(name, vkey, shown if both else None)
+                else:
+                    self.trust.add(name, vkey)
+                    log(f"{self.addr}: paired {name!r} ({fp}); saved to {self.args.paired_file}")
                 self.send_msg(bytes([gn.MSG_AUTH_RESULT, gn.AUTH_OK]))
+                if both:
+                    self.send_msg(reply)
             finally:
                 self.trust.pairing_busy = False
             self.deadline = time.monotonic() + 5
         elif not self.trust.is_paired(vkey):
             return reject(gn.AUTH_UNKNOWN_VIEWER, f"unknown viewer {name!r} ({fp})")
-        hello = self.recv_msg(64 * 1024)
-        version = gn.HFS_VERSION if hs.hfs else gn.LEGACY_VERSION
+        elif identity:
+            try:
+                shown = None
+                if both:
+                    shown, transcript, viewer_hash = viewer_proof(self.trust.entries.get(vkey))
+                with self.trust.lock:
+                    if time.monotonic() >= self.deadline:
+                        raise TimeoutError("authentication timed out")
+                    self.trust.entries[vkey] = gi.judge(identity, self.trust.entries.get(vkey), shown)
+            except gi.Refusal:
+                return reject(gi.REFUSED if both else gn.AUTH_UNKNOWN_VIEWER, "identity refused")
+            if both:
+                self.send_msg(transcript.make("host", self.trust.signer, gi.R if identity == "B" else 0, viewer_hash))
+        hello = read_phase("hello") if identity else self.recv_msg(64 * 1024)
         log(f"{self.addr}: viewer {name!r} ({fp}) authenticated, session v{version}, msg2 RTT {rtt_ms:.1f} ms")
         return hello
 
@@ -3931,6 +3993,9 @@ class Session:
                 return
             hello = self.handshake()
             if hello is None:
+                return
+            if hello[0] == 0xF6 and getattr(self.args, "identity", None):
+                self.send_msg(files_result(0, 1, "off"))
                 return
             if hello[0] != 0x01:
                 raise ValueError("first message is not ClientHello")
@@ -5094,6 +5159,8 @@ class Session:
         while self.alive:
             m = self.recv_msg()
             t = m[0]
+            if t == 0x0B and getattr(self.args, "identity", None):
+                raise ValueError("late IdentityProof")
             if t == 0x30:
                 (ct,) = struct.unpack("<Q", m[1:9])
                 self.send_msg(bytes([0x31]) + struct.pack("<QQ", ct, mono_us()))
@@ -5368,6 +5435,8 @@ def stream_selftest(check):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--identity", choices=("A", "B"),
+                    help="Proposed. No version sends or expects this. In-memory keys only. B signs with R.")
     ap.add_argument("--bind", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=7421)
     ap.add_argument("--udp", action="store_true", help="offer UDP video to direct viewers with caps bit 19")
