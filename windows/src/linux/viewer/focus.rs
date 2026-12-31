@@ -5,6 +5,9 @@ use std::time::{Duration, Instant};
 
 /// If no other window of the session has it by then, it went elsewhere.
 const BETWEEN: Duration = Duration::from_millis(50);
+/// How long after a window asked for the desktop's shortcuts GNOME's question can still be on its way. It
+/// looks up an earlier answer first.
+const ASKING: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Default)]
 pub struct Focus {
@@ -58,9 +61,50 @@ impl Focus {
     }
 }
 
+/// Which window asked for the desktop's shortcuts last. GNOME asks the user about each window, a moment later:
+/// if the next window came to the front in between and asked too, one question would cover the other.
+#[derive(Debug, Default)]
+pub struct Shortcuts {
+    asked: Option<(u32, Instant)>,
+}
+
+impl Shortcuts {
+    /// Whether this window, which has the keyboard, may ask now. True counts as asked.
+    /// An open question takes the keyboard from every window, so nobody comes here until it is answered.
+    pub fn ask(&mut self, id: u32, now: Instant) -> bool {
+        let free = self.asked.is_none_or(|(by, at)| by == id || now.saturating_duration_since(at) >= ASKING);
+        if free {
+            self.asked = Some((id, now));
+        }
+        free
+    }
+
+    /// This window has them. A refusal isn't told: then the others wait for `ASKING`.
+    pub fn got(&mut self, id: u32) {
+        self.asked.take_if(|(by, _)| *by == id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_window_asks_for_shortcuts_at_a_time() {
+        let (mut s, t) = (Shortcuts::default(), Instant::now());
+        assert!(s.ask(1, t));
+        // The next window has the keyboard before the question about the first is there.
+        assert!(!s.ask(2, t) && !s.ask(2, t + ASKING / 2));
+        // Another window's answer isn't the one it waits for.
+        s.got(2);
+        assert!(!s.ask(2, t + ASKING / 2));
+        s.got(1);
+        assert!(s.ask(2, t + ASKING / 2) && !s.ask(1, t + ASKING / 2));
+        // Refused: nobody says so.
+        assert!(!s.ask(1, t + ASKING) && s.ask(1, t + ASKING / 2 + ASKING));
+        // The same window again, after it gave them back.
+        assert!(s.ask(1, t + ASKING / 2 + ASKING));
+    }
 
     #[test]
     fn from_window_to_window() {

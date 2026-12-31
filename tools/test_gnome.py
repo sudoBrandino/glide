@@ -40,6 +40,25 @@ ASKS = f"""<node><interface name="org.freedesktop.portal.RemoteDesktop"><propert
 <method name="SelectSources">{_REQUEST % ""}</method>
 <method name="OpenPipeWireRemote"><arg type="o" direction="in"/><arg type="a{{sv}}" direction="in"/><arg type="h" direction="out"/></method></interface></node>"""
 IDLE = 8
+# The viewer's windows, the first one first.
+WINDOWS = "global.get_window_actors().map(a => a.meta_window).filter(w => w.title?.endsWith('Glide')).sort((a, b) => a.get_stable_sequence() - b.get_stable_sequence())"
+# Every question of GNOME's opens late, after another of the viewer's windows has come to the front.
+LATE = """import('resource:///org/gnome/shell/ui/modalDialog.js').then(({ModalDialog}) => {
+    const p = ModalDialog.prototype, open = p.open;
+    global.glideLate = {asked: 0, end: () => { p.open = open; }};
+    p.open = function (...how) {
+        global.glideLate.asked++;
+        const late = () => {
+            const other = %s.find(w => !w.has_focus());
+            if (!other)
+                return setTimeout(late, 50);
+            other.activate(global.get_current_time());
+            setTimeout(() => open.apply(this, how), 400);
+        };
+        late();
+        return true;
+    };
+})""" % WINDOWS
 SECRET = """
 import sys, gi
 gi.require_version("Gtk", "4.0")
@@ -763,16 +782,47 @@ class Tests:
             self.end(v)
             self.overview(False)
 
-    def test_the_clipboard_with_a_window_for_every_display(self):
-        """The viewer: GNOME tells only the window in front, and each has a connection of its own."""
+    def every_display(self, on):
+        """Whether the viewer opens a window for each of the computer's displays."""
         os.makedirs(f"{self.d.dir}/viewer", exist_ok=True)
         path = f"{self.d.dir}/viewer/config.json"
-        old = open(path).read() if os.path.exists(path) else None
+        now = {}
+        if os.path.exists(path):
+            with open(path) as f:
+                now = json.load(f)
         with open(path, "w") as f:
-            json.dump(json.loads(old or "{}") | {"all_displays": {f"127.0.0.1:{self.mock_port}": True}}, f)
+            json.dump(now | {"all_displays": {f"127.0.0.1:{self.mock_port}": True} if on else {}}, f)
+
+    def test_one_question_about_shortcuts_at_a_time(self):
+        """The viewer: the next window comes to the front while GNOME is about to ask about the one before."""
+        self.every_display(True)
+        self.d.eval(LATE)
+        wait("questions to open late", lambda: self.d.eval("!!global.glideLate") == "true")
         mock, v, log = self.viewer("--displays", "2", "--h264", f"{HERE}/../windows/assets/h264_high_420_8.h264")
         try:
-            windows = "global.get_window_actors().map(a => a.meta_window).filter(w => w.title?.endsWith('Glide')).sort((a, b) => a.get_stable_sequence() - b.get_stable_sequence())"
+            wait("both windows", lambda: int(self.d.eval(f"{WINDOWS}.length")) == 2, 20)
+            for asked in (1, 2):
+                wait(f"question {asked}", lambda: self.d.eval("Main.modalCount") != "0", 20)
+                time.sleep(2.5)  # for one on top of it: longer than a window waits for another's (`ASKING`)
+                got = [int(self.d.eval(n)) for n in ("Main.modalCount", "global.glideLate.asked")]
+                assert got == [1, asked], f"stacked shortcut questions: {got[0]} open, {got[1]} asked, not {asked}"
+                self.d.allow()
+                wait("the question gone", lambda: self.d.eval("Main.modalCount") == "0" or int(self.d.eval("global.glideLate.asked")) > asked)
+            time.sleep(1)
+            assert [self.d.eval(n) for n in ("Main.modalCount", "global.glideLate.asked")] == ["0", "2"], "asked again"
+            assert v.poll() is None, "the viewer ended by itself"
+        finally:
+            self.d.eval("global.glideLate.end()")
+            self.end(mock)
+            self.end(v)
+            self.every_display(False)
+
+    def test_the_clipboard_with_a_window_for_every_display(self):
+        """The viewer: GNOME tells only the window in front, and each has a connection of its own."""
+        self.every_display(True)
+        mock, v, log = self.viewer("--displays", "2", "--h264", f"{HERE}/../windows/assets/h264_high_420_8.h264")
+        try:
+            windows = WINDOWS
             count = lambda: int(self.d.eval(f"{windows}.length"))
             got = lambda: re.findall(r"Clipboard <- client .* bytes '(.*?)'", log())
             wait("both windows", lambda: count() == 2, 20)
@@ -793,10 +843,7 @@ class Tests:
         finally:
             self.end(mock)
             self.end(v)
-            with open(path) as f:
-                now = json.load(f)
-            with open(path, "w") as f:
-                json.dump(now | {"all_displays": {}}, f)
+            self.every_display(False)
 
     def test_a_locked_computer_sends_nothing(self):
         p, out = self.connected()
