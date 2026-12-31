@@ -115,6 +115,7 @@ public struct GestureHelp {
         if picture == .monitor {
             return "This screen controls the pointer on the monitor. To leave, tap the edge handle and choose Leave."
         }
-        return "Tap the handle at the screen edge to open Session controls. To switch modes, choose More, then Touch mode."
+        // Settings shows this page, too, where there is no handle.
+        return "In a session, tap the handle at the screen edge to open Session controls. To switch modes there, choose More, then Touch mode."
     }
 }

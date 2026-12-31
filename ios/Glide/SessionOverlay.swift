@@ -174,11 +174,10 @@ private struct StatsView: View {
                 if let route = numbers.route { row("From anywhere", route) }
                 row("Round trip", numbers.roundTrip)
                 row("Decode", numbers.decode)
-                if let advice = SessionNumbers.decodeAdvice(for: stats, state: state) {
-                    Text(advice)
-                        .gridCellColumns(2)
-                        .gridCellUnsizedAxes(.horizontal)
-                }
+            }
+            // Under the grid, so that a long line wraps and doesn't widen its columns.
+            if let advice = SessionNumbers.decodeAdvice(for: stats, state: state) {
+                Text(advice).fixedSize(horizontal: false, vertical: true).frame(maxWidth: 320, alignment: .leading)
             }
         }
         .font(.caption)
