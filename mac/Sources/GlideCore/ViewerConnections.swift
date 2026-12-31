@@ -204,17 +204,23 @@ extension ViewerConfig {
             .filter { seen.insert($0.lowercased()).inserted }
     }
 
-    /// The rows to show: those matching `filter` (name, address or group; case-insensitive),
-    /// grouped (ungrouped first, then groups A→Z), favorites first within a group, then by name.
-    public func connectionRows(filter: String = "", now: Date = Date()) -> [ConnectionRow] {
-        let f = filter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    /// Match every word across the displayed name, address, group and a single peer with the same pin key.
+    /// Grouped (ungrouped first, then groups A→Z), favorites first within a group, then by name.
+    public func connectionRows(filter: String = "", now: Date = Date(), peersByPinKey: [String: [TailscaleNode]] = [:]) -> [ConnectionRow] {
+        let words = filter.split(whereSeparator: \.isWhitespace).map(String.init)
         let named = connections.map { s in
             var s = s
             s.name = shownName(of: s)
             return s
         }
         let matching = named.filter { s in
-            f.isEmpty || s.name.lowercased().contains(f) || s.address.lowercased().contains(f) || (s.group ?? "").lowercased().contains(f)
+            let remaining = words.filter { word in
+                !s.name.localizedStandardContains(word) && !s.address.localizedStandardContains(word)
+                    && s.group?.localizedStandardContains(word) != true
+            }
+            if remaining.isEmpty { return true }
+            guard !peersByPinKey.isEmpty, s.isSupported, let key = s.target?.pinKey, let peers = peersByPinKey[key] else { return false }
+            return peers.contains { remaining.allSatisfy($0.matchesFilter) }
         }
         let sorted = matching.enumerated().sorted { a, b in
             let (x, y) = (a.element, b.element)
