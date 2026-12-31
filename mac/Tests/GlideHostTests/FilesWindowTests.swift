@@ -21,7 +21,7 @@ import Testing
         let search = try #require(searchField(in: content))
         let row = try #require(search.superview as? NSStackView)
         let summary = try #require(row.arrangedSubviews.last as? NSTextField)
-        summary.stringValue = "100000 selected · 1000 skipped · Size unknown · 100000 of 100000 listed"
+        summary.stringValue = "100000 selected · 1000 skipped · Includes folder contents · Size unknown · 100000 of 100000 shown"
         summary.isHidden = false
         w.setFrame(NSRect(origin: .zero, size: w.minSize), display: false)
         w.layoutIfNeeded()

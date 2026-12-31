@@ -16,20 +16,49 @@ final class FilesListing {
     var filtering: Bool { search != nil }
     var hasQuery: Bool { !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
+    /// Quote the entire search to keep the words together, including any spaces between them.
+    private struct NameFilter {
+        let terms: [String]
+
+        init(_ text: String) {
+            let term = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if term.count > 2, (term.first == "\"" && term.last == "\"") || (term.first == "“" && term.last == "”") {
+                terms = [String(term.dropFirst().dropLast())]
+            } else {
+                terms = term.split(whereSeparator: \.isWhitespace).map(String.init)
+            }
+        }
+
+        func matches(_ entry: FolderEntry) -> Bool {
+            terms.allSatisfy { entry.name.localizedStandardContains($0) }
+        }
+    }
+
     func entry(at row: Int) -> FolderEntry? {
         ready && matches.indices.contains(row) ? matches[row] : nil
     }
 
     func chosen(_ rows: IndexSet) -> [FolderEntry] { rows.compactMap(entry(at:)) }
 
+    func countText(_ rows: IndexSet, total: Int, downloads: Bool) -> String {
+        let selection = selectionText(rows)
+        guard hasQuery else { return selection ?? "" }
+        if filtering { return "Searching…" }
+        let shown = "\(matches.count) of \(total) shown"
+        if let selection { return selection + " · " + shown }
+        guard ready, downloads, matches.contains(where: FileBrowser.canGet) else { return shown }
+        return shown + " · Select items to download"
+    }
+
     /// Only files and file links have a listed size. Never present a subtotal as the download size.
     func selectionText(_ rows: IndexSet) -> String? {
         guard !rows.isEmpty else { return nil }
         var bytes: UInt64? = 0
-        var skipped = 0
+        var skipped = 0, includesFolder = false
         for row in rows {
             guard let e = entry(at: row) else { return nil }
             guard FileBrowser.canGet(e) else { skipped += 1; continue }
+            if FileBrowser.canOpen(e) { includesFolder = true }
             guard let total = bytes, e.kind == .file || e.kind == .linkToFile else { bytes = nil; continue }
             let (sum, overflow) = total.addingReportingOverflow(e.size)
             bytes = overflow ? nil : sum
@@ -37,7 +66,8 @@ final class FilesListing {
         let selected = "\(rows.count) selected"
         if skipped == rows.count { return selected + " · Can’t download" }
         let size = bytes.map { $0 == 1 ? "1 byte" : FileOffers.byteText($0) } ?? "Size unknown"
-        return selected + (skipped == 0 ? "" : " · \(skipped) skipped") + " · " + size
+        let scope = includesFolder && hasQuery ? " · Includes folder contents" : ""
+        return selected + (skipped == 0 ? "" : " · \(skipped) skipped") + scope + " · " + size
     }
 
     /// FileBrowser.get uses IDs against the full folder. Reject a stale or ambiguous ID, even if
@@ -60,24 +90,24 @@ final class FilesListing {
             revision += 1
             restoring = []
         } else if !filtering {
-            restoring = Set(chosen(selection).map(\.id))
+            restoring = unambiguous(Set(chosen(selection).map(\.id)), in: browser)
         }
         search?.cancel()
         search = nil
         path = browser.path
         query = next
-        let term = next.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filter = NameFilter(next)
         let entries = browser.entries, usable = !browser.loading && browser.folder != nil
-        if term.isEmpty {
+        if filter.terms.isEmpty {
             show(entries, usable)
         } else if entries.count <= 4000 {
-            show(entries.filter { $0.name.localizedStandardContains(term) }, usable)
+            show(entries.filter(filter.matches), usable)
         } else {
             // A host can list 100,000 names. Retire the previous rows immediately while matching off the main thread.
             ready = false
             matches = []
             search = Task { @MainActor [weak self] in
-                let rows = await Self.matching(entries, term)
+                let rows = await Self.matching(entries, filter)
                 guard !Task.isCancelled else { return }
                 self?.show(rows, usable)
             }
@@ -85,11 +115,11 @@ final class FilesListing {
         }
     }
 
-    private static func matching(_ entries: [FolderEntry], _ term: String) async -> [FolderEntry] {
+    private static func matching(_ entries: [FolderEntry], _ filter: NameFilter) async -> [FolderEntry] {
         var rows: [FolderEntry] = []
         for entry in entries {
             if Task.isCancelled { return [] }
-            if entry.name.localizedStandardContains(term) { rows.append(entry) }
+            if filter.matches(entry) { rows.append(entry) }
         }
         return rows
     }
@@ -103,7 +133,18 @@ final class FilesListing {
         onChange(selected)
     }
 
-    func made(_ id: UInt32) {
+    /// One selected row must never turn into two on sort. A duplicate can be outside the search results.
+    private func unambiguous(_ ids: Set<UInt32>, in browser: FileBrowser) -> Set<UInt32> {
+        guard !ids.isEmpty else { return [] }
+        var seen = Set<UInt32>(), unique = ids
+        for entry in browser.entries where unique.contains(entry.id) {
+            if !seen.insert(entry.id).inserted { unique.remove(entry.id) }
+        }
+        return unique
+    }
+
+    func made(_ id: UInt32, in browser: FileBrowser) {
+        guard !unambiguous([id], in: browser).isEmpty else { return }
         if filtering { restoring = [id] }
         else if ready, let row = matches.firstIndex(where: { $0.id == id }) { onChange([row]) }
     }
