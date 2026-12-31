@@ -3,12 +3,13 @@ use super::receiver::{Event, Receiver};
 use super::stream::{deadline, Stream};
 use super::transport::{from_peer, Change, Pass, Path, Reader};
 use super::wire::*;
+use crate::net::NetEvent;
 use crate::protocol::{ClientMsg, HostMsg, CAP_UDP_VIDEO, FRAME_FLAG_KEYFRAME, FRAME_FLAG_SHARP};
 use crate::util::unhex;
 use serde_json::Value;
 use std::net::{TcpListener, UdpSocket};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn vectors() -> Value {
     serde_json::from_str(include_str!("../../../docs/udp-vectors.json")).unwrap()
@@ -542,17 +543,139 @@ fn probes_feedback_and_delay_window() {
 // Real TCP record layer, UDP socket and worker. The host intentionally offers on loopback.
 #[test]
 fn socket_loopback() {
-    // The viewer's deadlines run on the real clock. On a machine too busy to send a missing part in
-    // time it rightly gives the frame up; that attempt says nothing.
-    assert!((0..5).any(|_| loopback_session().is_some()), "the viewer gave up a frame in every attempt");
+    // Only an explicit loss can mean the viewer rightly gave up on a late repair.
+    for attempt in 1..=5 {
+        match loopback_session(attempt) {
+            Ok(()) => return,
+            Err(LoopbackError::Loss(why)) => eprintln!("{why}"),
+            Err(LoopbackError::Failed(why)) => panic!("{why}"),
+        }
+    }
+    panic!("the viewer gave up a frame in every attempt");
 }
 
-/// None: the viewer gave up a frame.
-fn loopback_session() -> Option<()> {
+#[derive(Debug)]
+enum LoopbackError {
+    Loss(String),
+    Failed(String),
+}
+
+#[derive(Debug, PartialEq)]
+enum Step {
+    VideoConfig,
+    SharpLayerConfig,
+    VideoPath(bool),
+    VideoFrame(u32),
+    Closed,
+}
+
+fn expect_step(
+    attempt: u8,
+    epoch: u8,
+    expected: Step,
+    event: Result<NetEvent, mpsc::RecvTimeoutError>,
+) -> Result<(), LoopbackError> {
+    use LoopbackError::{Failed, Loss};
+    let why = |got: String| format!("attempt {attempt}, epoch {epoch}: expected {expected:?}, got {got}");
+    let actual = match event.map_err(|e| Failed(why(format!("{e:?}"))))? {
+        NetEvent::Msg(HostMsg::VideoConfig(_)) => Step::VideoConfig,
+        NetEvent::Msg(HostMsg::SharpLayerConfig(_)) => Step::SharpLayerConfig,
+        NetEvent::Msg(HostMsg::VideoFrame { frame_id, .. }) => Step::VideoFrame(frame_id),
+        NetEvent::VideoPath(up) => Step::VideoPath(up),
+        NetEvent::Closed(_) if expected == Step::Closed => return Ok(()),
+        NetEvent::Closed(reason) => return Err(Failed(why(format!("Closed({reason})")))),
+        NetEvent::UdpLoss { abandoned, resyncs } => {
+            return Err(Loss(why(format!("UdpLoss({abandoned} abandoned, {resyncs} resyncs)"))))
+        }
+        NetEvent::Msg(m) => return Err(Failed(why(format!("{m:?}")))),
+        NetEvent::StreamCaps(n) => return Err(Failed(why(format!("StreamCaps({n})")))),
+        NetEvent::StreamState { stream, .. } => return Err(Failed(why(format!("StreamState({stream})")))),
+        NetEvent::Stream(stream, _) => return Err(Failed(why(format!("Stream({stream})")))),
+    };
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(Failed(why(format!("{actual:?}"))))
+    }
+}
+
+#[test]
+fn a_wrong_frame_is_not_retryable_loss() {
+    let wrong = NetEvent::Msg(HostMsg::decode_slice(&frame(999, 0, 1)).unwrap());
+    let Err(LoopbackError::Failed(why)) = expect_step(2, 1, Step::VideoFrame(1), Ok(wrong)) else { panic!() };
+    assert_eq!(why, "attempt 2, epoch 1: expected VideoFrame(1), got VideoFrame(999)");
+}
+
+// Let the real sender schedule and validate probes. Lose its first one deliberately.
+// Keep its packet numbering when the script takes over to drop a fragment.
+fn probe_viewer(udp: &UdpSocket, peer: std::net::SocketAddr, probe: &mut [u8], attempt: u8) -> u64 {
+    use super::sender::{Event, Sender};
+    use std::io::ErrorKind;
+    let start = Instant::now();
+    let mut sender = Sender::new(&offer(), peer, 20_000_000, 0);
+    assert_eq!(sender.poll(0).datagrams.len(), 1);
+    assert!(sender.receive(probe, peer, 0), "attempt {attempt}: invalid viewer probe");
+    let mut buf = [0; 1200];
+    loop {
+        let now = start.elapsed().as_micros() as u64;
+        let output = sender.poll(now);
+        for (packet, to) in output.datagrams {
+            udp.send_to(&packet, to).unwrap();
+        }
+        match output.events.as_slice() {
+            [Event::Up] => return sender.stats.datagrams,
+            [] => {}
+            events => panic!("attempt {attempt}: expected probe acknowledgement, got {events:?}"),
+        }
+        let wait = sender.next_wake(now).saturating_sub(now).max(1);
+        udp.set_read_timeout(Some(Duration::from_micros(wait))).unwrap();
+        match udp.recv_from(&mut buf) {
+            Ok((n, from)) => assert!(
+                sender.receive(&mut buf[..n], from, start.elapsed().as_micros() as u64),
+                "attempt {attempt}: invalid datagram while waiting for probe acknowledgement"
+            ),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(e) => panic!("attempt {attempt}: receiving probe acknowledgement: {e}"),
+        }
+    }
+}
+
+// Dropping finish cancels the host at the next checkpoint, including during NACK wait.
+fn loopback_viewer(
+    attempt: u8,
+    rx: &mpsc::Receiver<NetEvent>,
+    finish: mpsc::Sender<()>,
+    timeout: Duration,
+) -> Result<(), LoopbackError> {
+    use Step::*;
+    let next = |epoch, step| expect_step(attempt, epoch, step, rx.recv_timeout(timeout));
+    let finish_epoch = |epoch| {
+        finish.send(()).map_err(|_| LoopbackError::Failed(format!("attempt {attempt}: host left before epoch {epoch} finished")))
+    };
+    next(1, VideoConfig)?;
+    next(1, VideoPath(true))?;
+    next(1, VideoFrame(1))?;
+    next(1, VideoFrame(2))?;
+    finish_epoch(1)?;
+    next(2, VideoConfig)?;
+    next(2, SharpLayerConfig)?;
+    next(2, VideoFrame(3))?;
+    finish_epoch(2)?;
+    next(2, VideoPath(false))?;
+    next(2, VideoFrame(4))?;
+    next(3, VideoConfig)?;
+    next(3, VideoPath(true))?;
+    next(3, VideoFrame(5))?;
+    finish_epoch(3)?;
+    next(3, VideoPath(false))?;
+    next(3, Closed)
+}
+
+fn loopback_session(attempt: u8) -> Result<(), LoopbackError> {
     use crate::identity::Identity;
     use crate::net::{
         tests::{auth, hello, TestUi},
-        Connection, NetEvent,
+        Connection,
     };
     use crate::testhost::{serve_with, HostCfg};
     use std::io::Write;
@@ -566,6 +689,11 @@ fn loopback_session() -> Option<()> {
     let (finish, done) = mpsc::channel();
     let timeout = Duration::from_secs(5);
     let server = std::thread::spawn(move || {
+        let finished = |stage: &str| match done.recv_timeout(timeout) {
+            Ok(()) => true,
+            Err(mpsc::RecvTimeoutError::Disconnected) => false, // the viewer already reported why
+            Err(e) => panic!("attempt {attempt}: waiting for {stage}: {e}"),
+        };
         serve_with(listener.accept().unwrap().0, &cfg, |mut tcp, mut seal, mut open| {
             let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
             udp.set_read_timeout(Some(timeout)).unwrap();
@@ -576,27 +704,30 @@ fn loopback_session() -> Option<()> {
             let mut invalid = offer();
             invalid.max_datagram = 575;
             record(&Control::Offer(invalid).encode());
-            let mut read = || open.read_record(&mut input, &mut Vec::new()).unwrap();
-            assert_eq!(read(), Control::Answer(0).encode());
+            let mut read = |stage: &str| {
+                open.read_record(&mut input, &mut Vec::new())
+                    .unwrap_or_else(|e| panic!("attempt {attempt}: waiting for {stage}: {e}"))
+            };
+            assert_eq!(read("invalid offer rejection"), Control::Answer(0).encode(), "attempt {attempt}: invalid offer");
             record(&Control::Offer(o).encode());
-            let answer = read();
-            let Some(Control::Answer(port)) = Control::decode(&answer) else { panic!() };
+            let answer = read("initial offer answer");
+            let Some(Control::Answer(port)) = Control::decode(&answer) else { panic!("attempt {attempt}: expected offer answer") };
             let mut buf = [0; 1200];
-            let (n, peer) = udp.recv_from(&mut buf).unwrap();
-            assert_eq!(port, peer.port());
+            let (n, peer) =
+                udp.recv_from(&mut buf).unwrap_or_else(|e| panic!("attempt {attempt}: waiting for initial viewer probe: {e}"));
+            assert_eq!(port, peer.port(), "attempt {attempt}: initial viewer probe port");
             let k = Key::new(&offer().c2h, 42);
             let mut replay = Replay::default();
-            let probe = k.open(&mut buf[..n], &mut replay).unwrap();
-            assert!(matches!(Payload::decode(probe, 1151, false), Some(Payload::Probe { ack: false, .. })));
-            let send = |seq, pt: &[u8]| udp.send_to(&Key::new(&offer().h2c, 42).seal(seq, pt), peer).unwrap();
-            send(0, &Payload::Probe { ack: false, id: 9, sent: 12 }.encode());
-            loop {
-                let (n, _) = udp.recv_from(&mut buf).unwrap();
-                let p = k.open(&mut buf[..n], &mut replay).unwrap();
-                if matches!(Payload::decode(p, 1151, false), Some(Payload::Probe { ack: true, id: 9, sent: 12 })) {
-                    break;
-                }
-            }
+            let mut first_probe = buf[..n].to_vec();
+            let probe = k
+                .open(&mut first_probe, &mut replay)
+                .unwrap_or_else(|e| panic!("attempt {attempt}: opening initial viewer probe: {e:?}"));
+            assert!(
+                matches!(Payload::decode(probe, 1151, false), Some(Payload::Probe { ack: false, .. })),
+                "attempt {attempt}: expected initial viewer probe"
+            );
+            let first = probe_viewer(&udp, peer, &mut buf[..n], attempt);
+            let send = |offset: u64, pt: &[u8]| udp.send_to(&Key::new(&offer().h2c, 42).seal(first + offset, pt), peer).unwrap();
             let config = crate::protocol::VideoConfig {
                 width: 64,
                 height: 64,
@@ -609,30 +740,50 @@ fn loopback_session() -> Option<()> {
             record(&Control::Path(path(true, 1)).encode());
             record(&frame(999, 0, 1)); // wrong path
             let a = fragments(0, RESYNC, &frame(1, 1, 1600));
-            send(1, &a[1]);
-            send(1, &a[1]);
-            send(2, &fragments(1, 0, &frame(2, 0, 2))[0]);
+            send(0, &a[1]);
+            send(0, &a[1]);
+            send(1, &fragments(1, 0, &frame(2, 0, 2))[0]);
+            // A viewer which abandons this frame may never send its NACK.
+            // Notice cancellation even on a silent socket, and cap the whole wait.
+            let until = Instant::now() + timeout;
             loop {
-                let (n, _) = udp.recv_from(&mut buf).unwrap();
-                let p = k.open(&mut buf[..n], &mut replay).unwrap();
+                match done.try_recv() {
+                    Err(mpsc::TryRecvError::Disconnected) => return,
+                    Ok(()) => panic!("attempt {attempt}: frames delivered before the repair"),
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+                let left = until.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "attempt {attempt}: timed out waiting for frame 1 NACK (0, 0, 1)");
+                udp.set_read_timeout(Some(left.min(Duration::from_millis(50)))).unwrap();
+                let n = match udp.recv_from(&mut buf) {
+                    Ok((n, _)) => n,
+                    Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => continue,
+                    Err(e) => panic!("attempt {attempt}: waiting for frame 1 NACK: {e}"),
+                };
+                let p = k.open(&mut buf[..n], &mut replay)
+                    .unwrap_or_else(|e| panic!("attempt {attempt}: opening feedback for frame 1 NACK: {e:?}"));
                 if let Some(Payload::Feedback(f)) = Payload::decode(p, 1151, false) {
                     if f.nacks.contains(&(0, 0, 1)) {
                         break;
                     }
                 }
             }
-            send(3, &a[0]);
-            done.recv_timeout(timeout).unwrap();
+            send(2, &a[0]);
+            if !finished("frames 1 and 2") {
+                return;
+            }
             // Epoch 2 races ahead of the TCP config. Keep the same keys and replay state.
             let mut early = fragments(0, RESYNC, &frame(3, 1, 1)).remove(0);
             early[2] = 2;
-            send(4, &early);
+            send(3, &early);
             record(&HostMsg::VideoConfig(config).encode());
             record(&HostMsg::SharpLayerConfig(config).encode());
             record(&Control::Path(path(true, 2)).encode());
-            done.recv_timeout(timeout).unwrap();
+            if !finished("frame 3") {
+                return;
+            }
             record(&Control::Path(path(true, 2)).encode());
-            assert_eq!(read(), Control::Close { epoch: 2, reason: 3 }.encode());
+            assert_eq!(read("epoch 2 close"), Control::Close { epoch: 2, reason: 3 }.encode(), "attempt {attempt}: duplicate path");
             record(&Control::Path(path(false, 2)).encode());
             record(&frame(4, 1, 1));
 
@@ -646,14 +797,18 @@ fn loopback_session() -> Option<()> {
             o.c2h = [4; 32];
             let key = Key::new(&o.h2c, o.conn_id);
             record(&Control::Offer(o).encode());
-            assert!(matches!(Control::decode(&read()), Some(Control::Answer(1..))));
-            let (_, peer) = retry.recv_from(&mut buf).unwrap();
+            assert!(matches!(Control::decode(&read("fresh offer answer")), Some(Control::Answer(1..))), "attempt {attempt}: fresh offer");
+            let (_, peer) = retry
+                .recv_from(&mut buf)
+                .unwrap_or_else(|e| panic!("attempt {attempt}: waiting for fresh viewer probe before frame 5: {e}"));
             record(&HostMsg::VideoConfig(config).encode());
             record(&Control::Path(path(true, 3)).encode());
             let mut frame = fragments(0, RESYNC, &frame(5, 1, 1)).remove(0);
             frame[2] = 3;
             retry.send_to(&key.seal(0, &frame), peer).unwrap();
-            done.recv_timeout(timeout).unwrap();
+            if !finished("frame 5") {
+                return;
+            }
             record(&Control::Path(path(false, 3)).encode());
         });
     });
@@ -663,32 +818,16 @@ fn loopback_session() -> Option<()> {
     }
     let mut conn = Connection::connect(&addr.to_string(), &auth(&viewer, Some(host.public()), TestUi::new(true)), &h).unwrap();
     conn.restrict(Default::default());
-    let reader = conn.spawn_receiver(move |ev| tx.send(ev).unwrap());
-    let next = || match rx.recv_timeout(timeout).unwrap() {
-        NetEvent::UdpLoss { .. } => None,
-        e => Some(e),
-    };
-    assert!(matches!(next()?, NetEvent::Msg(HostMsg::VideoConfig(_))));
-    assert!(matches!(next()?, NetEvent::VideoPath(true)));
-    for id in [1, 2] {
-        assert!(matches!(next()?, NetEvent::Msg(HostMsg::VideoFrame { frame_id, .. }) if frame_id == id));
-    }
-    finish.send(()).unwrap();
-    assert!(matches!(next()?, NetEvent::Msg(HostMsg::VideoConfig(_))));
-    assert!(matches!(next()?, NetEvent::Msg(HostMsg::SharpLayerConfig(_))));
-    assert!(matches!(next()?, NetEvent::Msg(HostMsg::VideoFrame { frame_id: 3, .. })));
-    finish.send(()).unwrap();
-    assert!(matches!(next()?, NetEvent::VideoPath(false)));
-    assert!(matches!(next()?, NetEvent::Msg(HostMsg::VideoFrame { frame_id: 4, .. })));
-    assert!(matches!(next()?, NetEvent::Msg(HostMsg::VideoConfig(_))));
-    assert!(matches!(next()?, NetEvent::VideoPath(true)));
-    assert!(matches!(next()?, NetEvent::Msg(HostMsg::VideoFrame { frame_id: 5, .. })));
-    finish.send(()).unwrap();
-    assert!(matches!(next()?, NetEvent::VideoPath(false)));
-    assert!(matches!(next()?, NetEvent::Closed(_)));
-    server.join().unwrap();
-    reader.join().unwrap();
-    Some(())
+    let reader = conn.spawn_receiver(move |ev| {
+        let _ = tx.send(ev);
+    });
+    let result = loopback_viewer(attempt, &rx, finish, timeout);
+    // Keep rx alive until both workers are gone, even if this attempt lost a frame.
+    let host = server.join();
+    let viewer = reader.join();
+    assert!(host.is_ok(), "attempt {attempt}: host panicked, viewer result: {result:?}");
+    assert!(viewer.is_ok(), "attempt {attempt}: reader panicked, viewer result: {result:?}");
+    result
 }
 
 #[test]

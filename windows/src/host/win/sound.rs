@@ -19,12 +19,16 @@ pub struct Sound {
 
 impl Sound {
     pub fn start(out: AudioOut) -> Result<Sound, String> {
+        Self::start_with(out, || Capture::open(Endpoint::Output))
+    }
+
+    fn start_with(out: AudioOut, open: impl FnMut() -> windows::core::Result<Capture> + Send + 'static) -> Result<Sound, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let thread = std::thread::Builder::new()
             .name("glide-sound".into())
             .spawn({
                 let stop = stop.clone();
-                move || run(out, &stop)
+                move || run(out, &stop, open)
             })
             .map_err(|e| format!("thread: {e}"))?;
         Ok(Sound { stop, thread: Some(thread) })
@@ -41,11 +45,11 @@ impl Drop for Sound {
     }
 }
 
-fn run(mut out: AudioOut, stop: &AtomicBool) {
+fn run(mut out: AudioOut, stop: &AtomicBool, mut open: impl FnMut() -> windows::core::Result<Capture>) {
     let _thread = AudioThread::enter();
     let mut last_error = String::new();
     while !stop.load(Ordering::SeqCst) {
-        let Err(e) = capture(&mut out, stop, &mut last_error) else { continue };
+        let Err(e) = open().and_then(|c| capture(c, &mut out, stop, &mut last_error)) else { continue };
         // Unplugging the active device can invalidate it before Windows tells us about the
         // replacement. Try the new default promptly, then back off while there is none.
         let retry = if last_error.is_empty() { Duration::from_millis(100) } else { Duration::from_secs(1) };
@@ -59,8 +63,7 @@ fn run(mut out: AudioOut, stop: &AtomicBool) {
 }
 
 /// Captures the default output device until `stop` or until another one is the default.
-fn capture(out: &mut AudioOut, stop: &AtomicBool, last_error: &mut String) -> windows::core::Result<()> {
-    let capture = Capture::open(Endpoint::Output)?;
+fn capture(capture: Capture, out: &mut AudioOut, stop: &AtomicBool, last_error: &mut String) -> windows::core::Result<()> {
     log(&format!("audio: capturing what \"{}\" plays", capture.name));
     last_error.clear();
     out.announce(OPUS_RATE, 2);
@@ -80,10 +83,32 @@ mod tests {
     fn stops_at_once() {
         let key = crate::identity::Identity::generate().public();
         let tx = Sender::with_writer(Box::new(std::io::sink()), None, Sealer::new(&key));
-        let s = Sound::start(AudioOut::new(tx, Arc::new(AudioSwitch::default()))).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
+        let out = AudioOut::new(tx, Arc::new(AudioSwitch::default()));
+        let (opened, ready) = std::sync::mpsc::channel();
+        let s = Sound::start_with(out, move || {
+            let start = Instant::now();
+            let result = Capture::open(Endpoint::Output);
+            let _ = opened.send((start.elapsed(), result.as_ref().err().map(ToString::to_string)));
+            result
+        })
+        .expect("start sound worker");
+        // A cold WASAPI Initialize can still be running after 300 ms. With no
+        // device, exercise the one-second retry wait, not just the first 100 ms.
+        let start = Instant::now();
+        for attempt in 1..=2 {
+            let remaining = Duration::from_secs(5).saturating_sub(start.elapsed());
+            let (elapsed, error) = ready
+                .recv_timeout(remaining)
+                .unwrap_or_else(|e| panic!("output open {attempt} after {:?}: {e:?}", start.elapsed()));
+            eprintln!("output open {attempt}: {elapsed:?}, error={error:?}");
+            if error.is_none() {
+                break;
+            }
+        }
         let t = Instant::now();
         drop(s);
-        assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
+        let stop = t.elapsed();
+        eprintln!("sound stop and join: {stop:?}");
+        assert!(stop < Duration::from_millis(500), "sound stop and join took {stop:?}, expected under 500 ms");
     }
 }
