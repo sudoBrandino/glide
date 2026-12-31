@@ -20,15 +20,25 @@ pub struct Rates {
     pub mbps: f64,
     /// Mean decode (+ canvas copy) time per decoded frame, ms. None if nothing was decoded.
     pub decode_ms: Option<f64>,
+    /// Time per presented frame in the same sample, when there's enough motion to compare.
+    pub frame_ms: Option<f64>,
 }
 
 pub fn rates(prev: &Counters, now: &Counters) -> Rates {
-    let dt = (now.t_us.saturating_sub(prev.t_us) as f64 / 1e6).max(0.001);
+    let elapsed = now.t_us.saturating_sub(prev.t_us);
+    let dt = (elapsed as f64 / 1e6).max(0.001);
     let dec = now.decoded.saturating_sub(prev.decoded);
+    let shown = now.presented.saturating_sub(prev.presented);
+    let fps = shown as f64 / dt;
+    // Both viewers sample every 500 ms. Ignore extra UI ticks, gaps while hidden and
+    // sparse samples, and rates above the viewers' 240 fps ceiling. A present
+    // can straddle two samples, so skip comparisons if it lacks a decode here.
+    let active = (250_000..=750_000).contains(&elapsed) && shown >= 10 && dec >= shown && fps <= 240.0;
     Rates {
-        fps: now.presented.saturating_sub(prev.presented) as f64 / dt,
+        fps,
         mbps: now.bytes.saturating_sub(prev.bytes) as f64 * 8.0 / dt / 1e6,
         decode_ms: (dec > 0).then(|| now.decode_us.saturating_sub(prev.decode_us) as f64 / dec as f64 / 1000.0),
+        frame_ms: active.then(|| 1000.0 / fps),
     }
 }
 
@@ -132,6 +142,35 @@ pub fn latency_lines(l: &crate::latency::Summary, test: bool) -> Vec<String> {
     v
 }
 
+fn rate_line(i: &HudInfo) -> String {
+    let dec = i.rates.decode_ms.map_or("–".to_string(), |d| format!("{d:.1} ms"));
+    let rtt = i.rtt_ms.map_or("–".to_string(), |r| format!("{r:.1} ms"));
+    format!("{:>3.0} fps   decode {dec}   rtt {rtt}", i.rates.fps)
+}
+
+fn overlay_rate_line(i: &HudInfo) -> String {
+    // At 90% of the observed frame interval, show what decode is using out of it.
+    // Use the existing row and leave latency-test readings alone.
+    match (i.latency_test, i.rates.decode_ms, i.rates.frame_ms) {
+        (false, Some(dec), Some(frame)) if frame.is_finite() && frame > 0.0 && dec.is_finite() && dec * 10.0 >= frame * 9.0 => {
+            let rtt = i.rtt_ms.map_or("–".to_string(), |r| format!("{r:.1}ms"));
+            format!("{:>3.0}fps high dec {dec:.1}/{frame:.1}ms rtt {rtt}", i.rates.fps)
+        }
+        _ => rate_line(i),
+    }
+}
+
+/// GLIDE_EXIT_AFTER reports the original counters without session totals or guidance.
+#[cfg(any(windows, test))]
+pub(crate) fn diagnostic_lines(i: &HudInfo, overlay: &[String]) -> Vec<String> {
+    let mut diagnostic = overlay.to_vec();
+    if i.status.is_none() {
+        diagnostic.remove(1);
+        diagnostic[1] = rate_line(i);
+    }
+    diagnostic
+}
+
 /// The HUD text, one entry per line. While connected, the second is the connection's time and total.
 pub fn lines(i: &HudInfo) -> Vec<String> {
     let mut v = Vec::with_capacity(8);
@@ -144,9 +183,7 @@ pub fn lines(i: &HudInfo) -> Vec<String> {
     // Not in the heading: its digits differ in width, so a running clock would move the rest of it.
     let s = i.session_secs;
     v.push(format!("session {:02}:{:02}:{:02}   video received {}", s / 3600, s / 60 % 60, s % 60, crate::files::human_bytes(i.video_bytes)));
-    let dec = i.rates.decode_ms.map_or("–".to_string(), |d| format!("{d:.1} ms"));
-    let rtt = i.rtt_ms.map_or("–".to_string(), |r| format!("{r:.1} ms"));
-    v.push(format!("{:>3.0} fps   decode {dec}   rtt {rtt}", i.rates.fps));
+    v.push(overlay_rate_line(i));
     let path = if i.udp_video { "UDP" } else { "TCP" };
     v.push(format!("{:.1} Mbps {path}   {}x{} {} {}", i.rates.mbps, i.video.0, i.video.1, i.codec, i.chroma));
     let layer = match i.mode {
@@ -219,6 +256,64 @@ mod tests {
     }
 
     #[test]
+    fn high_decode_uses_the_observed_interval_without_changing_diagnostics() {
+        let now = Counters { t_us: 500_000, decoded: 30, presented: 30, decode_us: 450_000, ..Default::default() };
+        let mut info = HudInfo { rates: rates(&Counters::default(), &now), rtt_ms: Some(2.5), ..Default::default() };
+        let overlay = lines(&info);
+        assert_eq!(overlay[2], " 60fps high dec 15.0/16.7ms rtt 2.5ms");
+        let diagnostic = diagnostic_lines(&info, &overlay);
+        assert_eq!(diagnostic[1], " 60 fps   decode 15.0 ms   rtt 2.5 ms");
+        assert_eq!(diagnostic[2..], overlay[3..]);
+        assert_eq!(overlay[2].len(), diagnostic[1].len());
+
+        info.latency_test = true;
+        let test = lines(&info);
+        assert_eq!(test[2], diagnostic[1]);
+        assert_eq!(test.len(), overlay.len());
+        info.latency_test = false;
+        // The same decode time takes less of the interval at 30 fps.
+        info.rates = rates(&Counters::default(), &Counters { presented: 15, ..now });
+        assert_eq!(lines(&info)[2], " 30 fps   decode 15.0 ms   rtt 2.5 ms");
+        info.rates = rates(&Counters::default(), &Counters { decode_us: 449_999, ..now });
+        assert_eq!(lines(&info)[2], diagnostic[1]);
+        info.status = Some("Reconnecting…".into());
+        assert_eq!(diagnostic_lines(&info, &lines(&info)), lines(&info));
+    }
+
+    #[test]
+    fn pressure_stays_within_the_existing_panel_even_without_rtt() {
+        for presented in [10, 15, 30, 60, 120] {
+            let now = Counters { t_us: 500_000, decoded: presented, presented, decode_us: 490_000, ..Default::default() };
+            let mut info = HudInfo { rates: rates(&Counters::default(), &now), keyboard_captured: true, ..Default::default() };
+            let overlay = lines(&info);
+            assert!(overlay[2].contains("high dec") && overlay[2].ends_with("rtt –"));
+            info.latency_test = true;
+            let normal = lines(&info);
+            let width = |rows: &[String]| rows.iter().map(|s| s.chars().count()).max();
+            assert_eq!(width(&overlay), width(&normal));
+            assert_eq!(overlay.len(), normal.len());
+        }
+    }
+
+    #[test]
+    fn decode_pressure_needs_enough_frames_and_a_valid_sampling_interval() {
+        let before = Counters { t_us: 1_000_000, ..Default::default() };
+        for (elapsed, decoded, presented) in [
+            (500_000, 0, 0),
+            (500_000, 9, 9),
+            (500_000, 30, 1),
+            (500_000, 1, 30),
+            (500_000, 121, 121),
+            (0, 30, 30),
+            (100_000, 12, 12),
+            (5_000_000, 300, 300),
+        ] {
+            let now = Counters { t_us: before.t_us + elapsed, decoded, presented, decode_us: 500_000, ..Default::default() };
+            assert_eq!(rates(&before, &now).frame_ms, None, "{now:?}");
+        }
+    }
+
+    #[test]
     fn connection_stats_are_independent_of_the_sampling_clock() {
         let before = Counters { t_us: 1_000_000, bytes: 1_000, ..Default::default() };
         for t_us in [before.t_us, 0, 2_000_000] {
@@ -278,7 +373,7 @@ mod tests {
             codec: "HEVC".into(),
             chroma: "4:2:0".into(),
             decoder: "hw NV12 + AYUV".into(),
-            rates: Rates { fps: 59.6, mbps: 12.34, decode_ms: Some(1.84) },
+            rates: Rates { fps: 59.6, mbps: 12.34, decode_ms: Some(1.84), ..Default::default() },
             rtt_ms: Some(2.5),
             mode: Some(Mode::Hybrid),
             showing_sharp: true,
