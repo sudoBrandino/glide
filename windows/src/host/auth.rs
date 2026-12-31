@@ -30,9 +30,9 @@ const PAIR_CONFIRM_MAX_RECORD: usize = 2 + crate::crypto::TAG_LEN;
 pub const MAX_PREAUTH_CONNECTIONS: usize = 16;
 /// Most of those from one address (IPv4) or /64 (IPv6), so one peer can't hold them all.
 pub const MAX_PREAUTH_PER_ADDRESS: usize = 4;
-/// Deadline for the ClientPreamble and msg1 (about 100 bytes): a silent connection gives its slot
-/// back after this, not after the whole `PREAUTH_TIMEOUT`.
-pub const FIRST_FLIGHT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Allow a TCP retransmission of the 58-byte offer (§2.5). A silent connection
+/// still gives its slot back before the full `PREAUTH_TIMEOUT`.
+pub const FIRST_FLIGHT_TIMEOUT: Duration = Duration::from_millis(2500);
 /// Most rate-limited connections being answered (status 3, then a graceful close) at once; more
 /// are closed without an answer.
 const MAX_REFUSING: usize = 16;
@@ -1812,12 +1812,18 @@ mod tests {
             let (s, p) = l.accept().unwrap();
             accept(s, p.ip(), &c2).err().unwrap()
         });
-        let _c = TcpStream::connect(addr).unwrap();
         let t = Instant::now();
+        let mut c = TcpStream::connect(addr).unwrap();
+        // Measure the close seen by the viewer, before the host's half-second drain.
+        c.set_read_timeout(Some(PREAUTH_TIMEOUT)).unwrap();
+        assert_eq!(c.read(&mut [0]).unwrap(), 0);
+        let e = t.elapsed();
+        drop(c);
         let f = h.join().unwrap();
         assert!(matches!(f, Failure::Error(_)), "{f:?}");
-        let e = t.elapsed();
-        assert!(e >= FIRST_FLIGHT_TIMEOUT - Duration::from_millis(100) && e < PREAUTH_TIMEOUT - Duration::from_millis(500), "{e:?}");
+        assert!(f.charged());
+        assert!(ctx.backoff.lock().unwrap().blocked(addr.ip(), t + e).is_some());
+        assert!(e >= Duration::from_millis(2250) && e < PREAUTH_TIMEOUT - Duration::from_millis(500), "{e:?}");
     }
 
     #[test]

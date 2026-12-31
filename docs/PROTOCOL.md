@@ -94,6 +94,7 @@ the handshake.
 
 The reserved bytes also make the viewer's first flight 58 bytes: a v1 host reads exactly 54 bytes,
 sees the wrong magic and closes at once instead of waiting for its auth timeout.
+The host must receive the entire flight within the offer deadline (§2.5).
 
 **HostPreamble** (8 bytes): `"GLD2"`, `u16 version`, `u16 status`.
 
@@ -227,7 +228,7 @@ only exceptions to the 1024-byte limit. Read across stream fragments and leave a
 record for §2. There is no second HostPreamble. The exchange adds one round trip and 2322
 bytes over v2 (1218 for the new first message with its length and 1104 more in msg2). Keep
 the existing pre-authentication deadline and slot through the extra round trip.
-On the LAN the two-second initial offer limit does not restart. The host waits for
+The initial offer limit (§2.5) ends at admission. The host waits for
 the new msg1 within the five-second total budget. As in v2, the Mac host allows ten
 seconds total on already connected reverse and bridge sockets to cover the time
 spent in the viewer's accept queue. An inbound peer that stalls or leaves after
@@ -495,9 +496,11 @@ NNNNNN`); a typed code is compared by the host, so a mismatch declines (AuthResu
 
 ### 2.5 Rate limiting
 
-For both revisions 2 and 3, a direct inbound LAN viewer has two seconds to send
-its entire 58-byte offer. This limit is new on the Mac and includes older viewers.
-It runs inside the five-second authentication budget (§1.5). A timeout, reset
+For a direct inbound LAN connection, the host allows **2.5 seconds** to receive the
+entire 58-byte offer, including from older v2 viewers. This leaves time for TCP to
+resend a lost offer on a slow link. The limit starts with the host's five-second
+authentication budget (§1.5). Neither clock restarts on partial reads. An offer
+timeout counts as a failure even if no bytes arrived. A timeout, reset
 or hangup after admission counts even if the host is now paused. A host that
 closes the connection because its policy changed at the check before msg2
 does not count that refusal against the viewer.

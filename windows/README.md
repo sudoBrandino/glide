@@ -710,7 +710,7 @@ mode*). Started from a terminal, it also takes console commands: `pair`, `paired
 `start /wait Glide.exe --host-agent` (cmd) or `glide-host.exe` with options, which waits. Started by the app it
 logs to `%LOCALAPPDATA%\Glide\host.log` (moved to `host.log.1` past 2 MB). One session at a time; a newly authenticated Mac replaces the current one, except a managed (Glide
 Cloud) session, during which a LAN Mac is answered AuthResult 5 (busy). Before authentication: at most 16
-handshakes at once and 4 per address (IPv4) or /64 (IPv6), 2 s for the first flight and 5 s in total, records
+handshakes at once and 4 per address (IPv4) or /64 (IPv6), 2.5 s for the first flight and 5 s in total, records
 up to 64 KiB. Failed handshakes and rejected viewers back off per address (1 s doubling to 60 s, HostPreamble
 status 3; a whole IPv6 /64 once 8 of its addresses fail within 10 minutes, PROTOCOL.md §2.5); opening the
 pairing window clears that.

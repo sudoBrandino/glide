@@ -121,9 +121,12 @@ extension SessionBusyTests {
         let started = Date()
         let connection = NWConnection(host: "127.0.0.1", port: try #require(host.listener.port), using: SecureChannel.tcpParameters())
         defer { connection.cancel() }
+        let offerStart = DispatchTime.now()
         connection.start(queue: DispatchQueue(label: "test.session.offer"))
         connection.send(content: GlideHandshake.magic, completion: .contentProcessed { _ in })
-        try #require(host.ended.wait(timeout: .now() + Session.offerTimeout + 2) == .success)
+        // A retransmission can still arrive after two seconds. A partial offer still expires early.
+        try #require(host.ended.wait(timeout: offerStart + 2.25) == .timedOut)
+        try #require(host.ended.wait(timeout: offerStart + 4) == .success)
         #expect(limiter.blocked("127.0.0.1", now: started) != nil)
     }
 
