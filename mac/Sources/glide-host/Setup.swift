@@ -283,7 +283,10 @@ struct SetupView: View {
                 : m.screen == .allowed ? "Allowed: the other computer can see this Mac's screen."
                 : MacPermission.screen.why) {
             if m.screen == .restart { Button("Restart Glide") { m.restartForScreen() }.keyboardShortcut(.defaultAction) }
-            else if m.screen == .missing { Button("Allow…") { PermissionProbe.screen.request() }.accessibilityLabel("Allow Screen Recording") }
+            else if m.screen == .missing {
+                Button("Allow…") { PermissionProbe.screen.request() }.accessibilityLabel("Allow Screen Recording")
+                ScreenRecordingRepair()
+            }
         }
     }
 

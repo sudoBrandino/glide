@@ -13,9 +13,22 @@ private extension ViewerCursorCache.Shape {
 /// One ordinary pointer for all displays. Recovery is local to the Mac viewer.
 struct ViewerCursor {
     var shapes = ViewerCursorCache()
+    private var hasKeyboard: Bool
     private var hostVisible = true
     private var recovered = false
     var visible: Bool { recovered || hostVisible }
+
+    init(hasKeyboard: Bool = true) {
+        self.hasKeyboard = hasKeyboard
+    }
+
+    /// Only a return from outside the session warrants recovery. Moving between
+    /// its displays can make another window key without the keyboard leaving.
+    @discardableResult
+    mutating func keyboard(here: Bool) -> Bool {
+        defer { hasKeyboard = here }
+        return here && !hasKeyboard
+    }
 
     /// Even a repeat of the last host value supersedes the local override.
     mutating func move(visible: Bool) -> Bool {

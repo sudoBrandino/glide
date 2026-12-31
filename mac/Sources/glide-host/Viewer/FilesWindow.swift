@@ -120,8 +120,13 @@ final class FilesWindow: NSObject, @unchecked Sendable {
         search.target = self
         search.action = #selector(searchChanged(_:))
         search.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        search.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        search.widthAnchor.constraint(greaterThanOrEqualToConstant: 100).isActive = true
         countLabel.textColor = .secondaryLabelColor
         countLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        countLabel.lineBreakMode = .byTruncatingTail
+        // Truncates before it makes the window or this side of it wider.
+        countLabel.setContentCompressionResistancePriority(.init(400), for: .horizontal)
         let find = NSStackView(views: [search, countLabel])
         find.edgeInsets = NSEdgeInsets(top: 6, left: 8, bottom: 6, right: 10)
         (window as? FilesPanel)?.onFind = { [weak self] clear in
@@ -265,11 +270,19 @@ final class FilesWindow: NSObject, @unchecked Sendable {
         table.selectRowIndexes(selected, byExtendingSelection: false)
         if let row = selected.first { table.scrollRowToVisible(row) }
         filling = false
-        countLabel.isHidden = !listing.hasQuery
-        countLabel.stringValue = listing.filtering ? "Searching…" : "\(shown.count) of \(browser.entries.count) listed"
+        updateCounts()
         updateCover()
         updateStatus()
         window.toolbar?.validateVisibleItems()
+    }
+
+    private func updateCounts() {
+        let selection = listing.selectionText(table.selectedRowIndexes)
+        let results = listing.filtering ? "Searching…" : "\(shown.count) of \(browser.entries.count) listed"
+        let text = [selection, listing.hasQuery ? results : nil].compactMap { $0 }.joined(separator: " · ")
+        countLabel.stringValue = text
+        countLabel.toolTip = text
+        countLabel.isHidden = text.isEmpty
     }
 
     private func updateCover() {
@@ -493,6 +506,7 @@ extension FilesWindow: NSTableViewDataSource, NSTableViewDelegate {
         if n.object as? NSTableView === places, link.state == .open, browser.places.indices.contains(places.selectedRow) {
             browser.open(browser.places[places.selectedRow])
         }
+        if n.object as? NSTableView === table { updateCounts() }
         updateStatus()
         window.toolbar?.validateVisibleItems()
     }

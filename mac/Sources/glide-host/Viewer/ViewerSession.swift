@@ -319,7 +319,6 @@ final class ViewerSession: NSObject, KeySink {
     private var pairConfirmed = false
     private var pairingAlert: NSAlert?
     private var cursor = ViewerCursor()
-    private var keyboardWasAway = false
     private(set) var rttText = ""
     private var rttMs: Double?
     /// What this session shows and asks for (viewer.json; GlideApp applies changes to every session).
@@ -2116,8 +2115,8 @@ final class ViewerSession: NSObject, KeySink {
     }
 
     private func resetCursor() {
-        cursor = ViewerCursor()
-        keyboardWasAway = false
+        // Pairing can finish while another window still has the keyboard.
+        cursor = ViewerCursor(hasKeyboard: isKey)
         for w in [main] + sides.values { w.video.resetHostCursor() }
     }
 
@@ -3153,18 +3152,14 @@ final class ViewerSession: NSObject, KeySink {
     }
 
     private func keyboardLeft() {
-        keyboardWasAway = true
+        cursor.keyboard(here: false)
         // Keys and buttons released elsewhere would otherwise stay held on the PC.
         releaseAll()
         setRelativeMouse(false)
     }
 
     func windowBecameKey(_ w: SessionWindow) {
-        // Moving between two displays of the same session never left it.
-        if keyboardWasAway {
-            keyboardWasAway = false
-            recoverCursor()
-        }
+        if cursor.keyboard(here: true) { recoverCursor() }
         tellTurns()
         for w in windows { w.toast.release() }
         secure?.keyboard(here: true)

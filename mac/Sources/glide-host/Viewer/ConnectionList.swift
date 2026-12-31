@@ -127,8 +127,8 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
 
     init(updates: UpdatesModel = UpdatesModel(), load: @escaping () throws -> ViewerConfig = ViewerStore.load) {
         self.load = load
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 660, height: 480), styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                         backing: .buffered, defer: false)
+        let w = ConnectionListWindow(contentRect: NSRect(x: 0, y: 0, width: 660, height: 480),
+                                     styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         w.title = "Glide"
         w.isReleasedWhenClosed = false
         w.minSize = NSSize(width: 540, height: 340)
@@ -178,7 +178,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         titles.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
         search.placeholderString = "Search computers"
-        search.toolTip = "Search by name, address or group (⌘F)"
+        search.toolTip = "Search by name, address or group (⌘F). Press Escape to clear."
         search.delegate = self
         search.sendsSearchStringImmediately = true
         search.setAccessibilityLabel("Search computers")
@@ -286,6 +286,17 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         content.onFind = { [weak self] in
             guard let self else { return }
             self.window.makeFirstResponder(self.search)
+        }
+        w.onEscape = { [weak self] in
+            guard let self, let focus = self.window.firstResponder else { return false }
+            let searching = focus === self.search || focus === self.search.currentEditor()
+            guard searching || (focus === self.table && !self.search.stringValue.isEmpty) else { return false }
+            guard self.window.makeFirstResponder(self.table) else { return false }
+            if !self.search.stringValue.isEmpty {
+                self.search.stringValue = ""
+                self.reload()
+            }
+            return true
         }
         // Takes no room while there is nothing to say about updates.
         let banner = NSHostingView(rootView: UpdateBanner(model: updates))
@@ -1352,6 +1363,18 @@ final class ConnectionEditor: NSObject {
     }
 
     @objc private func cancelClicked(_ sender: Any?) { parent?.endSheet(panel, returnCode: .cancel) }
+}
+
+/// Handle Escape before the search field consumes it, including after Down moves focus to the list.
+private final class ConnectionListWindow: NSWindow {
+    var onEscape: (() -> Bool)?
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, event.keyCode == 53, attachedSheet == nil,
+           event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
+           (firstResponder as? NSTextView)?.hasMarkedText() != true, onEscape?() == true { return }
+        super.sendEvent(event)
+    }
 }
 
 /// The window's content view: ⌘F moves to the search field.
