@@ -91,12 +91,24 @@ impl Raster {
         if rows == 0 || w == 0 {
             return;
         }
-        // What is under a fill of the whole area can't be seen.
-        let hides = |(clip, item): &(Rect, Item)| match item {
-            Item::Box(b) => b.flat() && Clip::new(*clip, scale).holds(&area) && b.holds(&area),
-            Item::Mesh(_) => false,
-        };
-        let items = &items[items.iter().rposition(hides).unwrap_or(0)..];
+        // Use the last opaque fill of the whole area as the background. Keep painting
+        // fractional edges over bg when the box only covers the area within rounding error.
+        let (mut bg, mut items) = (bg, items);
+        for (i, (clip, item)) in items.iter().enumerate().rev() {
+            let Item::Box(b) = item else { continue };
+            if !b.flat() || !Clip::new(*clip, scale).holds(&area) {
+                continue;
+            }
+            if b.holds(&area, 0.0) {
+                bg = pack(b.fill.map(|c| c as u8));
+                items = &items[i + 1..];
+                break;
+            }
+            if b.holds(&area, 0.01) {
+                items = &items[i..];
+                break;
+            }
+        }
         let workers = if area.pixels() < 150_000 { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get()).min(6) };
         let band = rows.div_ceil(workers);
         let paint = |(i, part): (usize, &mut [u32])| {
@@ -199,9 +211,9 @@ impl Box {
         self.line == 0.0 && self.radius == [0.0; 4] && self.fill[3] == 255.0
     }
 
-    fn holds(&self, a: &Area) -> bool {
+    fn holds(&self, a: &Area, tolerance: f32) -> bool {
         let [x0, y0, x1, y1] = self.outer;
-        x0 <= a.x0 as f32 + 0.01 && y0 <= a.y0 as f32 + 0.01 && x1 >= a.x1 as f32 - 0.01 && y1 >= a.y1 as f32 - 0.01
+        x0 <= a.x0 as f32 + tolerance && y0 <= a.y0 as f32 + tolerance && x1 >= a.x1 as f32 - tolerance && y1 >= a.y1 as f32 - tolerance
     }
 
     /// The color of a pixel, with how much of it is covered.
@@ -353,17 +365,23 @@ impl Target<'_> {
         // Beyond the corners and the line, a row is one color, and so is a column.
         let edge = |r: f32| (r.max(b.line) + 1.0).ceil() as i64;
         let (l, t, r, bottom) = (x0.floor() as i64, y0.floor() as i64, x1.ceil() as i64, y1.ceil() as i64);
-        let (mx, my) = ((l + r) / 2, (t + bottom) / 2);
-        let (ml, mr) = ((l + edge(lt.max(lb))).min(mx), (r - edge(rt.max(rb))).max(mx));
-        let (mt, mb) = ((t + edge(lt.max(rt))).min(my), (bottom - edge(lb.max(rb))).max(my));
         let (ca, cb) = (l.max(self.clip.x0), r.min(self.clip.x1));
-        if ca >= cb {
+        let (ya, yb) = (t.max(self.clip.y0), bottom.min(self.clip.y1));
+        if ca >= cb || ya >= yb {
             return;
         }
+        let (mx, my) = ((l + r) / 2, (t + bottom) / 2);
+        let (mt, mb) = (t + edge(lt.max(rt)), bottom - edge(lb.max(rb)));
+        // When the clip and the sample row both miss the corners, only the line
+        // needs separate pixels at the sides, even on a card with a large radius.
+        let straight = ya >= mt && yb <= mb && (mt..mb).contains(&my);
+        let side = |radius| if straight { edge(0.0) } else { edge(radius) };
+        let (ml, mr) = ((l + side(lt.max(lb))).min(mx), (r - side(rt.max(rb))).max(mx));
+        let (mt, mb) = (mt.min(my), mb.max(my));
         let (a, z) = (ml.clamp(ca, cb), mr.clamp(ca, cb));
         // The sides of the rows that are all the same.
         let sides: Vec<u32> = (ca..a).chain(z..cb).map(|x| b.at(x, my)).collect();
-        for y in t.max(self.clip.y0)..bottom.min(self.clip.y1) {
+        for y in ya..yb {
             let same = (mt..mb).contains(&y);
             let middle = b.at(mx, y);
             let row = self.row(y, ca, cb);
@@ -637,6 +655,61 @@ mod tests {
         let buf = paint(m, 1.0);
         assert!(buf[..12 * 16].iter().all(|p| *p == 0xFFFF_FFFF));
         assert!(buf[12 * 16..].iter().all(|p| *p == 0xFF00_0000));
+    }
+
+    #[test]
+    fn repainting_clipped_boxes_matches_compositing_each_pixel() {
+        let scale = 1.5;
+        let area = Area { x0: 3, y0: 4, x1: 29, y1: 26 };
+        let win = Rect::from_min_max(pos2(0.0, 0.0), pos2(22.0, 20.0));
+        let clip = Rect::from_min_max(pos2(6.0, 2.0), pos2(21.0, 13.0));
+        let band = Rect::from_min_max(pos2(0.0, 8.0), pos2(22.0, 12.0));
+        let row = win.shrink(2.0);
+        let paint_box = |clip, shape| (clip, Item::Box(Box::new(&shape, scale).unwrap()));
+        let items = [
+            paint_box(win, RectShape::filled(win, 0, Color32::from_rgb(17, 31, 53))),
+            paint_box(clip, RectShape::filled(win, 0, Color32::RED)),
+            paint_box(win, RectShape::filled(row, 4, Color32::from_white_alpha(97))),
+            paint_box(clip, RectShape::stroke(row, 4, egui::Stroke::new(1.0, Color32::from_black_alpha(151)), StrokeKind::Inside)),
+            paint_box(band, RectShape::new(row, 4, Color32::from_black_alpha(61), egui::Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside)),
+            paint_box(win, RectShape::filled(row, 3, Color32::TRANSPARENT)),
+            paint_box(win, RectShape::filled(win.translate(egui::vec2(0.0, 20.0)), 3, Color32::WHITE)),
+        ];
+        let mut buf = [0x7654_3210; 32 * 32];
+        for layers in [&items[..], &items[1..]] {
+            raster().paint(&mut buf, 32, area, scale, 0, layers);
+            for y in 0..32 {
+                for x in 0..32 {
+                    let mut want = 0x7654_3210;
+                    if (area.x0..area.x1).contains(&x) && (area.y0..area.y1).contains(&y) {
+                        want = 0;
+                        for (clip, item) in layers {
+                            let Item::Box(b) = item else { unreachable!() };
+                            let clip = Clip::new(*clip, scale);
+                            if (clip.x0..clip.x1).contains(&(x as i64)) && (clip.y0..clip.y1).contains(&(y as i64)) {
+                                want = over(want, b.at(x as i64, y as i64));
+                            }
+                        }
+                    }
+                    assert_eq!(buf[y * 32 + x], want, "{x},{y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nearly_covering_fill_keeps_its_fractional_edge_over_the_background() {
+        let win = Rect::from_min_max(pos2(0.0, 0.0), pos2(8.0, 8.0));
+        let under = Box::new(&RectShape::filled(win, 0, Color32::RED), 1.0).unwrap();
+        let mut top = Box::new(&RectShape::filled(win, 0, Color32::WHITE), 1.0).unwrap();
+        top.outer[0] = 0.008;
+        let mut buf = [0; 64];
+        let items = [(win, Item::Box(under)), (win, Item::Box(top))];
+        raster().paint(&mut buf, 8, Area { x0: 0, y0: 0, x1: 8, y1: 8 }, 1.0, 0, &items);
+        for row in buf.chunks_exact(8) {
+            assert_eq!(row[0], 0xFDFD_FDFD);
+            assert_eq!(row[1..], [0xFFFF_FFFF; 7]);
+        }
     }
 
     /// Full ink stays full and none stays none, and light text gets less help than dark text.
