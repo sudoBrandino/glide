@@ -830,13 +830,17 @@ fn use_less(shared: &Shared, next: Next, failures: u32) {
     }
     MODE_BEFORE.lock().unwrap().get_or_insert(current_mode());
     shared.mode.store(Mode::Fast as u8, Ordering::Relaxed);
-    let sender = shared.sender.lock().unwrap().clone();
-    let Some(s) = sender else { return };
+    if let Some(sender) = shared.codec_sender(next) {
+        apply_codec_fallback(shared, sender, next);
+    }
+}
+
+fn apply_codec_fallback(shared: &Shared, s: Sender, next: Next) {
     if next == Next::Fast {
         let _ = s.send(&bitrate_preset().set_mode(Mode::Fast, 0));
         return;
     }
-    if !managed {
+    if super::managed::active().is_none() {
         shared.reconnect.store(true, Ordering::Relaxed);
         toast("This PC can’t show that kind of video. Switching to another…");
     }
@@ -4461,6 +4465,10 @@ impl Extras for WinExtras {
     fn ready(&self) {
         files::connected(self.sender.clone(), self.host_key);
         ui().pads.iter().for_each(|p| p.ready());
+        let shared = &ui().shared;
+        if let Some(next) = shared.take_pending_codec() {
+            apply_codec_fallback(shared, self.sender.clone(), next);
+        }
     }
 
     fn ended(&self, deliberate: bool) {
