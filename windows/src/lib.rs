@@ -78,6 +78,8 @@ pub mod lock;
 pub mod menu_model;
 #[allow(dead_code)] // Signing has no caller yet.
 mod mldsa;
+#[allow(dead_code)] // No app loads the signing key yet.
+mod own_key;
 mod mlkem;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod nearby;

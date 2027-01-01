@@ -505,7 +505,7 @@ fn sweep(root: &Path, stale: &dyn Fn(&str, &fs::Metadata) -> bool) {
 
 /// `\\?\` form of `p` (absolute), so Win32 calls taking it aren't limited to MAX_PATH.
 #[cfg(windows)]
-fn verbatim(p: &Path) -> io::Result<Vec<u16>> {
+pub(crate) fn verbatim(p: &Path) -> io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
     let abs: Vec<u16> = std::path::absolute(p)?.as_os_str().encode_wide().collect();
     let w = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
