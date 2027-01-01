@@ -101,6 +101,9 @@ impl Report {
 #[derive(Default)]
 struct State {
     report: Report,
+    // Only the app counts live links. The report carries this process's own failure.
+    #[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop"), test))]
+    failed_links: usize,
     notify: Option<mpsc::SyncSender<()>>,
 }
 
@@ -116,10 +119,10 @@ fn state(role: Role) -> std::sync::MutexGuard<'static, State> {
     .unwrap()
 }
 
-fn change(role: Role, update: impl FnOnce(&mut Report)) {
+fn change(role: Role, update: impl FnOnce(&mut State)) {
     if ENABLED {
         let mut s = state(role);
-        update(&mut s.report);
+        update(&mut s);
         if let Some(tx) = &s.notify {
             // Coalesce refreshes. Never wait on the app during a handshake.
             let _ = tx.try_send(());
@@ -128,11 +131,11 @@ fn change(role: Role, update: impl FnOnce(&mut Report)) {
 }
 
 pub(crate) fn failed(role: Role) {
-    change(role, |r| r.failed = true);
+    change(role, |s| s.report.failed = true);
 }
 
 pub(crate) fn record(role: Role, peer: Key, problem: Option<Problem>) {
-    change(role, |r| r.record(peer, problem));
+    change(role, |s| s.report.record(peer, problem));
 }
 
 pub(crate) struct Session(Role, Check);
@@ -140,16 +143,16 @@ pub(crate) struct Session(Role, Check);
 pub(crate) fn connected(role: Role, peer: Key, both: bool, files: bool) -> Option<Session> {
     ENABLED.then(|| {
         let check = Check { peer, both, files };
-        change(role, |r| r.sessions.push(check));
+        change(role, |s| s.report.sessions.push(check));
         Session(role, check)
     })
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        change(self.0, |r| {
-            if let Some(i) = r.sessions.iter().position(|s| *s == self.1) {
-                r.sessions.remove(i);
+        change(self.0, |s| {
+            if let Some(i) = s.report.sessions.iter().position(|check| *check == self.1) {
+                s.report.sessions.remove(i);
             }
         });
     }
@@ -192,7 +195,9 @@ pub(crate) mod app {
         previous: Report,
     }
 
-    fn remove(r: &mut Report, old: &Report) {
+    fn remove(s: &mut State, old: &Report) {
+        s.failed_links -= usize::from(old.failed);
+        let r = &mut s.report;
         for check in &old.sessions {
             if let Some(i) = r.sessions.iter().position(|s| s == check) {
                 r.sessions.remove(i);
@@ -203,7 +208,7 @@ pub(crate) mod app {
     impl Drop for Link {
         fn drop(&mut self) {
             if let Some(role) = self.role {
-                change(role, |r| remove(r, &self.previous));
+                change(role, |s| remove(s, &self.previous));
             }
         }
     }
@@ -218,11 +223,13 @@ pub(crate) mod app {
                 crate::ipc::Role::Session => Role::Viewer,
                 crate::ipc::Role::Launch => return,
             };
-            self.role = Some(local);
-            change(local, |r| {
-                remove(r, &self.previous);
+            // A link keeps the role from its hello for its entire lifetime.
+            let local = *self.role.get_or_insert(local);
+            change(local, |s| {
+                remove(s, &self.previous);
+                s.failed_links += usize::from(report.failed);
+                let r = &mut s.report;
                 r.sessions.extend_from_slice(&report.sessions);
-                r.failed = report.failed;
                 for pair in &self.previous.problems {
                     if !report.problems.contains(pair) && r.problems.contains(pair) {
                         r.record(pair.0, None);
@@ -248,9 +255,13 @@ pub(crate) mod app {
 #[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop"), test))]
 pub(crate) const OWN_PROBLEM: &str = "Identity · This computer's second key can't be used.";
 
-#[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop")))]
+#[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop"), test))]
 pub(crate) fn own_problem(role: Role) -> Option<&'static str> {
-    (ENABLED && state(role).report.failed).then_some(OWN_PROBLEM)
+    if !ENABLED {
+        return None;
+    }
+    let s = state(role);
+    (s.report.failed || s.failed_links > 0).then_some(OWN_PROBLEM)
 }
 
 pub(crate) fn viewer(id: &str, name: &str, path: &std::path::Path) -> Option<String> {
@@ -374,6 +385,48 @@ pub(crate) mod tests {
         assert_eq!(count(), 0);
         r.sessions.resize(crate::ipc::MAX_LIST + 1, r.sessions[0]);
         assert!(Msg::IdentityStatus { report: r }.validate().is_err());
+    }
+
+    #[test]
+    fn signing_warning_tracks_each_live_link_and_the_local_process() {
+        use crate::ipc::Role::{Agent, Session};
+
+        let failure = || Report { failed: true, ..Report::default() };
+        let warning = ENABLED.then_some(OWN_PROBLEM);
+        for (remote, local) in [(Session, Role::Viewer), (Agent, Role::Host)] {
+            for failed_first in [true, false] {
+                let mut broken = app::Link::default();
+                let mut healthy = app::Link::default();
+                if failed_first {
+                    broken.update(remote, failure());
+                    healthy.update(remote, Report::default());
+                } else {
+                    healthy.update(remote, Report::default());
+                    broken.update(remote, failure());
+                }
+                assert_eq!(own_problem(local), warning);
+                assert!(!state(local).report.failed);
+                broken.update(remote, failure());
+                drop(broken);
+                assert_eq!(own_problem(local), None);
+
+                let mut other = app::Link::default();
+                other.update(remote, failure());
+                healthy.update(remote, failure());
+                drop(other);
+                assert_eq!(own_problem(local), warning);
+                healthy.update(remote, Report::default());
+                assert_eq!(own_problem(local), None);
+            }
+
+            failed(local);
+            let mut link = app::Link::default();
+            link.update(remote, Report::default());
+            assert_eq!(own_problem(local), warning);
+            drop(link);
+            assert_eq!(own_problem(local), warning);
+            state(local).report.failed = false;
+        }
     }
 
     #[test]
