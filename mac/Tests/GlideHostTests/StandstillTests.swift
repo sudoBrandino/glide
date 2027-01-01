@@ -232,6 +232,8 @@ private final class StreamReader: @unchecked Sendable {
     @MainActor @Test(.enabled(if: ProcessInfo.processInfo.environment["CI"] != nil))
     func theSessionOutlivesADecoderThatStandsStill() async throws {
         _ = NSApplication.shared
+        // A session reads host.json too. In the real folder, that would leave a file there that turns hosting on at Glide's first start.
+        setenv("GLIDE_HOST_CONFIG_DIR", FileManager.default.temporaryDirectory.appendingPathComponent("glide-host-tests-\(getpid())").path, 1)
         setenv("GLIDE_VIEWER_DIR", FileManager.default.temporaryDirectory.appendingPathComponent("glide-viewer-tests-\(getpid())").path, 1)
         let host = try StreamHost(Recording())
         let target = ViewerTarget(host: "127.0.0.1", port: await host.start())
