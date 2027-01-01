@@ -65,9 +65,12 @@ extension SessionBusyTests {
             #expect(try HostConfig.peerIdentity(for: pair.x, at: pair.hostFile)?.required == false)
             #expect(try ViewerConfig.peerIdentity(for: host.key.publicKey.rawRepresentation, at: pair.viewerFile)?.required == false)
             if files {
-                try #require(r.received.count == 1)
-                guard case .folder(.result(0, FileStatus.declined, _, 0)) = r.received[0] else {
-                    Issue.record("expected only FilesResult"); return
+                try #require(r.received.count == 3)
+                guard case .serverHello(_, _, let config) = r.received[0],
+                      config.width == 0, config.height == 0,
+                      case .hostType(.mac) = r.received[1],
+                      case .folder(.result(0, FileStatus.declined, _, 0)) = r.received[2] else {
+                    Issue.record("expected files hello, host type, then FilesResult"); return
                 }
             } else { #expect(Self.onlyAuthResult(r, .busy)) }
         }

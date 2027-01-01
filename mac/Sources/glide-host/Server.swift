@@ -377,13 +377,13 @@ final class Server: @unchecked Sendable {
                     // Only a failure before any verdict falls through; a declined/timed-out pairing
                     // or an AuthResult is final (the fallback is the same PC: a second prompt and
                     // another of its failed-attempt slots). The path below clears dialInFlightGen.
-                    if DialPolicy.tryNextCandidate(isSubstitute: isSubstitute, authenticated: !s.failedAuth, answered: s.answered) {
+                    if !s.signingFailed, DialPolicy.tryNextCandidate(isSubstitute: isSubstitute, authenticated: !s.failedAuth, answered: s.answered) {
                         self.lock.lock(); self.skipTailscaleSubstitute = true; self.lock.unlock()
                         next("ended before authenticating")
                         return
                     }
                     self.lock.lock()
-                    self.dialFailures = s.failedAuth ? self.dialFailures + 1 : 0
+                    if !s.signingFailed { self.dialFailures = s.failedAuth ? self.dialFailures + 1 : 0 }
                     if self.dialInFlightGen == generation { self.dialInFlightGen = nil }
                     // This redial (with its backoff) is the wake-up; resumeDialerIfWaitingForSession
                     // must not replace it with an idle 2 s one.

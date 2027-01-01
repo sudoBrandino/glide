@@ -275,6 +275,8 @@ final class Session: @unchecked Sendable {
     /// busy, declined, timed out, pairing stopped) or pairing reached the code prompt. The dialer
     /// doesn't retry a Tailscale substitute's fallback address after one (DialPolicy.tryNextCandidate).
     private(set) var answered = false
+    /// A local signing fault ends this attempt without penalizing a reverse peer.
+    private(set) var signingFailed = false
     /// The host dialed this connection (Server.dial). Set before `start()`. Outbound sessions stay
     /// out of the inbound rate limiter: the dialer has its own backoff, and charging the PC's
     /// address for our own failed dials would refuse the PC when it dials in (PROTOCOL.md §2.5).
@@ -350,6 +352,7 @@ final class Session: @unchecked Sendable {
             if self.phase != .rejected {
                 if let err, !self.authed {
                     self.connectionLog("session \(self.id): closed during \(self.phase) from \(self.peer): \(err)")
+                    self.signingFailed = SessionProofs.signingFailure(err) != nil
                     if (self.phase == .handshake || self.phase == .awaitHello) && !SecureChannel.localProofFailure(err) { self.chargeFailure() }
                 } else if let err {
                     log("session \(self.id): closed: \(err)")

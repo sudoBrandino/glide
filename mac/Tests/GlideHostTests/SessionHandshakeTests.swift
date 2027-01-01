@@ -192,6 +192,30 @@ extension SessionBusyTests {
         }
     }
 
+    @Test func localSigningFailureAfterOfferIsNotCharged() throws {
+        let pair = try ProofPair()
+        let host = try Host(settings: pair.prepare) { s in
+            s.protocolOnly = true
+            s.onAuthenticated = { s in Issue.record("acted on the hello"); s.end() }
+        }
+        let route = try pair.route(host)
+        let offered = try OfferedSession(host, identity: pair.viewer)
+        try #require(try offered.second().flags == 2)
+        pair.hostSigner.disable()
+        let third = try offered.viewer.writeMsg3(flags: 2)
+        let keys = try offered.viewer.finish()
+        let exchange = ProofExchange(route: route, h: keys.handshakeHash, viewer: pair.x,
+                                     host: host.key.publicKey.rawRepresentation, localHost: false) { true }
+        let cipher = RecordCipher(key: keys.sendKey)
+        let frame = try exchange.make(.viewer).frame
+        offered.send(third + cipher.seal(frame) + cipher.seal(Self.hello.encoded))
+        try #require(host.ended.wait(timeout: .now() + 10) == .success)
+        #expect(host.sessions.get.first?.signingFailed == true)
+        #expect(pair.log.get.last?.contains("signing failed") == true)
+        #expect(PairingController.shared.backoff.blocked("127.0.0.1") == nil)
+        withExtendedLifetime(offered) {}
+    }
+
     @Test func missingProofDoesNotExtendPreconnectedDeadline() throws {
         let pair = try ProofPair()
         let host = try Host(settings: pair.prepare, preconnected: true) { s in
