@@ -8,6 +8,9 @@ name: Update check
 # it gets from the tag, the commit and the bytes of every list and download. The run's title has it, and `publish` looks
 # for this title. The job `draft` stops if the draft has other files.
 #
+# Signing approves this version. Signed-in readers can download the artifact with the signed lists and downloads
+# before the owner confirms publication. A fix after signing needs a new version number.
+#
 # Nothing here has a secret or a key. GitHub shows a draft only to a token that could also write to it, so one small job
 # has such a token. It starts nothing that it downloads. The jobs that do have no rights at all.
 on:

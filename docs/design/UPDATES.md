@@ -168,7 +168,9 @@ would stay where it is.
 
 `release` signs a list only after it has checked the release and the maintainer has typed the version, with both signatures or
 none. It keeps both files before it uploads them one by one, so that after an upload that broke off the same bytes can be
-uploaded again. `publish` looks at the draft as it is at that moment, not as it was when it was signed. It has the finished programs started on
+uploaded again. Signing approves this version. The check makes the signed lists and downloads available to
+signed-in readers as an artifact before publication. A correction needs a new version number.
+`publish` looks at the draft as it is at that moment, not as it was when it was signed. It has the finished programs started on
 GitHub's machines, by jobs without rights, and accepts only a run for the same commit and the same bytes. If anything has changed at the end, it stops.
 
 The Python vectors and self-test need OpenSSL 3.5 or newer with ML-DSA-65 and the packages in
