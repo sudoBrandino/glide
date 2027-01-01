@@ -1,6 +1,6 @@
 import CryptoKit
 import Foundation
-import GlideCore
+@testable import GlideCore
 import Network
 import Testing
 @testable import glide_host
@@ -161,5 +161,52 @@ extension SessionBusyTests {
             #expect(host.sessions.get.first?.failedAuth == true)
             withExtendedLifetime(offered) {}
         }
+    }
+
+    @Test func proofAndHelloInOneWrite() throws {
+        for corrupt in [false, true] {
+            let pair = try ProofPair()
+            let accepted = Locked(false)
+            let host = try Host(settings: pair.prepare) { s in
+                s.protocolOnly = true
+                s.onAuthenticated = { s in accepted.with { $0 = true }; s.refuseBusy() }
+            }
+            let route = try pair.route(host)
+            let offered = try OfferedSession(host, identity: pair.viewer)
+            let info = try offered.second()
+            try #require(info.flags == 2)
+            let third = try offered.viewer.writeMsg3(flags: 2)
+            let keys = try offered.viewer.finish()
+            let exchange = ProofExchange(route: route, h: keys.handshakeHash, viewer: pair.x,
+                                         host: host.key.publicKey.rawRepresentation, localHost: false) { true }
+            var proof = try exchange.make(.viewer).frame
+            if corrupt { proof[proof.count - 1] ^= 1 }
+            let cipher = RecordCipher(key: keys.sendKey)
+            offered.send(third + cipher.seal(proof) + cipher.seal(Self.hello.encoded))
+            try #require(host.ended.wait(timeout: .now() + 10) == .success)
+            #expect(accepted.get)
+            let saved = try HostConfig.peerIdentity(for: pair.x, at: pair.hostFile)
+            #expect((saved == nil) == corrupt)
+            #expect(pair.work.get == (corrupt ? [.hash, .verify, .signAndSelfCheck] : [.hash, .verify, .save, .signAndSelfCheck]))
+            withExtendedLifetime(offered) {}
+        }
+    }
+
+    @Test func missingProofDoesNotExtendPreconnectedDeadline() throws {
+        let pair = try ProofPair()
+        let host = try Host(settings: pair.prepare, preconnected: true) { s in
+            s.protocolOnly = true
+            s.origin = .away
+        }
+        let start = DispatchTime.now()
+        let offered = try OfferedSession(host, identity: pair.viewer)
+        try #require(try offered.second().flags == 2)
+        Thread.sleep(forTimeInterval: 2)
+        offered.send(try offered.viewer.writeMsg3(flags: 2))
+        #expect(host.ended.wait(timeout: start + 9) == .timedOut)
+        #expect(host.ended.wait(timeout: start + 11.5) == .success)
+        #expect(pair.work.get.isEmpty)
+        #expect(PairingController.shared.backoff.blocked("127.0.0.1") == nil)
+        withExtendedLifetime(offered) {}
     }
 }

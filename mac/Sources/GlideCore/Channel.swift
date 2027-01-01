@@ -42,7 +42,7 @@ public final class SecureChannel: @unchecked Sendable {
     private var proofs = SessionProofs.off
     private var proofDeadline: TimeInterval = 0
     private var expectedProof: (ProofExchange, IdentityProof.Sender)?
-    private var proofAnnounced = false
+    package private(set) var proofAnnounced = false
     package private(set) var exchangedProofs = false
     package static func localProofFailure(_ error: Error) -> Bool { error is ProofExchange.Failure }
     private var localX = Data()
@@ -167,7 +167,9 @@ public final class SecureChannel: @unchecked Sendable {
         let have = buf?.data.count ?? 0
         connection.receive(minimumIncompleteLength: 1, maximumLength: n - have) { [self] data, _, isComplete, error in
             if let error { done(.failure(error)); return }
-            do { try expectedProof?.0.checkTime() } catch { done(.failure(error)); return }
+            if let (proof, _) = expectedProof, !isFinishing {
+                do { try proof.checkTime() } catch { done(.failure(error)); return }
+            }
             let got = data?.count ?? 0
             if got > 0 { noteReceiveProgress() }
             // All of it in one callback (the common case): no copy.
@@ -605,7 +607,7 @@ public final class SecureChannel: @unchecked Sendable {
             return
         }
         if proofs.signer != nil { try IdentityProof.checkOrder(pt) }
-        if !proofAnnounced && pt == Data([8, 6]) { throw WireError.malformed("unexpected identity refusal") }
+        if !proofAnnounced && pt.count == 2 && pt.first == 8 && pt.last == 6 { throw WireError.malformed("unexpected identity refusal") }
         let refused = try pairing && pairingRefused(pt)
         onMessage?(pt)
         if refused { close() }

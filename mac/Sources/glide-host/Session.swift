@@ -265,7 +265,9 @@ final class Session: @unchecked Sendable {
     /// The host dialed this connection (Server.dial). Set before `start()`. Outbound sessions stay
     /// out of the inbound rate limiter: the dialer has its own backoff, and charging the PC's
     /// address for our own failed dials would refuse the PC when it dials in (PROTOCOL.md §2.5).
-    var outbound = false
+    enum Origin { case direct, reverse, away, managed }
+    var origin = Origin.direct
+    private var outbound: Bool { origin != .direct }
     /// Counts a failed attempt against the peer's address (inbound connections only).
     private func chargeFailure() { if !outbound { PairingController.shared.backoff.failed(address) } }
 
@@ -390,7 +392,7 @@ final class Session: @unchecked Sendable {
             guard let self, let key = self.viewerKey else { return false }
             return self.handshakeFlags() != nil && TrustStore.shared.isPaired(key)
         }
-        channel.acceptHandshake(identity: settings.identity, proofs: relaySessionId == nil ? settings.proofs : .managed,
+        channel.acceptHandshake(identity: settings.identity, proofs: origin == .managed || relaySessionId != nil ? .managed : settings.proofs,
                                 deadline: authDeadline, admission: { [weak self] in
             guard let flags = self?.handshakeFlags() else { return (GlideHandshake.statusPaused, 0) }
             if !outbound, self?.relaySessionId == nil, let left = pc.backoff.blocked(addr) {
@@ -809,7 +811,7 @@ final class Session: @unchecked Sendable {
             phase = .streaming
             channel.maxRecordBytes = RecordCipher.maxRecord
             startLivenessWatchdog()
-            if away == nil { PairingController.shared.backoff.succeeded(address) }
+            if origin != .away { PairingController.shared.backoff.succeeded(address) }
             guard case let .hello(version, caps, vw, vh, mode, maxFps, _) = msg else {
                 if hostTestMode { return end() }
                 onAuthenticated?(self)  // calls `runFiles` when it has a place

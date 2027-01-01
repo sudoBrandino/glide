@@ -36,7 +36,7 @@ import Testing
         /// right after the session's current message.
         let sessionQueue = DispatchQueue(label: "test.session-busy.session")
 
-        init(settings change: (inout HostSettings) -> Void = { _ in }, configure: @escaping (Session) -> Void) throws {
+        init(settings change: (inout HostSettings) -> Void = { _ in }, preconnected: Bool = false, configure: @escaping (Session) -> Void) throws {
             let p = SecureChannel.tcpParameters()
             p.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
             listener = try NWListener(using: p)
@@ -52,7 +52,10 @@ import Testing
                 let configured = s.onEnd
                 s.onEnd = { s in configured?(s); ended.signal() }
                 sessions.with { $0.append(s) }  // kept alive until the test ends
-                s.start()
+                if preconnected {
+                    conn.stateUpdateHandler = { state in if case .ready = state { s.start() } }
+                    conn.start(queue: sessionQueue)
+                } else { s.start() }
             }
             listener.start(queue: q)
             guard ready.wait(timeout: .now() + 10) == .success, listener.port != nil else { throw CancellationError() }
@@ -72,7 +75,7 @@ import Testing
 
     /// Connects as `identity`, pinned to the host key (no pairing request); right after the
     /// handshake sends `messages` back to back (one flight), then reads until the host closes.
-    static func runViewer(_ host: Host, identity: Curve25519.KeyAgreement.PrivateKey, send messages: [ClientMessage]) -> ViewerRun {
+    static func runViewer(_ host: Host, identity: Curve25519.KeyAgreement.PrivateKey, proofs: SessionProofs = .off, send messages: [ClientMessage]) -> ViewerRun {
         let run = Locked(ViewerRun())
         let done = DispatchSemaphore(value: 0)
         let vq = DispatchQueue(label: "test.session-busy.viewer")
@@ -87,7 +90,7 @@ import Testing
         conn.stateUpdateHandler = { st in
             switch st {
             case .ready:
-                ch.performHandshake(identity: identity, name: "busy-test-viewer", pinned: host.key.publicKey.rawRepresentation) { r in
+                ch.performHandshake(identity: identity, proofs: proofs, name: "busy-test-viewer", pinned: host.key.publicKey.rawRepresentation) { r in
                     switch r {
                     case .success:
                         run.with { $0.handshake = .success(()) }

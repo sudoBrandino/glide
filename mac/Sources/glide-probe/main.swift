@@ -461,6 +461,7 @@ ch.onMessage = { d in
         case .authResult(let c):
             print("host rejected this probe: \(c) (pair it: glide-host --pair, then run the probe again)"); exit(1)
         case let .serverHello(_, name, cfg):
+            if ch.proofAnnounced && pingTimer == nil { startLatency() }
             if let revision = ch.handshakeVersion { print("viewer handshake v\(revision)") }
             lock.lock(); stats.hostName = name; stats.config = cfg; lock.unlock()
             decoder.reset(codec: cfg.codec)
@@ -513,6 +514,9 @@ ch.onMessage = { d in
     func sendHello() {
         started = Date()
         ch.send(ClientMessage.hello(version: GlideHandshake.version, caps: capsArg, viewW: viewW, viewH: viewW * 9 / 16, mode: mode, maxFps: 60, name: "glide-probe").encoded)
+        if !ch.proofAnnounced { startLatency() }
+    }
+    func startLatency() {
         ch.send(ClientMessage.latencyEnable(flags: 1).encoded)
         let pt = DispatchSource.makeTimerSource(queue: q)
         pt.schedule(deadline: .now(), repeating: 0.25)
