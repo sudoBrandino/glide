@@ -6,7 +6,7 @@ import XCTest
 final class PeerIdentityTests: XCTestCase {
     private let key = Data(repeating: 0xab, count: 32)
     private let publicKey = Data(repeating: 7, count: 1952)
-    private let hash = "bb889e3fb14f854198b8acc271869c0e3b5a9a35f9c316abcbadc069a4f3378f"
+    private let expectedHash = "bb889e3fb14f854198b8acc271869c0e3b5a9a35f9c316abcbadc069a4f3378f"
     private let a = SavedConnection(id: "a", name: "Desk", address: "desk.local:7420")
     private let b = SavedConnection(id: "b", name: "Desk 2", address: "192.168.1.50:7420")
 
@@ -40,7 +40,7 @@ final class PeerIdentityTests: XCTestCase {
         XCTAssertTrue(try learn(publicKey))
         XCTAssertFalse(try learn(Data(count: 1952)))
         let learned = try XCTUnwrap(ViewerConfig.peerIdentity(for: key, at: url))
-        XCTAssertEqual(learned.mldsa65.hex, hash)
+        XCTAssertEqual(learned.mldsa65.hex, expectedHash)
         XCTAssertFalse(learned.required)
         XCTAssertNil(store.update { $0.pin(a.target!, key: key, name: a.name, at: Date()) })
         XCTAssertNil(try ViewerConfig.peerIdentity(for: key, at: url))
@@ -54,7 +54,7 @@ final class PeerIdentityTests: XCTestCase {
         let store = try paired()
         var json = try object(store.url)
         let orphan = Data(repeating: 2, count: 32)
-        let entry: [String: Any] = ["mldsa65": hash, "required": true, "future": [NSNull(), ["n": 15]]]
+        let entry: [String: Any] = ["mldsa65": expectedHash, "required": true, "future": [NSNull(), ["n": 15]]]
         let x = key.hex.uppercased()
         json["identityKeys"] = [x: entry, orphan.hex: entry]
         json["later"] = 17
@@ -97,7 +97,7 @@ final class PeerIdentityTests: XCTestCase {
         child.waitUntilExit()
         XCTAssertEqual(child.terminationStatus, 0)
         XCTAssertTrue(try store.load().startFullScreen)
-        XCTAssertEqual(try ViewerConfig.peerIdentity(for: key, at: store.url)?.mldsa65.hex, hash)
+        XCTAssertEqual(try ViewerConfig.peerIdentity(for: key, at: store.url)?.mldsa65.hex, expectedHash)
     }
     #endif
 
@@ -118,10 +118,10 @@ final class PeerIdentityTests: XCTestCase {
 
     func testDamagedEntriesOnlyBlockTheirOwnPeer() throws {
         let other = Data(repeating: 0xcd, count: 32)
-        let valid: [String: Any] = ["mldsa65": hash, "required": true]
+        let valid: [String: Any] = ["mldsa65": expectedHash, "required": true]
         let bad: [[String: Any]] = [
             [key.hex: NSNull()], [key.hex: []],
-            [key.hex: ["mldsa65": hash]], [key.hex: ["mldsa65": hash, "required": 1]],
+            [key.hex: ["mldsa65": expectedHash]], [key.hex: ["mldsa65": expectedHash, "required": 1]],
             [key.hex: ["mldsa65": String(repeating: "z", count: 64), "required": false]],
             [key.hex: ["later": [1, NSNull()], "required": true]],
             [key.hex: valid, key.hex.uppercased(): NSNull()],
@@ -147,7 +147,7 @@ final class PeerIdentityTests: XCTestCase {
                 $0.pin(b.target!, key: other, name: b.name, at: Date())
             })
             XCTAssertTrue(try ViewerConfig.tryLearnIdentity(for: other, publicKey: publicKey, at: url))
-            let healthy = [other.hex: ["mldsa65": hash, "required": false] as [String: Any]]
+            let healthy = [other.hex: ["mldsa65": expectedHash, "required": false] as [String: Any]]
             map[other.hex] = healthy[other.hex]
             XCTAssertEqual(try object(url)["identityKeys"] as? NSDictionary, map as NSDictionary)
 
@@ -164,8 +164,8 @@ final class PeerIdentityTests: XCTestCase {
         let store = try paired()
         var json = try object(store.url)
         let entries: [String: Any] = [
-            key.hex: ["mldsa65": hash, "required": false],
-            key.hex.uppercased(): ["mldsa65": hash.uppercased(), "required": true, "later": 5],
+            key.hex: ["mldsa65": expectedHash, "required": false],
+            key.hex.uppercased(): ["mldsa65": expectedHash.uppercased(), "required": true, "later": 5],
         ]
         var map = entries
         map["short"] = NSNull()
