@@ -12,18 +12,26 @@ use std::sync::{mpsc, LazyLock, Mutex};
 type Key = [u8; 32];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Problem {
+pub(crate) enum Problem {
     Changed(Key),
     Busy,
     Unavailable,
     Write,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Check {
+    peer: Key,
+    both: bool,
+    files: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Report {
     failed: bool,
-    sessions: Vec<(Key, bool)>,
+    sessions: Vec<Check>,
     problems: Vec<(Key, Problem)>,
 }
 
@@ -69,17 +77,21 @@ impl Report {
                 }
             }
         }
-        let mut checks: Vec<_> = self.sessions.iter().filter(|(k, _)| *k == key).map(|(_, both)| *both).collect();
-        checks.sort_unstable();
-        for both in checks {
-            lines.push(
-                if both {
-                    "In this session both keys were checked"
-                } else {
-                    "In this session one key was checked"
-                }
-                .into(),
-            );
+        let checks: Vec<_> = self.sessions.iter().filter(|c| c.peer == key).collect();
+        for check in &checks {
+            let prefix = if checks.len() == 1 {
+                ""
+            } else if check.files {
+                "Files · "
+            } else {
+                "Screen · "
+            };
+            let sentence = if check.both {
+                "In this session both keys were checked"
+            } else {
+                "In this session one key was checked"
+            };
+            lines.push(format!("{prefix}{sentence}"));
         }
         format!("Identity · {}", lines.join(". "))
     }
@@ -122,20 +134,21 @@ pub(crate) fn record(role: Role, peer: Key, problem: Option<Problem>) {
     change(role, |r| r.record(peer, problem));
 }
 
-pub(crate) struct Session(Role, Key, bool);
+pub(crate) struct Session(Role, Check);
 
-pub(crate) fn connected(role: Role, key: Key, both: bool) -> Option<Session> {
+pub(crate) fn connected(role: Role, peer: Key, both: bool, files: bool) -> Option<Session> {
     ENABLED.then(|| {
-        change(role, |r| r.sessions.push((key, both)));
-        Session(role, key, both)
+        let check = Check { peer, both, files };
+        change(role, |r| r.sessions.push(check));
+        Session(role, check)
     })
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         change(self.0, |r| {
-            if let Some(i) = r.sessions.iter().position(|s| *s == (self.1, self.2)) {
-                r.sessions.swap_remove(i);
+            if let Some(i) = r.sessions.iter().position(|s| *s == self.1) {
+                r.sessions.remove(i);
             }
         });
     }
@@ -174,8 +187,24 @@ pub(crate) mod app {
 
     #[derive(Default)]
     pub(crate) struct Link {
-        sessions: Vec<Session>,
+        role: Option<Role>,
         previous: Report,
+    }
+
+    fn remove(r: &mut Report, old: &Report) {
+        for check in &old.sessions {
+            if let Some(i) = r.sessions.iter().position(|s| s == check) {
+                r.sessions.remove(i);
+            }
+        }
+    }
+
+    impl Drop for Link {
+        fn drop(&mut self) {
+            if let Some(role) = self.role {
+                change(role, |r| remove(r, &self.previous));
+            }
+        }
     }
 
     impl Link {
@@ -188,15 +217,20 @@ pub(crate) mod app {
                 crate::ipc::Role::Session => Role::Viewer,
                 crate::ipc::Role::Launch => return,
             };
-            self.sessions.clear();
-            self.sessions
-                .extend(report.sessions.iter().map(|&(key, both)| Session(local, key, both)));
+            self.role = Some(local);
             change(local, |r| {
+                remove(r, &self.previous);
                 r.sessions.extend_from_slice(&report.sessions);
                 r.failed = report.failed;
-                for (k, p) in &self.previous.problems {
-                    if !report.problems.contains(&(*k, p.clone())) && r.problems.contains(&(*k, p.clone())) {
-                        r.record(*k, None);
+                for pair in &self.previous.problems {
+                    if !report.problems.contains(pair) && r.problems.contains(pair) {
+                        r.record(pair.0, None);
+                    }
+                }
+                // A new viewer process can succeed after a previous one couldn't save.
+                for check in &report.sessions {
+                    if check.both && !self.previous.sessions.contains(check) && !report.problems.iter().any(|(key, _)| *key == check.peer) {
+                        r.record(check.peer, None);
                     }
                 }
                 for pair in &report.problems {
@@ -210,9 +244,12 @@ pub(crate) mod app {
     }
 }
 
+#[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop"), test))]
+pub(crate) const OWN_PROBLEM: &str = "Identity · This computer's second key can't be used";
+
 #[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop")))]
 pub(crate) fn own_problem(role: Role) -> Option<&'static str> {
-    (ENABLED && state(role).report.failed).then_some("Identity · This computer's second key can't be used")
+    (ENABLED && state(role).report.failed).then_some(OWN_PROBLEM)
 }
 
 pub(crate) fn viewer(id: &str, path: &std::path::Path) -> Option<String> {
@@ -262,16 +299,24 @@ pub(crate) mod tests {
         });
         let mut r = Report::default();
         let mut cases = vec![("one", r.line(peer, Ok(None))), ("saved", r.line(peer, Ok(saved)))];
-        r.sessions.push((peer, true));
+        r.sessions.push(Check {
+            peer,
+            both: true,
+            files: false,
+        });
         cases.push(("both-checked", r.line(peer, Ok(saved))));
         r.record(peer, Some(Problem::Busy));
         cases.push(("unsaved", r.line(peer, Ok(None))));
-        r.sessions[0].1 = false;
+        r.sessions[0].both = false;
         r.record(peer, None);
         cases.push(("one-checked", r.line(peer, Ok(saved))));
         r.record(peer, Some(Problem::Changed(digest)));
         cases.push(("changed", r.line(peer, Ok(saved))));
-        r.sessions.push((peer, true));
+        r.sessions.push(Check {
+            peer,
+            both: true,
+            files: true,
+        });
         cases.push(("concurrent", r.line(peer, Ok(saved))));
         cases
     }
@@ -287,11 +332,16 @@ pub(crate) mod tests {
         assert!(line("unsaved").contains("both keys were checked"));
         assert!(line("changed").contains("another second key"));
         assert!(!line("changed").contains("both keys"));
-        assert_eq!(line("concurrent").matches("In this session").count(), 2);
+        assert!(line("concurrent").contains("Screen · In this session one key was checked"));
+        assert!(line("concurrent").contains("Files · In this session both keys were checked"));
         let (a, b) = (key(), key());
         let mut r = Report::default();
         r.record(a, Some(Problem::Changed(b)));
-        r.sessions.push((a, true));
+        r.sessions.push(Check {
+            peer: a,
+            both: true,
+            files: false,
+        });
         assert!(!r.line(b, Ok(None)).contains("session"));
         assert!(!r.line(a, Ok(None)).contains("another second key"));
         assert!(!r.line(a, Err(std::io::ErrorKind::InvalidData.into())).contains("One key."));
@@ -301,21 +351,25 @@ pub(crate) mod tests {
     fn identity_links_are_bounded_and_end_independently() {
         let peer = key();
         let mut r = Report::default();
-        r.sessions.push((peer, true));
+        r.sessions.push(Check {
+            peer,
+            both: true,
+            files: false,
+        });
         let msg = Msg::IdentityStatus { report: r.clone() };
         assert_eq!(crate::ipc::parse(msg.encode().trim()).unwrap(), msg);
-        let count = || state(Role::Viewer).report.sessions.iter().filter(|(k, _)| *k == peer).count();
+        let count = || state(Role::Viewer).report.sessions.iter().filter(|s| s.peer == peer).count();
         let mut first = app::Link::default();
         first.update(crate::ipc::Role::Session, r.clone());
         let mut second = app::Link::default();
-        r.sessions[0].1 = false;
+        r.sessions[0].both = false;
         second.update(crate::ipc::Role::Session, r.clone());
         assert_eq!(count(), if ENABLED { 2 } else { 0 });
         drop(first);
         assert_eq!(count(), usize::from(ENABLED));
         second.update(crate::ipc::Role::Session, Report::default());
         assert_eq!(count(), 0);
-        r.sessions.resize(crate::ipc::MAX_LIST + 1, (peer, true));
+        r.sessions.resize(crate::ipc::MAX_LIST + 1, r.sessions[0]);
         assert!(Msg::IdentityStatus { report: r }.validate().is_err());
     }
 

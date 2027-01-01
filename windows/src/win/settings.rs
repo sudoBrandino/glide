@@ -105,6 +105,7 @@ pub fn show_at(owner: Option<HWND>, place: Place) {
     let facts = Facts {
         updates: host.is_some().then(super::update::card),
         host: host.as_ref().map(|h| h.facts()),
+        viewer_problem: crate::identity_details::own_problem(crate::own_key::Role::Viewer),
         signin,
         has444: found.sharp(),
         addon_missing: found.addon_missing,

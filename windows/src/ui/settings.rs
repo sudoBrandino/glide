@@ -254,6 +254,7 @@ pub struct Host {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Facts {
+    pub viewer_problem: Option<&'static str>,
     pub system: System,
     /// In the window of the computers instead of one of its own: a way back to them.
     pub back: bool,
@@ -1271,7 +1272,7 @@ impl Settings {
         if card.copy("viewer-key", "Key for connecting", &format!("The computers you control see this key when this {pc} connects to them. It isn’t the key under This computer."), if self.facts.fingerprint.is_empty() { "Unknown" } else { &self.facts.fingerprint }, self.copied.as_ref().is_some_and(|x| x.0 == Action::CopyViewerKey)) {
             out.push(Action::CopyViewerKey);
         }
-        if let Some(text) = self.facts.host.as_ref().and_then(|h| h.viewer_identity) {
+        if let Some(text) = self.facts.host.as_ref().map_or(self.facts.viewer_problem, |h| h.viewer_identity) {
             card.row(20.0, |ui, r| 6.0 + w::paragraph(ui, id("own-identity"), r.min + vec2(0.0, 6.0), text, Type::Caption, c.muted, r.width()));
         }
         card.end();
@@ -2003,6 +2004,18 @@ pub(crate) mod tests {
     #[test]
     fn identity_pictures() {
         for (name, system) in [("windows", System::Windows), ("linux", System::Linux)] {
+            for (place, role) in [(Place::ThisComputer, "host"), (Place::Advanced, "viewer")] {
+                let mut v = view(place);
+                v.facts.system = system;
+                let h = v.facts.host.as_mut().unwrap();
+                let text = crate::identity_details::OWN_PROBLEM;
+                h.own_identity = Some(text);
+                h.viewer_identity = Some(text);
+                let mut w = Window::new(LIGHT, (880.0, 1240.0), 1.0);
+                let all = w.described(|ui| drop(v.ui(ui)));
+                assert!(all.iter().any(|n| n.label() == Some(text)));
+                w.save(&format!("{name}-own-{role}"));
+            }
             for (case, text) in crate::identity_details::tests::pictures() {
                 let mut v = view(Place::ThisComputer);
                 v.facts.system = system;

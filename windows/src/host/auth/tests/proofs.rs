@@ -202,7 +202,7 @@ fn bad_signature_continues_but_stalled_proof_cannot_extend_the_deadline() {
             assert!(result.err().unwrap().to_string().contains("timed out"));
             assert_eq!(work(&h.identity), [0; 4]);
         } else {
-            assert!(result.is_ok());
+            assert!(!result.unwrap().checked_both);
             assert_eq!(work(&h.identity), [1, 1, 0, 1]);
         }
         assert!(trust::peer_identity(&dir.join(trust::CONFIG_FILE), &a.identity.public()).unwrap().is_none());

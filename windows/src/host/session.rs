@@ -679,7 +679,7 @@ pub fn run<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop: Arc<A
     if let Err(e) = tx.send_plaintext(&hello_msg.encode()) {
         return log(&format!("session {id}: ServerHello failed: {e}"));
     }
-    let _identity = perms.is_none().then(|| crate::identity_details::connected(crate::own_key::Role::Host, viewer_key, a.checked_both));
+    let _identity = perms.is_none().then(|| crate::identity_details::connected(crate::own_key::Role::Host, viewer_key, a.checked_both, hello.files_only));
     let _ = tx.send_plaintext(&HostMsg::HostType(P::TYPE).encode());
     if mode == Mode::Hybrid {
         let _ = tx.send_plaintext(&HostMsg::SharpLayerConfig(sharp_config(cfg)).encode());
@@ -881,7 +881,7 @@ pub fn run_files<P: Platform>(platform: &P, a: Authed, opts: &SessionOpts, stop:
     if let Err(e) = tx.send_plaintext(&hello_msg.encode()).and_then(|()| tx.send_plaintext(&HostMsg::HostType(P::TYPE).encode())) {
         return log(&format!("session {id}: ServerHello failed: {e}"));
     }
-    let _identity = perms.is_none().then(|| crate::identity_details::connected(crate::own_key::Role::Host, viewer_key, a.checked_both));
+    let _identity = perms.is_none().then(|| crate::identity_details::connected(crate::own_key::Role::Host, viewer_key, a.checked_both, hello.files_only));
     let decline = |why: &str| {
         let no = FolderMsg::Result { request: 0, status: crate::files::status::DECLINED, detail: why.into(), id: 0 };
         let _ = tx.send_plaintext(&HostMsg::Folder(no).encode());
