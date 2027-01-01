@@ -447,7 +447,8 @@ final class GlideAppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidat
         if Instance.installing.isSet { log("quit: ignored while installing"); return .terminateCancel }
         // Cmd-Q, logout, shutdown: the same steps as every exit (Shutdown.swift); AppKit exits.
         HostShutdown.prepare(reason: "application quit")
-        if quitUntilLogin { Self.stopLaunchdJob() }
+        // The same while host.json can't be read: the login item stays, but must not open the window again at once.
+        if quitUntilLogin || Hosting.shared.state.source == .unreadable { Self.stopLaunchdJob() }
         // The switch went off while this copy ran as the login item: remove it now (launchd stops
         // this process with it).
         Hosting.shared.finishLoginItem()
