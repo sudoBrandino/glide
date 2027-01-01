@@ -711,8 +711,11 @@ try {
     Install 'no-room'
     Check 'a full disk is noticed' (Test-Logged "can't put the new version next to this one") 'nothing in the log'
     Check-Standing 'full disk' '90.0.0'
+    # A deleted executable can still occupy its clusters after .update disappears.
+    # Check the same free-space bound while Glide is still running.
+    $reclaimed = Wait-For { [Math]::Abs($free - (New-Object IO.DriveInfo $Small).AvailableFreeSpace) -lt 1MB } 60
     $left = (New-Object IO.DriveInfo $Small).AvailableFreeSpace
-    Check 'the space is given back' ([Math]::Abs($free - $left) -lt 1MB) "$free -> $left"
+    Check 'the space is given back' $reclaimed "$free -> $left"
 
     # On a computer without Glide, and gone again, with both PowerShells. After all others: it changes
     # the Start menu and what opens at sign-in.
