@@ -13,12 +13,12 @@ struct Key {
     name: String,
     id: String,
     ed: VerifyingKey,
-    ml: Option<String>,
+    ml: String,
 }
 
 impl Key {
     fn verifies(&self, data: &[u8], context: &[u8], signature: &[u8]) -> bool {
-        self.ml.as_ref().and_then(|m| base64(m.as_bytes())).is_some_and(|key| super::mldsa::verify(&key, data, context, signature))
+        base64(self.ml.as_bytes()).is_some_and(|key| super::mldsa::verify(&key, data, context, signature))
     }
 }
 
@@ -27,23 +27,17 @@ impl Key {
 pub struct Keys {
     all: Vec<Key>,
     withdrawn: Vec<String>,
-    paired: bool,
 }
 
 impl Keys {
-    pub fn parse(text: &str) -> Keys {
-        Keys { all: Self::read(text, false).unwrap_or_default(), ..Self::default() }
-    }
-
-    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn parse_pairs(text: &str) -> Keys {
-        let all = Self::read(text, true).filter(|a| a.len() == 2).unwrap_or_default();
-        Keys { all, paired: true, withdrawn: Vec::new() }
+        let all = Self::read(text).filter(|a| a.len() == 2).unwrap_or_default();
+        Keys { all, withdrawn: Vec::new() }
     }
 
     /// Printable ASCII, LF or CRLF, spaces between fields and # for comments.
     /// Anything wrong in any line invalidates the entire file.
-    fn read(text: &str, paired: bool) -> Option<Vec<Key>> {
+    fn read(text: &str) -> Option<Vec<Key>> {
         let mut all: Vec<Key> = Vec::new();
         for line in text.lines() {
             if !line.bytes().all(|b| matches!(b, b' '..=b'~')) {
@@ -53,33 +47,25 @@ impl Keys {
             let Some(name) = fields.next() else { continue };
             let id = fields.next()?;
             let ed = VerifyingKey::from_bytes(&base64(id.as_bytes())?.try_into().ok()?).ok()?;
-            let ml = if paired {
-                let m = fields.next()?;
-                if base64(m.as_bytes())?.len() != 1952 || all.iter().any(|k| k.ml.as_deref() == Some(m)) {
-                    return None;
-                }
-                Some(m.to_owned())
-            } else {
-                None
-            };
+            let ml = fields.next()?;
+            if base64(ml.as_bytes())?.len() != 1952 || all.iter().any(|k| k.ml == ml) {
+                return None;
+            }
             if fields.next().is_some() || ed.is_weak() || all.iter().any(|k| k.name == name || k.id == id) {
                 return None;
             }
-            all.push(Key { name: name.into(), id: id.into(), ed, ml });
+            all.push(Key { name: name.into(), id: id.into(), ed, ml: ml.into() });
         }
         Some(all)
     }
 
-    pub fn paired(&self) -> bool {
-        self.paired
-    }
-
+    /// Advance with the last line of packaging/update-key-sets.txt on rotation.
     pub fn file_name(&self) -> &'static str {
-        if self.paired { "glide-update-2.txt" } else { "glide-update.txt" }
+        "glide-update-2.txt"
     }
 
     pub fn max_bytes(&self) -> usize {
-        if self.paired { ML_LINE + MAX_LIST } else { MAX_LIST }
+        ML_LINE + MAX_LIST
     }
 
     /// The same, but nothing that these keys signed counts any more.
@@ -96,7 +82,7 @@ impl Keys {
     /// Both keys are there: the one in use and the spare. With one alone the project could never
     /// move to another, so nothing is installed then.
     pub fn complete(&self) -> bool {
-        self.all.len() >= 2
+        self.all.len() == 2
     }
 }
 
@@ -277,8 +263,13 @@ fn sized(size: u64) -> bool {
     (1..=MAX_DOWNLOAD).contains(&size)
 }
 
+#[cfg(test)]
+pub(crate) fn test_payload(payload: &[u8]) -> Option<List> {
+    parse(payload)
+}
+
 fn parse(payload: &[u8]) -> Option<List> {
-    let raw: RawList = serde_json::from_slice(payload).ok()?;
+    let raw: RawList = serde_json::from_str(std::str::from_utf8(payload).ok()?).ok()?;
     let digits = |r: std::ops::Range<usize>| raw.date.get(r).is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit()));
     let date = raw.date.len() == 10 && digits(0..4) && digits(5..7) && digits(8..10) && raw.date.as_bytes()[4] == b'-' && raw.date.as_bytes()[7] == b'-';
     let release = Version::parse(&raw.version).is_some_and(|v| v.is_release()) && !raw.version.contains('-');
@@ -324,19 +315,12 @@ fn ml_signature(text: &[u8]) -> Option<Vec<u8>> {
 /// Verify both headers against the same immutable bytes before parsing any JSON.
 /// Only the Ed25519 signer's own partner can vouch for the complete inner file.
 pub fn open(data: &[u8], keys: &Keys) -> Result<List, Refused> {
-    if !keys.complete() {
-        return Err(if keys.paired { Refused::Format } else { Refused::Signature });
-    }
-    if data.len() > keys.max_bytes() {
+    if !keys.complete() || data.len() > keys.max_bytes() {
         return Err(Refused::Format);
     }
-    let (outer, inner) = if keys.paired {
-        let (line, inner) = data.split_at_checked(ML_LINE).ok_or(Refused::Format)?;
-        let digits = line.strip_prefix(ML_CONTEXT).and_then(|s| s.strip_prefix(b" ")).and_then(|s| s.strip_suffix(b"\n"));
-        (Some(digits.and_then(ml_signature).ok_or(Refused::Format)?), inner)
-    } else {
-        (None, data)
-    };
+    let (line, inner) = data.split_at_checked(ML_LINE).ok_or(Refused::Format)?;
+    let digits = line.strip_prefix(ML_CONTEXT).and_then(|s| s.strip_prefix(b" ")).and_then(|s| s.strip_suffix(b"\n"));
+    let outer = digits.and_then(ml_signature).ok_or(Refused::Format)?;
     let mut lines = inner.splitn(2, |b| *b == b'\n');
     let line = lines.next().ok_or(Refused::Format)?;
     let payload = lines.next().ok_or(Refused::Format)?;
@@ -345,7 +329,7 @@ pub fn open(data: &[u8], keys: &Keys) -> Result<List, Refused> {
     let message = [MAGIC.as_bytes(), b"\n", payload].concat();
     let ed = Signature::from_bytes(&signature);
     let key = keys.all.iter().find(|k| !keys.withdrawn.contains(&k.id) && k.ed.verify_strict(&message, &ed).is_ok()).ok_or(Refused::Signature)?;
-    if outer.is_some_and(|sig| !key.verifies(inner, ML_CONTEXT, &sig)) {
+    if !key.verifies(inner, ML_CONTEXT, &outer) {
         return Err(Refused::Signature);
     }
     Ok(List { key: key.id.clone(), ..parse(payload).ok_or(Refused::Format)? })
@@ -455,15 +439,16 @@ mod tests {
 
     #[test]
     fn decides_as_the_reference() {
+        use crate::update::tests::Signer;
         let v = vectors();
-        let keys = Keys::parse(v["keys"].as_str().unwrap());
+        let keys = Signer::with_partners(v["keys"].as_str().unwrap());
         assert!(keys.complete());
         let mut n = 0;
         for c in v["cases"].as_array().unwrap() {
             let s = |k: &str| c[k].as_str().unwrap_or_else(|| panic!("{k} in {c}"));
             let data = if s("data").is_empty() { Vec::new() } else { base64(s("data").as_bytes()).unwrap() };
             let seen = Seen { number: c["seen_number"].as_u64().unwrap(), version: s("seen_version").into() };
-            let found = open(&data, &keys);
+            let found = open(&Signer::wrap(&data, s("name") == "signed with the spare key"), &keys);
             let result = found.as_ref().map_err(|e| *e).and_then(|l| newer(l, s("running"), &seen, c["now"].as_u64().unwrap()));
             let got = verdict(result);
             assert_eq!(got, s("result"), "{}", s("name"));
@@ -500,30 +485,10 @@ mod tests {
         let v = vectors();
         let files = v["key_files"].as_array().unwrap();
         for f in files {
-            // The apps have the file as text; one that isn't can't be built in.
             let data = f["data"].as_str().filter(|d| !d.is_empty()).map_or_else(Vec::new, |d| base64(d.as_bytes()).unwrap());
-            let keys = std::str::from_utf8(&data).map_or_else(|_| Keys::default(), Keys::parse);
-            let got: Vec<&str> = keys.all.iter().map(|k| k.id.as_str()).collect();
-            let want: Vec<&str> = f["keys"].as_array().unwrap().iter().map(|k| k.as_str().unwrap()).collect();
-            assert_eq!(got, want, "{}", f["name"]);
+            assert!(!std::str::from_utf8(&data).is_ok_and(|text| Keys::parse_pairs(text).complete()), "{}", f["name"]);
         }
         assert!(files.len() >= 40);
-    }
-
-    #[test]
-    fn key_file() {
-        let v = vectors();
-        let two = v["keys"].as_str().unwrap();
-        let one = two.lines().next().unwrap();
-        assert!(!Keys::parse(one).complete() && !Keys::parse("# nothing\n\n").complete());
-        assert!(!Keys::parse(&format!("{one}\n{one}\n")).complete(), "the same key twice isn't a spare");
-        assert!(!Keys::parse(&format!("{two}third AAAA\n")).complete(), "a broken line spoils the file");
-        assert!(Keys::parse(&format!("# note\n{two}\n")).complete());
-        // The project's own file is readable; until its keys exist it has none.
-        let own = super::super::KEYS_FILE;
-        let lines = own.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).count();
-        assert_eq!(Keys::parse(own).all.len(), lines, "packaging/update-keys.txt has a broken line");
-        assert!(lines == 0 || lines >= 2, "the key in use and the spare come together");
     }
 
     #[test]
@@ -537,23 +502,23 @@ mod tests {
         assert_eq!(newer(&list("1.2.0", 11), "1.0.0", &s, 13), Err(Refused::Old));
     }
 
-    #[test]
-    fn one_key_alone_opens_nothing() {
-        let v = vectors();
-        let good = base64(v["cases"][0]["data"].as_str().unwrap().as_bytes()).unwrap();
-        let two = v["keys"].as_str().unwrap();
-        assert!(open(&good, &Keys::parse(two)).is_ok());
-        assert_eq!(open(&good, &Keys::parse(two.lines().next().unwrap())), Err(Refused::Signature));
-    }
-
     /// Whatever a server sends: an answer, never a panic.
     #[test]
     fn rubbish_is_refused() {
-        let v = vectors();
-        let keys = Keys::parse(v["keys"].as_str().unwrap());
-        let good = base64(v["cases"][0]["data"].as_str().unwrap().as_bytes()).unwrap();
+        let s = crate::update::tests::Signer::new();
+        let keys = s.keys.clone();
+        let good = s.list("1.2.0", 100, b"zip", &[("Glide.exe", b"new")]);
+        assert!(open(&good, &keys).is_ok());
+        // A decoder can skip an unrecognised field without validating the bytes in its value.
+        let body = good[ML_LINE..].splitn(2, |b| *b == b'\n').nth(1).unwrap();
+        let extra = [b"{\"extra\":\"x\",".as_slice(), &body[1..]].concat();
+        assert!(parse(&extra).is_some());
+        let mut damaged = extra;
+        damaged[10] = 0xff;
+        assert!(parse(&damaged).is_none());
+        assert_eq!(open(&good, &Keys::parse_pairs(s.text.lines().next().unwrap())), Err(Refused::Format));
         // All of the first line, and samples of the rest: a signature check is slow without optimizing.
-        for i in (0..120).chain((120..good.len()).step_by(41)) {
+        for i in (0..24).chain((24..ML_LINE).step_by(307)).chain(ML_LINE..ML_LINE + 120).chain((ML_LINE + 120..good.len()).step_by(41)) {
             assert!(open(&good[..i], &keys).is_err(), "cut at {i}");
             let mut b = good.clone();
             b[i] ^= 0x20;

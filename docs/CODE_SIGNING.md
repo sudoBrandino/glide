@@ -39,10 +39,10 @@ Only from this repository's source, by its GitHub Actions
    for every download, and creates a **draft** release that the maintainer reviews before
    publishing it.
 
-4. After that, the maintainer signs the list `glide-update.txt` on a computer of their own, with a key that is
-   nowhere on GitHub ([RELEASING.md](RELEASING.md#the-update-key)). The tool that does it first checks the
-   attestations of the downloads, for exactly the tag's commit. Glide installs a new version only if this list names it, with its exact size and hash
-   ([UPDATES.md](design/UPDATES.md)).
+4. The maintainer checks the draft and signs the [update lists](design/UPDATES.md) on their own
+   computer. The tool verifies the downloads’ attestations against the tag’s commit first.
+   [RELEASING.md](RELEASING.md#the-update-key) covers the two files for the next release and
+   renewal of the existing list for 1.1.1.
 
 Builds made anywhere else (pull-request dry runs, local builds) are never published as releases. The
 exes carry the product name `Glide` and the release's version in their Windows file properties.

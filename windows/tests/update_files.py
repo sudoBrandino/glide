@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """CI: the releases that tests/update.ps1 installs, made of one Glide.exe built with `test-hooks`, and
-signed with keys that are made here and forgotten.
+signed with keys that are made here and forgotten. Two optional executables add the three-build rehearsal.
 
   python update_files.py Glide.exe OUTDIR  (build glide-client.exe and glide-host.exe alongside Glide.exe)
 
@@ -18,7 +18,7 @@ PAIRED = "glide-update-2.txt"
 DATE = "2027-01-15"
 
 
-def main(exe, out):
+def main(exe, out, previous=None, following=None):
     with open(exe, "rb") as f:
         glide = f.read()
     # What tests/release-files.ps1 looks for in a release: it must find it here.
@@ -89,6 +89,28 @@ def main(exe, out):
         with open(os.path.join(old, n), "wb") as f:
             f.write(b)
     now = int(time.time()) - 1000
+    if previous:
+        # No version markers here. The old program comes from v1.1.1, the other
+        # two are separate builds after tools/version.sh set 90.1.0 and 90.1.1.
+        hashes = set()
+        for i, (version, path) in enumerate((("1.1.1", previous), ("90.1.0", exe), ("90.1.1", following))):
+            with open(path, "rb") as f:
+                program = f.read()
+            digest = hashlib.sha256(program).digest()
+            if b"GLIDE-TEST-VERSION" not in program or digest in hashes:
+                raise SystemExit("error: expected three different test-hooks builds")
+            hashes.add(digest)
+            d = os.path.join(out, "transition", version)
+            os.makedirs(d)
+            content = {"Glide.exe": program, "README.txt": version.encode()}
+            for name, data in content.items():
+                with open(os.path.join(d, name), "wb") as f:
+                    f.write(data)
+            if i:
+                release("transition-" + version, version, now + i, content)
+        os.makedirs(os.path.join(out, "transition-wrong"))
+        with open(os.path.join(out, "transition-90.1.1", gu.FILE_NAME), "rb") as f:
+            paired("transition-wrong", "spare", f.read())
     release("good", "90.1.0", now + 1, files("90.1.0"))
     release("largest", "90.1.1", now + 1, files("90.1.1"))
     os.makedirs(os.path.join(out, "legacy"))

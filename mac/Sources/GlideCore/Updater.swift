@@ -136,7 +136,7 @@ public struct UpdateMemory: Codable, Equatable, Sendable {
         } catch {
             // Such as the one of a Glide that knew no pairs: the last look doesn't count either. Whether Glide
             // may look stays as the user said.
-            if keys.form == .paired { looked = 0 }
+            looked = 0
             return nil
         }
     }

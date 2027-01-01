@@ -343,41 +343,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn remembers_as_the_reference() {
-        let v: serde_json::Value = serde_json::from_str(include_str!("../../../docs/update-vectors.json")).unwrap();
-        let text = v["keys"].as_str().unwrap();
-        let keys = Keys::parse(text);
-        let id = |name: &str| text.lines().find_map(|l| l.strip_prefix(name)).unwrap().trim().to_string();
-        let mut steps = 0;
-        for h in v["histories"].as_array().unwrap() {
-            let mut m = Memory::default();
-            for (i, s) in h["steps"].as_array().unwrap().iter().enumerate() {
-                let data = super::super::tests::unbase64(s["data"].as_str().unwrap());
-                let got = match m.take(&data, &keys, s["running"].as_str().unwrap(), s["now"].as_u64().unwrap()) {
-                    Ok((_, true)) => "newer",
-                    Ok((_, false)) => "current",
-                    Err(Refused::Signature) => "signature",
-                    Err(Refused::Format) => "format",
-                    Err(Refused::Old) => "old",
-                    Err(Refused::Future) => "future",
-                };
-                let at = format!("{}, step {i}", h["name"]);
-                assert_eq!(got, s["result"].as_str().unwrap(), "{at}");
-                let withdrawn: Vec<String> = s["withdrawn"].as_array().unwrap().iter().map(|k| id(k.as_str().unwrap())).collect();
-                assert_eq!(m.withdrawn, withdrawn, "{at}");
-                let seen: BTreeMap<String, Seen> = s["seen"].as_object().unwrap().iter().map(|(k, s)| (id(k), serde_json::from_value(s.clone()).unwrap())).collect();
-                assert_eq!(m.seen, seen, "{at}");
-                steps += 1;
-            }
-        }
-        assert!(steps >= 12);
-    }
-
-    #[test]
     fn a_remembered_list_is_checked_again() {
-        let v: serde_json::Value = serde_json::from_str(include_str!("../../../docs/update-vectors.json")).unwrap();
-        let keys = Keys::parse(v["keys"].as_str().unwrap());
-        let text = String::from_utf8(super::super::tests::unbase64(v["cases"][0]["data"].as_str().unwrap())).unwrap();
+        let signer = super::super::tests::Signer::new();
+        let keys = signer.keys.clone();
+        let text = String::from_utf8(signer.list("1.2.0", 100, b"zip", &[("Glide.exe", b"new")])).unwrap();
         let l = list::open(text.as_bytes(), &keys).unwrap();
         let mut m = Memory::default();
         assert_eq!(m.take(text.as_bytes(), &keys, "1.1.0", l.number), Ok((l.clone(), true)));
@@ -385,7 +354,7 @@ pub(crate) mod tests {
         assert_eq!(m.restore(&keys, "1.1.0", l.number).unwrap(), l);
         assert_eq!(m.restore(&keys, "1.2.0", l.number), None, "installed meanwhile");
         assert_eq!(m.looked, l.number);
-        assert_eq!(m.clone().restore(&Keys::parse(v["keys"].as_str().unwrap().lines().next().unwrap()), "1.1.0", l.number), None, "one key alone");
+        assert_eq!(m.clone().restore(&Keys::parse_pairs(signer.text.lines().next().unwrap()), "1.1.0", l.number), None, "one key alone");
         assert_eq!(Memory { withdrawn: vec![l.key.clone()], ..m.clone() }.restore(&keys, "1.1.0", l.number), None, "its key was withdrawn");
         m.list = m.list.replace("1.2.0", "1.3.0");
         assert_eq!(m.restore(&keys, "1.1.0", l.number), None, "changed on the disk");

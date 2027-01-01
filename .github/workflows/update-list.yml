@@ -1,8 +1,7 @@
 name: Update list
 
-# Makes, signs and uploads glide-update.txt: the signed list that Glide itself takes updates from
-# (docs/design/UPDATES.md, docs/RELEASING.md "The update key"). A release whose key file has pairs of keys gets
-# glide-update-2.txt too, and then it needs both secrets. It runs
+# Makes, signs and uploads both glide-update.txt and glide-update-2.txt.
+# Both secrets are required (docs/RELEASING.md, "The update key"). It runs
 #
 # - for a tag release, once the draft is there (release.yml starts it), and
 # - by hand, on the newest release's tag, when a year has passed without a new release: the list gets
@@ -73,7 +72,7 @@ jobs:
             fetch_release
           fi
           { echo '```json'; cat out/list.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-      # The same as on a computer of the maintainer's own (`release`): it checks all of that once more, signs with one or
+      # The same as on a computer of the maintainer's own (`release`): it checks all of that once more, signs with
       # both keys, looks at the result as the apps do, and uploads it. Both signatures, or nothing. The keys go to
       # OpenSSL through pipes, and no program gets them in its environment.
       - name: Sign it and upload it to the release
@@ -85,5 +84,6 @@ jobs:
         run: |
           export -n KEY KEY_MLDSA65
           [ -n "$KEY" ] || { echo "::error::the environment update-signing has no UPDATE_SIGNING_KEY"; exit 1; }
+          [ -n "$KEY_MLDSA65" ] || { echo "::error::the environment update-signing has no UPDATE_SIGNING_KEY_MLDSA65"; exit 1; }
           printf '%s\n' "$KEY" "$KEY_MLDSA65" |
             python3 -I tools/glide_update.py release "$TAG" --commit "$GITHUB_SHA" --key - --folder "$RUNNER_TEMP/lists"

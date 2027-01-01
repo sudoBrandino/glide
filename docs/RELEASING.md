@@ -68,8 +68,7 @@ Pushing a tag `vX.Y.Z` runs [`.github/workflows/release.yml`](../.github/workflo
 | `linux` | Ubuntu, Arch container | `Glide-X.Y.Z-arch-linux-x64.pkg.tar.zst` ([the Linux packages](#the-linux-packages)): no secrets, not signed |
 | `linux-any`, `linux-any-test` | Ubuntu, containers | `Glide-X.Y.Z-linux-x64.deb` and `.rpm`, then installs, starts and removes them on each of the systems they are for: no secrets, not signed |
 | `publish` | Ubuntu | downloads `release-mac`, `release-windows`, `release-linux` and `release-linux-any` by name and checks that they hold exactly the eight packages of this version (`tools/release.sh verify`, nothing missing or extra), then `SHA256SUMS`, the Homebrew cask, release notes, the same check of the final set (`verify-final`), build provenance attestation, a **draft** GitHub Release |
-
-| `update-list` | Ubuntu | starts [`update-list.yml`](../.github/workflows/update-list.yml), which signs `glide-update.txt` and adds it to the draft. Skipped unless the key is on GitHub: normally the maintainer signs on their own computer ([The update key](#the-update-key)). Never for release candidates |
+| `update-list` | Ubuntu | starts [`update-list.yml`](../.github/workflows/update-list.yml), which signs both lists and adds them to the draft. Skipped unless signing is enabled on GitHub: normally the maintainer signs on their own computer ([The update key](#the-update-key)). Never for release candidates |
 
 **Each tag release waits for the maintainer's approval.** `mac` and `windows` run in the protected
 `release` environment, which holds the signing secrets. Both wait for `check`, `rust-test` and `windows-build`,
@@ -344,15 +343,16 @@ gh secret set SIGNPATH_API_TOKEN --env release      # paste the token
 
 ## The update key
 
-Glide installs a new version itself only if `glide-update.txt` in the release is signed with a key it knows
-([design/UPDATES.md](design/UPDATES.md)). **Until the steps below are done, nobody is asked about updates and
-no app updates itself**: a copy that doesn't know both keys asks nobody anything.
+N means the first future release with [two signatures](design/UPDATES.md#a-second-signature-on-the-list).
+Keep both Ed25519 keys of 1.1.1 in order. Add their partners, proofs and the record line in one commit.
+Run `tools/release.sh check` before tagging. Missing or incomplete pairs disable updates in that build.
+When folding the release notes, replace N with the actual version number.
 
 [`tools/glide_update.py`](../tools/glide_update.py) can sign in three ways, and an app can't tell them apart:
 
 | | Where the key is | What is needed to sign |
 |---|---|---|
-| **In 1Password** (what this project uses) | two items in the maintainer's own vault, never in a file | the maintainer's computer and their fingerprint. A stolen GitHub token, a changed workflow or a server that was broken into can't sign anything |
+| **In 1Password** (what this project uses) | two SSH items and their two partners in the maintainer's own vault, never in a file | the maintainer's computer and their fingerprint. A stolen GitHub token, a changed workflow or a server that was broken into can't sign anything |
 | In a file | with a password, on a computer that builds nothing and runs no agents | that computer and the password. The most careful way, and the most work: [below](#with-the-key-in-a-file) |
 | On GitHub | in the environment `update-signing` | the tag, and the approval of the reviewer. Whoever can approve as the maintainer can sign: also a program that has their GitHub login |
 
@@ -362,15 +362,11 @@ the question for a fingerprint, so **approve only what you have just started you
 
 ### Once
 
-1. **Two keys.** In 1Password's app: *New Item* → *SSH Key* → *Add Private Key* → *Generate a New Key* → *Ed25519*, with
-   the name `Glide update key`, and once more with the name `Glide spare key`. The first signs the releases. The second is
-   the spare for the day the first one is lost or leaks. Both go into the *Private* (or *Personal*) vault, not into one that is shared
-   or that a service account can read. Keep 1Password's Emergency Kit on paper: without the account both keys are gone.
-2. **Public halves into the app.** The public keys (`ssh-ed25519 …`) aren't secret. As lines `current …` and `spare …` with
-   the 32 bytes of the key in base64 they go to the end of [`packaging/update-keys.txt`](../packaging/update-keys.txt), as
-   a pull request, `current` first. Check: `python3 tools/glide_update.py keys packaging/update-keys.txt` says
-   `keys: current, spare`. Whoever has the keys that are in there decides what every Glide installs. So the tool compares
-   them with those in 1Password before it signs a release.
+1. Keep the existing Ed25519 SSH items `Glide update key` and `Glide spare key`. Keep the spare
+   in the same private vault. Keep the Emergency Kit on paper. For a replacement SSH key use
+   *New Item* → *SSH Key* → *Add Private Key* → *Generate a New Key* → *Ed25519*.
+2. Follow [The second kind of key](#the-second-kind-of-key) to create the partners. Only public data
+   goes in the pull request. Check it with `python3 -I tools/glide_update.py shipped-keys`.
 3. **On the Mac that signs:** `brew install openssl@3 gh 1password-cli`, `gh auth login`, and in 1Password's app
    *Settings* → *Developer* → *Integrate with 1Password CLI*.
 
@@ -378,8 +374,8 @@ the question for a fingerprint, so **approve only what you have just started you
 hold of such a list can use it at any time: every Glide that sees it stops taking releases from the first key. For
 tests and rehearsals make two other key pairs.
 
-The first release with both keys in it can't be installed by the versions before it: they know no key. From the
-release after that on, Glide updates itself.
+1.1.1 reads `glide-update.txt` to install N. Keep that file alongside `glide-update-2.txt` in every
+release, including N. The latter contains the former byte for byte after its first line.
 
 ### With every release
 
@@ -395,10 +391,9 @@ one could have been changed together with the release.
 It checks that the keys in the tag's commit are exactly those in 1Password, in the same order,
 that the commit is on `main`, that no newer release is out, that the two files were built by
 `release.yml` from exactly this commit on GitHub's machines, and what is in the files. Then it shows the list and asks
-for the version. Only then it takes the private key from 1Password, hands it to openssl without writing it to a disk, checks the
-result as the apps do, and uploads it. Read the commit and the version before you type it. Close the window afterwards: for ten
-minutes it may ask 1Password again. With `--no-upload` it leaves `glide-update.txt` in the folder instead. If you use several
-accounts of 1Password and the release has [both kinds of keys](#a-release-with-both-kinds-of-keys), add `--account`.
+for the version. Only then does it pass the current pair to OpenSSL through pipes, verify both lists and upload them. Read the commit and the version before you type it. Close the window afterwards: for ten
+minutes it may ask 1Password again. With `--no-upload` it leaves all required lists in the folder instead. If you use several
+1Password accounts, add `--account ACCOUNT_ID`.
 
 **Signing approves these exact files for this version.** Before you confirm publication, *Update check* puts the signed
 lists and downloads in a workflow artifact. Signed-in readers of the repository can download it even while the
@@ -412,17 +407,17 @@ python3 -I glide_update.py publish vX.Y.Z
 ```
 
 It needs no key. A draft can change after it was signed, so this looks at all of it once more: the commit, both downloads,
-where they were built, every file in the Windows one, and whether the list says exactly that. Then
+where they were built, every file in the Windows one, and whether both lists say exactly that. Then
 [*Update check*](../.github/workflows/update-check.yml) starts the finished programs on a Mac and on Windows, and asks them which
-keys they have and whether they take the list. That takes some minutes. Then it asks for the version, looks once more whether anything has changed,
-publishes the draft, and fetches the list from where every Glide gets it.
+keys they have and whether they accept their list. That takes some minutes. Then it asks for the version, looks once more whether anything has changed,
+publishes the draft, and checks every public list URL.
 
 GitHub may publish even if its reply never arrives. On an error sending that request the tool reads the release
 again. If the status is still unknown, check the tag on GitHub. For a draft, retry `publish` only if you still
 intend to publish. For a release that's out, `publish` only checks the files and the public download addresses.
 It asks for no key and starts no workflow.
 
-**Don't publish a draft without its list.** Such a release can be downloaded as always, but
+**Don't publish a draft with any list missing.** Such a release can be downloaded as always, but
 Glide says *Couldn't check* instead of offering it. What people read about the new version comes from its
 `CHANGELOG.md` section: the first sentence of every entry, or, better, a `### In short` list at its top.
 
@@ -431,63 +426,50 @@ lists only for identical files. Changed files need a new version number.
 
 **After a year without a release** apps no longer take the list as fresh. The first command with the newest release's
 tag gives it a new date. Renew only an unchanged release. The tool checks the tag on `main`, the keys, both zip
-attestations and the list against the downloads. With pairs it also checks the proofs, published key history,
+attestations and the list against the downloads. It also checks the proofs, published key history,
 signer, list numbers and any older lists that must stay, reads back each upload and checks the public URLs.
 Renewal skips the draft workflow that starts the finished apps. If GitHub still serves the old lists, use
-`publish` to check again without a key. With pairs, retrying `release` on the same Mac also reuses the pending
+`publish` to check again without a key. Retrying `release` on the same Mac also reuses the pending
 renewal until the public downloads match.
 
 **Before a release goes out**, also ask: can the version before it still read every file that this one writes? If
 the new one doesn't run well on somebody's computer, the old one comes back and has to live with those files.
 
+### Renewing 1.1.1 before N
+
+While **1.1.1 is still the latest public release**, it needs only its original `glide-update.txt`.
+It is already published. The new tool refuses its key file, even for renewal. For this one unchanged
+release only, use the reviewed earlier tool. From a checkout, verify its checksum and pin the tag to
+its published commit. Keep both original SSH items in place.
+
+```sh
+folder=$(mktemp -d "$HOME/glide-renew.XXXXXXXX") &&
+  git show 600c581fca6bd269db812858b196f889f9770c90:tools/glide_update.py > "$folder/glide_update.py" &&
+  cd "$folder" &&
+  echo 'a4e9ea717ee50cf1f508aa6cd2799cc67d8368b9798016d22fa3b5344a1c47b5  glide_update.py' | shasum -a 256 -c - &&
+  python3 -I glide_update.py release v1.1.1 --commit d070b9e99a33162eda01098f6c817248c539e568 --1password
+```
+
+Check the published list with `python3 -I glide_update.py publish v1.1.1` in that same verified folder.
+For an already public release this only verifies the files and download address. If an upload times out,
+check first. This earlier tool can sign again on retry. Retire this copy when N is public.
+Use the current tool for N and every later release.
+
 ### With the key in a file
 
-1. **Two key pairs**, on your own computer, never on a shared one or a server. The first signs the releases. The
-   second is the spare for the day the first one is lost or leaks. Each asks for a password of its own, three times:
-   the third time shows that the key can be opened again. Take five or more words for each, really chosen at random
-   (dice, a password manager): whoever gets the file can try a great many passwords per second.
+Keep a reviewed standalone copy of the tool on the signing computer. Put the current pair in
+`current.pem` (Ed25519) and `current-mldsa65.pem` (ML-DSA-65), both password protected.
+Keep both private files of the spare offline. Keep `public.txt` beside the current pair with both
+complete public lines in the same order as `packaging/update-keys.txt`. Check it against the reviewed
+file with `python3 -I glide_update.py keys update-keys.txt public.txt`.
 
-   ```sh
-   (
-   set -e -o pipefail
-   umask 077; mkdir ~/glide-update-keys; cd ~/glide-update-keys
-   for k in current spare; do
-     openssl genpkey -algorithm ed25519 -aes-256-cbc -out $k.pem
-     p=$(openssl pkey -in $k.pem -pubout -outform DER | tail -c 32 | base64)
-     test ${#p} -eq 44
-     echo "$k $p" >> public.txt
-   done
-   cat public.txt
-   )
-   ```
-
-   If it doesn't end with two lines, delete the folder and do it again.
-
-   On a Mac use Homebrew's OpenSSL (`$(brew --prefix openssl@3)/bin/openssl`): the one from macOS can't make
-   these keys. `glide_update.py` finds it by itself.
-2. **Public halves into the app.** The two lines (`current …`, `spare …`) go to the end of
-   [`packaging/update-keys.txt`](../packaging/update-keys.txt), as a pull request, `current` first. They aren't
-   secret. Check: `python3 tools/glide_update.py keys packaging/update-keys.txt` says `keys: current, spare`.
-   Whoever has the keys that are in there decides what every Glide installs. So compare the merged file with yours
-   once more, with the copy of the tool from step 3:
-   `python3 -I glide_update.py keys update-keys.txt public.txt` says `They are yours.` Comparing by eye isn't enough.
-3. **A copy of the tool next to the key.** Read [`tools/glide_update.py`](../tools/glide_update.py) once and copy
-   it into the folder. Sign with this copy, never with the one from a release's checkout: that one could have been
-   changed together with the release. Take a new copy only after you have read what changed. Run it with
-   `python3 -I`, so that Python takes no other file from the folder. `public.txt` stays there too: the tool compares
-   every release with it.
-4. **Put the spare away**: `spare.pem` onto something offline, apart from the first one, and its password not in
-   the same place. Delete it from the folder.
-
-With every release, on that computer: `cd ~/glide-update-keys`, then
-`python3 -I glide_update.py release vX.Y.Z --key current.pem`. It compares the keys with `public.txt` and asks for the key's password
-at the end; the rest is the same. For a release with [both kinds of keys](#a-release-with-both-kinds-of-keys), the ML-DSA-65
-key is next to it in `current-mldsa65.pem`, and `public.txt` has both pairs, as in `packaging/update-keys.txt`.
+Run `python3 -I glide_update.py release vX.Y.Z --key current.pem`. The tool finds the partner by inserting
+`-mldsa65` before the extension. OpenSSL asks for each password.
 
 If the key should never be on a computer with a network, `fetch` and `to-sign` make the few hundred bytes to sign on
 one computer, `openssl pkeyutl -sign -rawin -inkey current.pem -in message -out signature` signs them on the other,
 and `wrap` and `check` finish the list on the first. Give `fetch` and `check` your own `public.txt` as `--keys`.
-For a release with both kinds of keys, `wrap` once more: sign the finished `glide-update.txt` with
+Then sign the finished `glide-update.txt` with
 `openssl pkeyutl -sign -rawin -pkeyopt context-string:glide-update-mldsa65-v1 -inkey current-mldsa65.pem -in glide-update.txt -out second`,
 make `glide-update-2.txt` with `wrap glide-update.txt second`, and give `check` both files. `fetch` puts the lists that must stay as they are into its folder.
 Upload all of them. `publish` finds out if one is missing or wrong.
@@ -506,27 +488,21 @@ environment that doesn't exist makes GitHub create one without protection.
    openssl pkey -in current.pem | gh secret set UPDATE_SIGNING_KEY --env update-signing
    ```
 
-   For a release with [both kinds of keys](#a-release-with-both-kinds-of-keys) it needs the ML-DSA-65 key too, as `UPDATE_SIGNING_KEY_MLDSA65`.
+   Also supply the ML-DSA-65 private key in PEM format as `UPDATE_SIGNING_KEY_MLDSA65`.
    With only one of the two, nothing is signed.
 3. `gh variable set GLIDE_UPDATE_SIGNING --body on`
 
 Then the run of [*Update list*](../.github/workflows/update-list.yml) waits for a second approval with every release,
 and does the same checks, except that it has no list of your own to compare the keys with. `publish` is the same. After a year without a release: `gh workflow run update-list.yml --ref vX.Y.Z` with the
-newest release's tag. To go back to signing on your own computer, set the variable to `off` and delete the secret.
+newest release's tag. To go back to signing on your own computer, set the variable to `off` and delete both secrets.
 
 ### If the key leaks or is lost, or a list was signed by mistake
 
-**Today the only two-field file the release tool accepts is the original pair of Ed25519 keys in their original
-order.** If both are safe and the problem was a bad build, leave them alone and ship a higher, corrected version.
-If only the spare was lost, keep signing with the current key while preparing a replacement, provided you still
-have the original public halves. The 1Password route needs both SSH items. Restore a missing item from backup.
-
-If the current key is lost or exposed, a spare leaks, or a mistaken list needs the spare to override it, stop
-normal releases. Changing a line in the two-field file or passing `--key spare.pem` won't rotate keys.
-Complete the reviewed switch to [both kinds of keys](#the-second-kind-of-key) with the surviving signer and a
-fresh spare, including the app readers, proofs, record and release checks. Until that is ready there is no
-automatic rotation with this tool. If neither signer is safe, everyone must install the recovery release by hand.
-For the switch and later releases, follow [If a pair is lost or leaks](#if-a-pair-is-lost-or-leaks).
+If both pairs are safe and the problem was a bad build, ship a higher corrected version. If a
+mistaken list would prevent that update, or either key is compromised, stop normal releases and
+follow [If a pair is lost or leaks](#if-a-pair-is-lost-or-leaks). Do not use the renewal procedure
+to rotate keys. Before N, if the original keys are compromised, stop and review the recovery plan
+before signing anything.
 
 **The Mac's signing certificate matters too.** A Mac takes an update only if it is signed like the running app. When
 releases move from the self-signed certificate to a Developer ID, that one version has to be installed by hand, and
@@ -534,8 +510,7 @@ macOS asks for the two permissions again. Say so in its notes.
 
 ### The second kind of key
 
-**You can rehearse now.** Wait for the reviews to finish before creating real keys. No release uses the
-[second signature](design/UPDATES.md#a-second-signature-on-the-list) yet.
+Rehearse before creating real keys. Use a reviewed copy of the tool.
 
 Each of the two Ed25519 keys gets an ML-DSA-65 key as its partner. The Ed25519 keys stay as they are. The partner is
 another item in the same vault of 1Password, with the tag `glide-update-mldsa65`. The tool finds it by this tag and by
@@ -615,9 +590,9 @@ under *Recently Deleted*, and put it back.
 
 ### A release with both kinds of keys
 
-**There is none yet.** The commands are ready and stay the same two: `release` and `publish`. Which way they go depends only on
-`packaging/update-keys.txt` at the tag. With exactly the two keys of 1.1.1 it is the way with one signature. With two complete pairs
-every list needs both signatures. The tool refuses anything else, and nothing in the release changes that.
+Both `release` and `publish` require two complete pairs at the tag, their proofs and the matching key
+history. A draft missing a list cannot be published. The compatibility check runs the old reader on
+`glide-update.txt` and the finished apps on their own list.
 
 - **The files.** `glide-update.txt` stays for the versions that know only that name, and `glide-update-2.txt` has it inside, with the second signature.
   After each change of keys there is one more, `glide-update-3.txt` and so on: one for every line in
@@ -631,7 +606,7 @@ every list needs both signatures. The tool refuses anything else, and nothing in
 
 ### If a pair is lost or leaks
 
-For releases with ML-DSA-65 keys. A pair is lost as soon as one of its halves is.
+A pair is lost as soon as one of its halves is.
 
 | What happened | What to do |
 |---|---|
@@ -647,6 +622,8 @@ In 1Password rename a retired SSH item out of the way if it's still there. **For
 the promoted spare permanently stops trusting the previous signer. Leave surviving ML-DSA-65 items alone.
 
 Run `new-keys` as above. Review both public pairs, their proofs and the new record line together before tagging.
+For each key change **after N**, advance both client filename constants to match the new row as
+[described in the design](design/UPDATES.md#which-file-a-copy-asks-for).
 Sign with the first pair in the new file. For file-based signing, match `public.txt` to both complete pairs and
 use the two private files of the first pair. If a leaked spare has already withdrawn the current signer on a
 computer, install the corrected version there by hand.

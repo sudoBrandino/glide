@@ -18,8 +18,7 @@ $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $once = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce'
 $port = 7461
 $click = "$env:TEMP\glide-update-now"
-Remove-Item Env:GLIDE_TEST_UPDATE_PAIRS -ErrorAction SilentlyContinue
-$env:GLIDE_TEST_UPDATE_KEYS = [IO.File]::ReadAllText("$Feed\keys.txt")
+$env:GLIDE_TEST_UPDATE_PAIRS = [IO.File]::ReadAllText("$Feed\pairs.txt")
 $env:GLIDE_TEST_UPDATE_URL = "http://127.0.0.1:$Web/now"
 $env:GLIDE_TEST_UPDATE_NOW = $click
 $env:GLIDE_TEST_HELPER_ENDS = "$env:TEMP\glide-helper-ends"
@@ -171,10 +170,151 @@ function Restart-Computer-Pretended {
     }
 }
 
+# Optional three-build rehearsal. Keep the exact executable bytes, including version resources.
+function Test-Transition([bool]$Hosting) {
+    "---- 1.1.1 -> 90.1.0 -> 90.1.1, hosting=$Hosting"
+    $work = "$dir\.update"
+    $job = "$work\job.json"
+    $helper = "$work\run\Glide.exe"
+    $settings = "$config\updates.json"
+    $env:GLIDE_TEST_UPDATE_KEYS = [IO.File]::ReadAllText("$Feed\keys.txt") # v1.1.1 only
+    $env:GLIDE_TEST_UPDATE_PAIRS = [IO.File]::ReadAllText("$Feed\pairs.txt")
+    [IO.File]::WriteAllText("$config\host.json", (@{ allowControl = $Hosting; port = $port; pairedViewers = @(@{ name = 'Laptop'; key = '1f' * 32; paired = '2027-01-01T00:00:00Z' }) } | ConvertTo-Json -Depth 4))
+    Copy-Item "$Feed\transition\1.1.1\*" $dir -Force
+    function Assert-Running([string]$Version) {
+        if (-not (Wait-For { (Get-Glide) -and (Test-Gone $work) -and ((Test-Listens) -eq $Hosting) } 100)) {
+            throw "Glide $Version did not settle, phase $(Get-Phase)"
+        }
+        $expected = (Get-FileHash "$Feed\transition\$Version\Glide.exe").Hash
+        $actual = (Get-FileHash "$dir\Glide.exe").Hash
+        Check "running the exact $Version build, hosting=$Hosting" ($actual -eq $expected) $actual
+        Check "all files from $Version" ([IO.File]::ReadAllText("$dir\README.txt") -eq $Version)
+        if ($actual -ne $expected) { throw "unexpected build after update to $Version" }
+    }
+    function Set-Phase([string]$Phase) {
+        [IO.File]::WriteAllText($job, [IO.File]::ReadAllText($job).Replace('"proving"', '"' + $Phase + '"'))
+    }
+    function Start-Again([string]$Phase, [string]$Want) {
+        if ((Get-Phase) -ne $Phase) { throw "expected $Phase, found $(Get-Phase)" }
+        $at = (Read-Shared $Asked).Length
+        $p = Start-Process $helper -ArgumentList '--finish-update' -PassThru
+        $null = $p.Handle
+        if (-not $p.WaitForExit(100000)) { throw "helper hung in $Phase" }
+        if ($Phase -eq 'done') {
+            Check 'done is idempotent' ($p.ExitCode -eq 0 -and (Get-Phase) -eq 'done')
+            Start-Process "$dir\Glide.exe"
+        }
+        Assert-Running $Want
+        Check "restarted helper in $Phase used no network" ((Read-Shared $Asked).Length -eq $at)
+    }
+    function Check-Requests([int]$At, [string]$Name) {
+        $requests = (Read-Shared $Asked).Substring($At)
+        $requests
+        $lists = @([regex]::Matches($requests, 'GET /now/(glide-update[^ ]*\.txt) ') | ForEach-Object { $_.Groups[1].Value })
+        Check "asked only for $Name" ($lists.Count -gt 0 -and -not @($lists | Where-Object { $_ -ne $Name }).Count) $requests
+    }
+
+    $steps = @(
+        @{ from = '1.1.1'; to = '90.1.0'; name = 'glide-update.txt' },
+        @{ from = '90.1.0'; to = '90.1.1'; name = 'glide-update-2.txt' }
+    )
+    # First a normal, uninterrupted upgrade through all three programs.
+    Start-Process "$dir\Glide.exe"
+    Assert-Running '1.1.1'
+    foreach ($step in $steps) {
+        $at = (Read-Shared $Asked).Length
+        Install "transition-$($step.to)"
+        Wait-Over $step.to
+        Check-Requests $at $step.name
+        Check "proved $($step.to)" (-not (Get-News).why) (Get-News).why
+        Assert-Running $step.to
+    }
+    Stop-All
+    Remove-Item $settings -Force
+    Copy-Item "$Feed\transition\1.1.1\*" $dir -Force
+    Start-Process "$dir\Glide.exe"
+    Assert-Running '1.1.1'
+    foreach ($step in $steps) {
+        $new = $step.to
+        $saved = "$env:TEMP\proving-$new-$Hosting"
+        if ($new -eq '90.1.1') {
+            Start-Sleep 1
+            # Enter through asked_by, the same updater entry as a paired viewer's UpdateHost.
+            $before = Read-Json $settings
+            $at = (Read-Shared $Asked).Length
+            Publish 'transition-wrong'
+            $script:logged = (Read-Log).Length
+            [IO.File]::WriteAllText("$click.tmp", 'viewer')
+            Move-Item "$click.tmp" $click
+            Check 'a viewer cannot install a mismatched pair' (Test-Logged "it isn't signed by the Glide project")
+            Check-Requests $at $step.name
+            $after = Read-Json $settings
+            Check 'the wrong pair left both stores alone' (($after.seen | ConvertTo-Json) -ceq ($before.seen | ConvertTo-Json) -and
+                $after.withdrawn.Count -eq 0 -and -not (Get-Value 'HKCU:\Software\Glide' 'WithdrawnUpdateKeys') -and (Test-Gone $work))
+        }
+        $at = (Read-Shared $Asked).Length
+        Install "transition-$new"
+        if (-not (Wait-For { (Get-Phase) -eq 'proving' } 75)) { throw "no exchange for $new" }
+        # Interrupt both processes. Keep a snapshot so every recovery starts at the same exchange.
+        Stop-All
+        if ((Get-Phase) -ne 'proving') { throw "missed the proving phase for $new" }
+        Check-Requests $at $step.name
+        Copy-Item $dir $saved -Recurse
+        Remove-Item "$work\glide-update.txt"
+        Start-Again 'proving' $new
+        Check "proved $new after cut-off" (-not (Get-News).why) (Get-News).why
+        Stop-All
+        Copy-Item "$saved\.update" $work -Recurse
+        Set-Phase 'back'
+        Remove-Item "$work\glide-update.txt"
+        Start-Again 'back' $step.from
+        Check "$new back to $($step.from)" ((Get-News).old -eq 'back' -and (Get-News).why)
+        if ($new -ne '90.1.1') { Stop-All }
+        Copy-Item "$saved\.update" $work -Recurse
+        foreach ($file in (Read-Json $job).files) { Copy-Item "$saved\$($file.name)" "$work\new" -Force }
+        Set-Phase 'ready'
+        if ($new -eq '90.1.1') {
+            # While the previous build runs, a subsequent withdrawal must prevent this exchange.
+            $current = (($env:GLIDE_TEST_UPDATE_PAIRS -split '\n')[0] -split ' ')[1]
+            $state = [IO.File]::ReadAllText($settings)
+            $withdrawn = $state | ConvertFrom-Json
+            $withdrawn.withdrawn = @($current)
+            [IO.File]::WriteAllText($settings, ($withdrawn | ConvertTo-Json -Depth 9))
+            Check-Prepared 'the key withdrawn after staging' "isn't signed"
+            Stop-All
+            Remove-Item $work -Recurse -Force
+            [IO.File]::WriteAllText($settings, $state)
+            Remove-ItemProperty 'HKCU:\Software\Glide' WithdrawnUpdateKeys -ErrorAction SilentlyContinue
+            Copy-Item "$saved\.update" $work -Recurse
+            Copy-Item "$saved\Glide.exe" $dir -Force
+            Set-Phase 'swapping'
+            Remove-Item "$work\glide-update.txt"
+            Start-Again 'swapping' $step.from
+            Stop-All
+            Copy-Item "$saved\.update" $work -Recurse
+            foreach ($file in (Read-Json $job).files) { Copy-Item "$saved\$($file.name)" "$work\new" -Force }
+            Set-Phase 'ready'
+        }
+        Start-Again 'ready' $new
+        Stop-All
+        Copy-Item "$saved\.update" $work -Recurse
+        Set-Phase 'done'
+        Start-Again 'done' $new
+        Remove-Item $saved -Recurse -Force
+    }
+    Stop-All
+    Remove-Item $settings -Force
+    Remove-Item Env:GLIDE_TEST_UPDATE_KEYS
+}
+
 try {
     Check 'this runs without administrator rights' (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))
     New-Item -ItemType Directory $dir, $config, $env:TEMP, "$Feed\now" -Force | Out-Null
-    Copy-Item "$Feed\old\*" $dir
+    if (Test-Path "$Feed\transition") {
+        Test-Transition $false
+        Test-Transition $true
+    }
+    Copy-Item "$Feed\old\*" $dir -Force
     [IO.File]::WriteAllText("$config\host.json", (@{ allowControl = $true; port = $port; pairedViewers = @(@{ name = 'Laptop'; key = '1f' * 32; paired = '2027-01-01T00:00:00Z' }) } | ConvertTo-Json -Depth 4))
     "     folder: $dir"
     Start-Glide
@@ -217,9 +357,8 @@ try {
     Check 'it went well' (-not (Get-News).why) (Get-News).why
     Check-Standing 'updated' '90.1.0'
 
-    Check 'the old reader used only the original name' ((Read-Shared $Asked) -match 'GET /now/glide-update\.txt ' -and (Read-Shared $Asked) -notmatch 'glide-update-2\.txt')
     Stop-All
-    $env:GLIDE_TEST_UPDATE_PAIRS = [IO.File]::ReadAllText("$Feed\pairs.txt")
+    $oldKeys = [IO.File]::ReadAllText("$Feed\keys.txt")
     $settings = "$config\updates.json"
     $questions = (Read-Shared $Asked).Length
     $known = [IO.File]::ReadAllText($settings)
@@ -232,8 +371,8 @@ try {
     $p = Start-Process "$dir\Glide.exe" -ArgumentList '--check-update-list', "$Feed\mismatch\glide-update-2.txt" -Wait -PassThru -RedirectStandardOutput $report
     Check 'the command rejects a mismatched pair' ($p.ExitCode -ne 0 -and (Read-Json $report).result -eq 'signature')
     $pairs = $env:GLIDE_TEST_UPDATE_PAIRS
-    $half = ($pairs -split '\n')[0] + [char]10 + ($env:GLIDE_TEST_UPDATE_KEYS -split '\n')[1]
-    foreach ($badKeys in '# missing', $env:GLIDE_TEST_UPDATE_KEYS, $half) {
+    $half = ($pairs -split '\n')[0] + [char]10 + ($oldKeys -split '\n')[1]
+    foreach ($badKeys in '# missing', $oldKeys, $half, $pairs.Replace('current ', 'current bad ')) {
         $env:GLIDE_TEST_UPDATE_PAIRS = $badKeys
         $p = Start-Process "$dir\Glide.exe" -ArgumentList '--check-update-list' -Wait -PassThru -RedirectStandardOutput $report
         Check 'incomplete pairs never select the old keys' ($p.ExitCode -ne 0 -and (Read-Json $report).keys.Count -eq 0)
@@ -242,7 +381,7 @@ try {
     Check 'the command writes no settings, asks nobody and installs nothing' ($known -ceq [IO.File]::ReadAllText($settings) -and (Read-Shared $Asked).Length -eq $questions -and (Get-Version) -eq '90.1.0' -and -not (Get-Glide))
 
     Start-Glide
-    Check 'the app starts with the original cache' (Wait-For { Test-Listens } 60)
+    Check 'the app starts with the paired cache' (Wait-For { Test-Listens } 60)
     Install 'legacy'
     Check 'no paired file means the check failed' (Test-Logged 'GitHub has no such file')
     $requests = (Read-Shared $Asked).Substring($questions)

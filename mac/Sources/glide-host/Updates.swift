@@ -14,9 +14,7 @@ final class AppUpdates: UpdateSystem, @unchecked Sendable {
     static let shared = AppUpdates()
     static let keys = read(Bundle.main.url(forResource: "update-keys", withExtension: "txt").flatMap { try? Data(contentsOf: $0) })
 
-    /// The key file in the app. The one place that decides what a list needs: `UpdateKeys($0)` one signature,
-    /// `UpdateKeys(pairs: $0)` both. Address, limits, reader and the helper's check follow from it.
-    static func read(_ file: Data?) -> UpdateKeys { file.map { UpdateKeys($0) } ?? UpdateKeys() }
+    static func read(_ file: Data?) -> UpdateKeys { UpdateKeys(pairs: file ?? Data()) }
 
     /// This copy updates itself: it knows both keys, and it isn't the administrator who runs it. If not,
     /// it asks nobody anything and touches no update that it finds.
@@ -63,7 +61,7 @@ final class AppUpdates: UpdateSystem, @unchecked Sendable {
 
     // MARK: UpdateSystem
 
-    var keys: UpdateKeys { Self.isOn ? Self.keys : UpdateKeys() }
+    var keys: UpdateKeys { Self.isOn ? Self.keys : UpdateKeys(pairs: Data()) }
     var now: UInt64 { UInt64(Date().timeIntervalSince1970) }
 
     func get(_ url: String, max: Int, progress: @escaping (Int) -> Bool) throws -> Data {

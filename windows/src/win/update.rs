@@ -724,8 +724,13 @@ pub fn start() {
     #[cfg(feature = "test-hooks")]
     if let Some(file) = crate::util::test_hook("GLIDE_TEST_UPDATE_NOW") {
         run("glide-update-test", move || loop {
-            if std::fs::remove_file(&file).is_ok() {
-                choose(Do::Install);
+            let click = std::fs::read_to_string(&file).ok().filter(|_| std::fs::remove_file(&file).is_ok());
+            if let Some(request) = click {
+                if request == "viewer" {
+                    asked_by("Laptop".into(), "1f".repeat(32));
+                } else {
+                    choose(Do::Install);
+                }
             }
             std::thread::sleep(Duration::from_millis(500));
         });
@@ -1042,7 +1047,7 @@ fn check_prepared(dir: &Path, p: &Place, job: &Job, keys: &Keys) -> Result<(), S
     if policy() || app::msi_installed(&dir.join("Glide.exe")) {
         return Err("this copy is managed elsewhere".into());
     }
-    if keys.paired() && job.from != crate::update::running() {
+    if job.from != crate::update::running() {
         return Err("the update was prepared for another version".into());
     }
     // Without both stores nobody knows which keys still count.
@@ -1057,9 +1062,7 @@ fn exchange(dir: &Path, p: &Place, job: &mut Job, keys: &Keys) -> Result<(), Str
     }
     // The old app may have saved newer state while closing. The paired reader
     // checks again here, before swap rechecks the files. Recovery needs no list.
-    if keys.paired() {
-        check_prepared(dir, p, job, keys)?;
-    }
+    check_prepared(dir, p, job, keys)?;
     p.swap(job, &swap::go).map_err(|e| format!("its files couldn’t be replaced: {e}"))
 }
 

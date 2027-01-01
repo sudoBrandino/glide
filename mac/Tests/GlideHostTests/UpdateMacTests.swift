@@ -123,22 +123,39 @@ import Testing
     private static let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     private func vectors() throws -> Vectors { try JSONDecoder().decode(Vectors.self, from: Data(contentsOf: Self.root.appendingPathComponent("docs/update-vectors.json"))) }
 
-    /// No released list has a second signature yet. This changes together with the key file and the releases.
-    @Test func theAppStillNeedsOneSignature() throws {
-        let keys = AppUpdates.read(try Data(contentsOf: Self.root.appendingPathComponent("packaging/update-keys.txt")))
-        #expect(keys.form == .single && keys.isComplete && keys.count == 2)
-        #expect(Updater.latest(keys) == "https://github.com/sudoBrandino/glide/releases/latest/download/glide-update.txt" && keys.maxBytes == 64 * 1024)
-        #expect(AppUpdates.keys.form == .single && AppUpdates.shared.keys.form == .single)
-        // A file with pairs doesn't switch it on. It only means no updates.
+    @Test func shippedPairsMatchProofsAndRecord() throws {
+        func file(_ name: String) throws -> Data { try Data(contentsOf: Self.root.appendingPathComponent("packaging/\(name).txt")) }
+        let keys = AppUpdates.read(try file("update-keys"))
+        try #require(keys.isComplete, "packaging/update-keys.txt needs two complete Ed25519 and ML-DSA-65 pairs")
+        let rows = String(decoding: try file("update-key-sets"), as: UTF8.self).split(whereSeparator: \.isNewline)
+            .map { $0.prefix { $0 != "#" }.split(separator: " ").map(String.init) }.filter { !$0.isEmpty }
+        try #require(rows.count >= 2 && rows.allSatisfy { $0.count == 6 })
+        let last = try #require(rows.last)
+        #expect(last[0] == keys.listName && Updater.latest(keys).hasSuffix("/" + last[0]))
+        let proofs = String(decoding: try file("update-keys-check"), as: UTF8.self).split(whereSeparator: \.isNewline)
+        try #require(proofs.count == 2)
+        for (i, k) in keys.entries.enumerated() {
+            let column = 2 + 2 * i
+            #expect(k.name == ["current", "spare"][i] && rows[0][column] == rows[1][column])
+            let ml = try #require(Data(base64Encoded: k.mldsa65))
+            let hash = SHA256.hash(data: ml).map { String(format: "%02x", $0) }.joined()
+            #expect(last[column] == k.ed25519 && last[column + 1] == hash)
+            let fields = proofs[i].split(separator: " ").map(String.init)
+            try #require(fields.count == 2 && fields[0] == k.ed25519)
+            let ed = try #require(Data(base64Encoded: k.ed25519)), sig = try #require(Data(base64Encoded: fields[1]))
+            #expect(UpdateSignature65.verify(publicKey: ml, message: ed, context: Data("glide-update-pair-v1".utf8), signature: sig))
+        }
+    }
+
+    @Test func incompleteKeysDisableUpdates() throws {
         let v = try vectors()
-        for f in [nil, try v.keyFile("two pairs"), try v.keyFile("only the first converted")] {
-            let k = AppUpdates.read(f)
-            #expect(k.form == .single && k.count == 0)
+        for f in [nil, try v.keyFile("two fields"), try v.keyFile("only the first converted"), try v.keyFile("short ML-DSA")] {
+            #expect(AppUpdates.read(f).count == 0)
         }
     }
 
     @Test func aListHasAMinute() {
-        for max in [UpdateKeys().maxBytes, UpdateKeys(pairs: Data()).maxBytes] { #expect(UpdateFetch.seconds(max) == 60) }
+        #expect(UpdateFetch.seconds(UpdateKeys(pairs: Data()).maxBytes) == 60)
         #expect(UpdateList.maxInner == 64 * 1024 && UpdateList.maxBytes == 69973)
         #expect(UpdateFetch.seconds(UpdateList.maxBytes + 1) == 30 * 60)
     }
@@ -156,26 +173,24 @@ import Testing
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let store = UpdateStore(file: dir.appendingPathComponent("updates.json"), second: Second())
         let text = try v.list("current key")
-        let single = UpdateKeys("current \(pairs.names[0])\nspare \(pairs.names[1])\n")
-        for keys in [single, pairs] {
-            try folder.make()
-            try folder.keep(list: keys.form == .paired ? text : Data(text.dropFirst(4437)))
-            var m = UpdateMemory()
-            try store.save(m)
-            func check() throws {
-                let job = try #require(folder.job)
-                _ = try UpdateHelper.checkedList(folder, job: job, keys: keys, store: store, running: "1.1.1", now: 1_800_000_000)
-            }
-            var job = UpdateJob(from: "1.1.1", to: "1.2.0", app: folder.app.path, before: UpdateStanding(), by: "Laptop")
-            try folder.note(job)
-            try check()
-            m.fromViewers = false
-            try store.save(m)
-            #expect(throws: UpdateFolder.Problem.self) { try check() }
-            job.by = nil // Local and older job files omit the field.
-            try folder.note(job)
-            try check()
+        let keys = pairs
+        try folder.make()
+        try folder.keep(list: text)
+        var m = UpdateMemory()
+        try store.save(m)
+        func check() throws {
+            let job = try #require(folder.job)
+            _ = try UpdateHelper.checkedList(folder, job: job, keys: keys, store: store, running: "1.1.1", now: 1_800_000_000)
         }
+        var job = UpdateJob(from: "1.1.1", to: "1.2.0", app: folder.app.path, before: UpdateStanding(), by: "Laptop")
+        try folder.note(job)
+        try check()
+        m.fromViewers = false
+        try store.save(m)
+        #expect(throws: UpdateFolder.Problem.self) { try check() }
+        job.by = nil // Local and older job files omit the field.
+        try folder.note(job)
+        try check()
     }
 
     @Test func theHelperReadsTheSettingsAgain() throws {
@@ -195,8 +210,10 @@ import Testing
         try store.save(m)
         try check(keys)
         #expect(throws: UpdateFolder.Problem.self) { try check(keys, "1.2.1") }
-        // The helper of today doesn't take this list, and the later one takes no other.
-        #expect(throws: UpdateFolder.Problem.self) { try check(UpdateKeys("current \(keys.names[0])\nspare \(keys.names[1])\n")) }
+        let staged = folder.url.appendingPathComponent("list.txt")
+        try v.list("old file alone").write(to: staged)
+        #expect(throws: UpdateFolder.Problem.self) { try check(keys) }
+        try v.list("current key").write(to: staged)
 
         let first = keys.names[0]
         m.seen[first]?.number += 1
@@ -238,12 +255,12 @@ import Testing
             #expect(!fine && bad["result"] as? String == says && bad["version"] == nil && bad["signer"] == nil && bad.count == 3)
         }
 
-        // Without a list: whether there are keys, and with one signature no partners.
-        let none = UpdateListCheck.report(UpdateKeys(), nil, running: "1.1.1", now: now)
-        #expect(!none.good && none.json == #"{"file":"glide-update.txt","keys":[]}"#)
+        // Missing and two-field files both disable the updater.
+        let none = UpdateListCheck.report(UpdateKeys(pairs: Data()), nil, running: "1.1.1", now: now)
+        #expect(!none.good && none.json == #"{"file":"glide-update-2.txt","keys":[]}"#)
         let one = Data(pairs.entries.map { "\($0.name) \($0.ed25519)\n" }.joined().utf8)
-        let old = UpdateListCheck.report(UpdateKeys(one), nil, running: "1.1.1", now: now)
-        #expect(old.good && old.json.hasPrefix(#"{"file":"glide-update.txt","keys":[{"ed25519":"\#(a.ed25519.base64EncodedString())","mldsa65":null,"name":""#))
+        let old = UpdateListCheck.report(UpdateKeys(pairs: one), nil, running: "1.1.1", now: now)
+        #expect(!old.good && old.json == none.json)
 
         // These tests run from no app, so there are no keys.
         #expect(UpdateListCheck.main([]) == 1)

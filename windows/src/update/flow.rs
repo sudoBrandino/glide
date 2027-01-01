@@ -773,7 +773,7 @@ mod tests {
                 self.2.lock().unwrap().extend(self.0.doing().step);
             }
         }
-        for keys in [Keys::default(), Keys::parse(Signer::new().text.lines().next().unwrap())] {
+        for keys in [Keys::default(), Keys::parse_pairs(Signer::new().text.lines().next().unwrap())] {
             let u = updater("1.1.0");
             let f = Off(&u, keys, Mutex::default());
             u.look(&f, true);

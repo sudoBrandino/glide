@@ -7,27 +7,30 @@
 #
 # One Glide.exe built with `test-hooks` plays all versions (update_files.py). It takes the keys made
 # here, which no released one can: tests/release-files.ps1 refuses such a build.
-# The first update uses the original keys and file. The rest require both signatures.
+# Optionally rehearse the transition first with three separate test-hooks builds.
 #
 # For a throwaway Windows machine with Python and the package cryptography, run as administrator: it
 # adds a user without administrator rights, whose Glide it is, a firewall rule and a small disk.
 #
 #   update.ps1 -Exe path\to\Glide.exe  (build both forwarders in the same directory)
-param([Parameter(Mandatory)][string]$Exe)
+#   update.ps1 -Exe 90.1.0\Glide.exe -PreviousExe 1.1.1\Glide.exe -NextExe 90.1.1\Glide.exe
+param([Parameter(Mandatory)][string]$Exe, [string]$PreviousExe, [string]$NextExe)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $work = "$env:SystemDrive\glide-update-test"
 $web = 7462
 New-Item -ItemType Directory $work | Out-Null
-python (Join-Path $PSScriptRoot 'update_files.py') (Resolve-Path $Exe).Path "$work\feed"
+$extra = @()
+if ($PreviousExe -or $NextExe) { $extra = @((Resolve-Path $PreviousExe).Path, (Resolve-Path $NextExe).Path) }
+python (Join-Path $PSScriptRoot 'update_files.py') (Resolve-Path $Exe).Path "$work\feed" @extra
 if ($LASTEXITCODE) { throw 'no releases to install' }
-# With no overrides the finished program still trusts only the original keys.
+# With no overrides the finished program still trusts the two complete pairs.
 $report = "$work\public.json"
 Remove-Item Env:GLIDE_TEST_UPDATE_KEYS, Env:GLIDE_TEST_UPDATE_PAIRS -ErrorAction SilentlyContinue
 $p = Start-Process (Resolve-Path $Exe).Path -ArgumentList '--check-update-list' -Wait -PassThru -RedirectStandardOutput $report
 $public = Get-Content $report -Raw | ConvertFrom-Json
-if ($p.ExitCode -ne 0 -or $public.file -ne 'glide-update.txt' -or $public.keys.Count -ne 2 -or $public.keys[0].mldsa65) { throw 'unexpected update keys' }
-'ok   original reader by default'
+if ($p.ExitCode -ne 0 -or $public.file -ne 'glide-update-2.txt' -or $public.keys.Count -ne 2 -or -not $public.keys[0].mldsa65 -or -not $public.keys[1].mldsa65) { throw 'unexpected update keys' }
+'ok   both pairs built in'
 Copy-Item (Join-Path $PSScriptRoot 'update-user.ps1'), (Join-Path $PSScriptRoot '..\..\install.ps1') $work
 icacls $work /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
 
@@ -57,7 +60,7 @@ try {
     $p = Start-Process powershell.exe -Credential $as -LoadUserProfile -WorkingDirectory $work -PassThru -RedirectStandardOutput "$work\out.txt" -RedirectStandardError "$work\err.txt" `
         -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$work\update-user.ps1", '-Feed', "$work\feed", '-Web', $web, '-Small', "${letter}:", '-Asked', "$work\web.txt", '-Out', "$work\result.txt"
     $null = $p.Handle
-    $end = (Get-Date).AddMinutes(22)
+    $end = (Get-Date).AddMinutes(35)
     $shown = 0
     do {
         Start-Sleep 1
@@ -82,7 +85,7 @@ if ($after -ne $before) { throw "the firewall rule changed: $before -> $after" }
 $admin = "$work\admin\.update\run"
 New-Item -ItemType Directory $admin | Out-Null
 Copy-Item (Resolve-Path $Exe).Path "$admin\Glide.exe"
-$env:GLIDE_TEST_UPDATE_KEYS = [IO.File]::ReadAllText("$work\feed\keys.txt")
+$env:GLIDE_TEST_UPDATE_PAIRS = [IO.File]::ReadAllText("$work\feed\pairs.txt")
 $env:GLIDE_NO_PARENT_CONSOLE = '1'
 $p = Start-Process "$admin\Glide.exe" -ArgumentList '--finish-update' -PassThru -Wait
 $log = Get-Content "$env:LOCALAPPDATA\Glide\update.log" -Raw

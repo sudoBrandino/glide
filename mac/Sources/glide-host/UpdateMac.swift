@@ -209,7 +209,7 @@ final class UpdateHelper: UpdateHands {
         // launchd ends what is left of a job's group when the job ends.
         _ = setsid()
         // Not known which keys count: then none does, and nothing new is installed.
-        let keys = (try? AppUpdates.store.read()).map { AppUpdates.keys.without($0.withdrawn) } ?? UpdateKeys()
+        let keys = (try? AppUpdates.store.read()).map { AppUpdates.keys.without($0.withdrawn) } ?? UpdateKeys(pairs: Data())
         let h = UpdateHelper(app: app, pid: pid, keys: keys, requirement: own)
         do { try UpdateFinish(mine, h) { UpdateSignature.version(of: app) }.run() } catch { updateLog("update: \(error.localizedDescription)"); return 1 }
         return 0
@@ -230,21 +230,10 @@ final class UpdateHelper: UpdateHands {
 
     static func checkedList(_ folder: UpdateFolder, job: UpdateJob, keys: UpdateKeys, store: UpdateStore, running: String, now: UInt64) throws -> UpdateList {
         // Read again after Glide quits. A viewer may have lost permission or Glide may have seen a newer list.
-        let saved = keys.form == .paired || job.by != nil ? (try? store.read()) : nil
-        if job.by != nil {
-            guard let saved else { throw UpdateFolder.Problem("the settings can’t be read right now") }
-            guard saved.allowsViewers else { throw UpdateFolder.Problem("paired computers may no longer update Glide here") }
-        }
-        switch keys.form {
-        case .single:
-            guard let text = folder.list, let l = try? UpdateList.open(text, keys: keys) else { throw UpdateFolder.Problem("the list isn’t signed by the Glide project") }
-            guard ReleaseVersion.older(running, l.version) else { throw UpdateFolder.Problem("Glide \(l.version) isn’t newer") }
-            return l
-        case .paired:
-            guard let text = folder.list else { throw UpdateFolder.Problem("the list is gone") }
-            guard let saved else { throw UpdateFolder.Problem("the settings can’t be read right now") }
-            return try saved.check(prepared: text, version: job.to, keys: keys, running: running, now: now)
-        }
+        guard let saved = try? store.read() else { throw UpdateFolder.Problem("the settings can’t be read right now") }
+        guard job.by == nil || saved.allowsViewers else { throw UpdateFolder.Problem("paired computers may no longer update Glide here") }
+        guard let text = folder.list else { throw UpdateFolder.Problem("the list is gone") }
+        return try saved.check(prepared: text, version: job.to, keys: keys, running: running, now: now)
     }
 
     /// launchd would start Glide again.
@@ -343,7 +332,7 @@ enum UpdateListCheck {
     }
 
     static func report(_ keys: UpdateKeys, _ path: String?, running: String, now: UInt64) -> (json: String, good: Bool) {
-        var out: [String: Any] = ["file": keys.listName, "keys": keys.entries.map { ["name": $0.name, "ed25519": $0.ed25519, "mldsa65": $0.mldsa65 ?? NSNull()] as [String: Any] }]
+        var out: [String: Any] = ["file": keys.listName, "keys": keys.entries.map { ["name": $0.name, "ed25519": $0.ed25519, "mldsa65": $0.mldsa65] as [String: Any] }]
         var good = keys.isComplete
         if let path {
             good = false

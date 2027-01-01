@@ -202,7 +202,7 @@ mod tests {
     #[test]
     fn without_both_keys_nobody_is_asked() {
         let s = Signer::new();
-        for keys in [Keys::default(), Keys::parse(s.text.lines().next().unwrap())] {
+        for keys in [Keys::default(), Keys::parse_pairs(s.text.lines().next().unwrap())] {
             let mut m = Memory { look: Some(true), ..Default::default() };
             let before = m.clone();
             assert!(look(&super::super::tests::NoWeb, URL, &keys, &mut m, "1.1.0", 400).is_err());

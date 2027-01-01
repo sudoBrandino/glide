@@ -15,8 +15,7 @@ pub mod version;
 pub mod words;
 pub mod zip;
 
-/// The project's public keys. Until both of them are in the file, Glide neither asks about updates nor
-/// installs any.
+/// These public pairs are part of the program. Without both, Glide neither checks nor installs updates.
 pub const KEYS_FILE: &str = include_str!("../../../packaging/update-keys.txt");
 
 /// The way to other keys is in no other build: tests/release-files.ps1 looks for `test_mark`'s text
@@ -26,11 +25,7 @@ pub fn keys() -> list::Keys {
     if let Some(k) = crate::util::test_hook("GLIDE_TEST_UPDATE_PAIRS") {
         return list::Keys::parse_pairs(&k);
     }
-    #[cfg(feature = "test-hooks")]
-    if let Some(k) = crate::util::test_hook("GLIDE_TEST_UPDATE_KEYS") {
-        return list::Keys::parse(&k);
-    }
-    list::Keys::parse(KEYS_FILE)
+    list::Keys::parse_pairs(KEYS_FILE)
 }
 
 /// A test's own server instead of GitHub.
@@ -137,6 +132,7 @@ pub(crate) mod tests {
     /// Makes signed lists.
     pub struct Signer {
         key: SigningKey,
+        spare: bool,
         pub keys: Keys,
         /// The key file.
         pub text: String,
@@ -147,12 +143,33 @@ pub(crate) mod tests {
             let (key, spare) = Self::pair();
             let line = |n: &str, k: &SigningKey| format!("{n} {}\n", base64(k.verifying_key().as_bytes()));
             let text = line("current", &key) + &line("spare", &spare);
-            Signer { keys: Keys::parse(&text), key, text }
+            let text = Self::paired_text(&text);
+            Signer { keys: Keys::parse_pairs(&text), key, text, spare: false }
+        }
+
+        fn partner(spare: bool) -> &'static ml_dsa::SigningKey<ml_dsa::MlDsa65> {
+            static KEYS: [std::sync::OnceLock<ml_dsa::SigningKey<ml_dsa::MlDsa65>>; 2] = [const { std::sync::OnceLock::new() }; 2];
+            KEYS[usize::from(spare)].get_or_init(|| ml_dsa::SigningKey::from_seed(&crate::handshake::random32().into()))
+        }
+
+        fn paired_text(text: &str) -> String {
+            use ml_dsa::Keypair;
+            text.lines().enumerate().map(|(i, line)| format!("{line} {}\n", base64(&Self::partner(i == 1).verifying_key().encode()))).collect()
+        }
+
+        /// Exercise the original signed payload vectors inside a second signature.
+        pub fn with_partners(text: &str) -> Keys {
+            Keys::parse_pairs(&Self::paired_text(text))
+        }
+
+        pub fn wrap(inner: &[u8], spare: bool) -> Vec<u8> {
+            let sig = Self::partner(spare).expanded_key().sign_deterministic(inner, b"glide-update-mldsa65-v1").unwrap();
+            [format!("glide-update-mldsa65-v1 {}\n", base64(&sig.encode())).as_bytes(), inner].concat()
         }
 
         /// One that signs with the spare key.
         pub fn spare() -> Signer {
-            Signer { key: Self::pair().1, ..Signer::new() }
+            Signer { key: Self::pair().1, spare: true, ..Signer::new() }
         }
 
         /// The same two in all of a run.
@@ -177,7 +194,8 @@ pub(crate) mod tests {
 
         pub fn signed(&self, payload: &str) -> Vec<u8> {
             let message = format!("glide-update-v1\n{payload}");
-            format!("glide-update-v1 {}\n{payload}", base64(&self.key.sign(message.as_bytes()).to_bytes())).into_bytes()
+            let inner = format!("glide-update-v1 {}\n{payload}", base64(&self.key.sign(message.as_bytes()).to_bytes()));
+            Self::wrap(inner.as_bytes(), self.spare)
         }
     }
 
