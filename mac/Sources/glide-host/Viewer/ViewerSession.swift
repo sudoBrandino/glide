@@ -1657,7 +1657,11 @@ final class ViewerSession: NSObject, KeySink {
         guard gen == generation, phase == .handshaking, let ch = channel else { return }
         switch res {
         case .failure(let e):
-            if let reason = SessionProofs.signingFailure(e) { return stop(message: reason) }
+            if let reason = SessionProofs.signingFailure(e) {
+                endRace()
+                cancelAway()
+                return failed(gen, reason, retryAfter: nil)
+            }
             let reason: String
             switch e {
             case SecureChannel.ViewerFailure.hostKeyChanged: reason = "host key changed"

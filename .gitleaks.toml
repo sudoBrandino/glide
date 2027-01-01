@@ -246,3 +246,11 @@ condition = "AND"
 paths = ['''^mac/Sources/GlideCore/OwnSigningKey\.swift$''']
 regexTarget = "secret"
 regexes = ['''^GlideMLDSA65$''']
+
+[[allowlists]]
+description = "Swift key type in the identity proof tests"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^ios/Kit/Tests/GlideKitTests/IdentityProofTests\.swift$''']
+regexTarget = "secret"
+regexes = ['''^Curve25519\.KeyAgreement\.PrivateKey$''']

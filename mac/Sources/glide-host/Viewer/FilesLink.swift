@@ -405,7 +405,11 @@ final class FilesLink {
             net.async { door.helloSent = true; ch.send(hello) }
             ch.startReceiving()
         case let .failure(e):
-            if let reason = SessionProofs.signingFailure(e) { return stop(reason) }
+            if let reason = SessionProofs.signingFailure(e) {
+                endRace()
+                cancelAway()
+                return failed(now, reason, other: false)
+            }
             switch e {
             case let SecureChannel.ViewerFailure.hostKeyChanged(_, presented):
                 // Often another computer that got the address.

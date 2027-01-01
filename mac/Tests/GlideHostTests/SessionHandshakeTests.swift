@@ -216,6 +216,46 @@ extension SessionBusyTests {
         withExtendedLifetime(offered) {}
     }
 
+    @Test func preconnectedProofAfterFiveSecondsCannotLearnAcrossRepairing() throws {
+        let pair = try ProofPair()
+        let captured = DispatchSemaphore(value: 0)
+        let accepted = Locked(false)
+        let host = try Host(settings: { settings in
+            pair.prepare(&settings)
+            let read = settings.proofs.snapshot!
+            settings.proofs.snapshot = { x in
+                let snapshot = try read(x)
+                captured.signal()
+                return snapshot
+            }
+        }, preconnected: true) { s in
+            s.origin = .away
+            s.protocolOnly = true
+            s.onAuthenticated = { s in accepted.with { $0 = true }; s.refuseBusy() }
+        }
+        let route = try pair.route(host)
+        let offered = try OfferedSession(host, identity: pair.viewer)
+        try #require(try offered.second().flags == 2)
+        offered.send(try offered.viewer.writeMsg3(flags: 2))
+        let keys = try offered.viewer.finish()
+        try #require(captured.wait(timeout: .now() + 2) == .success)
+        // Forget and pair the same X again while the old peer holds back its proof.
+        let original = try #require(try ConfigFile.read(HostConfig.self, from: pair.hostFile))
+        try ConfigFile.write(HostConfig(), to: pair.hostFile)
+        try ConfigFile.write(original, to: pair.hostFile)
+        Thread.sleep(forTimeInterval: 5.25)
+        let exchange = ProofExchange(route: route, h: keys.handshakeHash, viewer: pair.x,
+                                     host: host.key.publicKey.rawRepresentation, localHost: false) { true }
+        let cipher = RecordCipher(key: keys.sendKey)
+        let frame = try exchange.make(.viewer).frame
+        offered.send(cipher.seal(frame) + cipher.seal(Self.hello.encoded))
+        try #require(host.ended.wait(timeout: .now() + 5) == .success)
+        #expect(accepted.get)
+        #expect(pair.log.get.contains { $0.contains("skipped save") })
+        #expect(try HostConfig.peerIdentity(for: pair.x, at: pair.hostFile) == nil)
+        withExtendedLifetime(offered) {}
+    }
+
     @Test func missingProofDoesNotExtendPreconnectedDeadline() throws {
         let pair = try ProofPair()
         let host = try Host(settings: pair.prepare, preconnected: true) { s in

@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Network
 import XCTest
 @testable import GlideCore
 @testable import GlideKit
@@ -18,8 +19,12 @@ final class IdentityProofTests: XCTestCase {
         return dir
     }
 
-    private func signer(_ x: Data, enabled: Bool = true, log: (String) -> Void = { _ in }) throws -> SessionSigner {
-        let signer = SessionSigner(enabled: enabled), dir = try directory()
+    private func signer(_ x: Data, enabled: Bool = true, fail: Bool = false, log: (String) -> Void = { _ in }) throws -> SessionSigner {
+        let signer = SessionSigner(enabled: enabled) { key, message, context in
+            if fail { throw WireError.closed }
+            return try key.sign(message, context: context)
+        }
+        let dir = try directory()
         for _ in 0..<2 {
             signer.prepare(x: x, new: false, log: log) {
                 try OwnSigningKey.file(beside: dir.appendingPathComponent("key"), role: .viewer, xPublic: x)
@@ -39,7 +44,7 @@ final class IdentityProofTests: XCTestCase {
         failed.prepare(x: v, new: false, log: { lines.append($0) }) { throw WireError.closed }
         failed.prepare(x: v, new: false, log: { _ in }) { XCTFail("retried"); throw WireError.closed }
         XCTAssertNil(failed.key(for: v))
-        let key = try signer(v) { lines.append($0) }
+        let key = try signer(v, fail: true) { lines.append($0) }
         XCTAssertEqual(lines.filter { $0.contains("created") }.count, 1)
         let route = SessionProofs.viewer(target, at: try directory(), signer: key) { lines.append($0) }
         var live = false
@@ -48,7 +53,6 @@ final class IdentityProofTests: XCTestCase {
         XCTAssertTrue(lines.last?.contains("time") == true)
         XCTAssertNotNil(key.key(for: v))
         live = true
-        exchange.sign = { _, _, _ in throw WireError.closed }
         XCTAssertThrowsError(try exchange.make(.viewer)) { XCTAssertNotNil(SessionProofs.signingFailure($0)) }
         XCTAssertTrue(lines.last?.contains("signing failed") == true)
         XCTAssertNil(key.key(for: v))
@@ -76,6 +80,34 @@ final class IdentityProofTests: XCTestCase {
         }
     }
 
+    func testViewerReconnectsAfterSigningFaultWithoutPairing() throws {
+        let mock = try MockHost(["--pair", "60", "--pair-confirm", "yes", "--identity", "A"])
+        let first = Client(mock, identity: viewer)
+        XCTAssertTrue(first.pair(), mock.log)
+        first.link.close()
+        XCTAssertTrue(until(5) { first.log.contains { $0.hasPrefix("over:") } })
+        let x = try XCTUnwrap(first.store.load().pinnedKey(for: first.target))
+        // There is another address to try. It must not be raced immediately
+        // after the viewer has already committed to a proof.
+        let alternate = try MockHost()
+        let other = ViewerTarget(host: "127.0.0.1", port: alternate.port)
+        XCTAssertNil(first.store.update { $0.pin(other, key: x, name: "", at: Date()) })
+        let key = try signer(v, fail: true)
+        let start = ProcessInfo.processInfo.systemUptime
+        let client = Client(mock, identity: viewer, store: first.store, signer: key)
+        defer { client.link.close() }
+        XCTAssertTrue(until(10) { client.frames > 0 }, "\(client.log) \(mock.log)")
+        XCTAssertGreaterThanOrEqual(ProcessInfo.processInfo.systemUptime - start, ReconnectBackoff.first)
+        XCTAssertEqual(client.log.filter { $0.contains("signing failed") }.count, 1)
+        XCTAssertNil(key.key(for: v))
+        XCTAssertFalse(client.phases.contains(.pairing))
+        XCTAssertFalse(client.phases.contains(.stopped))
+        XCTAssertEqual(client.phases.filter { $0 == .handshaking }.count, 2)
+        XCTAssertFalse(alternate.log.contains("connected to"), alternate.log)
+        XCTAssertEqual(try client.store.load().pinnedKey(for: first.target), x)
+        XCTAssertNil(try ViewerConfig.peerIdentity(for: x, at: first.store.url))
+    }
+
     func testPairingSnapshotAndDeadline() throws {
         let url = try directory().appendingPathComponent("viewer.json")
         func pair() throws {
@@ -92,7 +124,14 @@ final class IdentityProofTests: XCTestCase {
         XCTAssertTrue(before.paired)
         XCTAssertNil(before.entry)
         let hash = Data(repeating: 19, count: 32)
+        let delayed = ProofExchange(route: route, h: Data(count: 32), viewer: v, host: h, localHost: false) { true }
+        let sender = IdentityProof.Sender.host(viewerHash: try delayed.make(.viewer).hash)
+        let remote = SessionProofs.viewer(target, at: url, signer: try signer(h), log: { _ in })
+        let host = ProofExchange(route: remote, h: Data(count: 32), viewer: v, host: h, localHost: true) { true }
         try pair() // even identical file contents must invalidate a checked proof
+        let response = try host.make(sender)
+        XCTAssertEqual(try delayed.receive(response.frame, from: sender), response.hash)
+        XCTAssertNil(try read(h).entry)
         XCTAssertFalse(try before.save(hash, { true }))
         let fresh = try read(h)
         try ConfigFile.withLock(url) { XCTAssertFalse(try fresh.save(hash, { true })) }
@@ -122,7 +161,8 @@ final class IdentityProofTests: XCTestCase {
         bad[bad.count - 1] ^= 1
         func check(_ frame: Data, _ expected: [SessionProofs.Work]) throws {
             work = []
-            _ = try checker.receive(frame, from: sender)
+            let attempt = ProofExchange(route: route, h: transcript, viewer: v, host: h, localHost: false) { true }
+            _ = try attempt.receive(frame, from: sender)
             XCTAssertEqual(work, expected)
         }
         try check(bad, [.hash, .verify])
@@ -135,6 +175,9 @@ final class IdentityProofTests: XCTestCase {
         try check(bad, [.hash])
         XCTAssertTrue(lines.last?.contains("changed") == true)
         XCTAssertEqual(try ViewerConfig.peerIdentity(for: h, at: url)?.mldsa65, hash)
+        route.snapshot = { _ in PeerSnapshot(paired: false, entry: nil) { _, _ in XCTFail("saved"); return false } }
+        try check(frame, [.hash, .verify])
+        XCTAssertTrue(lines.last?.contains("pairing missing") == true)
         route.snapshot = { _ in throw IdentityKeys.Failure.damagedEntry }
         let damaged = ProofExchange(route: route, h: transcript, viewer: v, host: h, localHost: false) { true }
         XCTAssertEqual(try damaged.receive(frame, from: sender), hash)
@@ -143,6 +186,27 @@ final class IdentityProofTests: XCTestCase {
         let failed = ProofExchange(route: route, h: transcript, viewer: v, host: h, localHost: false) { true }
         XCTAssertEqual(try failed.receive(frame, from: sender), hash)
         XCTAssertTrue(lines.last?.contains("could not save") == true)
+    }
+
+    private func channel(_ route: SessionProofs, key: Data, deadline: TimeInterval = .infinity) -> SecureChannel {
+        let connection = NWConnection(host: "127.0.0.1", port: .init(rawValue: 7420)!, using: SecureChannel.tcpParameters())
+        let ch = SecureChannel(connection: connection, queue: DispatchQueue(label: "test.identity"))
+        ch.configureProofs(route, localKey: key, deadline: deadline)
+        return ch
+    }
+
+    func testPeerAndLocalTimeouts() throws {
+        let route = SessionProofs.viewer(target, at: try directory(), signer: try signer(v), log: { _ in })
+        let ch = channel(route, key: v, deadline: 5)
+        var now: TimeInterval = 1
+        ch.clock = { now }
+        let exchange = ch.exchange(Data(count: 32), peer: h, host: false)
+        try ch.expectProof(exchange, from: .host(viewerHash: Data(count: 32)))
+        now = 5
+        XCTAssertThrowsError(try ch.checkRecordLength(IdentityProof.bodyBytes, limit: SecureChannel.preAuthMaxRecord)) {
+            XCTAssertFalse(SecureChannel.localProofFailure($0))
+        }
+        XCTAssertThrowsError(try exchange.make(.viewer)) { XCTAssertTrue(SecureChannel.localProofFailure($0)) }
     }
 
     #if DEBUG
@@ -157,7 +221,8 @@ final class IdentityProofTests: XCTestCase {
         let suite = try JSONDecoder().decode(Suite.self, from: Data(contentsOf: repository.appendingPathComponent("docs/identity-vectors.json")))
         func bytes(_ hex: String) throws -> Data { try XCTUnwrap(Data(hex: hex)) }
         let x = try Key(rawRepresentation: bytes(suite.viewer_static))
-        var route = SessionProofs.viewer(target, at: repository, signer: SessionSigner(enabled: true), log: { _ in })
+        let hostSigner = try signer(bytes(suite.accepted[0].host_x))
+        let viewerSigner = try signer(bytes(suite.accepted[0].viewer_x))
         var cells = Set<String>()
         for vector in suite.accepted + suite.refused where vector.viewer_flags & 1 == 0 || vector.name == "session offer only 3/3" {
             let name = vector.name, hybrid = vector.revision == 3
@@ -187,6 +252,24 @@ final class IdentityProofTests: XCTestCase {
             let send = RecordCipher(key: SymmetricKey(data: try XCTUnwrap(keys.send.key)))
             let recv = RecordCipher(key: SymmetricKey(data: try XCTUnwrap(keys.recv.key)))
             let transcript = try hs.handshakeHash + bytes(vector.viewer_x) + bytes(vector.host_x)
+            let viewerX = try bytes(vector.viewer_x), hostX = try bytes(vector.host_x)
+            var atHost = SessionProofs.viewer(target, at: repository, signer: hostSigner, log: { _ in })
+            var atViewer = SessionProofs.viewer(target, at: repository, signer: viewerSigner, log: { _ in })
+            let other = Data(repeating: 0xff, count: 32)
+            let stored = PeerIdentity(mldsa65: other, required: false)
+            var hostEntry = vector.at_host == "stored" ? stored : nil
+            var viewerEntry = vector.at_viewer == "stored" ? stored : nil
+            atHost.snapshot = { _ in PeerSnapshot(paired: true, entry: hostEntry) { hash, _ in
+                XCTAssertNil(hostEntry)
+                hostEntry = PeerIdentity(mldsa65: hash, required: false)
+                return true
+            } }
+            atViewer.snapshot = { _ in PeerSnapshot(paired: true, entry: viewerEntry) { hash, _ in
+                XCTAssertNil(viewerEntry)
+                viewerEntry = PeerIdentity(mldsa65: hash, required: false)
+                return true
+            } }
+            let hostChannel = channel(atHost, key: hostX), viewerChannel = channel(atViewer, key: viewerX)
             var viewerHash = Data()
             for r in vector.records {
                 let fromViewer = r.sender == "viewer", cipher = fromViewer ? send : recv
@@ -196,17 +279,32 @@ final class IdentityProofTests: XCTestCase {
                 let n = Int(try reader.u32())
                 XCTAssertEqual(n, reader.remaining)
                 let sender = fromViewer ? IdentityProof.Sender.viewer : .host(viewerHash: viewerHash)
+                let ch = fromViewer ? hostChannel : viewerChannel
                 if both && r.counter == 0 {
-                    do { try sender.checkLength(n) }
+                    let peerX = fromViewer ? viewerX : hostX
+                    try ch.expectProof(ch.exchange(hs.handshakeHash, peer: peerX, host: fromViewer), from: sender)
+                    do { try ch.checkRecordLength(n, limit: SecureChannel.preAuthMaxRecord) }
                     catch { XCTAssertTrue(vector.error?.hasPrefix("wrong length") == true, name); continue }
                 }
                 let frame = try cipher.open(wire.dropFirst(4))
                 XCTAssertEqual(frame.hex, r.plaintext)
+                var delivered: [Data] = [], replies: [Data] = []
+                ch.onMessage = { delivered.append($0) }
+                if frame.first == IdentityProof.kind && (!both || r.counter != 0) {
+                    XCTAssertThrowsError(try ch.deliver(frame, pairing: false) { replies.append($0) })
+                    XCTAssertTrue(delivered.isEmpty && replies.isEmpty)
+                    continue
+                }
+                try ch.deliver(frame, pairing: false) { replies.append($0) }
                 if !both || r.counter != 0 {
-                    if frame.first == 11 { XCTAssertThrowsError(try IdentityProof.checkOrder(frame)) }
-                    else if fromViewer { _ = try ClientMessage.decode(frame) }
+                    XCTAssertEqual(delivered, [frame], name)
+                    XCTAssertTrue(replies.isEmpty)
+                    if fromViewer { _ = try ClientMessage.decode(frame) }
                     else { _ = try HostMessage.decode(frame) }
-                } else if let refusal = try sender.refusal(frame) {
+                } else if let refusal = ch.proofRefusal {
+                    XCTAssertEqual(delivered, [frame], name)
+                    XCTAssertTrue(replies.isEmpty)
+                    XCTAssertFalse(ch.exchangedProofs)
                     XCTAssertEqual(vector.error, "AuthResult \(refusal.rawValue)")
                     guard case .authResult(refusal) = try HostMessage.decode(frame, proofRefusal: refusal) else {
                         return XCTFail(name)
@@ -221,21 +319,24 @@ final class IdentityProofTests: XCTestCase {
                     if fromViewer { viewerHash = proof.hash }
                     let bad = vector.error == "bad signature" && (!fromViewer || vector.records.count == 1)
                     XCTAssertEqual(proof.valid(sender, transcript: transcript), !bad, name)
-                    // Exercise admission and learning, including changed-key
-                    // vectors, through the same code as the channel.
-                    let other = Data(repeating: 0xff, count: 32)
-                    let stored = (fromViewer ? vector.at_host : vector.at_viewer) == "stored"
-                    var saved = stored ? PeerIdentity(mldsa65: other, required: false) : nil
-                    route.snapshot = { _ in PeerSnapshot(paired: true, entry: saved) { hash, _ in
-                        XCTAssertNil(saved)
-                        saved = PeerIdentity(mldsa65: hash, required: false)
-                        return true
-                    } }
-                    let exchange = try ProofExchange(route: route, h: hs.handshakeHash, viewer: bytes(vector.viewer_x),
-                                                     host: bytes(vector.host_x), localHost: fromViewer) { true }
-                    XCTAssertEqual(try exchange.receive(frame, from: sender), proof.hash, name)
-                    XCTAssertEqual(saved?.mldsa65, stored ? other : (bad ? nil : proof.hash), name)
+                    XCTAssertTrue(delivered.isEmpty && ch.exchangedProofs, name)
+                    XCTAssertEqual(replies.count, fromViewer ? 1 : 0, name)
+                    if fromViewer {
+                        let reply = try IdentityProof(XCTUnwrap(replies.first))
+                        XCTAssertEqual(reply.flags, 0)
+                        XCTAssertTrue(reply.valid(.host(viewerHash: proof.hash), transcript: transcript), name)
+                    }
+                    let savedEntry = fromViewer ? hostEntry : viewerEntry
+                    let changed = (fromViewer ? vector.at_host : vector.at_viewer) == "stored"
+                    XCTAssertEqual(savedEntry?.mldsa65, changed ? other : (bad ? nil : proof.hash), name)
                     if fromViewer && name.hasPrefix("6/2 viewer") && name.hasSuffix("host R=0") {
+                        var route = atHost
+                        var saved: PeerIdentity?
+                        route.snapshot = { _ in PeerSnapshot(paired: true, entry: saved) { hash, _ in
+                            XCTAssertNil(saved)
+                            saved = PeerIdentity(mldsa65: hash, required: false)
+                            return true
+                        } }
                         let r = proof.flags & 1 != 0
                         for (initial, row) in suite.table.A {
                             for (column, expected) in zip(suite.table.columns, row) where column.hasSuffix(" R") == r {
@@ -246,7 +347,9 @@ final class IdentityProofTests: XCTestCase {
                                 if column == "bad signature" { input[input.count - 1] ^= 1 }
                                 let flags: UInt8 = column == "absent" ? 0 : 2
                                 if try IdentityProof.negotiated(version: 3, host: 6, viewer: flags) {
-                                    _ = try exchange.receive(input, from: sender)
+                                    let attempt = ProofExchange(route: route, h: hs.handshakeHash, viewer: viewerX,
+                                                                host: hostX, localHost: true) { true }
+                                    _ = try attempt.receive(input, from: sender)
                                 }
                                 let cell = initial + "/" + column
                                 XCTAssertEqual(saved.map { $0.required ? "required" : "stored" } ?? "unknown", expected, cell)

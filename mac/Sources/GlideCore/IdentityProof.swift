@@ -15,7 +15,16 @@ package final class SessionSigner: @unchecked Sendable {
     private var loaded: (x: Data, key: GlideMLDSA65, digest: Data)?
     private var failed = false
 
-    package init(enabled: Bool) { self.enabled = enabled }
+    let sign: (GlideMLDSA65, Data, Data) throws -> Data
+
+    init(enabled: Bool, sign: @escaping (GlideMLDSA65, Data, Data) throws -> Data) {
+        self.enabled = enabled
+        self.sign = sign
+    }
+
+    package convenience init(enabled: Bool) {
+        self.init(enabled: enabled) { try $0.sign($1, context: $2) }
+    }
 
     package func prepare(x: Data, new: Bool, log: (String) -> Void, load: () throws -> OwnSigningKey) {
         guard enabled else { return }
@@ -64,10 +73,10 @@ public struct SessionProofs {
     }
 
     /// Once msg3 committed to a proof, trying another route without it would
-    /// silently downgrade the same attempt. Leave the next decision to the user.
+    /// silently downgrade the same attempt. Wait for the normal reconnect.
     package static func signingFailure(_ error: Error) -> String? {
         guard case ProofExchange.Failure.signing = error else { return nil }
-        return "Glide couldn’t sign this connection. Restart Glide and try again."
+        return "Glide couldn’t sign this connection. Signing is off until restart."
     }
 
     #if os(iOS)
@@ -156,17 +165,29 @@ final class ProofExchange {
     enum Failure: Error { case expired, signing, unpaired }
     let route: SessionProofs
     let ownX: Data
-    let peerX: Data
+    private let peer: PeerSnapshot?
     let transcript: Data
     let active: () -> Bool
-    var sign: (GlideMLDSA65, Data, Data) throws -> Data = { try $0.sign($1, context: $2) }
 
     init(route: SessionProofs, h: Data, viewer: Data, host: Data, localHost: Bool, active: @escaping () -> Bool) {
         self.route = route
         ownX = localHost ? host : viewer
-        peerX = localHost ? viewer : host
         transcript = h + viewer + host
         self.active = active
+        // Capture the pairing before waiting on the network. The open file
+        // identifies this pairing even if the same X key is paired again.
+        do {
+            let snapshot = active() ? try route.snapshot?(localHost ? viewer : host) : nil
+            if let snapshot, !snapshot.paired {
+                route.log("identity: pairing missing from settings, skipping learning")
+                peer = nil
+            } else {
+                peer = snapshot
+            }
+        } catch {
+            route.log("identity: cannot read peer entry, skipping learning")
+            peer = nil
+        }
     }
 
     func checkTime() throws {
@@ -180,11 +201,11 @@ final class ProofExchange {
         try checkTime()
         let result: (Data, Data)
         do {
-            guard let own = route.signer?.key(for: ownX) else { throw Failure.signing }
+            guard let signer = route.signer, let own = signer.key(for: ownX) else { throw Failure.signing }
             let hash = own.digest
             // The C signer verifies its own randomized signature before returning.
             route.observe?(.signAndSelfCheck)
-            let signature = try sign(own.key, sender.content(transcript, hash: hash, flags: 0), sender.context)
+            let signature = try signer.sign(own.key, sender.content(transcript, hash: hash, flags: 0), sender.context)
             result = (Data([IdentityProof.kind, 0]) + own.key.publicKey + signature, hash)
         } catch {
             route.signer?.disable()
@@ -205,14 +226,7 @@ final class ProofExchange {
             route.observe?(.verify)
             return proof.valid(sender, transcript: transcript)
         }
-        let peer: PeerSnapshot?
-        do { peer = try route.snapshot?(peerX) }
-        catch {
-            route.log("identity: cannot read peer entry, skipping learning")
-            peer = nil
-        }
         try checkTime()
-        if let peer, !peer.paired { throw Failure.unpaired }
         if let saved = peer?.entry, saved.mldsa65 != proof.hash {
             route.log("identity: signing key changed, keeping saved key")
         } else if !valid() {

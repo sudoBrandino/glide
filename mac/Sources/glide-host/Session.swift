@@ -448,7 +448,7 @@ final class Session: @unchecked Sendable {
         let fp = GlideHandshake.fingerprint(acc.viewerKey)
         clientName = name
         channel.maxRecordBytes = acc.info.pairRequest ? SecureChannel.pairConfirmMaxRecord : SecureChannel.preAuthMaxRecord
-        let proving = channel.awaitingProof
+        let proving = acc.expectsProof
         if !proving { channel.startReceiving() }
         if let away, away.viewer != acc.viewerKey || acc.info.pairRequest {
             securityLog("session \(id): from anywhere: refused “\(name)” (\(fp)): not the viewer that called, or it asked to pair")
@@ -477,11 +477,11 @@ final class Session: @unchecked Sendable {
             if proving {
                 guard Self.proofSlots.wait(timeout: .now()) == .success else { return refuseBusy() }
                 holdingProofSlot = true
-                channel.startReceiving()
             }
             // The name that the person here saw when pairing, not what the viewer calls itself now.
             clientName = TrustStore.shared.name(of: acc.viewerKey) ?? name
             phase = .awaitHello
+            if proving { channel.startReceivingProof(acc) }
         case .pair:
             phase = .pairing
             answered = true
@@ -825,6 +825,7 @@ final class Session: @unchecked Sendable {
             if channel.exchangedProofs {
                 guard channel.clock() < authDeadline else {
                     log("session \(id): no time left for hello after identity proof")
+                    chargeFailure()
                     return end()
                 }
                 guard channel.stillAdmitted() else { return end() }
@@ -836,7 +837,7 @@ final class Session: @unchecked Sendable {
             phase = .streaming
             channel.maxRecordBytes = RecordCipher.maxRecord
             startLivenessWatchdog()
-            if origin != .away { PairingController.shared.backoff.succeeded(address) }
+            PairingController.shared.backoff.succeeded(address)
             guard case let .hello(version, caps, vw, vh, mode, maxFps, _) = msg else {
                 if hostTestMode { return end() }
                 onAuthenticated?(self)  // calls `runFiles` when it has a place

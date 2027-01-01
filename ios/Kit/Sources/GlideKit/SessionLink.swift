@@ -1545,7 +1545,12 @@ public final class SessionLink: @unchecked Sendable {
     private func shaken(_ r: Result<SecureChannel.ViewerConnected, Error>, _ ch: SecureChannel) {
         switch r {
         case let .failure(e):
-            if let reason = SessionProofs.signingFailure(e) { return stop(reason) }
+            if let reason = SessionProofs.signingFailure(e) {
+                race?.cancel()
+                race = nil
+                cancelAway()
+                return failed(reason)
+            }
             log("handshake: \(e)")
             guard race == nil else { return addressFailed("\(e)") { [weak self] in self?.shaken(r, ch) } }
             switch e {

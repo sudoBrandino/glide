@@ -76,6 +76,22 @@ extension SessionBusyTests {
         }
     }
 
+    @Test func missingPairingOnDiskOnlySkipsLearning() throws {
+        let pair = try ProofPair()
+        let host = try Host(settings: pair.prepare) { s in
+            s.protocolOnly = true
+            s.onAuthenticated = { $0.refuseBusy() }
+        }
+        let route = try pair.route(host)
+        // Both parties still know the X key, but neither write reached disk.
+        try ConfigFile.write(HostConfig(), to: pair.hostFile)
+        try ConfigFile.write(ViewerConfig(), to: pair.viewerFile)
+        let r = Self.runViewer(host, identity: pair.viewer, proofs: route, send: [Self.hello])
+        #expect(Self.onlyAuthResult(r, .busy))
+        #expect(pair.work.get == [.hash, .verify, .signAndSelfCheck])
+        #expect(pair.log.get.filter { $0.contains("pairing missing") }.count == 2)
+    }
+
     @Test func noProofWorkForEarlyRefusalOrManaged() throws {
         for kind in ["stranger", "busy", "managed"] {
             let pair = try ProofPair()
