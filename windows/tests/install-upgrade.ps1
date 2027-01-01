@@ -148,6 +148,22 @@ try {
     if (Save-ViewerConfig $config) { throw 'rewrote unchanged settings' }
     $config.version = 2
     if (-not (Save-ViewerConfig $config)) { throw 'settings were not replaced' }
+    $x = 'ab' * 32
+    $gone = 'cd' * 32
+    $entry = @{ mldsa65 = '01' * 32; required = $true; later = @{ n = 5 } }
+    $fixture = @{ version = 1; pinned_hosts = @{ studio = @{ key = $x.ToUpperInvariant() } }; identityKeys = @{ $x = $entry; $gone = $entry } }
+    [IO.File]::WriteAllText($ConfigFile, (ConvertTo-Json -InputObject $fixture -Depth 8))
+    $config = Read-ViewerConfig
+    $config.version = 2
+    if (-not (Save-ViewerConfig $config)) { throw 'identity fixture not rewritten' }
+    $config = Read-ViewerConfig
+    $kept = $config.identityKeys.$x
+    if (-not $kept.required -or $kept.mldsa65 -cne $entry.mldsa65 -or $kept.later.n -ne 5 -or $config.identityKeys.$gone) {
+        throw 'lost an identity or kept an unpaired one'
+    }
+    $kept.required = 1
+    Assert-Failure { Save-ViewerConfig $config } 'Invalid identityKeys'
+    $config = Read-ViewerConfig
     $newer = '{"version":2,"pinned_hosts":{"mac":"new"}}'
     [IO.File]::WriteAllText($ConfigFile, $newer)
     Assert-Failure { Save-ViewerConfig $config } 'changed during setup'

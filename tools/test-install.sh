@@ -138,6 +138,11 @@ check "  the host still listens" test -z "$(listen)"
 check "  no staging folder left" no_stage "$HOME/Applications"
 check "  agent not loaded (--no-start)" bash -c '! launchctl print "gui/$(id -u)/$0" >/dev/null 2>&1' "$LABEL"
 
+# Exercise the installer setters on an existing pairing, including a field this version doesn't know.
+x=$(printf 'ab%.0s' {1..32})
+m=$(printf '01%.0s' {1..32})
+plutil -replace pairedViewers -json "[{\"key\":\"$x\",\"name\":\"Studio\",\"paired\":\"2026-12-01T00:00:00Z\"}]" "$GLIDE_HOST_CONFIG_DIR/host.json"
+plutil -replace identityKeys -json "{\"$x\":{\"mldsa65\":\"$m\",\"required\":true,\"later\":5}}" "$GLIDE_HOST_CONFIG_DIR/host.json"
 check "reinstall with --connect --no-listen" run --yes --no-start --app "$SRC" --connect 127.0.0.1:9 --no-listen
 check "  listening switched off" test "$(listen)" == false
 check "  host.json is still JSON" test "$(head -c 1 "$GLIDE_HOST_CONFIG_DIR/host.json")" == "{"
@@ -149,6 +154,10 @@ check "reinstall with --listen" run --yes --no-start --app "$SRC" --listen
 check "  says reinstalling" grep -q "reinstalling Glide 9.9.9" "$T/out"
 check "  connect target removed" test -z "$(connect)"
 check "  listening switched back on" test -z "$(listen)"
+
+check "  identity kept" test "$(plutil -extract "identityKeys.$x.mldsa65" raw -o - "$GLIDE_HOST_CONFIG_DIR/host.json")" == "$m"
+check "  requirement kept" test "$(plutil -extract "identityKeys.$x.required" raw -o - "$GLIDE_HOST_CONFIG_DIR/host.json")" == true
+check "  future identity fields kept" test "$(plutil -extract "identityKeys.$x.later" raw -o - "$GLIDE_HOST_CONFIG_DIR/host.json")" == 5
 
 check "--app naming the installed app sets it up in place" run --yes --no-start --app "$APP"
 check "  app still there" test -x "$APP/Contents/MacOS/glide-host"

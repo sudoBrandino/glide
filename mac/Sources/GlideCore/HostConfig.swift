@@ -71,10 +71,10 @@ public struct FileSettings: Codable, Equatable, Sendable {
 /// host.json (`~/Library/Application Support/Glide`, or $GLIDE_HOST_CONFIG_DIR). Every key is
 /// optional; nil means the default. Reading, writing and the folder are in glide-host (main.swift);
 /// the decisions made from it are here so glide-selftest can check them.
-public struct HostConfig: Codable, Equatable, ConfigKeys {
+public struct HostConfig: Codable, Equatable, ConfigKeys, IdentityConfig {
     /// Every key (the synthesized Codable uses this enum); ConfigFile keeps any other key as is.
     enum CodingKeys: String, CodingKey, CaseIterable {
-        case salt, password, connect, connectAtLaunch, listen, display, clipboard, audio, pairedViewers, files
+        case salt, password, connect, connectAtLaunch, listen, display, clipboard, audio, pairedViewers, identityKeys, files
         case virtualDisplay, tailscale, setupVersion, allowControl, securityKeys, usb, udp, power, privacyScreen
     }
     public static var knownKeys: Set<String> { keys(CodingKeys.self) }
@@ -98,7 +98,12 @@ public struct HostConfig: Codable, Equatable, ConfigKeys {
     /// System audio (AudioPipeline.swift).
     public var audio: AudioSettings?
     /// Viewers allowed to connect (security v2 pairing).
-    public var pairedViewers: [PairedViewer]?
+    public var pairedViewers: [PairedViewer]? {
+        didSet { if !identityKeys.isEmpty { identityKeys.keep(pairedKeys) } }
+    }
+    var identityKeys = IdentityKeys()
+    var pairedKeys: Set<Data> { Set((pairedViewers ?? []).compactMap(\.keyData)) }
+
     /// File transfer options (HostFiles.swift).
     public var files: FileSettings?
     /// Optional virtual display sized to the viewer (VirtualDisplay.swift, docs/VIRTUAL_DISPLAY.md).
@@ -170,17 +175,41 @@ public struct HostConfig: Codable, Equatable, ConfigKeys {
         return target == nil || !off
     }
 
+    public mutating func pairViewer(name: String, key: Data, at date: Date) {
+        identityKeys.remove(key)
+        pairedViewers = PairedViewers.adding(pairedViewers ?? [], name: name, key: key, at: date)
+    }
+
     /// "Reset Settings" (Settings window): every preference back to its default. Kept: the paired
     /// viewers (removing them is its own action), the v1 leftovers (a rollback to v1 still works),
     /// setup having been finished, the "Allow this computer to be controlled" switch, and the display mode Glide still has to give back to a monitor
     /// (`display.restore…`; dropping it could leave a monitor in the viewer's mode).
     public func resettingPreferences() -> HostConfig {
         var c = HostConfig(salt: salt, password: password, pairedViewers: pairedViewers, setupVersion: setupVersion, allowControl: allowControl)
+        c.identityKeys = identityKeys
         if let d = display, d.restore != nil || d.restoreDisplay != nil || d.restoreIdentity != nil || d.restoreFromMirror != nil {
             c.display = DisplaySettings(restore: d.restore, restoreDisplay: d.restoreDisplay, restoreIdentity: d.restoreIdentity,
                                         restoreFromMirror: d.restoreFromMirror, restoreBootSession: d.restoreBootSession)
         }
         return c
+    }
+}
+
+// HostConfig uses synthesized Codable. An absent map is empty, an explicit
+// null is an error, and an empty map never adds a setting to the file.
+extension KeyedDecodingContainer where Key == HostConfig.CodingKeys {
+    func decode(_: IdentityKeys.Type, forKey key: Key) throws -> IdentityKeys {
+        guard contains(key) else { return IdentityKeys() }
+        var keys = try IdentityKeys(from: superDecoder(forKey: key))
+        let viewers = try decodeIfPresent([PairedViewer].self, forKey: .pairedViewers) ?? []
+        keys.keep(Set(viewers.compactMap(\.keyData)))
+        return keys
+    }
+}
+
+extension KeyedEncodingContainer where Key == HostConfig.CodingKeys {
+    mutating func encode(_ keys: IdentityKeys, forKey key: Key) throws {
+        if !keys.isEmpty { try keys.encode(to: superEncoder(forKey: key)) }
     }
 }
 

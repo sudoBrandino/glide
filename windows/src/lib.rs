@@ -90,6 +90,7 @@ pub mod paste;
 mod paste_mock_tests;
 #[cfg_attr(not(any(windows, all(target_os = "linux", feature = "linux-desktop"))), allow(dead_code))]
 mod pace;
+pub mod peer_identity;
 pub mod peers;
 pub mod pins;
 pub mod pointer;

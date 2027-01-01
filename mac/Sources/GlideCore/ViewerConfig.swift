@@ -210,12 +210,15 @@ public struct PinnedHostEntry: Codable, Equatable, Sendable {
 }
 
 /// `~/Library/Application Support/Glide/viewer.json`.
-public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
+public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys, IdentityConfig {
     public static var knownKeys: Set<String> { keys(CodingKeys.self) }
 
     public var connections: [SavedConnection]
     /// Keyed by `ViewerTarget.pinKey`.
-    public var pinnedHosts: [String: PinnedHostEntry]
+    public var pinnedHosts: [String: PinnedHostEntry] {
+        didSet { if !identityKeys.isEmpty { identityKeys.keep(pairedKeys) } }
+    }
+    var identityKeys = IdentityKeys()
     /// Command → Control, Control → Windows, Option → Alt (docs/WINDOWS_HOST.md "Keyboard mapping").
     public var remapModifiers: Bool
     /// Open session windows in full screen (Settings; `--fullscreen` forces it for one run).
@@ -264,7 +267,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
     }
 
     enum CodingKeys: String, CodingKey, CaseIterable {
-        case connections, pinnedHosts, remapModifiers, startFullScreen, preferTailscale, streamResolution, maxFrameRate, videoBitrateMbps, pinConnectionBar, muteSound, clipboard, clipboardSecrets, files, udpVideo, controllers, lastDisplays, allDisplays, wake
+        case connections, pinnedHosts, identityKeys, remapModifiers, startFullScreen, preferTailscale, streamResolution, maxFrameRate, videoBitrateMbps, pinConnectionBar, muteSound, clipboard, clipboardSecrets, files, udpVideo, controllers, lastDisplays, allDisplays, wake
     }
 
     /// Missing keys get defaults; a value of the wrong type throws, so `ConfigFile` refuses to
@@ -273,6 +276,10 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         connections = try c.decodeIfPresent([SavedConnection].self, forKey: .connections) ?? []
         pinnedHosts = try c.decodeIfPresent([String: PinnedHostEntry].self, forKey: .pinnedHosts) ?? [:]
+        if c.contains(.identityKeys) {
+            identityKeys = try c.decode(IdentityKeys.self, forKey: .identityKeys)
+            identityKeys.keep(Set(pinnedHosts.values.compactMap(\.keyData)))
+        }
         remapModifiers = try c.decodeIfPresent(Bool.self, forKey: .remapModifiers) ?? true
         startFullScreen = try c.decodeIfPresent(Bool.self, forKey: .startFullScreen) ?? false
         preferTailscale = try c.decodeIfPresent(Bool.self, forKey: .preferTailscale) ?? true
@@ -300,6 +307,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(connections, forKey: .connections)
         try c.encode(pinnedHosts, forKey: .pinnedHosts)
+        if !identityKeys.isEmpty { try c.encode(identityKeys, forKey: .identityKeys) }
         try c.encode(remapModifiers, forKey: .remapModifiers)
         try c.encode(startFullScreen, forKey: .startFullScreen)
         try c.encode(preferTailscale, forKey: .preferTailscale)
@@ -325,11 +333,15 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys {
 
     /// `port`: the one that the computer answered on.
     public mutating func pin(_ t: ViewerTarget, key: Data, name: String, at date: Date, port: UInt16? = nil) {
+        identityKeys.remove(key)
         var p = PinnedHostEntry(key: key.hex, name: name, paired: ViewerConfig.timestamp(date))
         p.port = port
         pinnedHosts[t.pinKey] = p
         settle()
     }
+
+    /// A new confirmation on iOS can keep the same pin and its Match iPad choice.
+    public mutating func removeIdentity(for key: Data) { identityKeys.remove(key) }
 
     public mutating func setIPadDisplay(_ choice: IPadDisplayChoice?, for key: Data) {
         for address in places(of: key) { pinnedHosts[address]?.ipadDisplay = choice }

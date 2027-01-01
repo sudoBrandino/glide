@@ -1,0 +1,278 @@
+//! Identity proofs (§2.8). Each role has its own map, keyed by the paired X25519
+//! public key. Only a confirmed pairing or the last unpair can forget an entry.
+use crate::util::{hex, unhex};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::fs::File;
+use std::io;
+use std::path::Path;
+
+pub(crate) const FIELD: &str = "identityKeys";
+type Key = [u8; 32];
+type Fields = Map<String, Value>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerIdentity {
+    pub mldsa65: [u8; 32],
+    pub required: bool,
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid identityKeys in settings")
+}
+
+fn decode(s: &str) -> io::Result<Key> {
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid());
+    }
+    unhex(s).try_into().map_err(|_| invalid())
+}
+
+fn entry(value: &Value) -> io::Result<PeerIdentity> {
+    Ok(PeerIdentity {
+        mldsa65: decode(value["mldsa65"].as_str().ok_or_else(invalid)?)?,
+        required: value["required"].as_bool().ok_or_else(invalid)?,
+    })
+}
+
+// Keep the original objects, including unknown fields. Reject ambiguous spellings
+// of the same key. Never default a missing, null or malformed requirement to false.
+pub(crate) fn prune(fields: &mut Fields, paired: impl FnOnce() -> HashSet<Key>) -> io::Result<()> {
+    let Some(value) = fields.get_mut(FIELD) else { return Ok(()) };
+    let map = value.as_object_mut().ok_or_else(invalid)?;
+    let paired = paired();
+    let mut seen = HashSet::new();
+    let mut orphans = Vec::new();
+    for (s, value) in map.iter() {
+        let key = decode(s)?;
+        if !seen.insert(key) {
+            return Err(invalid());
+        }
+        entry(value)?;
+        if !paired.contains(&key) {
+            orphans.push(s.clone());
+        }
+    }
+    for s in orphans {
+        map.remove(&s);
+    }
+    if map.is_empty() {
+        fields.remove(FIELD);
+    }
+    Ok(())
+}
+
+pub(crate) fn read(fields: &Fields, key: &Key) -> io::Result<Option<PeerIdentity>> {
+    let Some(value) = fields.get(FIELD) else { return Ok(None) };
+    let map = value.as_object().ok_or_else(invalid)?;
+    let k = hex(key);
+    map.iter().find(|(s, _)| s.eq_ignore_ascii_case(&k)).map(|(_, v)| entry(v)).transpose()
+}
+
+pub(crate) fn remove(fields: &mut Fields, key: &Key) {
+    if let Some(map) = fields.get_mut(FIELD).and_then(Value::as_object_mut) {
+        let k = hex(key);
+        map.retain(|s, _| !s.eq_ignore_ascii_case(&k));
+        if map.is_empty() {
+            fields.remove(FIELD);
+        }
+    }
+}
+
+/// Called only on a freshly loaded, validated file, under its normal writer lock.
+pub(crate) fn learn(fields: &mut Fields, key: &Key, public: &[u8; crate::mldsa::PUBLIC]) -> io::Result<bool> {
+    if read(fields, key)?.is_some() {
+        return Ok(false);
+    }
+    let map = fields.entry(FIELD).or_insert_with(|| Value::Object(Map::new())).as_object_mut().ok_or_else(invalid)?;
+    map.insert(hex(key), serde_json::json!({"mldsa65": hex(&Sha256::digest(public)), "required": false}));
+    Ok(true)
+}
+
+/// Don't queue a delayed write. Another session can try again.
+pub(crate) fn try_lock(path: &Path) -> io::Result<Option<File>> {
+    let lock = File::options().read(true).write(true).create(true).truncate(false).open(path)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{self, Store};
+    use crate::connections;
+    use crate::host::trust::{self, HostConfig, TrustStore};
+    use serde_json::json;
+    use std::fs;
+
+    const X: Key = [0xab; 32];
+    const M: [u8; crate::mldsa::PUBLIC] = [7; crate::mldsa::PUBLIC];
+    const HASH: &str = "bb889e3fb14f854198b8acc271869c0e3b5a9a35f9c316abcbadc069a4f3378f";
+
+    fn file(path: &Path) -> Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    fn paired(tag: &str) -> (Store, TrustStore) {
+        let dir = crate::cloud::store::temp_dir(tag);
+        let mut viewer = Store::open(Some(dir.clone())).0;
+        viewer.pin_host("a:7420", &X, "Studio").unwrap();
+        let host = TrustStore::new(Some(dir.join(trust::CONFIG_FILE)), HostConfig::default());
+        host.add("Studio", &X).unwrap();
+        (viewer, host)
+    }
+
+    #[test]
+    fn learn_once_and_only_while_paired() {
+        let (mut viewer, host) = paired("identity-learn");
+        let v = viewer.path().unwrap();
+        let h = v.with_file_name(trust::CONFIG_FILE);
+        for path in [&v, &h] {
+            assert!(file(path).get(FIELD).is_none());
+        }
+        let vl = config::lock_config(&v).unwrap();
+        let hl = trust::lock_config(&h).unwrap();
+        assert!(!config::try_learn_identity(&v, &X, &M).unwrap());
+        assert!(!trust::try_learn_identity(&h, &X, &M).unwrap());
+        drop((vl, hl));
+        assert!(config::try_learn_identity(&v, &X, &M).unwrap());
+        assert!(trust::try_learn_identity(&h, &X, &M).unwrap());
+        let other = [9; crate::mldsa::PUBLIC];
+        assert!(!config::try_learn_identity(&v, &X, &other).unwrap());
+        assert!(!trust::try_learn_identity(&h, &X, &other).unwrap());
+        for path in [&v, &h] {
+            assert_eq!(file(path)[FIELD], json!({hex(&X): {"mldsa65": HASH, "required": false}}));
+        }
+        // The viewer was opened before learning. Even a repeat with the same
+        // name, address, key and timestamp is a new confirmation.
+        viewer.pin_host("a:7420", &X, "Studio").unwrap();
+        host.add("Studio", &X).unwrap();
+        assert!(config::peer_identity(&v, &X).unwrap().is_none());
+        assert!(trust::peer_identity(&h, &X).unwrap().is_none());
+        assert!(config::try_learn_identity(&v, &X, &M).unwrap());
+        assert!(trust::try_learn_identity(&h, &X, &M).unwrap());
+        viewer.forget_host("a:7420").unwrap().unwrap();
+        host.remove("Studio").unwrap();
+        assert!(!config::try_learn_identity(&v, &X, &M).unwrap());
+        assert!(!trust::try_learn_identity(&h, &X, &M).unwrap());
+        for path in [&v, &h] {
+            assert!(file(path).get(FIELD).is_none());
+        }
+    }
+
+    #[test]
+    fn required_survives_another_address_and_stale_writers() {
+        let (mut viewer, _) = paired("identity-required");
+        let v = viewer.path().unwrap();
+        let h = v.with_file_name(trust::CONFIG_FILE);
+        let x = hex(&X).to_ascii_uppercase();
+        let entry = json!({"mldsa65": HASH, "required": true, "future": {"n": [null, 5]}});
+        for path in [&v, &h] {
+            let mut saved = file(path);
+            saved[FIELD] = json!({x.clone(): entry, hex(&[2; 32]): entry});
+            saved["later"] = json!([1, null]);
+            fs::write(path, saved.to_string()).unwrap();
+        }
+        assert!(!config::try_learn_identity(&v, &X, &M).unwrap());
+        assert!(!trust::try_learn_identity(&h, &X, &M).unwrap());
+        assert!(config::peer_identity(&v, &[2; 32]).unwrap().is_none());
+        assert!(trust::peer_identity(&h, &[2; 32]).unwrap().is_none());
+        trust::set_allow_control(&h, true).unwrap();
+        viewer
+            .try_update(|c| {
+                for name in ["a", "b"] {
+                    connections::add(c, &connections::Draft { name: name.into(), address: format!("{name}:7420"), ..Default::default() })
+                        .unwrap();
+                }
+                c.recognize("b:7420", &X, None).unwrap();
+            })
+            .unwrap();
+        let ids: Vec<_> = viewer.config.connections.iter().map(|s| s.id.clone()).collect();
+        viewer.try_update(|c| assert!(!connections::remove(c, &ids[0]).unwrap().unpaired)).unwrap();
+        assert!(config::peer_identity(&v, &X).unwrap().unwrap().required);
+        assert!(trust::peer_identity(&h, &X).unwrap().unwrap().required);
+        for path in [&v, &h] {
+            assert_eq!(file(path)[FIELD], json!({x.clone(): entry}));
+            assert_eq!(file(path)["later"], json!([1, null]));
+        }
+        let mut stale = viewer.clone();
+        viewer.try_update(|c| assert!(connections::unpair(c, &ids[1]))).unwrap();
+        stale.try_update(|c| c.hud = !c.hud).unwrap();
+        assert!(file(&v).get(FIELD).is_none());
+    }
+
+    #[test]
+    fn invalid_is_never_unknown_or_overwritten() {
+        let (viewer, _) = paired("identity-invalid");
+        let v = viewer.path().unwrap();
+        let h = v.with_file_name(trust::CONFIG_FILE);
+        let x = hex(&X);
+        let valid = json!({"mldsa65": HASH, "required": true});
+        for bad in [
+            Value::Null,
+            json!([]),
+            json!({"short": valid}),
+            json!({x.clone(): null}),
+            json!({x.clone(): {"mldsa65": HASH}}),
+            json!({x.clone(): {"mldsa65": HASH, "required": 1}}),
+            json!({x.clone(): {"mldsa65": "z".repeat(64), "required": false}}),
+            json!({x.clone(): valid, x.to_ascii_uppercase(): valid}),
+        ] {
+            for path in [&v, &h] {
+                let mut saved = file(path);
+                saved[FIELD] = bad.clone();
+                fs::write(path, saved.to_string()).unwrap();
+            }
+            assert!(config::peer_identity(&v, &X).is_err());
+            assert!(trust::peer_identity(&h, &X).is_err());
+            assert!(config::try_learn_identity(&v, &X, &M).is_err());
+            assert!(trust::try_learn_identity(&h, &X, &M).is_err());
+            assert!(Store::open(viewer.dir.clone()).0.read_only());
+            assert!(trust::set_allow_control(&h, true).is_err());
+            assert_eq!(file(&v)[FIELD], bad);
+            assert_eq!(file(&h)[FIELD], bad);
+        }
+    }
+
+    #[test]
+    fn concurrent_processes() {
+        const CHILD: &str = "GLIDE_TEST_IDENTITY_DIR";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let dir = Path::new(&dir);
+            // Each retry stands for another session.
+            for attempt in 0..1000 {
+                if config::try_learn_identity(&dir.join(config::CONFIG_FILE), &X, &M).unwrap() {
+                    break;
+                }
+                assert!(attempt < 999);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            trust::set_allow_control(&dir.join(trust::CONFIG_FILE), true).unwrap();
+            return;
+        }
+        let (mut viewer, _) = paired("identity-processes");
+        let v = viewer.path().unwrap();
+        let h = v.with_file_name(trust::CONFIG_FILE);
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "peer_identity::tests::concurrent_processes", "--quiet"])
+            .env(CHILD, v.parent().unwrap())
+            .spawn()
+            .unwrap();
+        for n in 0..20 {
+            viewer.try_update(|c| c.listen_port = 7500 + n).unwrap();
+        }
+        let learned = trust::try_learn_identity(&h, &X, &M).unwrap();
+        assert!(child.wait().unwrap().success());
+        if !learned {
+            assert!(trust::try_learn_identity(&h, &X, &M).unwrap());
+        }
+        assert_eq!(file(&h)["allowControl"], true);
+        assert_eq!(file(&v)["listen_port"], 7519);
+        assert_eq!(file(&h)[FIELD][hex(&X)]["mldsa65"], HASH);
+        assert_eq!(file(&v)[FIELD][hex(&X)]["mldsa65"], HASH);
+    }
+}

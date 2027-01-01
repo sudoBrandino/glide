@@ -4,6 +4,7 @@
 
 use crate::handshake::fingerprint;
 use crate::identity::Identity;
+use crate::peer_identity::{self, PeerIdentity};
 use crate::util::{hex, unhex};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -125,7 +126,13 @@ pub struct HostConfig {
 
 impl HostConfig {
     pub fn parse(text: &str) -> Result<HostConfig, String> {
-        serde_json::from_str(text).map_err(|e| e.to_string())
+        let mut config: Self = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        config.prune_identities()?;
+        Ok(config)
+    }
+
+    fn prune_identities(&mut self) -> Result<(), String> {
+        peer_identity::prune(&mut self.extra, || self.paired_viewers.iter().filter_map(PairedViewer::key_bytes).collect()).map_err(|e| e.to_string())
     }
 
     /// Missing file = defaults; an unreadable or invalid file is an error (never overwritten).
@@ -142,7 +149,9 @@ impl HostConfig {
     /// open on Windows). The temp file is removed on any failure; `path` is either the old file
     /// or the complete new one.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())? + "\n";
+        let mut config = self.clone();
+        config.prune_identities()?;
+        let text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())? + "\n";
         replace_private(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
     }
 
@@ -152,6 +161,7 @@ impl HostConfig {
 
     /// Adds or refreshes (same key → new name and date) a viewer.
     pub fn add(&mut self, name: &str, key: &[u8; 32], at: SystemTime) {
+        peer_identity::remove(&mut self.extra, key);
         self.paired_viewers.retain(|v| v.key_bytes().as_ref() != Some(key));
         self.paired_viewers.push(PairedViewer { name: display_name(name), key: hex(key), paired: iso8601(at) });
     }
@@ -163,8 +173,29 @@ impl HostConfig {
         let hit = |v: &PairedViewer| v.key.eq_ignore_ascii_case(w) || v.name.to_lowercase() == w.to_lowercase();
         let removed: Vec<PairedViewer> = self.paired_viewers.iter().filter(|v| hit(v)).cloned().collect();
         self.paired_viewers.retain(|v| !hit(v));
+        for key in removed.iter().filter_map(PairedViewer::key_bytes) {
+            if !self.is_paired(&key) {
+                peer_identity::remove(&mut self.extra, &key);
+            }
+        }
         removed
     }
+}
+
+/// Read fresh for an identity decision, bypassing TrustStore's last-good fallback.
+pub fn peer_identity(path: &Path, key: &[u8; 32]) -> Result<Option<PeerIdentity>, String> {
+    peer_identity::read(&HostConfig::load(path)?.extra, key).map_err(|e| e.to_string())
+}
+
+/// No wait on either the TrustStore mutex or another process.
+pub fn try_learn_identity(path: &Path, key: &[u8; 32], public: &[u8; crate::mldsa::PUBLIC]) -> Result<bool, String> {
+    let Some(_lock) = peer_identity::try_lock(&path.with_extension("json.lock")).map_err(|e| e.to_string())? else { return Ok(false) };
+    let mut config = HostConfig::load(path)?;
+    if !config.is_paired(key) || !peer_identity::learn(&mut config.extra, key, public).map_err(|e| e.to_string())? {
+        return Ok(false);
+    }
+    config.save(path)?;
+    Ok(true)
 }
 
 /// Writes and syncs `bytes` to a new file next to `path` with a unique name (never shared with
