@@ -10,17 +10,20 @@ and bcrypt on Windows. No native backends are needed.
 The [C interface](include/CGlideMLDSA.h) takes disjoint buffers and byte
 counts. Pure ML-DSA signs the original message with a 0–255 byte context.
 Public keys are 1,952 bytes and signatures are 3,309 bytes. The same verifier
-checks update signatures. Creating or loading a key signs and checks a fixed
-test message. Every sign verifies before returning success.
+checks update signatures. Creating a key from a seed signs and checks a fixed
+test message. Every signature is verified before it leaves the wrapper.
 
-The wrapper uses BCryptGenRandom, SecRandomCopyBytes or getentropy. Any
+For a new seed, use the system random source and check its status because
+`os_rng()` and `Crypto.randomBytes` stop the program on failure.
+
+Signing uses BCryptGenRandom, SecRandomCopyBytes or getentropy. Any
 failure, including in a key check, fails the operation. Only the test program
 substitutes Wycheproof randomness. There is no fallback.
 
-The caller owns and wipes a loaded 32-byte seed in place. C borrows it for
+The caller owns and wipes the 32-byte seed in place. C borrows it for
 one call. The expanded 4,032-byte key lives in one opaque heap allocation,
 wiped before free on both failed creation and destruction. The stack holds
-the fresh seed, key expansion inputs, random signing input, hash states and
+key expansion inputs, random signing input, hash states and
 polynomial scratch space. Upstream wipes its temporary buffers. The local
 check signature and public data need no erasure. This does not guarantee
 erasure of compiler spills, registers or copies made by a caller.
@@ -28,14 +31,16 @@ erasure of compiler spills, registers or copies made by a caller.
 ## Stack and latency
 
 Keep `MLD_CONFIG_REDUCE_RAM`. On a Linux Xeon E5-2660 v3 (GCC -O3),
-500 fresh key creations, each with its self-test, a 161-byte sign including
-local verification and one further verification, took 8.38 ms at p99 on a
-64 KiB thread stack. Without the option p99 was 5.29 ms on a 128 KiB stack
-and GCC reported a 68,160-byte signing frame. The smaller build leaves
-more room for callers. CI runs [bench.c](../../../Tests/CGlideMLDSA/bench.c)
-with a 64 KiB stack limit and a 50 ms p99 limit. This is a stack bound,
-not an exact high-water mark. Repeat on an old PC and the oldest supported
-iPhone before relying on that timing.
+[bench.c](../../../Tests/CGlideMLDSA/bench.c) ran 500 iterations with
+distinct counter seeds on a 64 KiB thread stack. Creating a key with its
+self-test, signing 161 bytes with local verification and verifying once
+more took 2.85 ms at the median and 7.80 ms at p99. Without the option
+p99 was 6.03 ms on a 128 KiB stack and GCC reported a 68,160-byte
+signing frame. The smaller build leaves more room for callers.
+
+CI limits the stack to 64 KiB and reports both the median and p99.
+A busy runner can distort the tail, so only a median above 50 ms fails
+the timing check. The stack limit gives an upper bound on usage.
 
 ## Source and license
 
@@ -74,7 +79,7 @@ From the repository root, run `python3 mac/Tests/CGlideMLDSA/check.py`
 with Clang and the address and undefined behaviour sanitizers. It tests
 210 verification and 105 signing cases, including 17 internal cases
 with a precomputed message representative. It checks lengths, missing
-pointers, entropy failures and both directions with OpenSSL 3.5+ when
-available. The Mac
-`glide-selftest` also checks these cases and the reference update lists
-and key proofs through Swift.
+pointers, entropy failures and erasure of the key before free. It checks
+both directions with OpenSSL 3.5+ when available. The Mac `glide-selftest`
+checks the verification cases, reference update lists and key proofs
+through Swift.

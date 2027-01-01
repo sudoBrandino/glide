@@ -88,13 +88,12 @@ int glide_mldsa65_sign(const GlideMLDSA65Key *key,
 GlideMLDSA65Key *glide_mldsa65_create(void *public_key, size_t public_key_size,
                                      const void *seed, size_t seed_size) {
     if (!public_key || public_key_size != GLIDE_MLDSA65_PUBLIC_KEY_SIZE ||
-        seed_size != (seed ? GLIDE_MLDSA65_SEED_SIZE : 0)) {
+        !seed || seed_size != GLIDE_MLDSA65_SEED_SIZE) {
         return NULL;
     }
     GlideMLDSA65Key *key = malloc(sizeof(*key));
     if (!key) return NULL;
-    int status = seed ? glide65_keypair_internal(key->public_key, key->secret, seed)
-                      : glide65_keypair(key->public_key, key->secret);
+    int status = glide65_keypair_internal(key->public_key, key->secret, seed);
     static const uint8_t check[] = "Glide ML-DSA-65 key check";
     uint8_t signature[GLIDE_MLDSA65_SIGNATURE_SIZE];
     if (status != 0 || !glide_mldsa65_sign(key, check, sizeof(check) - 1, NULL, 0,

@@ -90,7 +90,8 @@ yesterday's list for up to a year. A shorter limit would mean signing every few 
 ## A second signature on the list
 
 **No release or app uses this format yet.** The Python reference and the `paired` section of
-[`update-vectors.json`](../update-vectors.json) describe how to read it. The existing file stays as it is.
+[`update-vectors.json`](../update-vectors.json) describe how to read it. The signing tool can make it, but does so only
+for a release whose key file has two complete pairs. The existing file stays as it is.
 
 The Mac app contains the reader, but its key file is still read as one with single keys, so it asks for
 `glide-update.txt` and needs one signature. `AppUpdates.read` in `mac/Sources/glide-host/Updates.swift` is
@@ -153,6 +154,22 @@ spare moves up. The settings hold both, and a second store also holds withdrawal
 
 The spare can therefore offer a lower version than the first key showed if it is newer than the
 running version. A list's age alone can rule out “nothing newer” but cannot rule out a newer version.
+
+### Which file a copy asks for
+
+Its name belongs to the key set in the copy: `glide-update.txt` for the first one, `glide-update-2.txt` for the second, and so on.
+[`packaging/update-key-sets.txt`](../../packaging/update-key-sets.txt) has every set that was ever in a release, one line each. **Every release has
+a file under every name in it.** If a set knows the signer, its file is the new list. If not, it is the last list that this set
+can read, unchanged, from the release before. Such a copy finds an older version there, which it can still install, and asks
+for the next name from then on. With the new list under one name only, a copy that missed two changes of keys
+would stay where it is.
+
+### Making and publishing it
+
+`release` signs a list only after it has checked the release and the maintainer has typed the version, with both signatures or
+none. It keeps both files before it uploads them one by one, so that after an upload that broke off the same bytes can be
+uploaded again. `publish` looks at the draft as it is at that moment, not as it was when it was signed. It has the finished programs started on
+GitHub's machines, by jobs without rights, and accepts only a run for the same commit and the same bytes. If anything has changed at the end, it stops.
 
 The Python vectors and self-test need OpenSSL 3.5 or newer with ML-DSA-65 and the packages in
 `tools/requirements.txt`. Only the test fixtures use deterministic ML-DSA signatures so the file
@@ -371,7 +388,8 @@ own. The first signs the releases, the second is the spare and signs nothing unt
 
 `tools/glide_update.py release` signs on that computer (recommended). It compares the keys in the release's commit
 with the maintainer's own, in 1Password or in `public.txt` next to the key: the same names and keys in the same order, or nothing is signed. Then neither a
-stolen token nor a server is enough. The workflow `update-list.yml` can do the same with the key in an environment
+stolen token nor a server is enough. `publish` then looks at the finished draft once more, tries the finished programs with the
+list, and publishes it. The workflow `update-list.yml` can do the same with the key in an environment
 `update-signing`. It is off until the variable `GLIDE_UPDATE_SIGNING` says `on`. A workflow that names an
 environment that doesn't exist makes GitHub create one **without protection**, which is why the job waits for the
 variable and not only for the key.
