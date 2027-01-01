@@ -1,4 +1,4 @@
-//! Ordinary sessions (§2.8). Proofs are advisory. Framing and the original
+//! Ordinary sessions (§2.8). Proofs are advisory. Framing and the applicable
 //! handshake deadline still apply even when a signature is bad.
 use crate::crypto::{Opener, TAG_LEN};
 use crate::handshake::{HFS_VERSION, VIEWER_FLAG_PAIR_REQUEST};

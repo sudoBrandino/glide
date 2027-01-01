@@ -728,13 +728,42 @@ fn handshake_timeout(e: &std::io::Error) -> bool {
     e.get_ref().is_some_and(|cause| cause.is::<HandshakeTimeout>())
 }
 
+#[derive(Debug)]
+struct SlowConnection;
+
+impl std::fmt::Display for SlowConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the host answered, but the connection is too slow")
+    }
+}
+
+impl std::error::Error for SlowConnection {}
+
+/// After the host's selection, keep network fallback but don't wake it.
+fn after_answer(e: std::io::Error) -> ConnectError {
+    use std::io::ErrorKind::{TimedOut, WouldBlock};
+    match e.kind() {
+        TimedOut | WouldBlock => ConnectError::slow(),
+        _ => ConnectError::Io(e),
+    }
+}
+
 impl ConnectError {
+    pub(crate) fn slow() -> Self {
+        Self::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, SlowConnection))
+    }
+
+    pub(crate) fn slow_connection(&self) -> bool {
+        matches!(self, Self::Io(e) if e.get_ref().is_some_and(|cause| cause.is::<SlowConnection>()))
+    }
+
     /// Local diagnostics, separate from the status card. Resolver input and transport errors can
     /// include an address, a full link or server-supplied text. Keep only their kind and OS code.
     pub fn log_reason(&self) -> String {
         use crate::away::{viewer::NoCall, NoLine};
         match self {
             Self::Resolve(_) => "address lookup failed".into(),
+            Self::Io(_) if self.slow_connection() => "host answered but connection timed out".into(),
             Self::Io(e) if handshake_timeout(e) => "handshake timed out".into(),
             Self::Io(e) | Self::Crypto(CryptoError::Io(e)) => io_reason(e),
             Self::Away { why, silent } => {
@@ -794,7 +823,7 @@ impl ConnectError {
     pub fn nobody_there(&self) -> bool {
         match self {
             ConnectError::Resolve(_) => true,
-            ConnectError::Io(e) => e.kind() != std::io::ErrorKind::ConnectionRefused && !handshake_timeout(e),
+            ConnectError::Io(e) => e.kind() != std::io::ErrorKind::ConnectionRefused && !handshake_timeout(e) && !self.slow_connection(),
             ConnectError::Away { why, silent } => *silent && !why.shows_it_is_on(),
             _ => false,
         }
@@ -814,6 +843,7 @@ impl ConnectError {
             ConnectError::Resolve(addr) => format!("Can't find {addr}. Check the spelling or use the computer's IP address"),
             ConnectError::Io(e) => match e.kind() {
                 ErrorKind::ConnectionRefused => format!("{host} refused the connection. Open Glide there, check “Allow this computer to be controlled” and verify the port"),
+                ErrorKind::TimedOut if self.slow_connection() => format!("{host} answered, but the connection is too slow"),
                 ErrorKind::TimedOut if handshake_timeout(e) => {
                     format!("{host} accepted the connection but never started the handshake. Check that its firewall allows Glide")
                 }
@@ -974,6 +1004,16 @@ pub(crate) fn write_handshake(mut s: &TcpStream, mut data: &[u8], until: Instant
 /// Shared by every viewer path and the update probe. The optional XXhfs exchange uses the
 /// original deadline. Neither pattern sends the viewer's static identity until msg3.
 pub(crate) fn read_host_key(stream: &mut TcpStream, hs: &mut ViewerHandshake, preauth: Instant) -> Result<([u8; 32], crate::handshake::HostInfo), ConnectError> {
+    read_host_reply(stream, hs, preauth, &|_| {})
+}
+
+pub(crate) enum Progress {
+    Answered,
+    Proofs(Duration),
+    Pairing,
+}
+
+fn read_host_reply(stream: &mut TcpStream, hs: &mut ViewerHandshake, preauth: Instant, progress: &dyn Fn(Progress)) -> Result<([u8; 32], crate::handshake::HostInfo), ConnectError> {
     if let Err(e) = write_handshake(stream, &hs.first_flight(), preauth) {
         // Already closed by the peer (e.g. a connection the Mac gave up on while it waited in
         // the listen backlog): like closing before the preamble, nothing came from the host.
@@ -1004,11 +1044,12 @@ pub(crate) fn read_host_key(stream: &mut TcpStream, hs: &mut ViewerHandshake, pr
         Err(HsError::Status { version, status }) => return Err(ConnectError::Refused { status, version }),
         Err(e) => return Err(ConnectError::Handshake(e)),
     };
+    progress(Progress::Answered);
     if let Some(msg1) = extra {
-        write_handshake(stream, &msg1, preauth)?;
+        write_handshake(stream, &msg1, preauth).map_err(after_answer)?;
     }
     let msg2 = read_msg2_frame(&mut timed(stream, preauth), version).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::InvalidData { ConnectError::Protocol(e.to_string()) } else { ConnectError::Io(e) }
+        if e.kind() == std::io::ErrorKind::InvalidData { ConnectError::Protocol(e.to_string()) } else { after_answer(e) }
     })?;
     hs.read_msg2(&msg2, version).map_err(ConnectError::Handshake)
 }
@@ -1088,7 +1129,10 @@ fn timed<R: HasSocket>(r: &mut R, until: Instant) -> Timed<'_, R> {
 /// Keep the wire type for diagnostics. Never format a decoded message, even on a pairing error:
 /// it could be a nonce, clipboard data, a file or a meeting point link.
 fn read_host_msg(opener: &mut Opener, r: &mut BufReader<TcpStream>, buf: &mut Vec<u8>, max: usize, until: Instant) -> Result<(HostMsg, u8), ConnectError> {
-    read_host_record(opener, timed(r, until), buf, max)
+    read_host_record(opener, timed(r, until), buf, max).map_err(|e| match e {
+        ConnectError::Io(e) => after_answer(e),
+        other => other,
+    })
 }
 
 fn read_host_record(opener: &mut Opener, mut reader: impl Read, buf: &mut Vec<u8>, max: usize) -> Result<(HostMsg, u8), ConnectError> {
@@ -1104,7 +1148,7 @@ fn read_host_record(opener: &mut Opener, mut reader: impl Read, buf: &mut Vec<u8
 fn proof_error(reason: &'static str) -> ConnectError {
     crate::viewer_log!("identity: {reason}");
     match reason {
-        proof::DEADLINE => ConnectError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, reason)),
+        proof::DEADLINE => ConnectError::slow(),
         _ => ConnectError::Protocol(reason.into()),
     }
 }
@@ -1113,7 +1157,7 @@ fn read_host_proof(reader: impl Read, opener: &mut Opener) -> Result<Incoming, C
     proof::receive(reader, opener, Role::Host).map_err(|e| match e {
         proof::ReceiveError::Io(e) => {
             crate::viewer_log!("identity: reading host proof failed ({})", io_reason(&e));
-            ConnectError::Io(e)
+            after_answer(e)
         }
         proof::ReceiveError::Protocol(reason) => proof_error(reason),
     })
@@ -1325,12 +1369,12 @@ impl Connection {
 
     /// `from_stream` for one of two attempts at once.
     pub fn from_stream_in_turn(stream: TcpStream, auth: &Auth, hello: &ClientMsg, turn: &Turn) -> Result<Connection, ConnectError> {
-        Self::handshake(stream, auth, hello, HANDSHAKE_TIMEOUT, &|| {}, None, turn)
+        Self::handshake(stream, auth, hello, HANDSHAKE_TIMEOUT, &|_| {}, None, turn)
     }
 
     /// Like `from_stream`, with an explicit pre-auth deadline. Everything up to the first
     /// authenticated host record (ServerHello, or PairReveal with a valid commitment) must arrive
-    /// within `read_timeout` of wall-clock time, enforced through the socket read timeout (on
+    /// within `read_timeout` (plus three seconds for negotiated proofs), enforced through the socket read timeout (on
     /// Windows, shutting a socket down from another thread does not interrupt a blocked recv()).
     /// Only once the host has proven its pairing commitment does the user prompt start; it has its
     /// own total deadline (`PAIRING_TIMEOUT`), and `on_pairing` runs then (listen mode lifts its
@@ -1344,22 +1388,27 @@ impl Connection {
         on_pairing: &dyn Fn(),
         inbound: Option<std::net::IpAddr>,
     ) -> Result<Connection, ConnectError> {
-        Self::handshake(stream, auth, hello, read_timeout, on_pairing, inbound, &Turn::default())
+        let progress = |step| {
+            if matches!(step, Progress::Pairing) {
+                on_pairing();
+            }
+        };
+        Self::handshake(stream, auth, hello, read_timeout, &progress, inbound, &Turn::default())
     }
 
-    fn handshake(
+    pub(crate) fn handshake(
         mut stream: TcpStream,
         auth: &Auth,
         hello: &ClientMsg,
         read_timeout: Duration,
-        on_pairing: &dyn Fn(),
+        progress: &dyn Fn(Progress),
         inbound: Option<std::net::IpAddr>,
         turn: &Turn,
     ) -> Result<Connection, ConnectError> {
         stream.set_nodelay(true).map_err(ConnectError::Io)?;
         let preauth = Instant::now() + read_timeout.min(HANDSHAKE_TIMEOUT).max(Duration::from_millis(50));
         let mut hs = ViewerHandshake::new(auth.identity.secret(), &auth.name, None, None);
-        let (host_key, info) = read_host_key(&mut stream, &mut hs, preauth)?;
+        let (host_key, info) = read_host_reply(&mut stream, &mut hs, preauth, progress)?;
         // Who may call this computer isn't about an address: only the pin counts there.
         let known = if inbound.is_none() { &auth.known } else { &Default::default() };
         let verdict = crate::pins::judge(&host_key, auth.pinned.as_ref(), known, auth.request_pairing);
@@ -1384,6 +1433,15 @@ impl Connection {
             _ => None,
         };
         let flags = if pairing { VIEWER_FLAG_PAIR_REQUEST } else if signer.is_some() { proof::SESSION } else { 0 };
+        // Only a pinned revision 3 exchange pays for two extra 5,283-byte records.
+        // Never restart the clock or revive an attempt that lost its turn.
+        let mut preauth = preauth;
+        if signer.is_some() {
+            proof::in_time(preauth).map_err(proof_error)?;
+            let extra = Duration::from_secs(3);
+            preauth += extra;
+            progress(Progress::Proofs(extra));
+        }
         let mut out = hs.write_msg3(flags);
         let n_v = hs.nonce();
         let est = hs.finish();
@@ -1409,7 +1467,7 @@ impl Connection {
         if !pairing {
             out.extend(sealer.seal(&hello.encode()));
         }
-        write_handshake(&stream, &out, preauth)?;
+        write_handshake(&stream, &out, preauth).map_err(after_answer)?;
         let mut reader = BufReader::with_capacity(1 << 20, stream.try_clone().map_err(ConnectError::Io)?);
         let mut buf = Vec::new();
         let mut hello_deadline = preauth;
@@ -1428,7 +1486,7 @@ impl Connection {
                 return Err(ConnectError::PairingFailed("the host's pairing nonce doesn't match its commitment".into()));
             }
             // The host has committed to this pairing: now (and only now) involve the user.
-            on_pairing();
+            progress(Progress::Pairing);
             let pairing_deadline = Instant::now() + PAIRING_TIMEOUT;
             let prompt = PairPrompt {
                 code: sas_text(sas_code(&est.handshake_hash, &n_v, &n_h)),
@@ -1497,7 +1555,7 @@ impl Connection {
             }
             crate::viewer_log!("pairing: confirmed on both computers");
             hello_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-            stream.write_all(&sealer.seal(&hello.encode()))?;
+            stream.write_all(&sealer.seal(&hello.encode())).map_err(after_answer)?;
         }
 
         if let Some((signer, transcript, entry)) = exchange {
@@ -1901,11 +1959,15 @@ pub(crate) mod tests {
             for prefix in [&[][..], &(2 + crate::crypto::TAG_LEN as u32).to_le_bytes()[..]] {
                 let reader = prefix.chain(Failed(kind));
                 let error = read_host_proof(reader, &mut open).err().unwrap();
-                assert!(error.nobody_there());
-                assert!(matches!(error, ConnectError::Io(e) if e.kind() == kind));
+                assert!(!error.is_final() && crate::find_again::worth_looking(&error));
+                assert_eq!(error.nobody_there(), kind == ErrorKind::ConnectionReset);
+                if kind != ErrorKind::ConnectionReset {
+                    assert!(error.user_message("Studio").contains("answered, but"));
+                }
             }
         }
-        assert!(matches!(proof_error(proof::in_time(Instant::now()).unwrap_err()), ConnectError::Io(e) if e.kind() == ErrorKind::TimedOut));
+        let expired = proof_error(proof::in_time(Instant::now()).unwrap_err());
+        assert!(!expired.nobody_there() && !expired.is_final() && expired.slow_connection());
         assert!(matches!(read_host_proof(&[0; 4][..], &mut open), Err(ConnectError::Protocol(_))));
     }
 
@@ -2389,6 +2451,7 @@ pub(crate) mod tests {
         let ui = TestUi::new(true);
         let (r, took, lifted) = connect_with(c, ui.clone(), Duration::from_millis(300));
         assert!(matches!(r, Err(ConnectError::Io(ref e)) if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock), "{:?}", r.err());
+        assert!(!r.as_ref().err().unwrap().nobody_there());
         assert!(took < HANDSHAKE_TIMEOUT, "pre-auth deadline enforced ({took:?})");
         assert!(!lifted && ui.shown.lock().unwrap().is_empty(), "no pairing phase, no prompt");
         // 2. oversized first record: rejected by size before it is read

@@ -23,7 +23,7 @@ fn no_call(why: NoCall) -> ConnectError {
 
 /// The error to show when neither way worked.
 fn worse(home: ConnectError, away: ConnectError, learned: bool) -> ConnectError {
-    let answered = matches!(home, ConnectError::HostKeyChanged { .. } | ConnectError::Refused { .. } | ConnectError::HostIsV1 | ConnectError::Rejected(_));
+    let answered = home.slow_connection() || matches!(home, ConnectError::HostKeyChanged { .. } | ConnectError::Refused { .. } | ConnectError::HostIsV1 | ConnectError::Rejected(_));
     // A server that this computer uses, but maybe not the other one.
     let guess = !learned && matches!(away, ConnectError::Away { why: NoCall::NotThere, .. });
     if !away.is_final() && (answered || guess) {
@@ -300,6 +300,7 @@ mod tests {
         // Whether anything answered stays known: a computer that is asleep can be woken.
         let silence = || ConnectError::Io(std::io::ErrorKind::TimedOut.into());
         for learned in [true, false] {
+            assert!(both(ConnectError::slow, nobody, learned).slow_connection());
             assert!(both(silence, nobody, learned).nobody_there());
             assert!(!both(refused, nobody, learned).nobody_there());
         }

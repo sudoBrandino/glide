@@ -76,6 +76,45 @@ fn reverse_connection_proves_both_keys_without_pairing() {
 }
 
 #[test]
+fn reverse_listener_waits_longer_for_server_hello_only_with_both_proofs() {
+    use crate::peers::{accept_admitted, Backoff};
+    for (host_on, viewer_on) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut h, mut a, _) = peers();
+        if !host_on {
+            Arc::get_mut(&mut h).unwrap().identity.proofs = None;
+        }
+        if !viewer_on {
+            a.identity.proofs = None;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let host = thread::spawn(move || {
+            let mut au = accept(TcpStream::connect(address).unwrap(), address.ip(), &h).unwrap();
+            thread::sleep(Duration::from_millis(900));
+            if host_on && viewer_on {
+                let config = crate::protocol::VideoConfig {
+                    width: 1920, height: 1080, codec: crate::protocol::Codec::H264, chroma: 0, color: 0, scale: 1.5,
+                };
+                let reply = HostMsg::ServerHello { version: 2, host_name: "host".into(), config };
+                (&au.stream).write_all(&au.sealer.seal(&reply.encode())).unwrap();
+                let _ = au.opener.read_record(&mut au.stream, &mut Vec::new());
+            }
+        });
+        let result = accept_admitted(
+            &listener, &a, &files(), &std::sync::atomic::AtomicBool::new(false), &Vec::new,
+            &mut Backoff::default(), Duration::from_millis(600),
+        );
+        if host_on && viewer_on {
+            result.unwrap().unwrap().0.stop();
+        } else {
+            let err = result.err().unwrap();
+            assert!(err.slow_connection() && !err.nobody_there() && !err.is_final(), "{err:?}");
+        }
+        host.join().unwrap();
+    }
+}
+
+#[test]
 fn racing_routes_exchange_proofs_only_on_the_winner() {
     let (h, a, _) = peers();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

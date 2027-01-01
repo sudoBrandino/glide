@@ -16,7 +16,7 @@
 //! closed before the host sent a single byte (one the Mac gave up on in the listen backlog).
 //! Counting those blocked the real Mac exactly when the user opened its pairing window.
 
-use crate::net::{Auth, ConnectError, Connection};
+use crate::net::{Auth, ConnectError, Connection, Progress, Turn};
 use crate::protocol::ClientMsg;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -508,17 +508,9 @@ pub fn accept_admitted_within(
         eprintln!("host connected from {peer}");
         let timer = PreAuthDeadline::arm(&stream, deadline);
         // Pairing (authenticated, waits for the user) lifts the pre-auth deadline.
-        let res = Connection::from_stream_timeout(
-            stream,
-            auth,
-            hello,
-            deadline,
-            &|| {
-                timer.disarm();
-            },
-            Some(ip),
-        );
-        let timed_out = timer.disarm();
+        let res = Connection::handshake(stream, auth, hello, deadline, &|p| timer.progress(p), Some(ip), &Turn::default());
+        let (timed_out, answered) = timer.disarm();
+        let timeout = || if answered { ConnectError::slow() } else { ConnectError::Protocol("handshake timed out".into()) };
         match res {
             Ok(c) if !timed_out => {
                 backoff.succeeded_in(ip, exact);
@@ -527,15 +519,15 @@ pub fn accept_admitted_within(
             Ok(c) => {
                 c.stop();
                 let d = backoff.failed_in(ip, exact, Instant::now(), weight);
-                eprintln!("handshake from {peer} exceeded {deadline:?}; refusing {ip} for {d:?}");
-                return Err(ConnectError::Protocol("handshake timed out".into()));
+                eprintln!("handshake from {peer} timed out; refusing {ip} for {d:?}");
+                return Err(timeout());
             }
             Err(e) => {
                 let e = match e {
                     // The deadline fired and shut the socket down: whatever the read reports (a
                     // timeout on macOS/Windows, end of file on Linux, which would read as "v1
                     // host"), the peer was too slow. Always a failed attempt.
-                    _ if timed_out => ConnectError::Protocol(format!("handshake timed out after {deadline:?}")),
+                    _ if timed_out => timeout(),
                     // Not the address pinned for the Mac and not its key: just some other host,
                     // not a reason for a "HOST KEY CHANGED" alarm.
                     ConnectError::HostKeyChanged { presented, .. } if roaming => ConnectError::Protocol(format!(
@@ -560,37 +552,51 @@ pub fn accept_admitted_within(
 /// Closes a socket if the handshake hasn't finished by the deadline (a slow-drip peer could
 /// otherwise stretch the per-read timeout indefinitely while blocking the listener).
 struct PreAuthDeadline {
-    state: Arc<Mutex<(bool, bool)>>, // (done, fired)
+    state: Arc<Mutex<Watch>>,
+}
+
+struct Watch {
+    end: Instant,
+    answered: bool,
+    done: bool,
+    fired: bool,
 }
 
 impl PreAuthDeadline {
     fn arm(stream: &std::net::TcpStream, after: Duration) -> PreAuthDeadline {
-        let state = Arc::new(Mutex::new((false, false)));
+        let state = Arc::new(Mutex::new(Watch { end: Instant::now() + after, answered: false, done: false, fired: false }));
         if let Ok(s) = stream.try_clone() {
             let st = state.clone();
-            let end = Instant::now() + after;
-            std::thread::spawn(move || {
-                while Instant::now() < end {
-                    if st.lock().unwrap().0 {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
+            std::thread::spawn(move || loop {
                 let mut g = st.lock().unwrap();
-                if !g.0 {
-                    g.1 = true;
-                    let _ = s.shutdown(std::net::Shutdown::Both);
+                if g.done {
+                    return;
                 }
+                if Instant::now() >= g.end {
+                    g.fired = true;
+                    let _ = s.shutdown(std::net::Shutdown::Both);
+                    return;
+                }
+                drop(g);
+                std::thread::sleep(Duration::from_millis(20));
             });
         }
         PreAuthDeadline { state }
     }
 
-    /// Stop the timer; returns true if it already fired (the socket was shut down).
-    fn disarm(&self) -> bool {
+    fn progress(&self, step: Progress) {
         let mut g = self.state.lock().unwrap();
-        g.0 = true;
-        g.1
+        match step {
+            Progress::Answered => g.answered = true,
+            Progress::Proofs(extra) => g.end += extra,
+            Progress::Pairing => g.done = true,
+        }
+    }
+
+    fn disarm(&self) -> (bool, bool) {
+        let mut g = self.state.lock().unwrap();
+        g.done = true;
+        (g.fired, g.answered)
     }
 }
 
