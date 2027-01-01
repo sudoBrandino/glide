@@ -50,6 +50,15 @@ public final class SecureChannel: @unchecked Sendable {
     private static let viewerProofExtra: TimeInterval = 3
     package var hostAnswered: Bool { sendLock.withLock { answered } }
 
+    /// Message 2 proved this key. Teardown can run before the write of message 3 completes.
+    func judgeHost(_ key: Data, pinned: Data?, known: Set<Data>, pairAsked: Bool) -> Pins.Verdict {
+        sendLock.withLock {
+            let verdict = Pins.judge(key, pinned: pinned, known: known, pairAsked: pairAsked)
+            if verdict == .known { knownHost = key }
+            return verdict
+        }
+    }
+
     /// Pin the new address on the first answer or at teardown. An earlier
     /// settings write would invalidate the pending proof's pairing snapshot.
     package func takeKnownHost() -> Data? {
@@ -477,7 +486,7 @@ public final class SecureChannel: @unchecked Sendable {
             do {
                 let (key, info) = try result.get()
                 if proofs.validate { _ = try IdentityProof.negotiated(version: info.version, host: info.flags, viewer: 0) }
-                let verdict = Pins.judge(key, pinned: pinned, known: known, pairAsked: requestPairing)
+                let verdict = judgeHost(key, pinned: pinned, known: known, pairAsked: requestPairing)
                 if verdict == .refused { completion(.failure(ViewerFailure.hostKeyChanged(pinned: pinned ?? Data(), presented: key))); return }
                 let pairing = verdict == .pair
                 if pairing && requireOpenPairingWindow && !info.pairingOpen {
@@ -495,10 +504,6 @@ public final class SecureChannel: @unchecked Sendable {
                         let est = try v.finish()
                         writeRaw(third) { [self] error in
                             if let error { completion(.failure(error)); return }
-                            // Signing can fail before the viewer gets a successful completion.
-                            if verdict == .known {
-                                sendLock.withLock { if !closed && !finishing { knownHost = key } }
-                            }
                             if proofs.signer != nil { identityPeer = key }
                             handshakeVersion = info.version
                             sendCipher = RecordCipher(key: est.sendKey)

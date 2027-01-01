@@ -424,6 +424,20 @@ final class IdentityProofTests: XCTestCase {
         return ch
     }
 
+    func testCloseAfterHostVerdictBeforeMessageThreeCompletes() {
+        func check(_ verdict: Pins.Verdict, pinned: Data?, pairAsked: Bool = false) {
+            let ch = channel(.off, key: v)
+            XCTAssertEqual(ch.judgeHost(h, pinned: pinned, known: [h], pairAsked: pairAsked), verdict)
+            ch.close()
+            XCTAssertEqual(ch.takeKnownHost(), verdict == .known ? h : nil)
+            XCTAssertNil(ch.takeKnownHost())
+        }
+        check(.known, pinned: nil)
+        check(.paired, pinned: h)
+        check(.pair, pinned: nil, pairAsked: true)
+        check(.refused, pinned: v)
+    }
+
     func testViewerProofTimeIncludesHelloAndDoesNotRestartTheClock() throws {
         let route = SessionProofs.viewer(at: try directory(), signer: try signer(v), log: { _ in })
         let ch = channel(route, key: v, deadline: 5)
