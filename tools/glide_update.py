@@ -739,8 +739,9 @@ class OnePassword:
         accounts = self._json(ask("account", "list", "--format", "json"))
         mine = [a for a in accounts if account in (None, a["url"], a["account_uuid"], a["user_uuid"])]
         if len(mine) != 1:
-            raise SystemExit(f"error: {len(mine)} accounts of 1Password fit, not one. " + ("Choose with --account: " + ", ".join(sorted(a["url"] for a in accounts)) if accounts
-                             else "In its app: Settings → Developer → Integrate with 1Password CLI"))
+            choices = sorted(f"{a['account_uuid']} ({a['email']})" for a in accounts)
+            help_text = "Choose with --account: " + ", ".join(choices) if choices else "In its app: Settings → Developer → Integrate with 1Password CLI"
+            raise SystemExit(f"error: {len(mine)} accounts of 1Password fit, not one. {help_text}")
         self.account, self.address = mine[0]["account_uuid"], mine[0]["url"]
         self.ask = lambda *args, **more: ask(*args, "--account", self.account, **more)
         self.keys, where = ssh_public_halves(self.ask)
@@ -809,12 +810,15 @@ class OnePassword:
             raise SystemExit(f"error: “{found[0]['title']}” is in the archive of 1Password. Take it out again: it must be {self.lost(ed)}")
         return found[0], self._field(found[0], "mldsa65", size=ML_KEY)
 
+    def retry(self, ed):
+        return f"Wait a few minutes and run the same command on this Mac again. Look for {self.lost(ed)}."
+
     def create(self, ed, public, seed, remember=None):
         """A new item, found again as `find` will find it from now on. The seed goes through a pipe."""
         field = lambda label, raw, kind="STRING": {"id": label, "label": label, "type": kind, "value": b64(raw)}
         item = {"title": self.title(ed), "category": "SECURE_NOTE", "tags": [self.TAG],
                 "fields": [field("ed25519", ed), field("mldsa65", public), field("seed", seed, "CONCEALED")]}
-        again = f"Wait a minute and run the same command again: it looks for the item first and goes on with it. It is {self.lost(ed)}"
+        again = self.retry(ed)
         try:
             made = json.loads(self.ask("item", "create", "-", "--vault", self.vault, "--format", "json", input=json.dumps(item).encode()))["id"]
         except (SystemExit, KeyboardInterrupt, ValueError, KeyError, TypeError):
@@ -1184,8 +1188,7 @@ def made_public(program, seed):
         raise SystemExit("error: OpenSSL made no public key from this seed") from None
 
 
-RESOLVE = ("Check 1Password after sync, including the archive and Recently Deleted. Restore the matching item or note and retry. "
-           "Only if you have confirmed creation failed, move the creating- folder aside by hand (docs/RELEASING.md, “The second kind of key”).")
+RESOLVE = "For recovery see docs/RELEASING.md, “The second kind of key”."
 
 
 def sync_folder(path):
@@ -1232,7 +1235,7 @@ class Creation:
         folder = self.pending if pending else self.done
         if not os.path.lexists(folder):
             return self.store.find(self.ed)
-        problem = f"Look for {self.store.lost(self.ed)}. See {folder}. {RESOLVE}"
+        problem = f"Look for {self.store.lost(self.ed)}. See {folder}. Restore the matching item or note. {RESOLVE}"
         try:
             with open(os.path.join(folder, "item.json")) as f:
                 self.note = n = json.load(f)
@@ -1246,8 +1249,14 @@ class Creation:
         except (OSError, ValueError, KeyError, TypeError):
             raise SystemExit(f"error: missing, damaged or mismatched creation note. {problem}") from None
         found = self.store.find(self.ed)
+        if not found and n["item"] is None:
+            raise SystemExit(f"error: no matching item for the creation at {n['when']} (ID unknown). Wait an hour, then look for {self.store.lost(self.ed)} "
+                             "on 1Password.com in all vaults, the Archive and Recently Deleted. Before merging the public files, only if the item is absent "
+                             "and this is the only creating- folder, run mv ~/.glide-update/creating-* ~/Desktop/ and retry on this Mac. "
+                             "A late item can leave two, which the tool detects.")
         if not found or n["item"] not in (None, found[0]["id"]) or n["mldsa65"] != b64(found[1]):
-            raise SystemExit(f"error: no matching item for the creation at {n['when']} (ID {n['item'] or 'unknown'}). {problem}")
+            identity = f"ID {n['item']}" if n["item"] else "different public key"
+            raise SystemExit(f"error: no matching item for the creation at {n['when']} ({identity}). {problem}")
         if pending:
             self.save(found[0]["id"])
             os.rename(self.pending, self.done)
@@ -1346,6 +1355,9 @@ class Rehearsal(OnePassword):
     TAG = "glide-update-rehearsal"
     TITLE = "Glide rehearsal, worthless, delete me: "
 
+    def retry(self, ed):
+        return f"Another rehearsal makes another item. Delete every rehearsal item tagged {self.TAG}, including {self.title(ed)}."
+
 
 def rehearse(store, confirm=input, random=os.urandom):
     """One item with a worthless key goes the way of the real ones: is 1Password as `OnePassword` expects it?"""
@@ -1358,7 +1370,7 @@ def rehearse(store, confirm=input, random=os.urandom):
     item = store.create(ed, made_public(program, seed), seed)
     if store.seed(item) != seed:
         raise SystemExit(f"error: 1Password gave back another private key. Don't make real keys. The item is {store.lost(ed)}")
-    print(f"1Password works as expected. Now delete the item: {store.lost(ed)}")
+    print(f"1Password works as expected. Delete every rehearsal item, including {store.lost(ed)}.")
 
 
 # --- a release whose list has two signatures, and publishing -------------------------------------------
@@ -1377,9 +1389,12 @@ def same_pairs(found, own, where):
         raise SystemExit(f"error: the keys in {where} are not yours. Sign and publish nothing.\nThere (with the SHA-256 of the ML-DSA-65 key):\n{short(found)}Yours:\n{short(own)}")
 
 
-def write(path, data):
+def write(path, data, *, sync=False):
     with open(path, "wb") as f:
         f.write(data)
+        if sync:
+            f.flush()
+            os.fsync(f.fileno())
 
 
 @contextlib.contextmanager
@@ -1427,12 +1442,17 @@ class Release:
         if not self.draft and self.here["id"] != self.before["id"]:
             raise SystemExit(f"error: v{self.newest} is newer than {t.tag}: only the newest release gets a new list")
 
-        self.record, known = history_after(t.content(RECORD), self.newest, published, past)
+        # Tags through 1.1.1 have no record, even when their list is renewed today.
+        record = (record_line(1, "1.0.0", [(k, None) for _, k in LEGACY]).encode()
+                  if version_key(t.version) <= version_key(OLD_READER[0]) else t.content(RECORD))
+        self.record, known = history_after(record, self.newest, published, past)
         self.known = len(known)
         change = "same" if t.set == published else continuity([k for _, k in self.record[:self.known]], t.set)
         if change.startswith("refused"):
             raise SystemExit(f"error: the keys in {t.tag} can't follow those of v{self.newest} ({change.removeprefix('refused: ')}). Sign and publish nothing")
-        if len(self.record) != self.known + (t.set != published) or self.record[-1][1] != t.set or (t.set != published and self.record[-1][0] != t.version):
+        if len(self.record) > self.known and self.record[-1][0] != t.version:
+            raise SystemExit(f"error: change the new line of {RECORD} from {self.record[-1][0]} to {t.version}, the version being released")
+        if len(self.record) != self.known + (t.set != published) or self.record[-1][1] != t.set:
             raise SystemExit(f"error: the last line of {RECORD} at {t.tag} must be its key set, and the only new one")
         strange = [a["name"] for a in self.here["assets"] if a["name"].startswith("glide-update") and a["name"] not in self.names()]
         if strange:
@@ -1588,14 +1608,23 @@ def keep(r, lists, folder):
     for name in ("new", "last"):
         os.mkdir(os.path.join(place, name))
     for name in r.names():
-        write(os.path.join(place, "new", name), lists[name])
+        write(os.path.join(place, "new", name), lists[name], sync=True)
         old = r.asset(r.here, name)
         if old is not None:
-            write(os.path.join(place, "last", name), old)
+            write(os.path.join(place, "last", name), old, sync=True)
     if not r.draft:
-        write(os.path.join(place, "renewal"), b"")
+        write(os.path.join(place, "renewal"), b"", sync=True)
+    for child in ("new", "last"):
+        sync_folder(os.path.join(place, child))
+    sync_folder(place)
     os.rename(place, final)
+    sync_folder(folder)
     return final
+
+
+def mark_done(place):
+    write(os.path.join(place, "done"), b"", sync=True)
+    sync_folder(place)
 
 
 def kept(r, folder):
@@ -1670,7 +1699,7 @@ def release_paired(t, store, upload, confirm, folder, web=None):
         else:
             is_served(t, lists, web or served, time.sleep)
         # A renewal is finished only when the public URLs serve it. A retry uses the same signatures.
-        write(os.path.join(place, "done"), b"")
+        mark_done(place)
 
 
 def served(name):
@@ -1735,7 +1764,12 @@ def publish(tag, ask=gh, confirm=input, folder=None, web=served, wait=time.sleep
             total = r.sum(lists)
             if not r.draft:
                 print(f"{tag} is out already.")
-                return is_served(r.t, lists, web, wait)
+                is_served(r.t, lists, web, wait)
+                # Another Mac may have renewed it. Finish only the exact lists we just saw served.
+                local = None if r.t.single else kept(r, folder or FOLDER)
+                if local and not local[2] and local[1] == lists:
+                    mark_done(local[0])
+                return
             print(f"{tag} is commit {r.t.sha}, on main:\n  {r.t.headline()}\nIts downloads and {', '.join(sorted(lists))} are right.")
             print("Signing approved this version. Signed-in readers can download the check’s artifact before publication. For a fix, use a new version number.")
             checked(r, lists, wait)
@@ -2768,7 +2802,7 @@ def selftest_new_keys(program, root):
             flag = lambda n: args[args.index(n) + 1] if n in args else None
             assert args[-1] == "--cache=false"
             if args[:2] == ["account", "list"]:
-                return [{"url": f"{a}.example", "account_uuid": a, "user_uuid": "u" + a, "email": "x"} for a in getattr(self, "accounts", ["acc"])]
+                return [{"url": "shared.example", "account_uuid": a, "user_uuid": "u" + a, "email": f"{a}@example.com"} for a in getattr(self, "accounts", ["acc"])]
             assert flag("--account") == "acc", args
             if args[:2] == ["account", "get"]:
                 return {"name": "Mine"}
@@ -3002,7 +3036,8 @@ def selftest_new_keys(program, root):
     assert "What it says isn't shown" in go(v)[2]
     v = Vault()
     v.accounts = ["acc", "other"]
-    assert "acc.example, other.example" in go(v)[2] and not v.items and go(v, account="acc.example")[1]
+    assert "acc (acc@example.com), other (other@example.com)" in go(v, account="shared.example")[2] and not v.items
+    assert go(v, account="acc")[1]
 
     # It breaks off at each step of a run that makes both keys. The next run goes on, and there is never a second item.
     for step, count, how, kept in [(s, n, h, n - (s == "before")) for s in ("before", "made") for n in (1, 2) for h in (OSError("no"), KeyboardInterrupt())] + [("seed", 1, OSError("no"), 1), ("seed", 2, OSError("no"), 2)]:
@@ -3011,10 +3046,13 @@ def selftest_new_keys(program, root):
         text, result, why = go(v)
         assert result is None and why and len(v.items) == kept, (step, count, why)
         assert ("isn't clear" in why) == (step != "seed"), why
+        if step != "seed":
+            assert "a few minutes" in why and "this Mac" in why
         was, v.hook = json.dumps(v.items), lambda what: None
         text, result, why = go(v)
         if step == "before":
-            assert "confirmed creation failed" in why and len(v.items) == kept and "seed" not in v.asked
+            assert all(x in why for x in ("ID unknown", "Wait an hour", "1Password.com", "mv ~/.glide-update/creating-* ~/Desktop/")), why
+            assert len(v.items) == kept and "seed" not in v.asked
             os.rename(os.path.join(v.folder, "creating-" + ed["AB"[count - 1]].hex()), os.path.join(v.folder, "failed"))
             text, result, why = go(v)
         assert not why and len(v.items) == 2 and json.dumps(v.items).startswith(was[:-1]), (step, why)
@@ -3033,7 +3071,8 @@ def selftest_new_keys(program, root):
         why = go(v)[2]
         assert wants in why and bool(why) == bool(wants) and len(v.items) == (1 if wants else 2), why
         if wants:
-            assert "no matching item" in go(v)[2] and len(v.items) == 1
+            why = go(v)[2]
+            assert "no matching item" in why and "mv " not in why and len(v.items) == 1
             v.hook = lambda what: None
             v.items[0]["hidden"] = False
             assert go(v)[1] and len(v.items) == 2
@@ -3047,7 +3086,8 @@ def selftest_new_keys(program, root):
     assert "no matching item" in go(v)[2] and len(v.items) == 1
     v.items[0]["hidden"] = False
     v.items[0]["fields"][1]["value"] = b64(ml["D"])
-    assert "no matching item" in go(v)[2] and "seed" not in v.asked
+    why = go(v)[2]
+    assert "no matching item" in why and "mv " not in why and "seed" not in v.asked
     note = os.path.join(v.folder, "creating-" + ed["A"].hex(), "item.json")
     for bad in (b"{", b"{}", None):
         os.unlink(note) if bad is None else write(note, bad)
@@ -3077,6 +3117,11 @@ def selftest_new_keys(program, root):
     with mock.patch.object(OnePassword, "find", lambda self, e, n=iter((None, None, ("item", b""))): next(n)):
         assert "wasn't there before" in go(v)[2] and not v.items
 
+    v = Vault()
+    v.hook = breaks("made", 1, KeyboardInterrupt())
+    why = go(v, store=Rehearsal)[2]
+    assert "makes another item" in why and "Delete every rehearsal item" in why
+    assert "Delete every rehearsal item" in go(v, store=Rehearsal)[0] and len(v.items) == 2
     v = Vault()
     text, _, why = go(v, store=Rehearsal)
     assert "account 'Mine' (acc), vault 'Private' (v)" in text

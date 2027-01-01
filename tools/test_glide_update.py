@@ -141,7 +141,9 @@ class GitHub:
         """What the release workflow leaves behind for a tag."""
         tag, sha = "v" + version, hashlib.sha1(version.encode() + os.urandom(4)).hexdigest()
         log = f"# Changelog\n\n## [{version}] - 2027-01-15\n\n### Added\n\n- Something in {version}.\n"
-        self.commits[sha] = {"VERSION": version + "\n", "CHANGELOG.md": log, up.KEYS: keys, up.RECORD: record, up.PROOF: proof_file, "tools/glide_update.py": open(TOOL, "rb").read()}
+        self.commits[sha] = {"VERSION": version + "\n", "CHANGELOG.md": log, up.KEYS: keys, up.PROOF: proof_file, "tools/glide_update.py": open(TOOL, "rb").read()}
+        if record is not None:
+            self.commits[sha][up.RECORD] = record
         self.tags[tag] = sha
         self.releases.insert(0, dict(id=self.id(), tag_name=tag, draft=draft, prerelease=False, immutable=False, assets=[]))
         self.files(tag, keys, mac)
@@ -171,6 +173,8 @@ class GitHub:
             if kind == "contents":
                 ref = query["ref"]
                 files = self.commits[self.tags[ref.removeprefix("refs/tags/")] if ref.startswith("refs/tags/") else ref]
+                if rest not in files:
+                    raise SystemExit(f"error: missing {rest}")
                 return files[rest] if isinstance(files[rest], bytes) else files[rest].encode()
             if path.startswith("commits/refs/tags/"):
                 return self.tags[path.removeprefix("commits/refs/tags/")].encode()
@@ -312,7 +316,7 @@ class World:
     def __init__(self, tmp):
         self.hub, self.folder, self.answers, self.said = GitHub(), tempfile.mkdtemp(dir=tmp), None, ""
         self.record = "# Test\n" + up.record_line(1, "1.0.0", BARE)
-        self.hub.build("1.1.1", BARE_FILE, self.record, draft=False)
+        self.hub.build("1.1.1", BARE_FILE, None, draft=False)
         self.published("1.1.1", "A", now[0] - 100 * DAY)
 
     def published(self, version, by, number):
@@ -412,6 +416,13 @@ def test_old_way(tmp, d):
     lines = BARE_FILE.splitlines(True)
     pair = key_file("A", "B").splitlines(True)
     good = lambda w, **k: w.hub.build("1.2.0", **{"keys": BARE_FILE, "record": w.record, **k})
+    # 1.1.1 predates the record. A renewal and the public check both work without it.
+    w = World(tmp)
+    assert not w.do(up.release, "v1.1.1", pem), w.said
+    assert not w.publish("v1.1.1") and "out already" in w.said and not w.hub.runs, w.said
+    w.hub.build("1.1.2", BARE_FILE, None)
+    w.published("1.1.2", "A", now[0] + 1)
+    assert "missing " + up.RECORD in w.publish("v1.1.2") and not w.hub.runs
     w = World(tmp)
     good(w)
     assert not w.do(up.release, "v1.2.0", pem), w.said
@@ -472,8 +483,8 @@ def test_release(tmp):
         "the proof is missing": (files(proof=b""), "belong together"), "a proof of another pair": (files(proof=pa + proof("B2")), "belong together"), "the proofs in the other order": (files(proof=pb + pa), "belong together"),
         "the spare signs": (files(keys=key_file("B", "A"), proof=proof("B", "A"), record=first), "can't follow"),
         "no line in the record": (files(record=first), "must be its key set"), "another set in the record": (files(record=first + line("A", "B2")), "must be its key set"),
-        "a line too early": (files(record=first + line("A", "B", v="1.1.2")), "must be its key set"),
-        "a line from later": (files(record=first + line("A", "B", v="1.2.1")), "must be its key set"),
+        "a line too early": (files(record=first + line("A", "B", v="1.1.2")), "from 1.1.2 to 1.2.0"),
+        "a line from later": (files(record=first + line("A", "B", v="1.2.1")), "from 1.2.1 to 1.2.0"),
         "two new lines": (files(record=first + line("A", "C", v="1.1.2") + line("A", "D", n=3), keys=key_file("A", "D"), proof=proof("A", "D")), "append at most one line"),
         "the record lost a line": (files(record="# Test\n"), "can't be read"),
         "another set was published": (lambda w: (w.hub.commits[w.hub.tags["v1.1.1"]].update({up.KEYS: key_file("A", "B2")}), w.hub.files("v1.1.1", key_file("A", "B2"))), "is not the key set that is in"),
@@ -683,6 +694,37 @@ def test_breaking_off_a_renewal(tmp):
     return test_breaking_off(tmp, True)
 
 
+def test_sync(tmp):
+    """Every saved file and directory reaches disk before the rename, then the parent before upload."""
+    w = World(tmp)
+    tag = w.draft("1.2.0", "AB")
+    w.out(tag, "A", "B")
+    now[0] += DAY
+    synced, fsync, rename = [], os.fsync, os.rename
+
+    def sync(fd):
+        fsync(fd)
+        synced.append(os.fstat(fd).st_ino)
+
+    def move(src, dest):
+        for root, _, files in os.walk(src):
+            for path in [root, *(os.path.join(root, f) for f in files)]:
+                assert os.stat(path).st_ino in synced, path
+        rename(src, dest)
+        synced.clear()
+
+    def check(step, name):
+        if step == "before":
+            assert os.stat(w.folder).st_ino in synced
+            raise Stop
+
+    w.hub.hook = check
+    with mock.patch.object(os, "fsync", sync), mock.patch.object(os, "rename", move):
+        assert w.sign(tag, "A", "B") == "stopped"
+    w.hub.hook = lambda *args: None
+    assert not w.sign(tag, "A", "B") and not w.vault.private
+
+
 def test_kept(tmp):
     """What is on this computer from the last signing, and when it is used."""
     # A renewal has reached the release API but the public downloads still have yesterday's lists.
@@ -697,6 +739,22 @@ def test_kept(tmp):
     assert "is out, but" in w.sign(tag, "A", "B") and not w.vault.private and not w.questions
     w.hub.web = web
     assert not w.sign(tag, "A", "B") and not w.vault.private and w.hub.lists(tag) == renewed and len(w.hub.runs) == 1
+    # The owner can also finish a renewal with the keyless check. Only matching served lists count.
+    now[0] += DAY
+    w.hub.web = lambda name: b"stale"
+    assert "is out, but" in w.sign(tag, "A", "B")
+    done = os.path.join(w.folder, f"{tag}-{int(now[0])}", "done")
+    assert "is out, but" in w.publish(tag) and not os.path.exists(done)
+    w.hub.web = web
+    assert not w.publish(tag) and os.path.exists(done) and not w.questions and len(w.hub.runs) == 1
+    now[0] += DAY
+    assert not w.sign(tag, "A", "B") and len(w.vault.private) == 2
+    # The previous lists are still served if a new upload never started.
+    now[0] += DAY
+    breaks(w, "before", 1)
+    assert w.sign(tag, "A", "B") == "stopped"
+    w.hub.hook = lambda *args: None
+    assert not w.publish(tag) and not os.path.exists(os.path.join(w.folder, f"{tag}-{int(now[0])}", "done"))
     # A draft that is signed already isn't signed twice.
     w = World(tmp)
     tag = w.draft("1.2.0", "AB")
@@ -1146,7 +1204,7 @@ def test_format(tmp):
     return len(bad)
 
 
-TESTS = {f.__name__: f for f in (test_format, test_old_way, test_release, test_other_ways, test_breaking_off, test_breaking_off_a_renewal, test_kept, test_publish, test_key_changes, test_programs)}
+TESTS = {f.__name__: f for f in (test_format, test_old_way, test_release, test_other_ways, test_breaking_off, test_breaking_off_a_renewal, test_sync, test_kept, test_publish, test_key_changes, test_programs)}
 
 
 def main():

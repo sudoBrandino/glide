@@ -534,25 +534,40 @@ macOS asks for the two permissions again. Say so in its notes.
 
 ### The second kind of key
 
-**Not in use yet. Don't run `new-keys` before the reviews of this work are finished:** no release is signed with these
-keys, and no app asks for them. The format is in [design/UPDATES.md](design/UPDATES.md#a-second-signature-on-the-list).
+**You can rehearse now.** Wait for the reviews to finish before creating real keys. No release uses the
+[second signature](design/UPDATES.md#a-second-signature-on-the-list) yet.
 
 Each of the two Ed25519 keys gets an ML-DSA-65 key as its partner. The Ed25519 keys stay as they are. The partner is
 another item in the same vault of 1Password, with the tag `glide-update-mldsa65`. The tool finds it by this tag and by
 the Ed25519 key in it, not by its name. So leave the tag, the fields and the vault alone. When the spare moves up, only
 the two SSH keys get other names. With both kinds in one account, whoever gets into that account has both.
 
-On the Mac that signs, with OpenSSL 3.5 or newer (`brew upgrade openssl@3`) and a copy of the tool from a commit that you
-have read, use the same Mac and login throughout. Before confirming either command, compare the account and vault
-names and IDs with `op account list` and `op vault list --account ACCOUNT_ID`. In 1Password check that both SSH
-items are in your own **Private** or **Personal** vault and that nobody else has access. A name alone doesn't
-establish that. Cancel if either ID is wrong or the vault is shared.
+Use the same Mac and login throughout, with OpenSSL 3.5 or newer (`brew upgrade openssl@3`). In a Glide
+checkout, replace `FULL_COMMIT_ID` with the full ID of the commit you reviewed. This copies the tool to
+a fresh folder outside the checkout and prints its SHA-256.
 
-1. `python3 -I glide_update.py new-keys --1password --rehearse` makes one worthless item, reads it back and names it.
-   Delete that item afterwards. If it ends with an error, don't go on.
+```sh
+reviewed=FULL_COMMIT_ID
+folder=$(mktemp -d "$HOME/glide-signing.XXXXXXXX") &&
+  git show "${reviewed}:tools/glide_update.py" > "$folder/glide_update.py" &&
+  cd "$folder" && shasum -a 256 glide_update.py
+```
+
+Compare the checksum with the one from the review. Run the commands below in that folder only if they match.
+
+Before confirming either command, run `op account list --format json` and find your email address. Compare
+`account_uuid` with the account ID in the prompt. The plain listing shows the user ID instead. Use that
+`account_uuid` for `ACCOUNT_ID` in `op vault list --account ACCOUNT_ID` and, if you have several accounts,
+add `--account ACCOUNT_ID` to both commands below. Check the vault name and ID against the prompt.
+In 1Password check that both SSH items are in your own **Private** or **Personal** vault and that nobody
+else has access. Cancel if either ID is wrong or the vault is shared.
+
+1. `python3 -I glide_update.py new-keys --1password --rehearse` makes one worthless item and reads it back.
+   Each retry makes another item. Delete every rehearsal item tagged `glide-update-rehearsal`, including any
+   left by an interrupted run. If the rehearsal fails, stop before creating real keys.
 2. `python3 -I glide_update.py new-keys --1password --dir .` says what it is going to make and asks. Up to
    there it reads only what is public. Then it makes the missing keys, reads each one back, and shows the public
-   files. With `--dir` they are in that folder too. If you use several accounts, add `--account` with the address of the right one.
+   files. With `--dir` they are in that folder too.
 3. The public files go into a pull request: the lines of `packaging/update-keys.txt`, all of
    `packaging/update-keys-check.txt`, and the new last line of
    [`packaging/update-key-sets.txt`](../packaging/update-key-sets.txt) with the version of the next release.
@@ -562,19 +577,29 @@ establish that. Cancel if either ID is wrong or the vault is shared.
 when it gets the reply and renames the folder to `key-…` after checking the item. No seed goes in the note.
 The lock and notes are local. Never retry in a different home folder or on another computer.
 
-- Let 1Password sync, then retry on that Mac with an empty output folder. The tool checks the public key and
-  any recorded item ID. It won't make another key while the request is unresolved.
-- If it stops again, use the account and vault in the note. Check all vaults, the archive and *Recently Deleted*
-  for the item ID or the tag `glide-update-mldsa65` and the full `ed25519` field. Compare `mldsa65` too.
-  Restore the matching item or a missing note from backup. If they disagree, leave both alone and investigate.
-- Only after confirming the request **failed before creating an item**, with no ID returned and no matching
-  item after sync, move that one `creating-…` folder out of `~/.glide-update` by hand and retry. An empty search
-  alone is insufficient. If the outcome is uncertain, stop. Never discard a completed `key-…` folder to retry.
+Wait a few minutes, then retry on the same Mac with an empty output folder. The tool compares both public
+keys and any recorded item ID. If it reports a known ID, a damaged note or a different key, stop and restore
+the matching item or note. Keep completed `key-…` folders.
+
+**Only for “no matching item” with “ID unknown”**, before the public files are merged, wait an hour. Sign in
+to the same account on 1Password.com. Look for the named item in all vaults, the Archive and Recently Deleted.
+Check the tag `glide-update-mldsa65` and the full `ed25519` and `mldsa65` fields against the note. If you
+find it, restore it to the original vault if necessary and retry. If the keys disagree, stop.
+
+If it's still absent and the only `creating-…` folder is the one for that key, move it aside and start again.
+
+```sh
+mv ~/.glide-update/creating-* ~/Desktop/
+```
+
+Before the public files are merged, the worst outcome of a late reply is two items for one key. The tool
+detects duplicates when both are visible. Resolve them before merging any public files.
 
 **What it compares with.** The keys in the finished Mac download of the newest release, which must be the ones at its tag
 and in the last line of that release's `update-key-sets.txt`. The tool pins the original 1.0.0 entry for
 releases that predate the record. Keep every byte of the published file, including comments. Append one line
-only when keys change, naming the exact version being released.
+only when keys change, naming the exact version being released. If you abandon 1.2.0 for 1.2.1 before
+publication, change the version on the unpublished line to 1.2.1.
 
 | The new key set | Who signs that release |
 |---|---|
