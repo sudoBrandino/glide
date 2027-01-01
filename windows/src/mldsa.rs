@@ -67,26 +67,16 @@ pub(crate) struct SigningKey {
 pub(crate) struct Failed;
 
 impl SigningKey {
-    pub(crate) fn generate() -> Result<Self, Failed> {
-        Self::create(None)
-    }
-
     /// Consume the bytes in place even if they have the wrong length.
     pub(crate) fn from_seed(seed: &mut [u8]) -> Result<Self, Failed> {
-        let result = Self::create(Some(seed));
-        seed.zeroize();
-        result
-    }
-
-    fn create(seed: Option<&[u8]>) -> Result<Self, Failed> {
-        let (bytes, len) = match seed {
-            Some(s) if s.len() == 32 => (s.as_ptr(), s.len()),
-            Some(_) => return Err(Failed),
-            None => (std::ptr::null(), 0),
-        };
+        if seed.len() != 32 {
+            seed.zeroize();
+            return Err(Failed);
+        }
         let mut public = [0; PUBLIC];
         // SAFETY: The seed and output are live and disjoint. C retains neither.
-        let raw = unsafe { glide_mldsa65_create(public.as_mut_ptr(), public.len(), bytes, len) };
+        let raw = unsafe { glide_mldsa65_create(public.as_mut_ptr(), public.len(), seed.as_ptr(), seed.len()) };
+        seed.zeroize();
         Ok(Self { handle: NonNull::new(raw).ok_or(Failed)?, public })
     }
 
@@ -127,24 +117,20 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     #[test]
-    fn fresh_and_loaded() {
-        let fresh = SigningKey::generate().unwrap();
+    fn seeded_signatures() {
         let mut seed = [42; 32]; // public fixture
         let other = ml_dsa::SigningKey::<MlDsa65>::new_from_slice(&seed).unwrap();
-        let loaded = SigningKey::from_seed(&mut seed).unwrap();
+        let key = SigningKey::from_seed(&mut seed).unwrap();
         assert!(seed.iter().all(|&b| b == 0));
         let msg = b"message";
         let ctx = b"glide identity v1 host";
-        for key in [fresh, loaded] {
-            let sig = key.sign(msg, ctx).unwrap();
-            assert_ne!(sig, key.sign(msg, ctx).unwrap());
-            let vk = VerifyingKey::<MlDsa65>::new_from_slice(key.public_key()).unwrap();
-            assert!(vk.verify_with_context(msg, ctx, &Signature::try_from(sig.as_slice()).unwrap()));
-            assert!(key.sign(msg, &[0; 256]).is_err());
-            assert!(key.sign(msg, &msg[1..]).is_err());
-        }
+        let sig = key.sign(msg, ctx).unwrap();
+        assert_ne!(sig, key.sign(msg, ctx).unwrap());
+        let vk = VerifyingKey::<MlDsa65>::new_from_slice(key.public_key()).unwrap();
+        assert!(vk.verify_with_context(msg, ctx, &Signature::try_from(sig.as_slice()).unwrap()));
+        assert!(key.sign(msg, &[0; 256]).is_err());
+        assert!(key.sign(msg, &msg[1..]).is_err());
         let sig = other.expanded_key().sign_deterministic(msg, ctx).unwrap();
-        let key = SigningKey::from_seed(&mut [42; 32]).unwrap();
         assert!(verify(key.public_key(), msg, ctx, &sig.encode()));
     }
 

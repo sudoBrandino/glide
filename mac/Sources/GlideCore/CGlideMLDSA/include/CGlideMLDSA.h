@@ -9,7 +9,7 @@
 
 typedef struct GlideMLDSA65Key GlideMLDSA65Key;
 
-// NULL, 0 requests a new key. Otherwise borrow exactly 32 seed bytes.
+// Borrow exactly 32 seed bytes. The seed and public key output must not overlap.
 // The caller wipes the input, including on error. Returns NULL on failure,
 // including failure of the randomized sign-and-verify test.
 GlideMLDSA65Key *glide_mldsa65_create(void *public_key, size_t public_key_size,

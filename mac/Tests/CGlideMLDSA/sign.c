@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #ifdef __APPLE__
 #include <Security/SecRandom.h>
@@ -13,19 +14,30 @@
 #endif
 
 static uint8_t rnd[32];
-static int fail_after = -1;
+static int fail_entropy;
 static int entropy(void *out, size_t size) {
     assert(size == sizeof(rnd));
-    if (fail_after == 0) {
+    if (fail_entropy) {
         memset(out, 42, size / 2); // partial fill followed by an error
         return -1;
     }
-    if (fail_after > 0) fail_after--;
     memcpy(out, rnd, size);
     return 0;
 }
 
+// Intercept only the wrapper's free, before the allocation becomes invalid.
+static void check_key_free(void *ptr);
+#define free check_key_free
 #include "../../Sources/GlideCore/CGlideMLDSA/GlideMLDSA.c"
+#undef free
+
+static int keys_freed;
+static void check_key_free(void *ptr) {
+    const uint8_t *bytes = ptr;
+    for (size_t i = 0; i < sizeof(GlideMLDSA65Key); ++i) assert(bytes[i] == 0);
+    ++keys_freed;
+    free(ptr);
+}
 
 static void failures(void) {
     uint8_t seed[32] = {0}, pk[1952], sig[3309], zero[3309] = {0};
@@ -33,11 +45,12 @@ static void failures(void) {
     assert(!glide_mldsa65_create(pk, sizeof(pk)-1, seed, 32));
     assert(!glide_mldsa65_create(pk, sizeof(pk)+1, seed, 32));
     assert(!glide_mldsa65_create(pk, sizeof(pk), NULL, 32));
-    fail_after = 1;
-    assert(!glide_mldsa65_create(pk, sizeof(pk), NULL, 0)); // self-test
-    assert(!glide_mldsa65_create(pk, sizeof(pk), NULL, 0)); // seed
-    assert(!glide_mldsa65_create(pk, sizeof(pk), seed, 32)); // loaded key
-    fail_after = -1;
+    assert(!glide_mldsa65_create(pk, sizeof(pk), NULL, 0));
+    assert(keys_freed == 0);
+    fail_entropy = 1;
+    assert(!glide_mldsa65_create(pk, sizeof(pk), seed, 32)); // self-test
+    assert(keys_freed == 1);
+    fail_entropy = 0;
     GlideMLDSA65Key *key = glide_mldsa65_create(pk, sizeof(pk), seed, 32);
     assert(key);
     assert(!glide_mldsa65_sign(NULL, NULL, 0, NULL, 0, sig, sizeof(sig)));
@@ -46,15 +59,16 @@ static void failures(void) {
     assert(!glide_mldsa65_sign(key, NULL, 0, NULL, 0, NULL, sizeof(sig)));
     assert(!glide_mldsa65_sign(key, NULL, 0, NULL, 0, sig, sizeof(sig)-1));
     assert(!glide_mldsa65_sign(key, NULL, 0, NULL, 0, sig, sizeof(sig)+1));
-    fail_after = 0;
+    fail_entropy = 1;
     memset(sig, 42, sizeof(sig));
     assert(!glide_mldsa65_sign(key, NULL, 0, NULL, 0, sig, sizeof(sig)));
     assert(!memcmp(sig, zero, sizeof(sig)));
-    fail_after = -1;
+    fail_entropy = 0;
     key->public_key[0] ^= 1; // a signature that fails its local check must not escape
     assert(!glide_mldsa65_sign(key, NULL, 0, NULL, 0, sig, sizeof(sig)));
     assert(!memcmp(sig, zero, sizeof(sig)));
     glide_mldsa65_destroy(key);
+    assert(keys_freed == 2);
 }
 
 static uint8_t *read_bytes(size_t n) {

@@ -722,8 +722,10 @@ jobs:
       - name: ML-DSA-65 verification, signing and stack use (MinGW, release)
         run: |
           $exe = (Get-Item out/tests/*.exe).FullName
-          $tests = & $exe update::mldsa:: --list
-          if ($LASTEXITCODE -ne 0 -or $tests -notcontains 'update::mldsa::tests::bounded_stack: test') { throw 'Missing ML-DSA-65 tests' }
+          $tests = & $exe mldsa:: --list
+          if ($LASTEXITCODE -ne 0 -or
+              $tests -notcontains 'update::mldsa::tests::bounded_stack: test' -or
+              $tests -notcontains 'mldsa::tests::wycheproof_sign: test') { throw 'Missing ML-DSA-65 tests' }
           & $exe mldsa::
           if ($LASTEXITCODE -ne 0) { throw 'ML-DSA-65 tests failed' }
           & out/bench/mldsa-bench.exe
