@@ -81,6 +81,7 @@ SKIPS = {
 # Read after all, by a test in the job named.
 READS = {
     "mac": ["mac/Tests/CGlideMLDSA/bench.c"],
+    "mac_tests": ["ios/Kit/Tests/GlideKitTests/GlideMLDSA65Tests.swift"],
     "rust": [MLDSA, "brand/tokens.json", "mac/Package.swift", "packaging/windows/wix/"],  # ui/theme.rs, secure/mod.rs, secure/rights.rs
     "linux": [MLDSA, "brand/app-icons/glide-app-icon-windows.svg",  # packaging/linux/arch/PKGBUILD
               "windows/src/host/win/encoder_state.rs", "windows/src/win/usb_setup.rs"],  # clippy: tests/host_encoder.rs, firewall.rs

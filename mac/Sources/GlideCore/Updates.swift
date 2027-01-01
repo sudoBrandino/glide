@@ -136,7 +136,7 @@ public struct UpdateKeys: Sendable {
                   (try? Curve25519.Signing.PublicKey(rawRepresentation: k)) != nil else { return nil }
             var partner: Data?
             if form == .paired {
-                guard let p = UpdateList.base64(parts[2]), p.count == UpdateSignature65.publicKeySize, !found.contains(where: { $0.partner == p }) else { return nil }
+                guard let p = UpdateList.base64(parts[2]), p.count == GlideMLDSA65.publicKeySize, !found.contains(where: { $0.partner == p }) else { return nil }
                 partner = p
             }
             found.append(Key(label: parts[0], ed25519: k, partner: partner))
@@ -197,7 +197,7 @@ public struct UpdateKeys: Sendable {
             !withdrawn.contains($0.name) && (try? Curve25519.Signing.PublicKey(rawRepresentation: $0.ed25519))?.isValidSignature(signature, for: message) == true
         }) else { return nil }
         if form == .paired {
-            guard let partner = k.partner, let second, UpdateSignature65.verify(publicKey: partner, message: second.message, context: Data(UpdateList.secondMagic.utf8), signature: second.signature) else { return nil }
+            guard let partner = k.partner, let second, GlideMLDSA65.verify(publicKey: partner, message: second.message, context: Data(UpdateList.secondMagic.utf8), signature: second.signature) else { return nil }
         }
         return k.name
     }
@@ -284,7 +284,7 @@ public struct UpdateList: Equatable, Sendable {
             let line = data.prefix(secondLine), inner = Data(data.dropFirst(secondLine)), start = Data((secondMagic + " ").utf8)
             // Byte by byte: what isn't exactly this is another file.
             guard line.count == secondLine, line.last == 0x0A, line.starts(with: start),
-                  let second = base64(String(decoding: line.dropFirst(start.count).dropLast(), as: UTF8.self)), second.count == UpdateSignature65.signatureSize else { throw Refused.format }
+                  let second = base64(String(decoding: line.dropFirst(start.count).dropLast(), as: UTF8.self)), second.count == GlideMLDSA65.signatureSize else { throw Refused.format }
             return try openInner(inner) { keys.signer($0, $1, second: (inner, second)) }
         }
     }

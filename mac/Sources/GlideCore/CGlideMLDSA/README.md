@@ -53,7 +53,7 @@ mldsa/src/fips202/*.{c,h}
 ```
 
 Glide uses the MIT option. Copy the MIT block from LICENSE into
-[`tools/licenses/mldsa-native.txt`](../../../../tools/licenses/mldsa-native.txt)
+[`ios/Glide/mldsa-native-LICENSE.txt`](../../../../ios/Glide/mldsa-native-LICENSE.txt)
 and run `python3 tools/third_party.py` after an update. Check
 [advisories and releases](../../../../docs/RELEASING.md#desktop-and-ios-checks)
 before updating the provider or releasing Glide.
