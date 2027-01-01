@@ -77,18 +77,41 @@ public enum ConfigFile {
 
     /// Runs `body` holding the lock `update` uses for `url` (in this process and in others).
     public static func withLock<R>(_ url: URL, _ body: () throws -> R) throws -> R {
-        processLock.lock()
+        try locked(url, wait: true, body)
+    }
+
+    private struct Busy: Error {}
+
+    /// Opportunistic change to an existing file. Don't wait on either lock and
+    /// don't write anything if the file is absent or the caller declines.
+    static func tryUpdate<T: Codable>(_ url: URL, _ change: (inout T) throws -> Bool) throws -> Bool {
+        do {
+            return try locked(url, wait: false) {
+                guard let data = try readData(url) else { return false }
+                var value = try decode(T.self, data, url)
+                let unknown = try unknownKeys(in: data, decoded: value, url: url)
+                guard try change(&value) else { return false }
+                try write(value, extra: unknown, to: url)
+                return true
+            }
+        } catch is Busy { return false }
+    }
+
+    private static func locked<R>(_ url: URL, wait: Bool, _ body: () throws -> R) throws -> R {
+        if wait { processLock.lock() }
+        else if !processLock.try() { throw Busy() }
         defer { processLock.unlock() }
         let lockPath = url.path + ".lock"
         let fd = open(lockPath, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw Failure.unwritable(path: url.path, reason: "can't open \(lockPath): \(String(cString: strerror(errno)))") }
         defer { _ = Darwin.close(fd) }  // closing releases the flock
-        while flock(fd, LOCK_EX) != 0 {
+        while flock(fd, wait ? LOCK_EX : LOCK_EX | LOCK_NB) != 0 {
             let e = errno
+            if !wait && (e == EWOULDBLOCK || e == EAGAIN) { throw Busy() }
             if e == EINTR { continue }
             // A file system without flock (some network shares): the in-process lock still
             // serializes this process's writers; say once that other processes aren't.
-            if e == ENOTSUP || e == EOPNOTSUPP || e == ENOLCK {
+            if wait && (e == ENOTSUP || e == EOPNOTSUPP || e == ENOLCK) {
                 warnNoFlockOnce(lockPath, e)
                 break
             }
@@ -262,7 +285,7 @@ public enum ConfigFile {
     }
 
     /// Any JSON value, kept as read (numbers stay integers when they were).
-    enum JSONValue: Codable, Equatable {
+    enum JSONValue: Codable, Equatable, Sendable {
         case null, bool(Bool), int(Int64), uint(UInt64), double(Double), string(String), array([JSONValue]), object([String: JSONValue])
 
         init(from decoder: Decoder) throws {

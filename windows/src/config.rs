@@ -10,6 +10,7 @@
 
 use crate::bitrate::BitratePreset;
 use crate::files::Limits;
+use crate::peer_identity::{self, PeerIdentity};
 use crate::protocol::{Mode, DEFAULT_PORT};
 use crate::view_size::StreamResolution;
 use serde::{Deserialize, Serialize};
@@ -274,6 +275,10 @@ pub fn mode_from_str(s: &str) -> Option<Mode> {
 }
 
 impl Config {
+    fn prune_identities(&mut self) -> io::Result<()> {
+        peer_identity::prune(&mut self.extra, || self.pinned_hosts.values().filter_map(PinnedHost::key_bytes).collect())
+    }
+
     pub fn mode(&self) -> Option<Mode> {
         self.mode.as_deref().and_then(mode_from_str)
     }
@@ -648,6 +653,11 @@ pub fn parse(text: &str) -> Loaded {
         out.read_only = true;
         out.needs_save = false;
     }
+    if let Err(e) = c.prune_identities() {
+        out.warning = Some(format!("{e}; changes will not be saved"));
+        out.read_only = true;
+        out.needs_save = false;
+    }
     out.config = c;
     out
 }
@@ -744,6 +754,31 @@ pub(crate) fn lock_config(path: &Path) -> io::Result<File> {
     Ok(lock)
 }
 
+// For the proof path, read the file itself. Store::open can migrate, fall back
+// to defaults and wait for a writer, none of which belongs on that path.
+fn identity_config(path: &Path) -> io::Result<Config> {
+    let loaded = parse_file(read_config(path)?.as_deref());
+    if loaded.read_only || loaded.needs_backup {
+        return Err(io::Error::new(ErrorKind::InvalidData, loaded.warning.unwrap_or_else(|| "invalid config".into())));
+    }
+    Ok(loaded.config)
+}
+
+pub fn peer_identity(path: &Path, key: &[u8; 32]) -> io::Result<Option<PeerIdentity>> {
+    peer_identity::read(&identity_config(path)?.extra, key)
+}
+
+/// True only if this session saved a new identity for a still-paired host.
+pub fn try_learn_identity(path: &Path, key: &[u8; 32], public: &[u8; crate::mldsa::PUBLIC]) -> io::Result<bool> {
+    let Some(_lock) = peer_identity::try_lock(&path.with_extension("lock"))? else { return Ok(false) };
+    let mut config = identity_config(path)?;
+    if !config.paired_keys().contains(key) || !peer_identity::learn(&mut config.extra, key, public)? {
+        return Ok(false);
+    }
+    save(path, &config)?;
+    Ok(true)
+}
+
 /// `GLIDE_CONFIG_DIR`, else `%APPDATA%\Glide` (Windows) / `$XDG_CONFIG_HOME|~/.config/glide`.
 pub fn config_dir_from(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     if let Some(d) = env("GLIDE_CONFIG_DIR").filter(|s| !s.is_empty()) {
@@ -837,15 +872,17 @@ impl Store {
         if self.dir.is_none() || self.read_only {
             return Err(io::Error::other("config is unavailable for writing"));
         }
-        let previous = self.config.pinned_hosts.get(target).cloned();
+        let before = self.unsaved.as_ref().unwrap_or(&self.config).clone();
         let pin = PinnedHost { key: crate::util::hex(key), name: host_name.to_string(), paired: rfc3339_utc(SystemTime::now()), ..Default::default() };
-        if let Err(e) = self.try_update(|c| {
+        // Even an identical pin is a confirmed pairing. Apply it to the current
+        // file under the lock, including any identity learned since we opened it.
+        self.write(&before, |c| {
             c.pinned_hosts.insert(target.to_string(), pin);
-        }) {
-            self.config.pinned_hosts.remove(target);
-            self.config.pinned_hosts.extend(previous.map(|pin| (target.to_string(), pin)));
-            return Err(e);
-        }
+            c.settle();
+            c.wake.retain(|target, _| c.pinned_hosts.contains_key(target));
+            peer_identity::remove(&mut c.extra, key);
+        })?;
+        self.unsaved = None;
         crate::viewer_log!("pinned host key {} for {target} (config pinned_hosts)", crate::handshake::fingerprint(key));
         Ok(())
     }
@@ -904,7 +941,7 @@ impl Store {
         if self.config == before && !pending {
             return Ok(());
         }
-        let r = self.write(&before);
+        let r = self.write(&before, |_| {});
         if r.is_err() {
             self.unsaved = Some(before);
         }
@@ -922,7 +959,7 @@ impl Store {
     }
 
     /// Save what differs from `before`, on top of what other processes changed.
-    fn write(&mut self, before: &Config) -> io::Result<()> {
+    fn write(&mut self, before: &Config, finish: impl FnOnce(&mut Config)) -> io::Result<()> {
         let Some(path) = self.path() else { return Ok(()) };
         if self.read_only {
             return Err(io::Error::other("config is read-only for this process"));
@@ -933,11 +970,13 @@ impl Store {
         if disk.read_only || disk.needs_backup {
             return Err(io::Error::other("config changed on disk and could not be safely updated"));
         }
-        let config = if bytes.is_some() && disk.config != *before {
+        let mut config = if bytes.is_some() && disk.config != *before {
             merge_config(before, &self.config, &disk.config)?
         } else {
             self.config.clone()
         };
+        finish(&mut config);
+        config.prune_identities()?;
         save(&path, &config)?;
         self.config = config;
         Ok(())
@@ -966,7 +1005,7 @@ fn merge_config(before: &Config, after: &Config, disk: &Config) -> io::Result<Co
     let mut after = object(after);
     let mut disk = object(disk);
     // These have their own rules (below); until then they are as in the file.
-    for key in ["connections", "pinned_hosts", "allowed_peers", "usb_shared"] {
+    for key in ["connections", "pinned_hosts", "allowed_peers", "usb_shared", peer_identity::FIELD] {
         before.remove(key);
         after.remove(key);
     }

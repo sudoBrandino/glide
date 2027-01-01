@@ -1781,7 +1781,9 @@ public final class SessionLink: @unchecked Sendable {
             if let e = store.update({ saved in
                 guard saved.pinnedKey(for: self.setup.target) == self.pinAtHandshake else { throw PairingChange.pinChanged }
                 // A host that forgot this viewer can still have a saved Match iPad choice here.
-                if self.pinAtHandshake != c.hostKey {
+                if self.pinAtHandshake == c.hostKey {
+                    saved.removeIdentity(for: c.hostKey)
+                } else {
                     saved.pin(self.setup.target, key: c.hostKey, name: "", at: Date(), port: self.dialedPort)
                 }
             }) {

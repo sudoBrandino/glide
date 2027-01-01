@@ -518,6 +518,14 @@ jobs:
           # Not in releases yet.
           cargo clippy --locked --lib --features secure-screens -- -D warnings
           cargo clippy --locked --lib --bin glide-secure --example secure-probe --features secure-screens --target x86_64-pc-windows-gnu -- -D warnings
+      - name: v1.1.1 writers preserve paired identity keys
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/windows/target
+        run: |
+          git fetch --no-tags --depth=1 origin refs/tags/v1.1.1:refs/tags/v1.1.1
+          test "$(git rev-parse 'v1.1.1^{commit}')" = d070b9e99a33162eda01098f6c817248c539e568
+          ../tools/test-identity-upgrade.sh rust
+          ../tools/test-identity-upgrade.sh powershell
 
   # The programs releases ship. Next to the tests, not after them: the jobs that check the finished
   # programs on Windows wait only for this one.

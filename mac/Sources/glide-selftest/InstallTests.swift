@@ -207,8 +207,16 @@ private func configNullKeyTests(_ dir: URL) throws {
     check(p?.connect == "pc" && p?.listen == true, "any config: {connect: null} then connect = pc writes pc")
     let fields = Set(Mirror(reflecting: HostConfig()).children.compactMap(\.label))
     check(fields == HostConfig.knownKeys, "HostConfig.knownKeys lists every field (missing: \(fields.subtracting(HostConfig.knownKeys).sorted()))")
-    // The bitratePreset property is stored as videoBitrateMbps. Populate wake so it is encoded too.
-    let viewer = ViewerConfig(bitratePreset: .highDetail, wake: ["pc": PowerCards([])])
+    // The bitratePreset property is stored as videoBitrateMbps. Empty wake and identity maps are omitted.
+    let key = String(repeating: "ab", count: 32)
+    let hash = String(repeating: "cd", count: 32)
+    let paired = """
+    {"pinnedHosts":{"pc:7420":{"key":"\(key)","name":"Studio","paired":"2026-12-01T00:00:00Z"}},
+     "identityKeys":{"\(key)":{"mldsa65":"\(hash)","required":true}}}
+    """
+    var viewer = try JSONDecoder().decode(ViewerConfig.self, from: Data(paired.utf8))
+    viewer.bitratePreset = .highDetail
+    viewer.wake = ["pc:7420": PowerCards([])]
     let data = try JSONEncoder().encode(viewer)
     let encoded = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
     let keys = Set(encoded.keys)

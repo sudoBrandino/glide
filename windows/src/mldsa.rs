@@ -3,7 +3,7 @@ use std::ffi::{c_int, c_void};
 use std::ptr::NonNull;
 use zeroize::Zeroize;
 
-const PUBLIC: usize = 1952;
+pub(crate) const PUBLIC: usize = 1952;
 const SIGNATURE: usize = 3309;
 
 unsafe extern "C" {

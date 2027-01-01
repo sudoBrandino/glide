@@ -74,7 +74,7 @@ final class TrustStore: @unchecked Sendable {
         // changes reach host.json in the order they were made and no other writer's change (a
         // display setting, an unpair from the CLI) is overwritten.
         do {
-            try HostConfig.update { $0.pairedViewers = PairedViewers.adding($0.pairedViewers ?? [], name: name, key: key, at: now) }
+            try HostConfig.update { $0.pairViewer(name: name, key: key, at: now) }
         } catch {
             lock.unlock()
             throw error
