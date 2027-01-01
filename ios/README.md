@@ -58,6 +58,10 @@ account; for a device choose your team under Signing & Capabilities, without com
 
 The logic alone, on a Mac or on Linux: `cd ios/Kit && swift test`.
 
+Most of those tests talk to `tools/mock_host.py`, so `python3` needs the packages in `tools/requirements.txt`. Six of them use
+other loopback addresses. Linux has those, a Mac doesn't: add them with `sudo ifconfig lo0 alias ADDRESS` for 127.0.0.2, 127.0.7.22
+and 127.0.7.23, and take them away again with `-alias`.
+
 On a Mac that deletes `ios/Kit/Package.resolved`, because the package needs other packages only on Linux. Don't commit
 that: `git checkout ios/Kit/Package.resolved` brings it back. CI fails without the file.
 

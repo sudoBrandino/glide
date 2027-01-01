@@ -571,7 +571,7 @@ struct SettingsView: View {
             .tabsAboveContent()
             .onChange(of: m.tab) { _, _ in m.refreshPermissions(force: true) }
             .padding(.top, 8)
-            footer
+            if m.error != nil || m.notice != nil || m.needsRestart { footer }
         }
         .frame(width: 620, height: 560)
         .background(Color(nsColor: .windowBackgroundColor))
