@@ -59,8 +59,10 @@
     <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
                   DowngradeErrorMessage="A newer version of Glide is already installed." />
     <!-- Restart Manager cannot tell whether somebody is using this connection.
-         Let the running app hand over after commit, and close only on uninstall. -->
-    <Property Id="MSIRESTARTMANAGERCONTROL" Value="DisableShutdown" />
+         Disable its detection and shutdown. Let the running app hand over after
+         commit, and close only on uninstall. No FilesInUse dialog is authored. -->
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+    <Property Id="LIMITUI" Value="1" />
     <Property Id="REBOOT" Value="ReallySuppress" />
     <Binary Id="GlideLifecycle" SourceFile="$(var.Lifecycle)" />
     <CustomAction Id="CloseGlide" BinaryRef="GlideLifecycle" DllEntry="CloseGlide"

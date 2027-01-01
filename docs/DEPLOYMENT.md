@@ -314,6 +314,15 @@ same user's session, keeping a background app in the notification area. The MSI 
 starts Glide as SYSTEM. A failed upgrade leaves the old app running. When upgrading
 from a release without this handover (including 1.1.1), or if Glide was started as
 administrator, quit and reopen Glide as a normal user once everyone has disconnected.
+Do the same if Windows Installer rollback is disabled. Windows then skips the
+[commit action](https://learn.microsoft.com/en-us/windows/win32/msi/commit-custom-actions)
+that tells the running Glide the installation succeeded.
+
+The MSI suppresses automatic restarts. If Windows Installer returns
+[3010](https://learn.microsoft.com/en-us/windows/win32/msi/error-codes), the install
+succeeded but Windows needs a restart to finish it. In an Intune Win32 app, map
+`3010` to [Soft reboot](https://learn.microsoft.com/en-us/intune/intune-service/apps/apps-win32-add)
+under **Program → Return codes**. Schedule that restart after sessions finish.
 
 **Windows Secure Screens.** Deploy the complete newer all-users MSI over the existing install
 so it can preserve access. Leave *Uninstall* unchecked for supersedence. The MSI doesn't

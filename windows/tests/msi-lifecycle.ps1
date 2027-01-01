@@ -15,12 +15,63 @@ function Get-InstalledProcesses {
 function Invoke-Installer([string]$Step, [string]$Arguments) {
     $log = "$work\$Step.log"
     $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "$Arguments /qn /l*v `"$log`""
+    if ($Step -eq 'rollback') {
+        if ($p.ExitCode -ne 1603 -or -not (Select-String -Path $log -Pattern 'MissingCommitEntry' -Quiet)) {
+            Select-String -Path $log -Pattern 'GlideReady|Return value 3' -Context 2,2 | Out-Host
+            throw "expected the test commit action to fail, got $($p.ExitCode)"
+        }
+        return
+    }
     if ($p.ExitCode -notin 0, 3010) {
         Select-String -Path $log -Pattern 'Return value 3' -Context 12,2
         throw "$Step failed ($($p.ExitCode))"
     }
     "$Step returned $($p.ExitCode)" | Write-Host
 }
+# Make a disposable copy whose commit action cannot resolve its DLL entry
+# point. The install script has already written the new files and Ready=0.
+function New-FailingMsi([string]$Source, [string]$Destination) {
+    Copy-Item -LiteralPath $Source -Destination $Destination
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    $call = { param($o, $method, $parameters) $o.GetType().InvokeMember($method, 'InvokeMethod', $null, $o, $parameters) }
+    $db = & $call $installer OpenDatabase @($Destination, 1)
+    try {
+        $sql = "UPDATE ``CustomAction`` SET ``Target`` = 'MissingCommitEntry' WHERE ``Action`` = 'GlideReady'"
+        $view = & $call $db OpenView @($sql)
+        [void](& $call $view Execute $null)
+        [void](& $call $view Close $null)
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($view)
+        [void](& $call $db Commit $null)
+    } finally {
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($db)
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($installer)
+    }
+}
+
+function Assert-StillRunning {
+    # Windows Installer may temporarily rename an in-use image.
+    $running = @(Get-Process -Id $before -ErrorAction SilentlyContinue)
+    if ($running.Count -ne 2 -or
+        -not (Get-Listeners | Where-Object { $_.OwningProcess -in $before })) { throw 'the original window or host stopped' }
+}
+
+# Use the reference viewer with a fresh pairing, as in offered_caps.py. No
+# test hooks, keyboard interaction or access to an existing profile needed.
+function Start-TestViewer {
+    $probe = Join-Path $PSScriptRoot '..\..\tools\probe_viewer.py'
+    $viewer = Start-Process python -ArgumentList "`"$probe`" 127.0.0.1:7421 --key `"$work\viewer.key`" --seconds 180" -PassThru `
+        -RedirectStandardOutput "$work\viewer.log" -RedirectStandardError "$work\viewer.err"
+    $end = (Get-Date).AddSeconds(30)
+    do {
+        Start-Sleep -Milliseconds 250
+        if ($viewer.HasExited) { break }
+        if (Select-String -Path "$work\viewer.log" -Pattern 'ServerHello' -Quiet) { return $viewer }
+    } while ((Get-Date) -lt $end)
+    $viewer | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-Content "$work\viewer.err" | Out-Host
+    throw 'viewer did not connect'
+}
+
 function Wait-ForGlide([int[]]$Previous) {
     $end = (Get-Date).AddSeconds(60)
     do {
@@ -44,7 +95,7 @@ function Wait-ForGlide([int[]]$Previous) {
 if ((Test-Path $marker) -or (Test-Path $exe) -or (Get-RunValue) -or (Get-Listeners)) { throw 'needs a clean machine' }
 $First = (Resolve-Path $First).Path
 $Next = (Resolve-Path $Next).Path
-$account = $other = $null
+$account = $other = $viewer = $config = $null
 $entry = "`"$exe`" --background"
 New-Item -ItemType Directory $work | Out-Null
 try {
@@ -55,14 +106,44 @@ try {
     Invoke-Installer install "/i `"$First`" HOSTAUTOSTART=1"
     $original = Get-ItemPropertyValue $marker ProductCode
     if ((Get-ItemPropertyValue $marker Ready) -ne 1) { throw 'missing install commit' }
-    $app = Start-Process $exe -Credential $as -LoadUserProfile -WorkingDirectory (Split-Path $exe) -ArgumentList '--background' -PassThru
+    $config = "$env:SystemDrive\glide-msi-$([guid]::NewGuid())"
+    New-Item -ItemType Directory $config | Out-Null
+    $tools = Join-Path $PSScriptRoot '..\..\tools'
+    $key = python -I -c 'import sys; sys.path.insert(0,sys.argv[1]); import probe_viewer as p; print(p.gn.raw_pub(p.load_key(sys.argv[2])).hex())' $tools "$work\viewer.key"
+    if ($LASTEXITCODE -or $key -notmatch '^[a-f0-9]{64}$') { throw 'cannot prepare the loopback viewer' }
+    $pair = @{ name = 'Test viewer'; key = $key; paired = '2026-01-01T00:00:00Z' }
+    @{ bind = '127.0.0.1'; pairedViewers = @($pair); allowControl = $true } | ConvertTo-Json -Depth 4 | Set-Content "$config\host.json"
+    icacls $config /grant "*$($account.SID.Value):(OI)(CI)M" | Out-Null
+    if ($LASTEXITCODE) { throw 'cannot grant test account access to its folder' }
+    $environment = @{ GLIDE_CONFIG_DIR = $config; LOCALAPPDATA = $config; APPDATA = $config; TEMP = $config; TMP = $config; GLIDE_NO_PARENT_CONSOLE = '1' }
+    $app = Start-Process $exe -Environment $environment -Credential $as -LoadUserProfile -WorkingDirectory (Split-Path $exe) -ArgumentList '--background' -PassThru
     $session = $app.SessionId
     $before = Wait-ForGlide @()
     if ($app.Id -notin $before) { throw 'original app went away' }
     # The uninstalling user's Run entry. Other users' hives are out of scope.
     if (-not (Test-Path $run)) { New-Item $run | Out-Null }
     New-ItemProperty $run Glide -Value $entry -PropertyType String | Out-Null
+    New-FailingMsi $Next "$work\fail.msi"
+    Invoke-Installer rollback "/i `"$work\fail.msi`""
+    Start-Sleep 7
+    Assert-StillRunning
+    if ((Get-ItemPropertyValue $marker ProductCode) -ne $original -or (Get-ItemPropertyValue $marker Ready) -ne 1) {
+        throw 'rollback did not restore the original product and commit marker'
+    }
+    'ok   rollback kept the original window and listener'
+
+    $viewer = Start-TestViewer
     Invoke-Installer upgrade "/i `"$Next`""
+    # Wait beyond the five-second check. The connection must still belong
+    # to the original host, even though Windows has installed its successor.
+    Start-Sleep 8
+    Assert-StillRunning
+    if ($viewer.HasExited -or -not (Get-NetTCPConnection -State Established -LocalPort 7421 |
+        Where-Object { $_.OwningProcess -in $before })) { throw 'upgrade disconnected the viewer' }
+    'ok   original processes and viewer connection survived the upgrade'
+    $viewer | Stop-Process -Force
+    $viewer.WaitForExit()
+    $viewer = $null
     $code = Get-ItemPropertyValue $marker ProductCode
     if ($original -eq $code -or (Get-RunValue) -ne $entry) { throw 'expected a major upgrade that preserves Run' }
     $after = Wait-ForGlide $before
@@ -76,6 +157,7 @@ try {
         (Get-RunValue) -or (Test-Path $exe) -or $other.HasExited) { throw 'uninstall left Glide behind or closed another copy' }
     'ok   uninstalled, no process, listener or Run value, other copy untouched'
 } finally {
+    if ($viewer) { $viewer | Stop-Process -Force -ErrorAction SilentlyContinue }
     if ($other) { $other | Stop-Process -Force -ErrorAction SilentlyContinue }
     try {
         $left = if (Test-Path $marker) { (Get-Item $marker).GetValue('ProductCode') }
@@ -83,6 +165,7 @@ try {
     } finally {
         if ((Get-RunValue) -eq $entry) { Remove-ItemProperty $run Glide }
         if ($account) { Remove-LocalUser -SID $account.SID }
+        if ($config) { Remove-Item $config -Recurse -Force -ErrorAction SilentlyContinue }
         Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

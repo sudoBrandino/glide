@@ -999,6 +999,17 @@ jobs:
         run: packaging/windows/build-msi.ps1 -StrictIce -OutDir out -ExeDir out/windows
       - name: Nothing unreleased in the programs or the MSI
         run: windows/tests/release-files.ps1 -Exe (Get-ChildItem out/windows/*.exe).FullName -Msi (Get-Item out/Glide-*.msi).FullName
+      - name: Scan the MSI with Microsoft Defender when available
+        run: |
+          $platform = "$env:ProgramData\Microsoft\Windows Defender\Platform"
+          $scanner = Get-Item "$platform\*\MpCmdRun.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $scanner) { $scanner = Get-Item "$env:ProgramFiles\Windows Defender\MpCmdRun.exe" -ErrorAction SilentlyContinue }
+          if ($scanner -and (Get-Service WinDefend -ErrorAction SilentlyContinue).Status -eq 'Running') {
+            & $scanner.FullName -Scan -ScanType 3 -File (Get-Item out/Glide-*.msi).FullName -DisableRemediation
+            if ($LASTEXITCODE) { throw "Defender reported a threat or scan error ($LASTEXITCODE)" }
+          } else {
+            'Microsoft Defender is unavailable on this runner'
+          }
       - name: Upgrade and uninstall a running Glide
         run: |
           packaging/windows/build-msi.ps1 -StrictIce -OutDir out/next -ExeDir out/windows
