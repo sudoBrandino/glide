@@ -143,10 +143,25 @@ public final class HostFolders: @unchecked Sendable {
         }
     }
 
+    // Include interrupted writes and backup suffixes, even outside a folder called Glide.
+    private static func signingKey(_ name: String) -> Bool {
+        let plain = name.hasPrefix(".") ? name.dropFirst() : name[...]
+        return plain.prefix(OwnSigningKey.prefix.count).lowercased() == OwnSigningKey.prefix
+    }
+
     /// Is this some Glide's folder with keys in it?
     private static func hasKeys(_ dir: String) -> Bool {
         guard let n = parts(dir).last, n.compare("glide", options: .caseInsensitive) == .orderedSame else { return false }
-        return keys.contains { ID(join(dir, $0)) != nil }
+        if keys.contains(where: { ID(join(dir, $0)) != nil }) { return true }
+        guard let d = opendir(dir) else { return false }
+        defer { closedir(d) }
+        while let entry = readdir(d) {
+            let name = withUnsafePointer(to: &entry.pointee.d_name) {
+                String(cString: UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self))
+            }
+            if signingKey(name) { return true }
+        }
+        return false
     }
 
     /// The state of this Mac for one request.
@@ -192,7 +207,9 @@ public final class HostFolders: @unchecked Sendable {
         func isOwn(_ path: String) -> Bool { own.contains { inside(path, $0) } }
 
         /// `real` has no links in it.
-        func allowed(_ real: String) -> Bool { !mounts.away(real) && !isOwn(real) && starts.contains { inside(real, $0) } }
+        func allowed(_ real: String) -> Bool {
+            !mounts.away(real) && !isOwn(real) && !signingKey(parts(real).last ?? "") && starts.contains { inside(real, $0) }
+        }
 
         /// `last`: what a link leads to, else not the link itself either. `folder`: it was listed as one.
         func open(_ path: String, last: Bool, folder: Bool) throws -> Opened {
@@ -220,7 +237,7 @@ public final class HostFolders: @unchecked Sendable {
         func entry(_ dir: Opened, _ name: String, hidden: Bool) -> (kind: FolderEntry.Kind, st: stat)? {
             let path = join(dir.real, name)
             var st = stat()
-            guard !isOwn(path), fstatat(dir.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0, hidden || !HostDisks.hidden(name, st) else { return nil }
+            guard !signingKey(name), !isOwn(path), fstatat(dir.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0, hidden || !HostDisks.hidden(name, st) else { return nil }
             if ownIDs.contains(ID(st)) || (st.st_mode & S_IFMT == S_IFDIR && hasKeys(path)) { return nil }
             switch st.st_mode & S_IFMT {
             case S_IFLNK:
