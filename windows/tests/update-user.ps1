@@ -269,11 +269,10 @@ function Test-Transition([bool]$Hosting) {
         Remove-Item "$work\glide-update.txt"
         Start-Again 'back' $step.from
         Check "$new back to $($step.from)" ((Get-News).old -eq 'back' -and (Get-News).why)
-        if ($new -ne '90.1.1') { Stop-All }
-        Copy-Item "$saved\.update" $work -Recurse
-        foreach ($file in (Read-Json $job).files) { Copy-Item "$saved\$($file.name)" "$work\new" -Force }
-        Set-Phase 'ready'
         if ($new -eq '90.1.1') {
+            Copy-Item "$saved\.update" $work -Recurse
+            foreach ($file in (Read-Json $job).files) { Copy-Item "$saved\$($file.name)" "$work\new" -Force }
+            Set-Phase 'ready'
             # While the previous build runs, a subsequent withdrawal must prevent this exchange.
             $current = (($env:GLIDE_TEST_UPDATE_PAIRS -split '\n')[0] -split ' ')[1]
             $state = [IO.File]::ReadAllText($settings)
@@ -285,16 +284,19 @@ function Test-Transition([bool]$Hosting) {
             Remove-Item $work -Recurse -Force
             [IO.File]::WriteAllText($settings, $state)
             Remove-ItemProperty 'HKCU:\Software\Glide' WithdrawnUpdateKeys -ErrorAction SilentlyContinue
-            Copy-Item "$saved\.update" $work -Recurse
-            Copy-Item "$saved\Glide.exe" $dir -Force
-            Set-Phase 'swapping'
-            Remove-Item "$work\glide-update.txt"
-            Start-Again 'swapping' $step.from
+        } else {
             Stop-All
-            Copy-Item "$saved\.update" $work -Recurse
-            foreach ($file in (Read-Json $job).files) { Copy-Item "$saved\$($file.name)" "$work\new" -Force }
-            Set-Phase 'ready'
         }
+        # A cut between two moves leaves the new program and the previous README.
+        Copy-Item "$saved\.update" $work -Recurse
+        Copy-Item "$saved\Glide.exe" $dir -Force
+        Set-Phase 'swapping'
+        Remove-Item "$work\glide-update.txt"
+        Start-Again 'swapping' $step.from
+        Stop-All
+        Copy-Item "$saved\.update" $work -Recurse
+        foreach ($file in (Read-Json $job).files) { Copy-Item "$saved\$($file.name)" "$work\new" -Force }
+        Set-Phase 'ready'
         Start-Again 'ready' $new
         Stop-All
         Copy-Item "$saved\.update" $work -Recurse
