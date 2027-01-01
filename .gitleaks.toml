@@ -238,3 +238,11 @@ regexes = [
   '''^3034020100300b060960864801650304031204228020c8edbfbccbfb851516b5a20432eb19512dc6e9d56ce62b395e504c51c24b4cbd$''',
   '''^3034020100300b060960864801650304031204228020ddb638be21b2ee326becde542f1094ee2bae71016d214c51a8a96c7a3baa2792$''',
 ]
+
+[[allowlists]]
+description = "Swift signing key type in the local key store"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^mac/Sources/GlideCore/OwnSigningKey\.swift$''']
+regexTarget = "secret"
+regexes = ['''^GlideMLDSA65$''']

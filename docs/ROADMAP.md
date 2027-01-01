@@ -29,6 +29,7 @@ See [What works today](../README.md#what-works-today) for the combinations tried
 | Viewer UX: setup, Connections, Settings, hotkeys and stats | done |
 | Host UX: menu-bar item, automatic display mode, auth-gated session replacement | done |
 | Security v2: Noise XX, key pinning, pairing with a code confirmed on both screens | done (PROTOCOL.md §1–2) |
+| Key exchange against later decryption by a quantum computer: sessions between two updated computers combine X25519 with ML-KEM-768 | built, not released yet. Pairing and identity keys still use X25519 ([what it protects](THREAT_MODEL.md#session-handshake-revisions)) |
 | [Mac virtual display](VIRTUAL_DISPLAY.md) sized to the viewer | built, hardware self-test passed on macOS 27.3. Live session checks remain |
 | Video over encrypted UDP on direct connections, falling back to TCP | done in 0.9 (§9; forward error correction later) |
 | From anywhere through a small server of your own ([meet/](../meet/README.md)), which introduces the computers and relays where they can't connect directly | built, not yet tried between real home networks. No public server |

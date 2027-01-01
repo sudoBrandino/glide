@@ -8,7 +8,7 @@ let coreFiles = [
     "AnnexB", "Away/AwayAddress", "Away/AwayCall", "Away/AwayCarrier", "Away/AwayFlow", "Away/AwayKeys", "Away/AwayLine", "Away/AwayLink", "Away/AwayLocal",
     "Away/AwayRanges", "Away/AwaySettings", "Away/AwaySockets", "Away/AwayStun", "Away/AwayTunnel", "Away/AwayWire", "Bytes", "Channel", "Cloud/CloudText", "Cloud/CloudTypes", "Cloud/CloudWebSocket", "Cloud/JSONValue", "ClipboardFormatted", "ClipboardLogic", "ClipboardPNG", "ClipboardTyping", "ConfigFile", "Crypto", "DialPolicy", "DirectWay", "DisplayModePolicy", "Displays", "DropFolder",
     "FileBacklog", "FileBrowser", "FileClipHost", "FileKept", "FileNames", "FilePaste", "FileTransfer", "FileWaits",
-    "FindAgain", "GlideMLDSA65", "GlideMLKEM768", "HIDKeymap", "HostInputGate", "InputLogic", "JitterBuffer", "KeptClips", "LogText", "MediaRecovery", "Messages", "Nearby", "Noise", "Pads", "Pairing", "PeerIdentity", "Pins", "Power",
+    "FindAgain", "GlideMLDSA65", "GlideMLKEM768", "HIDKeymap", "HostInputGate", "InputLogic", "JitterBuffer", "KeptClips", "LogText", "MediaRecovery", "Messages", "Nearby", "Noise", "OwnSigningKey", "Pads", "Pairing", "PeerIdentity", "Pins", "Power",
     "SecureInputGate", "SecureLink", "SecureOuter", "SecureScreens", "SecureScreensText", "SecureWire", "SecurityKeys", "SessionLog", "SoundMessages",
     "SessionStats", "StreamLimits", "Streams", "Tailscale", "TouchPen", "Unfinished", "UdpVideo", "UdpVideoReceiver", "UdpViewer", "UpdateWire", "USBDriverIndex", "USBIP", "USBRedirect", "Version", "VideoBacklog", "VideoSendQueue", "ViewSize",
     "ViewerConfig", "ViewerDisplays", "ViewerFiles", "ViewerInput", "ViewerLogic", "ViewerPads", "ViewerPanes", "ViewerPower", "ViewerSessionOverlay", "ViewerShortcuts",

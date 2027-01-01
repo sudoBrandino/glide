@@ -671,6 +671,14 @@ if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--away" {
     exit(failures == 0 ? 0 : 1)
 }
 if CommandLine.arguments.dropFirst().first == "--config-lock-worker" { runConfigLockWorker(Array(CommandLine.arguments.dropFirst(2))) }
+if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--own-key-worker" {
+    try ownKeyWorker(URL(fileURLWithPath: CommandLine.arguments[2]), CommandLine.arguments[3])
+    exit(0)
+}
+if CommandLine.arguments.dropFirst().first == "--own-key" {
+    try ownKeyTests()
+    exit(failures == 0 ? 0 : 1)
+}
 /// PROTOCOL.md §3.4 reference bytes and the docs/LATENCY.md block code (the Rust viewer and
 /// tools/mock_host.py --selftest check the same vectors).
 func latencyTests() throws {
@@ -767,6 +775,7 @@ inputValidationTests()
 fileHardeningTests()
 instanceRoleTests()
 installPlanTests()
+do { try ownKeyTests() } catch { check(false, "signing key storage: \(error)") }
 oneAppTests()
 do { try configFileTests() } catch { failures += 1; print("  FAIL config file threw \(error)") }
 do { try hostSettingsTests() } catch { failures += 1; print("  FAIL host settings threw \(error)") }

@@ -184,6 +184,33 @@ import Testing
         #expect(!T.may(send, t.path("snap/Glide/host-key")) && T.may(send, t.path("keys/host-key")))
     }
 
+    @Test func signingKeyBackupsAndInterruptedWritesArePrivate() throws {
+        let hash = String(repeating: "a", count: 64)
+        for name in ["glide-mldsa65-host-\(hash).key", "glide-mldsa65-viewer-\(hash).dpapi.bak",
+                     "GLIDE-MLDSA65-host-\(hash).dpapi.123.tmp", ".glide-mldsa65-viewer-\(hash).key.ABC123"] {
+            let t = try Temp()
+            try t.folder("Glide")
+            try t.file("Glide/" + name)
+            try t.file(name)
+            let f = T.folders([t.dir]), first = try T.first(f)
+            #expect(T.all(f, first, FolderMessage.hidden).entries.isEmpty)
+            #expect(!f.mayEnter()(t.at("Glide")))
+            #expect(!T.may(f.maySend(), t.path(name)))
+        }
+    }
+
+    @Test func signingKeyScanIsReusedOnlyWithinOneTransfer() throws {
+        let t = try Temp(), key = "Glide/glide-mldsa65-host-" + String(repeating: "a", count: 64) + ".key"
+        try t.folder("Glide")
+        try t.file("Glide/download")
+        let f = T.folders([t.dir]), may = f.maySend()
+        #expect(T.may(may, t.path("Glide/download")))
+        try t.file(key)
+        #expect(T.may(may, t.path("Glide/download")))
+        #expect(!T.may(may, t.path(key)))
+        #expect(!T.may(f.maySend(), t.path("Glide/download")))
+    }
+
     @Test func glidesOwnThingsHaveNoSecondPath() throws {
         let t = try Temp()
         try t.folder("home/conf/own")

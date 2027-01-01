@@ -184,8 +184,10 @@ The same rules as on the other platforms:
 
 - Off by default: no listening socket until the user turns it on.
 - Noise pairing with the 6-digit code on both screens, and pinned keys.
-- Keys and settings in `~/.config/glide`, folder 0700, files 0600. A file with wider permissions or
-  another owner is refused.
+- The host keeps keys and settings in `~/.config/glide`. The viewer also honors `XDG_CONFIG_HOME`.
+  Both honor `GLIDE_CONFIG_DIR`. The signing key loader accepts a user-owned folder that nobody
+  else can write to, including a linked folder. It tightens a restored regular signing key to
+  0600 on the open file and checks the result. It refuses links and files owned by another user.
 - No root service and no setuid program. Capture and input are the compositor's own protocols, as
   the logged-in user.
 - Start at login is a systemd **user** service tied to the graphical session
