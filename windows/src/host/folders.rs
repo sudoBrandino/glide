@@ -112,9 +112,18 @@ struct Look {
     own_ids: Vec<os::Id>,
 }
 
+// Include interrupted writes and backup suffixes, even outside a folder called Glide.
+fn signing_key(name: &OsStr) -> bool {
+    let bytes = name.as_encoded_bytes();
+    let bytes = bytes.strip_prefix(b".").unwrap_or(bytes);
+    let prefix = crate::own_key::PREFIX.as_bytes();
+    bytes.get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+}
+
 /// Is `dir` some Glide's folder with keys in it?
 fn has_keys(dir: &Path) -> bool {
-    dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("glide")) && KEYS.iter().any(|k| fs::symlink_metadata(dir.join(k)).is_ok())
+    dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("glide")) && (KEYS.iter().any(|k| fs::symlink_metadata(dir.join(k)).is_ok())
+        || fs::read_dir(dir).is_ok_and(|mut entries| entries.any(|e| e.is_ok_and(|e| signing_key(&e.file_name())))))
 }
 
 fn why(e: &io::Error) -> u8 {
@@ -201,7 +210,7 @@ impl Look {
 
     /// `real` has no links in it.
     fn allowed(&self, real: &Path) -> bool {
-        !self.mounts.away(real) && !self.own.iter().any(|o| os::inside(real, o)) && self.starts.iter().any(|s| os::inside(real, s))
+        !real.file_name().is_some_and(signing_key) && !self.mounts.away(real) && !self.own.iter().any(|o| os::inside(real, o)) && self.starts.iter().any(|s| os::inside(real, s))
     }
 
     /// `last`: what a link leads to, else not the link itself either.
@@ -224,7 +233,7 @@ impl Look {
     fn entry(&self, dir: &Path, e: &fs::DirEntry, hidden: bool) -> Option<(FolderKind, Metadata)> {
         let path = dir.join(e.file_name());
         // Not `e.path()`, which can be the way through the open folder.
-        if self.own.iter().any(|o| os::inside(&path, o)) {
+        if signing_key(&e.file_name()) || self.own.iter().any(|o| os::inside(&path, o)) {
             return None;
         }
         let m = e.metadata().ok()?;

@@ -538,3 +538,28 @@ mod win {
         assert!(!os::inside(Path::new(r"\\?\D:\Users"), Path::new(r"C:\")));
     }
 }
+
+#[test]
+fn signing_key_backups_and_interrupted_writes_are_private() {
+    let t = TempDir::new("signing-backup");
+    let hash = "a".repeat(64);
+    let names = [
+        format!("glide-mldsa65-host-{hash}.key"),
+        format!("glide-mldsa65-viewer-{hash}.dpapi.bak"),
+        format!("GLIDE-MLDSA65-host-{hash}.dpapi.123.tmp"),
+        format!(".glide-mldsa65-viewer-{hash}.key.ABC123"),
+    ];
+    for name in names {
+        let snapshot = t.path().join("Glide");
+        fs::create_dir(&snapshot).unwrap();
+        fs::write(snapshot.join(&name), "fixture").unwrap();
+        let path = t.path().join(&name);
+        fs::write(&path, "fixture").unwrap();
+        let f = folders(&[t.path()], &[]);
+        assert_eq!(all(&f, first(&f), FOLDER_HIDDEN).1.len(), 0);
+        assert!(!f.inside()(&snapshot));
+        assert!(!f.may_send()(&File::open(&path).unwrap()));
+        fs::remove_file(path).unwrap();
+        fs::remove_dir_all(snapshot).unwrap();
+    }
+}

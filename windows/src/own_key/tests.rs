@@ -1,0 +1,199 @@
+use super::*;
+use std::path::PathBuf;
+use std::process::Command;
+
+const X: [u8; 32] = [7; 32];
+
+fn directory() -> PathBuf {
+    let dir = crate::cloud::store::temp_dir("signing").join("Glide");
+    fs::create_dir(&dir).unwrap();
+    dir
+}
+
+fn key(dir: &Path, role: Role, public: &[u8; 32]) -> Vec<u8> {
+    load_or_create(dir, role, public).unwrap().0.public_key().to_vec()
+}
+
+#[test]
+fn bound_to_role_and_full_key() {
+    let dir = directory();
+    let mut other = X;
+    other[31] += 1;
+    let original = key(&dir, Role::Host, &X);
+    assert_ne!(original, key(&dir, Role::Viewer, &X));
+    assert_ne!(original, key(&dir, Role::Host, &other));
+    assert_eq!(original, key(&dir, Role::Host, &X));
+    let path = dir.join(Role::Host.name(&X));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+    }
+    #[cfg(windows)]
+    {
+        let bytes = fs::read(&path).unwrap();
+        let blob = &bytes[..bytes.len() - 32];
+        assert!(crate::win::dpapi::unprotect(blob, crate::win::dpapi::IDENTITY_ENTROPY).is_err());
+        assert!(crate::win::dpapi::unprotect(blob, Role::Viewer.name(&X).as_bytes()).is_err());
+    }
+    let copy = directory();
+    fs::copy(&path, copy.join(Role::Host.name(&X))).unwrap();
+    assert_eq!(original, key(&copy, Role::Host, &X));
+    fs::copy(path, copy.join(Role::Host.name(&other))).unwrap();
+    assert!(matches!(load_or_create(&copy, Role::Host, &other), Err(Failure::Damaged)));
+}
+
+#[test]
+fn failures_never_replace_a_record() {
+    let dir = directory();
+    let path = dir.join(Role::Host.name(&X));
+    let result = load(&dir, Role::Host, &X, |_| Err(Failure::Random), |_| {});
+    assert!(matches!(result, Err(Failure::Random)));
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    fs::create_dir(&path).unwrap();
+    assert!(matches!(load_or_create(&dir, Role::Host, &X), Err(Failure::Unreadable)));
+    fs::remove_dir(&path).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("dangling", &path).unwrap();
+        assert!(matches!(load_or_create(&dir, Role::Host, &X), Err(Failure::Unreadable)));
+        assert!(path.is_symlink());
+        fs::remove_file(&path).unwrap();
+    }
+    key(&dir, Role::Host, &X);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(load_or_create(&dir, Role::Host, &X), Err(Failure::Unreadable)));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        // Intact file, but the current entropy cannot unlock the blob.
+        let mut blob = crate::win::dpapi::protect(&[1; 32], b"other", "fixture").unwrap();
+        let digest = checksum(&Role::Host.name(&X), &blob);
+        blob.extend_from_slice(&digest);
+        fs::write(&path, &blob).unwrap();
+        assert!(matches!(load_or_create(&dir, Role::Host, &X), Err(Failure::Unreadable)));
+        assert!(fs::read(&path).unwrap() == blob);
+    }
+    let mut bytes = Zeroizing::new(fs::read(&path).unwrap());
+    bytes[5] ^= 1;
+    for damaged in [&bytes[..], &bytes[..31], &[]] {
+        fs::write(&path, damaged).unwrap();
+        assert!(matches!(load_or_create(&dir, Role::Host, &X), Err(Failure::Damaged)));
+        assert!(Zeroizing::new(fs::read(&path).unwrap()).as_slice() == damaged);
+    }
+}
+
+#[test]
+fn verify_the_stored_seed_before_use() {
+    let dir = directory();
+    let other = directory();
+    let winner = key(&other, Role::Host, &X);
+    let name = Role::Host.name(&X);
+    let result = load(
+        &dir,
+        Role::Host,
+        &X,
+        |_| Ok(()),
+        |step| {
+            if step == "published" {
+                fs::copy(other.join(&name), dir.join(&name)).unwrap();
+            }
+        },
+    );
+    assert!(matches!(result, Err(Failure::ReadBack)));
+    assert_eq!(winner, key(&dir, Role::Host, &X));
+}
+
+fn worker(dir: &Path, job: &str) -> Command {
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", "own_key::tests::worker_process", "--nocapture"])
+        .env("GLIDE_TEST_OWN_DIR", dir)
+        .env("GLIDE_TEST_OWN_JOB", job);
+    cmd
+}
+
+#[test]
+fn worker_process() {
+    let Some(dir) = std::env::var_os("GLIDE_TEST_OWN_DIR").map(PathBuf::from) else { return };
+    let job = std::env::var("GLIDE_TEST_OWN_JOB").unwrap();
+    #[cfg(target_os = "linux")]
+    if job == "paths" {
+        let host = crate::host::trust::config_dir().unwrap();
+        let viewer = crate::config::config_dir().unwrap();
+        assert_eq!(host, dir.join(".config/glide"));
+        assert_eq!(viewer, dir.join("xdg/glide"));
+        let h = crate::host::trust::load_or_create_identity(&host).unwrap().0;
+        let v = crate::identity::load_or_create(Some(&viewer)).unwrap().0;
+        key(&host, Role::Host, &h.public());
+        key(&viewer, Role::Viewer, &v.public());
+        assert!(crate::host::trust::identity_path(&host).is_file() && host.join(Role::Host.name(&h.public())).is_file());
+        assert!(crate::identity::identity_path(&viewer).is_file() && viewer.join(Role::Viewer.name(&v.public())).is_file());
+        return;
+    }
+    let (loaded, how) = load(
+        &dir,
+        Role::Host,
+        &X,
+        |b| getrandom::fill(b).map_err(|_| Failure::Random),
+        |step| {
+            if step == job {
+                std::process::exit(77);
+            }
+            if step == "flushed" && matches!(job.as_str(), "a" | "b") {
+                fs::write(dir.join(&job), []).unwrap();
+                let start = std::time::Instant::now();
+                while !dir.join(if job == "a" { "b" } else { "a" }).exists() {
+                    assert!(start.elapsed().as_secs() < 15);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        },
+    )
+    .unwrap();
+    fs::write(dir.join(format!("{how:?}")), loaded.public_key()).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_paths() {
+    let dir = directory();
+    assert!(worker(&dir, "paths")
+        .env_remove("GLIDE_CONFIG_DIR")
+        .env("HOME", &dir)
+        .env("XDG_CONFIG_HOME", dir.join("xdg"))
+        .status()
+        .unwrap()
+        .success());
+    assert!(dir.join("xdg/glide/identity.key").exists());
+}
+
+#[test]
+fn abrupt_exit_at_each_step() {
+    for step in ["drawn", "opened", "partial", "written", "flushed", "linked", "published", "verified"] {
+        let dir = directory();
+        assert_eq!(worker(&dir, step).status().unwrap().code(), Some(77));
+        let present = matches!(step, "linked" | "published" | "verified");
+        assert_eq!(dir.join(Role::Host.name(&X)).exists(), present);
+        let (k, how) = load_or_create(&dir, Role::Host, &X).unwrap();
+        assert_eq!(how, if present { Loaded::Existing } else { Loaded::Created });
+        assert_eq!(k.public_key(), key(&dir, Role::Host, &X));
+    }
+}
+
+#[test]
+fn simultaneous_publishers_agree() {
+    let dir = directory();
+    let mut a = worker(&dir, "a").spawn().unwrap();
+    let b = worker(&dir, "b").status().unwrap();
+    assert!(a.wait().unwrap().success() && b.success());
+    let expected = key(&dir, Role::Host, &X);
+    for how in ["Created", "AnotherWriter"] {
+        assert_eq!(fs::read(dir.join(how)).unwrap(), expected);
+    }
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 5);
+}
