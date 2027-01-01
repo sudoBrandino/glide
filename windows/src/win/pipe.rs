@@ -118,11 +118,26 @@ pub(crate) fn current_integrity() -> Result<u32, String> {
 unsafe fn token_sid(token: HANDLE) -> Result<String, String> {
     let buf = token_info(token, TokenUser, "user")?;
     let user = &*(buf.as_ptr() as *const TOKEN_USER);
+    sid_string(user.User.Sid)
+}
+
+unsafe fn sid_string(sid: windows::Win32::Security::PSID) -> Result<String, String> {
     let mut s = PWSTR::null();
-    ConvertSidToStringSidW(user.User.Sid, &mut s).map_err(|e| format!("SID: {e}"))?;
+    ConvertSidToStringSidW(sid, &mut s).map_err(|e| format!("SID: {e}"))?;
     let out = s.to_string().map_err(|e| e.to_string());
     let _ = LocalFree(Some(HLOCAL(s.0.cast())));
     out
+}
+
+/// The default owner Windows assigns to files this process creates.
+pub(crate) fn current_default_owner_sid() -> Result<String, String> {
+    use windows::Win32::Security::{TokenOwner, TOKEN_OWNER};
+    with_process_token(std::process::id(), |token| unsafe {
+        let buf = token_info(token, TokenOwner, "default owner")?;
+        // The SID points into the aligned token buffer. Copy it before dropping buf.
+        let owner = &*buf.as_ptr().cast::<TOKEN_OWNER>();
+        sid_string(owner.Owner)
+    })
 }
 
 /// The SID string of the user this process runs as.

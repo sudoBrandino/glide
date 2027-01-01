@@ -228,6 +228,12 @@ impl Directory {
 #[cfg(windows)]
 struct Directory(std::path::PathBuf);
 
+// An elevated token can assign a different default owner to newly created files.
+#[cfg(windows)]
+fn owns_temporary_file(owner: &str, user: &str, default_owner: Option<&str>) -> bool {
+    owner == user || Some(owner) == default_owner
+}
+
 #[cfg(windows)]
 impl Directory {
     fn open(dir: &Path, _repair: bool) -> io::Result<Self> {
@@ -280,12 +286,15 @@ impl Directory {
             return Ok(());
         }
         let me = crate::win::pipe::current_user_sid().map_err(io::Error::other)?;
+        let default_owner = crate::win::pipe::current_default_owner_sid().ok();
         let handle = HANDLE(file.as_raw_handle());
         let (mut owner, mut sd, mut sid) = (PSID::default(), PSECURITY_DESCRIPTOR::default(), PWSTR::null());
         // SAFETY: the handle stays open. The owner lives in sd until LocalFree.
         unsafe {
             GetSecurityInfo(handle, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, Some(&mut owner), None, None, None, Some(&mut sd)).ok()?;
-            let mine = !owner.0.is_null() && ConvertSidToStringSidW(owner, &mut sid).is_ok() && sid.to_string().is_ok_and(|s| s == me);
+            let mine = !owner.0.is_null()
+                && ConvertSidToStringSidW(owner, &mut sid).is_ok()
+                && sid.to_string().is_ok_and(|s| owns_temporary_file(&s, &me, default_owner.as_deref()));
             let _ = LocalFree(Some(HLOCAL(sid.0.cast())));
             let _ = LocalFree(Some(HLOCAL(sd.0)));
             if mine {

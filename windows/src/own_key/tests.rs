@@ -240,6 +240,16 @@ fn linux_paths() {
     assert!(dir.join("xdg/glide/identity.key").exists());
 }
 
+#[cfg(windows)]
+#[test]
+fn temporary_file_owner_must_match_the_user_or_token_default() {
+    assert!(owns_temporary_file("user", "user", Some("default")));
+    assert!(owns_temporary_file("default", "user", Some("default")));
+    assert!(!owns_temporary_file("other", "user", Some("default")));
+    assert!(owns_temporary_file("user", "user", None));
+    assert!(!owns_temporary_file("other", "user", None));
+}
+
 #[test]
 fn startup_only_removes_old_temporary_files_for_its_role() {
     use std::time::{Duration, SystemTime};
