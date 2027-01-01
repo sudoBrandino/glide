@@ -281,6 +281,55 @@ import Testing
         #expect(try p.read() == ["b"])
     }
 
+    @Test func updateReopensOnlyUsableSigningKeys() throws {
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: dir) }
+        let host = dir.appendingPathComponent("host-key"), viewer = dir.appendingPathComponent("viewer-key")
+        func snapshot(_ enabled: Bool = true) -> UpdateStanding {
+            var s = UpdateStanding()
+            s.checkSigners(enabled: enabled, host: host, viewer: viewer)
+            return s
+        }
+        let empty = snapshot()
+        #expect(!fm.fileExists(atPath: dir.path))
+        #expect(!empty.reply.contains("MLDSA65"))
+        let x = try ViewerIdentity.loadOrCreate(at: viewer).publicKey.rawRepresentation
+        #expect(snapshot() == empty)
+        #expect(try fm.contentsOfDirectory(atPath: dir.path) == ["viewer-key"])
+        let v = try OwnSigningKey.file(beside: viewer, role: .viewer, xPublic: x)
+        let one = snapshot()
+        #expect(one.viewerMLDSA65 == Data(SHA256.hash(data: v.publicKey)).hex)
+        #expect(one.hostMLDSA65 == nil)
+        #expect(snapshot(false) == empty)
+        #expect(empty.wrong(before: one, version: "")?.contains("viewer") == true)
+        #expect(one.wrong(before: empty, version: "") == nil)
+        let h = try ViewerIdentity.loadOrCreate(at: host).publicKey.rawRepresentation
+        let own = try OwnSigningKey.file(beside: host, role: .host, xPublic: h)
+        let both = snapshot()
+        #expect(both.hostMLDSA65 == Data(SHA256.hash(data: own.publicKey)).hex)
+        #expect(UpdateStanding(reply: both.reply) == both)
+        #expect(one.wrong(before: both, version: "")?.contains("host") == true)
+        #expect(both.wrong(before: one, version: "") == nil)
+        let files = try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+        let path = try #require(files.first { $0.lastPathComponent.hasPrefix("glide-mldsa65-viewer-") })
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: path.path)
+        #expect(snapshot().viewerMLDSA65 == nil)
+        let permissions = try fm.attributesOfItem(atPath: path.path)[.posixPermissions] as? NSNumber
+        #expect(permissions?.intValue == 0o644)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
+        try Data("damaged".utf8).write(to: path)
+        let damaged = snapshot()
+        #expect(damaged.viewerMLDSA65 == nil)
+        #expect(try Data(contentsOf: path) == Data("damaged".utf8))
+        #expect(both.wrong(before: damaged, version: "") == nil)
+        #expect(damaged.wrong(before: both, version: "")?.contains("viewer") == true)
+        try fm.removeItem(at: path)
+        _ = try OwnSigningKey.file(beside: viewer, role: .viewer, xPublic: x)
+        let changed = snapshot()
+        #expect(changed.viewerMLDSA65 != nil)
+        #expect(changed.wrong(before: both, version: "")?.contains("viewer") == true)
+    }
+
     @Test func healthIsAnswered() throws {
         let reply = try #require(Instance.handle("health", showSetup: {}, quit: { _ in }))
         let s = try #require(UpdateStanding(reply: reply))

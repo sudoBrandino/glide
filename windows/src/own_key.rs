@@ -238,7 +238,7 @@ fn checksum(name: &str, bytes: &[u8]) -> [u8; 32] {
 const MAX_RECORD: usize = 4096;
 type Secret = Zeroizing<Vec<u8>>;
 
-fn read(folder: &Directory, name: &str, #[cfg_attr(windows, allow(unused_variables))] repair: bool) -> Result<Option<(Secret, File)>, Failure> {
+fn read(folder: &Directory, name: &str, _repair: bool) -> Result<Option<(Secret, File)>, Failure> {
     let mut file = match folder.file(name, false) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -256,7 +256,7 @@ fn read(folder: &Directory, name: &str, #[cfg_attr(windows, allow(unused_variabl
             return Err(Failure::Unreadable);
         }
         if m.mode() & 0o7777 != 0o600 {
-            if !repair {
+            if !_repair {
                 return Err(Failure::Unreadable);
             }
             use std::os::unix::fs::PermissionsExt;
@@ -307,9 +307,6 @@ fn publish(folder: &Directory, name: &str, seed: &[u8], step: &impl Fn(&str)) ->
     let result = (|| {
         #[cfg(unix)]
         {
-            if !repair {
-                return Err(Failure::Unreadable);
-            }
             use std::os::unix::fs::PermissionsExt;
             // A restrictive umask must not leave an unreadable permanent key.
             f.set_permissions(std::fs::Permissions::from_mode(0o600))?;

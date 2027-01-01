@@ -277,6 +277,7 @@ final class AppUpdates: UpdateSystem, @unchecked Sendable {
         s.address = Hosting.shared.server?.listensOnlyOn
         s.key = h.hostFingerprint ?? ""
         s.paired = ((try? ConfigFile.read(HostConfig.self, from: HostConfig.url)) ?? nil)?.pairedViewers?.count ?? 0
+        s.checkSigners(enabled: SessionSigner.viewer.enabled, host: HostIdentity.url, viewer: ViewerPaths.key)
         s.login = [.on, .onViaScript, .managed].contains(Instance.loginItem)
         s.screenRecording = CGPreflightScreenCaptureAccess()
         s.accessibility = AXIsProcessTrusted()  // what macOS could take back; not `ControlAccess`, which older versions don't have
