@@ -238,9 +238,9 @@ final class FilesLink {
         cancelAway()
         drop(lost: true)
         (dial, at, saved, savedFailure, direct) = ([], 0, 0, nil, true)
-        let now = attempt, name = label
+        let now = attempt
         attach(w.channel, now)
-        after(5, now) { $0.failed(now, "\(name) doesn't answer", other: false) }
+        waitForHello(w.channel, now, other: false)
         net.async { [weak self] in w.finish { r in DispatchQueue.main.async { self?.shaken(now, r) } } }
     }
 
@@ -381,10 +381,21 @@ final class FilesLink {
         DispatchQueue.main.asyncAfter(deadline: .now() + s, execute: w)
     }
 
+    private func waitForHello(_ ch: SecureChannel, _ now: Int, other: Bool) {
+        timer?.cancel()
+        let w = DispatchWorkItem { [weak self, weak ch] in
+            guard let self, self.attempt == now, let ch else { return }
+            let answered = ch.hostAnswered
+            self.failed(now, answered ? SecureChannel.slowConnection(self.label) : "\(self.label) doesn't answer",
+                        other: other, answered: answered)
+        }
+        timer = w
+        ch.scheduleViewerTimeout(on: .main, w)
+    }
+
     private func connected(_ now: Int) {
         guard now == attempt, state == .connecting, let ch = channel else { return }
-        let name = label
-        after(5, now) { $0.failed(now, "\(name) doesn't answer", other: true) }
+        waitForHello(ch, now, other: true)
         guard let pin = (try? ViewerStore.load())?.pinnedKey(for: target) else { return stop("This Mac isn't paired with \(label) any more.") }
         ch.performHandshake(identity: identity, proofs: .viewer(target, at: ViewerPaths.config, log: viewerLog),
                             name: Host.current().localizedName ?? "Mac", pinned: pin, requestPairing: false, requireOpenPairingWindow: true) { [weak self] r in
@@ -405,6 +416,7 @@ final class FilesLink {
             net.async { door.helloSent = true; ch.send(hello) }
             ch.startReceiving()
         case let .failure(e):
+            if SecureChannel.viewerTimedOut(e) { return failed(now, SecureChannel.slowConnection(label), other: !direct, answered: true) }
             if let reason = SessionProofs.signingFailure(e) {
                 endRace()
                 cancelAway()
@@ -501,6 +513,7 @@ final class FilesLink {
 
     private func closed(_ now: Int, _ e: Error?) {
         guard now == attempt else { return }
+        if SecureChannel.viewerTimedOut(e) { return failed(now, SecureChannel.slowConnection(label), other: !direct, answered: true) }
         // It let us in, and left at a message that it doesn't know (§15.1). One that can be called from anywhere knows it.
         if state == .connecting, helloSent, !greeted, !fromAway {
             return stop("\(label) closed the connection. Its files need a newer Glide there.")

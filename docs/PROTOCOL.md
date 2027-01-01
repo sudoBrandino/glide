@@ -768,7 +768,9 @@ still gets keys inside the session. Wake packets, TLS, update and app signatures
 and security keys are unchanged.
 
 Each proof adds 5,283 bytes on the wire, about 42 ms at 1 Mbit/s, with no extra round
-trip. The five-second pre-auth budget includes proofs. Allow one body per slot and bound
+trip. The host’s five-second pre-auth budget includes proofs. Only after verifying the host key
+and answering its revision 3 proof offer with bit1 does the viewer add three seconds to
+its original deadline through the hello reply. Allow one body per slot and bound
 concurrent verification and saves by the existing slots. Discard work after its connection
 ends. A stranger gets no ML-DSA work in an ordinary session. B compares a saved hash before
 signature verification. A wrong proof costs the same allowance as a failed handshake.

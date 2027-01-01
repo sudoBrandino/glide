@@ -43,6 +43,51 @@ public final class SecureChannel: @unchecked Sendable {
     private var proofCancelled = false
     package func cancelProofWork() { sendLock.withLock { proofCancelled = true } }
     private var proofDeadline: TimeInterval = 0
+    // The Mac's outer timer runs on the main queue, negotiation on the network queue.
+    private var answered = false
+    private var viewerProofEnd: TimeInterval?
+    private static let viewerProofExtra: TimeInterval = 3
+    package var hostAnswered: Bool { sendLock.withLock { answered } }
+
+    package static func slowConnection(_ host: String) -> String {
+        "\(host) answered, but the connection is too slow."
+    }
+
+    package static func viewerTimedOut(_ error: Error?) -> Bool {
+        switch error {
+        case ProofReadError.timedOut?, ProofExchange.Failure.expired?: return true
+        default: return false
+        }
+    }
+
+    // Only called when committing to bit 1 after checking the host key. Keep the
+    // original start, even if a route had to wait for the caller to accept it.
+    func allowViewerProofTime() throws {
+        guard clock() < proofDeadline else { throw ProofReadError.timedOut }
+        proofDeadline += Self.viewerProofExtra
+        sendLock.withLock { viewerProofEnd = proofDeadline }
+    }
+
+    package var remainingProofTime: TimeInterval {
+        guard let end = sendLock.withLock({ viewerProofEnd }) else { return 0 }
+        return max(0, end - clock())
+    }
+
+    /// Always wake at the old limit. Only a negotiated exchange can defer the
+    /// same cancellable work item, at most once, through the first hello reply.
+    package func scheduleViewerTimeout(on queue: DispatchQueue, _ item: DispatchWorkItem) {
+        let original = DispatchTime.now() + 5
+        queue.asyncAfter(deadline: original) { [weak self] in
+            guard let self, !item.isCancelled else { return }
+            let left = self.remainingProofTime
+            if left > 0 {
+                queue.asyncAfter(deadline: min(original + Self.viewerProofExtra, .now() + left), execute: item)
+            } else {
+                item.perform()
+            }
+        }
+    }
+
     private var expectedProof: (ProofExchange, IdentityProof.Sender)?
     package private(set) var proofAnnounced = false
     package private(set) var proofRefusal: AuthCode?
@@ -423,6 +468,7 @@ public final class SecureChannel: @unchecked Sendable {
                             flags = try IdentityProof.response(version: info.version, host: info.flags, pairing: pairing,
                                                                available: signer.key(for: localX) != nil)
                         }
+                        if flags & 2 != 0 { try allowViewerProofTime() }
                         let third = try v.writeMsg3(flags: flags)
                         let est = try v.finish()
                         writeRaw(third) { [self] error in
@@ -459,6 +505,7 @@ public final class SecureChannel: @unchecked Sendable {
                 guard case .success(let pre) = result else { completion(.failure(ViewerFailure.hostIsV1)); return }
                 let first: Data?
                 do { first = try viewer.readSelection(pre) } catch { completion(.failure(error)); return }
+                sendLock.withLock { answered = true }
                 guard let version = viewer.selectedVersion else { completion(.failure(GlideHandshake.HandshakeError.versionMismatch)); return }
                 let readSecond = { [self] in
                     readFrame(.second(version)) { result in
@@ -637,6 +684,10 @@ public final class SecureChannel: @unchecked Sendable {
                 reply(try proof.make(.host(viewerHash: hash)).frame)
             }
             return
+        }
+        if viewerProofEnd != nil {
+            guard clock() < proofDeadline else { throw ProofReadError.timedOut }
+            sendLock.withLock { viewerProofEnd = nil }
         }
         if proofs.validate { try IdentityProof.checkOrder(pt) }
         let refused = try pairing && pairingRefused(pt)
