@@ -40,6 +40,9 @@ public final class SecureChannel: @unchecked Sendable {
     }
     private var viewerPairing: ViewerPairing?
     private var proofs = SessionProofs.off
+    private var proofCancelled = false
+    package func cancelProofWork() { sendLock.withLock { proofCancelled = true } }
+    package var awaitingProof: Bool { expectedProof != nil }
     private var proofDeadline: TimeInterval = 0
     private var expectedProof: (ProofExchange, IdentityProof.Sender)?
     package private(set) var proofAnnounced = false
@@ -53,7 +56,9 @@ public final class SecureChannel: @unchecked Sendable {
         ProofExchange(route: proofs, h: h, viewer: host ? peer : localX, host: host ? localX : peer,
                       localHost: host) { [weak self] in
             guard let self else { return false }
-            return !self.isClosed && !self.isFinishing && self.clock() < self.proofDeadline
+            return self.clock() < self.proofDeadline && self.sendLock.withLock {
+                !self.closed && !self.finishing && !self.proofCancelled
+            }
         }
     }
 
@@ -322,7 +327,7 @@ public final class SecureChannel: @unchecked Sendable {
                     let rtt = UInt64(min(max(clock() - sentAt, 0), 2) * 1e6)
                     let (key, info) = try host.readMsg3(result.get())
                     let est = try host.finish()
-                    if proofs.signer != nil, try IdentityProof.negotiated(version: host.version, host: offer, viewer: info.flags) {
+                    if proofs.validate, try IdentityProof.negotiated(version: host.version, host: offer, viewer: info.flags) {
                         expectedProof = (exchange(est.handshakeHash, peer: key, host: true), .viewer)
                     }
                     handshakeVersion = host.version
@@ -378,7 +383,7 @@ public final class SecureChannel: @unchecked Sendable {
         readHostReply(v) { [self] result in
             do {
                 let (key, info) = try result.get()
-                if proofs.signer != nil { _ = try IdentityProof.negotiated(version: info.version, host: info.flags, viewer: 0) }
+                if proofs.validate { _ = try IdentityProof.negotiated(version: info.version, host: info.flags, viewer: 0) }
                 let verdict = Pins.judge(key, pinned: pinned, known: known, pairAsked: requestPairing)
                 if verdict == .refused { completion(.failure(ViewerFailure.hostKeyChanged(pinned: pinned ?? Data(), presented: key))); return }
                 let pairing = verdict == .pair
@@ -606,7 +611,7 @@ public final class SecureChannel: @unchecked Sendable {
             }
             return
         }
-        if proofs.signer != nil { try IdentityProof.checkOrder(pt) }
+        if proofs.validate { try IdentityProof.checkOrder(pt) }
         let refused = try pairing && pairingRefused(pt)
         onMessage?(pt)
         if refused { close() }

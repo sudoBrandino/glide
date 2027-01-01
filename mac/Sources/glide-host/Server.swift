@@ -21,7 +21,7 @@ final class Server: @unchecked Sendable {
     private var dialTargetBeforeLANOff: String??
     /// Active session + connections still authenticating (an unauthenticated connection never
     /// touches the active session; see SessionRegistry).
-    let sessions = SessionRegistry<Session>(maxPending: 4)
+    let sessions = SessionRegistry<Session>(maxPending: Session.maxPending)
     var current: Session? { sessions.current }
     var nextId = 1
     let lock = NSLock()

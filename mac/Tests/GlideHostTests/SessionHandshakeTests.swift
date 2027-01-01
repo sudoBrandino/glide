@@ -209,4 +209,28 @@ extension SessionBusyTests {
         #expect(PairingController.shared.backoff.blocked("127.0.0.1") == nil)
         withExtendedLifetime(offered) {}
     }
+
+    @Test func proofSlotsAreSharedWithAway() throws {
+        let pair = try ProofPair()
+        let host = try Host(settings: pair.prepare) { s in
+            s.protocolOnly = true
+            s.origin = .away
+        }
+        // Bypass the listener registry like an eviction that has not yet
+        // completed on the victim's queue. No fifth body may be allocated.
+        var waiting: [OfferedSession] = []
+        for _ in 0..<Session.maxPending {
+            let offered = try OfferedSession(host, identity: pair.viewer)
+            try #require(try offered.second().flags == 2)
+            offered.send(try offered.viewer.writeMsg3(flags: 2))
+            waiting.append(offered)
+        }
+        let route = try pair.route(host)
+        let reply = Self.runViewer(host, identity: pair.viewer, proofs: route, send: [Self.hello])
+        #expect(Self.onlyAuthResult(reply, .busy))
+        #expect(pair.work.get.isEmpty)
+        waiting.removeAll()
+        for _ in 0...Session.maxPending { try #require(host.ended.wait(timeout: .now() + 10) == .success) }
+        #expect(PairingController.shared.backoff.blocked("127.0.0.1") == nil)
+    }
 }

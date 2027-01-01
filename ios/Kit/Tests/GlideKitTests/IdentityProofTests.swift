@@ -49,7 +49,7 @@ final class IdentityProofTests: XCTestCase {
         XCTAssertNotNil(key.key(for: v))
         live = true
         exchange.sign = { _, _, _ in throw WireError.closed }
-        XCTAssertThrowsError(try exchange.make(.viewer))
+        XCTAssertThrowsError(try exchange.make(.viewer)) { XCTAssertNotNil(SessionProofs.signingFailure($0)) }
         XCTAssertTrue(lines.last?.contains("signing failed") == true)
         XCTAssertNil(key.key(for: v))
         XCTAssertFalse(lines.joined().contains(v.hex))

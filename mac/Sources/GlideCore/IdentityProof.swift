@@ -12,7 +12,7 @@ package final class SessionSigner: @unchecked Sendable {
 
     package let enabled: Bool
     private let lock = NSLock()
-    private var loaded: (x: Data, key: GlideMLDSA65)?
+    private var loaded: (x: Data, key: GlideMLDSA65, digest: Data)?
     private var failed = false
 
     package init(enabled: Bool) { self.enabled = enabled }
@@ -23,7 +23,7 @@ package final class SessionSigner: @unchecked Sendable {
             guard !failed, loaded?.x != x else { return }
             do {
                 let own = try load()
-                loaded = (x, own.key)
+                loaded = (x, own.key, Data(SHA256.hash(data: own.publicKey)))
                 if !new && own.how == .created { log("identity: created a signing key for an existing device key") }
             } catch {
                 failed = true
@@ -32,8 +32,8 @@ package final class SessionSigner: @unchecked Sendable {
         }
     }
 
-    func key(for x: Data) -> GlideMLDSA65? {
-        lock.withLock { !failed && loaded?.x == x ? loaded?.key : nil }
+    func key(for x: Data) -> (x: Data, key: GlideMLDSA65, digest: Data)? {
+        lock.withLock { !failed && loaded?.x == x ? loaded : nil }
     }
 
     func disable() { lock.withLock { failed = true } }
@@ -41,8 +41,9 @@ package final class SessionSigner: @unchecked Sendable {
 
 /// Set by the creator of a connection, independently of the address and TCP direction.
 public struct SessionProofs {
-    public static let managed = SessionProofs()
+    public static let managed = SessionProofs(validate: learnSessionIdentities)
     public static let off = SessionProofs()
+    private(set) var validate = false
     private(set) var signer: SessionSigner?
     var snapshot: ((Data) throws -> PeerSnapshot)?
     var log: (String) -> Void = { _ in }
@@ -53,13 +54,20 @@ public struct SessionProofs {
                                                    paired: @escaping (C, Data) -> Bool,
                                                    log: @escaping (String) -> Void) -> Self {
         guard signer.enabled else { return .off }
-        return Self(signer: signer, snapshot: { try C.snapshot(for: $0, at: url, paired: paired) }, log: log)
+        return Self(validate: true, signer: signer, snapshot: { try C.snapshot(for: $0, at: url, paired: paired) }, log: log)
     }
 
     package static func viewer(_ target: ViewerTarget, at url: URL, signer: SessionSigner = .viewer, log: @escaping (String) -> Void) -> Self {
         ordinary(signer, config: ViewerConfig.self, url: url, paired: { config, key in
             config.pinnedKey(for: target) == key
         }, log: log)
+    }
+
+    /// Once msg3 committed to a proof, trying another route without it would
+    /// silently downgrade the same attempt. Leave the next decision to the user.
+    package static func signingFailure(_ error: Error) -> String? {
+        guard case ProofExchange.Failure.signing = error else { return nil }
+        return "Glide couldn’t sign this connection. Restart Glide and try again."
     }
 
     #if os(iOS)
@@ -172,12 +180,12 @@ final class ProofExchange {
         try checkTime()
         let result: (Data, Data)
         do {
-            guard let key = route.signer?.key(for: ownX) else { throw Failure.signing }
-            let hash = Data(SHA256.hash(data: key.publicKey))
+            guard let own = route.signer?.key(for: ownX) else { throw Failure.signing }
+            let hash = own.digest
             // The C signer verifies its own randomized signature before returning.
             route.observe?(.signAndSelfCheck)
-            let signature = try sign(key, sender.content(transcript, hash: hash, flags: 0), sender.context)
-            result = (Data([IdentityProof.kind, 0]) + key.publicKey + signature, hash)
+            let signature = try sign(own.key, sender.content(transcript, hash: hash, flags: 0), sender.context)
+            result = (Data([IdentityProof.kind, 0]) + own.key.publicKey + signature, hash)
         } catch {
             route.signer?.disable()
             route.log("identity: signing failed after announcing proof, disabled until restart")

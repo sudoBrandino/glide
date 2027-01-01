@@ -149,6 +149,19 @@ final class Session: @unchecked Sendable {
     static let offerTimeout: TimeInterval = 2.5
     static let authTimeout: TimeInterval = 5
 
+    // An eviction requests teardown on another queue. Bound reads, verification
+    // and saves even while an evicted session is finishing a synchronous call.
+    static let maxPending = 4
+    private static let proofSlots = DispatchSemaphore(value: maxPending)
+    private var holdingProofSlot = false
+
+    private func releaseProofSlot() {
+        if holdingProofSlot {
+            holdingProofSlot = false
+            Self.proofSlots.signal()
+        }
+    }
+
     /// Post-auth liveness, matching the Windows host (windows/src/net.rs `STREAM_READ_TIMEOUT`,
     /// `WRITE_TIMEOUT`): an authenticated session ends when nothing arrives from the viewer for
     /// `readTimeout` (viewers ping every 250 ms–1 s; bytes of a record still arriving count, as a
@@ -432,7 +445,8 @@ final class Session: @unchecked Sendable {
         let fp = GlideHandshake.fingerprint(acc.viewerKey)
         clientName = name
         channel.maxRecordBytes = acc.info.pairRequest ? SecureChannel.pairConfirmMaxRecord : SecureChannel.preAuthMaxRecord
-        channel.startReceiving()
+        let proving = channel.awaitingProof
+        if !proving { channel.startReceiving() }
         if let away, away.viewer != acc.viewerKey || acc.info.pairRequest {
             securityLog("session \(id): from anywhere: refused “\(name)” (\(fp)): not the viewer that called, or it asked to pair")
             reject(.unknownViewer)
@@ -457,6 +471,11 @@ final class Session: @unchecked Sendable {
             log("session \(id): “\(name)” (\(fp)) answered busy: a managed session is running")
             refuseBusy()
         case .paired:
+            if proving {
+                guard Self.proofSlots.wait(timeout: .now()) == .success else { return refuseBusy() }
+                holdingProofSlot = true
+                channel.startReceiving()
+            }
             // The name that the person here saw when pairing, not what the viewer calls itself now.
             clientName = TrustStore.shared.name(of: acc.viewerKey) ?? name
             phase = .awaitHello
@@ -642,6 +661,7 @@ final class Session: @unchecked Sendable {
         if DispatchQueue.getSpecific(key: Session.queueKey) == id {
             endOnQueue(lost: lost)
         } else {
+            channel.cancelProofWork()
             channel.queue.async { self.endOnQueue(lost: lost) }
         }
     }
@@ -660,6 +680,7 @@ final class Session: @unchecked Sendable {
             return !endedValue
         }
         guard first else { return }
+        releaseProofSlot()
         if phase == .pairing {
             PairingController.shared.window.release(id, paired: false)
             PairingController.shared.finished(sessionId: id, result: "failed the viewer disconnected")
@@ -781,6 +802,7 @@ final class Session: @unchecked Sendable {
             return
         }
         if !authed {
+            releaseProofSlot()
             switch (phase, msg) {
             case (.rejected, _):
                 return
