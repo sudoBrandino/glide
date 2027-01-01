@@ -23,6 +23,8 @@ pub struct Standing {
     pub paired: u32,
     /// Starts at sign-in.
     pub signin: bool,
+    /// True even if neither key works. Older health replies omit this field.
+    pub checks_signing_keys: bool,
     /// SHA-256 of each usable signing key. Omitted for roles without a usable key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_mldsa65: Option<String>,
@@ -35,6 +37,7 @@ impl Standing {
     // An update can disable session proofs and still use the same signing keys.
     pub(crate) fn check_signers(&mut self, host: Option<&std::path::Path>, viewer: Option<&std::path::Path>) {
         use crate::own_key::{signing_digest, Role};
+        self.checks_signing_keys = true;
         self.host_mldsa65 = host.and_then(|dir| signing_digest(dir, Role::Host));
         self.viewer_mldsa65 = viewer.and_then(|dir| signing_digest(dir, Role::Viewer));
     }
@@ -55,11 +58,13 @@ pub fn wrong(before: &Standing, now: &Standing, version: &str) -> Option<String>
     if now.paired < before.paired {
         return Some("paired computers are missing".into());
     }
-    if before.host_mldsa65.is_some() && before.host_mldsa65 != now.host_mldsa65 {
-        return Some("Glide can’t sign with the same host identity key".into());
-    }
-    if before.viewer_mldsa65.is_some() && before.viewer_mldsa65 != now.viewer_mldsa65 {
-        return Some("Glide can’t sign with the same viewer identity key".into());
+    if now.checks_signing_keys {
+        if before.host_mldsa65.is_some() && before.host_mldsa65 != now.host_mldsa65 {
+            return Some("Glide can’t sign with the same host identity key".into());
+        }
+        if before.viewer_mldsa65.is_some() && before.viewer_mldsa65 != now.viewer_mldsa65 {
+            return Some("Glide can’t sign with the same viewer identity key".into());
+        }
     }
     if !before.listening.is_empty() {
         if now.listening.is_empty() {
@@ -152,6 +157,17 @@ mod tests {
     fn another_version_can_be_read() {
         let s: Standing = serde_json::from_str(r#"{"type":"health","version":"2.0.0","allow":true,"later":[1]}"#).unwrap();
         assert_eq!((s.version.as_str(), s.allow, s.paired), ("2.0.0", true, 0));
+    }
+
+    #[test]
+    fn update_to_a_version_without_the_signing_check() {
+        let reply = r#"{"type":"health","standing":{"version":"1.1.1","allow":true,"listening":["0.0.0.0:7421"],"key":"aa","paired":2,"signin":true}}"#;
+        let crate::ipc::Msg::Health { mut standing } = serde_json::from_str(reply).unwrap() else { panic!() };
+        let b = Standing { checks_signing_keys: true, host_mldsa65: Some("h".into()), viewer_mldsa65: Some("v".into()), ..before() };
+        assert!(!standing.checks_signing_keys);
+        assert_eq!(wrong(&b, &standing, "1.1.1"), None);
+        standing.key.clear();
+        assert!(wrong(&b, &standing, "1.1.1").unwrap().contains("computer's key"));
     }
 
     #[test]

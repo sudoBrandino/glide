@@ -25,7 +25,7 @@ fn updater_only_reports_existing_usable_keys() {
         s
     };
     let empty = snapshot();
-    assert_eq!(empty, Standing::default());
+    assert_eq!(empty, Standing { checks_signing_keys: true, ..Standing::default() });
     assert_eq!(fs::read_dir(&host).unwrap().count() + fs::read_dir(&viewer).unwrap().count(), 0);
     let v = crate::identity::load_or_create(Some(&viewer)).unwrap().0.public();
     let h = crate::host::trust::load_or_create_identity(&host).unwrap().0.public();
