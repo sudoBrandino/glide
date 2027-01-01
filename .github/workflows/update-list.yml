@@ -1,7 +1,8 @@
 name: Update list
 
 # Makes, signs and uploads glide-update.txt: the signed list that Glide itself takes updates from
-# (docs/design/UPDATES.md, docs/RELEASING.md "The update key"). It runs
+# (docs/design/UPDATES.md, docs/RELEASING.md "The update key"). A release whose key file has pairs of keys gets
+# glide-update-2.txt too, and then it needs both secrets. It runs
 #
 # - for a tag release, once the draft is there (release.yml starts it), and
 # - by hand, on the newest release's tag, when a year has passed without a new release: the list gets
@@ -10,9 +11,9 @@ name: Update list
 #
 # This is the way that isn't used. The recommended one signs on a computer of the maintainer's own, with
 # the same tool (`glide_update.py release`), and leaves this switched off: then no token and no server
-# is enough to sign. Here the key is in the environment `update-signing` and nowhere else. This job runs
+# is enough to sign. Here the keys are in the environment `update-signing` and nowhere else. This job runs
 # only GitHub's own checkout, gh, openssl and tools/glide_update.py of the tag: nothing from others sees
-# the key.
+# the keys.
 # Nothing happens until the repository variable GLIDE_UPDATE_SIGNING is `on`. That comes last:
 # naming an environment that doesn't exist makes GitHub create one without protection.
 on:
@@ -34,7 +35,7 @@ jobs:
       group: update-list-${{ github.ref }}
       cancel-in-progress: false
     permissions:
-      contents: write      # upload glide-update.txt to the release
+      contents: write      # see the draft, upload the lists to the release
       attestations: read
     env:
       TAG: ${{ github.ref_name }}
@@ -49,7 +50,7 @@ jobs:
             /packaging/update-keys.txt
       # The tag is this commit and on main, the release is the newest one, and the two files were built
       # by release.yml from exactly this commit, on GitHub's machines.
-      - name: Check the release and make the list
+      - name: Check the release and show the list
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -72,25 +73,17 @@ jobs:
             fetch_release
           fi
           { echo '```json'; cat out/list.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-      - name: Sign it
+      # The same as on a computer of the maintainer's own (`release`): it checks all of that once more, signs with one or
+      # both keys, looks at the result as the apps do, and uploads it. Both signatures, or nothing. The keys go to
+      # OpenSSL through pipes, and no program gets them in its environment.
+      - name: Sign it and upload it to the release
         shell: bash
         env:
-          KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
-        run: |
-          [ -n "$KEY" ] || { echo "::error::the environment update-signing has no UPDATE_SIGNING_KEY"; exit 1; }
-          # Give the key only to OpenSSL, through its standard input.
-          export -n KEY
-          umask 077
-          t="$(mktemp -d)"
-          trap 'rm -rf "$t"' EXIT
-          python3 tools/glide_update.py to-sign out/list.json > "$t/message"
-          printf '%s\n' "$KEY" | openssl pkeyutl -sign -rawin -inkey /dev/stdin -in "$t/message" -out "$t/signature"
-          unset KEY
-          python3 tools/glide_update.py wrap out/list.json "$t/signature" > glide-update.txt
-      # What the apps will say about it: the key in them, these files, this version.
-      - name: Check it
-        run: python3 tools/glide_update.py check --dir out --keys packaging/update-keys.txt "${TAG#v}" glide-update.txt
-      - name: Upload it to the release
-        env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" glide-update.txt --clobber
+          KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          KEY_MLDSA65: ${{ secrets.UPDATE_SIGNING_KEY_MLDSA65 }}
+        run: |
+          export -n KEY KEY_MLDSA65
+          [ -n "$KEY" ] || { echo "::error::the environment update-signing has no UPDATE_SIGNING_KEY"; exit 1; }
+          printf '%s\n' "$KEY" "$KEY_MLDSA65" |
+            python3 -I tools/glide_update.py release "$TAG" --commit "$GITHUB_SHA" --key - --folder "$RUNNER_TEMP/lists"

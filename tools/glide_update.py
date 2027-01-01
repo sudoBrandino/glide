@@ -4,14 +4,16 @@ the signature in, checks it, and is the reference for what the apps decide about
 
   glide_update.py release vX.Y.Z --1password           all of it, on the maintainer's own computer, with the keys in 1Password
   glide_update.py release vX.Y.Z --key current.pem     the same, with the key in a file
+  glide_update.py publish vX.Y.Z                       looks at the whole draft once more and publishes it (needs no key)
   glide_update.py fetch vX.Y.Z --dir OUT [--keys public.txt]    only the checks, the downloads and OUT/list.json
   glide_update.py make --dir DIST --changelog CHANGELOG.md [--number N] [--date D] VERSION > list.json
   glide_update.py to-sign list.json > message          what the key signs
   glide_update.py wrap list.json signature > glide-update.txt
-  glide_update.py check --dir DIST --keys packaging/update-keys.txt VERSION glide-update.txt
+  glide_update.py check --dir DIST --keys packaging/update-keys.txt VERSION glide-update.txt [glide-update-2.txt]
   glide_update.py keys packaging/update-keys.txt [public.txt]   are there two different keys, and are they those?
   glide_update.py new-keys --1password [--dir OUT]     makes the ML-DSA-65 keys that are missing and shows the public files (not in use yet)
   glide_update.py new-keys --1password --rehearse      tries 1Password out with one worthless item
+  glide_update.py hand-over vX.Y.Z --sum SUM --dir OUT, programs --dir OUT, program --keys FILE GLIDE    for update-check.yml and CI
   glide_update.py --vectors docs/update-vectors.json   test vectors for the apps (needs cryptography and OpenSSL 3.5+)
   glide_update.py --selftest
 
@@ -19,7 +21,7 @@ Only the last two need a Python package. Signatures are the openssl program's wo
 job runs nothing from others. This file needs no other one of the repository: a copy of it can be kept
 next to the key (docs/RELEASING.md, "The update key").
 """
-import argparse, base64, datetime, hashlib, json, os, re, struct, subprocess, sys, tempfile, time, zipfile, zlib
+import argparse, base64, contextlib, datetime, hashlib, json, os, re, struct, subprocess, sys, tempfile, time, zipfile, zlib
 
 MAGIC = "glide-update-v1"
 FILE_NAME = "glide-update.txt"
@@ -428,7 +430,7 @@ def openssl_verify(keys):
 
 
 def check(directory, keys, version, path):
-    """What the release job checks before the list is published: the apps would take it, for these files."""
+    """What is checked before the list is published: the apps would take it, for these files."""
     with open(path, "rb") as f:
         found = open_list(f.read(), openssl_verify(keys))
     if found["key"] != keys[0][0]:
@@ -539,13 +541,14 @@ def ml_public(program, seed):
     return der[len(ML_SPKI):]
 
 
-def _pkeyutl(program, der, msg, context, *args, signature=None):
-    """Only the message and a public signature may go to disk. The key comes through a pipe."""
+def _pkeyutl(program, key, msg, context, *args, signature=None):
+    """Only the message and a public signature may go to disk. `key`: as DER, which goes through a pipe, or the name of
+    a file, whose password openssl asks for itself."""
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "message")
         with open(path, "wb") as f:
             f.write(msg)
-        cmd = [program, "pkeyutl", "-rawin", "-in", path, "-keyform", "DER", "-inkey", "/dev/stdin", *args]
+        cmd = [program, "pkeyutl", "-rawin", "-in", path, *(["-inkey", key] if isinstance(key, str) else ["-keyform", "DER", "-inkey", "/dev/stdin"]), *args]
         if context:
             cmd.extend(["-pkeyopt", "context-string:" + context.decode("ascii")])
         if signature is not None:
@@ -555,7 +558,7 @@ def _pkeyutl(program, der, msg, context, *args, signature=None):
             cmd.extend(["-verify", "-pubin", "-sigfile", sig])
         else:
             cmd.append("-sign")
-        return subprocess.run(cmd, input=der, capture_output=True, check=signature is None)
+        return subprocess.run(cmd, input=None if isinstance(key, str) else key, capture_output=True, check=signature is None)
 
 
 def ml_sign(program, seed, msg, context):
@@ -666,7 +669,7 @@ def ssh_public_halves(ask):
     return keys, where
 
 
-def onepassword_keys(ask=op):
+def ssh_keys(ask=op):
     """The public halves in the order of the app's file, and the way to the first one's private half."""
     keys, where = ssh_public_halves(ask)
     return keys, lambda: ssh_private(ask("read", "op://%s/%s/private key?ssh-format=openssh" % where[0]).decode(), keys[0][1])
@@ -694,7 +697,7 @@ def no_core_dumps():
         import resource
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     except (ImportError, OSError, ValueError):
-        raise SystemExit("error: can't switch off core dumps on this system, and one could leave a private key on the disk. Nothing was made. Use a Mac or Linux") from None
+        raise SystemExit("error: can't switch off core dumps on this system, and one could leave a private key on the disk. Nothing was made or signed. Use a Mac or Linux") from None
 
 
 class OnePassword:
@@ -719,7 +722,7 @@ class OnePassword:
         self.keys, where = ssh_public_halves(self.ask)
         if len({v for v, _ in where}) != 1:
             raise SystemExit("error: the two SSH keys are in different vaults of 1Password")
-        self.vault = where[0][0]
+        self.vault, self.first = where[0]
 
     @staticmethod
     def _json(answer):
@@ -799,6 +802,71 @@ class OnePassword:
     def seed(self, found):
         return self._field(found[0], "seed", "CONCEALED")
 
+    def pairs(self):
+        """[(name, Ed25519 key, ML-DSA-65 key)], as in the app's file. Reads only what is public, and makes nothing."""
+        self.found = [self.find(ed) for _, ed in self.keys]
+        for (name, ed), item in zip(self.keys, self.found):
+            if not item:
+                raise SystemExit(f"error: 1Password has no ML-DSA-65 key for “{name}”, so nothing is signed. Looked for: {self.lost(ed)}")
+        return [(name, ed, item[1]) for (name, ed), item in zip(self.keys, self.found)]
+
+    def private(self):
+        """Both private halves of the first pair, as DER. Nobody asks for those of the spare."""
+        text = self.ask("read", f"op://{self.vault}/{self.first}/private key?ssh-format=openssh").decode("ascii", "replace")
+        return PKCS8 + ssh_private(text, self.keys[0][1]), ml_private(self.seed(self.found[0]))
+
+
+class KeyFiles:
+    """The first pair in two files next to public.txt: x.pem, and x-mldsa65.pem for its ML-DSA-65 key."""
+    def __init__(self, path):
+        self.files = path, "-mldsa65".join(os.path.splitext(path))
+
+    def pairs(self):
+        for path in self.files:
+            if not os.path.isfile(path):
+                raise SystemExit(f"error: there is no {path}. This release needs both signatures, so both files")
+        found = read_pairs(own_file(self.files[0]))
+        if not found:
+            raise SystemExit("error: your public.txt doesn't have two complete pairs")
+        return found
+
+    def private(self):
+        return self.files
+
+
+class PipedKeys:
+    """On GitHub: the private keys as PEM on standard input, first Ed25519, then ML-DSA-65. No list of its own to compare with."""
+    def __init__(self, data):
+        self.pems = re.findall(rb"-----BEGIN PRIVATE KEY-----[^-]+-----END PRIVATE KEY-----", data)
+        if not self.pems:
+            raise SystemExit("error: no private key on standard input")
+
+    def pairs(self):
+        if len(self.pems) != 2:
+            raise SystemExit("error: this release needs both signatures, and there aren't two private keys on standard input")
+
+    def private(self):
+        # Without the reason: it could show a part of the key.
+        try:
+            return tuple(subprocess.run([openssl(), "pkey", "-outform", "DER"], input=pem + b"\n", capture_output=True, check=True).stdout for pem in self.pems)
+        except subprocess.CalledProcessError:
+            raise SystemExit("error: openssl can't read the private key on standard input") from None
+
+    def ed25519(self):
+        der = self.private()[0]
+        if not der.startswith(PKCS8) or len(der) != len(PKCS8) + 32:
+            raise SystemExit("error: the first private key on standard input isn't an Ed25519 key")
+        return der[len(PKCS8):]
+
+
+def own_file(key):
+    """public.txt next to a key: the public halves as they were made."""
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(key)), "public.txt"), "rb") as f:
+            return f.read()
+    except OSError as e:
+        raise SystemExit(f"error: can't read your own list of keys: {e}")
+
 
 # --- a release on GitHub ---------------------------------------------------------------------------
 
@@ -813,35 +881,65 @@ def gh(*args):
     return r.stdout
 
 
+def attested(path, tag, sha, ask):
+    """Built by this repository's release workflow, from this tag and this commit, on GitHub's machines."""
+    ask("attestation", "verify", path, "--repo", REPO, "--source-ref", f"refs/tags/{tag}",
+        "--source-digest", sha, "--signer-workflow", f"{REPO}/.github/workflows/release.yml", "--deny-self-hosted-runners")
+    return path
+
+
 def download(tag, sha, system, directory, ask):
-    """One file of a release, built by this repository's release workflow, from this tag and this commit, on GitHub's machines."""
+    """One file of a release, with its attestation checked."""
     name = NAMES[system].format(tag[1:])
     ask("release", "download", tag, "--repo", REPO, "--dir", directory, "--pattern", name)
-    ask("attestation", "verify", os.path.join(directory, name), "--repo", REPO, "--source-ref", f"refs/tags/{tag}",
-        "--source-digest", sha, "--signer-workflow", f"{REPO}/.github/workflows/release.yml", "--deny-self-hosted-runners")
-    return os.path.join(directory, name)
+    return attested(os.path.join(directory, name), tag, sha, ask)
+
+
+class Tag:
+    """The commit of a release. The tag is looked up once: everything after that is asked of its commit.
+    `commit`: the one that is expected."""
+    def __init__(self, tag, ask=gh, commit=None):
+        self.tag, self.version, self.ask = tag, tag[1:], ask
+        if tag[:1] != "v" or not VERSION.fullmatch(self.version):
+            raise SystemExit(f"error: {tag} is not the tag of a release (vX.Y.Z)")
+        self.sha = self.api(f"commits/refs/tags/{tag}", "--jq", ".sha").decode().strip()
+        if not re.fullmatch(r"[0-9a-f]{40}", self.sha) or (commit and commit != self.sha):
+            raise SystemExit(f"error: {tag} is {self.sha}, not {commit}")
+        if self.api(f"compare/main...{self.sha}", "--jq", ".status").decode().strip() not in ("identical", "behind"):
+            raise SystemExit(f"error: {self.sha} is not on main")
+        if self.text("VERSION").strip() != self.version:
+            raise SystemExit(f"error: VERSION at {tag} is {self.text('VERSION').strip()}")
+        self.keys = self.content(KEYS)
+        self.set = key_set(self.keys, f"at {tag}")
+        # One signature, as for 1.0.0 and 1.1.1: only with exactly their two keys. Nothing that is missing leads here.
+        self.single = self.set[0][1] is None
+
+    def api(self, path, *more):
+        return self.ask("api", f"repos/{REPO}/{path}", *more)
+
+    def content(self, path):
+        return self.api(f"contents/{path}?ref={self.sha}", "-H", "Accept: application/vnd.github.raw+json")
+
+    def text(self, path):
+        return self.content(path).decode()
+
+    def headline(self):
+        return self.api(f"commits/{self.sha}", "--jq", '.commit.committer.date + "  " + (.commit.message | split("\\n")[0])').decode().strip()
 
 
 def fetch(tag, directory, commit=None, number=None, date=None, ask=gh, own=None):
     """Everything that must be true of a release before its list is signed, and then the list. Asks GitHub
-    for all of it, so it doesn't matter where this runs. `commit`: the one that is expected. `own`: the keys
-    that must be in it. The tag is looked up once: everything after that is asked of its commit."""
-    version = tag[1:]
-    if tag[:1] != "v" or not VERSION.fullmatch(version):
-        raise SystemExit(f"error: {tag} is not the tag of a release (vX.Y.Z)")
-    api = lambda path, *more: ask("api", f"repos/{REPO}/{path}", *more).decode()
-    sha = api(f"commits/refs/tags/{tag}", "--jq", ".sha").strip()
-    if not re.fullmatch(r"[0-9a-f]{40}", sha) or (commit and commit != sha):
-        raise SystemExit(f"error: {tag} is {sha}, not {commit}")
-    if api(f"compare/main...{sha}", "--jq", ".status").strip() not in ("identical", "behind"):
-        raise SystemExit(f"error: {sha} is not on main")
-    content = lambda path: ask("api", f"repos/{REPO}/contents/{path}?ref={sha}", "-H", "Accept: application/vnd.github.raw+json")
-    text = lambda path: content(path).decode()
-    if text("VERSION").strip() != version:
-        raise SystemExit(f"error: VERSION at {tag} is {text('VERSION').strip()}")
-    keys = read_keys(content(KEYS))
-    if len(keys) < 2:
-        raise SystemExit(f"error: {tag} has {len(keys)} of the two keys (docs/RELEASING.md, “The update key”)")
+    for all of it, so it doesn't matter where this runs. `own`: the keys that must be in it. `tag`: its name or a `Tag`."""
+    t = tag if isinstance(tag, Tag) else Tag(tag, ask, commit)
+    if not t.single:
+        r = Release(t, directory, paired_openssl())
+        same_pairs(r.pairs, own, t.tag)
+        for i, (data, _) in r.carried.items():
+            with open(os.path.join(directory, list_name(i)), "wb") as f:
+                f.write(data)
+        return r.payload(number, date), r.pairs, t.sha
+    tag, version = t.tag, t.version
+    keys = read_keys(t.keys)
     if own is not None:
         same_keys(keys, own, tag)
     draft = json.loads(ask("release", "view", tag, "--repo", REPO, "--json", "isDraft"))["isDraft"]
@@ -851,34 +949,35 @@ def fetch(tag, directory, commit=None, number=None, date=None, ask=gh, own=None)
     if not draft and newest != tag:
         raise SystemExit(f"error: {newest} is newer than {tag}: only the newest release gets a new list")
     for system in RELEASED:
-        download(tag, sha, system, directory, ask)
-    payload = make(directory, text("CHANGELOG.md"), version, number or int(time.time()), date or today())
-    return payload, keys, sha
+        download(tag, t.sha, system, directory, ask)
+    payload = make(directory, t.text("CHANGELOG.md"), version, number or int(time.time()), date or today())
+    return payload, keys, t.sha
 
 
 def today():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
 
 
-def release(tag, key, upload=True, ask=gh, confirm=input, vault=op):
-    """`fetch`, the signature and the upload, on a computer that has the key. Next to the key is
+def release(tag, key, upload=True, ask=gh, confirm=input, vault=op, commit=None, folder=None, store=None):
+    """All checks, the signatures and the upload, on a computer that has the key. Next to a key file is
     public.txt, with the public halves as they were made: the release must have exactly these.
-    `key` None: both are in 1Password, which gives the private half only after everything is checked and confirmed."""
+    `key` None: they are in 1Password, which gives the private halves only after everything is checked and confirmed.
+    `store`: makes the place of the keys for a release that needs two signatures, if `key` doesn't say it."""
+    t = Tag(tag, ask, commit)
+    if not t.single:
+        return release_paired(t, store() if store else key if isinstance(key, PipedKeys) else KeyFiles(key) if key else OnePassword(), upload, confirm, folder or FOLDER)
     if key is None:
-        own, private = onepassword_keys(vault)
+        own, private = ssh_keys(vault)
+    elif isinstance(key, PipedKeys):
+        own, private = None, key.ed25519
     else:
-        private = lambda: key
-        public = os.path.join(os.path.dirname(os.path.abspath(key)), "public.txt")
-        try:
-            with open(public, "rb") as f:
-                own = read_keys(f.read())
-        except OSError as e:
-            raise SystemExit(f"error: can't read your own list of keys: {e}")
+        own, private = read_keys(own_file(key)), lambda: key
     with tempfile.TemporaryDirectory() as d:
-        payload, keys, sha = fetch(tag, d, ask=ask, own=own)
-        print(f"The keys in {tag} are yours.")
+        payload, keys, sha = fetch(t, d, ask=ask, own=own)
+        if own:
+            print(f"The keys in {tag} are yours.")
         print(f"\n{payload.decode()}\n{tag} is commit {sha}, on main:")
-        print("  " + ask("api", f"repos/{REPO}/commits/{sha}", "--jq", '.commit.committer.date + "  " + (.commit.message | split("\n")[0])').decode().strip())
+        print("  " + t.headline())
         if confirm(f"Every Glide will offer this version. Sign it? Type {tag[1:]}: ").strip() != tag[1:]:
             raise SystemExit("not signed")
         path = os.path.join(d, FILE_NAME)
@@ -973,6 +1072,21 @@ def read_record(data):
     return out
 
 
+def packaged_keys(tag, sha, ask):
+    """The key file in the finished Mac download of a release."""
+    with tempfile.TemporaryDirectory() as d:
+        path = download(tag, sha, "macos-universal", d, ask)
+        with open(path, "rb") as f:
+            wrong = mac_zip(f.read())
+        if wrong:
+            raise SystemExit(f"error: the Mac download of {tag}: {wrong}")
+        with zipfile.ZipFile(path) as z:
+            try:
+                return z.read("Glide.app/Contents/Resources/update-keys.txt")
+            except KeyError:
+                raise SystemExit(f"error: the Mac download of {tag} has no key file") from None
+
+
 def last_release(ask=gh):
     """(version, key set) of the newest published release, out of its finished Mac download. Neither 1Password nor the
     next release has a say in it."""
@@ -984,20 +1098,18 @@ def last_release(ask=gh):
     sha = api(f"commits/refs/tags/{tag}", "--jq", ".sha").decode().strip()
     if not re.fullmatch(r"[0-9a-f]{40}", sha) or api(f"compare/main...{sha}", "--jq", ".status").decode().strip() not in ("identical", "behind"):
         raise SystemExit(f"error: {tag} is not on main")
-    with tempfile.TemporaryDirectory() as d:
-        path = download(tag, sha, "macos-universal", d, ask)
-        with open(path, "rb") as f:
-            wrong = mac_zip(f.read())
-        if wrong:
-            raise SystemExit(f"error: the Mac download of {tag}: {wrong}")
-        with zipfile.ZipFile(path) as z:
-            try:
-                inside = z.read("Glide.app/Contents/Resources/update-keys.txt")
-            except KeyError:
-                raise SystemExit(f"error: the Mac download of {tag} has no key file") from None
+    inside = packaged_keys(tag, sha, ask)
     if inside != api(f"contents/{KEYS}?ref={sha}", "-H", "Accept: application/vnd.github.raw+json"):
         raise SystemExit(f"error: the key file in the Mac download of {tag} is not the one at its tag. Make and sign nothing")
     return tag[1:], key_set(inside, f"in {tag}")
+
+
+def copies(history, i):
+    """The copies with the key set number `i`, in words."""
+    return f"Glide {history[i - 1][0]} and later" + (f", before {history[i][0]}" if i < len(history) else "") + f" ({list_name(i)})"
+
+
+SOME, ALL = "some copies can't take the new list", "everybody installs the next version by hand"
 
 
 def key_history(ask=gh):
@@ -1052,13 +1164,13 @@ def new_keys(store, ask=gh, confirm=input, random=os.urandom, directory=None):
            "promoted": "In the next release the spare moves up and signs.", "by hand": "THE NEXT RELEASE STARTS ANEW with two new signers."}[change])
     for (name, ed), item in zip(own, found):
         print(f"  {name} {b64(ed)}: " + (f"has its ML-DSA-65 key (“{item[0]['title']}”)" if item else "GETS A NEW ML-DSA-65 KEY"))
-    away = [(v, i) for i, (v, keys) in enumerate(history, 1) if new[0][0] not in [e for e, _ in keys]]
+    away = [i for i, (_, keys) in enumerate(history, 1) if new[0][0] not in [e for e, _ in keys]]
     word = "yes"
     if away:
         print("\nThese copies don't know the key that will sign, so they can't take the new list:")
-        for v, i in away:
-            print(f"  Glide {v} and later" + (f", before {history[i][0]}" if i < len(history) else "") + f" ({list_name(i)})")
-        word = "everybody installs the next version by hand" if change == "by hand" else "some copies can't take the new list"
+        for i in away:
+            print("  " + copies(history, i))
+        word = ALL if change == "by hand" else SOME
     count = found.count(None)
     print(f"\nThis {f'makes {count} new item' + 's' * (count > 1) if count else 'makes nothing new'} and reads both ML-DSA-65 private keys once, to prove that they fit.")
     if confirm(f"Go on? Type “{word}”: ").strip() != word:
@@ -1111,6 +1223,487 @@ def rehearse(store, confirm=input, random=os.urandom):
     if store.seed(item) != seed:
         raise SystemExit(f"error: 1Password gave back another private key. Don't make real keys. The item is {store.lost(ed)}")
     print(f"1Password works as expected. Now delete the item: {store.lost(ed)}")
+
+
+# --- a release whose list has two signatures, and publishing -------------------------------------------
+
+PROOF = "packaging/update-keys-check.txt"
+CHECKER = "update-check.yml"
+FOLDER = os.path.join(os.path.expanduser("~"), ".glide-update")  # what was signed here, and what was in its place before. All of it is public
+LATEST = f"https://github.com/{REPO}/releases/latest/download/"
+OLD_READER = ("1.1.1", "d070b9e99a33162eda01098f6c817248c539e568")  # the last version whose program can't say what it makes of a list, and its commit
+
+
+def same_pairs(found, own, where):
+    """As `same_keys`. `own` None: there is no list of one's own to compare with."""
+    if own is not None and found != own:
+        short = lambda pairs: "".join(f"  {n} {b64(e)} {hashlib.sha256(m).hexdigest()}\n" for n, e, m in pairs)
+        raise SystemExit(f"error: the keys in {where} are not yours. Sign and publish nothing.\nThere (with the SHA-256 of the ML-DSA-65 key):\n{short(found)}Yours:\n{short(own)}")
+
+
+def write(path, data):
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+@contextlib.contextmanager
+def only_one(folder):
+    """Two of these commands at once could replace each other's lists."""
+    import fcntl
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, "lock"), "w") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise SystemExit("error: another of these commands is still running on this computer") from None
+        yield
+
+
+def release_of(t):
+    """The release that belongs to a tag, a draft too. GitHub lets several drafts have the same tag."""
+    found = [r for r in json.loads(t.api("releases?per_page=100")) if r["tag_name"] == t.tag]
+    if len(found) != 1:
+        raise SystemExit(f"error: GitHub has {len(found)} releases for {t.tag}, not one")
+    return found[0]
+
+
+def identity(release):
+    return release["id"], release["draft"], release["prerelease"], sorted((a["id"], a["name"], a["size"], a.get("digest"), a["state"], a["updated_at"]) for a in release["assets"])
+
+
+class Release:
+    """The release of a `Tag` and all that its lists depend on, looked at once. It only reads, and anything that isn't
+    as it must be ends in an error. A release has one list for every key set there ever was, each under its own name. A
+    set that knows the signer gets the new list. Any other keeps the last one that it can read, out of the release before
+    (`carried`): its copies install that older version first, which asks for the next name."""
+    def __init__(self, t, directory, program):
+        self.t, self.directory, self.program = t, directory, program
+        self.pairs, self.signer, self.verify = read_pairs(t.keys), t.set[0][0], paired_verify(program)
+        if not t.single and not check_proofs(t.content(PROOF), self.pairs, self.verify):
+            raise SystemExit(f"error: {PROOF} at {t.tag} doesn't show that these pairs belong together")
+        self.newest, published = last_release(t.ask)
+        self.before, self.here = json.loads(t.api(f"releases/tags/v{self.newest}")), release_of(t)
+        self.draft = self.here["draft"]
+        if self.here["prerelease"]:
+            raise SystemExit(f"error: {t.tag} is marked as a pre-release, which no Glide is offered")
+        if self.draft and not version_key(self.newest) < version_key(t.version):
+            raise SystemExit(f"error: v{self.newest} is out already, so {t.tag} is not a new version")
+        if not self.draft and self.here["id"] != self.before["id"]:
+            raise SystemExit(f"error: v{self.newest} is newer than {t.tag}: only the newest release gets a new list")
+
+        self.record = read_record(t.content(RECORD))
+        self.known = len([v for v, _ in self.record if version_key(v) <= version_key(self.newest)])  # sets up to the newest release
+        if not self.known or self.record[self.known - 1][1] != published:
+            raise SystemExit(f"error: the last line of {RECORD} up to {self.newest} is not the key set that is in v{self.newest}")
+        change = "same" if t.set == published else continuity([k for _, k in self.record[:self.known]], t.set)
+        if change.startswith("refused"):
+            raise SystemExit(f"error: the keys in {t.tag} can't follow those of v{self.newest} ({change.removeprefix('refused: ')}). Sign and publish nothing")
+        if len(self.record) != self.known + (t.set != published) or self.record[-1][1] != t.set or version_key(self.record[-1][0]) > version_key(t.version):
+            raise SystemExit(f"error: the last line of {RECORD} at {t.tag} must be its key set, and the only new one")
+        strange = [a["name"] for a in self.here["assets"] if a["name"].startswith("glide-update") and a["name"] not in self.names()]
+        if strange:
+            raise SystemExit(f"error: {t.tag} has a list that no key set reads: {strange[0]!r}. Delete it")
+
+        for system in RELEASED:
+            self.zip(self.here, t.tag, t.sha, system, directory)
+        self.last, self.carried = {}, {}
+        for i, (_, keys) in enumerate(self.record[:self.known], 1):
+            try:
+                data = self.asset(self.before, list_name(i))
+                if data is None:
+                    raise Refused("missing")
+                self.last[i] = data, self.read_as(i, data)
+            except Refused as e:
+                print(f"warning: {list_name(i)} in v{self.newest} is no list that its copies take ({e})")
+        for i, (_, keys) in enumerate(self.record, 1):
+            if self.signer not in [e for e, _ in keys]:
+                if i not in self.last:
+                    raise SystemExit(f"error: {copies(self.record, i)} need the {list_name(i)} of v{self.newest} as it was. Put it back first: "
+                                     "it is in the folder of the last signing, under “last” or “new”")
+                self.carried[i] = self.last[i]
+                self.still_there(self.last[i][1])
+
+    def names(self):
+        return [list_name(i) for i in range(1, len(self.record) + 1)]
+
+    def asset(self, release, name):
+        """The bytes of one file, or None: it isn't there, or its upload broke off."""
+        found = [a for a in release["assets"] if a["name"] == name and a["state"] == "uploaded"]
+        if not found:
+            return None
+        data = self.t.api(f"releases/assets/{found[0]['id']}", "-H", "Accept: application/octet-stream")
+        if len(data) != found[0]["size"] or (found[0].get("digest") or "sha256:" + hashlib.sha256(data).hexdigest()) != "sha256:" + hashlib.sha256(data).hexdigest():
+            raise SystemExit(f"error: GitHub gave something else than {name}. Run it again")
+        return data
+
+    def zip(self, release, tag, sha, system, directory):
+        name = NAMES[system].format(tag[1:])
+        data = self.asset(release, name)
+        if data is None:
+            raise SystemExit(f"error: {tag} has no {name}")
+        write(os.path.join(directory, name), data)
+        attested(os.path.join(directory, name), tag, sha, self.t.ask)
+
+    def read_as(self, i, data):
+        """A list as the copies with the key set number `i` read it. The record has only the hashes of their ML-DSA-65
+        keys. The key itself is in the key file of the version in the list, which the signer's Ed25519 key vouches for here."""
+        keys = dict(self.record[i - 1][1])
+        signer = lambda sig, msg: next((e for e in keys if self.verify(base64.b64decode(e), sig, msg)), None)
+        if i == 1:
+            return open_list(data, signer)
+        header, inner = ML_HEADER.fullmatch(data[:ML_LINE]), data[ML_LINE:]
+        if not header:
+            raise Refused("format")
+        found = open_list(inner, signer)
+        file = self.t.api(f"contents/{KEYS}?ref=refs/tags/v{found['version']}", "-H", "Accept: application/vnd.github.raw+json")
+        for _, e, m in read_pairs(file):
+            if b64(e) == found["key"] and hashlib.sha256(m).hexdigest() == keys[b64(e)] and self.verify(m, base64.b64decode(header[1]), inner, LIST_CONTEXT):
+                return found
+        raise Refused("signature")
+
+    def still_there(self, found):
+        """The older release that a carried list leads to. Its copies have no other way."""
+        tag = f"v{found['version']}"
+        old = self.before if found["version"] == self.newest else json.loads(self.t.api(f"releases/tags/{tag}"))
+        files = {a["name"]: a for a in old["assets"] if a["state"] == "uploaded"}
+        for f in found["files"].values():
+            a = files.get(f["name"], {"size": 0})
+            if a["size"] != f["size"] or (a.get("digest") or "sha256:" + f["sha256"]) != "sha256:" + f["sha256"]:
+                raise SystemExit(f"error: {f['name']} in {tag} is gone or another file, and older copies need it to get to {self.t.tag}")
+
+    def who(self):
+        """(what to say about the copies that don't take the new list, the sentence to type if some never get this version by themselves)"""
+        text, stuck = "", 0
+        for i in self.carried:
+            way, at = [], i
+            while at in self.carried:
+                way.append(self.carried[at][1]["version"])
+                on = max(k for k, (v, _) in enumerate(self.record, 1) if version_key(v) <= version_key(way[-1]))
+                if on <= at:
+                    break
+                at = on
+            stuck += at in self.carried
+            text += f"  {copies(self.record, i)}: " + ("NEVER BY THEMSELVES. Install it there by hand" if at in self.carried else f"after {', then '.join(way)}") + "\n"
+        return text and f"These copies don't know the key that signs {self.t.tag}. They get it so:\n{text}", stuck and (ALL if stuck == len(self.record) - 1 else SOME)
+
+    def payload(self, number=None, date=None):
+        return make(self.directory, self.t.text("CHANGELOG.md"), self.t.version, number or int(time.time()), date or today())
+
+    def sign(self, payload, private):
+        """The files of this release. `private`: both halves of the first pair. Both signatures, or an error and nothing."""
+        try:
+            inner = wrap(payload, _pkeyutl(self.program, private[0], message(payload), None).stdout)
+            outer = wrap_paired(inner, _pkeyutl(self.program, private[1], inner, LIST_CONTEXT).stdout)
+        except (OSError, ValueError, Refused, subprocess.SubprocessError):
+            raise SystemExit("error: not signed: openssl didn't make both signatures") from None
+        return {name: self.carried[i][0] if i in self.carried else inner if i == 1 else outer for i, name in enumerate(self.names(), 1)}
+
+    def check(self, lists):
+        """Every copy takes its list, as far as it can take one, and all of them say what is really in this release."""
+        t, same = self.t, None
+        if set(lists) != set(self.names()):
+            raise SystemExit(f"error: {t.tag} needs {' and '.join(self.names())}, all or none. There: {sorted(lists)}")
+        for i, name in enumerate(self.names(), 1):
+            data = lists[name]
+            if i in self.carried:
+                if data != self.carried[i][0]:
+                    raise SystemExit(f"error: {name} must stay as it is in v{self.newest}: its copies don't know the key that signs {t.tag}")
+                continue
+            keys = [base64.b64decode(e) for e, _ in self.record[0][1]]
+            try:
+                if i == 1:
+                    found, inner = open_list(data, lambda sig, msg: next((b64(k) for k in keys if self.verify(k, sig, msg)), None)), data
+                else:
+                    found, inner = open_paired(data, self.pairs, self.verify), data[ML_LINE:]
+                decide(found, t.version, 0, "", int(time.time()))
+            except Refused as e:
+                raise SystemExit(f"error: the apps would refuse {name} ({e}): was it the right key?") from None
+            if found["key"] != self.signer:
+                raise SystemExit(f"error: {name} is signed with another key than the first one of {t.tag}. Every Glide that sees it stops taking lists of the first one")
+            if same not in (None, inner):
+                raise SystemExit(f"error: {name} doesn't have the same list in it as the others")
+            same = inner
+        if same.partition(b"\n")[2] != self.payload(found["number"], found["date"]):
+            raise SystemExit(f"error: the lists don't say what is in {t.tag}: was it built again after signing?")
+        for i, (data, old) in self.last.items():
+            if old["key"] == self.signer and data[ML_LINE if i > 1 else 0:] != same and old["number"] >= found["number"]:
+                raise SystemExit(f"error: this key signed {list_name(i)} in v{self.newest} at the same time or later. Is the clock right?")
+
+    def sum(self, lists):
+        """One number for this commit, the release before and every byte that copies take from this one."""
+        files = {n: hashlib.sha256(d).hexdigest() for n, d in lists.items()}
+        files.update((n, sha256_file(os.path.join(self.directory, n))) for n in (NAMES[s].format(self.t.version) for s in RELEASED))
+        return hashlib.sha256(json.dumps([self.t.tag, self.t.sha, self.newest, files], sort_keys=True).encode()).hexdigest()
+
+    def upload(self, lists, place):
+        """One file after the other, each looked at again. gh deletes the old one first, so a file can be missing when this
+        breaks off. The next run finds what is in `place` and goes on with it."""
+        t = self.t
+        there = lambda name: self.asset(json.loads(t.api(f"releases/{self.here['id']}")), name)
+        for name, data in sorted(lists.items()):
+            if there(name) != data:
+                t.ask("release", "upload", t.tag, os.path.join(place, "new", name), "--repo", REPO, "--clobber")
+                if there(name) != data:
+                    raise SystemExit(f"error: {name} in {t.tag} isn't what was uploaded. Is somebody else signing too? Run the same command again")
+        write(os.path.join(place, "done"), b"")
+
+
+def keep(r, lists, folder):
+    """The new lists and those that are in their place now, before anything is uploaded."""
+    number = open_list(lists[r.names()[-1]][ML_LINE:], lambda *_: "any")["number"]
+    place, final = tempfile.mkdtemp(dir=folder), os.path.join(folder, f"{r.t.tag}-{number}")
+    for name in ("new", "last"):
+        os.mkdir(os.path.join(place, name))
+    for name in r.names():
+        write(os.path.join(place, "new", name), lists[name])
+        old = r.asset(r.here, name)
+        if old is not None:
+            write(os.path.join(place, "last", name), old)
+    os.rename(place, final)
+    return final
+
+
+def kept(r, folder):
+    """(folder, lists, finished) of the last signing for this release on this computer, if its lists still are the right ones."""
+    found = [int(n.rpartition("-")[2]) for n in os.listdir(folder) if re.fullmatch(re.escape(r.t.tag) + "-[0-9]+", n)]
+    if not found:
+        return None
+    place, lists = os.path.join(folder, f"{r.t.tag}-{max(found)}"), {}
+    there = lambda *name: os.path.exists(os.path.join(place, *name))
+    for name in r.names():
+        if there("new", name):
+            with open(os.path.join(place, "new", name), "rb") as f:
+                lists[name] = f.read()
+    try:
+        r.check(lists)
+    except SystemExit as e:
+        print(f"The lists in {place} don't belong to {r.t.tag} as it is now, so they aren't used ({str(e).removeprefix('error: ')}).")
+        return None
+    return place, lists, there("done") or time.time() - max(found) > 7 * 86400
+
+
+def release_paired(t, store, upload, confirm, folder, web=None):
+    """`release` for a tag with pairs. It asks for no private key before everything is checked and confirmed."""
+    program = paired_openssl()
+    with only_one(folder), tempfile.TemporaryDirectory() as d:
+        r = Release(t, d, program)
+        own = store.pairs()
+        same_pairs(r.pairs, own, t.tag)
+        if own:
+            print(f"The keys in {t.tag} are yours.")
+        if r.here.get("immutable"):
+            raise SystemExit(f"error: GitHub lets nobody change {t.tag} any more. A new list takes a new release")
+        place, lists, finished = kept(r, folder) or (None, None, True)
+        complete = lists and all(r.asset(r.here, n) == x for n, x in lists.items())
+        if complete and finished and r.draft:
+            print(f"{t.tag} has the lists that you signed already. Nothing is signed again.")
+        elif lists and not (complete and finished):
+            print(f"Going on with the lists that you signed already ({place}). Nothing is signed again.")
+        else:
+            payload = r.payload()
+            print(f"\n{payload.decode()}\n{t.tag} is commit {t.sha}, on main:\n  {t.headline()}\n")
+            text, sentence = r.who()
+            print(text)
+            if sentence and confirm(f"Some copies never get this version by themselves. Type “{sentence}”: ").strip() != sentence:
+                raise SystemExit("not signed")
+            if confirm(f"Every Glide will offer this version. Sign it? Type {t.version}: ").strip() != t.version:
+                raise SystemExit("not signed")
+            lists = r.sign(payload, store.private())
+            r.check(lists)
+            place = keep(r, lists, folder)
+        if not upload:
+            for name, data in lists.items():
+                write(name, data)
+            print(f"{', '.join(sorted(lists))}: signed, in this folder.")
+            return
+        r.upload(lists, place)
+        print(f"{', '.join(sorted(lists))}: signed with the first pair, in {t.tag}.")
+        if r.draft:
+            print(f"Now: python3 -I glide_update.py publish {t.tag}")
+        else:
+            is_served(t, lists, web or served)
+
+
+def served(name):
+    """What everybody gets under this name, or None."""
+    r = subprocess.run(["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "60", "-A", "Glide", LATEST + name], stdout=subprocess.PIPE)
+    return None if r.returncode else r.stdout
+
+
+def is_served(t, lists, web, wait=time.sleep):
+    for name, data in sorted(lists.items()):
+        for _ in range(6):
+            if web(name) == data:
+                break
+            wait(10)
+        else:
+            raise SystemExit(f"error: {t.tag} is out, but {LATEST + name} isn't its list. Wait a minute and run the same command again. "
+                             f"If it stays so, repair it: python3 -I glide_update.py release {t.tag} …, with your key as always")
+        print(f"{LATEST + name}: is the one in {t.tag}")
+
+
+def look(t, directory):
+    """(release, its lists), if all of it is right as it is now."""
+    r = Release(t, directory, openssl() if t.single else paired_openssl())
+    lists = {name: r.asset(r.here, name) for name in r.names()}
+    gone = [name for name, data in lists.items() if data is None]
+    if gone:
+        raise SystemExit(f"error: {t.tag} has no {' and no '.join(gone)}. Sign it first (docs/RELEASING.md, “With every release”)")
+    r.check(lists)
+    return r, lists
+
+
+def checked(r, lists, wait):
+    """Waits until GitHub's machines have started the finished programs with exactly these files, and starts that if
+    nobody did. The number of these files is in the title of the run, which GitHub writes before any job begins, and
+    the run fails if it finds other files. So nothing that a job says is needed here."""
+    t, total = r.t, r.sum(lists)
+    known = None
+    for _ in range(270):
+        runs = [x for x in json.loads(t.api(f"actions/workflows/{CHECKER}/runs?event=workflow_dispatch&head_sha={t.sha}&per_page=100"))["workflow_runs"]
+                if (x["path"].partition("@")[0], x["event"], x["head_sha"], x["head_branch"], x["repository"]["full_name"], x["display_title"])
+                == (f".github/workflows/{CHECKER}", "workflow_dispatch", t.sha, t.tag, REPO, f"Update check {t.tag} {total}")]
+        over = {x["id"]: x for x in runs if x["status"] == "completed"}
+        if any(x["conclusion"] == "success" for x in over.values()):
+            return print("The finished programs were tried with these files, on a Mac and on Windows.")
+        if known is not None and set(over) - known:
+            raise SystemExit(f"error: the check of the finished programs failed: {over[max(over)]['html_url']}\nPublish nothing before you know why")
+        if known is None:
+            known = set(over)
+            if len(over) == len(runs):
+                t.ask("workflow", "run", CHECKER, "--repo", REPO, "--ref", t.tag, "-f", f"files={total}")
+            print(f"Waiting for the check of the finished programs: https://github.com/{REPO}/actions/workflows/{CHECKER}")
+        wait(20)
+    raise SystemExit("error: the check isn't over yet. Run the same command again later: it goes on waiting")
+
+
+def publish(tag, ask=gh, confirm=input, folder=None, web=served, wait=time.sleep):
+    """Instead of the click on GitHub. A draft can change after it was signed, so everything is looked at once more:
+    before and after the finished programs were tried, and again right before it goes out."""
+    with only_one(folder or FOLDER):
+        with tempfile.TemporaryDirectory() as d:
+            r, lists = look(Tag(tag, ask), d)
+            total = r.sum(lists)
+            if not r.draft:
+                print(f"{tag} is out already.")
+                return is_served(r.t, lists, web, wait)
+            print(f"{tag} is commit {r.t.sha}, on main:\n  {r.t.headline()}\nIts downloads and {', '.join(sorted(lists))} are right.")
+            checked(r, lists, wait)
+        text, sentence = r.who()
+        print(text)
+        if sentence and confirm(f"Some copies never get this version by themselves. Type “{sentence}”: ").strip() != sentence:
+            raise SystemExit("not published")
+        if confirm(f"Publish it for everybody? Type {tag[1:]}: ").strip() != tag[1:]:
+            raise SystemExit("not published")
+        with tempfile.TemporaryDirectory() as d:
+            again, same = look(Tag(tag, ask), d)
+            if again.sum(same) != total or not identity(r.here) == identity(release_of(again.t)):
+                raise SystemExit(f"error: {tag} has changed since the check. Nothing was published. Find out who changed it")
+        ask("api", "--method", "PATCH", f"repos/{REPO}/releases/{r.here['id']}", "-F", "draft=false", "-f", "make_latest=true")
+        print(f"{tag} is out.")
+        is_served(r.t, lists, web, wait)
+
+
+# --- the finished programs, on GitHub's machines (update-check.yml) -------------------------------------
+
+def answer(keys, number, **more):
+    """What `--check-update-list` of a program with this key file must say."""
+    entries = read_pairs(keys) or [(n, k, None) for n, k in read_keys(keys)]
+    return {"file": list_name(number), "keys": [{"name": n, "ed25519": b64(e), "mldsa65": m and b64(m)} for n, e, m in entries], **more}
+
+
+def hand_over(tag, commit, total, directory, ask=gh):
+    """The one job that may see the draft: looks at it as `publish` does, and puts what the others need into a folder.
+    `total`: the files that `publish` has seen."""
+    place = lambda *name: os.path.join(directory, *name)
+    for name in ("new", "before", "old", "lists"):
+        os.makedirs(place(name))
+    t = Tag(tag, ask, commit)
+    r, lists = look(t, place("new"))
+    if r.sum(lists) != total:
+        raise SystemExit(f"error: {tag} has other files than those that were to be checked")
+    for name, data in lists.items():
+        write(place("lists", name), data)
+    own, new = r.names()[-1], len(r.record)
+    says = {"version": t.version, "signer": r.signer}
+    runs = [["new", None, answer(t.keys, new)], ["new", own, answer(t.keys, new, result="current", **says)]]
+    if not t.single:
+        runs.append(["new", FILE_NAME, answer(t.keys, new, result="format")])
+    if version_key(r.newest) > version_key(OLD_READER[0]):
+        sha = t.api(f"commits/refs/tags/v{r.newest}", "--jq", ".sha").decode().strip()
+        for system in RELEASED:
+            r.zip(r.before, f"v{r.newest}", sha, system, place("before"))
+        keys = t.api(f"contents/{KEYS}?ref={sha}", "-H", "Accept: application/vnd.github.raw+json")
+        old = r.carried[r.known][1] if r.known in r.carried else {"version": t.version, "key": r.signer}
+        runs.append(["before", list_name(r.known), answer(keys, r.known, result="current" if old["version"] == r.newest else "newer", version=old["version"], signer=old["key"])])
+    write(place("old", "glide_update.py"), t.api(f"contents/tools/glide_update.py?ref={OLD_READER[1]}", "-H", "Accept: application/vnd.github.raw+json"))
+    write(place("old", "update-keys.txt"), packaged_keys(f"v{OLD_READER[0]}", OLD_READER[1], ask))
+    write(place("expected.json"), json.dumps({"runs": runs, "old": r.carried[1][1]["version"] if 1 in r.carried else t.version}).encode())
+    with open(os.path.abspath(__file__), "rb") as f:
+        write(place("glide_update.py"), f.read())
+
+
+def unpack(path, directory, system):
+    """The program in a download."""
+    if system == "darwin":
+        with open(path, "rb") as f:
+            wrong = mac_zip(f.read())
+        if wrong:
+            raise SystemExit(f"error: {os.path.basename(path)}: {wrong}")
+        subprocess.run(["/usr/bin/ditto", "-x", "-k", path, directory], check=True)
+        return os.path.join(directory, "Glide.app", "Contents", "MacOS", "Glide")
+    with zipfile.ZipFile(path) as z:
+        if not all(MEMBER.fullmatch(n) for n in z.namelist()):
+            raise SystemExit(f"error: {os.path.basename(path)} has a strange name in it")
+        z.extractall(directory)
+    return os.path.join(directory, "Glide.exe")
+
+
+def try_program(program, path, want):
+    """Starts a finished Glide, which prints its keys and what it makes of a list, and does nothing else."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GLIDE_")}
+    r = subprocess.run([program, "--check-update-list", *([path] if path else [])], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=180)
+    try:
+        said = json.loads(r.stdout)
+    except ValueError:
+        said = r.stdout[:200]
+    good = want.get("result") in (None, "current", "newer")
+    if said != want or (r.returncode == 0) != good:
+        raise SystemExit(f"error: {os.path.basename(program)} says {said!r} and ends with {r.returncode}, about {path and os.path.basename(path)}. It should say {want!r}")
+    print(f"{os.path.basename(program)}, {path and os.path.basename(path) or 'its keys'}: {want.get('result', 'right')}")
+
+
+def programs(directory, system=sys.platform):
+    """The jobs without any rights: what do the finished programs of this system say? On Linux: the reader of 1.1.1."""
+    with open(os.path.join(directory, "expected.json"), encoding="utf-8") as f:
+        expected = json.load(f)
+    if system == "linux":
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("old_reader", os.path.join(directory, "old", "glide_update.py"))
+        old = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(old)
+        with open(os.path.join(directory, "old", "update-keys.txt"), "rb") as f, open(os.path.join(directory, "lists", FILE_NAME), "rb") as g:
+            keys, data = old.read_keys(f.read()), g.read()
+        try:
+            memory = old.Memory([n for n, _ in keys])
+            said = memory.look(data, old.openssl_verify(keys), OLD_READER[0], int(time.time())), old.parse(data.partition(b"\n")[2])["version"]
+        except old.Refused as e:
+            said = str(e), None
+        want = "newer" if expected["old"] != OLD_READER[0] else "current", expected["old"]
+        if said != want:
+            raise SystemExit(f"error: the reader of {OLD_READER[0]} says {said!r} about {FILE_NAME}, not {want!r}")
+        return print(f"The reader of {OLD_READER[0]}, {FILE_NAME}: {said[0]}")
+    with tempfile.TemporaryDirectory() as d:
+        found = {}
+        for where in ("new", "before"):
+            end = {"darwin": "-macos-universal.zip", "win32": "-windows-x64.zip"}[system]
+            place = os.path.join(directory, where)
+            for name in os.listdir(place) if os.path.isdir(place) else []:  # an empty folder doesn't get here
+                if name.endswith(end):
+                    found[where] = unpack(os.path.join(place, name), os.path.join(d, where), system)
+        for where, name, want in expected["runs"]:
+            print(where, end=" ", flush=True)
+            try_program(found[where], name and os.path.join(directory, "lists", name), want)
 
 
 # --- the messages of PROTOCOL.md §3.11 -----------------------------------------------------------
@@ -1791,7 +2384,8 @@ def selftest():
 
 def selftest_release(d, raws, log):
     """`release` against a GitHub that is a few answers."""
-    import contextlib, io, shutil
+    import io, shutil
+    from unittest import mock
     sha = "ab" * 20
     good = {"sha": sha, "status": "behind", "VERSION": "1.2.0\n", "newest": "v1.1.0", "draft": True, "CHANGELOG.md": log,
             KEYS: key_lines(raws).replace("  ", "")}
@@ -1834,7 +2428,12 @@ def selftest_release(d, raws, log):
                 with open(a[3], "rb") as f:
                     uploaded.append(f.read())
             return b""
-        with contextlib.redirect_stdout(io.StringIO()):
+        # The keys at the tag stand for the two of 1.1.1. That no others do is in test_glide_update.py.
+        try:
+            legacy = [(n, b64(k)) for n, k in read_keys(said[KEYS])]
+        except SystemExit:
+            legacy = []
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.dict(globals(), {"LEGACY": tuple(legacy)}):
             if commit:
                 fetch(tag, d, commit, ask=ask)
             else:
@@ -2102,7 +2701,7 @@ def selftest_new_keys(program):
                 result = rehearse(place, confirm) if store is Rehearsal else new_keys(place, github(**other), confirm, random, directory)
             except SystemExit as e:
                 why = str(e)
-                said.write("".join(traceback.format_exception(e)))
+                said.write("".join(traceback.format_exception(type(e), e, e.__traceback__)))
         text = said.getvalue()
         assert not any(form in text for x in vault.secrets for form in (b64(x), x.hex(), repr(x)[2:-1])), "a seed was shown"
         for folder, _, names in os.walk(directory or ""):
@@ -2306,10 +2905,26 @@ def main():
     a.add_argument("version")
     a = sub.add_parser("release")
     k = a.add_mutually_exclusive_group(required=True)
-    k.add_argument("--key", help="the file with the private key; it can have a password")
+    k.add_argument("--key", help="the file with the private key; it can have a password. - reads the private keys from standard input and asks nothing (for update-list.yml)")
     k.add_argument("--1password", dest="vault", action="store_true", help="the keys are the SSH keys “%s” and “%s” in 1Password" % (ITEMS[0][1], ITEMS[1][1]))
-    a.add_argument("--no-upload", action="store_true", help="leave glide-update.txt in this folder")
+    a.add_argument("--account", help="which account of 1Password, by its address or ID; only needed if there are several")
+    a.add_argument("--commit", help="the tag must be this commit")
+    a.add_argument("--folder", default=FOLDER, help="where the signed lists are kept (%(default)s)")
+    a.add_argument("--no-upload", action="store_true", help="leave the signed lists in this folder")
     a.add_argument("tag")
+    a = sub.add_parser("publish")
+    a.add_argument("--folder", default=FOLDER, help=argparse.SUPPRESS)
+    a.add_argument("tag")
+    a = sub.add_parser("hand-over")
+    a.add_argument("--dir", required=True)
+    a.add_argument("--commit", required=True)
+    a.add_argument("--sum", required=True)
+    a.add_argument("tag")
+    a = sub.add_parser("programs")
+    a.add_argument("--dir", required=True)
+    a = sub.add_parser("program")
+    a.add_argument("--keys", required=True, help="the program must have exactly these. The record is next to them")
+    a.add_argument("program")
     a = sub.add_parser("fetch")
     a.add_argument("--dir", required=True)
     a.add_argument("--commit", help="the tag must be this commit")
@@ -2325,6 +2940,7 @@ def main():
     a.add_argument("--keys", required=True)
     a.add_argument("version")
     a.add_argument("file")
+    a.add_argument("second", nargs="?", help="glide-update-2.txt, if the key file has pairs")
     a = sub.add_parser("new-keys")
     a.add_argument("--1password", dest="vault", action="store_true", required=True, help="next to the SSH keys “%s” and “%s”" % (ITEMS[0][1], ITEMS[1][1]))
     a.add_argument("--account", help="which account of 1Password, by its address or ID; only needed if there are several")
@@ -2338,22 +2954,46 @@ def main():
     def read(p):
         with open(p, "rb") as f:
             return f.read()
+    def public(p):
+        return read_pairs(read(p)) or read_keys(read(p))
     out = sys.stdout.buffer
     if o.cmd == "make":
         out.write(make(o.dir, read(o.changelog).decode(), o.version, o.number, o.date))
     elif o.cmd == "release":
-        release(o.tag, None if o.vault else o.key, not o.no_upload)
+        no_core_dumps()  # before the first program is started
+        piped = PipedKeys(sys.stdin.buffer.read()) if o.key == "-" else None
+        store = (lambda: OnePassword(o.account)) if o.vault else None
+        release(o.tag, piped or o.key, not o.no_upload, confirm=(lambda _: o.tag[1:]) if piped else input, commit=o.commit, folder=o.folder, store=store)
+    elif o.cmd == "publish":
+        publish(o.tag, folder=o.folder)
+    elif o.cmd == "hand-over":
+        hand_over(o.tag, o.commit, o.sum, o.dir)
+    elif o.cmd == "programs":
+        programs(o.dir)
+    elif o.cmd == "program":
+        with open(os.path.join(os.path.dirname(o.keys), os.path.basename(RECORD)), "rb") as f:
+            number = len(read_record(f.read()))
+        try_program(o.program, None, answer(read(o.keys), number))
+        try_program(o.program, o.keys, answer(read(o.keys), number, result="format"))
     elif o.cmd == "fetch":
-        payload, _, _ = fetch(o.tag, o.dir, o.commit, own=read_keys(read(o.keys)) if o.keys else None)
+        payload, _, _ = fetch(o.tag, o.dir, o.commit, own=public(o.keys) if o.keys else None)
         with open(os.path.join(o.dir, "list.json"), "wb") as f:
             f.write(payload)
     elif o.cmd == "to-sign":
         out.write(message(read(o.list)))
     elif o.cmd == "wrap":
-        out.write(wrap(read(o.list), read(o.signature)))
+        done, signature = read(o.list), read(o.signature)
+        out.write(wrap_paired(done, signature) if len(signature) == ML_SIGNATURE else wrap(done, signature))
     elif o.cmd == "check":
         try:
-            found = check(o.dir, read_keys(read(o.keys)), o.version, o.file)
+            pairs = read_pairs(read(o.keys))
+            if bool(pairs) != bool(o.second):
+                raise SystemExit("error: with pairs of keys it needs both lists, and with single keys only glide-update.txt")
+            found = check(o.dir, [(n, e) for n, e, _ in pairs] or read_keys(read(o.keys)), o.version, o.file)
+            if pairs:
+                open_paired(read(o.second), pairs, paired_verify(paired_openssl()))
+                if read(o.second)[ML_LINE:] != read(o.file):
+                    raise SystemExit(f"error: {o.second} doesn't have {o.file} in it")
         except Refused as e:
             raise SystemExit(f"error: the apps would refuse this list ({e})")
         print(f"{o.file}: Glide {found['version']}, {len(found['notes'])} notes, signed by a key the apps know")
@@ -2364,12 +3004,12 @@ def main():
         else:
             new_keys(OnePassword(o.account), directory=o.dir)
     elif o.cmd == "keys":
-        keys = read_keys(read(o.file))
+        keys = public(o.file)
         if len(keys) < 2:
             raise SystemExit(f"error: {o.file} has {len(keys)} of the two keys (docs/RELEASING.md, “The update key”)")
         if o.own:
-            same_keys(keys, read_keys(read(o.own)), o.file)
-        print("keys: " + ", ".join(n for n, _ in keys) + (". They are yours." if o.own else ""))
+            (same_pairs if len(keys[0]) == 3 else same_keys)(keys, public(o.own), o.file)
+        print("keys: " + ", ".join(k[0] for k in keys) + (". They are yours." if o.own else ""))
 
 
 if __name__ == "__main__":

@@ -186,6 +186,7 @@ jobs:
           python3 tools/glide_clipboard.py --selftest
           python3 tools/glide_udp.py --selftest
           python3 tools/glide_update.py --selftest
+          python3 tools/test_glide_update.py                                  # signing, renewing and publishing a release, against stand-ins
           python3 tools/mock_host.py --selftest                               # Python reference self-checks
       # Only the index and downloaded crates. Cargo unpacks them again for the license check.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -284,6 +285,10 @@ jobs:
         run: |
           GLIDE_APP_OUT="$RUNNER_TEMP/Glide.app" tools/make-host-app.sh
           echo "MAC_BIN=$PWD/mac/.build/release" >> "$GITHUB_ENV"
+      # What update-check.yml asks the finished app before a release goes out. The key file goes into the app after its
+      # own self-test, so only this shows what is really in it.
+      - name: Glide says which update keys it has
+        run: python3 -I tools/glide_update.py program --keys packaging/update-keys.txt "$RUNNER_TEMP/Glide.app/Contents/MacOS/Glide"
       - name: Tool checks passed
         wait: tools
       - name: Signing checks passed
@@ -954,6 +959,9 @@ jobs:
         run: packaging/windows/build-msi.ps1 -StrictIce -OutDir out -ExeDir out/windows
       - name: Nothing unreleased in the programs or the MSI
         run: windows/tests/release-files.ps1 -Exe (Get-ChildItem out/windows/*.exe).FullName -Msi (Get-Item out/Glide-*.msi).FullName
+      # What update-check.yml asks the finished programs before a release goes out.
+      - name: Glide says which update keys it has
+        run: python -I tools/glide_update.py program --keys packaging/update-keys.txt out/windows/Glide.exe
       # Microsoft Store MSIX: pack Glide.exe from the MinGW cross-build (same binary as release.yml),
       # validate manifest/resources/contents, sideload-test on a throwaway self-signed copy, and
       # upload the unsigned Glide_x64.msix artifact.
