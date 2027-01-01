@@ -162,11 +162,12 @@ final class Client: @unchecked Sendable {
     init(_ host: MockHost, identity: Curve25519.KeyAgreement.PrivateKey = .init(), screen: CGSize = CGSize(width: 1179, height: 2556), store: ComputerStore? = nil, opus: Bool = true, isPad: Bool = false,
          at address: String = "127.0.0.1", target: ViewerTarget? = nil, announcedPort: UInt16? = nil, networks: @escaping @Sendable () -> [WakeNetwork] = { [] }, restartLimit: TimeInterval = Wake.restartLimit,
          sockets: CloudWebSocketFactory? = nil, continuousNow: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
-         preferences: SessionPreferences? = nil, onPhase: @escaping (SessionLink, LinkState.Phase) -> Void = { _, _ in }) {
+         preferences: SessionPreferences? = nil, signer: SessionSigner = .viewer, onPhase: @escaping (SessionLink, LinkState.Phase) -> Void = { _, _ in }) {
         self.store = store ?? ComputerStore(directory: host.folder.appendingPathComponent("viewer-\(UUID().uuidString)"))
         self.target = target ?? ViewerTarget(host: address, port: host.port)
         var setup = SessionLink.Setup(target: self.target, label: "Desk", identity: identity, deviceName: "Test phone", words: DeviceWords(device: "iPhone"))
         setup.isPad = isPad
+        setup.signer = signer
         setup.announcedPort = announcedPort
         preferences?.apply(to: &setup, screenFps: 120)
         setup.networks = networks

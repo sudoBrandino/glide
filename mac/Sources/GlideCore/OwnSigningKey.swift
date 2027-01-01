@@ -6,7 +6,7 @@ import Security
 #endif
 
 /// Load after HostIdentity or ViewerIdentity on Mac, or Identity.load on iOS.
-/// No application calls this yet. A failure leaves the X25519 identity alone.
+/// A failure leaves the X25519 identity alone.
 package struct OwnSigningKey {
     package enum Role: String { case host, viewer }
     package enum Loaded {

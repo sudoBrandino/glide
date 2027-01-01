@@ -8,6 +8,7 @@ struct HostSettings {
     var port: UInt16 = 7420
     /// This Mac's static key (host-key, see HostIdentity).
     var identity: Curve25519.KeyAgreement.PrivateKey
+    var proofs = SessionProofs.off
     var fps = StreamTuning.defaultFpsCap
     var bitrateKbps = 0
     var maxWidth = 3840

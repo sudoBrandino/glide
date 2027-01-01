@@ -12,6 +12,7 @@ public enum AuthCode: UInt8, CustomStringConvertible, Sendable {
     case declined = 3
     case timeout = 4
     case busy = 5
+    case identityRefused = 6
 
     public var description: String {
         switch self {
@@ -20,6 +21,7 @@ public enum AuthCode: UInt8, CustomStringConvertible, Sendable {
         case .pairingClosed: return "pairing not open"
         case .declined: return "pairing declined"
         case .timeout: return "pairing timed out"
+        case .identityRefused: return "identity proof refused"
         case .busy: return "busy (another pairing in progress)"
         }
     }

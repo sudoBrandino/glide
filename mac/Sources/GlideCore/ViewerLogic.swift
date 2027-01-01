@@ -410,6 +410,7 @@ public enum ViewerStatusText {
         case .pairingClosed: return pairingClosed(host: host, type: type)
         case .declined: return "Pairing was declined on \(type.theOther). Check with the person there before trying again."
         case .timeout: return "Pairing timed out. \(startPairing(type)), then confirm the new code on both devices."
+        case .identityRefused: return "\(host) couldn’t verify this device."
         case .busy: return "\(host) is busy: another device asked to pair at the same time (so \(host) stopped pairing), or another session is running. If you were pairing, start it again. \(startPairing(type)). If that wasn't you, someone else may be trying to pair."
         }
     }

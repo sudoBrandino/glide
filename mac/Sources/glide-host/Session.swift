@@ -207,6 +207,7 @@ final class Session: @unchecked Sendable {
     private var vote = PairingVote()
     /// Bumped whenever the pre-auth deadline is re-armed (stale timers ignore themselves).
     private var deadlineGen = 0
+    private var authDeadline: TimeInterval = 0
 
     /// Marks each session's queue with its id, so end() knows whether it already runs there.
     private static let queueKey = DispatchSpecificKey<Int>()
@@ -334,7 +335,7 @@ final class Session: @unchecked Sendable {
             if self.phase != .rejected {
                 if let err, !self.authed {
                     self.connectionLog("session \(self.id): closed during \(self.phase) from \(self.peer): \(err)")
-                    if self.phase == .handshake || self.phase == .awaitHello { self.chargeFailure() }
+                    if (self.phase == .handshake || self.phase == .awaitHello) && !SecureChannel.localProofFailure(err) { self.chargeFailure() }
                 } else if let err {
                     log("session \(self.id): closed: \(err)")
                 } else {
@@ -354,6 +355,7 @@ final class Session: @unchecked Sendable {
 
     /// Closes the session if it hasn't authenticated within `seconds` (re-arming replaces it).
     private func armDeadline(_ seconds: TimeInterval, what: String) {
+        authDeadline = channel.clock() + seconds
         deadlineGen += 1
         let gen = deadlineGen
         channel.queue.asyncAfter(deadline: .now() + seconds) { [weak self] in
@@ -384,7 +386,12 @@ final class Session: @unchecked Sendable {
         let pc = PairingController.shared
         let addr = address
         let outbound = outbound
-        channel.acceptHandshake(identity: settings.identity, admission: { [weak self] in
+        channel.stillAdmitted = { [weak self] in
+            guard let self, let key = self.viewerKey else { return false }
+            return self.handshakeFlags() != nil && TrustStore.shared.isPaired(key)
+        }
+        channel.acceptHandshake(identity: settings.identity, proofs: relaySessionId == nil ? settings.proofs : .managed,
+                                deadline: authDeadline, admission: { [weak self] in
             guard let flags = self?.handshakeFlags() else { return (GlideHandshake.statusPaused, 0) }
             if !outbound, self?.relaySessionId == nil, let left = pc.backoff.blocked(addr) {
                 PeerLog.line(addr, "session \(self?.id ?? 0): \(addr) is rate-limited (\(Int(left.rounded(.up))) s left); refusing")
@@ -788,13 +795,21 @@ final class Session: @unchecked Sendable {
                 end()
                 return
             }
+            if channel.exchangedProofs {
+                guard channel.clock() < authDeadline else {
+                    log("session \(id): no time left for hello after identity proof")
+                    return end()
+                }
+                guard channel.stillAdmitted() else { return end() }
+                if managedBusy() { return refuseBusy() }
+            }
             // From here on the viewer is in, whichever of the two it said. Nothing is asked of one and not of the other.
             authed = true
             if let revision = authenticatedHandshakeVersion { log("session \(id): host handshake v\(revision)") }
             phase = .streaming
             channel.maxRecordBytes = RecordCipher.maxRecord
             startLivenessWatchdog()
-            PairingController.shared.backoff.succeeded(address)
+            if away == nil { PairingController.shared.backoff.succeeded(address) }
             guard case let .hello(version, caps, vw, vh, mode, maxFps, _) = msg else {
                 if hostTestMode { return end() }
                 onAuthenticated?(self)  // calls `runFiles` when it has a place

@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import GlideCore
 import Security
 
 /// This device's key. Paired computers know it by its public half. It is in the Keychain of this device only:
@@ -21,7 +22,11 @@ enum Identity {
         q[kSecReturnData] = true
         var item: CFTypeRef?
         let st = SecItemCopyMatching(q as CFDictionary, &item)
-        if st == errSecSuccess, let d = item as? Data { return try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: d) }
+        if st == errSecSuccess, let d = item as? Data {
+            let key = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: d)
+            SessionProofs.prepareViewer(x: key.publicKey.rawRepresentation, new: false, log: viewerLog)
+            return key
+        }
         guard st == errSecItemNotFound else { throw Failure(status: st) }
         let key = Curve25519.KeyAgreement.PrivateKey()
         var new = query
@@ -29,6 +34,7 @@ enum Identity {
         new[kSecAttrAccessible] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         let added = SecItemAdd(new as CFDictionary, nil)
         guard added == errSecSuccess else { throw Failure(status: added) }
+        SessionProofs.prepareViewer(x: key.publicKey.rawRepresentation, new: true, log: viewerLog)
         return key
     }
 }

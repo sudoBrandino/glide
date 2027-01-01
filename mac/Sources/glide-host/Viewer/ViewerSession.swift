@@ -1186,7 +1186,8 @@ final class ViewerSession: NSObject, KeySink {
             lanes.append(contentsOf: fallbacks.map { WayRace.Lane(.init($0), after: delay) })
         }
         guard !lanes.isEmpty else { return false }
-        let r = WayRace(lanes, queue: net, identity: identity, name: Host.current().localizedName ?? "Mac", pin: pin, log: { viewerLog($0) })
+        let r = WayRace(lanes, queue: net, identity: identity, name: Host.current().localizedName ?? "Mac", pin: pin,
+                        proofs: cloud == nil ? .viewer(target, at: ViewerPaths.config, log: viewerLog) : .managed, log: { viewerLog($0) })
         race = r
         r.onFailed = { [weak self] w in DispatchQueue.main.async { _ = self?.noWay.insert(w.target.pinKey) } }
         let gen = generation
@@ -1639,7 +1640,8 @@ final class ViewerSession: NSObject, KeySink {
             stop(message: pairingOffText)
             return
         }
-        ch.performHandshake(identity: identity, name: Host.current().localizedName ?? "Mac", pinned: pinned,
+        ch.performHandshake(identity: identity, proofs: cloud == nil ? .viewer(target, at: ViewerPaths.config, log: viewerLog) : .managed,
+                            name: Host.current().localizedName ?? "Mac", pinned: pinned,
                             requestPairing: cloud == nil && (forcePair || repair) && mayPair, requireOpenPairingWindow: true,
                             known: cloud == nil ? (try? ViewerStore.load())?.knownKeys(for: target) ?? [] : []) { [weak self] res in
             DispatchQueue.main.async { self?.handshakeDone(gen, res) }
@@ -1925,7 +1927,7 @@ final class ViewerSession: NSObject, KeySink {
                 failed(gen, text, retryAfter: 2)
             case .pairingClosed: failed(gen, text, retryAfter: 3)
             case .busy: failed(gen, text, retryAfter: 5)
-            case .declined, .timeout, .ok: stop(message: text)
+            case .identityRefused, .declined, .timeout, .ok: stop(message: text)
             }
         case let .serverHello(_, sentName, cfg):
             guard phase == .authenticating else { return }
