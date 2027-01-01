@@ -21,7 +21,7 @@ final class Server: @unchecked Sendable {
     private var dialTargetBeforeLANOff: String??
     /// Active session + connections still authenticating (an unauthenticated connection never
     /// touches the active session; see SessionRegistry).
-    let sessions = SessionRegistry<Session>(maxPending: 4)
+    let sessions = SessionRegistry<Session>(maxPending: Session.maxPending)
     var current: Session? { sessions.current }
     var nextId = 1
     let lock = NSLock()
@@ -372,18 +372,18 @@ final class Server: @unchecked Sendable {
                     return
                 }
                 // Hand the live connection to a Session (it re-installs its own state handler).
-                self.adopt(conn, queue: queue, outbound: true, onEnd: { [weak self] s in
+                self.adopt(conn, queue: queue, origin: .reverse, onEnd: { [weak self] s in
                     guard let self else { return }
                     // Only a failure before any verdict falls through; a declined/timed-out pairing
                     // or an AuthResult is final (the fallback is the same PC: a second prompt and
                     // another of its failed-attempt slots). The path below clears dialInFlightGen.
-                    if DialPolicy.tryNextCandidate(isSubstitute: isSubstitute, authenticated: !s.failedAuth, answered: s.answered) {
+                    if !s.signingFailed, DialPolicy.tryNextCandidate(isSubstitute: isSubstitute, authenticated: !s.failedAuth, answered: s.answered) {
                         self.lock.lock(); self.skipTailscaleSubstitute = true; self.lock.unlock()
                         next("ended before authenticating")
                         return
                     }
                     self.lock.lock()
-                    self.dialFailures = s.failedAuth ? self.dialFailures + 1 : 0
+                    if !s.signingFailed { self.dialFailures = s.failedAuth ? self.dialFailures + 1 : 0 }
                     if self.dialInFlightGen == generation { self.dialInFlightGen = nil }
                     // This redial (with its backoff) is the wake-up; resumeDialerIfWaitingForSession
                     // must not replace it with an idle 2 s one.
@@ -519,7 +519,7 @@ final class Server: @unchecked Sendable {
     /// dialed (never charged to the inbound rate limiter), accepted only for `sessionId`'s grant.
     func adoptRelay(_ conn: NWConnection, queue: DispatchQueue, sessionId: String, grants: GrantStore, audit: AuditReporter?,
                     onAuthenticated: @escaping (Session) -> Void, onEnd: @escaping (Session) -> Void) {
-        adopt(conn, queue: queue, outbound: true, configure: { s in
+        adopt(conn, queue: queue, origin: .managed, configure: { s in
             s.relaySessionId = sessionId
             s.grants = grants
             s.audit = audit
@@ -529,18 +529,18 @@ final class Server: @unchecked Sendable {
     /// A paired viewer's call through a meeting point (HostAway.swift): adopted like a connection that this
     /// Mac dialed, accepted only from `viewer`. The carrier ends with the connection.
     func adoptAway(_ conn: NWConnection, queue: DispatchQueue, carrier: AwayCarrier, viewer: Data) {
-        adopt(conn, queue: queue, outbound: true, configure: { $0.away = (carrier, viewer) })
+        adopt(conn, queue: queue, origin: .away, configure: { $0.away = (carrier, viewer) })
     }
 
-    /// `outbound`: the dialer opened `conn`; the session then stays out of the inbound rate limiter
-    /// (the dialer has its own backoff, see `scheduleRedial`).
-    private func adopt(_ conn: NWConnection, queue: DispatchQueue? = nil, outbound: Bool = false, configure: ((Session) -> Void)? = nil,
+    /// Reverse, Away and managed connections stay out of the inbound rate limiter.
+    private func adopt(_ conn: NWConnection, queue: DispatchQueue? = nil, origin: Session.Origin, configure: ((Session) -> Void)? = nil,
                        onAuth: ((Session) -> Void)? = nil, onEnd extra: ((Session) -> Void)? = nil) {
         lock.lock()
         let id = nextId; nextId += 1
         lock.unlock()
         let s = Session(id: id, connection: conn, settings: settings, queue: queue)
-        s.outbound = outbound
+        s.origin = origin
+        let outbound = origin != .direct
         configure?(s)
         // A session refused before it starts never fires `onEnd`: run the caller's cleanup (a relay
         // bridge's) here instead, so nothing waits for a session that never ran.
@@ -886,7 +886,7 @@ final class Server: @unchecked Sendable {
             return true
         }
         l.newConnectionHandler = { [weak self] conn in
-            self?.adopt(conn)
+            self?.adopt(conn, origin: .direct)
         }
         l.stateUpdateHandler = { st in
             switch st {

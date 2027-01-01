@@ -1159,12 +1159,19 @@ public enum HostMessage {
         }
     }
 
+    /// Only the channel can identify an AuthResult in place of the host proof.
+    /// A later AuthResult, even on a connection with proofs, uses the old range.
+    package static func decode(_ d: Data, proofRefusal: AuthCode?) throws -> HostMessage {
+        if let code = proofRefusal, d == Data([0x08, code.rawValue]) { return .authResult(code) }
+        return try decode(d)
+    }
+
     public static func decode(_ d: Data) throws -> HostMessage {
         var r = ByteReader(d)
         let t = try r.u8()
         switch t {
         case 0x08:
-            guard let code = AuthCode(rawValue: try r.u8()), r.remaining == 0 else { throw WireError.malformed("invalid AuthResult") }
+            guard let code = AuthCode(rawValue: try r.u8()), r.remaining == 0, code != .identityRefused else { throw WireError.malformed("invalid AuthResult") }
             return .authResult(code)
         case 0x09:
             guard r.remaining == 32 else { throw WireError.malformed("invalid PairReveal") }

@@ -218,7 +218,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable, ConfigKeys, IdentityCo
     public var pinnedHosts: [String: PinnedHostEntry] {
         didSet { if !identityKeys.isEmpty { identityKeys.keep(pairedKeys) } }
     }
-    var identityKeys = IdentityKeys()
+    package var identityKeys = IdentityKeys()
     /// Command → Control, Control → Windows, Option → Alt (docs/WINDOWS_HOST.md "Keyboard mapping").
     public var remapModifiers: Bool
     /// Open session windows in full screen (Settings; `--fullscreen` forces it for one run).
@@ -484,7 +484,7 @@ public enum ViewerIdentity {
     }
 
     /// `retry`: read again once if another instance created the file first.
-    public static func loadOrCreate(at url: URL = ViewerPaths.key, retry: Bool = true) throws -> Curve25519.KeyAgreement.PrivateKey {
+    public static func loadOrCreate(at url: URL = ViewerPaths.key, retry: Bool = true, createdKey: () -> Void = {}) throws -> Curve25519.KeyAgreement.PrivateKey {
         // lstat: a dangling symlink is "there but unreadable", never something to create through.
         if ConfigFile.entryExists(url) {
             let text: String
@@ -512,6 +512,7 @@ public enum ViewerIdentity {
             if case let .unwritable(_, reason) = e { throw Failure.unwritable(path: url.path, reason: reason) }
             throw e
         }
+        createdKey()
         return k
     }
 }

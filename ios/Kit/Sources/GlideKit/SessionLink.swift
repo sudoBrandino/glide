@@ -165,6 +165,7 @@ public final class SessionLink: @unchecked Sendable {
         public var connectionID: String?
         public var label: String
         public var identity: Curve25519.KeyAgreement.PrivateKey
+        var signer = SessionSigner.viewer
         /// The name the other computer lists this device by.
         public var deviceName: String
         public var words: DeviceWords
@@ -1285,7 +1286,8 @@ public final class SessionLink: @unchecked Sendable {
 
     private func startRace(_ lanes: [WayRace.Lane], _ pin: Data) {
         race?.cancel()
-        let r = WayRace(lanes, queue: queue, identity: setup.identity, name: setup.deviceName, pin: pin, log: log)
+        let r = WayRace(lanes, queue: queue, identity: setup.identity, name: setup.deviceName, pin: pin,
+                        proofs: .viewer(setup.target, at: store.url, signer: setup.signer, log: log), log: log)
         race = r
         r.onFailed = { [weak self] in _ = self?.noWay.insert($0.target.pinKey) }
         r.start(won: { [weak self, weak r] w in
@@ -1533,7 +1535,8 @@ public final class SessionLink: @unchecked Sendable {
             return
         }
         pinAtHandshake = saved.pinnedKey(for: setup.target)
-        ch.performHandshake(identity: setup.identity, name: setup.deviceName, pinned: pinAtHandshake, requestPairing: pairAgain, requireOpenPairingWindow: true, known: saved.knownKeys(for: setup.target)) { [weak self] r in
+        ch.performHandshake(identity: setup.identity, proofs: .viewer(setup.target, at: store.url, signer: setup.signer, log: log),
+                            name: setup.deviceName, pinned: pinAtHandshake, requestPairing: pairAgain, requireOpenPairingWindow: true, known: saved.knownKeys(for: setup.target)) { [weak self] r in
             guard let self, gen == self.generation, self.state.phase == .handshaking else { return }
             self.shaken(r, ch)
         }
@@ -1542,6 +1545,12 @@ public final class SessionLink: @unchecked Sendable {
     private func shaken(_ r: Result<SecureChannel.ViewerConnected, Error>, _ ch: SecureChannel) {
         switch r {
         case let .failure(e):
+            if let reason = SessionProofs.signingFailure(e) {
+                race?.cancel()
+                race = nil
+                cancelAway()
+                return failed(reason)
+            }
             log("handshake: \(e)")
             guard race == nil else { return addressFailed("\(e)") { [weak self] in self?.shaken(r, ch) } }
             switch e {
@@ -1605,7 +1614,7 @@ public final class SessionLink: @unchecked Sendable {
 
     private func received(_ d: Data) {
         let m: HostMessage
-        do { m = try HostMessage.decode(d) } catch WireError.unknownMessage { return } catch {
+        do { m = try HostMessage.decode(d, proofRefusal: channel?.proofRefusal) } catch WireError.unknownMessage { return } catch {
             if d.first == 0x02, state.phase == .authenticating { stop("\(state.label) sent a picture format that this app doesn't know.") }
             if let t = d.first, t == UdpPathMessage.offerType || t == UdpPathMessage.videoPathType, state.phase == .streaming { udp?.malformed(type: t) }
             return
@@ -1809,7 +1818,7 @@ public final class SessionLink: @unchecked Sendable {
             failed(text, retryAfter: 2)
         case .pairingClosed: failed(text, retryAfter: 3, .pairingClosed)
         case .busy: failed(text, retryAfter: 5)
-        case .declined, .timeout, .ok: stop(text)
+        case .identityRefused, .declined, .timeout, .ok: stop(text)
         }
     }
 

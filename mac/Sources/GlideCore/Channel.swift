@@ -39,6 +39,55 @@ public final class SecureChannel: @unchecked Sendable {
         var maxRecord: Int { self == .reveal ? 1 + 32 + 16 : 2 + 16 }
     }
     private var viewerPairing: ViewerPairing?
+    private var proofs = SessionProofs.off
+    private var proofCancelled = false
+    package func cancelProofWork() { sendLock.withLock { proofCancelled = true } }
+    private var proofDeadline: TimeInterval = 0
+    private var expectedProof: (ProofExchange, IdentityProof.Sender)?
+    package private(set) var proofAnnounced = false
+    package private(set) var proofRefusal: AuthCode?
+    package private(set) var exchangedProofs = false
+    package static func localProofFailure(_ error: Error) -> Bool { error is ProofExchange.Failure }
+    private var localX = Data()
+    /// Host only. Recheck the session's live policy before signing and reading a hello.
+    package var stillAdmitted: () -> Bool = { true }
+
+    func configureProofs(_ route: SessionProofs, localKey: @autoclosure () -> Data, deadline: TimeInterval) {
+        proofs = route
+        if route.signer != nil {
+            localX = localKey()
+            proofDeadline = deadline
+        }
+    }
+
+    func exchange(_ h: Data, peer: Data, host: Bool) -> ProofExchange {
+        ProofExchange(route: proofs, h: h, viewer: host ? peer : localX, host: host ? localX : peer,
+                      localHost: host) { [weak self] in
+            guard let self else { return false }
+            return self.clock() < self.proofDeadline && self.sendLock.withLock {
+                !self.closed && !self.finishing && !self.proofCancelled
+            }
+        }
+    }
+
+    // Expiry while receiving is a failed peer attempt. Once the record is
+    // complete, time spent verifying, saving or signing is local work.
+    enum ProofReadError: Error { case timedOut }
+
+    private func checkProofRead() throws {
+        guard expectedProof != nil else { return }
+        if sendLock.withLock({ closed || finishing || proofCancelled }) { throw ProofExchange.Failure.expired }
+        if clock() >= proofDeadline {
+            proofs.log("identity: no time left waiting for peer proof")
+            throw ProofReadError.timedOut
+        }
+    }
+
+    func expectProof(_ proof: ProofExchange, from sender: IdentityProof.Sender) throws {
+        try proof.checkTime()
+        expectedProof = (proof, sender)
+    }
+
     public var onClose: ((Error?) -> Void)?
 
     /// Bytes handed to the network stack but not yet confirmed processed.
@@ -149,6 +198,9 @@ public final class SecureChannel: @unchecked Sendable {
         let have = buf?.data.count ?? 0
         connection.receive(minimumIncompleteLength: 1, maximumLength: n - have) { [self] data, _, isComplete, error in
             if let error { done(.failure(error)); return }
+            if expectedProof != nil, !isFinishing {
+                do { try checkProofRead() } catch { done(.failure(error)); return }
+            }
             let got = data?.count ?? 0
             if got > 0 { noteReceiveProgress() }
             // All of it in one callback (the common case): no copy.
@@ -200,6 +252,7 @@ public final class SecureChannel: @unchecked Sendable {
         public let handshakeHash: Data
         /// The connection's round trip, µs, with the viewer's part of the handshake in it.
         public let rttUs: UInt64
+        package let expectsProof: Bool
     }
 
     private func readFrame(_ size: GlideHandshake.FrameSize = .ordinary, _ done: @escaping (Result<Data, Error>) -> Void) {
@@ -219,10 +272,12 @@ public final class SecureChannel: @unchecked Sendable {
     /// any DH: it returns the HostPreamble status (0 = continue; e.g. 3 = rate limited) and the
     /// msg2 flags (pairing window open). After the extra v3 round trip, `refreshFlags`
     /// checks policy again without a second admission. nil from the callback means paused.
-    public func acceptHandshake(identity: Curve25519.KeyAgreement.PrivateKey,
+    public func acceptHandshake(identity: Curve25519.KeyAgreement.PrivateKey, proofs: SessionProofs = .off,
+                                deadline: TimeInterval = .infinity,
                                 admission: @escaping () -> (status: UInt16, flags: UInt8),
                                 refreshFlags: (() -> UInt8?)? = nil,
                                 completion: @escaping (Result<HostAccepted, Error>) -> Void) {
+        configureProofs(proofs, localKey: identity.publicKey.rawRepresentation, deadline: deadline)
         readExactly(4) { [self] res in
             guard case .success(let magic) = res else { if case .failure(let e) = res { completion(.failure(e)) }; return }
             if magic == GlideHandshake.magicV1 {
@@ -284,7 +339,8 @@ public final class SecureChannel: @unchecked Sendable {
     private func sendHostReply(_ host: GlideHandshake.Host, flags: UInt8,
                                completion: @escaping (Result<HostAccepted, Error>) -> Void) {
         let flight: Data
-        do { flight = try host.writeMsg2(flags: flags) } catch { completion(.failure(error)); return }
+        let offer: UInt8 = host.version == 3 && proofs.signer?.key(for: localX) != nil ? flags | 2 : flags
+        do { flight = try host.writeMsg2(flags: offer) } catch { completion(.failure(error)); return }
         // Measure the same final round trip in either revision. Session owns the absolute deadline.
         let sentAt = clock()
         writeRaw(flight) { [self] error in
@@ -294,13 +350,23 @@ public final class SecureChannel: @unchecked Sendable {
                     let rtt = UInt64(min(max(clock() - sentAt, 0), 2) * 1e6)
                     let (key, info) = try host.readMsg3(result.get())
                     let est = try host.finish()
+                    let expectsProof = try proofs.validate && IdentityProof.negotiated(version: host.version, host: offer, viewer: info.flags)
                     handshakeVersion = host.version
                     sendCipher = RecordCipher(key: est.sendKey)
                     recvCipher = RecordCipher(key: est.recvKey)
-                    completion(.success(HostAccepted(viewerKey: key, info: info, hostNonce: host.nonce, handshakeHash: est.handshakeHash, rttUs: rtt)))
+                    completion(.success(HostAccepted(viewerKey: key, info: info, hostNonce: host.nonce, handshakeHash: est.handshakeHash, rttUs: rtt, expectsProof: expectsProof)))
                 } catch { completion(.failure(error)) }
             }
         }
+    }
+
+    /// Only after the host has checked trust, policy and capacity. Do not
+    /// open a settings file for strangers or while waiting for a slot.
+    package func startReceivingProof(_ accepted: HostAccepted) {
+        do {
+            try expectProof(exchange(accepted.handshakeHash, peer: accepted.viewerKey, host: true), from: .viewer)
+            startReceiving()
+        } catch { close(error) }
     }
 
     /// Result of the viewer side of the handshake (msg3 already sent).
@@ -335,13 +401,15 @@ public final class SecureChannel: @unchecked Sendable {
     /// doesn't match, and (with `requireOpenPairingWindow`) when it would ask to pair while msg2
     /// says the host's pairing window is closed. `known`: the keys pinned under any address (`Pins`).
     /// `proved` is called before msg3, and only for the pinned key: msg3 follows when its argument is called.
-    public func performHandshake(identity: Curve25519.KeyAgreement.PrivateKey, name: String, pinned: Data?, requestPairing: Bool = false,
+    public func performHandshake(identity: Curve25519.KeyAgreement.PrivateKey, proofs: SessionProofs = .off, name: String, pinned: Data?, requestPairing: Bool = false,
                                  requireOpenPairingWindow: Bool = false, known: Set<Data> = [], proved: ((@escaping () -> Void) -> Void)? = nil,
                                  completion: @escaping (Result<ViewerConnected, Error>) -> Void) {
+        configureProofs(proofs, localKey: identity.publicKey.rawRepresentation, deadline: clock() + 5)
         let v = GlideHandshake.Viewer(identity: identity, name: name)
         readHostReply(v) { [self] result in
             do {
                 let (key, info) = try result.get()
+                if proofs.validate { _ = try IdentityProof.negotiated(version: info.version, host: info.flags, viewer: 0) }
                 let verdict = Pins.judge(key, pinned: pinned, known: known, pairAsked: requestPairing)
                 if verdict == .refused { completion(.failure(ViewerFailure.hostKeyChanged(pinned: pinned ?? Data(), presented: key))); return }
                 let pairing = verdict == .pair
@@ -350,13 +418,27 @@ public final class SecureChannel: @unchecked Sendable {
                 }
                 let goOn = { [self] in
                     do {
-                        let third = try v.writeMsg3(flags: pairing ? GlideHandshake.viewerFlagPairRequest : 0)
+                        var flags: UInt8 = pairing ? GlideHandshake.viewerFlagPairRequest : 0
+                        if let signer = proofs.signer {
+                            flags = try IdentityProof.response(version: info.version, host: info.flags, pairing: pairing,
+                                                               available: signer.key(for: localX) != nil)
+                        }
+                        let third = try v.writeMsg3(flags: flags)
                         let est = try v.finish()
                         writeRaw(third) { [self] error in
                             if let error { completion(.failure(error)); return }
                             handshakeVersion = info.version
                             sendCipher = RecordCipher(key: est.sendKey)
                             recvCipher = RecordCipher(key: est.recvKey)
+                            if flags & 2 != 0 {
+                                let proof = exchange(est.handshakeHash, peer: key, host: false)
+                                do {
+                                    let first = try proof.make(.viewer)
+                                    proofAnnounced = true
+                                    try expectProof(proof, from: .host(viewerHash: first.hash))
+                                    send(first.frame)
+                                } catch { completion(.failure(error)); return }
+                            }
                             if pairing { sendLock.withLock { viewerPairing = .reveal } }
                             completion(.success(ViewerConnected(hostKey: key, hostInfo: info, viewerNonce: v.nonce, handshakeHash: est.handshakeHash, pairing: pairing, known: verdict == .known)))
                         }
@@ -536,6 +618,38 @@ public final class SecureChannel: @unchecked Sendable {
         }
     }
 
+    /// A proof is a channel record. Consume it here before scheduling another
+    /// header read, even when both records arrived in a single TCP write.
+    func deliver(_ pt: Data, pairing: Bool, reply: (Data) -> Void) throws {
+        if let (proof, sender) = expectedProof {
+            try proof.checkTime()
+            expectedProof = nil
+            if let refusal = try sender.refusal(pt) {
+                proofRefusal = refusal
+                onMessage?(pt)
+                close()
+                return
+            }
+            let hash = try proof.receive(pt, from: sender)
+            exchangedProofs = true
+            if case .viewer = sender {
+                guard stillAdmitted() else { throw ProofExchange.Failure.unpaired }
+                reply(try proof.make(.host(viewerHash: hash)).frame)
+            }
+            return
+        }
+        if proofs.validate { try IdentityProof.checkOrder(pt) }
+        let refused = try pairing && pairingRefused(pt)
+        onMessage?(pt)
+        if refused { close() }
+    }
+
+    func checkRecordLength(_ len: Int, limit: Int) throws {
+        try checkProofRead()
+        try expectedProof?.1.checkLength(len)
+        guard len >= 17, len <= limit else { throw WireError.recordTooLarge(len) }
+    }
+
     private func readRecord() {
         if isFinishing { drainRaw(remaining: Self.drainCap); return }
         readRecordBytes(4) { [self] res in
@@ -544,7 +658,7 @@ public final class SecureChannel: @unchecked Sendable {
             if ending { drainRaw(remaining: Self.drainCap); return }
             let len = hdr.withUnsafeBytes { Int(UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self))) }
             let limit = min(maxRecordBytes, pairing?.maxRecord ?? RecordCipher.maxRecord)
-            guard len >= 17, len <= limit else { close(WireError.recordTooLarge(len)); return }
+            do { try checkRecordLength(len, limit: limit) } catch { close(error); return }
             readRecordBytes(len) { [self] res in
                 switch res {
                 case .failure(let e): close(e)
@@ -552,10 +666,7 @@ public final class SecureChannel: @unchecked Sendable {
                     if isFinishing { drainRaw(remaining: Self.drainCap); return }
                     do {
                         guard let rc = recvCipher else { throw WireError.closed }
-                        let pt = try rc.open(body)
-                        let refused = try pairing != nil && pairingRefused(pt)
-                        onMessage?(pt)
-                        if refused { close(); return }
+                        try deliver(rc.open(body), pairing: pairing != nil) { send($0) }
                         if !isClosed { readRecord() }
                     } catch { close(error) }
                 }

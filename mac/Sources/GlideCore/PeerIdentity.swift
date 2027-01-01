@@ -9,24 +9,24 @@ public struct PeerIdentity: Equatable, Sendable {
 
 /// A different container needs a new field name. Keep paired values intact,
 /// including damaged or newer entries. Only validate the peer being looked up.
-struct IdentityKeys: Codable, Equatable, Sendable {
+package struct IdentityKeys: Codable, Equatable, Sendable {
     enum Failure: Error { case damagedEntry }
 
     private var entries: [String: ConfigFile.JSONValue] = [:]
-    var isEmpty: Bool { entries.isEmpty }
+    package var isEmpty: Bool { entries.isEmpty }
 
     private static func key(_ s: String) -> Data? {
         guard s.utf8.count == 64, s.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
         return Data(hex: s)
     }
 
-    init() {}
+    package init() {}
 
-    init(from decoder: Decoder) throws {
+    package init(from decoder: Decoder) throws {
         entries = try [String: ConfigFile.JSONValue](from: decoder)
     }
 
-    func encode(to encoder: Encoder) throws {
+    package func encode(to encoder: Encoder) throws {
         try entries.encode(to: encoder)
     }
 
@@ -42,23 +42,27 @@ struct IdentityKeys: Codable, Equatable, Sendable {
         return found
     }
 
-    mutating func remove(_ key: Data) {
+    package mutating func remove(_ key: Data) {
         entries = entries.filter { Self.key($0.key) != key }
     }
 
-    mutating func keep(_ paired: Set<Data>) {
+    package mutating func keep(_ paired: Set<Data>) {
         entries = entries.filter { Self.key($0.key).map(paired.contains) == true }
     }
 
     mutating func learn(_ key: Data, publicKey: Data) throws -> Bool {
-        guard try read(key) == nil, key.count == 32, publicKey.count == GlideMLDSA65.publicKeySize else { return false }
-        let hash = Data(SHA256.hash(data: publicKey))
+        guard publicKey.count == GlideMLDSA65.publicKeySize else { return false }
+        return try learn(key, hash: Data(SHA256.hash(data: publicKey)))
+    }
+
+    mutating func learn(_ key: Data, hash: Data) throws -> Bool {
+        guard try read(key) == nil, key.count == 32, hash.count == 32 else { return false }
         entries[key.hex] = .object(["mldsa65": .string(hash.hex), "required": .bool(false)])
         return true
     }
 }
 
-protocol IdentityConfig: Codable {
+package protocol IdentityConfig: Codable {
     var identityKeys: IdentityKeys { get set }
     var pairedKeys: Set<Data> { get }
 }
@@ -74,6 +78,34 @@ extension IdentityConfig {
         try ConfigFile.tryUpdate(url) { (c: inout Self) in
             guard c.pairedKeys.contains(key) else { return false }
             return try c.identityKeys.learn(key, publicKey: publicKey)
+        }
+    }
+}
+
+struct PeerSnapshot {
+    let paired: Bool
+    let entry: PeerIdentity?
+    let save: (Data, () -> Bool) throws -> Bool
+}
+
+extension IdentityConfig {
+    /// All pairing writes replace the file. Holding it open prevents inode reuse,
+    /// even after a second pairing with identical keys, names and timestamps.
+    /// An unrelated edit can cost us one opportunity to learn, which is harmless.
+    static func snapshot(for key: Data, at url: URL, paired: @escaping (Self, Data) -> Bool) throws -> PeerSnapshot {
+        let file = try FileHandle(forReadingFrom: url)
+        let config = try JSONDecoder().decode(Self.self, from: file.readToEnd() ?? Data())
+        let known = paired(config, key)
+        let entry = known ? try config.identityKeys.read(key) : nil
+        return PeerSnapshot(paired: known, entry: entry) { hash, active in
+            guard known, entry == nil, active() else { return false }
+            return try ConfigFile.tryUpdate(url, active: active) { (current: inout Self) in
+                var original = stat(), now = stat()
+                guard fstat(file.fileDescriptor, &original) == 0, stat(url.path, &now) == 0,
+                      original.st_ino == now.st_ino, original.st_dev == now.st_dev,
+                      paired(current, key), active() else { return false }
+                return try current.identityKeys.learn(key, hash: hash)
+            }
         }
     }
 }

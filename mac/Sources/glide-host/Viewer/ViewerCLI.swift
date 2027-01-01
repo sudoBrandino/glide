@@ -144,7 +144,15 @@ enum ViewerCLI {
     /// This Mac's viewer key (viewer-key), created on first use. Not the host key: pins on other
     /// computers refer to each separately (docs/design/ONE_APP.md, Migration).
     static func loadIdentity() -> Curve25519.KeyAgreement.PrivateKey {
-        do { return try ViewerIdentity.loadOrCreate() } catch {
+        do {
+            var created = false
+            let key = try ViewerIdentity.loadOrCreate { created = true }
+            let x = key.publicKey.rawRepresentation
+            SessionSigner.viewer.prepare(x: x, new: created, log: viewerLog) {
+                try OwnSigningKey.file(beside: ViewerPaths.key, role: .viewer, xPublic: x)
+            }
+            return key
+        } catch {
             print("error: \(error)")
             exit(1)
         }

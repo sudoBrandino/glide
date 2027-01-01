@@ -80,6 +80,7 @@ public final class WayRace {
 
     private let queue: DispatchQueue, identity: Curve25519.KeyAgreement.PrivateKey, name: String, pin: Data
     private let log: (String) -> Void
+    private let proofs: SessionProofs
     private var runs: [Run]
     private var won: ((Winner) -> Void)?
     /// Tried, and it wasn't the way.
@@ -87,7 +88,8 @@ public final class WayRace {
     /// Every one has failed. Not called after a win or `cancel`.
     private var lost: (() -> Void)?
 
-    public init(_ lanes: [Lane], queue: DispatchQueue, identity: Curve25519.KeyAgreement.PrivateKey, name: String, pin: Data, log: @escaping (String) -> Void) {
+    public init(_ lanes: [Lane], queue: DispatchQueue, identity: Curve25519.KeyAgreement.PrivateKey, name: String, pin: Data, proofs: SessionProofs, log: @escaping (String) -> Void) {
+        self.proofs = proofs
         self.queue = queue; self.identity = identity; self.name = name; self.pin = pin; self.log = log
         // The first ones a moment earlier: a cable before Wi-Fi.
         runs = lanes.enumerated().map { Run(Lane($1.way, after: $1.after + Double($0) * 0.02)) }
@@ -138,7 +140,7 @@ public final class WayRace {
     }
 
     private func shake(_ r: Run, _ ch: SecureChannel) {
-        ch.performHandshake(identity: identity, name: name, pinned: pin, proved: { [weak self, weak r] go in
+        ch.performHandshake(identity: identity, proofs: proofs, name: name, pinned: pin, proved: { [weak self, weak r] go in
             if let self, let r { self.win(r, ch, go) }
         }, completion: { [weak self] res in  // keeps `r` until the handshake is over
             guard !r.over else { return }

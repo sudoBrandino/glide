@@ -101,8 +101,8 @@ public struct HostConfig: Codable, Equatable, ConfigKeys, IdentityConfig {
     public var pairedViewers: [PairedViewer]? {
         didSet { if !identityKeys.isEmpty { identityKeys.keep(pairedKeys) } }
     }
-    var identityKeys = IdentityKeys()
-    var pairedKeys: Set<Data> { Set((pairedViewers ?? []).compactMap(\.keyData)) }
+    package var identityKeys = IdentityKeys()
+    package var pairedKeys: Set<Data> { Set((pairedViewers ?? []).compactMap(\.keyData)) }
 
     /// File transfer options (HostFiles.swift).
     public var files: FileSettings?

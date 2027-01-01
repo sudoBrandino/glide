@@ -149,6 +149,19 @@ final class Session: @unchecked Sendable {
     static let offerTimeout: TimeInterval = 2.5
     static let authTimeout: TimeInterval = 5
 
+    // An eviction requests teardown on another queue. Bound reads, verification
+    // and saves even while an evicted session is finishing a synchronous call.
+    static let maxPending = 4
+    private static let proofSlots = DispatchSemaphore(value: maxPending)
+    private var holdingProofSlot = false
+
+    private func releaseProofSlot() {
+        if holdingProofSlot {
+            holdingProofSlot = false
+            Self.proofSlots.signal()
+        }
+    }
+
     /// Post-auth liveness, matching the Windows host (windows/src/net.rs `STREAM_READ_TIMEOUT`,
     /// `WRITE_TIMEOUT`): an authenticated session ends when nothing arrives from the viewer for
     /// `readTimeout` (viewers ping every 250 ms–1 s; bytes of a record still arriving count, as a
@@ -207,6 +220,7 @@ final class Session: @unchecked Sendable {
     private var vote = PairingVote()
     /// Bumped whenever the pre-auth deadline is re-armed (stale timers ignore themselves).
     private var deadlineGen = 0
+    private var authDeadline: TimeInterval = 0
 
     /// Marks each session's queue with its id, so end() knows whether it already runs there.
     private static let queueKey = DispatchSpecificKey<Int>()
@@ -261,10 +275,14 @@ final class Session: @unchecked Sendable {
     /// busy, declined, timed out, pairing stopped) or pairing reached the code prompt. The dialer
     /// doesn't retry a Tailscale substitute's fallback address after one (DialPolicy.tryNextCandidate).
     private(set) var answered = false
+    /// A local signing fault ends this attempt without penalizing a reverse peer.
+    private(set) var signingFailed = false
     /// The host dialed this connection (Server.dial). Set before `start()`. Outbound sessions stay
     /// out of the inbound rate limiter: the dialer has its own backoff, and charging the PC's
     /// address for our own failed dials would refuse the PC when it dials in (PROTOCOL.md §2.5).
-    var outbound = false
+    enum Origin { case direct, reverse, away, managed }
+    var origin = Origin.direct
+    private var outbound: Bool { origin != .direct }
     /// Counts a failed attempt against the peer's address (inbound connections only).
     private func chargeFailure() { if !outbound { PairingController.shared.backoff.failed(address) } }
 
@@ -334,7 +352,8 @@ final class Session: @unchecked Sendable {
             if self.phase != .rejected {
                 if let err, !self.authed {
                     self.connectionLog("session \(self.id): closed during \(self.phase) from \(self.peer): \(err)")
-                    if self.phase == .handshake || self.phase == .awaitHello { self.chargeFailure() }
+                    self.signingFailed = SessionProofs.signingFailure(err) != nil
+                    if (self.phase == .handshake || self.phase == .awaitHello) && !SecureChannel.localProofFailure(err) { self.chargeFailure() }
                 } else if let err {
                     log("session \(self.id): closed: \(err)")
                 } else {
@@ -354,6 +373,7 @@ final class Session: @unchecked Sendable {
 
     /// Closes the session if it hasn't authenticated within `seconds` (re-arming replaces it).
     private func armDeadline(_ seconds: TimeInterval, what: String) {
+        authDeadline = channel.clock() + seconds
         deadlineGen += 1
         let gen = deadlineGen
         channel.queue.asyncAfter(deadline: .now() + seconds) { [weak self] in
@@ -384,7 +404,12 @@ final class Session: @unchecked Sendable {
         let pc = PairingController.shared
         let addr = address
         let outbound = outbound
-        channel.acceptHandshake(identity: settings.identity, admission: { [weak self] in
+        channel.stillAdmitted = { [weak self] in
+            guard let self, let key = self.viewerKey else { return false }
+            return self.handshakeFlags() != nil && TrustStore.shared.isPaired(key)
+        }
+        channel.acceptHandshake(identity: settings.identity, proofs: origin == .managed || relaySessionId != nil ? .managed : settings.proofs,
+                                deadline: authDeadline, admission: { [weak self] in
             guard let flags = self?.handshakeFlags() else { return (GlideHandshake.statusPaused, 0) }
             if !outbound, self?.relaySessionId == nil, let left = pc.backoff.blocked(addr) {
                 PeerLog.line(addr, "session \(self?.id ?? 0): \(addr) is rate-limited (\(Int(left.rounded(.up))) s left); refusing")
@@ -423,7 +448,8 @@ final class Session: @unchecked Sendable {
         let fp = GlideHandshake.fingerprint(acc.viewerKey)
         clientName = name
         channel.maxRecordBytes = acc.info.pairRequest ? SecureChannel.pairConfirmMaxRecord : SecureChannel.preAuthMaxRecord
-        channel.startReceiving()
+        let proving = acc.expectsProof
+        if !proving { channel.startReceiving() }
         if let away, away.viewer != acc.viewerKey || acc.info.pairRequest {
             securityLog("session \(id): from anywhere: refused “\(name)” (\(fp)): not the viewer that called, or it asked to pair")
             reject(.unknownViewer)
@@ -448,9 +474,14 @@ final class Session: @unchecked Sendable {
             log("session \(id): “\(name)” (\(fp)) answered busy: a managed session is running")
             refuseBusy()
         case .paired:
+            if proving {
+                guard Self.proofSlots.wait(timeout: .now()) == .success else { return refuseBusy() }
+                holdingProofSlot = true
+            }
             // The name that the person here saw when pairing, not what the viewer calls itself now.
             clientName = TrustStore.shared.name(of: acc.viewerKey) ?? name
             phase = .awaitHello
+            if proving { channel.startReceivingProof(acc) }
         case .pair:
             phase = .pairing
             answered = true
@@ -633,6 +664,7 @@ final class Session: @unchecked Sendable {
         if DispatchQueue.getSpecific(key: Session.queueKey) == id {
             endOnQueue(lost: lost)
         } else {
+            channel.cancelProofWork()
             channel.queue.async { self.endOnQueue(lost: lost) }
         }
     }
@@ -651,6 +683,7 @@ final class Session: @unchecked Sendable {
             return !endedValue
         }
         guard first else { return }
+        releaseProofSlot()
         if phase == .pairing {
             PairingController.shared.window.release(id, paired: false)
             PairingController.shared.finished(sessionId: id, result: "failed the viewer disconnected")
@@ -772,6 +805,7 @@ final class Session: @unchecked Sendable {
             return
         }
         if !authed {
+            releaseProofSlot()
             switch (phase, msg) {
             case (.rejected, _):
                 return
@@ -787,6 +821,15 @@ final class Session: @unchecked Sendable {
                 log("session \(id): unexpected message type \(d.first ?? 0) during \(phase); closing")
                 end()
                 return
+            }
+            if channel.exchangedProofs {
+                guard channel.clock() < authDeadline else {
+                    log("session \(id): no time left for hello after identity proof")
+                    chargeFailure()
+                    return end()
+                }
+                guard channel.stillAdmitted() else { return end() }
+                if managedBusy() { return refuseBusy() }
             }
             // From here on the viewer is in, whichever of the two it said. Nothing is asked of one and not of the other.
             authed = true

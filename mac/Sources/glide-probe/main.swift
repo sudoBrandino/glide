@@ -337,18 +337,37 @@ if animate {
 
 // MARK: Identity + pins (probe.json)
 
-struct ProbeConfig: Codable, ConfigKeys {
+struct ProbeConfig: IdentityConfig, ConfigKeys {
     var key: String
     var pins: [String: String] = [:]
-    enum CodingKeys: String, CodingKey, CaseIterable { case key, pins }
-    static var knownKeys: Set<String> { keys(CodingKeys.self) }
+    private var saved: IdentityKeys?
+    var pairedKeys: Set<Data> { Set(pins.values.compactMap { Data(hex: $0) }) }
+    var identityKeys: IdentityKeys {
+        get { saved ?? IdentityKeys() }
+        set { saved = newValue.isEmpty ? nil : newValue }
+    }
+    enum CodingKeys: String, CodingKey, CaseIterable { case key, pins, saved = "identityKeys" }
+    init(key: String) { self.key = key }
+    init(from decoder: Swift.Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        key = try c.decode(String.self, forKey: .key)
+        pins = try c.decode([String: String].self, forKey: .pins)
+        if SessionSigner.viewer.enabled && c.contains(.saved) {
+            saved = try c.decode(IdentityKeys.self, forKey: .saved)
+            identityKeys.keep(pairedKeys)
+        }
+    }
+    static var knownKeys: Set<String> {
+        let all = keys(CodingKeys.self)
+        return SessionSigner.viewer.enabled ? all : all.subtracting(["identityKeys"])
+    }
     static var url: URL {
         if let p = ProcessInfo.processInfo.environment["GLIDE_PROBE_CONFIG"], !p.isEmpty { return URL(fileURLWithPath: p) }
         return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Glide/probe.json")
     }
     /// A new key only when there is no file. A file that can't be read is never replaced (that
     /// would drop the probe's paired identity and the pinned host keys): exit with the reason.
-    static func load() -> ProbeConfig {
+    static func load(created: () -> Void) -> ProbeConfig {
         do {
             if let c = try ConfigFile.read(ProbeConfig.self, from: url) {
                 guard Data(hex: c.key)?.count == 32 else { throw ConfigFile.Failure.undecodable(path: url.path, reason: "key: not 32 bytes of hex") }
@@ -359,20 +378,45 @@ struct ProbeConfig: Codable, ConfigKeys {
             exit(1)
         }
         let c = ProbeConfig(key: Curve25519.KeyAgreement.PrivateKey().rawRepresentation.hex)
+        created()
         c.save()
         return c
     }
-    func save() {
+    func save(target: String? = nil, pin: Data? = nil) {
         try? FileManager.default.createDirectory(at: ProbeConfig.url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         // Locked read-modify-write: keys another version wrote stay in the file.
-        do { try ConfigFile.update(ProbeConfig.url, defaults: { self }) { $0 = self } } catch { print("error: \(error)") }
+        do {
+            try ConfigFile.update(ProbeConfig.url, defaults: { self }) { current in
+                guard SessionSigner.viewer.enabled else {
+                    current = self
+                    if let target { current.pins[target] = pin?.hex }
+                    return
+                }
+                guard current.key == key else { throw WireError.malformed("probe identity changed") }
+                if let target {
+                    current.pins[target] = pin?.hex
+                    if let pin { current.identityKeys.remove(pin) }
+                    current.identityKeys.keep(current.pairedKeys)
+                }
+            }
+        } catch { print("error: \(error)") }
     }
 }
-var probeConfig = ProbeConfig.load()
+var newProbe = false
+let probeConfig = ProbeConfig.load { newProbe = true }
 let probeKey = try! Curve25519.KeyAgreement.PrivateKey(rawRepresentation: Data(hex: probeConfig.key)!)
 let pinTarget = listenModeFlagPeek() ? "listen:\(port)" : "\(host):\(port)"
 func listenModeFlagPeek() -> Bool { CommandLine.arguments.contains("--listen") }
-if forgetHost { probeConfig.pins[pinTarget] = nil; probeConfig.save(); print("forgot the host key pinned for \(pinTarget)"); exit(0) }
+if forgetHost { probeConfig.save(target: pinTarget); print("forgot the host key pinned for \(pinTarget)"); exit(0) }
+
+// The probe opens a full session, including when it listens for a reverse connection.
+let probeX = probeKey.publicKey.rawRepresentation
+SessionSigner.viewer.prepare(x: probeX, new: newProbe, log: { print($0) }) {
+    try OwnSigningKey.file(beside: ProbeConfig.url, role: .viewer, xPublic: probeX)
+}
+let probeProofs = SessionProofs.ordinary(.viewer, config: ProbeConfig.self, url: ProbeConfig.url,
+    paired: { config, key in config.key == probeConfig.key && config.pins[pinTarget].flatMap { Data(hex: $0) } == key },
+    log: { print($0) })
 
 // MARK: Connection
 
@@ -419,12 +463,13 @@ func wire(_ c: NWConnection) {
     conn = c
     ch = SecureChannel(connection: c, queue: q)
 ch.onMessage = { d in
-        guard let m = try? HostMessage.decode(d) else { print("bad host message"); return }
+        guard let m = try? HostMessage.decode(d, proofRefusal: ch.proofRefusal) else { print("bad host message"); return }
         let now = hostTimeMicros()
         switch m {
         case .authResult(let c):
             print("host rejected this probe: \(c) (pair it: glide-host --pair, then run the probe again)"); exit(1)
         case let .serverHello(_, name, cfg):
+            if ch.proofAnnounced && pingTimer == nil { startLatency() }
             if let revision = ch.handshakeVersion { print("viewer handshake v\(revision)") }
             lock.lock(); stats.hostName = name; stats.config = cfg; lock.unlock()
             decoder.reset(codec: cfg.codec)
@@ -477,6 +522,9 @@ ch.onMessage = { d in
     func sendHello() {
         started = Date()
         ch.send(ClientMessage.hello(version: GlideHandshake.version, caps: capsArg, viewW: viewW, viewH: viewW * 9 / 16, mode: mode, maxFps: 60, name: "glide-probe").encoded)
+        if !ch.proofAnnounced { startLatency() }
+    }
+    func startLatency() {
         ch.send(ClientMessage.latencyEnable(flags: 1).encoded)
         let pt = DispatchSource.makeTimerSource(queue: q)
         pt.schedule(deadline: .now(), repeating: 0.25)
@@ -488,7 +536,7 @@ ch.onMessage = { d in
         switch st {
         case .ready:
             let pinned = probeConfig.pins[pinTarget].flatMap { Data(hex: $0) }
-            ch.performHandshake(identity: probeKey, name: "glide-probe", pinned: pinned) { res in
+            ch.performHandshake(identity: probeKey, proofs: probeProofs, name: "glide-probe", pinned: pinned) { res in
                 guard case .success(let vc) = res else {
                     if case .failure(let e) = res { print("handshake failed: \(e)") }
                     exit(1)
@@ -512,8 +560,7 @@ ch.onMessage = { d in
                         }
                     case .authResult(let c)?:
                         guard c == .ok else { print("host: \(c)"); exit(1) }
-                        probeConfig.pins[pinTarget] = vc.hostKey.hex
-                        probeConfig.save()
+                        probeConfig.save(target: pinTarget, pin: vc.hostKey)
                         print("paired; pinned host key for \(pinTarget)")
                         ch.onMessage = normal
                         sendHello()

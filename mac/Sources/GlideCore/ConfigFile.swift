@@ -84,15 +84,14 @@ public enum ConfigFile {
 
     /// Opportunistic change to an existing file. Don't wait on either lock and
     /// don't write anything if the file is absent or the caller declines.
-    static func tryUpdate<T: Codable>(_ url: URL, _ change: (inout T) throws -> Bool) throws -> Bool {
+    static func tryUpdate<T: Codable>(_ url: URL, active: () -> Bool = { true }, _ change: (inout T) throws -> Bool) throws -> Bool {
         do {
             return try locked(url, wait: false) {
-                guard let data = try readData(url) else { return false }
+                guard active(), let data = try readData(url), active() else { return false }
                 var value = try decode(T.self, data, url)
                 let unknown = try unknownKeys(in: data, decoded: value, url: url)
-                guard try change(&value) else { return false }
-                try write(value, extra: unknown, to: url)
-                return true
+                guard active(), try change(&value), active() else { return false }
+                return try write(value, extra: unknown, to: url, active: active)
             }
         } catch is Busy { return false }
     }
@@ -132,7 +131,8 @@ public enum ConfigFile {
     /// with O_EXCL), flushed, then renamed into place. `replace` false: an existing file is left
     /// alone and this returns false (a key file another process created first wins).
     @discardableResult
-    public static func writeAtomically(_ data: Data, to url: URL, replace: Bool = true) throws -> Bool {
+    public static func writeAtomically(_ data: Data, to url: URL, replace: Bool = true, active: () -> Bool = { true }) throws -> Bool {
+        guard active() else { return false }
         let dir = url.deletingLastPathComponent().path
         var template = Array("\(dir)/.\(url.lastPathComponent).XXXXXX".utf8CString)
         let fd = template.withUnsafeMutableBufferPointer { mkostemp($0.baseAddress!, O_CLOEXEC) }
@@ -152,10 +152,11 @@ public enum ConfigFile {
         }
         // F_FULLFSYNC: the bytes are on disk before the rename makes them the file (else a power
         // loss can leave an empty host.json and every paired viewer is forgotten).
-        if ok { ok = fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0 }
+        if ok && active() { ok = fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0 }
         let reason = ok ? "" : String(cString: strerror(errno))
         Darwin.close(fd)
         guard ok else { unlink(tmp); throw Failure.unwritable(path: url.path, reason: reason) }
+        guard active() else { unlink(tmp); return false }
         if replace {
             guard rename(tmp, url.path) == 0 else {
                 let r = String(cString: strerror(errno)); unlink(tmp)
@@ -237,10 +238,11 @@ public enum ConfigFile {
         return enc
     }
 
-    private static func write<T: Encodable>(_ value: T, extra: [String: JSONValue], to url: URL) throws {
+    @discardableResult
+    private static func write<T: Encodable>(_ value: T, extra: [String: JSONValue], to url: URL, active: () -> Bool = { true }) throws -> Bool {
         let data: Data
         do { data = try encoder().encode(Merged(value: value, extra: extra)) } catch { throw Failure.unwritable(path: url.path, reason: "\(error)") }
-        try writeAtomically(data, to: url)
+        return try writeAtomically(data, to: url, active: active)
     }
 
     /// Top-level keys of the file that `T` doesn't know. With `ConfigKeys`, every key not in

@@ -319,7 +319,8 @@ final class Hosting {
             log("config: the v1 password (host.json salt/password, $GLIDE_PASSWORD) is no longer used — viewers pair with this Mac instead; host.json keeps it for a rollback to v1")
         }
         let id: Curve25519.KeyAgreement.PrivateKey
-        do { id = try HostIdentity.loadOrCreate() } catch {
+        var created = false
+        do { id = try HostIdentity.loadOrCreate { created = true } } catch {
             log("identity: \(error.localizedDescription)")
             HostStatus.shared.update { $0.serverError = "This Mac's key can't be read: \(error.localizedDescription)" }
             return false
@@ -332,6 +333,12 @@ final class Hosting {
         HostStatus.shared.update { $0.hostFingerprint = fp }
 
         var settings = HostSettings(identity: id)
+        let x = id.publicKey.rawRepresentation
+        SessionSigner.host.prepare(x: x, new: created, log: log) {
+            try OwnSigningKey.file(beside: HostIdentity.url, role: .host, xPublic: x)
+        }
+        settings.proofs = .ordinary(.host, config: HostConfig.self, url: HostConfig.url,
+                                    paired: { $0.pairedKeys.contains($1) }, log: log)
         if let p = options.port { settings.port = p }
         settings.applySharing(config)
         settings.applyTailscale(config)
