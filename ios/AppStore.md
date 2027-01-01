@@ -58,14 +58,25 @@ the review may have no second computer at hand.
 
 ## Encryption
 
-**Hold uploads that include the bundled ML-KEM provider.** Before sending such a build
-to TestFlight or App Review, the seller must reassess Apple's
-[export compliance questions](https://developer.apple.com/help/app-store-connect/manage-app-information/overview-of-export-compliance/)
-for the actual binary and its distribution territories. Record the determination and any
-required documentation before setting `ITSAppUsesNonExemptEncryption`. The previous
-answer relied on using only system cryptography. The app now bundles mlkem-native and
-mldsa-native for ML-KEM-768 and ML-DSA-65 outside CryptoKit. Do not copy the earlier
-answer to that build or change the existing submission.
+The seller's answers to Apple's
+[export compliance questions](https://developer.apple.com/help/app-store-connect/manage-app-information/overview-of-export-compliance/),
+given on January 1, 2027, for builds with session revision 3:
+
+| Apple asks | Answer | Why |
+|---|---|---|
+| Does the app use encryption? | **Yes** | Everything between two paired computers is encrypted |
+| Standard algorithms in addition to those in Apple's system? | **Yes** | ML-KEM-768 (FIPS 203) and ML-DSA-65 (FIPS 204) are compiled in, from mlkem-native and mldsa-native. X25519, ChaCha20-Poly1305, SHA-256 and HMAC come from CryptoKit |
+| Proprietary or non-standard algorithms? | **No** | Every algorithm is a published standard. The session protocol is Glide's own profile of Noise. No standards body has adopted it, but its [description](../docs/PROTOCOL.md) and source are public, and Apple's definition covers only what hasn't "otherwise been published" |
+| On the App Store in France? | **No** | France is not among the app's countries |
+
+For these answers [Apple's table](https://developer.apple.com/help/app-store-connect/reference/app-information/export-compliance-documentation-for-encryption/)
+asks for a document only in France. So `ITSAppUsesNonExemptEncryption` is `false`, which
+[means](https://developer.apple.com/documentation/security/complying-with-encryption-export-regulations)
+"exempt from export compliance documentation requirements", not "no encryption".
+
+**Answer again, and take the key out of `Info.plist` until then,** before France is added, before an
+algorithm is added that isn't a published standard, and before any build whose protocol or source isn't
+public. Xcode Cloud makes no archive while the key is missing. Builds sent earlier keep their own answer.
 
 ## Open before the App Store
 
