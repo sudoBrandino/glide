@@ -653,6 +653,7 @@ pub struct Connection {
     /// The host's static public key (equal to the pin, or newly paired).
     pub host_key: [u8; 32],
     /// Which identity keys the viewer could check on this connection.
+    #[cfg_attr(not(any(windows, test, all(target_os = "linux", feature = "linux-desktop"))), expect(dead_code, reason = "only the desktop viewer displays this"))]
     pub(crate) identity_check: Outcome,
     /// This connection completed a pairing: the caller pins `host_key` for the target.
     pub paired: bool,
