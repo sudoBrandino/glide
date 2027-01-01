@@ -6,8 +6,8 @@ import GlideCore
 func oneAppTests() {
     print("one app:")
     // "Allow this computer to be controlled" at launch.
-    func initial(saved: Bool? = nil, existed: Bool = false, login: Bool = false, system: Bool = false) -> AllowControl.State {
-        AllowControl.initial(saved: saved, hostConfigExisted: existed, loginItemRegistered: login, systemAgent: system)
+    func initial(saved: Bool? = nil, unreadable: Bool = false, existed: Bool = false, login: Bool = false, system: Bool = false) -> AllowControl.State {
+        AllowControl.initial(saved: saved, unreadable: unreadable, hostConfigExisted: existed, loginItemRegistered: login, systemAgent: system)
     }
     check(initial() == .init(on: false, locked: false, source: .newInstall, save: true), "new install: off, and saved as off")
     check(initial(existed: true) == .init(on: true, locked: false, source: .upgradeHostConfig, save: true), "upgrade with host.json: on, saved")
@@ -19,6 +19,9 @@ func oneAppTests() {
     check(initial(saved: false, system: true) == .init(on: true, locked: true, source: .systemAgent, save: true),
           "organization's system agent: on and locked, whatever was saved")
     check(initial(saved: true, system: true).save == false, "system agent with on saved: nothing written")
+    let damaged = initial(unreadable: true, existed: true, login: true)
+    check(damaged == .init(on: false, locked: false, source: .unreadable, save: false), "damaged host.json with a login item: off, nothing written")
+    check(initial(unreadable: true, existed: true, system: true).on, "damaged host.json with the organization's system agent: still on")
     // A new install saves off, so host.json created later (Settings) never reads as an upgrade.
     let next = initial(saved: initial().on, existed: true)
     check(!next.on && next.source == .saved, "second launch after a new install stays off")
@@ -27,6 +30,8 @@ func oneAppTests() {
     // How the app starts.
     check(AppLaunch.mode(launchd: true, allowControl: true) == .background, "launchd + on: background, menu bar only")
     check(AppLaunch.mode(launchd: true, allowControl: false) == .removeLoginItem, "launchd + off: remove the login item and exit")
+    check(AppLaunch.mode(launchd: true, allowControl: damaged.on, unreadable: true) == .window, "launchd + damaged host.json: window, and the login item stays")
+    check(AppLaunch.mode(launchd: true, allowControl: true, unreadable: true) == .background, "launchd + system agent + damaged host.json: background")
     check(AppLaunch.mode(launchd: false, allowControl: true) == .window, "opened by hand + on: window")
     check(AppLaunch.mode(launchd: false, allowControl: false) == .window, "opened by hand + off: window")
 
