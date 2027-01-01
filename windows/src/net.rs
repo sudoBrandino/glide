@@ -8,6 +8,8 @@ use crate::handshake::{
     commitment, fingerprint, read_msg2_frame, sas_code, sas_text, HsError, ViewerHandshake, HOST_PREAMBLE_LEN, VIEWER_FLAG_PAIR_REQUEST,
 };
 use crate::identity::Identity;
+use crate::identity_proof::{self as proof, Incoming, Transcript};
+use crate::own_key::Role;
 use crate::protocol::{ClientMsg, HostMsg, VideoConfig};
 use crate::util::now_us;
 use std::io::{BufReader, Read, Write};
@@ -578,9 +580,17 @@ pub trait PairingUi: Send + Sync {
     fn dismiss(&self) {}
 }
 
+/// Decided by the caller, never inferred from a pin, address or tunnel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SessionKind {
+    Ordinary,
+    Managed,
+}
+
 /// Viewer identity and trust state for one connection attempt.
 #[derive(Clone)]
 pub struct Auth {
+    pub kind: SessionKind,
     pub identity: Identity,
     /// Viewer name sent in msg3 (shown in the Mac's paired-viewer list).
     pub name: String,
@@ -752,6 +762,7 @@ impl ConnectError {
                     AUTH_DECLINED => "declined",
                     AUTH_TIMEOUT => "pairing timed out",
                     AUTH_BUSY => "busy",
+                    proof::REFUSED => "identity proof refused",
                     _ => "rejected",
                 };
                 format!("authentication: {why} (AuthResult {code})")
@@ -849,6 +860,7 @@ impl ConnectError {
             ConnectError::Rejected(AUTH_BUSY) => format!(
                 "{host} is busy: another device asked to pair at the same time (so {host} stopped pairing), or another session is running. If you were pairing, start pairing there again; if that wasn't you, someone else may be trying to pair"
             ),
+            ConnectError::Rejected(proof::REFUSED) => format!("{host} could not verify this viewer’s identity proof"),
             ConnectError::Rejected(c) => format!("{host} rejected this viewer (code {c}). Ask the person there to check access in Glide"),
             ConnectError::PairingCancelled => format!("Pairing cancelled on {HERE}"),
             ConnectError::PairingFailed(s) if s.contains("doesn't match its commitment") => {
@@ -1342,12 +1354,33 @@ impl Connection {
         }
         // Until this returns.
         let _turn = turn.take()?;
-        // -> msg3 (+ ClientHello right away when already paired)
-        let mut out = hs.write_msg3(if pairing { VIEWER_FLAG_PAIR_REQUEST } else { 0 });
+        let proof_error = |e: &'static str| {
+            crate::viewer_log!("identity: {e}");
+            ConnectError::Protocol(e.into())
+        };
+        if proof::ENABLED || auth.identity.proofs.is_some() {
+            proof::negotiated(info.version, info.flags, 0).map_err(proof_error)?;
+        }
+        let signer = match auth.kind {
+            SessionKind::Ordinary if !pairing && info.flags & proof::SESSION != 0 => auth.identity.signer(),
+            _ => None,
+        };
+        let flags = if pairing { VIEWER_FLAG_PAIR_REQUEST } else if signer.is_some() { proof::SESSION } else { 0 };
+        let mut out = hs.write_msg3(flags);
         let n_v = hs.nonce();
         let est = hs.finish();
         let mut sealer = Sealer::new(est.send_key());
         let mut opener = Opener::new(est.recv_key());
+        let exchange = if let Some(signer) = signer {
+            let t = Transcript { h: est.handshake_hash, viewer: auth.identity.public(), host: host_key };
+            proof::in_time(preauth).map_err(proof_error)?;
+            let entry = signer.pairing(Role::Viewer, host_key);
+            let frame = signer.sign(&t, None, preauth).map_err(proof_error)?;
+            out.extend(sealer.seal(&frame));
+            Some((signer, t, entry))
+        } else {
+            None
+        };
         if !pairing {
             out.extend(sealer.seal(&hello.encode()));
         }
@@ -1442,6 +1475,17 @@ impl Connection {
             stream.write_all(&sealer.seal(&hello.encode()))?;
         }
 
+        if let Some((signer, transcript, entry)) = exchange {
+            match proof::receive(timed(&mut reader, preauth), &mut opener, Role::Host).map_err(proof_error)? {
+                Incoming::Refusal(code) => return Err(ConnectError::Rejected(code)),
+                Incoming::Proof(frame) => {
+                    if turn.is_over() {
+                        return Err(Turn::too_late());
+                    }
+                    signer.check(&transcript, &frame, entry, Role::Viewer, preauth).map_err(proof_error)?;
+                }
+            }
+        }
         // <- ServerHello (or AuthResult != 0)
         let (host_name, config) = match read_host_msg(&mut opener, &mut reader, &mut buf, PREAUTH_MAX_RECORD, hello_deadline) {
             Ok((HostMsg::ServerHello { version, host_name, config }, _)) => {
@@ -1457,6 +1501,9 @@ impl Connection {
             }
             Err(e) => return Err(e),
         };
+        if signer.is_some() {
+            proof::in_time(preauth).map_err(proof_error)?;
+        }
         // Streaming: the host answers the viewer's pings (PING_INTERVAL) even on a static screen,
         // so silence this long means a dead link. Without a timeout, a peer that vanished (Wi-Fi
         // drop, sleep) leaves the receiver blocked forever: Windows' shutdown() doesn't wake recv().
@@ -1803,6 +1850,7 @@ pub(crate) mod tests {
 
     pub(crate) fn auth(id: &Identity, pinned: Option<[u8; 32]>, ui: Arc<TestUi>) -> Auth {
         Auth {
+            kind: crate::net::SessionKind::Ordinary,
             identity: id.clone(),
             name: "test-pc".into(),
             target: "test:1".into(),

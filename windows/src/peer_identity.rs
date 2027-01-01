@@ -2,7 +2,8 @@
 //! public key. Only a confirmed pairing or the last unpair can forget an entry.
 use crate::util::{hex, unhex};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
+use crate::own_key::Role;
+use std::time::Instant;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io;
@@ -79,14 +80,96 @@ pub(crate) fn remove(fields: &mut Fields, key: &Key) {
     }
 }
 
-/// Called only on a freshly loaded, validated file, under its normal writer lock.
-pub(crate) fn learn(fields: &mut Fields, key: &Key, public: &[u8; crate::mldsa::PUBLIC]) -> io::Result<bool> {
-    if read(fields, key)?.is_some() {
-        return Ok(false);
+// Both stores publish by replacement. Hold the original file open so its
+// number cannot be recycled, even for a byte-identical re-pair within the
+// same second. An unrelated settings write just defers learning one session.
+pub(crate) struct Pairing {
+    file: File,
+    path: std::path::PathBuf,
+    peer: Key,
+    settings: Settings,
+    pub(crate) entry: Option<PeerIdentity>,
+}
+
+enum Settings {
+    Host(crate::host::trust::HostConfig),
+    Viewer(Box<crate::config::Config>),
+}
+
+impl Pairing {
+    pub(crate) fn read(path: &Path, role: Role, peer: Key) -> io::Result<Self> {
+        use std::io::Read;
+        let mut file = File::open(path)?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        let (settings, entry) = match role {
+            Role::Host => {
+                let c = crate::host::trust::HostConfig::parse(&text).map_err(|_| invalid())?;
+                if !c.is_paired(&peer) {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                let entry = read(&c.extra, &peer)?;
+                (Settings::Host(c), entry)
+            }
+            Role::Viewer => {
+                let c = crate::config::identity_settings(Some(text.as_bytes()))?;
+                if !c.paired_keys().contains(&peer) {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                let entry = read(&c.extra, &peer)?;
+                (Settings::Viewer(Box::new(c)), entry)
+            }
+        };
+        Ok(Self { file, path: path.to_owned(), peer, settings, entry })
     }
-    let map = fields.entry(FIELD).or_insert_with(|| Value::Object(Map::new())).as_object_mut().ok_or_else(invalid)?;
-    map.insert(hex(key), serde_json::json!({"mldsa65": hex(&Sha256::digest(public)), "required": false}));
-    Ok(true)
+
+    pub(crate) fn save(mut self, hash: Key, until: Instant) -> Result<(), &'static str> {
+        use crate::identity_proof::in_time;
+        in_time(until)?;
+        if self.entry.is_some() {
+            return Err("keeping saved key");
+        }
+        let (ext, fields) = match &mut self.settings {
+            Settings::Host(c) => ("json.lock", &mut c.extra),
+            Settings::Viewer(c) => ("lock", &mut c.extra),
+        };
+        let map = fields.entry(FIELD).or_insert_with(|| Value::Object(Map::new())).as_object_mut().ok_or("invalid identity map")?;
+        map.insert(hex(&self.peer), serde_json::json!({"mldsa65": hex(&hash), "required": false}));
+        let text = match &self.settings {
+            Settings::Host(c) => serde_json::to_string_pretty(c).map_err(|_| "cannot encode host settings")? + "
+",
+            Settings::Viewer(c) => crate::config::to_json(c),
+        };
+        in_time(until)?;
+        let _lock = try_lock(&self.path.with_extension(ext)).map_err(|_| "cannot lock settings")?.ok_or("settings busy")?;
+        let id = |f: &File| crate::files::file_id(f, &f.metadata().ok()?);
+        let current = File::open(&self.path).map_err(|_| "cannot reopen settings")?;
+        if id(&current).is_none_or(|n| Some(n) != id(&self.file)) {
+            return Err("settings changed");
+        }
+        in_time(until)?;
+        let tmp = crate::host::trust::write_new_private(&self.path, text.as_bytes()).map_err(|_| "cannot stage identity")?;
+        // sync_all may have consumed the remaining budget. Never queue a
+        // retry or publish its result after the connection timed out.
+        in_time(until).and_then(|()| std::fs::rename(&tmp, &self.path).map_err(|_| "cannot save identity")).inspect_err(|_| {
+            let _ = std::fs::remove_file(tmp);
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn try_learn(path: &Path, role: Role, peer: Key, public: &[u8; crate::mldsa::PUBLIC]) -> io::Result<bool> {
+    use sha2::{Digest, Sha256};
+    let pairing = match Pairing::read(path, role, peer) {
+        Ok(p) => p,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    match pairing.save(Sha256::digest(public).into(), Instant::now() + std::time::Duration::from_secs(5)) {
+        Ok(()) => Ok(true),
+        Err("settings busy" | "settings changed" | "keeping saved key") => Ok(false),
+        Err(reason) => Err(io::Error::other(reason)),
+    }
 }
 
 /// Don't queue a delayed write. Another session can try again.

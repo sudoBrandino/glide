@@ -1,6 +1,4 @@
-//! The signing key for one local X25519 identity. Future callers in host_main and
-//! viewer_main pass the directory used to load that role's persistent X key.
-//! Skip ephemeral identities. No signing key is needed to run Glide today.
+//! The signing key for one persistent X25519 identity.
 
 use crate::mldsa::SigningKey;
 use sha2::{Digest, Sha256};
@@ -13,7 +11,7 @@ use zeroize::Zeroizing;
 
 pub(crate) const PREFIX: &str = "glide-mldsa65-";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Role {
     Host,
     Viewer,

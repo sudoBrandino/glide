@@ -99,6 +99,7 @@ fn mock(name: &str, files: &[(&str, usize)], args: &[&str], caps: u32) -> Mock {
     };
     stream.set_nonblocking(false).unwrap();
     let auth = Auth {
+        kind: crate::net::SessionKind::Ordinary,
         identity: viewer,
         name: "test".into(),
         target: "mock".into(),

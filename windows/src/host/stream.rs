@@ -300,7 +300,11 @@ impl RecordReader {
                 if self.buf.len() > 1 << 20 {
                     self.buf = Vec::new(); // don't keep a huge buffer after one large record
                 }
-                return pt.map(Some);
+                let pt = pt?;
+                if crate::identity_proof::ENABLED && pt.first() == Some(&crate::identity_proof::PROOF) {
+                    return Err(CryptoError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, "late identity proof")));
+                }
+                return Ok(Some(pt));
             }
             if self.buf.len() < want {
                 self.buf.resize(want, 0);

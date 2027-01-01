@@ -9,6 +9,8 @@ use crate::cloud::grants::{Grant, GrantStore};
 use crate::crypto::{CryptoError, Opener, Sealer};
 use crate::handshake::*;
 use crate::identity::Identity;
+use crate::identity_proof::{self as proof, Incoming, Transcript};
+use crate::own_key::Role;
 use crate::net::write_handshake;
 use crate::peers::{backoff_key, canonical, Backoff};
 use crate::protocol::{ClientMsg, HostMsg, AUTH_BUSY, AUTH_DECLINED, AUTH_OK, AUTH_PAIRING_CLOSED, AUTH_TIMEOUT, AUTH_UNKNOWN_VIEWER};
@@ -161,6 +163,7 @@ impl LogBudget {
 pub struct HostCtx {
     pub identity: Identity,
     pub trust: TrustStore,
+    proof_slots: AtomicUsize,
     pub window: Arc<PairingWindow>,
     /// Announces this computer while `window` is open (unset: never).
     pub announcer: std::sync::OnceLock<Arc<super::announce::Announcer>>,
@@ -193,6 +196,7 @@ impl HostCtx {
         HostCtx {
             identity,
             trust,
+            proof_slots: AtomicUsize::new(0),
             window: Arc::default(),
             announcer: std::sync::OnceLock::new(),
             backoff: Mutex::new(Backoff::default()),
@@ -253,6 +257,24 @@ impl HostCtx {
 
     pub fn next_conn_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::SeqCst)
+    }
+}
+
+// A meeting point has no address budget. Bound proof work across all
+// transports together, including loopback, without changing listener slots.
+struct ProofSlot<'a>(&'a AtomicUsize);
+
+impl<'a> ProofSlot<'a> {
+    fn take(ctx: &'a HostCtx) -> Option<Self> {
+        ctx.proof_slots.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < MAX_PREAUTH_CONNECTIONS).then_some(n + 1)
+        }).ok().map(|_| Self(&ctx.proof_slots))
+    }
+}
+
+impl Drop for ProofSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -330,6 +352,8 @@ pub enum Failure {
     /// The pairing stopped because the window closed or another device asked to pair
     /// (AuthResult 2, pairing closed, was sent). Not the viewer's fault.
     PairingStopped,
+    /// Local work failed after advertising proof support. Never charge the peer.
+    LocalProof(&'static str),
     /// Handshake error, timeout, protocol violation, disconnect.
     Error(String),
 }
@@ -344,6 +368,7 @@ impl std::fmt::Display for Failure {
             Failure::ViewerDeclined => write!(f, "pairing declined on the viewer"),
             Failure::Busy => write!(f, "busy with a managed session (AuthResult 5)"),
             Failure::PairingStopped => write!(f, "pairing stopped (window closed, another device asked to pair, or turned off by policy)"),
+            Failure::LocalProof(e) => write!(f, "{e}"),
             Failure::Error(e) => write!(f, "{e}"),
         }
     }
@@ -358,7 +383,7 @@ impl Failure {
     pub fn charged(&self) -> bool {
         !matches!(
             self,
-            Failure::Refused(_) | Failure::PausedAfterSelection | Failure::ViewerDeclined | Failure::Busy | Failure::PairingStopped | Failure::Rejected(AUTH_BUSY)
+            Failure::LocalProof(_) | Failure::Refused(_) | Failure::PausedAfterSelection | Failure::ViewerDeclined | Failure::Busy | Failure::PairingStopped | Failure::Rejected(AUTH_BUSY)
         )
     }
 }
@@ -596,7 +621,12 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, via: Via) -
     // A relay or a meeting point's connection never pairs: its msg2 says the window is closed.
     let open = network && ctx.local_pairing_allowed() && ctx.window.is_open(Instant::now());
     // A low-order ephemeral key in msg1 fails the `ee` DH here: a charged handshake error.
-    let msg2 = hs.write_msg2(if open { HOST_FLAG_PAIRING_OPEN } else { 0 }).map_err(|e| err(format!("handshake: {e}")))?;
+    let signer = match via {
+        Via::Network | Via::Away(_) if hs.version() == HFS_VERSION => ctx.identity.signer(),
+        _ => None,
+    };
+    let flags = if open { HOST_FLAG_PAIRING_OPEN } else { 0 } | if signer.is_some() { proof::SESSION } else { 0 };
+    let msg2 = hs.write_msg2(flags).map_err(|e| err(format!("handshake: {e}")))?;
     // Estimate only msg2 → msg3, independent of the time spent waiting for e, e1.
     let sent = Instant::now();
     write_handshake(s, &msg2, until).map_err(err)?;
@@ -605,6 +635,11 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, via: Via) -
     let rtt = sent.elapsed().min(Duration::from_secs(2)).as_micros() as u64;
     let (vkey, info) = hs.read_msg3(&msg3).map_err(|e| err(format!("handshake: {e}")))?;
     let revision = hs.version();
+    let exchange = if proof::ENABLED || signer.is_some() {
+        proof::negotiated(revision, flags, info.flags).map_err(err)?
+    } else {
+        false
+    };
     let est = hs.finish();
     let mut sealer = Sealer::new(est.send_key());
     let mut opener = Opener::new(est.recv_key());
@@ -723,8 +758,38 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, via: Via) -
         let _ = send(s, &mut sealer, &HostMsg::AuthResult { code: AUTH_BUSY });
         return Err(Failure::Busy);
     }
+    let transcript = Transcript { h: est.handshake_hash, viewer: vkey, host: ctx.identity.public() };
+    let reply = if let Some(signer) = signer.filter(|_| exchange) {
+        let Some(slot) = ProofSlot::take(ctx) else {
+            return Err(reject(&mut sealer, AUTH_BUSY));
+        };
+        proof::in_time(until).map_err(Failure::LocalProof)?;
+        let pairing = signer.pairing(Role::Host, vkey);
+        let Incoming::Proof(frame) = proof::receive(Deadline { s, until }, &mut opener, Role::Viewer).map_err(err)? else {
+            return Err(err("expected viewer proof"));
+        };
+        let hash = signer.check(&transcript, &frame, pairing, Role::Host, until).map_err(Failure::LocalProof)?;
+        // A may ignore the signature, never an unpair or a policy change.
+        if paused() || ctx.slot.managed_busy() {
+            return Err(reject(&mut sealer, AUTH_BUSY));
+        }
+        let Some(saved) = ctx.trust.name_of(&vkey) else {
+            return Err(reject(&mut sealer, AUTH_UNKNOWN_VIEWER));
+        };
+        name = saved;
+        Some((signer, hash, slot))
+    } else {
+        None
+    };
     let pt = read_record(s, &mut opener, hello_until, PREAUTH_MAX_RECORD).map_err(|e| err(format!("waiting for ClientHello: {e}")))?;
     let hello = Hello::decode(&pt).map_err(err)?;
+    if let Some((signer, hash, _slot)) = reply {
+        // Every answer, including files refusals and a late busy in the
+        // session slot, uses the next counter after this proof.
+        let frame = signer.sign(&transcript, Some(hash), until).map_err(Failure::LocalProof)?;
+        write_handshake(s, &sealer.seal(&frame), until).map_err(err)?;
+        proof::in_time(until).map_err(Failure::LocalProof)?;
+    }
     super::log(&format!("conn {id}: authenticated session handshake revision {revision}"));
     Ok((sealer, opener, vkey, name, hello, paired_now, grant, rtt, revision))
 }

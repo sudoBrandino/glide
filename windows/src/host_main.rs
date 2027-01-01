@@ -963,12 +963,12 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         crate::viewer_log!("glide-host: {POLICY_REFUSAL}");
         return ExitCode::from(crate::ipc::AGENT_POLICY_OFF);
     }
-    let identity = match load_or_create_identity(&dir) {
+    let (mut identity, new_key) = match load_or_create_identity(&dir) {
         Ok((id, created)) => {
             if created {
                 log(&format!("created this PC's key in {}", dir.display()));
             }
-            id
+            (id, created)
         }
         Err(e) => {
             crate::viewer_log!("glide-host: {e}");
@@ -1061,6 +1061,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     #[cfg(not(any(windows, target_os = "linux")))]
     let confirm: Arc<dyn LocalConfirm> = console.clone();
     let fp = identity.fingerprint();
+    identity.start_proofs(&dir, crate::own_key::Role::Host, new_key);
     #[allow(unused_mut)]
     let mut ctx = HostCtx::new(identity, TrustStore::new(Some(cfg_path.clone()), cfg), confirm);
     #[cfg(target_os = "linux")]

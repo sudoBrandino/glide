@@ -405,6 +405,7 @@ pub fn incoming(i: Incoming) -> Result<(Connection, IpAddr), ExitCode> {
     let roaming = !peers::is_allowed(i.allowed_peers, ip);
     let _ = stream.set_nonblocking(false);
     let auth = Auth {
+        kind: crate::net::SessionKind::Ordinary,
         identity: i.identity.clone(),
         name: i.name,
         target: i.pin_target.to_string(),

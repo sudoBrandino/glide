@@ -1,0 +1,228 @@
+//! Ordinary sessions (§2.8). Proofs are advisory. Framing and the original
+//! handshake deadline still apply even when a signature is bad.
+use crate::crypto::{Opener, TAG_LEN};
+use crate::handshake::{HFS_VERSION, VIEWER_FLAG_PAIR_REQUEST};
+use crate::identity::Identity;
+use crate::mldsa::{self, SigningKey};
+use crate::own_key::{self, Role};
+use crate::peer_identity::Pairing;
+use sha2::{Digest, Sha256};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+pub(crate) const ENABLED: bool = false;
+pub(crate) const SESSION: u8 = 2;
+const PAIR: u8 = 4;
+pub(crate) const PROOF: u8 = 0x0b;
+pub(crate) const REFUSED: u8 = 6;
+const BODY: usize = 2 + mldsa::PUBLIC + mldsa::SIGNATURE + TAG_LEN;
+type Key = [u8; 32];
+
+pub(crate) struct Proofs {
+    key: SigningKey,
+    hash: Key,
+    settings: PathBuf,
+    failed: AtomicBool,
+    #[cfg(test)]
+    pub(crate) fail_sign: AtomicBool,
+    #[cfg(test)]
+    pub(crate) counts: Counts,
+}
+
+impl Identity {
+    pub(crate) fn start_proofs(&mut self, dir: &Path, role: Role, new_x: bool) {
+        if ENABLED {
+            self.load_proofs(dir, role, new_x);
+        }
+    }
+
+    pub(crate) fn load_proofs(&mut self, dir: &Path, role: Role, new_x: bool) {
+        let (key, how) = match own_key::load_or_create(dir, role, &self.public()) {
+            Ok(k) => k,
+            Err(e) => {
+                role.log(&format!("signing key unavailable ({e:?}), identity proofs off until restart"));
+                return;
+            }
+        };
+        if how == own_key::Loaded::Created && !new_x {
+            role.log("created a signing key for an existing device key");
+        }
+        let file = match role {
+            Role::Viewer => crate::config::CONFIG_FILE,
+            Role::Host => crate::host::trust::CONFIG_FILE,
+        };
+        self.proofs = Some(Arc::new(Proofs {
+            hash: Sha256::digest(key.public_key()).into(),
+            key,
+            settings: dir.join(file),
+            failed: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_sign: AtomicBool::new(false),
+            #[cfg(test)]
+            counts: Counts::default(),
+        }));
+    }
+
+    pub(crate) fn signer(&self) -> Option<&Proofs> {
+        self.proofs.as_deref().filter(|p| !p.failed.load(Ordering::Acquire))
+    }
+}
+
+impl Role {
+    fn context(self) -> &'static [u8] {
+        match self {
+            Self::Viewer => b"glide identity v1 viewer",
+            Self::Host => b"glide identity v1 host",
+        }
+    }
+
+    fn log(self, line: &str) {
+        match self {
+            Self::Viewer => crate::viewer_log!("identity: {line}"),
+            Self::Host => crate::host::log(&format!("identity: {line}")),
+        }
+    }
+}
+
+pub(crate) fn negotiated(revision: u16, host: u8, viewer: u8) -> Result<bool, &'static str> {
+    let proof = viewer & SESSION != 0;
+    let offer = if viewer & VIEWER_FLAG_PAIR_REQUEST != 0 { PAIR } else { SESSION };
+    if (revision != HFS_VERSION && (host & (SESSION | PAIR) != 0 || proof))
+        || (host & PAIR != 0 && host & SESSION == 0)
+        || (proof && host & offer == 0)
+    {
+        return Err("invalid identity flags");
+    }
+    Ok(proof)
+}
+
+pub(crate) struct Transcript {
+    pub h: Key,
+    pub viewer: Key,
+    pub host: Key,
+}
+
+impl Transcript {
+    // None for a viewer proof. For a host proof use the hash of the key on
+    // the wire, even when the viewer's signature didn't check out.
+    fn content(&self, sender: Key, viewer_hash: Option<Key>, flags: u8) -> [u8; 161] {
+        let mut bytes = [0; 161];
+        bytes[..32].copy_from_slice(&self.h);
+        bytes[32..64].copy_from_slice(&self.viewer);
+        bytes[64..96].copy_from_slice(&self.host);
+        bytes[96..128].copy_from_slice(&viewer_hash.unwrap_or(sender));
+        if viewer_hash.is_some() {
+            bytes[128..160].copy_from_slice(&sender);
+        }
+        bytes[160] = flags;
+        bytes
+    }
+}
+
+pub(crate) enum Incoming {
+    Proof(Vec<u8>),
+    Refusal(u8),
+}
+
+/// Check the prefix before allocating, then the phase-specific type. Do not
+/// teach the general message decoder to accept AuthResult 6.
+pub(crate) fn receive(mut r: impl Read, opener: &mut Opener, from: Role) -> Result<Incoming, &'static str> {
+    let mut prefix = [0; 4];
+    r.read_exact(&mut prefix).map_err(|_| "reading identity proof length failed or timed out")?;
+    let n = u32::from_le_bytes(prefix) as usize;
+    if n != BODY && !(from == Role::Host && n == 2 + TAG_LEN) {
+        return Err("wrong identity proof length");
+    }
+    let mut body = vec![0; n];
+    r.read_exact(&mut body).map_err(|_| "reading identity proof failed or timed out")?;
+    opener.open_in_place(&mut body).map_err(|_| "identity record failed to decrypt")?;
+    match body.as_slice() {
+        [crate::protocol::MSG_AUTH_RESULT, code @ 1..=REFUSED] => Ok(Incoming::Refusal(*code)),
+        [PROOF, ..] if n == BODY => Ok(Incoming::Proof(body)),
+        _ => Err("expected identity proof"),
+    }
+}
+
+pub(crate) fn in_time(until: Instant) -> Result<(), &'static str> {
+    if Instant::now() >= until { Err("identity proof deadline exceeded") } else { Ok(()) }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Counts {
+    pub(crate) hashes: std::sync::atomic::AtomicUsize,
+    pub(crate) checks: std::sync::atomic::AtomicUsize,
+    pub(crate) saves: std::sync::atomic::AtomicUsize,
+    pub(crate) signs: std::sync::atomic::AtomicUsize,
+}
+
+impl Proofs {
+
+    pub(crate) fn sign(&self, t: &Transcript, viewer_hash: Option<Key>, until: Instant) -> Result<Vec<u8>, &'static str> {
+        in_time(until)?;
+        let role = if viewer_hash.is_some() { Role::Host } else { Role::Viewer };
+        let content = t.content(self.hash, viewer_hash, 0);
+        #[cfg(test)]
+        self.counts.signs.fetch_add(1, Ordering::Relaxed);
+        let available = !self.failed.load(Ordering::Acquire);
+        #[cfg(test)]
+        let available = available && !self.fail_sign.load(Ordering::Relaxed);
+        // glide_mldsa65_sign checks its own signature before returning.
+        let Some(signature) = available.then(|| self.key.sign(&content, role.context()).ok()).flatten() else {
+            self.failed.store(true, Ordering::Release);
+            role.log("signing failed, identity proofs off until restart");
+            return Err("identity signing failed");
+        };
+        in_time(until)?;
+        Ok([&[PROOF, 0], self.key.public_key(), &signature].concat())
+    }
+
+    pub(crate) fn pairing(&self, role: Role, peer: Key) -> Option<Pairing> {
+        match Pairing::read(&self.settings, role, peer) {
+            Ok(p) => Some(p),
+            Err(_) => {
+                role.log("pairing or identity entry unavailable, skipping learning");
+                None
+            }
+        }
+    }
+
+    /// A changed key costs one digest but no signature check. Neither it
+    /// nor a bad signature can revoke or replace a saved entry.
+    pub(crate) fn check(&self, t: &Transcript, frame: &[u8], pairing: Option<Pairing>, local: Role, until: Instant) -> Result<Key, &'static str> {
+        in_time(until)?;
+        let public: &[u8; mldsa::PUBLIC] = frame[2..2 + mldsa::PUBLIC].try_into().unwrap();
+        let hash = Sha256::digest(public).into();
+        #[cfg(test)]
+        self.counts.hashes.fetch_add(1, Ordering::Relaxed);
+        let saved = pairing.as_ref().and_then(|p| p.entry);
+        if saved.is_some_and(|e| e.mldsa65 != hash) {
+            local.log("peer signing key changed, keeping saved key");
+            return Ok(hash);
+        }
+        let (sender, viewer_hash) = match local {
+            Role::Host => (Role::Viewer, None),
+            Role::Viewer => (Role::Host, Some(self.hash)),
+        };
+        let content = t.content(hash, viewer_hash, frame[1]);
+        in_time(until)?;
+        #[cfg(test)]
+        self.counts.checks.fetch_add(1, Ordering::Relaxed);
+        let valid = mldsa::verify(public, &content, sender.context(), &frame[2 + mldsa::PUBLIC..]);
+        in_time(until)?;
+        if !valid {
+            local.log("bad identity signature, ignoring proof");
+        } else if let Some(p) = pairing.filter(|_| saved.is_none()) {
+            #[cfg(test)]
+            self.counts.saves.fetch_add(1, Ordering::Relaxed);
+            if let Err(reason) = p.save(hash, until) {
+                local.log(reason);
+            }
+        }
+        in_time(until)?;
+        Ok(hash)
+    }
+}

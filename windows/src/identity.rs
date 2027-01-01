@@ -19,6 +19,7 @@ pub const IDENTITY_FILE_PLAIN: &str = "identity.key";
 #[derive(Clone)]
 pub struct Identity {
     secret: Zeroizing<[u8; 32]>,
+    pub(crate) proofs: Option<std::sync::Arc<crate::identity_proof::Proofs>>,
 }
 
 impl std::fmt::Debug for Identity {
@@ -33,7 +34,7 @@ impl Identity {
     }
     /// Takes `b` by value; the caller's copy is its own to wipe (`from_slice` does it for you).
     pub fn from_bytes(b: [u8; 32]) -> Identity {
-        Identity { secret: Zeroizing::new(b) }
+        Identity { secret: Zeroizing::new(b), proofs: None }
     }
     /// From an unsealed key (exactly 32 bytes), copying it straight into wiped storage.
     pub fn from_slice(raw: &[u8]) -> Option<Identity> {
@@ -42,7 +43,7 @@ impl Identity {
             return None;
         }
         secret.copy_from_slice(raw);
-        Some(Identity { secret })
+        Some(Identity { secret, proofs: None })
     }
     pub fn secret(&self) -> StaticSecret {
         StaticSecret::from(*self.secret)

@@ -4253,6 +4253,7 @@ fn run_managed(ms: crate::cloud::viewer::ManagedSession, s: &Session) -> bool {
     let crate::cloud::viewer::ManagedSession { stream, session_id, host_key, host_name, permissions, bridge } = ms;
     set_status(s, Some(format!("Connecting to {host_name} through Glide Cloud…")));
     let auth = Auth {
+        kind: crate::net::SessionKind::Managed,
         identity: connector.identity.clone(),
         name: hello_name(&connector.hello),
         target: crate::cloud::relay_target(&session_id),

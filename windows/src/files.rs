@@ -1151,13 +1151,13 @@ pub struct SourceFile {
 type FileId = (u64, u64);
 
 #[cfg(unix)]
-fn file_id(_: &File, m: &fs::Metadata) -> Option<FileId> {
+pub(crate) fn file_id(_: &File, m: &fs::Metadata) -> Option<FileId> {
     use std::os::unix::fs::MetadataExt;
     Some((m.dev(), m.ino()))
 }
 
 #[cfg(windows)]
-fn file_id(f: &File, _: &fs::Metadata) -> Option<FileId> {
+pub(crate) fn file_id(f: &File, _: &fs::Metadata) -> Option<FileId> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
