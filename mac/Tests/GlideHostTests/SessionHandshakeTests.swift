@@ -48,9 +48,17 @@ extension SessionBusyTests {
     }
 
     @Test func closedBeforeFirstWriteReportsUnansweredHost() throws {
-        let host = try Host { _ in }
+        // Not a `Host`: it can still see the closed connection, and would count a failed attempt against the next test.
+        let p = SecureChannel.tcpParameters()
+        p.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        let listener = try NWListener(using: p), ready = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+        listener.newConnectionHandler = { $0.cancel() }
         let queue = DispatchQueue(label: "test.session.closed")
-        let conn = NWConnection(host: "127.0.0.1", port: try #require(host.listener.port), using: SecureChannel.tcpParameters())
+        listener.start(queue: queue)
+        defer { listener.cancel() }
+        try #require(ready.wait(timeout: .now() + 10) == .success)
+        let conn = NWConnection(host: "127.0.0.1", port: try #require(listener.port), using: SecureChannel.tcpParameters())
         let channel = SecureChannel(connection: conn, queue: queue)
         let cancelled = DispatchSemaphore(value: 0), done = DispatchSemaphore(value: 0)
         conn.stateUpdateHandler = { state in
