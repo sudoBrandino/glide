@@ -3825,6 +3825,19 @@ class Session:
         self.recv_ctr += 1
         return pt
 
+    def drain(self):
+        """Half-close and read briefly, as the real hosts do: closing with the viewer's hello unread
+        resets the connection, and macOS then drops the AuthResult before the viewer reads it."""
+        try:
+            self.sock.shutdown(socket.SHUT_WR)
+            until = time.monotonic() + 0.5
+            while (left := until - time.monotonic()) > 0:
+                self.sock.settimeout(left)
+                if not self.sock.recv(4096):
+                    break
+        except OSError:
+            pass
+
     def handshake(self):
         """Session handshake + auth phase (docs/PROTOCOL.md §1–2). Returns the ClientHello plaintext,
         or None if the viewer was rejected / the pairing failed."""
@@ -3887,6 +3900,7 @@ class Session:
         def reject(code, why):
             log(f"{self.addr}: {why} -> AuthResult {code}")
             self.send_msg(bytes([gn.MSG_AUTH_RESULT, code]))
+            self.drain()
             return None
 
         version = gn.HFS_VERSION if hs.hfs else gn.LEGACY_VERSION
