@@ -113,6 +113,8 @@ public enum AllowControl {
         /// The organization's .pkg put a LaunchAgent in /Library/LaunchAgents: on for every user,
         /// and it can't be turned off here (docs/DEPLOYMENT.md).
         case systemAgent
+        /// host.json is there but can't be read, so what was saved isn't known.
+        case unreadable
         /// Nothing says this Mac was controlled before.
         case newInstall
     }
@@ -134,8 +136,10 @@ public enum AllowControl {
     /// LaunchAgent, the app's own login item (on or awaiting approval) or a loaded job with the
     /// app's label. `systemAgent`: /Library/LaunchAgents/<bundle id>.plist exists.
     /// An upgrade never turns hosting off by itself, and a new install never turns it on.
-    public static func initial(saved: Bool?, hostConfigExisted: Bool, loginItemRegistered: Bool, systemAgent: Bool) -> State {
+    /// `unreadable`: host.json is damaged. It may say off, so that isn't an upgrade: off until it's repaired.
+    public static func initial(saved: Bool?, unreadable: Bool = false, hostConfigExisted: Bool, loginItemRegistered: Bool, systemAgent: Bool) -> State {
         if systemAgent { return State(on: true, locked: true, source: .systemAgent, save: saved != true) }
+        if unreadable { return State(on: false, locked: false, source: .unreadable, save: false) }
         if let saved { return State(on: saved, locked: false, source: .saved, save: false) }
         if hostConfigExisted { return State(on: true, locked: false, source: .upgradeHostConfig, save: true) }
         if loginItemRegistered { return State(on: true, locked: false, source: .upgradeLoginItem, save: true) }
@@ -150,6 +154,7 @@ public enum AllowControl {
         case .upgradeHostConfig: return "allow control: on (upgrade: host.json was already there; saved)"
         case .upgradeLoginItem: return "allow control: on (upgrade: Glide was starting at login; saved)"
         case .systemAgent: return "allow control: on (your organization's installer starts Glide at login for every user)"
+        case .unreadable: return "allow control: off (host.json can't be read; nothing saved)"
         case .newInstall: return "allow control: off (new install; saved)"
         }
     }
@@ -164,12 +169,12 @@ public enum AppLaunch {
         /// Started by launchd with the switch off: that job shouldn't exist. Remove it and exit.
         case removeLoginItem
         /// Opened by hand (Finder, Dock, `open`, a terminal): the computer list, plus hosting if
-        /// the switch is on.
+        /// the switch is on. Also at login while host.json can't be read: the login item stays for after the repair.
         case window
     }
 
-    public static func mode(launchd: Bool, allowControl: Bool) -> Mode {
-        guard launchd else { return .window }
+    public static func mode(launchd: Bool, allowControl: Bool, unreadable: Bool = false) -> Mode {
+        guard launchd, !unreadable || allowControl else { return .window }
         return allowControl ? .background : .removeLoginItem
     }
 }

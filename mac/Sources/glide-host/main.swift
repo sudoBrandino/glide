@@ -575,7 +575,8 @@ if !viewerOnly, viewerOptions.target == nil, MoveToApplications.isNeeded { MoveT
 // upgrade from what was there before.
 hosting.viewerOnly = viewerOnly
 hosting.loadSwitch(hostConfigExisted: hostConfigExisted)
-let launchMode: AppLaunch.Mode = viewerOnly ? .window : AppLaunch.mode(launchd: Instance.launchdLabel != nil, allowControl: hosting.state.on)
+let launchMode: AppLaunch.Mode = viewerOnly ? .window : AppLaunch.mode(launchd: Instance.launchdLabel != nil, allowControl: hosting.state.on,
+                                                                          unreadable: hosting.state.source == .unreadable)
 if launchMode == .removeLoginItem {
     // launchd started Glide but the switch is off: that job shouldn't exist (turned off while
     // another copy ran, or host.json changed). Remove it; that also stops this process.

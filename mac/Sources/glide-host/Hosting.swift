@@ -74,10 +74,14 @@ final class Hosting {
             log("allow control: not in this process (glide-viewer from a terminal; open Glide to let this Mac be controlled)")
             return
         }
-        let saved = ((try? ConfigFile.read(HostConfig.self, from: HostConfig.url)) ?? nil)?.allowControl
+        var saved: Bool?, unreadable = false
+        do { saved = try ConfigFile.read(HostConfig.self, from: HostConfig.url)?.allowControl } catch {
+            log("allow control: \(error)")
+            unreadable = true
+        }
         let registered = Instance.loginItem != .off || Instance.jobLabels.contains(where: Instance.isLoaded) || !Instance.scriptAgents().isEmpty
-        state = AllowControl.initial(saved: saved, hostConfigExisted: hostConfigExisted, loginItemRegistered: registered,
-                                     systemAgent: Instance.hasSystemAgent)
+        state = AllowControl.initial(saved: saved, unreadable: unreadable, hostConfigExisted: hostConfigExisted,
+                                     loginItemRegistered: registered, systemAgent: Instance.hasSystemAgent)
         log(AllowControl.describe(state))
         if state.save { save(state.on) }
     }
