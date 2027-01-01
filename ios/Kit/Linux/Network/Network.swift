@@ -145,11 +145,19 @@ public final class NWConnection: @unchecked Sendable {
 
     private func readable() {
         var chunk = [UInt8](repeating: 0, count: 256 << 10)
-        let n = recv(fd, &chunk, chunk.count, Int32(MSG_DONTWAIT))
-        if n > 0 { buffer.append(contentsOf: chunk[..<n]) }
-        else if n == 0 || (errno != EAGAIN && errno != EINTR) {
+        // The last bytes and the hangup can share one notification. Read through
+        // to EOF or EAGAIN: there may be no second notification for the close.
+        while true {
+            let n = recv(fd, &chunk, chunk.count, Int32(MSG_DONTWAIT))
+            if n > 0 {
+                buffer.append(contentsOf: chunk[..<n])
+                continue
+            }
+            if n < 0, errno == EINTR { continue }
+            if n < 0, errno == EAGAIN { break }
             eof = true
             source?.cancel()
+            break
         }
         serve()
     }

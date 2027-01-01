@@ -1,0 +1,73 @@
+name: Update check
+
+# Starts the finished programs of a draft release, on a Mac and on Windows, with exactly the lists and downloads that
+# are in it: do they have the right keys in them, and do they take the new list? It does the same with the programs of
+# the release before (docs/RELEASING.md, "With every release").
+#
+# `glide_update.py publish vX.Y.Z` starts this and publishes only after a run that went well. `files` is the number that
+# it gets from the tag, the commit and the bytes of every list and download. The run's title has it, and `publish` looks
+# for this title. The job `draft` stops if the draft has other files.
+#
+# Nothing here has a secret or a key. GitHub shows a draft only to a token that could also write to it, so one small job
+# has such a token. It starts nothing that it downloads. The jobs that do have no rights at all.
+on:
+  workflow_dispatch:
+    inputs:
+      files:
+        description: "The number that glide_update.py publish gives these files"
+        required: true
+        type: string
+
+run-name: Update check ${{ github.ref_name }} ${{ inputs.files }}
+
+permissions: {}
+
+jobs:
+  draft:
+    name: The draft's lists and downloads
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write      # only to see the draft
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /tools/glide_update.py
+      - name: Look at the draft as publish does
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          FILES: ${{ inputs.files }}
+        run: python3 -I tools/glide_update.py hand-over "$TAG" --commit "$GITHUB_SHA" --sum "$FILES" --dir "$RUNNER_TEMP/check"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: update-check
+          path: ${{ runner.temp }}/check
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  programs:
+    name: What the programs say (${{ matrix.os }})
+    needs: draft
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    permissions: {}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, python: python3 }  # the reader of 1.1.1, whose programs can't say it
+          - { os: macos-26, python: python3 }
+          - { os: windows-latest, python: python }
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: update-check
+          path: check
+      - name: Start them
+        shell: bash
+        run: ${{ matrix.python }} -I check/glide_update.py programs --dir check
