@@ -4780,6 +4780,7 @@ pub fn run(connector: Connector, opts: Options) -> Result<(), String> {
             SetTimer(Some(hwnd), TEST_ACTION_TIMER, ms, None);
         }
     }
+    super::glide_app::msi::on_uninstall(move || post(hwnd_raw, WM_APP_END));
     // A session window of the app has no icon of its own: the app's is the one.
     if let Some(id) = &session {
         super::session_link::start(id.clone(), hwnd_raw, WM_APP_FOCUS, WM_APP_END);

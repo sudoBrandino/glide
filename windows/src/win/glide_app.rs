@@ -48,6 +48,7 @@ use windows::Win32::System::Registry::{RegDeleteKeyValueW, RegSetKeyValueW, HKEY
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+pub(crate) mod msi;
 pub(crate) mod switch;
 
 use super::pipe::{self, Conn};
@@ -168,9 +169,11 @@ struct State {
     #[cfg(feature = "secure-screens")]
     guided_pid: Option<u32>,
     switch_complete: bool,
+    replacement: Option<Child>,
 }
 
 struct App {
+    product: Option<String>,
     exe: PathBuf,
     /// Glide Cloud: the organization's computers are in a `--session org` window.
     org: bool,
@@ -239,7 +242,13 @@ pub fn main(mut l: AppLaunch) -> ExitCode {
     let name = wide(&mutex);
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("Glide.exe"));
     // Held (never closed) for the life of the process.
+    let restarting = msi::restarting();
     let handed_over = if switch::first(&name) {
+        None
+    } else if restarting {
+        if !msi::request(&name) {
+            return ExitCode::FAILURE;
+        }
         None
     } else {
         match hand_over(l, &exe, &name) {
@@ -257,11 +266,11 @@ pub fn main(mut l: AppLaunch) -> ExitCode {
         crate::viewer_log!("Glide app {} ({})", crate::version::display(), exe.display());
     }
     let org = apply_policy();
-    let _ = APP.set(App { exe: exe.clone(), org, state: Mutex::new(State::default()), hwnd: AtomicIsize::new(0) });
+    let _ = APP.set(App { product: msi::product(&exe), exe: exe.clone(), org, state: Mutex::new(State::default()), hwnd: AtomicIsize::new(0) });
 
     // Only relaunch the previous copy on rollback if it was actually running and handed over
     // (never blindly launch a dormant path discovered from Run/Start Menu).
-    let takeover = handed_over.map(|old| (old, true)).or_else(|| switch::discover(&exe).map(|old| (old, false)));
+    let takeover = if restarting { None } else { handed_over.map(|old| (old, true)).or_else(|| switch::discover(&exe).map(|old| (old, false))) };
     let (plan, switched) = if let Some((old, handed_over)) = takeover {
         crate::viewer_log!("switch: taking over from {}", old.display());
         let found = match switch::settings(&old) {
@@ -318,7 +327,7 @@ pub fn main(mut l: AppLaunch) -> ExitCode {
             st.open_at_signin = plan.open_at_signin;
             st.machine_run = machine_run();
         }
-        let act = app_args::activation(l, true, plan.open_at_signin);
+        let act = app_args::activation(l, !restarting, plan.open_at_signin);
         if l.background && !act.show_main && !act.this_computer && !migrate::keep_running(plan.allow_control || plan.open_at_signin, false, 0) {
             crate::viewer_log!("started at sign-in with nothing to do: exiting");
             super::packaged::wait_startup_task(Duration::from_secs(3));
@@ -333,7 +342,7 @@ pub fn main(mut l: AppLaunch) -> ExitCode {
         ensure_supervisor();
         (plan, false)
     };
-    let mut act = app_args::activation(l, true, plan.open_at_signin);
+    let mut act = app_args::activation(l, !restarting, plan.open_at_signin);
     if switched {
         if l.background && !act.show_main && !act.this_computer && !migrate::keep_running(plan.allow_control || plan.open_at_signin, false, 0) {
             crate::viewer_log!("switch finished at sign-in with nothing to keep running: exiting");
@@ -871,6 +880,10 @@ fn reload_settings() {
     }
     let on = config_store().config.open_at_signin.unwrap_or(false);
     let policy = migrate::allow_control_policy(&[&RegSource::machine(), &RegSource::user()]);
+    // MajorUpgrade briefly removes the old product's policy before restoring it.
+    if app().product.is_some() && !msi::ready() {
+        return;
+    }
     let changed = {
         let mut st = state();
         st.open_at_signin = on;
@@ -1722,6 +1735,7 @@ fn run_ui(first: Activation, background: bool) -> ExitCode {
         update_tray();
         SetTimer(Some(hwnd), RELOAD_TIMER, 5000, None);
         check_firewall();
+        msi::watch();
         check_other_install(!background);
         // After the window: its notifications need the tray icon.
         super::reverse::start(super::reverse::Side {

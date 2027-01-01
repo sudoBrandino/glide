@@ -70,7 +70,7 @@ fn unlink_reparse(path: &Path) {
     }
 }
 
-fn user_context() -> bool {
+pub(super) fn user_context() -> bool {
     !packaged::is_packaged() && pipe::current_integrity().is_ok_and(|level| level < 0x3000)
 }
 
@@ -140,7 +140,7 @@ pub(super) fn acquire(name: &[u16]) -> bool {
     }
 }
 
-fn wait_for_exit(name: &[u16]) -> bool {
+pub(super) fn wait_for_exit(name: &[u16]) -> bool {
     let end = Instant::now() + Duration::from_secs(25);
     while Instant::now() < end {
         if acquire(name) {
@@ -182,14 +182,17 @@ pub(super) fn request(c: &Conn, hello: &Msg, exe: &Path, name: &[u16]) -> Option
     })
 }
 
-fn reserve() -> bool {
+pub(super) fn idle(st: &State) -> bool {
+    let u = usage(st);
+    !st.quitting && app().hwnd.load(Ordering::SeqCst) != 0 && u.host == ipc::HostSession::None
+        && !u.windows && !u.hold && !u.prompt && st.viewers.is_empty()
+        && st.status.as_ref().is_none_or(|(s, _)| s.files_open.is_empty())
+        && (st.status.is_some() || ((!st.allow || st.blocked.is_some()) && st.agent.is_none() && st.agent_conn.is_none()))
+}
+
+pub(super) fn reserve() -> bool {
     let mut st = state();
-    let use_now = usage(&st);
-    if st.quitting || app().hwnd.load(Ordering::SeqCst) == 0 || use_now.host != ipc::HostSession::None
-        || use_now.windows || use_now.hold || use_now.prompt || st.pending_pair
-        || st.status.as_ref().is_some_and(|(s, _)| !s.files_open.is_empty())
-        || (((st.allow && st.blocked.is_none()) || st.agent.is_some() || st.agent_conn.is_some()) && st.status.is_none())
-    {
+    if !idle(&st) {
         return false;
     }
     st.quitting = true;
@@ -197,6 +200,9 @@ fn reserve() -> bool {
 }
 
 pub(super) fn answer(c: &Conn) {
+    if msi::answer(c) {
+        return;
+    }
     let authorized = user_context()
         && packaged::process_is_packaged(c.peer_pid) == Some(false)
         && pipe::process_integrity(c.peer_pid).is_ok_and(|level| level < 0x3000)
@@ -240,13 +246,17 @@ pub(super) fn answer(c: &Conn) {
     if !guided {
         stop_agent(Duration::from_secs(13));
     }
+    complete();
+}
+
+pub(super) fn complete() -> ! {
     state().switch_complete = true;
     post(WM_SWITCH_EXIT);
     std::thread::sleep(Duration::from_secs(1));
     std::process::exit(0);
 }
 
-fn resume() {
+pub(super) fn resume() {
     #[cfg(feature = "secure-screens")]
     {
         state().watching = false;
@@ -314,7 +324,7 @@ fn start_installed(new: &Path) -> bool {
     state().guided_pid.take().is_none()
 }
 
-fn launch(exe: &Path) -> Command {
+pub(super) fn launch(exe: &Path) -> Command {
     let mut cmd = Command::new(exe);
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     console::no_parent_console(&mut cmd);

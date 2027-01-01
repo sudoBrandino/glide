@@ -28,6 +28,9 @@ pub struct Handlers {
     pub end_files: Box<dyn Fn(u64) + Send + Sync>,
     /// How an update of this computer goes (step, percent, version).
     pub update_state: Box<dyn Fn(crate::protocol::UpdateStep, u8, &str) + Send + Sync>,
+    /// An installer handover can wait until everyone has left.
+    #[cfg(windows)]
+    pub hand_over: Box<dyn Fn() + Send + Sync>,
     /// Stop serving and exit.
     pub quit: Box<dyn Fn() + Send + Sync>,
     pub status: Box<dyn Fn() -> AgentStatus + Send + Sync>,
@@ -136,6 +139,8 @@ impl AppLink {
                 self.push_status(true);
             }
             Msg::UpdateState { step, percent, version } => (h.update_state)(step, percent, &version),
+            #[cfg(windows)]
+            Msg::HandOver {} => (h.hand_over)(),
             Msg::Quit {} => (h.quit)(),
             other => log(&format!("app link: ignored {other:?}")),
         }

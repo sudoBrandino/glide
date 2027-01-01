@@ -136,7 +136,7 @@ function Assert-SecureMsi([string]$Version, [string[]]$Tables) {
         "GlideSecureExeOff|SecureServicesOff|glide-secure.exe|512|$numeric.0"
         "GlideSecureExeOn|SecureServicesOn|glide-secure.exe|512|$numeric.0"
     )
-    Assert-MsiRows Binary 'Name' 'Wix5FWCA_X64'
+    Assert-MsiRows Binary 'Name' @('Wix5FWCA_X64', 'GlideLifecycle')
     Assert-MsiRows Icon 'Name' 'GlideIcon.exe'
     if ('MsiServiceConfigFailureActions' -in $Tables -or 'LockPermissions' -in $Tables) { throw 'MSI: unexpected service or permission table' }
     Assert-ServiceRows

@@ -180,6 +180,11 @@ pub fn msi_version_ready(running: &str, installed: &str) -> bool {
     matches!((Version::parse(running), Version::parse(installed)), (Some(a), Some(b)) if a <= b)
 }
 
+/// Only hand over to the product we checked, after commit and while idle.
+pub fn msi_handover(original: &str, installed: Option<&str>, checked: &str, committed: bool, idle: bool) -> bool {
+    committed && idle && original != checked && installed == Some(checked)
+}
+
 /// During takeover the old program deliberately still exists until its entries are safe.
 pub fn retarget_for_msi(current: Option<&Path>, current_exists: bool, msi_exe: &Path, old_dir: &Path) -> bool {
     retarget(current, current_exists, msi_exe)
@@ -282,6 +287,17 @@ pub fn run_value_is_ours(value: &str, glide_exe: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn installed_glide_waits_for_commit_and_idle() {
+        assert!(!msi_handover("old", Some("old"), "old", true, true));
+        assert!(!msi_handover("old", None, "new", true, true));
+        assert!(!msi_handover("old", Some("new"), "new", false, true));
+        assert!(!msi_handover("old", Some("new"), "new", true, false));
+        assert!(msi_handover("old", Some("new"), "new", true, true));
+        assert!(!msi_handover("old", Some("old"), "new", true, true)); // rolled back
+        assert!(!msi_handover("old", Some("third"), "new", true, true));
+    }
 
     struct Dword(Option<u32>);
     impl crate::cloud::managed::PolicySource for Dword {
