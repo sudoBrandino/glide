@@ -4,7 +4,7 @@
 
 use crate::files::status;
 use crate::protocol::{FolderEntry, FolderKind, FOLDER_HIDDEN, FOLDER_START};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata};
 use std::io;
@@ -105,6 +105,7 @@ pub struct Folders {
 
 /// The state of this computer for one request.
 struct Look {
+    signing_folders: Arc<SigningFolders>,
     mounts: os::Mounts,
     starts: Vec<PathBuf>,
     own: Vec<PathBuf>,
@@ -120,10 +121,24 @@ fn signing_key(name: &OsStr) -> bool {
     bytes.get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(prefix))
 }
 
-/// Is `dir` some Glide's folder with keys in it?
-fn has_keys(dir: &Path) -> bool {
-    dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("glide")) && (KEYS.iter().any(|k| fs::symlink_metadata(dir.join(k)).is_ok())
-        || fs::read_dir(dir).is_ok_and(|mut entries| entries.any(|e| e.is_ok_and(|e| signing_key(&e.file_name())))))
+// A request can send thousands of files from Downloads/Glide. Scan each such
+// directory once per request. Always check the actual file name independently.
+#[derive(Default)]
+struct SigningFolders(Mutex<HashMap<PathBuf, bool>>);
+
+impl SigningFolders {
+    fn has_keys(&self, dir: &Path) -> bool {
+        if !dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("glide")) {
+            return false;
+        }
+        if KEYS.iter().any(|k| fs::symlink_metadata(dir.join(k)).is_ok()) {
+            return true;
+        }
+        let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *cache.entry(dir.to_owned()).or_insert_with(|| {
+            fs::read_dir(dir).is_ok_and(|mut entries| entries.any(|e| e.is_ok_and(|e| signing_key(&e.file_name()))))
+        })
+    }
 }
 
 fn why(e: &io::Error) -> u8 {
@@ -180,6 +195,10 @@ fn resolve(path: &Path, last: bool, mounts: &os::Mounts) -> Result<PathBuf, u8> 
 
 impl Look {
     fn new(places: &Places) -> Look {
+        Self::with_cache(places, Arc::default())
+    }
+
+    fn with_cache(places: &Places, signing_folders: Arc<SigningFolders>) -> Look {
         let mounts = os::Mounts::now();
         let real = |p: &PathBuf| {
             let p = resolve(p, true, &mounts).ok()?;
@@ -193,7 +212,7 @@ impl Look {
             own_ids.extend(fs::symlink_metadata(o).ok().and_then(|m| os::id(&m)));
             own_ids.extend(fs::read_dir(o).into_iter().flatten().flatten().filter_map(|e| os::id(&e.metadata().ok()?)));
         }
-        Look { mounts, starts, own, own_ids }
+        Look { mounts, starts, own, own_ids, signing_folders }
     }
 
     fn is_own(&self, m: &Metadata) -> bool {
@@ -205,7 +224,7 @@ impl Look {
     fn may(&self, f: &File, real: &Path) -> bool {
         self.allowed(real)
             && f.metadata().is_ok_and(|m| !self.is_own(&m))
-            && !real.ancestors().any(|p| has_keys(p) || (os::MANY_PATHS && fs::symlink_metadata(p).is_ok_and(|m| self.is_own(&m))))
+            && !real.ancestors().any(|p| self.signing_folders.has_keys(p) || (os::MANY_PATHS && fs::symlink_metadata(p).is_ok_and(|m| self.is_own(&m))))
     }
 
     /// `real` has no links in it.
@@ -237,7 +256,7 @@ impl Look {
             return None;
         }
         let m = e.metadata().ok()?;
-        if self.is_own(&m) || (m.is_dir() && has_keys(&path)) {
+        if self.is_own(&m) || (m.is_dir() && self.signing_folders.has_keys(&path)) {
             return None;
         }
         if !hidden && os::hidden(&e.file_name(), &m) {
@@ -245,7 +264,7 @@ impl Look {
         }
         let t = m.file_type();
         if t.is_symlink() {
-            let there = resolve(&path, true, &self.mounts).ok().filter(|p| self.allowed(p) && !p.ancestors().any(has_keys)).and_then(|p| fs::symlink_metadata(p).ok()).filter(|m| !self.is_own(m));
+            let there = resolve(&path, true, &self.mounts).ok().filter(|p| self.allowed(p) && !p.ancestors().any(|dir| self.signing_folders.has_keys(dir))).and_then(|p| fs::symlink_metadata(p).ok()).filter(|m| !self.is_own(m));
             return Some(match there {
                 Some(m) if m.is_dir() => (FolderKind::LinkToFolder, m),
                 Some(m) if m.is_file() => (FolderKind::LinkToFile, m),
@@ -336,7 +355,8 @@ impl Folders {
     /// after `picked`.
     pub fn may_send(&self) -> impl Fn(&File) -> bool + use<> {
         let places = self.places.clone();
-        move |f| os::real(f).is_ok_and(|real| Look::new(&places).may(f, &real))
+        let cache = Arc::default();
+        move |f| os::real(f).is_ok_and(|real| Look::with_cache(&places, Arc::clone(&cache)).may(f, &real))
     }
 
     /// Makes a folder with this name, or with a number after it if there is one. The name is made safe first.

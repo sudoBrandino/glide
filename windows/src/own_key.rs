@@ -4,9 +4,9 @@
 
 use crate::mldsa::SigningKey;
 use sha2::{Digest, Sha256};
-#[cfg(unix)]
-use std::fs::File;
-use std::fs::{self, OpenOptions};
+#[cfg(any(windows, test))]
+use std::fs;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use zeroize::Zeroizing;
@@ -33,6 +33,7 @@ impl Role {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Loaded {
     Existing,
+    /// Log creation for an existing X key. After a partial restore, peers see a new identity.
     Created,
     AnotherWriter,
 }
@@ -58,48 +59,145 @@ fn load(
     random: impl FnOnce(&mut [u8]) -> Result<(), Failure>,
     step: impl Fn(&str),
 ) -> Result<(SigningKey, Loaded), Failure> {
+    load_with_sync(dir, role, public, random, step, File::sync_all)
+}
+
+fn load_with_sync(
+    dir: &Path,
+    role: Role,
+    public: &[u8; 32],
+    random: impl FnOnce(&mut [u8]) -> Result<(), Failure>,
+    step: impl Fn(&str),
+    sync: impl FnOnce(&File) -> io::Result<()>,
+) -> Result<(SigningKey, Loaded), Failure> {
     let name = role.name(public);
-    let path = dir.join(&name);
     // The X key already has a directory. Don't create one for a missing identity.
-    #[cfg(unix)]
-    let folder = private_directory(dir).map_err(|_| Failure::Unreadable)?;
-    let (mut seed, how) = if let Some(seed) = read(&path, &name)? {
-        (seed, Loaded::Existing)
+    let folder = Directory::open(dir).map_err(|_| Failure::Unreadable)?;
+    let ((mut seed, file), how) = if let Some(record) = read(&folder, &name)? {
+        (record, Loaded::Existing)
     } else {
         let mut candidate = Zeroizing::new(vec![0; 32]);
         random(&mut candidate)?;
         step("drawn");
-        let won = publish(&path, &name, &candidate, &step)?;
-        #[cfg(unix)]
-        folder.sync_all().map_err(|_| Failure::Write)?;
+        let won = publish(&folder, &name, &candidate, &step)?;
         step("published");
-        let seed = read(&path, &name)?.ok_or(Failure::ReadBack)?;
-        if won && seed[..] != candidate[..] {
+        let record = read(&folder, &name)?.ok_or(Failure::ReadBack)?;
+        if won && record.0[..] != candidate[..] {
             return Err(Failure::ReadBack);
         }
-        step("verified");
-        (seed, if won { Loaded::Created } else { Loaded::AnotherWriter })
+        (record, if won { Loaded::Created } else { Loaded::AnotherWriter })
     };
+    step("verified");
+    // Even an existing name may have just appeared, or its writer's sync failed.
+    #[cfg(unix)]
+    let target = {
+        drop(file);
+        &folder.0
+    };
+    #[cfg(windows)]
+    let target = &file;
+    sync(target).map_err(|_| Failure::Write)?;
+    step("synced");
     Ok((SigningKey::from_seed(&mut seed).map_err(|_| Failure::Key)?, how))
 }
 
 #[cfg(unix)]
-fn private_directory(dir: &Path) -> io::Result<File> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-    let folder = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(dir)?;
-    let m = folder.metadata()?;
-    // SAFETY: geteuid takes no arguments.
-    if m.uid() != unsafe { libc::geteuid() } {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    // Older installs can have a 0755 Glide folder. Never chmod an arbitrary override.
-    if m.mode() & 0o7777 != 0o700 {
-        if dir.file_name().is_none_or(|n| !n.eq_ignore_ascii_case("glide")) || m.mode() & 0o700 != 0o700 {
+struct Directory(File);
+
+#[cfg(unix)]
+impl Directory {
+    fn open(dir: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let folder = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(dir)?;
+        let m = folder.metadata()?;
+        // SAFETY: geteuid takes no arguments.
+        if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o022 != 0 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        folder.set_permissions(fs::Permissions::from_mode(0o700))?;
+        // Keep the default Glide folder private. An override or a symlink can
+        // name a directory also used by other programs.
+        if m.mode() & 0o077 != 0 && dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("glide")) && !dir.is_symlink() {
+            folder.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(Self(folder))
     }
-    Ok(folder)
+
+    // All names are generated here. Keep using the same directory descriptor
+    // even if the user repoints the settings link during publication.
+    fn file(&self, name: &str, create: bool) -> io::Result<File> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let name = std::ffi::CString::new(name)?;
+        let flags = if create { libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL } else { libc::O_RDONLY | libc::O_NONBLOCK };
+        // SAFETY: the directory and terminated name outlive openat. A successful
+        // call transfers one new descriptor to File.
+        let fd =
+            unsafe { libc::openat(self.0.as_raw_fd(), name.as_ptr(), flags | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o600_u32) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd was just opened and has no other owner.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    fn publish(&self, tmp: &str, name: &str) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let (tmp, name) = (std::ffi::CString::new(tmp)?, std::ffi::CString::new(name)?);
+        let fd = self.0.as_raw_fd();
+        // SAFETY: both names are terminated and the directory stays open.
+        if unsafe { libc::linkat(fd, tmp.as_ptr(), fd, name.as_ptr(), 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn remove(&self, tmp: &str) {
+        use std::os::fd::AsRawFd;
+        if let Ok(tmp) = std::ffi::CString::new(tmp) {
+            // SAFETY: the directory and terminated name outlive unlinkat.
+            unsafe { libc::unlinkat(self.0.as_raw_fd(), tmp.as_ptr(), 0) };
+        }
+    }
+}
+
+#[cfg(windows)]
+struct Directory(std::path::PathBuf);
+
+#[cfg(windows)]
+impl Directory {
+    fn open(dir: &Path) -> io::Result<Self> {
+        std::path::absolute(dir).map(Self)
+    }
+
+    fn file(&self, name: &str, create: bool) -> io::Result<File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        // FlushFileBuffers needs write access. A read-only file is unavailable,
+        // never missing. Flush the same handle we validated and read.
+        OpenOptions::new()
+            .read(!create)
+            .write(true)
+            .create_new(create)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(self.0.join(name))
+    }
+
+    fn publish(&self, tmp: &str, name: &str) -> io::Result<()> {
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+        let wide = |n: &str| -> io::Result<_> {
+            let mut path = crate::files::verbatim(&self.0.join(n))?;
+            path.push(0);
+            Ok(path)
+        };
+        let (from, to) = (wide(tmp)?, wide(name)?);
+        // SAFETY: both paths are terminated and live through the move. No replacement.
+        unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVEFILE_WRITE_THROUGH) }
+            .map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xffff))
+    }
+
+    fn remove(&self, tmp: &str) {
+        let _ = fs::remove_file(self.0.join(tmp));
+    }
 }
 
 // The checksum detects accidental damage, including copying a record under a
@@ -112,21 +210,8 @@ fn checksum(name: &str, bytes: &[u8]) -> [u8; 32] {
 const MAX_RECORD: usize = 4096;
 type Secret = Zeroizing<Vec<u8>>;
 
-fn read(path: &Path, name: &str) -> Result<Option<Secret>, Failure> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
-    }
-    let mut file = match options.open(path) {
+fn read(folder: &Directory, name: &str) -> Result<Option<(Secret, File)>, Failure> {
+    let mut file = match folder.file(name, false) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(Failure::Unreadable),
@@ -139,8 +224,15 @@ fn read(path: &Path, name: &str) -> Result<Option<Secret>, Failure> {
     {
         use std::os::unix::fs::MetadataExt;
         // SAFETY: geteuid takes no arguments.
-        if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o7777 != 0o600 {
+        if m.uid() != unsafe { libc::geteuid() } {
             return Err(Failure::Unreadable);
+        }
+        if m.mode() & 0o7777 != 0o600 {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600)).map_err(|_| Failure::Unreadable)?;
+            if file.metadata().map_err(|_| Failure::Unreadable)?.mode() & 0o7777 != 0o600 {
+                return Err(Failure::Unreadable);
+            }
         }
     }
     #[cfg(windows)]
@@ -166,10 +258,10 @@ fn read(path: &Path, name: &str) -> Result<Option<Secret>, Failure> {
     if record.len() != 32 {
         return Err(Failure::Damaged);
     }
-    Ok(Some(record))
+    Ok(Some((record, file)))
 }
 
-fn publish(path: &Path, name: &str, seed: &[u8], step: &impl Fn(&str)) -> Result<bool, Failure> {
+fn publish(folder: &Directory, name: &str, seed: &[u8], step: &impl Fn(&str)) -> Result<bool, Failure> {
     #[cfg(windows)]
     let sealed = crate::win::dpapi::protect(seed, name.as_bytes(), "Glide ML-DSA-65 identity").map_err(|_| Failure::Write)?;
     #[cfg(windows)]
@@ -179,21 +271,14 @@ fn publish(path: &Path, name: &str, seed: &[u8], step: &impl Fn(&str)) -> Result
     }
     let mut nonce = [0; 16];
     getrandom::fill(&mut nonce).map_err(|_| Failure::Random)?;
-    let tmp = path.with_file_name(format!("{name}.{}.tmp", crate::util::hex(&nonce)));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut f = options.open(&tmp).map_err(|_| Failure::Write)?;
+    let tmp = format!("{name}.{}.tmp", crate::util::hex(&nonce));
+    let mut f = folder.file(&tmp, true).map_err(|_| Failure::Write)?;
     let result = (|| {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             // A restrictive umask must not leave an unreadable permanent key.
-            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
         step("opened");
         f.write_all(seed)?;
@@ -203,15 +288,11 @@ fn publish(path: &Path, name: &str, seed: &[u8], step: &impl Fn(&str)) -> Result
         f.sync_all()?;
         drop(f);
         step("flushed");
-        // No check-then-rename fallback, even on volumes without hard links.
-        #[cfg(unix)]
-        fs::hard_link(&tmp, path)?;
-        #[cfg(windows)]
-        crate::files::rename_dir_noreplace(&tmp, path)?;
+        folder.publish(&tmp, name)?;
         step("linked");
         Ok::<_, io::Error>(())
     })();
-    let _ = fs::remove_file(&tmp);
+    folder.remove(&tmp);
     match result {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),

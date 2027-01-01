@@ -61,16 +61,23 @@ fn failures_never_replace_a_record() {
         assert!(path.is_symlink());
         fs::remove_file(&path).unwrap();
     }
-    key(&dir, Role::Host, &X);
+    let original = key(&dir, Role::Host, &X);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(matches!(load_or_create(&dir, Role::Host, &X), Err(Failure::Unreadable)));
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(original, key(&dir, Role::Host, &X));
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     }
     #[cfg(windows)]
     {
+        let writable = fs::metadata(&path).unwrap().permissions();
+        let mut permissions = writable.clone();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).unwrap();
+        assert!(matches!(load_or_create(&dir, Role::Host, &X), Err(Failure::Unreadable)));
+        fs::set_permissions(&path, writable).unwrap();
+        assert_eq!(original, key(&dir, Role::Host, &X));
         // Intact file, but the current entropy cannot unlock the blob.
         let mut blob = crate::win::dpapi::protect(&[1; 32], b"other", "fixture").unwrap();
         let digest = checksum(&Role::Host.name(&X), &blob);
@@ -174,10 +181,10 @@ fn linux_paths() {
 
 #[test]
 fn abrupt_exit_at_each_step() {
-    for step in ["drawn", "opened", "partial", "written", "flushed", "linked", "published", "verified"] {
+    for step in ["drawn", "opened", "partial", "written", "flushed", "linked", "published", "verified", "synced"] {
         let dir = directory();
         assert_eq!(worker(&dir, step).status().unwrap().code(), Some(77));
-        let present = matches!(step, "linked" | "published" | "verified");
+        let present = matches!(step, "linked" | "published" | "verified" | "synced");
         assert_eq!(dir.join(Role::Host.name(&X)).exists(), present);
         let (k, how) = load_or_create(&dir, Role::Host, &X).unwrap();
         assert_eq!(how, if present { Loaded::Existing } else { Loaded::Created });
@@ -196,4 +203,89 @@ fn simultaneous_publishers_agree() {
         assert_eq!(fs::read(dir.join(how)).unwrap(), expected);
     }
     assert_eq!(fs::read_dir(dir).unwrap().count(), 5);
+}
+
+#[test]
+fn sync_before_use_even_after_a_failed_sync_or_lost_race() {
+    use std::cell::RefCell;
+    for (start, how) in [("new", Loaded::Created), ("existing", Loaded::Existing), ("race", Loaded::AnotherWriter)] {
+        let dir = directory();
+        let events = RefCell::new(Vec::new());
+        let run = |fail: bool| {
+            load_with_sync(
+                &dir,
+                Role::Host,
+                &X,
+                |b| getrandom::fill(b).map_err(|_| Failure::Random),
+                |step| {
+                    if step == "flushed" && start == "race" {
+                        key(&dir, Role::Host, &X);
+                    }
+                    events.borrow_mut().push(step.to_owned());
+                },
+                |target| {
+                    assert_eq!(target.metadata()?.is_dir(), cfg!(unix));
+                    events.borrow_mut().push("sync".to_owned());
+                    if fail {
+                        Err(io::Error::other("sync failed"))
+                    } else {
+                        target.sync_all()
+                    }
+                },
+            )
+        };
+        if start == "existing" {
+            key(&dir, Role::Host, &X);
+        }
+        let (first, result) = run(false).unwrap();
+        assert_eq!(result, how);
+        let before = events.take();
+        assert_eq!(&before[before.len() - 3..], ["verified", "sync", "synced"]);
+        if start == "new" {
+            assert_eq!(
+                before,
+                ["drawn", "opened", "partial", "written", "flushed", "linked", "published", "verified", "sync", "synced"]
+            );
+        }
+        assert!(matches!(run(true), Err(Failure::Write)));
+        assert_eq!(events.take(), ["verified", "sync"]);
+        assert_eq!(first.public_key(), run(false).unwrap().0.public_key());
+        assert_eq!(events.take(), ["verified", "sync", "synced"]);
+    }
+    let dir = directory();
+    let failed = load_with_sync(&dir, Role::Host, &X, |_| Ok(()), |_| {}, |_| Err(io::Error::other("sync failed")));
+    assert!(matches!(failed, Err(Failure::Write)));
+    let (stored, how) = load_or_create(&dir, Role::Host, &X).unwrap();
+    assert_eq!(how, Loaded::Existing);
+    assert_eq!(stored.public_key(), SigningKey::from_seed(&mut [0; 32]).unwrap().public_key());
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_settings_stay_on_the_open_directory() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let root = directory();
+    let (first, second, link) = (root.join("custom"), root.join("other"), root.join("settings"));
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    fs::set_permissions(&first, fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(&first, &link).unwrap();
+    let (stored, _) = load(
+        &link,
+        Role::Host,
+        &X,
+        |_| Ok(()),
+        |step| {
+            if step == "drawn" {
+                fs::remove_file(&link).unwrap();
+                symlink(&second, &link).unwrap();
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(stored.public_key(), key(&first, Role::Host, &X));
+    assert_eq!(fs::read_dir(&second).unwrap().count(), 0);
+    assert_eq!(fs::metadata(&first).unwrap().permissions().mode() & 0o777, 0o755);
+    fs::set_permissions(&first, fs::Permissions::from_mode(0o775)).unwrap();
+    assert!(matches!(load_or_create(&first, Role::Host, &X), Err(Failure::Unreadable)));
 }

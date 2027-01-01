@@ -563,3 +563,20 @@ fn signing_key_backups_and_interrupted_writes_are_private() {
         fs::remove_dir_all(snapshot).unwrap();
     }
 }
+
+#[test]
+fn signing_key_scan_is_reused_only_within_one_transfer() {
+    let t = TempDir::new("signing-cache");
+    let dir = t.path().join("Glide");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("download"), "fixture").unwrap();
+    let f = folders(&[t.path()], &[]);
+    let may = f.may_send();
+    let download = File::open(dir.join("download")).unwrap();
+    assert!(may(&download));
+    let key = dir.join(format!("glide-mldsa65-host-{}.key", "a".repeat(64)));
+    fs::write(&key, "fixture").unwrap();
+    assert!(may(&download));
+    assert!(!may(&File::open(key).unwrap()));
+    assert!(!f.may_send()(&download));
+}
