@@ -111,7 +111,7 @@ struct IdentityProof {
 
         func refusal(_ frame: Data) throws -> AuthCode? {
             guard case .host = self, frame.first == 8 else { return nil }
-            guard case let .authResult(code) = try HostMessage.decode(frame, proofAnnounced: true), code != .ok else {
+            guard frame.count == 2, let raw = frame.last, let code = AuthCode(rawValue: raw), code != .ok else {
                 throw WireError.malformed("expected proof or refusal")
             }
             return code

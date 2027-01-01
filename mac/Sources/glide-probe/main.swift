@@ -463,7 +463,7 @@ func wire(_ c: NWConnection) {
     conn = c
     ch = SecureChannel(connection: c, queue: q)
 ch.onMessage = { d in
-        guard let m = try? HostMessage.decode(d, proofAnnounced: ch.proofAnnounced) else { print("bad host message"); return }
+        guard let m = try? HostMessage.decode(d, proofRefusal: ch.proofRefusal) else { print("bad host message"); return }
         let now = hostTimeMicros()
         switch m {
         case .authResult(let c):

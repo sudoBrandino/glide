@@ -208,6 +208,14 @@ final class IdentityProofTests: XCTestCase {
                     else { _ = try HostMessage.decode(frame) }
                 } else if let refusal = try sender.refusal(frame) {
                     XCTAssertEqual(vector.error, "AuthResult \(refusal.rawValue)")
+                    guard case .authResult(refusal) = try HostMessage.decode(frame, proofRefusal: refusal) else {
+                        return XCTFail(name)
+                    }
+                    if refusal == .identityRefused {
+                        XCTAssertThrowsError(try HostMessage.decode(frame))
+                        XCTAssertThrowsError(try HostMessage.decode(frame, proofRefusal: nil))
+                        XCTAssertNil(try IdentityProof.Sender.viewer.refusal(frame))
+                    }
                 } else {
                     let proof = try IdentityProof(frame)
                     if fromViewer { viewerHash = proof.hash }

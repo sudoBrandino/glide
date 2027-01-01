@@ -46,6 +46,7 @@ public final class SecureChannel: @unchecked Sendable {
     private var proofDeadline: TimeInterval = 0
     private var expectedProof: (ProofExchange, IdentityProof.Sender)?
     package private(set) var proofAnnounced = false
+    package private(set) var proofRefusal: AuthCode?
     package private(set) var exchangedProofs = false
     package static func localProofFailure(_ error: Error) -> Bool { error is ProofExchange.Failure }
     private var localX = Data()
@@ -598,7 +599,8 @@ public final class SecureChannel: @unchecked Sendable {
         if let (proof, sender) = expectedProof {
             try proof.checkTime()
             expectedProof = nil
-            if try sender.refusal(pt) != nil {
+            if let refusal = try sender.refusal(pt) {
+                proofRefusal = refusal
                 onMessage?(pt)
                 close()
                 return
