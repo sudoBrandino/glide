@@ -165,7 +165,7 @@ struct DetailsSheet: View {
         .task {
             guard SessionProofs.identityVisible else { return }
             while !Task.isCancelled {
-                identityText = computer.target.flatMap { SessionProofs.viewerDetails($0, at: app.store.url) }
+                identityText = computer.target.flatMap { SessionProofs.viewerDetails($0, at: app.store.url, name: draft.name) }
                 try? await Task.sleep(for: .seconds(1))
             }
         }

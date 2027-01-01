@@ -1065,7 +1065,7 @@ struct SettingsView: View {
                             if s.viewer?.name == v.name { Text("connected").font(.caption).foregroundStyle(.green) }
                         }
                         Text(v.fingerprint).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary).textSelection(.enabled)
-                        if let key = v.keyData, let text = SessionSigner.host.hostDetails(key, config: m.configProblem == nil ? m.config : nil) {
+                        if let key = v.keyData, let text = SessionSigner.host.hostDetails(key, name: v.name, config: m.configProblem == nil ? m.config : nil) {
                             Text("Identity · " + text).font(.caption).foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                         }

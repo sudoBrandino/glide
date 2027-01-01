@@ -1291,8 +1291,9 @@ final class ConnectionEditor: NSObject {
             identity.setAccessibilityLabel("Identity")
             let row = grid.addRow(with: [label("Identity:"), identity])
             row.cell(at: 1).xPlacement = .fill
+            let nameField = name
             func update() {
-                let text = SessionProofs.viewerDetails(target, at: ViewerPaths.config)
+                let text = SessionProofs.viewerDetails(target, at: ViewerPaths.config, name: nameField.stringValue)
                 row.isHidden = text == nil
                 if identity.stringValue != (text ?? "") { identity.stringValue = text ?? "" }
             }

@@ -1071,14 +1071,6 @@ impl Computers {
         let (groups, system) = (self.facts.groups.clone(), self.facts.system);
         let nearby = self.facts.nearby.clone().filter(|_| f.editing.is_none());
         let offer_connect = !editing && self.local_setup();
-        if let (Some(id), Some(path)) = (&f.editing, &self.facts.identity_path) {
-            let now = ctx.input(|i| i.time);
-            if now >= f.refresh_identity {
-                f.identity = crate::identity_details::viewer(id, path);
-                f.refresh_identity = now + 1.0;
-            }
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(f.refresh_identity - now));
-        }
         let fields = |ui: &mut Ui, r: Rect| {
             let c = Palette::of(ctx);
             w::heading(ui, me.with("title"), pos2(r.left(), r.top() + 11.0), Align2::LEFT_CENTER, title, Type::Heading);
@@ -1170,10 +1162,6 @@ impl Computers {
             }
             y += 16.0;
 
-            if let Some(identity) = &f.identity {
-                y += note(ui, "identity", y, identity, c.muted) + 14.0;
-            }
-
             // The rest works as it is for almost everyone.
             let at = Rect::from_min_size(pos2(r.left() - 8.0, y), vec2(126.0, 30.0));
             if disclosure(ui, me.with("more"), at, "More options", f.more).clicked() {
@@ -1229,6 +1217,18 @@ impl Computers {
                         f.draft.open_when_called = auto;
                     }
                     y += h;
+                }
+                if let (Some(id), Some(path)) = (&f.editing, &self.facts.identity_path) {
+                    let now = ctx.input(|i| i.time);
+                    if now >= f.refresh_identity {
+                        f.identity = crate::identity_details::viewer(id, &f.draft.name, path);
+                        f.refresh_identity = now + 1.0;
+                    }
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(f.refresh_identity - now));
+                }
+                if let Some(identity) = &f.identity {
+                    if listens { y += 14.0; }
+                    y += note(ui, "identity", y, identity, c.muted);
                 }
             }
             let ready = f.waits || !f.draft.address.trim().is_empty();
@@ -1527,13 +1527,17 @@ mod tests {
     #[test]
     fn identity_pictures() {
         for (name, system) in [("windows", System::Windows), ("linux", System::Linux)] {
-            for (case, text) in crate::identity_details::tests::pictures() {
+            for (case, text) in crate::identity_details::tests::pictures("Studio") {
                 let mut v = view();
                 v.facts.system = system;
                 v.edit(Some("a".into()), Draft { name: "Studio".into(), address: "studio.local".into(), ..Default::default() });
                 let Some(Sheet::Form(f)) = &mut v.sheet else { panic!() };
                 f.identity = Some(text.clone());
-                let mut w = Window::new(DARK, (900.0, 680.0), 1.0);
+                let mut w = Window::new(DARK, (900.0, 1000.0), 1.0);
+                let collapsed = w.described(|ui| drop(v.ui(ui)));
+                assert!(!collapsed.iter().any(|n| n.value() == Some(&text)));
+                let Some(Sheet::Form(f)) = &mut v.sheet else { panic!() };
+                f.more = true;
                 let all = w.described(|ui| drop(v.ui(ui)));
                 assert!(all.iter().any(|n| n.role() == Role::Label && n.value() == Some(&text)));
                 w.save(&format!("{name}-edit-{case}"));

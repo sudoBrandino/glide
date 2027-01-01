@@ -28,7 +28,7 @@ final class IdentityDetails: @unchecked Sendable {
         deinit { end() }
     }
 
-    func text(for key: Data, saved: () throws -> PeerIdentity?) -> String {
+    func text(for key: Data, name: String, saved: () throws -> PeerIdentity?) -> String {
         let (problem, checks) = lock.withLock {
             (problems[key], sessions.filter { $0.peer == key })
         }
@@ -37,7 +37,9 @@ final class IdentityDetails: @unchecked Sendable {
             if let entry = try saved() {
                 lines.append("Second key saved. This version of Glide doesn't require it")
                 if case .changed(entry.mldsa65) = problem {
-                    lines.append("It showed another second key than the saved one. Pair it again if you restored or copied it")
+                    let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let who = name.isEmpty ? "The other computer" : name
+                    lines.append("\(who) showed a different second key than the saved one. Pair it again if you restored or copied it")
                 }
             } else {
                 lines.append("One key. The second is added by itself once both computers are up to date")
@@ -53,36 +55,36 @@ final class IdentityDetails: @unchecked Sendable {
             let prefix = checks.count > 1 ? kind + " · " : ""
             lines.append(prefix + (check.both ? "In this session both keys were checked" : "In this session one key was checked"))
         }
-        return lines.joined(separator: ". ")
+        return lines.joined(separator: ". ") + "."
     }
 }
 
 extension SessionSigner {
     package var ownProblem: String? {
-        enabled && unavailable ? "This computer's second key can't be used" : nil
+        enabled && unavailable ? "This computer's second key can't be used." : nil
     }
 
-    package func viewerDetails(_ target: ViewerTarget, at url: URL) -> String? {
+    package func viewerDetails(_ target: ViewerTarget, at url: URL, name: String = "") -> String? {
         guard enabled else { return nil }
         do {
             guard let config = try ConfigFile.read(ViewerConfig.self, from: url),
                   let key = config.pinnedKey(for: target) else { return nil }
-            return details.text(for: key) { try config.identityKeys.read(key) }
-        } catch { return "Couldn't read the saved identity" }
+            return details.text(for: key, name: name) { try config.identityKeys.read(key) }
+        } catch { return "Couldn't read the saved identity." }
     }
 
-    package func hostDetails<C: IdentityConfig>(_ key: Data, config: C?) -> String? {
+    package func hostDetails<C: IdentityConfig>(_ key: Data, name: String, config: C?) -> String? {
         guard enabled else { return nil }
-        guard let config else { return "Couldn't read the saved identity" }
+        guard let config else { return "Couldn't read the saved identity." }
         guard config.pairedKeys.contains(key) else { return nil }
-        return details.text(for: key) { try config.identityKeys.read(key) }
+        return details.text(for: key, name: name) { try config.identityKeys.read(key) }
     }
 }
 
 extension SessionProofs {
     public static var identityVisible: Bool { SessionSigner.viewer.enabled }
     public static var ownViewerProblem: String? { SessionSigner.viewer.ownProblem }
-    public static func viewerDetails(_ target: ViewerTarget, at url: URL) -> String? {
-        SessionSigner.viewer.viewerDetails(target, at: url)
+    public static func viewerDetails(_ target: ViewerTarget, at url: URL, name: String = "") -> String? {
+        SessionSigner.viewer.viewerDetails(target, at: url, name: name)
     }
 }

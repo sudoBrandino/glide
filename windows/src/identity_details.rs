@@ -53,7 +53,7 @@ impl Report {
         }
     }
 
-    fn line(&self, key: Key, saved: std::io::Result<Option<PeerIdentity>>) -> String {
+    fn line(&self, key: Key, name: &str, saved: std::io::Result<Option<PeerIdentity>>) -> String {
         let mut lines = vec![match &saved {
             Ok(Some(_)) => "Second key saved. This version of Glide doesn't require it",
             Ok(None) => "One key. The second is added by itself once both computers are up to date",
@@ -64,7 +64,8 @@ impl Report {
             match problem {
                 Problem::Changed(old) => {
                     if saved.is_ok_and(|e| e.is_some_and(|e| e.mldsa65 == *old)) {
-                        lines.push("It showed another second key than the saved one. Pair it again if you restored or copied it".into());
+                        let who = if name.trim().is_empty() { "The other computer" } else { name.trim() };
+                        lines.push(format!("{who} showed a different second key than the saved one. Pair it again if you restored or copied it"));
                     }
                 }
                 p => {
@@ -93,7 +94,7 @@ impl Report {
             };
             lines.push(format!("{prefix}{sentence}"));
         }
-        format!("Identity · {}", lines.join(". "))
+        format!("Identity · {}.", lines.join(". "))
     }
 }
 
@@ -245,41 +246,41 @@ pub(crate) mod app {
 }
 
 #[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop"), test))]
-pub(crate) const OWN_PROBLEM: &str = "Identity · This computer's second key can't be used";
+pub(crate) const OWN_PROBLEM: &str = "Identity · This computer's second key can't be used.";
 
 #[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop")))]
 pub(crate) fn own_problem(role: Role) -> Option<&'static str> {
     (ENABLED && state(role).report.failed).then_some(OWN_PROBLEM)
 }
 
-pub(crate) fn viewer(id: &str, path: &std::path::Path) -> Option<String> {
+pub(crate) fn viewer(id: &str, name: &str, path: &std::path::Path) -> Option<String> {
     if !ENABLED {
         return None;
     }
 
     let Ok(c) = crate::config::identity_config(path) else {
-        return Some("Identity · Couldn't read the saved identity".into());
+        return Some("Identity · Couldn't read the saved identity.".into());
     };
     let key = c.connections.iter().find(|s| s.id == id)?.pairing(&c)?.key_bytes()?;
     let saved = peer_identity::read(&c.extra, &key);
-    Some(state(Role::Viewer).report.line(key, saved))
+    Some(state(Role::Viewer).report.line(key, name, saved))
 }
 
 #[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop")))]
-pub(crate) fn host() -> impl Fn(&str) -> Option<String> {
+pub(crate) fn host() -> impl Fn(&str, &str) -> Option<String> {
     use crate::host::trust;
     let config = ENABLED.then(|| trust::config_dir().and_then(|d| trust::HostConfig::load(&d.join(trust::CONFIG_FILE)).ok()));
-    move |name| {
+    move |hex, name| {
         let config = config.as_ref()?;
-        let key = trust::key_from_hex(name)?;
+        let key = trust::key_from_hex(hex)?;
         let Some(c) = config else {
-            return Some("Identity · Couldn't read the saved identity".into());
+            return Some("Identity · Couldn't read the saved identity.".into());
         };
         if !c.is_paired(&key) {
             return None;
         }
         let saved = peer_identity::read(&c.extra, &key);
-        Some(state(Role::Host).report.line(key, saved))
+        Some(state(Role::Host).report.line(key, name, saved))
     }
 }
 
@@ -291,46 +292,48 @@ pub(crate) mod tests {
         crate::identity::Identity::generate().public()
     }
 
-    pub(crate) fn pictures() -> Vec<(&'static str, String)> {
+    pub(crate) fn pictures(name: &str) -> Vec<(&'static str, String)> {
         let (peer, digest) = (key(), key());
         let saved = Some(PeerIdentity {
             mldsa65: digest,
             required: true,
         });
         let mut r = Report::default();
-        let mut cases = vec![("one", r.line(peer, Ok(None))), ("saved", r.line(peer, Ok(saved)))];
+        let mut cases = vec![("one", r.line(peer, name, Ok(None))), ("saved", r.line(peer, name, Ok(saved)))];
         r.sessions.push(Check {
             peer,
             both: true,
             files: false,
         });
-        cases.push(("both-checked", r.line(peer, Ok(saved))));
+        cases.push(("both-checked", r.line(peer, name, Ok(saved))));
         r.record(peer, Some(Problem::Busy));
-        cases.push(("unsaved", r.line(peer, Ok(None))));
+        cases.push(("unsaved", r.line(peer, name, Ok(None))));
         r.sessions[0].both = false;
         r.record(peer, None);
-        cases.push(("one-checked", r.line(peer, Ok(saved))));
+        cases.push(("one-checked", r.line(peer, name, Ok(saved))));
         r.record(peer, Some(Problem::Changed(digest)));
-        cases.push(("changed", r.line(peer, Ok(saved))));
+        cases.push(("changed", r.line(peer, name, Ok(saved))));
         r.sessions.push(Check {
             peer,
             both: true,
             files: true,
         });
-        cases.push(("concurrent", r.line(peer, Ok(saved))));
+        cases.push(("concurrent", r.line(peer, name, Ok(saved))));
         cases
     }
 
     #[test]
     fn identity_lines_keep_the_saved_key_and_session_checks_separate() {
-        let cases = pictures();
+        let cases = pictures("Studio");
+        assert!(cases.iter().all(|(_, text)| text.ends_with('.')));
+        assert!(pictures(" ").iter().any(|(_, text)| text.contains("The other computer showed a different second key")));
         let line = |name| cases.iter().find(|(n, _)| *n == name).unwrap().1.as_str();
         assert!(!line("saved").contains("session"));
         assert!(line("one").contains("One key."));
         assert!(line("one-checked").contains("Second key saved."));
         assert!(line("unsaved").contains("couldn't be saved: settings busy"));
         assert!(line("unsaved").contains("both keys were checked"));
-        assert!(line("changed").contains("another second key"));
+        assert!(line("changed").contains("Studio showed a different second key"));
         assert!(!line("changed").contains("both keys"));
         assert!(line("concurrent").contains("Screen · In this session one key was checked"));
         assert!(line("concurrent").contains("Files · In this session both keys were checked"));
@@ -342,9 +345,9 @@ pub(crate) mod tests {
             both: true,
             files: false,
         });
-        assert!(!r.line(b, Ok(None)).contains("session"));
-        assert!(!r.line(a, Ok(None)).contains("another second key"));
-        assert!(!r.line(a, Err(std::io::ErrorKind::InvalidData.into())).contains("One key."));
+        assert!(!r.line(b, "", Ok(None)).contains("session"));
+        assert!(!r.line(a, "", Ok(None)).contains("different second key"));
+        assert!(!r.line(a, "", Err(std::io::ErrorKind::InvalidData.into())).contains("One key."));
     }
 
     #[test]
@@ -398,7 +401,7 @@ pub(crate) mod tests {
             .pin_key(store.config.listen_port);
         store.pin_host(&target, &peer, "Studio").unwrap();
         let path = store.path().unwrap();
-        let read = || viewer(&id, &path);
+        let read = || viewer(&id, "Studio", &path);
         assert_eq!(read().is_some(), ENABLED);
         let before = std::fs::read(&path).unwrap();
         store.update(|c| {

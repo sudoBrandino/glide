@@ -2016,7 +2016,7 @@ pub(crate) mod tests {
                 assert!(all.iter().any(|n| n.role() == Role::Label && n.value() == Some(text)));
                 w.save(&format!("{name}-own-{role}"));
             }
-            for (case, text) in crate::identity_details::tests::pictures() {
+            for (case, text) in crate::identity_details::tests::pictures("MacBook Pro") {
                 let mut v = view(Place::ThisComputer);
                 v.facts.system = system;
                 let h = v.facts.host.as_mut().unwrap();

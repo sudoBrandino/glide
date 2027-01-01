@@ -305,7 +305,7 @@ impl ThisComputer {
             pairing_left: status.and_then(|s| s.pairing_left),
             can_pair: unreadable.is_none() && status.is_some_and(|s| s.lan_allowed && s.pairing_allowed && !s.listening.is_empty()),
             pairing_note: pairing_note(on, status, list.is_empty()),
-            paired: list.iter().map(|p| Paired { identity: identity(&p.key), key: p.key.clone(), name: p.name.clone(), day: p.paired.get(..10).unwrap_or(&p.paired).into(), fingerprint: p.fingerprint() }).collect(),
+            paired: list.iter().map(|p| Paired { identity: identity(&p.key, &p.name), key: p.key.clone(), name: p.name.clone(), day: p.paired.get(..10).unwrap_or(&p.paired).into(), fingerprint: p.fingerprint() }).collect(),
             unreadable,
             secure: None,
             files: files_shown(),

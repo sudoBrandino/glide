@@ -153,7 +153,7 @@ final class IdentityProofTests: XCTestCase {
         let disabled = SessionSigner(enabled: false)
         let local = SessionSigner(enabled: true)
         let lines = local.details
-        func text() -> String? { local.viewerDetails(target, at: url) }
+        func text() -> String? { local.viewerDetails(target, at: url, name: "Studio") }
         XCTAssertNil(text())
         try ConfigFile.update(url, defaults: { ViewerConfig() }) { $0.pin(target, key: h, name: "", at: Date()) }
         XCTAssertNil(disabled.viewerDetails(target, at: url))
@@ -170,17 +170,19 @@ final class IdentityProofTests: XCTestCase {
         try ConfigFile.update(url, defaults: { ViewerConfig() }) { _ = try $0.identityKeys.learn(h, hash: v) }
         XCTAssertTrue(text()!.hasPrefix("Second key saved."))
         lines.record(.changed(saved: v), for: h)
-        XCTAssertTrue(text()!.contains("another second key"))
+        XCTAssertTrue(text()!.contains("Studio showed a different second key"))
+        XCTAssertTrue(local.viewerDetails(target, at: url, name: " ")!.contains("The other computer showed a different second key"))
+        XCTAssertTrue(text()!.hasSuffix("both keys were checked."))
         try ConfigFile.update(url, defaults: { ViewerConfig() }) { $0.removeIdentity(for: h) }
         XCTAssertTrue(text()!.hasPrefix("One key."))
-        XCTAssertFalse(text()!.contains("another second key"))
+        XCTAssertFalse(text()!.contains("different second key"))
         XCTAssertTrue(text()!.contains("both keys were checked"))
         withExtendedLifetime((second, other)) {}
         local.disable()
         XCTAssertNotNil(local.ownProblem)
         XCTAssertFalse(text()!.contains("can't be used"))
         try Data("damaged".utf8).write(to: url)
-        XCTAssertEqual(text(), "Couldn't read the saved identity")
+        XCTAssertEqual(text(), "Couldn't read the saved identity.")
     }
 
     func testWorkAndLearning() throws {
@@ -219,7 +221,7 @@ final class IdentityProofTests: XCTestCase {
         bad[2] ^= 1
         try check(bad, [.hash])
         XCTAssertTrue(lines.last?.contains("changed") == true)
-        XCTAssertTrue(route.signer!.viewerDetails(target, at: url)!.contains("another second key"))
+        XCTAssertTrue(route.signer!.viewerDetails(target, at: url)!.contains("different second key"))
         XCTAssertEqual(try ViewerConfig.peerIdentity(for: h, at: url)?.mldsa65, hash)
         route.snapshot = { _ in PeerSnapshot(paired: false, entry: nil) { _, _ in XCTFail("saved"); return false } }
         try check(frame, [.hash, .verify])
