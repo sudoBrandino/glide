@@ -53,6 +53,32 @@ final class OwnSigningKeyTests: XCTestCase {
     }
 
     #if !os(iOS)
+    func testOnlyOldTemporaryFilesForThisRoleAreRemoved() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: dir) }
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let host = try Store.name(.host, x), viewer = try Store.name(.viewer, x)
+        func tmp(_ name: String, _ digit: String) -> URL {
+            dir.appendingPathComponent(name + "." + String(repeating: digit, count: 32) + ".tmp")
+        }
+        let old = tmp(host, "a"), fresh = tmp(host, "b"), other = tmp(viewer, "c")
+        let folder = tmp(host, "d"), link = tmp(host, "e"), malformed = tmp(host, "z")
+        let extra = old.appendingPathExtension("bak")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        for path in [old, other, malformed, extra] {
+            try Data().write(to: path)
+            try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -172800)], ofItemAtPath: path.path)
+        }
+        try Data().write(to: fresh)
+        try fm.createSymbolicLink(at: link, withDestinationURL: other)
+        _ = try Store.file(beside: dir.appendingPathComponent("host-key"), role: .host, xPublic: x)
+        XCTAssertFalse(fm.fileExists(atPath: old.path))
+        for path in [fresh, other, folder, link, malformed, extra] {
+            XCTAssertTrue(fm.fileExists(atPath: path.path))
+        }
+    }
+
     func testDirectorySyncBeforeUse() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)

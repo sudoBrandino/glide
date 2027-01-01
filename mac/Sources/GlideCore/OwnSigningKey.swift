@@ -129,6 +129,26 @@ extension OwnSigningKey {
         return Data(SHA256.hash(data: own.publicKey)).hex
     }
 
+    // Leave a day for other publishers, including older versions. Check
+    // and unlink relative to the same private directory without following links.
+    private static func removeStale(in dir: Int32, beside xFile: URL, role: Role) {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: xFile.deletingLastPathComponent().path) else { return }
+        let start = "\(prefix)\(role.rawValue)-"
+        let cutoff = time(nil) - 86_400
+        func hex(_ s: Substring, _ count: Int) -> Bool {
+            s.utf8.count == count && s.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+        }
+        for name in names where name.hasPrefix(start) {
+            let parts = name.dropFirst(start.count).split(separator: ".", omittingEmptySubsequences: false)
+            guard parts.count == 4, hex(parts[0], 64), parts[1] == "key", hex(parts[2], 32), parts[3] == "tmp" else { continue }
+            var info = stat()
+            guard fstatat(dir, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                  info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
+                  info.st_mtimespec.tv_sec < cutoff else { continue }
+            unlinkat(dir, name, 0)
+        }
+    }
+
     /// Pass HostIdentity.url or ViewerPaths.key, next to the X key already loaded.
     package static func file(beside xFile: URL, role: Role, xPublic: Data, step: (String) -> Void = { _ in }) throws -> Self {
         try file(beside: xFile, role: role, xPublic: xPublic, step: step, syncDirectory: flush)
@@ -143,6 +163,7 @@ extension OwnSigningKey {
         defer { close(dir) }
         var st = stat()
         guard fstat(dir, &st) == 0, st.st_uid == geteuid(), st.st_mode & 0o7777 == 0o700 else { throw Failure.unreadable }
+        if !existingOnly { removeStale(in: dir, beside: xFile, role: role) }
         return try load(name, read: { bytes in
             let fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
             if fd < 0 && errno == ENOENT && !existingOnly { return false }

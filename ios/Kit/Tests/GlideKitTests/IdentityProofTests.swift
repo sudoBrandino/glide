@@ -69,15 +69,16 @@ final class IdentityProofTests: XCTestCase {
             XCTAssertTrue(until(5) { first.log.contains { $0.hasPrefix("over:") } })
             let x = try XCTUnwrap(first.store.load().pinnedKey(for: first.target))
             XCTAssertNil(try ViewerConfig.peerIdentity(for: x, at: first.store.url))
-            for enabled in [false, true] {
+            for (enabled, sentence) in [(false, ""), (true, "The second key was saved in this session."),
+                                        (true, "In this session both keys were checked.")] {
                 let c = Client(mock, identity: viewer, store: first.store, isPad: level == "B", signer: enabled ? signer : SessionSigner(enabled: false))
                 XCTAssertTrue(until(10) { c.frames > 0 }, "\(mock.log) \(c.log)")
                 if enabled {
-                    XCTAssertTrue(signer.viewerDetails(first.target, at: first.store.url)?.contains("both keys were checked") == true)
+                    XCTAssertTrue(signer.viewerDetails(first.target, at: first.store.url)?.hasSuffix(sentence) == true)
                 }
                 c.link.close()
                 XCTAssertTrue(until(5) { c.log.contains { $0.hasPrefix("over:") } })
-                XCTAssertFalse(signer.viewerDetails(first.target, at: first.store.url)?.contains("In this session") == true)
+                XCTAssertFalse(signer.viewerDetails(first.target, at: first.store.url)?.contains("this session") == true)
                 let entry = try ViewerConfig.peerIdentity(for: x, at: c.store.url)
                 if enabled { XCTAssertEqual(entry?.required, false) } else { XCTAssertNil(entry) }
             }
@@ -158,12 +159,15 @@ final class IdentityProofTests: XCTestCase {
         try ConfigFile.update(url, defaults: { ViewerConfig() }) { $0.pin(target, key: h, name: "", at: Date()) }
         XCTAssertNil(disabled.viewerDetails(target, at: url))
         XCTAssertTrue(text()?.hasPrefix("One key.") == true)
-        let other = lines.connected(v, both: true)
-        var first: IdentityDetails.Connection? = lines.connected(h, both: false)
+        let other = lines.connected(v, outcome: .both)
+        var first: IdentityDetails.Connection? = lines.connected(h, outcome: .one)
         XCTAssertFalse(text()!.contains("both keys"))
-        let second = lines.connected(h, both: true, files: true)
+        let second = lines.connected(h, outcome: .both, files: true)
         XCTAssertTrue(text()!.contains("Screen · In this session one key was checked"))
         XCTAssertTrue(text()!.contains("Files · In this session both keys were checked"))
+        withExtendedLifetime(lines.connected(h, outcome: .saved, files: true)) {
+            XCTAssertTrue(text()!.contains("Files · The second key was saved in this session."))
+        }
         XCTAssertNotNil(first)
         first = nil
         XCTAssertFalse(text()!.contains("one key was checked"))
@@ -185,6 +189,20 @@ final class IdentityProofTests: XCTestCase {
         XCTAssertEqual(text(), "Couldn't read the saved identity.")
     }
 
+    func testNonWaitingLockDistinguishesUnsupportedFromBusy() throws {
+        let url = try directory().appendingPathComponent("viewer.json")
+        func attempt(_ error: Int32) throws -> Bool {
+            try ConfigFile.locked(url, wait: false, lockFile: { _, flags in
+                XCTAssertNotEqual(flags & LOCK_NB, 0)
+                errno = error
+                return -1
+            }) { true }
+        }
+        for error in [ENOTSUP, EOPNOTSUPP, ENOLCK] { XCTAssertTrue(try attempt(error)) }
+        XCTAssertThrowsError(try attempt(EWOULDBLOCK))
+        XCTAssertThrowsError(try attempt(EACCES))
+    }
+
     func testWorkAndLearning() throws {
         let url = try directory().appendingPathComponent("viewer.json")
         try ConfigFile.update(url, defaults: { ViewerConfig() }) { $0.pin(target, key: h, name: "", at: Date()) }
@@ -202,12 +220,11 @@ final class IdentityProofTests: XCTestCase {
         XCTAssertEqual(frame.count + 20, 5283)
         var bad = frame
         bad[bad.count - 1] ^= 1
-        let viewerHostProof = frame
-        func check(_ frame: Data, _ expected: [SessionProofs.Work]) throws {
+        func check(_ frame: Data, _ expected: [SessionProofs.Work], _ outcome: IdentityDetails.Outcome = .one) throws {
             work = []
             let attempt = ProofExchange(route: route, h: transcript, viewer: v, host: h, localHost: false) { true }
             _ = try attempt.receive(frame, from: sender)
-            XCTAssertEqual(attempt.checkedBoth, frame == viewerHostProof)
+            XCTAssertEqual(attempt.outcome, outcome)
             XCTAssertEqual(work, expected)
         }
         try check(bad, [.hash, .verify])
@@ -215,8 +232,11 @@ final class IdentityProofTests: XCTestCase {
         XCTAssertNil(try ViewerConfig.peerIdentity(for: h, at: url))
         XCTAssertTrue(lines.last?.contains("busy") == true)
         XCTAssertTrue(route.signer!.viewerDetails(target, at: url)!.contains("couldn't be saved"))
-        try check(frame, [.hash, .verify, .save])
-        try check(frame, [.hash, .verify])
+        try check(frame, [.hash, .verify, .save], .saved)
+        // The first exchange took its snapshot before the other connection saved.
+        _ = try checker.receive(frame, from: sender)
+        XCTAssertEqual(checker.outcome, .one)
+        try check(frame, [.hash, .verify], .both)
         XCTAssertFalse(route.signer!.viewerDetails(target, at: url)!.contains("couldn't be saved"))
         bad[2] ^= 1
         try check(bad, [.hash])
@@ -230,10 +250,12 @@ final class IdentityProofTests: XCTestCase {
         route.snapshot = { _ in throw IdentityKeys.Failure.damagedEntry }
         let damaged = ProofExchange(route: route, h: transcript, viewer: v, host: h, localHost: false) { true }
         XCTAssertEqual(try damaged.receive(frame, from: sender), hash)
+        XCTAssertEqual(damaged.outcome, .one)
         XCTAssertTrue(lines.last?.contains("cannot read") == true)
         route.snapshot = { _ in PeerSnapshot(paired: true, entry: nil) { _, _ in throw WireError.closed } }
         let failed = ProofExchange(route: route, h: transcript, viewer: v, host: h, localHost: false) { true }
         XCTAssertEqual(try failed.receive(frame, from: sender), hash)
+        XCTAssertEqual(failed.outcome, .one)
         XCTAssertTrue(lines.last?.contains("could not save") == true)
         XCTAssertTrue(route.signer!.viewerDetails(target, at: url)!.contains("couldn't be saved: could not write settings"))
     }

@@ -19,11 +19,19 @@ pub(crate) enum Problem {
     Write,
 }
 
+/// What this session established, independent of later settings changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Outcome {
+    One,
+    Saved,
+    Both,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Check {
     peer: Key,
-    both: bool,
+    outcome: Outcome,
     files: bool,
 }
 
@@ -87,10 +95,10 @@ impl Report {
             } else {
                 "Screen · "
             };
-            let sentence = if check.both {
-                "In this session both keys were checked"
-            } else {
-                "In this session one key was checked"
+            let sentence = match check.outcome {
+                Outcome::One => "In this session one key was checked",
+                Outcome::Saved => "The second key was saved in this session",
+                Outcome::Both => "In this session both keys were checked",
             };
             lines.push(format!("{prefix}{sentence}"));
         }
@@ -140,9 +148,9 @@ pub(crate) fn record(role: Role, peer: Key, problem: Option<Problem>) {
 
 pub(crate) struct Session(Role, Check);
 
-pub(crate) fn connected(role: Role, peer: Key, both: bool, files: bool) -> Option<Session> {
+pub(crate) fn connected(role: Role, peer: Key, outcome: Outcome, files: bool) -> Option<Session> {
     ENABLED.then(|| {
-        let check = Check { peer, both, files };
+        let check = Check { peer, outcome, files };
         change(role, |s| s.report.sessions.push(check));
         Session(role, check)
     })
@@ -208,7 +216,7 @@ pub(crate) mod app {
     impl Drop for Link {
         fn drop(&mut self) {
             if let Some(role) = self.role {
-                change(role, |s| remove(s, &self.previous));
+                change(role, |s| self.disconnect(s));
             }
         }
     }
@@ -225,28 +233,34 @@ pub(crate) mod app {
             };
             // A link keeps the role from its hello for its entire lifetime.
             let local = *self.role.get_or_insert(local);
-            change(local, |s| {
-                remove(s, &self.previous);
-                s.failed_links += usize::from(report.failed);
-                let r = &mut s.report;
-                r.sessions.extend_from_slice(&report.sessions);
-                for pair in &self.previous.problems {
-                    if !report.problems.contains(pair) && r.problems.contains(pair) {
-                        r.record(pair.0, None);
-                    }
+            change(local, |s| self.apply(s, report));
+        }
+
+        pub(super) fn disconnect(&self, s: &mut State) {
+            remove(s, &self.previous);
+        }
+
+        pub(super) fn apply(&mut self, s: &mut State, report: Report) {
+            remove(s, &self.previous);
+            s.failed_links += usize::from(report.failed);
+            let r = &mut s.report;
+            r.sessions.extend_from_slice(&report.sessions);
+            for pair in &self.previous.problems {
+                if !report.problems.contains(pair) && r.problems.contains(pair) {
+                    r.record(pair.0, None);
                 }
-                // A new viewer process can succeed after a previous one couldn't save.
-                for check in &report.sessions {
-                    if check.both && !self.previous.sessions.contains(check) && !report.problems.iter().any(|(key, _)| *key == check.peer) {
-                        r.record(check.peer, None);
-                    }
+            }
+            // A new viewer process can succeed after a previous one couldn't save.
+            for check in &report.sessions {
+                if check.outcome != Outcome::One && !self.previous.sessions.contains(check) && !report.problems.iter().any(|(key, _)| *key == check.peer) {
+                    r.record(check.peer, None);
                 }
-                for pair in &report.problems {
-                    if !self.previous.problems.contains(pair) {
-                        r.record(pair.0, Some(pair.1.clone()));
-                    }
+            }
+            for pair in &report.problems {
+                if !self.previous.problems.contains(pair) {
+                    r.record(pair.0, Some(pair.1.clone()));
                 }
-            });
+            }
             self.previous = report;
         }
     }
@@ -255,13 +269,19 @@ pub(crate) mod app {
 #[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop"), test))]
 pub(crate) const OWN_PROBLEM: &str = "Identity · This computer's second key can't be used.";
 
-#[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop"), test))]
+#[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop")))]
 pub(crate) fn own_problem(role: Role) -> Option<&'static str> {
     if !ENABLED {
         return None;
     }
-    let s = state(role);
-    (s.report.failed || s.failed_links > 0).then_some(OWN_PROBLEM)
+    state(role).own_problem()
+}
+
+#[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop"), test))]
+impl State {
+    fn own_problem(&self) -> Option<&'static str> {
+        (self.report.failed || self.failed_links > 0).then_some(OWN_PROBLEM)
+    }
 }
 
 pub(crate) fn viewer(id: &str, name: &str, path: &std::path::Path) -> Option<String> {
@@ -313,23 +333,28 @@ pub(crate) mod tests {
         let mut cases = vec![("one", r.line(peer, name, Ok(None))), ("saved", r.line(peer, name, Ok(saved)))];
         r.sessions.push(Check {
             peer,
-            both: true,
+            outcome: Outcome::Both,
             files: false,
         });
         cases.push(("both-checked", r.line(peer, name, Ok(saved))));
+        r.sessions[0].outcome = Outcome::Saved;
+        cases.push(("just-saved", r.line(peer, name, Ok(saved))));
+        r.sessions[0].outcome = Outcome::One;
         r.record(peer, Some(Problem::Busy));
         cases.push(("unsaved", r.line(peer, name, Ok(None))));
-        r.sessions[0].both = false;
         r.record(peer, None);
         cases.push(("one-checked", r.line(peer, name, Ok(saved))));
         r.record(peer, Some(Problem::Changed(digest)));
         cases.push(("changed", r.line(peer, name, Ok(saved))));
         r.sessions.push(Check {
             peer,
-            both: true,
+            outcome: Outcome::Both,
             files: true,
         });
         cases.push(("concurrent", r.line(peer, name, Ok(saved))));
+        r.record(peer, None);
+        r.sessions[1].outcome = Outcome::Saved;
+        cases.push(("concurrent-save", r.line(peer, name, Ok(saved))));
         cases
     }
 
@@ -343,7 +368,9 @@ pub(crate) mod tests {
         assert!(line("one").contains("One key."));
         assert!(line("one-checked").contains("Second key saved."));
         assert!(line("unsaved").contains("couldn't be saved: settings busy"));
-        assert!(line("unsaved").contains("both keys were checked"));
+        assert!(line("unsaved").ends_with("In this session one key was checked."));
+        assert!(line("just-saved").ends_with("The second key was saved in this session."));
+        assert!(line("concurrent-save").contains("Files · The second key was saved in this session."));
         assert!(line("changed").contains("Studio showed a different second key"));
         assert!(!line("changed").contains("both keys"));
         assert!(line("concurrent").contains("Screen · In this session one key was checked"));
@@ -353,7 +380,7 @@ pub(crate) mod tests {
         r.record(a, Some(Problem::Changed(b)));
         r.sessions.push(Check {
             peer: a,
-            both: true,
+            outcome: Outcome::Both,
             files: false,
         });
         assert!(!r.line(b, "", Ok(None)).contains("session"));
@@ -367,16 +394,19 @@ pub(crate) mod tests {
         let mut r = Report::default();
         r.sessions.push(Check {
             peer,
-            both: true,
+            outcome: Outcome::Both,
             files: false,
         });
-        let msg = Msg::IdentityStatus { report: r.clone() };
-        assert_eq!(crate::ipc::parse(msg.encode().trim()).unwrap(), msg);
+        for outcome in [Outcome::One, Outcome::Saved, Outcome::Both] {
+            r.sessions[0].outcome = outcome;
+            let msg = Msg::IdentityStatus { report: r.clone() };
+            assert_eq!(crate::ipc::parse(msg.encode().trim()).unwrap(), msg);
+        }
         let count = || state(Role::Viewer).report.sessions.iter().filter(|s| s.peer == peer).count();
         let mut first = app::Link::default();
         first.update(crate::ipc::Role::Session, r.clone());
         let mut second = app::Link::default();
-        r.sessions[0].both = false;
+        r.sessions[0].outcome = Outcome::One;
         second.update(crate::ipc::Role::Session, r.clone());
         assert_eq!(count(), if ENABLED { 2 } else { 0 });
         drop(first);
@@ -389,43 +419,37 @@ pub(crate) mod tests {
 
     #[test]
     fn signing_warning_tracks_each_live_link_and_the_local_process() {
-        use crate::ipc::Role::{Agent, Session};
-
         let failure = || Report { failed: true, ..Report::default() };
-        let warning = ENABLED.then_some(OWN_PROBLEM);
-        for (remote, local) in [(Session, Role::Viewer), (Agent, Role::Host)] {
-            for failed_first in [true, false] {
-                let mut broken = app::Link::default();
-                let mut healthy = app::Link::default();
-                if failed_first {
-                    broken.update(remote, failure());
-                    healthy.update(remote, Report::default());
-                } else {
-                    healthy.update(remote, Report::default());
-                    broken.update(remote, failure());
-                }
-                assert_eq!(own_problem(local), warning);
-                assert!(!state(local).report.failed);
-                broken.update(remote, failure());
-                drop(broken);
-                assert_eq!(own_problem(local), None);
-
-                let mut other = app::Link::default();
-                other.update(remote, failure());
-                healthy.update(remote, failure());
-                drop(other);
-                assert_eq!(own_problem(local), warning);
-                healthy.update(remote, Report::default());
-                assert_eq!(own_problem(local), None);
+        for failed_first in [true, false] {
+            let mut state = State::default();
+            let mut broken = app::Link::default();
+            let mut healthy = app::Link::default();
+            if failed_first {
+                broken.apply(&mut state, failure());
+                healthy.apply(&mut state, Report::default());
+            } else {
+                healthy.apply(&mut state, Report::default());
+                broken.apply(&mut state, failure());
             }
+            assert_eq!(state.own_problem(), Some(OWN_PROBLEM));
+            assert!(!state.report.failed);
+            broken.apply(&mut state, failure());
+            broken.disconnect(&mut state);
+            assert_eq!(state.own_problem(), None);
 
-            failed(local);
-            let mut link = app::Link::default();
-            link.update(remote, Report::default());
-            assert_eq!(own_problem(local), warning);
-            drop(link);
-            assert_eq!(own_problem(local), warning);
-            state(local).report.failed = false;
+            let mut other = app::Link::default();
+            other.apply(&mut state, failure());
+            healthy.apply(&mut state, failure());
+            other.disconnect(&mut state);
+            assert_eq!(state.own_problem(), Some(OWN_PROBLEM));
+            healthy.apply(&mut state, Report::default());
+            assert_eq!(state.own_problem(), None);
+
+            state.report.failed = true;
+            healthy.apply(&mut state, Report::default());
+            assert_eq!(state.own_problem(), Some(OWN_PROBLEM));
+            healthy.disconnect(&mut state);
+            assert_eq!(state.own_problem(), Some(OWN_PROBLEM));
         }
     }
 

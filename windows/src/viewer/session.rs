@@ -1484,7 +1484,7 @@ pub(crate) fn session_thread(mut s: Session) {
         }
         let start = now_us();
         let clock = conn.clock.clone();
-        let identity = crate::identity_details::connected(crate::own_key::Role::Viewer, conn.host_key, conn.checked_both, false);
+        let identity = crate::identity_details::connected(crate::own_key::Role::Viewer, conn.host_key, conn.identity_check, false);
         let reason = run_connection(s, conn, sk);
         drop(identity);
         redial.disconnected(start, clock.lock().unwrap().last_pong_us);

@@ -93,7 +93,7 @@ public final class SecureChannel: @unchecked Sendable {
     package private(set) var proofRefusal: AuthCode?
     package private(set) var exchangedProofs = false
     private var identityPeer: Data?
-    private var checkedBoth = false
+    private var identityCheck = IdentityDetails.Outcome.one
     private var identitySession: IdentityDetails.Connection?
 
     /// Called only for the chosen channel, after accepting or sending ServerHello.
@@ -101,7 +101,7 @@ public final class SecureChannel: @unchecked Sendable {
         guard let signer = proofs.signer, let peer = identityPeer else { return }
         sendLock.withLock {
             guard !closed, !finishing, identitySession == nil else { return }
-            identitySession = signer.details.connected(peer, both: checkedBoth, files: files)
+            identitySession = signer.details.connected(peer, outcome: identityCheck, files: files)
         }
     }
 
@@ -694,7 +694,7 @@ public final class SecureChannel: @unchecked Sendable {
                 return
             }
             let hash = try proof.receive(pt, from: sender)
-            checkedBoth = proof.checkedBoth
+            identityCheck = proof.outcome
             exchangedProofs = true
             if case .viewer = sender {
                 guard stillAdmitted() else { throw ProofExchange.Failure.unpaired }

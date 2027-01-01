@@ -8,6 +8,7 @@ use crate::handshake::{
     commitment, fingerprint, read_msg2_frame, sas_code, sas_text, HsError, ViewerHandshake, HOST_PREAMBLE_LEN, VIEWER_FLAG_PAIR_REQUEST,
 };
 use crate::identity::Identity;
+use crate::identity_details::Outcome;
 use crate::identity_proof::{self as proof, Incoming, Transcript};
 use crate::own_key::Role;
 use crate::protocol::{ClientMsg, HostMsg, VideoConfig};
@@ -651,8 +652,8 @@ pub struct Connection {
     pub clock: Arc<Mutex<ClockSync>>,
     /// The host's static public key (equal to the pin, or newly paired).
     pub host_key: [u8; 32],
-    /// This viewer verified the second signature on this connection.
-    pub checked_both: bool,
+    /// Which identity keys the viewer could check on this connection.
+    pub(crate) identity_check: Outcome,
     /// This connection completed a pairing: the caller pins `host_key` for the target.
     pub paired: bool,
     /// No key was pinned for the target, but this one is for another address: the caller pins it here too (`pins`).
@@ -1560,7 +1561,7 @@ impl Connection {
             stream.write_all(&sealer.seal(&hello.encode())).map_err(after_answer)?;
         }
 
-        let mut checked_both = false;
+        let mut identity_check = Outcome::One;
         if let Some((signer, transcript, entry)) = exchange {
             match read_host_proof(timed(&mut reader, preauth), &mut opener)? {
                 Incoming::Refusal(code) => return Err(ConnectError::Rejected(code)),
@@ -1568,7 +1569,7 @@ impl Connection {
                     if turn.is_over() {
                         return Err(Turn::too_late());
                     }
-                    checked_both = signer.check(&transcript, &frame, entry, Role::Viewer, preauth).map_err(proof_error)?.1;
+                    identity_check = signer.check(&transcript, &frame, entry, Role::Viewer, preauth).map_err(proof_error)?.1;
                 }
             }
         }
@@ -1604,7 +1605,7 @@ impl Connection {
             config,
             clock: Arc::new(Mutex::new(ClockSync::default())),
             host_key,
-            checked_both,
+            identity_check,
             paired: pairing,
             known: verdict == crate::pins::Verdict::Known,
             udp_video: matches!(hello, ClientMsg::ClientHello { codec_caps, .. } if codec_caps & crate::protocol::CAP_UDP_VIDEO != 0),
@@ -1626,7 +1627,7 @@ impl Connection {
             config: VideoConfig { width: 0, height: 0, codec: crate::protocol::Codec::H264, chroma: 0, color: 0, scale: 1.0 },
             clock: Arc::new(Mutex::new(ClockSync::default())),
             host_key: [0; 32],
-            checked_both: false,
+            identity_check: Outcome::One,
             paired: false,
             known: false,
             udp_video: true,

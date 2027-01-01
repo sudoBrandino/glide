@@ -452,8 +452,9 @@ fn ordinary_identity_transcripts() {
             if changed {
                 p.entry = Some(crate::peer_identity::PeerIdentity { mldsa65: [0; 32], required: true });
             }
-            let (hash, both) = checker.check(&t, &frame, Some(p), local, Instant::now() + Duration::from_secs(5)).unwrap();
-            assert_eq!(both, !last || error.is_empty(), "{}", s["name"]);
+            let (hash, outcome) = checker.check(&t, &frame, Some(p), local, Instant::now() + Duration::from_secs(5)).unwrap();
+            use crate::identity_details::Outcome;
+            assert_eq!(outcome, if !last || error.is_empty() { Outcome::Saved } else { Outcome::One }, "{}", s["name"]);
             let saved = checker.pairing(local, peer).unwrap().entry;
             assert_eq!(checker.counts.checks.load(Relaxed), usize::from(!changed));
             assert_eq!(saved.map(|p| (p.mldsa65, p.required)), (!last || error.is_empty()).then_some((hash, false)), "{}", s["name"]);

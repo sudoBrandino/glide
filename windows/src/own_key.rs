@@ -2,9 +2,7 @@
 
 use crate::mldsa::SigningKey;
 use sha2::{Digest, Sha256};
-#[cfg(any(windows, test))]
-use std::fs;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use zeroize::Zeroizing;
@@ -18,14 +16,42 @@ pub(crate) enum Role {
 }
 
 impl Role {
-    fn name(self, public: &[u8; 32]) -> String {
+    fn prefix(self) -> String {
         let role = match self {
             Self::Host => "host",
             Self::Viewer => "viewer",
         };
-        let ext = if cfg!(windows) { "dpapi" } else { "key" };
-        format!("{PREFIX}{role}-{}.{ext}", crate::util::hex(&Sha256::digest(public)))
+        format!("{PREFIX}{role}-")
     }
+
+    fn name(self, public: &[u8; 32]) -> String {
+        format!("{}{}.{}", self.prefix(), crate::util::hex(&Sha256::digest(public)), EXT)
+    }
+}
+
+const EXT: &str = if cfg!(windows) { "dpapi" } else { "key" };
+
+// Leave a day for a concurrent publisher, including older versions that
+// don't take a lock. Never run this from the updater's read-only check.
+fn remove_stale(dir: &Path, folder: &Directory, role: Role) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    let prefix = role.prefix();
+    let hex = |s: &str, len| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(rest) = name.strip_prefix(&prefix) else { continue };
+        let Some((hash, rest)) = rest.split_once('.') else { continue };
+        let Some((ext, rest)) = rest.split_once('.') else { continue };
+        let Some(nonce) = rest.strip_suffix(".tmp") else { continue };
+        if ext == EXT && hex(hash, 64) && hex(nonce, 32) && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = folder.remove_if_stale(name);
+        }
+    }
+}
+
+fn stale(m: &fs::Metadata) -> bool {
+    m.is_file() && m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() >= 86_400)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -93,6 +119,7 @@ fn load_with_sync(
     let name = role.name(public);
     // The X key already has a directory. Don't create one for a missing identity.
     let folder = Directory::open(dir, true).map_err(|_| Failure::Unreadable)?;
+    remove_stale(dir, &folder, role);
     let ((mut seed, file), how) = if let Some(record) = read(&folder, &name, true)? {
         (record, Loaded::Existing)
     } else {
@@ -178,6 +205,17 @@ impl Directory {
         Ok(())
     }
 
+    fn remove_if_stale(&self, name: &str) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let file = self.file(name, false)?;
+        let m = file.metadata()?;
+        // SAFETY: geteuid takes no arguments. The directory is private to this user.
+        if m.uid() == unsafe { libc::geteuid() } && stale(&m) {
+            self.remove(name);
+        }
+        Ok(())
+    }
+
     fn remove(&self, tmp: &str) {
         use std::os::fd::AsRawFd;
         if let Ok(tmp) = std::ffi::CString::new(tmp) {
@@ -221,6 +259,41 @@ impl Directory {
         // SAFETY: both paths are terminated and live through the move. No replacement.
         unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVEFILE_WRITE_THROUGH) }
             .map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xffff))
+    }
+
+    fn remove_if_stale(&self, name: &str) -> io::Result<()> {
+        use std::os::windows::{fs::{MetadataExt, OpenOptionsExt}, io::AsRawHandle};
+        use windows::core::PWSTR;
+        use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
+        use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT};
+        use windows::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
+        use windows::Win32::Storage::FileSystem::{
+            DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES, FileDispositionInfo, READ_CONTROL, SetFileInformationByHandle,
+        };
+        // Exclusive access also skips an open writer. Check and delete by
+        // handle so a path change cannot redirect the deletion.
+        let file = OpenOptions::new().access_mode((READ_CONTROL | FILE_READ_ATTRIBUTES | DELETE).0)
+            .share_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(self.0.join(name))?;
+        let m = file.metadata()?;
+        if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 || !stale(&m) {
+            return Ok(());
+        }
+        let me = crate::win::pipe::current_user_sid().map_err(io::Error::other)?;
+        let handle = HANDLE(file.as_raw_handle());
+        let (mut owner, mut sd, mut sid) = (PSID::default(), PSECURITY_DESCRIPTOR::default(), PWSTR::null());
+        // SAFETY: the handle stays open. The owner lives in sd until LocalFree.
+        unsafe {
+            GetSecurityInfo(handle, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, Some(&mut owner), None, None, None, Some(&mut sd)).ok()?;
+            let mine = !owner.0.is_null() && ConvertSidToStringSidW(owner, &mut sid).is_ok() && sid.to_string().is_ok_and(|s| s == me);
+            let _ = LocalFree(Some(HLOCAL(sid.0.cast())));
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+            if mine {
+                let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+                SetFileInformationByHandle(handle, FileDispositionInfo, (&raw const info).cast(), std::mem::size_of_val(&info) as u32)?;
+            }
+        }
+        Ok(())
     }
 
     fn remove(&self, tmp: &str) {
