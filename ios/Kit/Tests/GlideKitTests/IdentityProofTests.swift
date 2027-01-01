@@ -223,7 +223,7 @@ final class IdentityProofTests: XCTestCase {
         XCTAssertEqual(try ViewerConfig.peerIdentity(for: h, at: url)?.mldsa65, hash)
         route.snapshot = { _ in PeerSnapshot(paired: false, entry: nil) { _, _ in XCTFail("saved"); return false } }
         try check(frame, [.hash, .verify])
-        XCTAssertFalse(route.signer!.viewerDetails(target, at: url)!.contains("couldn't be saved"))
+        XCTAssertTrue(route.signer!.viewerDetails(target, at: url)!.contains("couldn't be saved: pairing or settings unavailable"))
         XCTAssertTrue(lines.last?.contains("pairing missing") == true)
         route.snapshot = { _ in throw IdentityKeys.Failure.damagedEntry }
         let damaged = ProofExchange(route: route, h: transcript, viewer: v, host: h, localHost: false) { true }
@@ -233,6 +233,7 @@ final class IdentityProofTests: XCTestCase {
         let failed = ProofExchange(route: route, h: transcript, viewer: v, host: h, localHost: false) { true }
         XCTAssertEqual(try failed.receive(frame, from: sender), hash)
         XCTAssertTrue(lines.last?.contains("could not save") == true)
+        XCTAssertTrue(route.signer!.viewerDetails(target, at: url)!.contains("couldn't be saved: could not write settings"))
     }
 
     private func channel(_ route: SessionProofs, key: Data, deadline: TimeInterval = .infinity) -> SecureChannel {
