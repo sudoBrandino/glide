@@ -65,7 +65,11 @@ __declspec(dllexport) UINT __stdcall CloseGlide(MSIHANDLE install) {
     (void)install;
     WCHAR dir[32768];
     if (!folder(dir, sizeof(dir))) return ERROR_INSTALL_FAILURE;
-    DWORD closing = 1;
+    // An interrupted uninstall must not permanently disable a working app.
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    ULARGE_INTEGER ticks = { .LowPart = now.dwLowDateTime, .HighPart = now.dwHighDateTime };
+    DWORD closing = (DWORD)(ticks.QuadPart / 10000000ULL - 11644473600ULL);
     if (RegSetKeyValueW(HKEY_LOCAL_MACHINE, installer, L"Removing", REG_DWORD, &closing, sizeof(closing)))
         return ERROR_INSTALL_FAILURE;
     ULONGLONG start = GetTickCount64();
@@ -93,7 +97,8 @@ __declspec(dllexport) UINT __stdcall RemoveGlideRun(MSIHANDLE install) {
         WCHAR *p = value;
         if (*p == L'"') {
             WCHAR *end = wcschr(++p, L'"');
-            if (end) *end = 0;
+            if (end && (!end[1] || end[1] == L' ' || end[1] == L'\t')) *end = 0;
+            else p = value;
         }
         if (same(p, exe)) RegDeleteKeyValueW(user, run, L"Glide");
     }

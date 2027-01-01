@@ -24,7 +24,8 @@ pub(crate) fn on_uninstall(close: impl FnOnce() + Send + 'static) {
         return;
     }
     std::thread::spawn(move || loop {
-        if registry_dword(HKEY_LOCAL_MACHINE, INSTALLER, w!("Removing")) == Some(1) && msi_installed(&exe) {
+        let removing = registry_dword(HKEY_LOCAL_MACHINE, INSTALLER, w!("Removing"));
+        if removing.is_some_and(|t| crate::update::now().abs_diff(u64::from(t)) < 30) && msi_installed(&exe) {
             close();
             return;
         }
@@ -67,11 +68,12 @@ pub(super) fn watch() {
             continue;
         }
         let Some(version) = crate::update::version_of(exe) else { continue };
-        if !migrate::msi_version_ready(crate::update::running(), &version) {
+        let installed = registry_string(HKEY_LOCAL_MACHINE, INSTALLER, w!("Version"));
+        if installed.as_deref() != version.split('-').next() || !migrate::msi_version_ready(crate::update::running(), &version) {
             continue;
         }
         let mut st = state();
-        if st.replacement.as_mut().is_some_and(|p| matches!(p.try_wait(), Ok(None))) {
+        if st.replacement.as_mut().is_some_and(|(_, p)| matches!(p.try_wait(), Ok(None))) {
             continue;
         }
         if !migrate::msi_handover(original, product(exe).as_deref(), &current, ready(), switch::idle(&st)) {
@@ -83,7 +85,7 @@ pub(super) fn watch() {
         }
         // Keep the handle under the same lock as answer, even for a fast child.
         match cmd.env(RESTART, "1").spawn() {
-            Ok(child) => st.replacement = Some(child),
+            Ok(child) => st.replacement = Some((current, child)),
             Err(e) => crate::viewer_log!("couldn't start the installed Glide: {e}"),
         }
     });
@@ -92,15 +94,17 @@ pub(super) fn watch() {
 /// Only the child we just started can request this handover. Keep the old
 /// window and supervisor if startup failed or the host declined to stop.
 pub(super) fn answer(c: &Conn) -> bool {
-    let ours = state().replacement.as_mut().is_some_and(|p| p.id() == c.peer_pid && matches!(p.try_wait(), Ok(None)));
+    let ours = state().replacement.as_mut().is_some_and(|(_, p)| p.id() == c.peer_pid && matches!(p.try_wait(), Ok(None)));
     if !ours {
         return false;
     }
-    if !ready() || !switch::reserve() {
+    let current = product(&app().exe);
+    let checked = state().replacement.as_ref().is_some_and(|(code, _)| Some(code) == current.as_ref());
+    if !checked || !ready() || !switch::reserve() {
         let _ = c.send(&Msg::HandOverReply { accepted: false, busy: true });
         return true;
     }
-    let accepted = retire_host();
+    let accepted = retire_host() && ready() && product(&app().exe) == current;
     let sent = c.send(&Msg::HandOverReply { accepted, busy: !accepted });
     if accepted && sent.is_ok() {
         switch::complete();
@@ -110,21 +114,22 @@ pub(super) fn answer(c: &Conn) -> bool {
 }
 
 fn retire_host() -> bool {
-    let conn = {
+    let (conn, owned) = {
         let st = state();
         let Some(c) = &st.agent_conn else { return st.agent.is_none() };
-        if st.agent.as_ref().is_none_or(|a| a.child.id() != c.peer_pid) {
-            return false;
-        }
-        c.clone()
+        (c.clone(), st.agent.as_ref().is_some_and(|a| a.child.id() == c.peer_pid))
     };
+    // After an app crash the host reconnects, without a Child handle.
+    if !owned && !pipe::process_exe_path(conn.peer_pid).is_ok_and(|p| crate::setup::same_path(&p, &app().exe)) {
+        return false;
+    }
     if conn.send(&Msg::HandOver {}).is_err() {
         return false;
     }
     // Even a very slow host is never killed for an upgrade.
     let end = Instant::now() + Duration::from_secs(10);
     while Instant::now() < end {
-        if state().agent.as_mut().is_some_and(|a| matches!(a.child.try_wait(), Ok(Some(_)))) {
+        if (!owned && conn.is_closed()) || (owned && state().agent.as_mut().is_some_and(|a| matches!(a.child.try_wait(), Ok(Some(_))))) {
             return true;
         }
         std::thread::sleep(Duration::from_millis(100));

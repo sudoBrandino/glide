@@ -308,6 +308,13 @@ carries over because the code requirement doesn't change between releases. The W
 fixed UpgradeCode makes every release replace the previous one (MajorUpgrade); keep the same
 properties, or none (they are remembered).
 
+On Windows, the running app waits for the MSI to commit and for host sessions, viewer
+windows, file connections and pairing to finish. It starts the installed copy in the
+same user's session, keeping a background app in the notification area. The MSI never
+starts Glide as SYSTEM. A failed upgrade leaves the old app running. When upgrading
+from a release without this handover (including 1.1.1), or if Glide was started as
+administrator, quit and reopen Glide as a normal user once everyone has disconnected.
+
 **Windows Secure Screens.** Deploy the complete newer all-users MSI over the existing install
 so it can preserve access. Leave *Uninstall* unchecked for supersedence. The MSI doesn't
 support repair or modification. Don't replace individual programs with files from the ZIP.
@@ -345,7 +352,18 @@ $p = Get-ChildItem HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall |
 Start-Process msiexec.exe -Wait -ArgumentList "/x $($p.PSChildName) /qn"
 ```
 
-This removes the programs, shortcuts, firewall rules, sign-in entries and the policy values the
+Uninstalling ends connections. Before removing files, the MSI asks the installed Glide
+to close in every Windows session, including on a silent uninstall as SYSTEM. It gives
+the host up to 15 seconds to release input, restore the display and close files, then
+ends remaining processes from that installation. Other copies stay open.
+
+The MSI removes its machine-wide sign-in entry. It also removes the uninstalling user's
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Glide` if it points to that
+`Glide.exe` and the hive is accessible. It leaves other profiles alone. A deployment
+as SYSTEM can therefore leave stale per-user entries. Remove those at the next user
+sign-in after checking the target.
+
+Uninstalling removes the programs, shortcuts, firewall rules and the policy values the
 MSI wrote (values set by Group Policy or Intune stay until the policy is removed). Each user's
 `%APPDATA%\Glide` (settings, keys, enrollment) and `HKCU\Software\Glide` are left behind; delete them if needed, and revoke the
 devices in the console.

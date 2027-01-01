@@ -169,7 +169,9 @@ struct State {
     #[cfg(feature = "secure-screens")]
     guided_pid: Option<u32>,
     switch_complete: bool,
-    replacement: Option<Child>,
+    replacement: Option<(String, Child)>,
+    /// An older installed host reconnected after the window restarted.
+    older_host: bool,
 }
 
 struct App {
@@ -342,6 +344,7 @@ pub fn main(mut l: AppLaunch) -> ExitCode {
         ensure_supervisor();
         (plan, false)
     };
+    // A tray restart is not a sign-in, even if sign-in normally opens a window.
     let mut act = app_args::activation(l, !restarting, plan.open_at_signin);
     if switched {
         if l.background && !act.show_main && !act.this_computer && !migrate::keep_running(plan.allow_control || plan.open_at_signin, false, 0) {
@@ -1360,8 +1363,11 @@ fn hello(c: &Arc<Conn>, role: Role, id: Option<String>, version: &str) {
             }
             st.status = None;
             st.agent_note = None;
-            // An agent from another version (Glide was updated while it ran): replace it.
-            let stop = version != env!("CARGO_PKG_VERSION") || !st.allow;
+            // The window may have crashed during an upgrade. A surviving MSI
+            // host must still make its own idle decision before it leaves.
+            let different = version != env!("CARGO_PKG_VERSION");
+            st.older_host = app().product.is_some() && crate::update::version::older(version, crate::update::running());
+            let stop = (different && app().product.is_none()) || !st.allow;
             drop(st);
             if stop {
                 let _ = c.send(&Msg::Quit {});
@@ -1416,7 +1422,7 @@ fn from_agent(c: &Arc<Conn>, m: Msg) {
             if status.key.is_empty() {
                 return;
             }
-            let pair = {
+            let (pair, older) = {
                 let mut st = state();
                 // A replaced agent may still have messages queued. Its status cannot
                 // prove the new agent healthy or make the current session look idle.
@@ -1428,10 +1434,12 @@ fn from_agent(c: &Arc<Conn>, m: Msg) {
                     a.startup.ready(now);
                 }
                 st.status = Some((status, now));
-                std::mem::take(&mut st.pending_pair) && st.allow
+                (std::mem::take(&mut st.pending_pair) && st.allow, st.older_host && switch::idle(&st))
             };
             if pair {
                 let _ = c.send(&Msg::OpenPairing {});
+            } else if older && pipe::process_exe_path(c.peer_pid).is_ok_and(|p| crate::setup::same_path(&p, &app().exe)) {
+                let _ = c.send(&Msg::HandOver {});
             }
             post(WM_REFRESH);
         }

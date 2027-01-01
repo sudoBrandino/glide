@@ -72,7 +72,7 @@
     <InstallExecuteSequence>
       <Custom Action="CloseGlide" Before="RemoveGlideRun" Condition='REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE' />
       <Custom Action="RemoveGlideRun" Before="RemoveRegistryValues" Condition='REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE' />
-      <Custom Action="GlideReady" Before="InstallFinalize" Condition='NOT Installed AND NOT REMOVE' />
+      <Custom Action="GlideReady" Before="InstallFinalize" Condition='NOT REMOVE' />
     </InstallExecuteSequence>
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 

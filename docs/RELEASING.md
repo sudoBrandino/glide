@@ -128,7 +128,9 @@ script downloads them from nuget.org, checks their SHA-512 against
 `packaging/windows/wix/packages.sha512` (the hashes nuget.org's catalog lists), installs the tool
 from that local folder only, and loads the extension DLL from its verified package. To update WiX,
 change the version in the script and record the new hashes after checking them against the
-catalog (`packageHash`, base64 SHA-512). It needs Windows and the .NET SDK, so the release
+catalog (`packageHash`, base64 SHA-512). The builder also uses x64 MinGW-w64 (`gcc.exe` on
+PATH) to compile the embedded install and uninstall actions from `wix/lifecycle.c`.
+It needs Windows and the .NET SDK, so the release
 workflow runs it in the `windows` job, after the exes are signed (the MSI embeds them) and before
 the MSI itself is signed. For a local rehearsal, run these commands from the repository root
 in Git Bash on a Windows build machine with the MinGW toolchain.
