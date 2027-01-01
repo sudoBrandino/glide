@@ -36,7 +36,7 @@ private struct UpdateVectors: Decodable {
     let keys: String, cases: [Case], messages: [Message], versions_in_order: [String], not_versions: [String]
 }
 
-/// An ML-DSA-65 key for tests. Glide can only check such signatures, macOS 26 also makes them.
+/// An ML-DSA-65 key for tests. Use CryptoKit as an independent signer on macOS 26.
 private struct Partner {
     let key: Data, sign: (Data) -> Data
 
@@ -198,8 +198,8 @@ private func signatureTests(_ dir: URL, _ paired: UpdateVectors.Paired) throws {
     for group in vectors.testGroups {
         let key = Data(hex: group.publicKey)!
         for test in group.tests {
-            let valid = UpdateSignature65.verify(publicKey: key, message: Data(hex: test.msg)!,
-                                                 context: Data(hex: test.ctx ?? "")!, signature: Data(hex: test.sig)!)
+            let valid = GlideMLDSA65.verify(publicKey: key, message: Data(hex: test.msg)!,
+                                            context: Data(hex: test.ctx ?? "")!, signature: Data(hex: test.sig)!)
             if (valid ? "valid" : "invalid") != test.result { wrong.append(test.tcId) }
             count += 1
         }
@@ -215,9 +215,9 @@ private func signatureTests(_ dir: URL, _ paired: UpdateVectors.Paired) throws {
         let lines = c.data.split(separator: 10, maxSplits: 1)
         let sig = Data(base64Encoded: lines[0].dropFirst(list.count + 1))!
         let message = lines[1]
-        check(UpdateSignature65.verify(publicKey: key, message: message, context: list, signature: sig)
-              && !UpdateSignature65.verify(publicKey: key, message: message, context: proof, signature: sig)
-              && !UpdateSignature65.verify(publicKey: key, message: message.dropLast(), context: list, signature: sig),
+        check(GlideMLDSA65.verify(publicKey: key, message: message, context: list, signature: sig)
+              && !GlideMLDSA65.verify(publicKey: key, message: message, context: proof, signature: sig)
+              && !GlideMLDSA65.verify(publicKey: key, message: message.dropLast(), context: list, signature: sig),
               "ML-DSA-65 covers the whole inner file and its context: \(c.name)")
     }
     let pair = paired.proofs.first { $0.good && $0.keys == "AB" }!
@@ -228,8 +228,8 @@ private func signatureTests(_ dir: URL, _ paired: UpdateVectors.Paired) throws {
         let fields = line.split(separator: 32)
         let sig = Data(base64Encoded: fields[1])!
         check(Data(base64Encoded: fields[0]) == key.ed25519
-              && UpdateSignature65.verify(publicKey: key.mldsa65, message: key.ed25519, context: proof, signature: sig)
-              && !UpdateSignature65.verify(publicKey: key.mldsa65, message: key.ed25519, context: list, signature: sig),
+              && GlideMLDSA65.verify(publicKey: key.mldsa65, message: key.ed25519, context: proof, signature: sig)
+              && !GlideMLDSA65.verify(publicKey: key.mldsa65, message: key.ed25519, context: list, signature: sig),
               "ML-DSA-65 proof for \(name) covers the raw Ed25519 key")
     }
 }

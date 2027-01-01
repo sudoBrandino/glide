@@ -143,7 +143,7 @@ import Testing
             let fields = proofs[i].split(separator: " ").map(String.init)
             try #require(fields.count == 2 && fields[0] == k.ed25519)
             let ed = try #require(Data(base64Encoded: k.ed25519)), sig = try #require(Data(base64Encoded: fields[1]))
-            #expect(UpdateSignature65.verify(publicKey: ml, message: ed, context: Data("glide-update-pair-v1".utf8), signature: sig))
+            #expect(GlideMLDSA65.verify(publicKey: ml, message: ed, context: Data("glide-update-pair-v1".utf8), signature: sig))
         }
     }
 

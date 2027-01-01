@@ -18,7 +18,7 @@ struct Key {
 
 impl Key {
     fn verifies(&self, data: &[u8], context: &[u8], signature: &[u8]) -> bool {
-        base64(self.ml.as_bytes()).is_some_and(|key| super::mldsa::verify(&key, data, context, signature))
+        base64(self.ml.as_bytes()).is_some_and(|key| crate::mldsa::verify(&key, data, context, signature))
     }
 }
 

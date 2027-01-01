@@ -115,7 +115,7 @@ public struct UpdateKeys: Sendable {
             guard found.count < 2, parts.count == 3, let k = UpdateList.base64(parts[1]), k.count == 32, validPoint(k),
                   !found.contains(where: { $0.ed25519 == k }), names.insert(parts[0]).inserted,
                   (try? Curve25519.Signing.PublicKey(rawRepresentation: k)) != nil else { return nil }
-            guard let partner = UpdateList.base64(parts[2]), partner.count == UpdateSignature65.publicKeySize,
+            guard let partner = UpdateList.base64(parts[2]), partner.count == GlideMLDSA65.publicKeySize,
                   !found.contains(where: { $0.partner == partner }) else { return nil }
             found.append(Key(label: parts[0], ed25519: k, partner: partner))
         }
@@ -215,7 +215,7 @@ public struct UpdateKeys: Sendable {
         guard let k = keys.first(where: {
             !withdrawn.contains($0.name) && (try? Curve25519.Signing.PublicKey(rawRepresentation: $0.ed25519))?.isValidSignature(signature, for: message) == true
         }) else { return nil }
-        guard UpdateSignature65.verify(publicKey: k.partner, message: second.message, context: Data(UpdateList.secondMagic.utf8), signature: second.signature) else { return nil }
+        guard GlideMLDSA65.verify(publicKey: k.partner, message: second.message, context: Data(UpdateList.secondMagic.utf8), signature: second.signature) else { return nil }
         return k.name
     }
 }
@@ -296,7 +296,7 @@ public struct UpdateList: Equatable, Sendable {
         let line = data.prefix(secondLine), inner = Data(data.dropFirst(secondLine)), start = Data((secondMagic + " ").utf8)
         // Byte by byte: what isn't exactly this is another file.
         guard line.count == secondLine, line.last == 0x0A, line.starts(with: start),
-              let second = base64(String(decoding: line.dropFirst(start.count).dropLast(), as: UTF8.self)), second.count == UpdateSignature65.signatureSize else { throw Refused.format }
+              let second = base64(String(decoding: line.dropFirst(start.count).dropLast(), as: UTF8.self)), second.count == GlideMLDSA65.signatureSize else { throw Refused.format }
         return try openInner(inner) { keys.signer($0, $1, second: (inner, second)) }
     }
 

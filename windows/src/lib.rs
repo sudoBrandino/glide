@@ -76,6 +76,8 @@ pub mod latency;
 pub mod licenses;
 pub mod lock;
 pub mod menu_model;
+#[allow(dead_code)] // Signing has no caller yet.
+mod mldsa;
 mod mlkem;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod nearby;

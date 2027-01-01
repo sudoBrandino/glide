@@ -149,6 +149,10 @@ jobs:
           python3 tools/gen_identity.py "$RUNNER_TEMP/identity.json"
           cmp "$RUNNER_TEMP/identity.json" docs/identity-vectors.json
           python3 tools/test_identity.py
+          python3 mac/Tests/CGlideMLDSA/check.py
+          lib=mac/Sources/GlideCore/CGlideMLDSA
+          gcc -O3 -std=c11 -I"$lib/include" -I"$lib/mldsa" "$lib/GlideMLDSA.c" mac/Tests/CGlideMLDSA/bench.c -pthread -o "$RUNNER_TEMP/bench"
+          "$RUNNER_TEMP/bench"
           python3 tools/gen_vectors.py "$RUNNER_TEMP/v.json"
           cmp "$RUNNER_TEMP/v.json" docs/test-vectors.json
           python3 tools/gen_vectors.py --check docs/test-vectors-rust.json  # Rust transcript, replayed in Python
@@ -267,6 +271,9 @@ jobs:
         id: tools
         background: true
         run: |
+          lib=mac/Sources/GlideCore/CGlideMLDSA
+          clang -O3 -std=c11 -I"$lib/include" -I"$lib/mldsa" "$lib/GlideMLDSA.c" mac/Tests/CGlideMLDSA/bench.c -framework Security -o "$RUNNER_TEMP/bench"
+          "$RUNNER_TEMP/bench"
           swiftc -O tools/display-mode.swift -o "$RUNNER_TEMP/glide-display-mode"
           swiftc -O tools/compare.swift -o "$RUNNER_TEMP/glide-compare"
           for f in tools/*.sh install.sh packaging/macos/uninstall.sh packaging/macos/scripts/host/{common.sh,preinstall,postinstall}; do bash -n "$f"; done
@@ -659,6 +666,15 @@ jobs:
           set -o pipefail
           cargo test --locked --release --target x86_64-pc-windows-gnu --lib --no-run --message-format=json-render-diagnostics |
             python3 tests/run_ignored.py --record
+          lib=../mac/Sources/GlideCore/CGlideMLDSA
+          x86_64-w64-mingw32-gcc -O3 -std=c11 -I"$lib/include" -I"$lib/mldsa" "$lib/GlideMLDSA.c" \
+            ../mac/Tests/CGlideMLDSA/bench.c -static -Wl,--stack,65536 -lbcrypt -o mldsa-bench.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mingw-mldsa
+          path: windows/mldsa-bench.exe
+          if-no-files-found: error
+          retention-days: 3
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mingw-library-tests
@@ -699,12 +715,27 @@ jobs:
         with:
           name: mingw-library-tests
           path: out/tests
-      - name: ML-DSA-65 verification and stack use (MinGW, release)
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mingw-mldsa
+          path: out/bench
+      - name: ML-DSA-65 verification, signing and stack use (MinGW, release)
         run: |
           $exe = (Get-Item out/tests/*.exe).FullName
-          $tests = & $exe update::mldsa:: --list
-          if ($LASTEXITCODE -ne 0 -or $tests -notcontains 'update::mldsa::tests::bounded_stack: test') { throw 'Missing ML-DSA-65 tests' }
-          & $exe update::mldsa::
+          $tests = & $exe mldsa:: --list
+          if ($LASTEXITCODE -ne 0 -or
+              $tests -notcontains 'update::mldsa::tests::bounded_stack: test' -or
+              $tests -notcontains 'mldsa::tests::wycheproof_sign: test') { throw 'Missing ML-DSA-65 tests' }
+          & $exe mldsa::
+          if ($LASTEXITCODE -ne 0) { throw 'ML-DSA-65 tests failed' }
+          & out/bench/mldsa-bench.exe
+      - name: ML-DSA-65 timing and stack use (MSVC, release)
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do call "%%i\Common7\Tools\VsDevCmd.bat" -arch=x64
+          set libdir=mac\Sources\GlideCore\CGlideMLDSA
+          cl /nologo /std:c11 /O2 /I%libdir%\include /I%libdir%\mldsa %libdir%\GlideMLDSA.c mac\Tests\CGlideMLDSA\bench.c bcrypt.lib /Fe:bench.exe /link /STACK:65536 || exit /b 1
+          bench.exe
       - *python
       - run: |
           python -m pip install --only-binary=:all: --require-hashes -r tools/requirements.txt

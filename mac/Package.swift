@@ -13,7 +13,8 @@ let package = Package(
                 cSettings: [.headerSearchPath("mlkem")],
                 linkerSettings: [.linkedFramework("Security", .when(platforms: [.macOS]))]),
         .target(name: "CGlideMLDSA", path: "Sources/GlideCore/CGlideMLDSA", sources: ["GlideMLDSA.c"],
-                cSettings: [.headerSearchPath("mldsa")]),
+                cSettings: [.headerSearchPath("mldsa")],
+                linkerSettings: [.linkedFramework("Security")]),
         .target(name: "GlideCore", dependencies: ["CGlideMLKEM", "CGlideMLDSA"],
                 exclude: ["CGlideMLKEM", "CGlideMLDSA"]),
         // Objective-C shim for the private CGVirtualDisplay classes (runtime lookup, no private

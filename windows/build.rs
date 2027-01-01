@@ -5,7 +5,7 @@
 //! - windows-gnu: MinGW `windres` (`WINDRES` overrides; `<arch>-w64-mingw32-windres` when cross-compiling).
 //! - windows-msvc: `rc.exe` from the Windows SDK via the `embed-resource` crate.
 //!
-//! All targets build the shared ML-DSA-65 verifier. Only Windows needs the resources.
+//! All targets build the shared ML-DSA-65 wrapper. Only Windows needs the resources.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -39,6 +39,7 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    println!("cargo:rustc-link-lib=bcrypt");
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     // Everything in OUT_DIR, side by side, so the relative ICON/manifest/#include paths resolve
     // regardless of the resource compiler's working directory (embed-resource passes OUT_DIR to

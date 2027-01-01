@@ -46,7 +46,7 @@ for name, job in ci.items():
 for producer, consumer, artifact in [("cross", "packages", "glide-windows-x64"), ("cross-update", "update", "update-test")]:
     uploads = [s["with"] for s in ci[producer]["steps"] if s.get("uses", "").startswith("actions/upload-artifact@")]
     downloads = [s["with"] for s in ci[consumer]["steps"] if s.get("uses", "").startswith("actions/download-artifact@")]
-    expected = [artifact] if producer == "cross" else ["mingw-library-tests", artifact]
+    expected = [artifact] if producer == "cross" else ["mingw-library-tests", "mingw-mldsa", artifact]
     assert sorted(s["name"] for s in uploads) == sorted(s["name"] for s in downloads) == expected
     assert all("pattern" not in s for s in downloads)
     assert len({s["path"] for s in downloads}) == len(downloads)
