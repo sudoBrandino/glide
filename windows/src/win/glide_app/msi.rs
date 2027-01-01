@@ -64,8 +64,11 @@ pub(super) fn watch() {
         std::thread::sleep(Duration::from_secs(5));
         let exe = &app().exe;
         let Some(current) = product(exe).filter(|p| p != original) else { continue };
-        if !ready() || !switch::idle(&state()) {
-            continue;
+        {
+            let st = state();
+            if !st.msi_retry.due(&current, Instant::now()) || !switch::idle(&st) || !ready() {
+                continue;
+            }
         }
         let Some(version) = crate::update::version_of(exe) else { continue };
         let installed = registry_string(HKEY_LOCAL_MACHINE, INSTALLER, w!("Version"));
@@ -84,6 +87,7 @@ pub(super) fn watch() {
             cmd.arg(app_args::BACKGROUND_FLAG);
         }
         // Keep the handle under the same lock as answer, even for a fast child.
+        st.msi_retry.tried(&current, Instant::now());
         match cmd.env(RESTART, "1").spawn() {
             Ok(child) => st.replacement = Some((current, child)),
             Err(e) => crate::viewer_log!("couldn't start the installed Glide: {e}"),

@@ -170,8 +170,10 @@ struct State {
     guided_pid: Option<u32>,
     switch_complete: bool,
     replacement: Option<(String, Child)>,
-    /// An older installed host reconnected after the window restarted.
-    older_host: bool,
+    msi_retry: migrate::MsiRetry,
+    policy_wait: Option<Instant>,
+    /// The installed host can reconnect after the window restarted.
+    host_version: String,
 }
 
 struct App {
@@ -884,7 +886,7 @@ fn reload_settings() {
     let on = config_store().config.open_at_signin.unwrap_or(false);
     let policy = migrate::allow_control_policy(&[&RegSource::machine(), &RegSource::user()]);
     // MajorUpgrade briefly removes the old product's policy before restoring it.
-    if app().product.is_some() && !msi::ready() {
+    if app().product.is_some() && migrate::wait_for_msi(&mut state().policy_wait, msi::ready(), Instant::now()) && policy.is_none() {
         return;
     }
     let changed = {
@@ -1366,7 +1368,7 @@ fn hello(c: &Arc<Conn>, role: Role, id: Option<String>, version: &str) {
             // The window may have crashed during an upgrade. A surviving MSI
             // host must still make its own idle decision before it leaves.
             let different = version != env!("CARGO_PKG_VERSION");
-            st.older_host = app().product.is_some() && crate::update::version::older(version, crate::update::running());
+            st.host_version = version.into();
             let stop = (different && app().product.is_none()) || !st.allow;
             drop(st);
             if stop {
@@ -1380,6 +1382,7 @@ fn hello(c: &Arc<Conn>, role: Role, id: Option<String>, version: &str) {
             let closing = (st.cancelled.remove(&id).is_some_and(|t| t.elapsed() < LAUNCH_GRACE) || st.quitting) && same;
             // It is connecting until it says otherwise.
             let doing = same.then_some(ipc::SessionState::Connecting);
+            st.msi_retry = Default::default();
             st.sessions.push(Session { pid: c.peer_pid, id, conn: c.clone(), doing, closing });
             drop(st);
             if same {
@@ -1433,13 +1436,21 @@ fn from_agent(c: &Arc<Conn>, m: Msg) {
                 if let Some(a) = st.agent.as_mut().filter(|a| a.child.id() == c.peer_pid) {
                     a.startup.ready(now);
                 }
+                let older = if app().product.is_some() && st.prompts.is_empty() {
+                    migrate::msi_host_message(crate::update::running(), &st.host_version, &status)
+                } else {
+                    None
+                };
+                if status.host_session != ipc::HostSession::None || status.cloud_session.is_some() || !status.files_open.is_empty() {
+                    st.msi_retry = Default::default();
+                }
                 st.status = Some((status, now));
-                (std::mem::take(&mut st.pending_pair) && st.allow, st.older_host && switch::idle(&st))
+                (std::mem::take(&mut st.pending_pair) && st.allow, older)
             };
             if pair {
                 let _ = c.send(&Msg::OpenPairing {});
-            } else if older && pipe::process_exe_path(c.peer_pid).is_ok_and(|p| crate::setup::same_path(&p, &app().exe)) {
-                let _ = c.send(&Msg::HandOver {});
+            } else if let Some(message) = older.filter(|_| pipe::process_exe_path(c.peer_pid).is_ok_and(|p| crate::setup::same_path(&p, &app().exe))) {
+                let _ = c.send(&message);
             }
             post(WM_REFRESH);
         }

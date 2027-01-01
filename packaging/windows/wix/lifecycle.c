@@ -5,6 +5,7 @@
 #define _UNICODE
 #include <windows.h>
 #include <msi.h>
+#include <msiquery.h>
 #include <tlhelp32.h>
 #include <strsafe.h>
 
@@ -24,37 +25,78 @@ static BOOL same(const WCHAR *a, const WCHAR *b) {
     return CompareStringOrdinal(a, -1, b, -1, TRUE) == CSTR_EQUAL;
 }
 
-// Return -1 on failure, 0 when clear, 1 while waiting. Re-scan for a child
-// started during shutdown. Check and terminate through the same process handle.
-static int scan(const WCHAR *dir, BOOL force) {
+static void note(MSIHANDLE install, const WCHAR *message, DWORD pid) {
+    MSIHANDLE record = MsiCreateRecord(1);
+    if (!record) return;
+    MsiRecordSetStringW(record, 0, message);
+    MsiRecordSetInteger(record, 1, (int)pid);
+    MsiProcessMessage(install, INSTALLMESSAGE_INFO, record);
+    MsiCloseHandle(record);
+}
+
+// Only on access denied. Use the uninstall thread's own temporary token,
+// never change the privileges of the installer process or another user.
+static HANDLE open_candidate(DWORD pid, DWORD access) {
+    HANDLE process = OpenProcess(access, FALSE, pid);
+    if (process || GetLastError() != ERROR_ACCESS_DENIED) return process;
+    HANDLE token;
+    if (OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token)) {
+        CloseHandle(token);
+        return NULL; // already impersonating
+    }
+    if (GetLastError() != ERROR_NO_TOKEN || !ImpersonateSelf(SecurityImpersonation)) return NULL;
+    if (OpenThreadToken(GetCurrentThread(), TOKEN_ADJUST_PRIVILEGES, TRUE, &token)) {
+        TOKEN_PRIVILEGES t = { .PrivilegeCount = 1 };
+        t.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        if (LookupPrivilegeValueW(NULL, SE_DEBUG_NAME, &t.Privileges[0].Luid) &&
+            AdjustTokenPrivileges(token, FALSE, &t, 0, NULL, NULL) && GetLastError() == ERROR_SUCCESS)
+            process = OpenProcess(access, FALSE, pid);
+        CloseHandle(token);
+    }
+    RevertToSelf();
+    return process;
+}
+
+// A name alone can neither authorize a termination nor block removal. Re-scan
+// for a child started during shutdown. Check and terminate on the same handle.
+static BOOL scan(MSIHANDLE install, const WCHAR *dir, BOOL force) {
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) return -1;
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        note(install, L"Glide: cannot list processes. Continuing uninstall.", 0);
+        return FALSE;
+    }
     PROCESSENTRY32W entry = { .dwSize = sizeof(entry) };
-    int found = 0;
+    BOOL found = FALSE;
     for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
         for (size_t i = 0; i < ARRAYSIZE(programs); ++i) {
             if (!same(entry.szExeFile, programs[i])) continue;
-            HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE |
-                                         (force ? PROCESS_TERMINATE : 0), FALSE, entry.th32ProcessID);
+            DWORD pid = entry.th32ProcessID;
+            DWORD query = PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
+            HANDLE process = open_candidate(pid, query | (force ? PROCESS_TERMINATE : 0));
+            BOOL can_end = force && process;
+            if (!process && force) process = open_candidate(pid, query);
             if (!process) {
-                if (GetLastError() != ERROR_INVALID_PARAMETER) found = force ? -1 : 1;
+                note(install, L"Glide: cannot open process [1]. Skipping it.", pid);
                 break;
             }
             WCHAR path[32768], expected[32768];
             DWORD length = ARRAYSIZE(path);
             if (!QueryFullProcessImageNameW(process, 0, path, &length) ||
                 FAILED(StringCchPrintfW(expected, ARRAYSIZE(expected), L"%ls%ls", dir, programs[i]))) {
-                if (WaitForSingleObject(process, 0) != WAIT_OBJECT_0) found = force ? -1 : 1;
-            } else if (same(path, expected) && WaitForSingleObject(process, 0) != WAIT_OBJECT_0) {
-                found = 1;
-                if (force) TerminateProcess(process, 0);
+                note(install, L"Glide: cannot verify image path for process [1]. Skipping it.", pid);
+            } else if (same(path, expected) && WaitForSingleObject(process, 0) == WAIT_TIMEOUT) {
+                found = TRUE;
+                if (can_end) {
+                    note(install, L"Glide: ending installed process [1] after the grace period.", pid);
+                    TerminateProcess(process, 0);
+                }
             }
             CloseHandle(process);
             break;
         }
-        if (found < 0) break;
     }
-    if (GetLastError() != ERROR_NO_MORE_FILES) found = -1;
+    if (GetLastError() != ERROR_NO_MORE_FILES)
+        note(install, L"Glide: could not finish listing processes.", 0);
     CloseHandle(snapshot);
     return found;
 }
@@ -62,26 +104,29 @@ static int scan(const WCHAR *dir, BOOL force) {
 // SYSTEM, only for a real uninstall. Each installed process sees the request
 // independently, including a host without a window and users in other sessions.
 __declspec(dllexport) UINT __stdcall CloseGlide(MSIHANDLE install) {
-    (void)install;
     WCHAR dir[32768];
-    if (!folder(dir, sizeof(dir))) return ERROR_INSTALL_FAILURE;
+    if (!folder(dir, sizeof(dir))) {
+        note(install, L"Glide: missing or invalid InstallDir. Skipping process cleanup.", 0);
+        return ERROR_SUCCESS;
+    }
     // An interrupted uninstall must not permanently disable a working app.
     FILETIME now;
     GetSystemTimeAsFileTime(&now);
     ULARGE_INTEGER ticks = { .LowPart = now.dwLowDateTime, .HighPart = now.dwHighDateTime };
     DWORD closing = (DWORD)(ticks.QuadPart / 10000000ULL - 11644473600ULL);
     if (RegSetKeyValueW(HKEY_LOCAL_MACHINE, installer, L"Removing", REG_DWORD, &closing, sizeof(closing)))
-        return ERROR_INSTALL_FAILURE;
+        note(install, L"Glide: could not publish shutdown request.", 0);
     ULONGLONG start = GetTickCount64();
-    int result;
+    BOOL found;
     do {
         ULONGLONG elapsed = GetTickCount64() - start;
-        result = scan(dir, elapsed >= 15000);
-        if (result <= 0 || elapsed >= 18000) break;
+        found = scan(install, dir, elapsed >= 15000);
+        if (!found || elapsed >= 18000) break;
         Sleep(200);
     } while (TRUE);
     RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, installer, L"Removing");
-    return result == 0 ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE;
+    if (found) note(install, L"Glide: an installed process is still running. Stopping uninstall.", 0);
+    return found ? ERROR_INSTALL_FAILURE : ERROR_SUCCESS;
 }
 
 // Impersonated. Only compare text. Never expand variables, open a target or

@@ -11,6 +11,7 @@
 //! (the HKCU Run value "Glide Viewer"). Both are decided once and then saved.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// The one sign-in entry (HKCU, and HKLM for an MSI with HOSTAUTOSTART=1).
 pub const RUN_VALUE: &str = "Glide";
@@ -185,6 +186,53 @@ pub fn msi_handover(original: &str, installed: Option<&str>, checked: &str, comm
     committed && idle && original != checked && installed == Some(checked)
 }
 
+/// The app can inherit a running host after a crash. Never downgrade a newer
+/// host. Up to and including 1.1.1 the host ignored HandOver, but its full
+/// status already identified active screen, managed and file connections.
+pub fn msi_host_message(app: &str, host: &str, status: &crate::ipc::AgentStatus) -> Option<crate::ipc::Msg> {
+    use crate::ipc::{HostSession, Msg};
+    use crate::update::version::older;
+    if !older(host, app) || status.key.is_empty() || status.host_session != HostSession::None || status.cloud_session.is_some()
+        || status.hold || !status.files_open.is_empty() || status.pairing_left.is_some()
+    {
+        return None;
+    }
+    Some(if older("1.1.1", host) { Msg::HandOver {} } else { Msg::Quit {} })
+}
+
+/// Keep a temporary gap in MSI-owned policy from turning off sharing. A
+/// missing commit action must never disable policy reloads indefinitely.
+pub fn wait_for_msi(since: &mut Option<Instant>, ready: bool, now: Instant) -> bool {
+    if ready {
+        *since = None;
+        return false;
+    }
+    now.duration_since(*since.get_or_insert(now)) < Duration::from_secs(180)
+}
+
+#[derive(Default)]
+pub struct MsiRetry {
+    product: String,
+    attempt: usize,
+    next: Option<Instant>,
+}
+
+impl MsiRetry {
+    pub fn due(&self, product: &str, now: Instant) -> bool {
+        self.product != product || self.next.is_none_or(|t| now >= t)
+    }
+
+    pub fn tried(&mut self, product: &str, now: Instant) {
+        if self.product != product {
+            self.product = product.into();
+            self.attempt = 0;
+        }
+        let delays = [5, 30, 120, 300];
+        self.next = Some(now + Duration::from_secs(delays[self.attempt]));
+        self.attempt = (self.attempt + 1).min(delays.len() - 1);
+    }
+}
+
 /// During takeover the old program deliberately still exists until its entries are safe.
 pub fn retarget_for_msi(current: Option<&Path>, current_exists: bool, msi_exe: &Path, old_dir: &Path) -> bool {
     retarget(current, current_exists, msi_exe)
@@ -287,6 +335,53 @@ pub fn run_value_is_ours(value: &str, glide_exe: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn msi_replaces_only_an_older_idle_host() {
+        use crate::ipc::{AgentStatus, HostSession, Msg};
+        let mut s = AgentStatus::default();
+        assert_eq!(msi_host_message("1.1.2", "1.1.1", &s), None);
+        s.key = "ready".into();
+        assert_eq!(msi_host_message("1.1.2", "1.1.1", &s), Some(Msg::Quit {}));
+        assert_eq!(msi_host_message("1.1.3", "1.1.2", &s), Some(Msg::HandOver {}));
+        for host in ["1.1.3", "1.1.4", "unknown"] {
+            assert_eq!(msi_host_message("1.1.3", host, &s), None);
+        }
+        for session in [HostSession::Direct, HostSession::Cloud, HostSession::Files] {
+            s.host_session = session;
+            assert_eq!(msi_host_message("1.1.2", "1.1.1", &s), None);
+        }
+        s.host_session = HostSession::None;
+        s.hold = true;
+        assert_eq!(msi_host_message("1.1.2", "1.1.1", &s), None);
+    }
+
+    #[test]
+    fn msi_policy_wait_expires_and_resets_only_when_ready() {
+        let now = Instant::now();
+        let mut since = None;
+        assert!(wait_for_msi(&mut since, false, now));
+        assert!(!wait_for_msi(&mut since, false, now + Duration::from_secs(180)));
+        assert!(!wait_for_msi(&mut since, false, now + Duration::from_secs(200)));
+        assert!(!wait_for_msi(&mut since, true, now + Duration::from_secs(201)));
+        assert!(wait_for_msi(&mut since, false, now + Duration::from_secs(202)));
+    }
+
+    #[test]
+    fn msi_retries_less_often_until_a_different_product_arrives() {
+        let mut now = Instant::now();
+        let mut retry = MsiRetry::default();
+        for seconds in [5, 30, 120, 300, 300] {
+            assert!(retry.due("new", now));
+            retry.tried("new", now);
+            now += Duration::from_secs(seconds);
+            assert!(!retry.due("new", now - Duration::from_secs(1)));
+        }
+        retry.tried("new", now);
+        assert!(retry.due("another", now));
+        retry.tried("another", now);
+        assert!(retry.due("another", now + Duration::from_secs(5)));
+    }
 
     #[test]
     fn installed_glide_waits_for_commit_and_idle() {

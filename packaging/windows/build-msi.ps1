@@ -118,7 +118,7 @@ try {
 
     # A native x64 DLL in the signed package. Only system libraries at runtime.
     $Lifecycle = Join-Path $Work 'lifecycle.dll'
-    & gcc.exe -m64 -std=c11 -O2 -Wall -Wextra -Werror -static -shared -s -o $Lifecycle (Join-Path $PSScriptRoot 'wix\lifecycle.c') -ladvapi32
+    & gcc.exe -m64 -std=c11 -O2 -Wall -Wextra -Werror -static -shared -s -o $Lifecycle (Join-Path $PSScriptRoot 'wix\lifecycle.c') -ladvapi32 -lmsi
     if ($LASTEXITCODE) { throw 'building the MSI actions failed' }
 
     $Msi = Join-Path $OutDir "Glide-$Version-windows-x64.msi"
