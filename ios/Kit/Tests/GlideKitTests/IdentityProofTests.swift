@@ -150,12 +150,15 @@ final class IdentityProofTests: XCTestCase {
         struct Record: Decodable { let sender, record, plaintext: String, counter: UInt64, signed, context: String? }
         struct Vector: Decodable {
             let name, trial_ephemeral, offer, selection, msg1, msg2, msg3, msg3_payload, viewer_x, host_x, handshake_hash, c2s_key, s2c_key: String
-            let revision: UInt16, host_flags, viewer_flags: UInt8, viewer_ephemeral, error: String?, records: [Record]
+            let revision: UInt16, host_flags, viewer_flags: UInt8, viewer_ephemeral, error, at_host, at_viewer: String?, records: [Record]
         }
-        struct Suite: Decodable { let viewer_static, kem_seed: String, accepted, refused: [Vector] }
+        struct Table: Decodable { let columns: [String], A: [String: [String]] }
+        struct Suite: Decodable { let viewer_static, kem_seed: String, accepted, refused: [Vector], table: Table }
         let suite = try JSONDecoder().decode(Suite.self, from: Data(contentsOf: repository.appendingPathComponent("docs/identity-vectors.json")))
         func bytes(_ hex: String) throws -> Data { try XCTUnwrap(Data(hex: hex)) }
         let x = try Key(rawRepresentation: bytes(suite.viewer_static))
+        var route = SessionProofs.viewer(target, at: repository, signer: SessionSigner(enabled: true), log: { _ in })
+        var cells = Set<String>()
         for vector in suite.accepted + suite.refused where vector.viewer_flags & 1 == 0 || vector.name == "session offer only 3/3" {
             let name = vector.name, hybrid = vector.revision == 3
             let offer = try bytes(vector.offer)
@@ -210,6 +213,40 @@ final class IdentityProofTests: XCTestCase {
                     if fromViewer { viewerHash = proof.hash }
                     let bad = vector.error == "bad signature" && (!fromViewer || vector.records.count == 1)
                     XCTAssertEqual(proof.valid(sender, transcript: transcript), !bad, name)
+                    // Exercise admission and learning, including changed-key
+                    // vectors, through the same code as the channel.
+                    let other = Data(repeating: 0xff, count: 32)
+                    let stored = (fromViewer ? vector.at_host : vector.at_viewer) == "stored"
+                    var saved = stored ? PeerIdentity(mldsa65: other, required: false) : nil
+                    route.snapshot = { _ in PeerSnapshot(paired: true, entry: saved) { hash, _ in
+                        XCTAssertNil(saved)
+                        saved = PeerIdentity(mldsa65: hash, required: false)
+                        return true
+                    } }
+                    let exchange = try ProofExchange(route: route, h: hs.handshakeHash, viewer: bytes(vector.viewer_x),
+                                                     host: bytes(vector.host_x), localHost: fromViewer) { true }
+                    XCTAssertEqual(try exchange.receive(frame, from: sender), proof.hash, name)
+                    XCTAssertEqual(saved?.mldsa65, stored ? other : (bad ? nil : proof.hash), name)
+                    if fromViewer && name.hasPrefix("6/2 viewer") && name.hasSuffix("host R=0") {
+                        let r = proof.flags & 1 != 0
+                        for (initial, row) in suite.table.A {
+                            for (column, expected) in zip(suite.table.columns, row) where column.hasSuffix(" R") == r {
+                                let key = column.hasPrefix("other") ? other : proof.hash
+                                let before = initial == "unknown" ? nil : PeerIdentity(mldsa65: key, required: initial == "required")
+                                saved = before
+                                var input = frame
+                                if column == "bad signature" { input[input.count - 1] ^= 1 }
+                                let flags: UInt8 = column == "absent" ? 0 : 2
+                                if try IdentityProof.negotiated(version: 3, host: 6, viewer: flags) {
+                                    _ = try exchange.receive(input, from: sender)
+                                }
+                                let cell = initial + "/" + column
+                                XCTAssertEqual(saved.map { $0.required ? "required" : "stored" } ?? "unknown", expected, cell)
+                                XCTAssertEqual(saved?.mldsa65, before?.mldsa65 ?? (expected == "stored" ? proof.hash : nil), cell)
+                                cells.insert(cell)
+                            }
+                        }
+                    }
                     if !bad {
                         XCTAssertEqual(sender.content(transcript, hash: proof.hash, flags: proof.flags).hex, r.signed, name)
                         XCTAssertEqual(String(decoding: sender.context, as: UTF8.self), r.context, name)
@@ -217,6 +254,7 @@ final class IdentityProofTests: XCTestCase {
                 }
             }
         }
+        XCTAssertEqual(cells.count, 18)
     }
     #endif
 }
