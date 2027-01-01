@@ -449,6 +449,7 @@ final class FilesLink {
         switch m {
         case let .serverHello(_, name, _):
             guard door.helloSent, !door.open else { return ch.close() }
+            ch.showSessionIdentity(files: true)
             door.open = true
             if let revision = ch.handshakeVersion { viewerLog("viewer handshake v\(revision)") }
             ch.maxRecordBytes = RecordCipher.maxRecord

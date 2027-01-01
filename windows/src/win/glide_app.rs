@@ -1259,6 +1259,7 @@ fn session_launched(id: &str, started: bool) -> bool {
 // Pipe clients
 
 fn on_client(c: Arc<Conn>) {
+    let mut identities = crate::identity_details::app::Link::default();
     let mut role: Option<Role> = None;
     let r = c.read_loop(|m| {
         match (role, m) {
@@ -1270,6 +1271,9 @@ fn on_client(c: Arc<Conn>) {
                 }
                 role = Some(r);
                 hello(&c, r, id, &version);
+                if crate::identity_proof::ENABLED && r != Role::Launch && version == env!("CARGO_PKG_VERSION") {
+                    let _ = c.send(&Msg::WatchIdentities {});
+                }
             }
             (None, other) => {
                 crate::viewer_log!("pipe: {other:?} before hello");
@@ -1312,6 +1316,7 @@ fn on_client(c: Arc<Conn>) {
                 };
                 let _ = c.send(&Msg::AgentStatusReply { status });
             }
+            (Some(r), Msg::IdentityStatus { report }) => identities.update(r, report),
             (Some(Role::Agent), m) => from_agent(&c, m),
             (Some(Role::Session), Msg::SessionState { state: now }) => {
                 if let Some(s) = state().sessions.iter_mut().find(|s| Arc::ptr_eq(&s.conn, &c)) {

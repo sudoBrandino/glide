@@ -26,6 +26,7 @@ struct SettingsView: View {
     @AppStorage(SessionPreferences.udpKey) private var udp = true
     @State private var showsGestures = false
     @State private var showsReceived = false
+    @State private var identityText: String?
     @State private var key = ""
     private var device: String { AppModel.shared.words.device }
 
@@ -62,10 +63,20 @@ struct SettingsView: View {
                 }
                 Section {
                     Text(key).font(.footnote.monospaced()).textSelection(.enabled)
+                    if let identityText {
+                        LabeledContent("Identity", value: identityText).font(.footnote)
+                    }
                 } header: { Text("Key of this \(device)") } footer: { Text("Your computers know this \(device) by it.") }
             }
             .navigationTitle("Settings").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .topBarTrailing) { CloseButton { dismiss() }.keyboardShortcut(.cancelAction) } }
+        }
+        .task {
+            guard SessionProofs.identityVisible else { return }
+            while !Task.isCancelled {
+                identityText = SessionProofs.ownViewerProblem
+                try? await Task.sleep(for: .seconds(1))
+            }
         }
         .tint(Theme.accent)
         .sheet(isPresented: $showsGestures) { GestureSheet(mode: mode) }

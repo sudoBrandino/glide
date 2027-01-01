@@ -381,7 +381,7 @@ func engineLoopback() throws {
     check(waitFor("partial file removed") { !listAll(hostDl).contains { $0.hasSuffix(".tmp") } }
           && !FileManager.default.fileExists(atPath: hostDl.appendingPathComponent("huge.bin").path),
           "engine: cancelled transfer leaves no partial file")
-    check(!host.busy && !viewer.busy, "engine: idle after cancel")
+    check(waitFor("idle") { !host.busy && !viewer.busy }, "engine: idle after cancel")
     host.stop(); viewer.stop()
 
     // A receiver that stops acknowledging: the send times out instead of hanging.

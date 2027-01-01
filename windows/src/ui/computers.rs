@@ -60,6 +60,7 @@ pub enum Tone {
 /// What the window around the view knows.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Facts {
+    pub identity_path: Option<std::path::PathBuf>,
     pub system: System,
     /// The Glide app's main window, with its places at the left. Otherwise a session's own window.
     pub app: bool,
@@ -104,6 +105,8 @@ enum Sheet {
 }
 
 struct Form {
+    identity: Option<String>,
+    refresh_identity: f64,
     editing: Option<String>,
     draft: Draft,
     more: bool,
@@ -234,7 +237,7 @@ impl Computers {
     pub fn edit(&mut self, editing: Option<String>, draft: Draft) {
         let more = editing.is_some() && (!draft.group.is_empty() || draft.accept_incoming || draft.open_when_called || draft.favorite);
         let waits = editing.is_some() && draft.address.trim().is_empty() && self.facts.system == System::Windows;
-        self.sheet = Some(Sheet::Form(Box::new(Form { editing, draft, more, error: None, test: None, fresh: true, taken: false, waits })));
+        self.sheet = Some(Sheet::Form(Box::new(Form { identity: None, refresh_identity: 0.0, editing, draft, more, error: None, test: None, fresh: true, taken: false, waits })));
     }
 
     /// A computer is being added now, so computers nearby are of use.
@@ -1215,6 +1218,18 @@ impl Computers {
                     }
                     y += h;
                 }
+                if let (Some(id), Some(path)) = (&f.editing, &self.facts.identity_path) {
+                    let now = ctx.input(|i| i.time);
+                    if now >= f.refresh_identity {
+                        f.identity = crate::identity_details::viewer(id, &f.draft.name, path);
+                        f.refresh_identity = now + 1.0;
+                    }
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(f.refresh_identity - now));
+                }
+                if let Some(identity) = &f.identity {
+                    if listens { y += 14.0; }
+                    y += note(ui, "identity", y, identity, c.muted);
+                }
             }
             let ready = f.waits || !f.draft.address.trim().is_empty();
 
@@ -1507,6 +1522,27 @@ mod tests {
     fn click(at: Pos2, button: egui::PointerButton) -> Vec<Vec<Event>> {
         let b = |pressed| Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE };
         vec![vec![Event::PointerMoved(at)], vec![b(true)], vec![b(false)]]
+    }
+
+    #[test]
+    fn identity_pictures() {
+        for (name, system) in [("windows", System::Windows), ("linux", System::Linux)] {
+            for (case, text) in crate::identity_details::tests::pictures("Studio") {
+                let mut v = view();
+                v.facts.system = system;
+                v.edit(Some("a".into()), Draft { name: "Studio".into(), address: "studio.local".into(), ..Default::default() });
+                let Some(Sheet::Form(f)) = &mut v.sheet else { panic!() };
+                f.identity = Some(text.clone());
+                let mut w = Window::new(DARK, (900.0, 1000.0), 1.0);
+                let collapsed = w.described(|ui| drop(v.ui(ui)));
+                assert!(!collapsed.iter().any(|n| n.value() == Some(&text)));
+                let Some(Sheet::Form(f)) = &mut v.sheet else { panic!() };
+                f.more = true;
+                let all = w.described(|ui| drop(v.ui(ui)));
+                assert!(all.iter().any(|n| n.role() == Role::Label && n.value() == Some(&text)));
+                w.save(&format!("{name}-edit-{case}"));
+            }
+        }
     }
 
     /// Pictures of every state, to look at (`GLIDE_UI_SHOTS`).

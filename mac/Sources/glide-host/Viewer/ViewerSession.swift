@@ -1869,6 +1869,7 @@ final class ViewerSession: NSObject, KeySink {
                 return
             }
             if let revision = ch.handshakeVersion { viewerLog("viewer handshake v\(revision)") }
+            ch.showSessionIdentity()
             gate.startPinging(ch, udp: udp)
             log.start(atUs: hostTimeMicros())
             feed.decoder.reset(cfg)

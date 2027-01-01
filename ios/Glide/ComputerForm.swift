@@ -90,6 +90,7 @@ struct DetailsSheet: View {
     @ObservedObject private var app = AppModel.shared
     @Environment(\.dismiss) private var dismiss
     @State private var draft: ComputerDraft
+    @State private var identityText: String?
     @State private var question: ComputerQuestion?
 
     init(computer: SavedConnection) {
@@ -133,6 +134,12 @@ struct DetailsSheet: View {
                         Text(GlideHandshake.fingerprint(key)).font(.footnote.monospaced()).textSelection(.enabled)
                     } header: { Text("Its key") } footer: { Text("Glide on that computer shows the same one. If they ever differ, it is another computer.") }
                 }
+                if let identityText {
+                    LabeledContent("Identity") {
+                        Text(verbatim: identityText).font(.footnote).textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 if let server = app.meetingPoint(computer) {
                     Section {
                         LabeledContent("Meeting point", value: server).accessibilityIdentifier("meeting-point")
@@ -154,6 +161,13 @@ struct DetailsSheet: View {
                 ToolbarItem(placement: .confirmationAction) { Button("Save", action: save).disabled(draft.target == nil || draft == ComputerDraft(computer)) }
             }
             .asks($question) { dismiss() }
+        }
+        .task {
+            guard SessionProofs.identityVisible else { return }
+            while !Task.isCancelled {
+                identityText = computer.target.flatMap { SessionProofs.viewerDetails($0, at: app.store.url, name: draft.name) }
+                try? await Task.sleep(for: .seconds(1))
+            }
         }
         .tint(Theme.accent)
     }

@@ -187,11 +187,15 @@ impl Hub {
 
     /// Serves one process until it goes away.
     pub fn client(&self, c: Arc<Conn>) {
+        let mut identities = crate::identity_details::app::Link::default();
         let mut role: Option<Role> = None;
         let r = c.read_loop(|m| match (role, m) {
             (None, Msg::Hello { role: r, id, version, .. }) => {
                 role = Some(r);
                 self.hello(&c, r, id, &version);
+                if crate::identity_proof::ENABLED && r != Role::Launch && version == env!("CARGO_PKG_VERSION") {
+                    let _ = c.send(&Msg::WatchIdentities {});
+                }
             }
             (None, _) => c.close(),
             (Some(Role::Launch), Msg::Activate { background, this_computer, pair, settings, token }) => {
@@ -205,6 +209,7 @@ impl Hub {
             (Some(Role::Launch), Msg::QueryAgentStatus {}) => {
                 let _ = c.send(&Msg::AgentStatusReply { status: self.status() });
             }
+            (Some(r), Msg::IdentityStatus { report }) => identities.update(r, report),
             (Some(Role::Agent), m) => self.agent_says(&c, m),
             (Some(Role::Session), Msg::SessionState { state }) => {
                 self.state().sessions.iter_mut().filter(|s| Arc::ptr_eq(&s.conn, &c)).for_each(|s| s.doing = state);

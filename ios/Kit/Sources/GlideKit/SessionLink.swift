@@ -1643,6 +1643,7 @@ public final class SessionLink: @unchecked Sendable {
             guard helloSent else { channel?.close(); return }
             guard state.phase == .authenticating else { return }
             if let revision = channel?.handshakeVersion { log("viewer handshake v\(revision)") }
+            channel?.showSessionIdentity()
             return started(name, cfg)
         default: break
         }

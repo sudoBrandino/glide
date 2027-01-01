@@ -168,7 +168,10 @@ impl ThisComputer {
         let busy = self.pending.borrow().is_some();
         let (text, tone) = self.firewall.borrow().clone();
         let firewall_move = self.firewall_move.borrow().clone();
+        let identity = crate::identity_details::host();
         Host {
+            own_identity: crate::identity_details::own_problem(crate::own_key::Role::Host),
+            viewer_identity: crate::identity_details::own_problem(crate::own_key::Role::Viewer),
             allow: v.allow,
             forced: v.forced,
             status,
@@ -186,7 +189,7 @@ impl ThisComputer {
                 .iter()
                 .map(|p| {
                     let [name, day, fingerprint] = paired_cells(p);
-                    Paired { key: p.key.clone(), name, day, fingerprint }
+                    Paired { identity: identity(&p.key, &name), key: p.key.clone(), name, day, fingerprint }
                 })
                 .collect(),
             anywhere: anywhere(&v),

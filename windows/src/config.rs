@@ -756,7 +756,7 @@ pub(crate) fn lock_config(path: &Path) -> io::Result<File> {
 
 // For the proof path, read the file itself. Store::open can migrate, fall back
 // to defaults and wait for a writer, none of which belongs on that path.
-fn identity_config(path: &Path) -> io::Result<Config> {
+pub(crate) fn identity_config(path: &Path) -> io::Result<Config> {
     identity_settings(read_config(path)?.as_deref())
 }
 

@@ -72,8 +72,12 @@ final class IdentityProofTests: XCTestCase {
             for enabled in [false, true] {
                 let c = Client(mock, identity: viewer, store: first.store, isPad: level == "B", signer: enabled ? signer : SessionSigner(enabled: false))
                 XCTAssertTrue(until(10) { c.frames > 0 }, "\(mock.log) \(c.log)")
+                if enabled {
+                    XCTAssertTrue(signer.viewerDetails(first.target, at: first.store.url)?.contains("both keys were checked") == true)
+                }
                 c.link.close()
                 XCTAssertTrue(until(5) { c.log.contains { $0.hasPrefix("over:") } })
+                XCTAssertFalse(signer.viewerDetails(first.target, at: first.store.url)?.contains("In this session") == true)
                 let entry = try ViewerConfig.peerIdentity(for: x, at: c.store.url)
                 if enabled { XCTAssertEqual(entry?.required, false) } else { XCTAssertNil(entry) }
             }
@@ -100,6 +104,8 @@ final class IdentityProofTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(ProcessInfo.processInfo.systemUptime - start, ReconnectBackoff.first)
         XCTAssertEqual(client.log.filter { $0.contains("signing failed") }.count, 1)
         XCTAssertNil(key.key(for: v))
+        XCTAssertNotNil(key.ownProblem)
+        XCTAssertTrue(key.viewerDetails(first.target, at: first.store.url)?.contains("one key was checked") == true)
         XCTAssertFalse(client.phases.contains(.pairing))
         XCTAssertFalse(client.phases.contains(.stopped))
         XCTAssertEqual(client.phases.filter { $0 == .handshaking }.count, 2)
@@ -142,6 +148,43 @@ final class IdentityProofTests: XCTestCase {
         XCTAssertEqual(try read(h).entry?.mldsa65, hash)
     }
 
+    func testIdentityDetailsFollowFileAndIndividualSessions() throws {
+        let url = try directory().appendingPathComponent("viewer.json")
+        let disabled = SessionSigner(enabled: false)
+        let local = SessionSigner(enabled: true)
+        let lines = local.details
+        func text() -> String? { local.viewerDetails(target, at: url, name: "Studio") }
+        XCTAssertNil(text())
+        try ConfigFile.update(url, defaults: { ViewerConfig() }) { $0.pin(target, key: h, name: "", at: Date()) }
+        XCTAssertNil(disabled.viewerDetails(target, at: url))
+        XCTAssertTrue(text()?.hasPrefix("One key.") == true)
+        let other = lines.connected(v, both: true)
+        var first: IdentityDetails.Connection? = lines.connected(h, both: false)
+        XCTAssertFalse(text()!.contains("both keys"))
+        let second = lines.connected(h, both: true, files: true)
+        XCTAssertTrue(text()!.contains("Screen · In this session one key was checked"))
+        XCTAssertTrue(text()!.contains("Files · In this session both keys were checked"))
+        XCTAssertNotNil(first)
+        first = nil
+        XCTAssertFalse(text()!.contains("one key was checked"))
+        try ConfigFile.update(url, defaults: { ViewerConfig() }) { _ = try $0.identityKeys.learn(h, hash: v) }
+        XCTAssertTrue(text()!.hasPrefix("Second key saved."))
+        lines.record(.changed(saved: v), for: h)
+        XCTAssertTrue(text()!.contains("Studio showed a different second key"))
+        XCTAssertTrue(local.viewerDetails(target, at: url, name: " ")!.contains("The other computer showed a different second key"))
+        XCTAssertTrue(text()!.hasSuffix("both keys were checked."))
+        try ConfigFile.update(url, defaults: { ViewerConfig() }) { $0.removeIdentity(for: h) }
+        XCTAssertTrue(text()!.hasPrefix("One key."))
+        XCTAssertFalse(text()!.contains("different second key"))
+        XCTAssertTrue(text()!.contains("both keys were checked"))
+        withExtendedLifetime((second, other)) {}
+        local.disable()
+        XCTAssertNotNil(local.ownProblem)
+        XCTAssertFalse(text()!.contains("can't be used"))
+        try Data("damaged".utf8).write(to: url)
+        XCTAssertEqual(text(), "Couldn't read the saved identity.")
+    }
+
     func testWorkAndLearning() throws {
         let url = try directory().appendingPathComponent("viewer.json")
         try ConfigFile.update(url, defaults: { ViewerConfig() }) { $0.pin(target, key: h, name: "", at: Date()) }
@@ -159,24 +202,30 @@ final class IdentityProofTests: XCTestCase {
         XCTAssertEqual(frame.count + 20, 5283)
         var bad = frame
         bad[bad.count - 1] ^= 1
+        let viewerHostProof = frame
         func check(_ frame: Data, _ expected: [SessionProofs.Work]) throws {
             work = []
             let attempt = ProofExchange(route: route, h: transcript, viewer: v, host: h, localHost: false) { true }
             _ = try attempt.receive(frame, from: sender)
+            XCTAssertEqual(attempt.checkedBoth, frame == viewerHostProof)
             XCTAssertEqual(work, expected)
         }
         try check(bad, [.hash, .verify])
         try ConfigFile.withLock(url) { try check(frame, [.hash, .verify, .save]) }
         XCTAssertNil(try ViewerConfig.peerIdentity(for: h, at: url))
         XCTAssertTrue(lines.last?.contains("busy") == true)
+        XCTAssertTrue(route.signer!.viewerDetails(target, at: url)!.contains("couldn't be saved"))
         try check(frame, [.hash, .verify, .save])
         try check(frame, [.hash, .verify])
+        XCTAssertFalse(route.signer!.viewerDetails(target, at: url)!.contains("couldn't be saved"))
         bad[2] ^= 1
         try check(bad, [.hash])
         XCTAssertTrue(lines.last?.contains("changed") == true)
+        XCTAssertTrue(route.signer!.viewerDetails(target, at: url)!.contains("different second key"))
         XCTAssertEqual(try ViewerConfig.peerIdentity(for: h, at: url)?.mldsa65, hash)
         route.snapshot = { _ in PeerSnapshot(paired: false, entry: nil) { _, _ in XCTFail("saved"); return false } }
         try check(frame, [.hash, .verify])
+        XCTAssertTrue(route.signer!.viewerDetails(target, at: url)!.contains("couldn't be saved: pairing or settings unavailable"))
         XCTAssertTrue(lines.last?.contains("pairing missing") == true)
         route.snapshot = { _ in throw IdentityKeys.Failure.damagedEntry }
         let damaged = ProofExchange(route: route, h: transcript, viewer: v, host: h, localHost: false) { true }
@@ -186,6 +235,7 @@ final class IdentityProofTests: XCTestCase {
         let failed = ProofExchange(route: route, h: transcript, viewer: v, host: h, localHost: false) { true }
         XCTAssertEqual(try failed.receive(frame, from: sender), hash)
         XCTAssertTrue(lines.last?.contains("could not save") == true)
+        XCTAssertTrue(route.signer!.viewerDetails(target, at: url)!.contains("couldn't be saved: could not write settings"))
     }
 
     private func channel(_ route: SessionProofs, key: Data, deadline: TimeInterval = .infinity) -> SecureChannel {

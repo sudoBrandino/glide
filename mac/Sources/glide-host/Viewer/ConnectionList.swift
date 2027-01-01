@@ -1000,7 +1000,7 @@ final class ConnectionListController: NSObject, NSTableViewDataSource, NSTableVi
         // A new computer that isn't known yet: those that wait to be paired are one click away.
         let looks = editing == nil && draft.address.isEmpty && ManagedViewer.shared.lanBlockedReason == nil
         let e = ConnectionEditor(title: title, saveTitle: saveTitle, draft: draft, groups: config.connectionGroups,
-                                 looksNearby: looks, offerConnect: looks && !ManagedViewer.shared.isManaged)
+                                 looksNearby: looks, offerConnect: looks && !ManagedViewer.shared.isManaged, target: editing?.target)
         if looks {
             let b = NearbyBrowser()
             b.onChange = { [weak self, weak e, weak b] in
@@ -1236,7 +1236,11 @@ final class ConnectionEditor: NSObject {
     var onSave: ((ConnectionDraft, Bool) -> ConnectionDraftError?)?
     var onClose: (() -> Void)?
 
-    init(title: String, saveTitle: String, draft: ConnectionDraft, groups: [String], looksNearby: Bool = false, offerConnect: Bool = false) {
+    private var identityTimer: Timer?
+    deinit { identityTimer?.invalidate() }
+
+    init(title: String, saveTitle: String, draft: ConnectionDraft, groups: [String], looksNearby: Bool = false,
+         offerConnect: Bool = false, target: ViewerTarget? = nil) {
         nearby = looksNearby ? NearbyView(frame: .zero) : nil
         panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 250), styleMask: [.titled], backing: .buffered, defer: false)
         panel.title = title
@@ -1279,6 +1283,23 @@ final class ConnectionEditor: NSObject {
             [NSGridCell.emptyContentView, favorite],
             [NSGridCell.emptyContentView, error],
         ])
+        if SessionProofs.identityVisible, let target {
+            let identity = NSTextField(wrappingLabelWithString: "")
+            identity.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+            identity.textColor = .secondaryLabelColor
+            identity.preferredMaxLayoutWidth = 300
+            identity.setAccessibilityLabel("Identity")
+            let row = grid.addRow(with: [label("Identity:"), identity])
+            row.cell(at: 1).xPlacement = .fill
+            let nameField = name
+            func update() {
+                let text = SessionProofs.viewerDetails(target, at: ViewerPaths.config, name: nameField.stringValue)
+                row.isHidden = text == nil
+                if identity.stringValue != (text ?? "") { identity.stringValue = text ?? "" }
+            }
+            update()
+            identityTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in update() }
+        }
         grid.rowSpacing = 8
         grid.columnSpacing = 8
         grid.column(at: 0).xPlacement = .trailing

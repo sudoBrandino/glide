@@ -56,7 +56,12 @@ impl Link {
             return;
         }
         self.state().conn = Some(c.clone());
+        let mut subscription = None;
         let r = c.read_loop(|m| match m {
+            Msg::WatchIdentities {} if subscription.is_none() => {
+                let pipe = c.clone();
+                subscription = crate::identity_details::subscribe(crate::own_key::Role::Viewer, move |msg| pipe.send(&msg).is_ok());
+            }
             Msg::Focus { token } => wish(Wish::Focus(token)),
             Msg::Settings { live } => wish(Wish::Settings(live)),
             Msg::Quit {} => wish(Wish::Quit),
