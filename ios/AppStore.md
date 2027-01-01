@@ -63,8 +63,8 @@ to TestFlight or App Review, the seller must reassess Apple's
 [export compliance questions](https://developer.apple.com/help/app-store-connect/manage-app-information/overview-of-export-compliance/)
 for the actual binary and its distribution territories. Record the determination and any
 required documentation before setting `ITSAppUsesNonExemptEncryption`. The previous
-answer relied on using only system cryptography. A build that links mlkem-native also
-includes an implementation of ML-KEM-768 outside CryptoKit. Do not copy the earlier
+answer relied on using only system cryptography. The app now bundles mlkem-native and
+mldsa-native for ML-KEM-768 and ML-DSA-65 outside CryptoKit. Do not copy the earlier
 answer to that build or change the existing submission.
 
 ## Open before the App Store
