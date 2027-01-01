@@ -744,6 +744,7 @@ struct SettingsView: View {
                     }
                 }
                 note("The other computer shows this key in its pairing dialog: compare it there. It is kept in viewer-key next to viewer.json, apart from this Mac's key as a host.")
+                if let problem = SessionProofs.ownViewerProblem { note("Identity · " + problem) }
                 LabeledContent("Connections file") { Button("Show viewer.json in Finder") { m.revealViewerFile() } }
             }
             Section {
@@ -1064,6 +1065,10 @@ struct SettingsView: View {
                             if s.viewer?.name == v.name { Text("connected").font(.caption).foregroundStyle(.green) }
                         }
                         Text(v.fingerprint).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary).textSelection(.enabled)
+                        if let key = v.keyData, let text = SessionSigner.host.hostDetails(key, config: m.configProblem == nil ? m.config : nil) {
+                            Text("Identity · " + text).font(.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                        }
                         Text("Paired \(SettingsModel.pairedDate(v.paired))").font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -1091,6 +1096,7 @@ struct SettingsView: View {
                 if let key = s.hostFingerprint { Text(key).font(.system(.body, design: .monospaced)).textSelection(.enabled) }
                 else { Text("Shown when sharing is on").foregroundStyle(.secondary) }
             }
+            if let problem = SessionSigner.host.ownProblem { note("Identity · " + problem) }
         } header: {
             Text("Paired devices")
         }

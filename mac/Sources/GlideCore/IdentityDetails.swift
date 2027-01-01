@@ -1,0 +1,86 @@
+import Foundation
+
+/// Only the open channels and recent learning problems live here. A saved key
+/// always comes from the settings being displayed, even during a session.
+final class IdentityDetails: @unchecked Sendable {
+    enum Problem: Equatable {
+        case changed(saved: Data)
+        case unsaved(String)
+    }
+
+    private let lock = NSLock()
+    private var problems: [Data: Problem] = [:]
+    private var sessions: [UUID: (peer: Data, both: Bool)] = [:]
+
+    func record(_ problem: Problem?, for key: Data) {
+        lock.withLock { problems[key] = problem }
+    }
+
+    func connected(_ key: Data, both: Bool) -> Connection {
+        let id = UUID()
+        lock.withLock { sessions[id] = (key, both) }
+        return Connection { [self] in lock.withLock { sessions[id] = nil } }
+    }
+
+    final class Connection {
+        private let end: () -> Void
+        init(_ end: @escaping () -> Void) { self.end = end }
+        deinit { end() }
+    }
+
+    func text(for key: Data, saved: () throws -> PeerIdentity?) -> String {
+        let (problem, checks) = lock.withLock {
+            (problems[key], sessions.values.filter { $0.peer == key }.map(\.both))
+        }
+        var lines: [String] = []
+        do {
+            if let entry = try saved() {
+                lines.append("Second key saved. This version of Glide doesn't require it")
+                if case .changed(entry.mldsa65) = problem {
+                    lines.append("It showed another second key than the saved one. Pair it again if you restored or copied it")
+                }
+            } else {
+                lines.append("One key. The second is added by itself once both computers are up to date")
+            }
+        } catch {
+            lines.append("Couldn't read the saved identity")
+        }
+        if case let .unsaved(reason) = problem {
+            lines.append("The last change couldn't be saved: \(reason)")
+        }
+        for both in checks.sorted(by: { !$0 && $1 }) {
+            lines.append(both ? "In this session both keys were checked" : "In this session one key was checked")
+        }
+        return lines.joined(separator: ". ")
+    }
+}
+
+extension SessionSigner {
+    package var ownProblem: String? {
+        enabled && unavailable ? "This computer's second key can't be used" : nil
+    }
+
+    package func viewerDetails(_ target: ViewerTarget, at url: URL) -> String? {
+        guard enabled else { return nil }
+        do {
+            guard let config = try ConfigFile.read(ViewerConfig.self, from: url),
+                  let key = config.pinnedKey(for: target) else { return nil }
+            return details.text(for: key) { try config.identityKeys.read(key) }
+        } catch { return "Couldn't read the saved identity" }
+    }
+
+    package func hostDetails<C: IdentityConfig>(_ key: Data, config: C?) -> String? {
+        guard enabled else { return nil }
+        guard let config else { return "Couldn't read the saved identity" }
+        guard config.pairedKeys.contains(key) else { return nil }
+        return details.text(for: key) { try config.identityKeys.read(key) }
+    }
+}
+
+extension SessionProofs {
+    public static var identityVisible: Bool { learnSessionIdentities }
+    public static var ownViewerProblem: String? { SessionSigner.viewer.ownProblem }
+    public static func viewerDetails(_ target: ViewerTarget, at url: URL) -> String? {
+        SessionSigner.viewer.viewerDetails(target, at: url)
+    }
+}

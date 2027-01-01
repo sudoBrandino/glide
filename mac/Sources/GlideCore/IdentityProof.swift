@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 /// §2.8. The switch controls key loading as well as both sides of negotiation.
-private let learnSessionIdentities = false
+let learnSessionIdentities = false
 
 /// A load or signing failure sticks for this process, including later connections
 /// that reuse the same X key. Never make a replacement key on an error.
@@ -14,6 +14,8 @@ package final class SessionSigner: @unchecked Sendable {
     private let lock = NSLock()
     private var loaded: (x: Data, key: GlideMLDSA65, digest: Data)?
     private var failed = false
+    var unavailable: Bool { lock.withLock { failed } }
+    let details = IdentityDetails()
 
     let sign: (GlideMLDSA65, Data, Data) throws -> Data
 
@@ -166,11 +168,14 @@ final class ProofExchange {
     let route: SessionProofs
     let ownX: Data
     private let peer: PeerSnapshot?
+    private let peerX: Data
+    private(set) var checkedBoth = false
     let transcript: Data
     let active: () -> Bool
 
     init(route: SessionProofs, h: Data, viewer: Data, host: Data, localHost: Bool, active: @escaping () -> Bool) {
         self.route = route
+        peerX = localHost ? viewer : host
         ownX = localHost ? host : viewer
         transcript = h + viewer + host
         self.active = active
@@ -227,20 +232,31 @@ final class ProofExchange {
             return proof.valid(sender, transcript: transcript)
         }
         try checkTime()
+        var problem: IdentityDetails.Problem?
         if let saved = peer?.entry, saved.mldsa65 != proof.hash {
+            problem = .changed(saved: saved.mldsa65)
             route.log("identity: signing key changed, keeping saved key")
         } else if !valid() {
             route.log("identity: invalid signature, ignoring proof")
-        } else if let peer, peer.entry == nil {
+        } else {
+            checkedBoth = true
+            if peer == nil { problem = .unsaved("pairing or settings unavailable") }
+        }
+        if checkedBoth, let peer, peer.entry == nil {
             try checkTime()
             do {
                 route.observe?(.save)
                 if try !peer.save(proof.hash, active) {
+                    problem = .unsaved("settings busy or pairing changed")
                     route.log("identity: settings busy or pairing changed, skipped save")
                 }
-            } catch { route.log("identity: could not save signing key") }
+            } catch {
+                problem = .unsaved("could not write settings")
+                route.log("identity: could not save signing key")
+            }
         }
         try checkTime()
+        if checkedBoth || problem != nil { route.signer?.details.record(problem, for: peerX) }
         return proof.hash
     }
 }

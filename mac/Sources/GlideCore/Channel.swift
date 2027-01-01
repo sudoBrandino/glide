@@ -47,6 +47,19 @@ public final class SecureChannel: @unchecked Sendable {
     package private(set) var proofAnnounced = false
     package private(set) var proofRefusal: AuthCode?
     package private(set) var exchangedProofs = false
+    private var identityPeer: Data?
+    private var checkedBoth = false
+    private var identitySession: IdentityDetails.Connection?
+
+    /// Called only for the chosen channel, after accepting or sending ServerHello.
+    package func showSessionIdentity() {
+        guard let signer = proofs.signer, let peer = identityPeer else { return }
+        sendLock.withLock {
+            guard !closed, !finishing, identitySession == nil else { return }
+            identitySession = signer.details.connected(peer, both: checkedBoth)
+        }
+    }
+
     package static func localProofFailure(_ error: Error) -> Bool { error is ProofExchange.Failure }
     private var localX = Data()
     /// Host only. Recheck the session's live policy before signing and reading a hello.
@@ -351,6 +364,7 @@ public final class SecureChannel: @unchecked Sendable {
                     let (key, info) = try host.readMsg3(result.get())
                     let est = try host.finish()
                     let expectsProof = try proofs.validate && IdentityProof.negotiated(version: host.version, host: offer, viewer: info.flags)
+                    if proofs.signer != nil { identityPeer = key }
                     handshakeVersion = host.version
                     sendCipher = RecordCipher(key: est.sendKey)
                     recvCipher = RecordCipher(key: est.recvKey)
@@ -427,6 +441,7 @@ public final class SecureChannel: @unchecked Sendable {
                         let est = try v.finish()
                         writeRaw(third) { [self] error in
                             if let error { completion(.failure(error)); return }
+                            if proofs.signer != nil { identityPeer = key }
                             handshakeVersion = info.version
                             sendCipher = RecordCipher(key: est.sendKey)
                             recvCipher = RecordCipher(key: est.recvKey)
@@ -551,6 +566,7 @@ public final class SecureChannel: @unchecked Sendable {
             return
         }
         finishing = true
+        identitySession = nil
         onFinish = onDone
         // Absolute deadline: `.contentProcessed` never fires while the peer leaves the socket
         // buffer full, so the drain timer below might never be armed. close() is idempotent.
@@ -631,6 +647,7 @@ public final class SecureChannel: @unchecked Sendable {
                 return
             }
             let hash = try proof.receive(pt, from: sender)
+            checkedBoth = proof.checkedBoth
             exchangedProofs = true
             if case .viewer = sender {
                 guard stillAdmitted() else { throw ProofExchange.Failure.unpaired }
@@ -678,6 +695,7 @@ public final class SecureChannel: @unchecked Sendable {
         sendLock.lock()
         let was = closed
         closed = true
+        identitySession = nil
         let finish = onFinish
         onFinish = nil
         sendLock.unlock()
