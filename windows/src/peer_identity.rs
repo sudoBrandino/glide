@@ -1,13 +1,13 @@
 //! Identity proofs (§2.8). Each role has its own map, keyed by the paired X25519
 //! public key. Only a confirmed pairing or the last unpair can forget an entry.
+use crate::own_key::Role;
 use crate::util::{hex, unhex};
 use serde_json::{Map, Value};
-use crate::own_key::Role;
-use std::time::Instant;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io;
 use std::path::Path;
+use std::time::Instant;
 
 pub(crate) const FIELD: &str = "identityKeys";
 type Key = [u8; 32];

@@ -270,6 +270,52 @@ mod tests {
     }
 
     #[test]
+    fn learning_table_keeps_existing_entries_even_with_r() {
+        use crate::host::trust::HostConfig;
+        use crate::util::{hex, unhex};
+        use serde_json::{json, Value};
+        let vectors: Value = serde_json::from_str(include_str!("../../docs/identity-vectors.json")).unwrap();
+        let table = &vectors["table"];
+        let dir = crate::cloud::store::temp_dir("learning-table");
+        let path = dir.join("host.json");
+        let checker = Proofs::new(SigningKey::from_seed(&mut [3; 32]).unwrap(), path.clone());
+        for (state, row) in table["A"].as_object().unwrap() {
+            for (column, expected) in table["columns"].as_array().unwrap().iter().zip(row.as_array().unwrap()) {
+                let column = column.as_str().unwrap();
+                let r = u8::from(column.ends_with(" R"));
+                let name = format!("6/2 viewer R={r} host R=0");
+                let case = vectors["accepted"].as_array().unwrap().iter().find(|s| s["name"] == name).unwrap();
+                let key = |field: &str| -> Key { unhex(case[field].as_str().unwrap()).try_into().unwrap() };
+                let t = Transcript { h: key("handshake_hash"), viewer: key("viewer_x"), host: key("host_x") };
+                let mut frame = unhex(case["records"][0]["plaintext"].as_str().unwrap());
+                let shown: Key = Sha256::digest(&frame[2..2 + mldsa::PUBLIC]).into();
+                let old = if column.starts_with("other") { [42; 32] } else { shown };
+                let mut c = HostConfig::default();
+                c.add("viewer", &t.viewer, std::time::SystemTime::now());
+                if state != "unknown" {
+                    c.extra.insert("identityKeys".into(), json!({hex(&t.viewer): {"mldsa65": hex(&old), "required": state == "required"}}));
+                }
+                c.save(&path).unwrap();
+                let read = || checker.pairing(Role::Host, t.viewer).unwrap();
+                if column != "absent" {
+                    if column == "bad signature" {
+                        frame[2 + mldsa::PUBLIC] ^= 1;
+                    }
+                    checker.check(&t, &frame, Some(read()), Role::Host, Instant::now() + std::time::Duration::from_secs(5)).unwrap();
+                }
+                let result = match read().entry {
+                    None => "unknown",
+                    Some(e) => {
+                        assert_eq!(e.mldsa65, if state == "unknown" { shown } else { old });
+                        if e.required { "required" } else { "stored" }
+                    }
+                };
+                assert_eq!(result, expected, "{state}, {column}");
+            }
+        }
+    }
+
+    #[test]
     fn no_work_after_expiry() {
         let p = Proofs::new(SigningKey::from_seed(&mut [7; 32]).unwrap(), PathBuf::new());
         let t = Transcript { h: [0; 32], host: [1; 32], viewer: [2; 32] };

@@ -222,7 +222,7 @@ pub fn classify(e: &ConnectError, roaming: bool) -> Outcome {
     use crate::protocol::{AUTH_BUSY, AUTH_PAIRING_CLOSED, AUTH_UNKNOWN_VIEWER};
     match e {
         ConnectError::Rejected(AUTH_UNKNOWN_VIEWER | AUTH_PAIRING_CLOSED | AUTH_BUSY) => Outcome::Neutral,
-        ConnectError::HostPairingClosed | ConnectError::InboundPairingClosed { .. } => Outcome::Neutral,
+        ConnectError::SigningFailed | ConnectError::HostPairingClosed | ConnectError::InboundPairingClosed { .. } => Outcome::Neutral,
         ConnectError::ClosedBeforeHandshake | ConnectError::HostIsV1 if !roaming => Outcome::Neutral,
         _ => Outcome::Failure,
     }
@@ -801,6 +801,7 @@ mod tests {
             (ConnectError::Rejected(AUTH_PAIRING_CLOSED), Neutral, Neutral),
             (ConnectError::Rejected(AUTH_BUSY), Neutral, Neutral),
             (ConnectError::HostPairingClosed, Neutral, Neutral),
+            (ConnectError::SigningFailed, Neutral, Neutral),
             (ConnectError::InboundPairingClosed { peer: "192.168.50.9".into() }, Neutral, Neutral),
             (ConnectError::HostIsV1, Neutral, Failure),
             (ConnectError::ClosedBeforeHandshake, Neutral, Failure),
