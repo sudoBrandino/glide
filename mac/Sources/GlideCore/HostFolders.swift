@@ -154,20 +154,34 @@ public final class HostFolders: @unchecked Sendable {
         String(cString: UnsafeRawPointer(entry).advanced(by: MemoryLayout<dirent>.offset(of: \.d_name)!).assumingMemoryBound(to: CChar.self))
     }
 
-    /// Is this some Glide's folder with keys in it?
-    private static func hasKeys(_ dir: String) -> Bool {
-        guard let n = parts(dir).last, n.compare("glide", options: .caseInsensitive) == .orderedSame else { return false }
-        if keys.contains(where: { ID(join(dir, $0)) != nil }) { return true }
-        guard let d = opendir(dir) else { return false }
-        defer { closedir(d) }
-        while let entry = readdir(d) {
-            if signingKey(entryName(entry)) { return true }
+    // Scan Downloads/Glide just once per request. The file name itself is
+    // checked on every access, even for a file that appeared after the scan.
+    final class SigningFolders {
+        private let lock = NSLock()
+        private var scanned: [String: Bool] = [:]
+
+        func hasKeys(_ dir: String) -> Bool {
+            guard let n = parts(dir).last, n.compare("glide", options: .caseInsensitive) == .orderedSame else { return false }
+            if keys.contains(where: { ID(join(dir, $0)) != nil }) { return true }
+            lock.lock()
+            defer { lock.unlock() }
+            if let found = scanned[dir] { return found }
+            guard let d = opendir(dir) else { return false }
+            defer { closedir(d) }
+            while let entry = readdir(d) {
+                if signingKey(entryName(entry)) {
+                    scanned[dir] = true
+                    return true
+                }
+            }
+            scanned[dir] = false
+            return false
         }
-        return false
     }
 
     /// The state of this Mac for one request.
     struct Look {
+        let signingFolders: SigningFolders
         let mounts = HostDisks.Mounts.now()
         let starts: [String]
         var own: [String]
@@ -178,7 +192,8 @@ public final class HostFolders: @unchecked Sendable {
 
         /// The places aren't opened for this: macOS would ask the person here about Desktop, Documents and Downloads
         /// before anybody wants to see them.
-        init(_ places: Places) {
+        init(_ places: Places, signingFolders: SigningFolders = SigningFolders()) {
+            self.signingFolders = signingFolders
             let m = mounts, c = Set(places.closed.compactMap { ID($0.path) })
             closed = c
             starts = places.starts.compactMap { try? resolve($0.url.path, last: true, m, c) }
@@ -201,7 +216,7 @@ public final class HostFolders: @unchecked Sendable {
             var p = "/"
             for name in [""] + parts(real) {
                 if !name.isEmpty { p = join(p, name) }
-                if hasKeys(p) || ID(p).map(ownIDs.contains) ?? false { return false }
+                if signingFolders.hasKeys(p) || ID(p).map(ownIDs.contains) ?? false { return false }
             }
             return true
         }
@@ -240,11 +255,11 @@ public final class HostFolders: @unchecked Sendable {
             let path = join(dir.real, name)
             var st = stat()
             guard !signingKey(name), !isOwn(path), fstatat(dir.fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0, hidden || !HostDisks.hidden(name, st) else { return nil }
-            if ownIDs.contains(ID(st)) || (st.st_mode & S_IFMT == S_IFDIR && hasKeys(path)) { return nil }
+            if ownIDs.contains(ID(st)) || (st.st_mode & S_IFMT == S_IFDIR && signingFolders.hasKeys(path)) { return nil }
             switch st.st_mode & S_IFMT {
             case S_IFLNK:
                 var there = stat()
-                guard let to = try? resolve(path, last: true, mounts, closed), allowed(to), !hasKeys(to), lstat(to, &there) == 0, !ownIDs.contains(ID(there)) else { return (.other, st) }
+                guard let to = try? resolve(path, last: true, mounts, closed), allowed(to), !signingFolders.hasKeys(to), lstat(to, &there) == 0, !ownIDs.contains(ID(there)) else { return (.other, st) }
                 switch there.st_mode & S_IFMT {
                 case S_IFDIR: return (.linkToFolder, there)
                 case S_IFREG: return (.linkToFile, there)
@@ -330,11 +345,11 @@ public final class HostFolders: @unchecked Sendable {
     /// May this file, which is open, be sent? The disks and folders are looked at again each time: it can be long
     /// after `picked`.
     func maySend() -> (Int32) -> Bool {
-        let places = places
+        let places = places, signingFolders = SigningFolders()
         return { fd in
             var st = stat()
             guard fstat(fd, &st) == 0, let real = HostDisks.real(fd) else { return false }
-            return Look(places).may(st, real)
+            return Look(places, signingFolders: signingFolders).may(st, real)
         }
     }
 
@@ -368,7 +383,7 @@ public final class HostFolders: @unchecked Sendable {
             for p in places.starts {
                 // Not opened (`Look`).
                 var st = stat()
-                guard let to = try? Self.resolve(p.url.path, last: true, look.mounts, look.closed), look.allowed(to), !Self.hasKeys(to), lstat(to, &st) == 0, st.st_mode & S_IFMT == S_IFDIR else { continue }
+                guard let to = try? Self.resolve(p.url.path, last: true, look.mounts, look.closed), look.allowed(to), !look.signingFolders.hasKeys(to), lstat(to, &st) == 0, st.st_mode & S_IFMT == S_IFDIR else { continue }
                 items.append(Item(name: p.url.path, kind: .start))
                 out.append(FolderEntry(id: 0, kind: .start, size: 0, mtimeMs: 0, name: p.name))
             }

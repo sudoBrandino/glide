@@ -199,6 +199,18 @@ import Testing
         }
     }
 
+    @Test func signingKeyScanIsReusedOnlyWithinOneTransfer() throws {
+        let t = try Temp(), key = "Glide/glide-mldsa65-host-" + String(repeating: "a", count: 64) + ".key"
+        try t.folder("Glide")
+        try t.file("Glide/download")
+        let f = T.folders([t.dir]), may = f.maySend()
+        #expect(T.may(may, t.path("Glide/download")))
+        try t.file(key)
+        #expect(T.may(may, t.path("Glide/download")))
+        #expect(!T.may(may, t.path(key)))
+        #expect(!T.may(f.maySend(), t.path("Glide/download")))
+    }
+
     @Test func glidesOwnThingsHaveNoSecondPath() throws {
         let t = try Temp()
         try t.folder("home/conf/own")

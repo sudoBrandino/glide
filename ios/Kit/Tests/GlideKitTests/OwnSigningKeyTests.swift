@@ -52,6 +52,44 @@ final class OwnSigningKeyTests: XCTestCase {
         }
     }
 
+    #if !os(iOS)
+    func testDirectorySyncBeforeUse() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        for race in [false, true] {
+            let dir = root.appendingPathComponent(race ? "race" : "first")
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let path = dir.appendingPathComponent("host-key")
+            var events = [String](), winner: Data?
+            func run(fail: Bool) throws -> Store {
+                events.removeAll()
+                return try Store.file(beside: path, role: .host, xPublic: x, step: { event in
+                    events.append(event)
+                    if race && event == "flushed" {
+                        winner = try? Store.file(beside: path, role: .host, xPublic: x).publicKey
+                    }
+                }, syncDirectory: { fd in
+                    events.append("sync")
+                    var st = stat()
+                    XCTAssertTrue(fstat(fd, &st) == 0 && st.st_mode & S_IFMT == S_IFDIR)
+                    return !fail && fsync(fd) == 0
+                })
+            }
+            XCTAssertThrowsError(try run(fail: true)) { XCTAssertEqual($0 as? Store.Failure, .write) }
+            let prefix = ["drawn", "opened", "partial", "written", "flushed"] + (race ? [] : ["linked"])
+            XCTAssertEqual(events, prefix + ["published", "verified", "sync"])
+            XCTAssertThrowsError(try run(fail: true)) { XCTAssertEqual($0 as? Store.Failure, .write) }
+            XCTAssertEqual(events, ["verified", "sync"])
+            let retry = try run(fail: false)
+            XCTAssertEqual(retry.how, .existing)
+            XCTAssertEqual(events, ["verified", "sync", "synced"])
+            if race { XCTAssertEqual(retry.publicKey, winner) }
+            XCTAssertEqual(retry.publicKey, try Store.file(beside: path, role: .host, xPublic: x).publicKey)
+        }
+    }
+    #endif
+
     #if canImport(Security)
     func testKeychain() throws {
         let name = try Store.name(.viewer, x)

@@ -9,7 +9,12 @@ import Security
 /// No application calls this yet. A failure leaves the X25519 identity alone.
 package struct OwnSigningKey {
     package enum Role: String { case host, viewer }
-    package enum Loaded { case existing, created, anotherWriter }
+    package enum Loaded {
+        case existing
+        /// Log creation for an existing X key. After a partial restore, peers see a new identity.
+        case created
+        case anotherWriter
+    }
     package enum Failure: Error { case invalidPublicKey, unreadable, damaged, random, write, readBack }
     package let key: GlideMLDSA65
     package let how: Loaded
@@ -45,7 +50,7 @@ package struct OwnSigningKey {
     static func load(_ name: String, read: (UnsafeMutableRawBufferPointer) throws -> Bool,
                      add: (UnsafeRawBufferPointer) throws -> Bool,
                      fill: (UnsafeMutableRawBufferPointer) throws -> Void = random,
-                     step: (String) -> Void = { _ in }) throws -> Self {
+                     step: (String) -> Void = { _ in }, beforeUse: () throws -> Void = {}) throws -> Self {
         try buffer { stored in
             var how = Loaded.existing
             if try !read(stored) {
@@ -62,6 +67,7 @@ package struct OwnSigningKey {
             }
             guard stored.suffix(32).elementsEqual(checksum(name, UnsafeRawBufferPointer(stored))) else { throw Failure.damaged }
             step("verified")
+            try beforeUse()
             let key = try GlideMLDSA65(consuming: UnsafeMutableRawBufferPointer(rebasing: stored.prefix(32)))
             return Self(key: key, how: how)
         }
@@ -109,10 +115,20 @@ extension OwnSigningKey {
 
 #if !os(iOS)
 extension OwnSigningKey {
+    private static func flush(_ fd: Int32) -> Bool {
+        fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0
+    }
+
     /// Pass HostIdentity.url or ViewerPaths.key, next to the X key already loaded.
     package static func file(beside xFile: URL, role: Role, xPublic: Data, step: (String) -> Void = { _ in }) throws -> Self {
+        try file(beside: xFile, role: role, xPublic: xPublic, step: step, syncDirectory: flush)
+    }
+
+    static func file(beside xFile: URL, role: Role, xPublic: Data, step: (String) -> Void,
+                     syncDirectory: (Int32) -> Bool) throws -> Self {
         let name = try name(role, xPublic)
-        let dir = open(xFile.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        // Follow the settings link once. Use this descriptor for every operation below it.
+        let dir = open(xFile.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard dir >= 0 else { throw Failure.unreadable }
         defer { close(dir) }
         var st = stat()
@@ -123,8 +139,10 @@ extension OwnSigningKey {
             guard fd >= 0 else { throw Failure.unreadable }
             defer { close(fd) }
             var info = stat()
-            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-                  info.st_uid == geteuid(), info.st_mode & 0o7777 == 0o600 else { throw Failure.unreadable }
+            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid() else { throw Failure.unreadable }
+            if info.st_mode & 0o7777 != 0o600 {
+                guard fchmod(fd, 0o600) == 0, fstat(fd, &info) == 0, info.st_mode & 0o7777 == 0o600 else { throw Failure.unreadable }
+            }
             guard info.st_size == bytes.count else { throw Failure.damaged }
             guard Darwin.read(fd, bytes.baseAddress!, bytes.count) == bytes.count else { throw Failure.unreadable }
             return true
@@ -142,7 +160,7 @@ extension OwnSigningKey {
                 step("partial")
                 guard Darwin.write(fd, bytes.baseAddress! + 32, 32) == 32 else { throw Failure.write }
                 step("written")
-                guard fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0 else { throw Failure.write }
+                guard flush(fd) else { throw Failure.write }
             }
             step("flushed")
             if linkat(dir, tmp, dir, name, 0) != 0 {
@@ -150,9 +168,12 @@ extension OwnSigningKey {
                 throw Failure.write
             }
             step("linked")
-            guard fsync(dir) == 0 else { throw Failure.write }
             return true
-        }, step: step)
+        }, step: step, beforeUse: {
+            // We can see a name before its writer finishes syncing it, even on a reload.
+            guard syncDirectory(dir) else { throw Failure.write }
+            step("synced")
+        })
     }
 }
 #endif

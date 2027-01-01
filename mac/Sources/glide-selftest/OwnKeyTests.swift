@@ -39,11 +39,11 @@ func ownKeyTests() throws {
     func load(_ dir: URL) throws -> OwnSigningKey {
         try OwnSigningKey.file(beside: dir.appendingPathComponent("host-key"), role: .host, xPublic: x)
     }
-    for job in ["drawn", "opened", "partial", "written", "flushed", "linked", "published", "verified"] {
+    for job in ["drawn", "opened", "partial", "written", "flushed", "linked", "published", "verified", "synced"] {
         let dir = try folder(job), worker = try start(dir, job)
         worker.waitUntilExit()
         let found = try load(dir), again = try load(dir)
-        let present = ["linked", "published", "verified"].contains(job)
+        let present = ["linked", "published", "verified", "synced"].contains(job)
         check(worker.terminationStatus == 77 && found.how == (present ? .existing : .created) &&
               again.how == .existing && found.publicKey == again.publicKey, "signing key after exit at \(job)")
     }
@@ -61,6 +61,22 @@ func ownKeyTests() throws {
     let path = dir.appendingPathComponent(name)
     var info = stat()
     check(lstat(path.path, &info) == 0 && info.st_mode & 0o777 == 0o600, "private signing key file")
+    try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: path.path)
+    let restored = try load(dir)
+    check(restored.publicKey == first && lstat(path.path, &info) == 0 && info.st_mode & 0o777 == 0o600,
+          "tightened a restored signing key without replacing it")
+    let link = root.appendingPathComponent("settings-link"), target = try folder("target"), other = try folder("other")
+    try fm.createSymbolicLink(at: link, withDestinationURL: target)
+    let linked = try OwnSigningKey.file(beside: link.appendingPathComponent("host-key"), role: .host, xPublic: x) { step in
+        if step == "drawn" {
+            try? fm.removeItem(at: link)
+            try? fm.createSymbolicLink(at: link, withDestinationURL: other)
+        }
+    }
+    let original = try load(target), current = try fm.destinationOfSymbolicLink(atPath: link.path)
+    let untouched = try fm.contentsOfDirectory(atPath: other.path)
+    check(original.publicKey == linked.publicKey && current == other.path && untouched.isEmpty,
+          "repointing the settings link cannot redirect a signing key write")
     let viewer = try OwnSigningKey.file(beside: dir.appendingPathComponent("viewer-key"), role: .viewer, xPublic: x)
     check(viewer.publicKey != first, "host and viewer have independent keys")
     try Data(count: 64).write(to: path)
