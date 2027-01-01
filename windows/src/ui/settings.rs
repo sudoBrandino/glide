@@ -121,6 +121,7 @@ pub struct Managed {
 /// A computer that may control this one.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Paired {
+    pub identity: Option<String>,
     pub key: String,
     pub name: String,
     /// The day it was paired.
@@ -213,6 +214,8 @@ pub struct Secure {
 /// This computer, as one that can be controlled.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Host {
+    pub own_identity: Option<&'static str>,
+    pub viewer_identity: Option<&'static str>,
     pub allow: bool,
     /// An organization decides about `allow`.
     pub forced: bool,
@@ -650,6 +653,9 @@ impl Settings {
                 out.push(Action::CopyKey);
             }
         }
+        if let Some(text) = h.own_identity {
+            card.row(20.0, |ui, r| 6.0 + w::paragraph(ui, id("own-identity"), r.min + vec2(0.0, 6.0), text, Type::Caption, c.muted, r.width()));
+        }
         card.end();
 
         // Put the first pairing ahead of file sharing. Keep the list of existing devices below it.
@@ -842,6 +848,9 @@ impl Settings {
                         danger: true,
                         then: Some(Action::Remove(d.key.clone())),
                     });
+                }
+                if let Some(text) = &d.identity {
+                    return 44.0 + w::paragraph(ui, id("identity").with(&d.key), pos2(r.left() + 36.0, r.top() + 44.0), text, Type::Caption, c.muted, r.width() - 36.0);
                 }
                 40.0
             });
@@ -1262,6 +1271,9 @@ impl Settings {
         if card.copy("viewer-key", "Key for connecting", &format!("The computers you control see this key when this {pc} connects to them. It isn’t the key under This computer."), if self.facts.fingerprint.is_empty() { "Unknown" } else { &self.facts.fingerprint }, self.copied.as_ref().is_some_and(|x| x.0 == Action::CopyViewerKey)) {
             out.push(Action::CopyViewerKey);
         }
+        if let Some(text) = self.facts.host.as_ref().and_then(|h| h.viewer_identity) {
+            card.row(20.0, |ui, r| 6.0 + w::paragraph(ui, id("own-identity"), r.min + vec2(0.0, 6.0), text, Type::Caption, c.muted, r.width()));
+        }
         card.end();
 
         p.title("Start over");
@@ -1515,8 +1527,8 @@ pub(crate) mod tests {
                 address: Some("workstation.example.ts.net:7421".into()),
                 key: Some("3f8a 91c2 7be0 44d1".into()),
                 paired: vec![
-                    Paired { key: "a".into(), name: "MacBook Pro".into(), day: "2026-12-14".into(), fingerprint: "9c1e 02ab 77f3 5d08".into() },
-                    Paired { key: "b".into(), name: "Studio Mac".into(), day: "2026-11-02".into(), fingerprint: "41d7 e6b9 0a3c 88f2".into() },
+                    Paired { identity: None, key: "a".into(), name: "MacBook Pro".into(), day: "2026-12-14".into(), fingerprint: "9c1e 02ab 77f3 5d08".into() },
+                    Paired { identity: None, key: "b".into(), name: "Studio Mac".into(), day: "2026-11-02".into(), fingerprint: "41d7 e6b9 0a3c 88f2".into() },
                 ],
                 files: true,
                 can_pair: true,
@@ -1986,6 +1998,25 @@ pub(crate) mod tests {
         let mut v = view(Place::ThisComputer);
         v.facts.host.as_mut().unwrap().updates = Some(true);
         assert!(on_the_way(&mut w, &mut v).contains(&Action::Update(Do::FromViewers(false))));
+    }
+
+    #[test]
+    fn identity_pictures() {
+        for (name, system) in [("windows", System::Windows), ("linux", System::Linux)] {
+            for (case, text) in crate::identity_details::tests::pictures() {
+                let mut v = view(Place::ThisComputer);
+                v.facts.system = system;
+                let h = v.facts.host.as_mut().unwrap();
+                h.firewall = None;
+                h.anywhere = None;
+                h.paired.truncate(1);
+                h.paired[0].identity = Some(text.clone());
+                let mut w = Window::new(LIGHT, (840.0, 1100.0), 1.0);
+                let all = w.described(|ui| drop(v.ui(ui)));
+                assert!(all.iter().any(|n| n.label() == Some(&text)));
+                w.save(&format!("{name}-host-{case}"));
+            }
+        }
     }
 
     /// Pictures of every place, to look at (`GLIDE_UI_SHOTS`).

@@ -303,6 +303,9 @@ pub enum Msg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<String>,
     },
+    /// Local only. The app subscribes to processes running its own version.
+    WatchIdentities {},
+    IdentityStatus { report: crate::identity_details::Report },
     AgentStatus {
         status: AgentStatus,
     },
@@ -493,6 +496,8 @@ impl Msg {
                     _ => Ok(()),
                 }
             }
+            Msg::WatchIdentities {} => Ok(()),
+            Msg::IdentityStatus { report } => report.validate(),
             Msg::AgentStatus { status: s } => validate_agent_status(s),
             Msg::AgentStatusReply { status } => status.as_ref().map_or(Ok(()), validate_agent_status),
             Msg::PairPrompt { seq, code, name, peer, viewer_key, host_key } => {

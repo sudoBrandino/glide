@@ -288,7 +288,10 @@ impl ThisComputer {
             detail = format!("{detail}\n\n{n}");
         }
         let may = config_file().and_then(|f| HostConfig::load(&f)).map(|c| PowerOptions::from_config(&c)).ok();
+        let identity = crate::identity_details::host();
         Host {
+            own_identity: crate::identity_details::own_problem(crate::own_key::Role::Host),
+            viewer_identity: crate::identity_details::own_problem(crate::own_key::Role::Viewer),
             power: may.is_none_or(|m| m.commands),
             privacy: self.hides.then(|| may.is_none_or(|m| m.privacy)),
             anywhere: away::path().map(|p| Anywhere::of(&away::current(&p), on, status.and_then(|s| s.away.as_ref()))),
@@ -302,7 +305,7 @@ impl ThisComputer {
             pairing_left: status.and_then(|s| s.pairing_left),
             can_pair: unreadable.is_none() && status.is_some_and(|s| s.lan_allowed && s.pairing_allowed && !s.listening.is_empty()),
             pairing_note: pairing_note(on, status, list.is_empty()),
-            paired: list.iter().map(|p| Paired { key: p.key.clone(), name: p.name.clone(), day: p.paired.get(..10).unwrap_or(&p.paired).into(), fingerprint: p.fingerprint() }).collect(),
+            paired: list.iter().map(|p| Paired { identity: identity(&p.key), key: p.key.clone(), name: p.name.clone(), day: p.paired.get(..10).unwrap_or(&p.paired).into(), fingerprint: p.fingerprint() }).collect(),
             unreadable,
             secure: None,
             files: files_shown(),

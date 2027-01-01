@@ -92,7 +92,14 @@ impl AppLink {
         *self.last_status.lock().unwrap() = None;
         self.push_status(true);
         log("app link: connected to Glide");
-        let r = c.read_loop(|m| self.on_message(m));
+        let mut subscription = None;
+        let r = c.read_loop(|m| match m {
+            Msg::WatchIdentities {} if subscription.is_none() => {
+                let pipe = c.clone();
+                subscription = crate::identity_details::subscribe(crate::own_key::Role::Host, move |msg| pipe.send(&msg).is_ok());
+            }
+            other => self.on_message(other),
+        });
         if let Err(e) = r {
             log(&format!("app link: {e}"));
         }

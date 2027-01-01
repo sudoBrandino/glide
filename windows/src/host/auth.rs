@@ -317,6 +317,7 @@ pub struct Authed {
     pub opener: Opener,
     pub peer: IpAddr,
     pub viewer_key: [u8; 32],
+    pub(crate) checked_both: bool,
     /// Sanitized (`display_name`).
     pub viewer_name: String,
     pub hello: Hello,
@@ -464,14 +465,14 @@ pub fn accept(stream: TcpStream, peer: IpAddr, ctx: &HostCtx) -> Result<Authed, 
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let r = accept_inner(&stream, peer, ctx, id, Via::Network);
     match r {
-        Ok((sealer, opener, viewer_key, viewer_name, hello, paired_now, grant, rtt, handshake_version)) => {
+        Ok((sealer, opener, viewer_key, viewer_name, hello, paired_now, grant, rtt, handshake_version, checked_both)) => {
             ctx.backoff.lock().unwrap().succeeded(peer);
             if let Some(s) = ctx.log_budget.lock().unwrap().flush(Instant::now()) {
                 super::log(&s);
             }
             let _ = stream.set_read_timeout(None);
             Ok(Authed {
-                stream, sealer, opener, peer, viewer_key, viewer_name, hello, handshake_version, paired_now,
+                stream, sealer, opener, peer, viewer_key, viewer_name, hello, handshake_version, checked_both, paired_now,
                 conn_id: id, rtt, grant, audit: None, away: None,
             })
         }
@@ -503,10 +504,10 @@ pub fn accept_relay(stream: TcpStream, session_id: &str, ctx: &HostCtx) -> Resul
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     match accept_inner(&stream, peer, ctx, id, Via::Relay(session_id)) {
-        Ok((sealer, opener, viewer_key, viewer_name, hello, paired_now, grant, rtt, handshake_version)) => {
+        Ok((sealer, opener, viewer_key, viewer_name, hello, paired_now, grant, rtt, handshake_version, checked_both)) => {
             let _ = stream.set_read_timeout(None);
             Ok(Authed {
-                stream, sealer, opener, peer, viewer_key, viewer_name, hello, handshake_version, paired_now,
+                stream, sealer, opener, peer, viewer_key, viewer_name, hello, handshake_version, checked_both, paired_now,
                 conn_id: id, rtt, grant, audit: None, away: None,
             })
         }
@@ -529,10 +530,10 @@ pub fn accept_away(stream: TcpStream, viewer: &[u8; 32], ctx: &HostCtx) -> Resul
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     match accept_inner(&stream, peer, ctx, id, Via::Away(viewer)) {
-        Ok((sealer, opener, viewer_key, viewer_name, hello, paired_now, grant, rtt, handshake_version)) => {
+        Ok((sealer, opener, viewer_key, viewer_name, hello, paired_now, grant, rtt, handshake_version, checked_both)) => {
             let _ = stream.set_read_timeout(None);
             Ok(Authed {
-                stream, sealer, opener, peer, viewer_key, viewer_name, hello, handshake_version, paired_now,
+                stream, sealer, opener, peer, viewer_key, viewer_name, hello, handshake_version, checked_both, paired_now,
                 conn_id: id, rtt, grant, audit: None, away: None,
             })
         }
@@ -554,7 +555,7 @@ enum Via<'a> {
     Away(&'a [u8; 32]),
 }
 
-type Accepted = (Sealer, Opener, [u8; 32], String, Hello, bool, Option<Grant>, u64, u16);
+type Accepted = (Sealer, Opener, [u8; 32], String, Hello, bool, Option<Grant>, u64, u16, bool);
 
 fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, via: Via) -> Result<Accepted, Failure> {
     let relay = if let Via::Relay(session) = via { Some(session) } else { None };
@@ -758,6 +759,7 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, via: Via) -
         let _ = send(s, &mut sealer, &HostMsg::AuthResult { code: AUTH_BUSY });
         return Err(Failure::Busy);
     }
+    let mut checked_both = false;
     let reply = if let Some(signer) = signer.filter(|_| exchange) {
         let Some(slot) = ProofSlot::take(ctx) else {
             return Err(reject(&mut sealer, AUTH_BUSY));
@@ -773,7 +775,8 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, via: Via) -
         })? else {
             return Err(err("expected viewer proof"));
         };
-        let hash = signer.check(&transcript, &frame, pairing, Role::Host, until).map_err(Failure::LocalProof)?;
+        let (hash, valid) = signer.check(&transcript, &frame, pairing, Role::Host, until).map_err(Failure::LocalProof)?;
+        checked_both = valid;
         // A may ignore the signature, never an unpair or a policy change.
         let Some(saved) = ctx.trust.name_of(&vkey) else {
             return Err(reject(&mut sealer, AUTH_UNKNOWN_VIEWER));
@@ -802,7 +805,7 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, via: Via) -
         reply(&mut sealer)?;
     }
     super::log(&format!("conn {id}: authenticated session handshake revision {revision}"));
-    Ok((sealer, opener, vkey, name, hello, paired_now, grant, rtt, revision))
+    Ok((sealer, opener, vkey, name, hello, paired_now, grant, rtt, revision, checked_both))
 }
 
 /// Releases connection `id`'s claim on the pairing window when dropped; `paired` closes the window.

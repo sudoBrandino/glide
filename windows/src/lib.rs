@@ -76,6 +76,7 @@ pub mod latency;
 pub mod licenses;
 pub mod lock;
 pub mod menu_model;
+mod identity_details;
 mod identity_proof;
 mod mldsa;
 mod own_key;

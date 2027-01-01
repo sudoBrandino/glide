@@ -57,6 +57,9 @@ impl Page {
         let open = hub.open();
         rows.iter_mut().filter(|r| !is_ts(r)).for_each(|r| r.active = open.contains(&r.id));
         v.facts.opening = hub.opening();
+        if crate::identity_proof::ENABLED {
+            v.facts.identity_path = crate::config::config_dir().map(|d| d.join(crate::config::CONFIG_FILE));
+        }
         v.facts.groups = logic::groups(&c);
         v.set_rows(rows, prefer);
     }

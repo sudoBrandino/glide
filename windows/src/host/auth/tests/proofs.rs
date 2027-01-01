@@ -69,6 +69,7 @@ fn reverse_connection_proves_both_keys_without_pairing() {
     let host = thread::spawn(move || answer_hello(TcpStream::connect(address).unwrap(), address.ip(), &ctx));
     let (s, peer) = listener.accept().unwrap();
     let viewer = Connection::from_stream_timeout(s, &a, &hello(), PREAUTH_TIMEOUT, &|| panic!("unexpected pairing"), Some(peer.ip())).unwrap();
+    assert!(viewer.checked_both);
     viewer.stop();
     assert!(!host.join().unwrap().unwrap().1);
     assert_eq!(work(&h.identity), [1; 4]);
@@ -96,6 +97,7 @@ fn racing_routes_exchange_proofs_only_on_the_winner() {
     let connect = move |addr: &str| Connection::from_stream_in_turn(TcpStream::connect(addr)?, &auth, &hello(), &shared);
     let fallback = connect.clone();
     let viewer = crate::direct_way::race_fallbacks(vec![address.clone(); 2], &turn, fallback, move || connect(&address)).unwrap();
+    assert!(viewer.checked_both);
     viewer.stop();
     assert_eq!(hosts.join().unwrap(), 1);
     assert!(turn.is_over());

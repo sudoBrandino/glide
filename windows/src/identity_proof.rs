@@ -3,6 +3,7 @@
 use crate::crypto::{Opener, TAG_LEN};
 use crate::handshake::{HFS_VERSION, VIEWER_FLAG_PAIR_REQUEST};
 use crate::identity::Identity;
+use crate::identity_details::{self, Problem};
 use crate::mldsa::{self, SigningKey};
 use crate::own_key::{self, Role};
 use crate::peer_identity::Pairing;
@@ -43,6 +44,7 @@ impl Identity {
         let (key, how) = match own_key::load_or_create(dir, role, &self.public()) {
             Ok(k) => k,
             Err(e) => {
+                identity_details::failed(role);
                 role.log(&format!("signing key unavailable ({e:?}), identity proofs off until restart"));
                 return;
             }
@@ -183,6 +185,7 @@ impl Proofs {
         // glide_mldsa65_sign checks its own signature before returning.
         let Some(signature) = available.then(|| self.key.sign(&content, role.context()).ok()).flatten() else {
             self.failed.store(true, Ordering::Release);
+            identity_details::failed(role);
             role.log("signing failed, identity proofs off until restart");
             return Err("identity signing failed");
         };
@@ -202,7 +205,7 @@ impl Proofs {
 
     /// A changed key costs one digest but no signature check. Neither it
     /// nor a bad signature can revoke or replace a saved entry.
-    pub(crate) fn check(&self, t: &Transcript, frame: &[u8], pairing: Option<Pairing>, local: Role, until: Instant) -> Result<Key, &'static str> {
+    pub(crate) fn check(&self, t: &Transcript, frame: &[u8], pairing: Option<Pairing>, local: Role, until: Instant) -> Result<(Key, bool), &'static str> {
         in_time(until)?;
         if frame.len() != BODY - TAG_LEN || frame[0] != PROOF {
             return Err("expected identity proof");
@@ -212,9 +215,11 @@ impl Proofs {
         #[cfg(test)]
         self.counts.hashes.fetch_add(1, Ordering::Relaxed);
         let saved = pairing.as_ref().and_then(|p| p.entry);
-        if saved.is_some_and(|e| e.mldsa65 != hash) {
+        let peer = match local { Role::Host => t.viewer, Role::Viewer => t.host };
+        if let Some(old) = saved.filter(|e| e.mldsa65 != hash) {
+            identity_details::record(local, peer, Some(Problem::Changed(old.mldsa65)));
             local.log("peer signing key changed, keeping saved key");
-            return in_time(until).map(|()| hash);
+            return in_time(until).map(|()| (hash, false));
         }
         let (sender, viewer_hash) = match local {
             Role::Host => (Role::Viewer, None),
@@ -228,15 +233,24 @@ impl Proofs {
         in_time(until)?;
         if !valid {
             local.log("bad identity signature, ignoring proof");
-        } else if let Some(p) = pairing.filter(|_| saved.is_none()) {
+            return in_time(until).map(|()| (hash, false));
+        }
+        let mut problem = pairing.is_none().then_some(Problem::Unavailable);
+        if let Some(p) = pairing.filter(|_| saved.is_none()) {
             #[cfg(test)]
             self.counts.saves.fetch_add(1, Ordering::Relaxed);
             if let Err(reason) = p.save(hash, until) {
                 local.log(reason);
+                problem = Some(match reason {
+                    "settings busy" | "settings changed" | "keeping saved key" => Problem::Busy,
+                    "pairing or settings unavailable" | "cannot reopen settings" => Problem::Unavailable,
+                    _ => Problem::Write,
+                });
             }
         }
         in_time(until)?;
-        Ok(hash)
+        identity_details::record(local, peer, problem);
+        Ok((hash, true))
     }
 }
 

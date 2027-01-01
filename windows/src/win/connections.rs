@@ -511,6 +511,9 @@ impl Connections {
         v.facts.organization_note = super::managed::status_line();
         v.facts.pairing_allowed = super::managed::local_pairing_allowed();
         v.facts.note = self.restart.get().then(|| RESTART_NOTE.into());
+        if crate::identity_proof::ENABLED {
+            v.facts.identity_path = crate::config::config_dir().map(|d| d.join(crate::config::CONFIG_FILE));
+        }
         v.facts.groups = logic::groups(&c);
         v.facts.update = app_side().and_then(|_| super::update::banner());
         v.set_rows(rows, prefer);

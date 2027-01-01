@@ -43,7 +43,12 @@ pub fn start(id: String, hwnd: isize, focus_msg: u32, end_msg: u32) {
             let hello = Msg::Hello { v: crate::ipc::VERSION, role: Role::Session, pid: std::process::id(), id: Some(id.clone()), version: env!("CARGO_PKG_VERSION").into() };
             if c.send(&hello).is_ok() {
                 *CONN.lock().unwrap_or_else(|e| e.into_inner()) = Some(c.clone());
+                let mut subscription = None;
                 let r = c.read_loop(|m| match m {
+                    Msg::WatchIdentities {} if subscription.is_none() => {
+                        let pipe = c.clone();
+                        subscription = crate::identity_details::subscribe(crate::own_key::Role::Viewer, move |msg| pipe.send(&msg).is_ok());
+                    }
                     Msg::Focus { .. } => unsafe {
                         let _ = PostMessageW(Some(HWND(hwnd as *mut _)), focus_msg, WPARAM(0), LPARAM(0));
                     },
