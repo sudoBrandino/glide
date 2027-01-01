@@ -52,11 +52,11 @@ public final class SecureChannel: @unchecked Sendable {
     private var identitySession: IdentityDetails.Connection?
 
     /// Called only for the chosen channel, after accepting or sending ServerHello.
-    package func showSessionIdentity() {
+    package func showSessionIdentity(files: Bool = false) {
         guard let signer = proofs.signer, let peer = identityPeer else { return }
         sendLock.withLock {
             guard !closed, !finishing, identitySession == nil else { return }
-            identitySession = signer.details.connected(peer, both: checkedBoth)
+            identitySession = signer.details.connected(peer, both: checkedBoth, files: files)
         }
     }
 

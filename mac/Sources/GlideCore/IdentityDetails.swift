@@ -10,16 +10,16 @@ final class IdentityDetails: @unchecked Sendable {
 
     private let lock = NSLock()
     private var problems: [Data: Problem] = [:]
-    private var sessions: [UUID: (peer: Data, both: Bool)] = [:]
+    private var sessions: [(id: UUID, peer: Data, both: Bool, files: Bool)] = []
 
     func record(_ problem: Problem?, for key: Data) {
         lock.withLock { problems[key] = problem }
     }
 
-    func connected(_ key: Data, both: Bool) -> Connection {
+    func connected(_ key: Data, both: Bool, files: Bool = false) -> Connection {
         let id = UUID()
-        lock.withLock { sessions[id] = (key, both) }
-        return Connection { [self] in lock.withLock { sessions[id] = nil } }
+        lock.withLock { sessions.append((id, key, both, files)) }
+        return Connection { [self] in lock.withLock { sessions.removeAll { $0.id == id } } }
     }
 
     final class Connection {
@@ -30,7 +30,7 @@ final class IdentityDetails: @unchecked Sendable {
 
     func text(for key: Data, saved: () throws -> PeerIdentity?) -> String {
         let (problem, checks) = lock.withLock {
-            (problems[key], sessions.values.filter { $0.peer == key }.map(\.both))
+            (problems[key], sessions.filter { $0.peer == key })
         }
         var lines: [String] = []
         do {
@@ -48,8 +48,10 @@ final class IdentityDetails: @unchecked Sendable {
         if case let .unsaved(reason) = problem {
             lines.append("The last change couldn't be saved: \(reason)")
         }
-        for both in checks.sorted(by: { !$0 && $1 }) {
-            lines.append(both ? "In this session both keys were checked" : "In this session one key was checked")
+        for check in checks {
+            let kind = check.files ? "Files" : "Screen"
+            let prefix = checks.count > 1 ? kind + " · " : ""
+            lines.append(prefix + (check.both ? "In this session both keys were checked" : "In this session one key was checked"))
         }
         return lines.joined(separator: ". ")
     }
@@ -78,7 +80,7 @@ extension SessionSigner {
 }
 
 extension SessionProofs {
-    public static var identityVisible: Bool { learnSessionIdentities }
+    public static var identityVisible: Bool { SessionSigner.viewer.enabled }
     public static var ownViewerProblem: String? { SessionSigner.viewer.ownProblem }
     public static func viewerDetails(_ target: ViewerTarget, at url: URL) -> String? {
         SessionSigner.viewer.viewerDetails(target, at: url)

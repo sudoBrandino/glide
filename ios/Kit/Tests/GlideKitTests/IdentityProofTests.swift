@@ -72,8 +72,12 @@ final class IdentityProofTests: XCTestCase {
             for enabled in [false, true] {
                 let c = Client(mock, identity: viewer, store: first.store, isPad: level == "B", signer: enabled ? signer : SessionSigner(enabled: false))
                 XCTAssertTrue(until(10) { c.frames > 0 }, "\(mock.log) \(c.log)")
+                if enabled {
+                    XCTAssertTrue(signer.viewerDetails(first.target, at: first.store.url)?.contains("both keys were checked") == true)
+                }
                 c.link.close()
                 XCTAssertTrue(until(5) { c.log.contains { $0.hasPrefix("over:") } })
+                XCTAssertFalse(signer.viewerDetails(first.target, at: first.store.url)?.contains("In this session") == true)
                 let entry = try ViewerConfig.peerIdentity(for: x, at: c.store.url)
                 if enabled { XCTAssertEqual(entry?.required, false) } else { XCTAssertNil(entry) }
             }
@@ -100,6 +104,8 @@ final class IdentityProofTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(ProcessInfo.processInfo.systemUptime - start, ReconnectBackoff.first)
         XCTAssertEqual(client.log.filter { $0.contains("signing failed") }.count, 1)
         XCTAssertNil(key.key(for: v))
+        XCTAssertNotNil(key.ownProblem)
+        XCTAssertTrue(key.viewerDetails(first.target, at: first.store.url)?.contains("one key was checked") == true)
         XCTAssertFalse(client.phases.contains(.pairing))
         XCTAssertFalse(client.phases.contains(.stopped))
         XCTAssertEqual(client.phases.filter { $0 == .handshaking }.count, 2)
@@ -155,9 +161,9 @@ final class IdentityProofTests: XCTestCase {
         let other = lines.connected(v, both: true)
         var first: IdentityDetails.Connection? = lines.connected(h, both: false)
         XCTAssertFalse(text()!.contains("both keys"))
-        let second = lines.connected(h, both: true)
-        XCTAssertTrue(text()!.contains("one key was checked"))
-        XCTAssertTrue(text()!.contains("both keys were checked"))
+        let second = lines.connected(h, both: true, files: true)
+        XCTAssertTrue(text()!.contains("Screen · In this session one key was checked"))
+        XCTAssertTrue(text()!.contains("Files · In this session both keys were checked"))
         XCTAssertNotNil(first)
         first = nil
         XCTAssertFalse(text()!.contains("one key was checked"))

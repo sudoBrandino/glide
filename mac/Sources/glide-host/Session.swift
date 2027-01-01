@@ -780,7 +780,7 @@ final class Session: @unchecked Sendable {
     /// grant filters what this host sends (ENTERPRISE.md §6.3), whatever the features decided.
     func send(_ m: HostMessage) {
         if let p = permissions, !ManagedPermissions.hostMaySend(m, p) { return }
-        if case .serverHello = m { channel.showSessionIdentity() }
+        if case .serverHello = m { channel.showSessionIdentity(files: filesOnly) }
         channel.send(m.encoded)
     }
 

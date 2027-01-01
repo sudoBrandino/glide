@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 /// §2.8. The switch controls key loading as well as both sides of negotiation.
-let learnSessionIdentities = false
+private let learnSessionIdentities = false
 
 /// A load or signing failure sticks for this process, including later connections
 /// that reuse the same X key. Never make a replacement key on an error.
@@ -233,6 +233,7 @@ final class ProofExchange {
         }
         try checkTime()
         var problem: IdentityDetails.Problem?
+        checkedBoth = false
         if let saved = peer?.entry, saved.mldsa65 != proof.hash {
             problem = .changed(saved: saved.mldsa65)
             route.log("identity: signing key changed, keeping saved key")
