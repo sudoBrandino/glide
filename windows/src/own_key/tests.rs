@@ -45,7 +45,7 @@ fn updater_only_reports_existing_usable_keys() {
     assert_eq!(both.host_mldsa65.as_ref(), Some(&host_hash));
     assert_eq!(wrong(&one, &both, ""), None);
     assert!(wrong(&both, &one, "").unwrap().contains("host"));
-    // The new version ships with session proofs off. Both keys must still match.
+    // The updater checks both keys even if the new version turns session proofs off.
     let reply = serde_json::to_vec(&snapshot()).unwrap();
     let now: Standing = serde_json::from_slice(&reply).unwrap();
     assert_eq!(now, both);

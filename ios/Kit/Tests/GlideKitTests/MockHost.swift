@@ -6,8 +6,13 @@ import GlideCore
 let repository = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     .deletingLastPathComponent().deletingLastPathComponent()
 
+protocol TestHost {
+    var port: UInt16 { get }
+    var folder: URL { get }
+}
+
 /// `tools/mock_host.py` on a free port, with its own key and list of paired viewers.
-final class MockHost: @unchecked Sendable {
+final class MockHost: TestHost, @unchecked Sendable {
     private(set) var port: UInt16
     let folder: URL
     private var process: Process?
@@ -159,7 +164,7 @@ final class Client: @unchecked Sendable {
     /// Every state of the transfers, one after the other.
     var transfers: [ViewerFiles.State] { lock.withLock { moved } }
 
-    init(_ host: MockHost, identity: Curve25519.KeyAgreement.PrivateKey = .init(), screen: CGSize = CGSize(width: 1179, height: 2556), store: ComputerStore? = nil, opus: Bool = true, isPad: Bool = false,
+    init(_ host: TestHost, identity: Curve25519.KeyAgreement.PrivateKey = .init(), screen: CGSize = CGSize(width: 1179, height: 2556), store: ComputerStore? = nil, opus: Bool = true, isPad: Bool = false,
          at address: String = "127.0.0.1", target: ViewerTarget? = nil, announcedPort: UInt16? = nil, networks: @escaping @Sendable () -> [WakeNetwork] = { [] }, restartLimit: TimeInterval = Wake.restartLimit,
          sockets: CloudWebSocketFactory? = nil, continuousNow: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
          preferences: SessionPreferences? = nil, signer: SessionSigner = .viewer, onPhase: @escaping (SessionLink, LinkState.Phase) -> Void = { _, _ in }) {

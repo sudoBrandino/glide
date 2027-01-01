@@ -123,12 +123,12 @@ msg2's encrypted payload. The viewer aborts if it differs from the preamble's.
   | 1 | `u8 flags`: bit0 = the host's pairing window is open |
   | 32 | pairing commitment `C = SHA-256("glide-v2 pair commit" ‖ n_h)` |
 
-  **Proposed. No version sends or expects this.** §2.8 adds two HostInfo flags in revision 3.
+  Revision 3 HostInfo flags for identity proofs (§2.8):
 
   | Bit | Meaning |
   |---|---|
-  | 1 | Identity proofs for ordinary sessions |
-  | 2 | Identity proofs for new pairings, requires bit1 |
+  | 1 | From the next version (A), offer identity proofs for ordinary sessions |
+  | 2 | Proposed (B) only. Offer proofs for new pairings as well. Requires bit1 |
 
   `n_h` is 32 random bytes the host draws per connection. msg2 also reveals the host's static key
   to whoever initiates (XX): it is not secret.
@@ -140,11 +140,11 @@ msg2's encrypted payload. The viewer aborts if it differs from the preamble's.
   | 32 | `n_v`: 32 random bytes |
   | str | viewer name (≤ 255 bytes; truncated on a character boundary) — shown in the Mac's list |
 
-  **Proposed. No version sends or expects this.** §2.8 adds one ViewerInfo flag in revision 3.
+  Revision 3 ViewerInfo flag for identity proofs (§2.8):
 
   | Bit | Meaning |
   |---|---|
-  | 1 | The viewer will send an identity proof in response to the applicable host offer |
+  | 1 | The viewer will send a proof. From the next version (A), only in an ordinary session in response to host bit1. A response to bit2 in a pair request is proposed (B) |
 
 The viewer checks the host's static key from msg2 against its pin **before** writing msg3; on a
 mismatch it closes without sending msg3 (an impostor learns nothing about the viewer's identity).
@@ -344,7 +344,8 @@ Message types `0x08–0x0F` are reserved for the auth phase; they are only valid
 | H→C | `0x09` | PairReveal | 32 bytes `n_h` |
 | C→H | `0x0A` | PairConfirm | `u8 match` (1 = the user confirmed the codes match, 0 = declined) |
 
-**Proposed. No version sends or expects this.** §2.8 adds one message.
+From the next version (A), both sides send this record in ordinary sessions when
+negotiated (§2.8). Its use in pairing is proposed (B).
 
 | dir | type | name | payload |
 |----|----|----|----|
@@ -361,7 +362,8 @@ AuthResult codes — the host closes the connection after any nonzero code:
 | 4 | pairing timed out (nobody confirmed on the Mac within 60 s) | "timed out" |
 | 5 | busy: another device was already pairing, so the host stopped both pairings (§2.4); or the host runs a session this viewer may not replace (a Glide Cloud session, docs/ENTERPRISE.md §6.7) | "busy with another pairing or session — if you were pairing, open pairing again" |
 
-**Proposed. No version sends or expects this.** §2.8 adds one result code.
+**Proposed (B) only.** A never sends code 6. It can read it in place of a negotiated
+host proof (§2.8).
 
 | code | meaning | viewer shows |
 |----|----|----|
@@ -596,19 +598,19 @@ in place (unused) so a rollback to v1 binaries still works.
 
 ### 2.8 Identity proofs
 
-**Proposed. No version sends or expects this.**
+**The next version implements A.** Glide 1.1.1 and earlier exchange no identity proofs.
+B and all behavior specific to B below are proposals. Learning adds no protection
+against impersonation. Access still depends on the paired X25519 key.
 
 - **A** learns. It sends and verifies proofs in ordinary sessions and remembers the first
   valid signing key. It never refuses a peer on the strength of a signing key or signature.
-- **B** also enforces the table below and can exchange signing keys during pairing.
-- **R** is a signed request from a key's owner to require that key in future. Only B sets
-  or acts on R.
+- **B** (proposed) would enforce the table below and exchange signing keys during pairing.
+- **R** (proposed) is a signed request from a key's owner to require that key in future. Only B sets
+  or acts on R. A sends flags = 0 and ignores R after checking the signed flags.
 
-**Only a B checker that has saved a valid proof's key hash with R as `required` insists
-on both keys from that peer in ordinary sessions.** Each computer is a checker and makes
-this decision independently. A and B without that saved requirement still allow an
-ordinary session with just the paired X25519 key. B rejects a *present* but invalid proof
-even then. A successful exchange alone tells neither side what the other has saved.
+A never sets `required`. Under the proposal, each B computer would decide independently
+whether to require a proof based on its saved entry. A successful exchange alone tells
+neither side what the other has saved.
 
 The **X key** is the existing static X25519 public key. The **M key** is a new ML-DSA-65
 public key, distinct for viewer and host. §1.5 deals with the contents of a recording.
@@ -621,7 +623,8 @@ In revision 3 the host offers ordinary proofs with HostInfo bit1 (A and B) and p
 proofs with bit2 (B). Neither depends on bit0. The viewer sets ViewerInfo bit1 only in
 response to the right offer for this connection. With a proof the host/viewer flags are
 2/2 or 3/2 with A, 6/2 or 7/2 with B, and 7/3 for a new pairing. For example, 3/2 works
-with the pairing window open, while 3/3 is invalid.
+with the pairing window open, while 3/3 is invalid. A never sets bit2. An A viewer
+sends 1 for a pair request even when the host offers 7.
 
 Earlier implementations ignore the new bits. A and B close for any identity bit in
 revision 2, host bit2 without bit1, or viewer bit1 without the corresponding offer.
@@ -707,11 +710,11 @@ even in A. A refusal can end the exchange in place of a proof.
    proper answer to the hello (§3 or §15.1) before admission. Neither msg2 nor an
    AuthResult suffices. The existing hello and reply limits apply.
 
-Admission is a fresh decision immediately before the first action. Check that the X
-key still belongs to this peer at this address, the connection is still allowed and
-wanted, and time remains. B also applies the table to the current entry. In A the usual
-X key checks decide access. A party with the host X key can learn the viewer's name,
-public keys and hello before the viewer decides.
+In A the usual X key checks decide access. Under the proposal, B would decide
+admission again immediately before the first action, checking the current entry
+against the table, the X key at this address, permission, cancellation and time.
+A party with the host X key can learn the viewer's name, public keys and hello before
+the viewer decides.
 
 An AuthResult before the host's proof, or without a proof, is unproven. For an already
 paired peer, B treats it as advice only. It changes no keys, entries or saved addresses
@@ -722,7 +725,11 @@ may receive 6. A retains the existing behavior for 1 and 5.
 
 #### New pairing
 
-A new pairing ignores the saved M key entry and the ordinary-session table, even if
+A follows §2.4 without proofs. Save just the X key and remove any old M entry for
+it. An ordinary session can subsequently learn the M key. This also applies to B
+without negotiated pairing proofs (including 3/1 and 7/1) or in revision 2.
+
+**Proposed for B.** A new pairing ignores the saved M key entry and the ordinary-session table, even if
 the entry is `required`. A successful save replaces that entry.
 For a 7/3 exchange the order after msg3 is fixed.
 
@@ -747,21 +754,20 @@ authenticate records on the connection whose codes were compared. The shared sec
 enters key derivation, not `h` directly. The M keys arrive after the nonces, too late
 to include them in this code without letting the last sender choose a key to influence it.
 
-In revision 2 or without negotiated pairing proofs (including 3/1 and 7/1), §2.4
-applies. Save just the X key and remove any old M entry for it. Before confirmation B
-says “Only one key can be checked with this computer.” Revision 2 lacks ML-KEM.
-An ordinary session can subsequently learn the M key.
+Before confirming a pairing without proofs, B would say “Only one key can be checked
+with this computer.” Revision 2 lacks ML-KEM.
 
 #### Routes, limits and privacy
 
-Direct, reverse, bridge, files-only and command-line sessions, iPhone and iPad viewers
-and sessions inside direct or relayed Away tunnels use the same negotiation and table.
+Direct, reverse, bridge, files-only and command-line sessions, full sessions with
+`glide-probe`, iPhone and iPad viewers and sessions inside direct or relayed Away
+tunnels use the same negotiation. The relay itself exchanges no proofs.
 The creator of a connection identifies its purpose. In B, when several routes compete,
 keep other routes, wake-up and the current session until admission on a route with a
 verified host proof or, where permitted without one, a proper hello answer. Only then
 learn the address, name or meeting point. A keeps the existing route selection.
 
-The Windows connection prompt, probes, the updater's local knock, Away signaling and
+The Windows connection prompt, reachability probes, the updater's local knock, Away signaling and
 tunnel keys, Glide Cloud enrollment and granted sessions, and the inner Secure Screens
 connection remain X25519-only. Managed sessions leave the identity bits clear. UDP video
 still gets keys inside the session. Wake packets, TLS, update and app signatures, SSH
@@ -773,7 +779,7 @@ and answering its revision 3 proof offer with bit1 does the viewer add three sec
 its original deadline through the hello reply. Allow one body per slot and bound
 concurrent verification and saves by the existing slots. Discard work after its connection
 ends. A stranger gets no ML-DSA work in an ordinary session. B compares a saved hash before
-signature verification. A wrong proof costs the same allowance as a failed handshake.
+signature verification. In B a wrong proof would cost the same allowance as a failed handshake.
 A local fault does not. If the signing key is unusable, leave identity bits clear until
 restart. A signing failure after announcing a proof ends the connection. If the checker
 cannot read its entries in time, A skips learning, a B host sends 5 and a B viewer reports
@@ -784,8 +790,8 @@ can see the host's offers, which reveal capabilities independently of saved entr
 A recipient could show a signature to others as evidence of participation with an X key.
 It contains no time, session content or consent. Do not log or retain proofs.
 
-Under this proposal revision 2 remains available for older peers and the updater's
-knock, subject to B's saved requirements above. Removing revision 2 and requiring
+A continues to allow revision 2 for older peers and the updater's knock. B would
+limit that choice for peers with a saved requirement. Removing revision 2 and requiring
 proofs even for `unknown` or `stored` peers would be a major-version change.
 
 [Shared examples](identity-vectors.json) use throwaway keys and deterministic signatures

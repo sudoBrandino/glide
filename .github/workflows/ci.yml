@@ -145,9 +145,10 @@ jobs:
           python3 tools/glide_noise.py                                # official Noise vectors
           python3 tools/test_glide_mlkem.py
           python3 tools/test_xxhfs.py
-          # Proposed. No version sends or expects this.
+          # Identity proofs (§2.8). A learns, B is proposed.
           python3 tools/gen_identity.py "$RUNNER_TEMP/identity.json"
           cmp "$RUNNER_TEMP/identity.json" docs/identity-vectors.json
+          python3 tools/test_identity_switch.py
           python3 tools/test_identity.py
           python3 mac/Tests/CGlideMLDSA/check.py
           lib=mac/Sources/GlideCore/CGlideMLDSA

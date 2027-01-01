@@ -1,5 +1,5 @@
 {
-  "_comment": "Proposed. No version sends or expects this. Public test keys only. Hex bytes. Noise messages omit lengths. Records include lengths. Saved entries use a 32-byte zero hash. With stop_before, later handshake bytes are fixture data only and must not be sent.",
+  "_comment": "Identity proofs (\u00a72.8). A learns, B is proposed. Public test keys only. Hex bytes. Noise messages omit lengths. Records include lengths. Saved entries use a 32-byte zero hash. With stop_before, later handshake bytes are fixture data only and must not be sent.",
   "viewer_static": "0a3efe3de35d5929c399a5d0709af47383d39c1b55e24bb3bd58da0e96290c6b",
   "host_static": "ceffed24dc112cd49b978899bddcedb97d7b19ed53910aac1f5e6cc3df189dd3",
   "viewer_m_seed": "fd1e37437f62ebc3c876f775e32ab8560c09b3c25c4d50ace8a0d64b4b8323ee",
