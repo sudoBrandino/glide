@@ -321,6 +321,9 @@ class FragmentedSocket:
     def settimeout(self, seconds):
         self.sock.settimeout(seconds)
 
+    def shutdown(self, how):
+        self.sock.shutdown(how)
+
     def recv(self, size):
         return self.sock.recv(min(size, 1))
 
