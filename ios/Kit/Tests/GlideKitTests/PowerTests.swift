@@ -108,16 +108,29 @@ final class PowerTests: XCTestCase {
     }
 
     func testStaysAwayAlsoInTheBackground() throws {
-        let (_, c) = try session()
+        let (host, c) = try session()
         try agree(c, .sleep)
         c.link.enterBackground()
-        XCTAssertTrue(until(5) { c.state.phase == .stopped }, "\(c.phases)")
+        XCTAssertTrue(until(5) { c.state.phase == .stopped }, "\(c.phases) \(c.log) \(host.log)")
         c.link.networkChanged(online: false)
         c.link.enterForeground()
         c.link.networkChanged(online: true)
         XCTAssertFalse(until(1) { c.state.phase != .stopped })
         XCTAssertEqual(c.state.trouble, .ended(.asleep))
     }
+
+    #if os(Linux)
+    func testSleepReplyAndCloseInOneReadNotification() throws {
+        let (host, c) = try session()
+        try agree(c, .sleep)
+        c.link.enterBackground()
+        // The Linux stand-in writes on a separate queue. Let the host finish
+        // while the session queue is still busy, with the last bytes unread.
+        c.link.queue.async { until(5) { host.log.contains("session ended") } }
+        XCTAssertTrue(until(5) { c.state.phase == .stopped }, "\(c.phases) \(c.log) \(host.log)")
+        XCTAssertEqual(c.state.trouble, .ended(.asleep))
+    }
+    #endif
 
     func testComesBackAfterARestart() throws {
         let (host, c) = try session()
