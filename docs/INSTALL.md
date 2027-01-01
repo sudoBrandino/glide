@@ -527,10 +527,16 @@ If setup reports that settings changed during installation, it kept the newer se
 
 ## 6. Uninstall
 
+From the next version, Glide keeps a second private key beside each host or viewer key.
+The names below use `<hash>` for the SHA-256 hash of the corresponding public X25519
+key. Removing the desktop app alone leaves those keys with the settings. Purging the
+settings removes them too.
+
 **Mac.** `install.sh --uninstall` (or `glide-setup --uninstall`) does the first three lines, and
 `--purge` the rest; with Homebrew, `brew uninstall --zap glide-host`. The settings folder is shared with
 Glide Viewer.app: deleting it also removes the viewer's saved connections and keys (to keep them,
-delete everything in it except `viewer.json`, `viewer-key` and `cloud-viewer.json`). By hand:
+keep `viewer.json`, `viewer-key`, `glide-mldsa65-viewer-<hash>.key` and `cloud-viewer.json`).
+The host signing key is `glide-mldsa65-host-<hash>.key`. By hand:
 
 ```sh
 launchctl bootout gui/$(id -u)/dev.brandino.glide.host        # started by install.sh
@@ -558,7 +564,8 @@ when I sign in** (Settings → General), which removes the **Glide** sign-in ent
 Glide**). Delete its folder (`Glide.exe`, `glide-client.exe`, `glide-host.exe`) and its Start
 menu shortcut **Glide**. Optionally delete its settings and keys from `%APPDATA%\Glide`
 (`config.json`, `host.json`, `blocked.json`, the `*.dpapi`, `*.dpapi.lock` or `*.key` files: saved computers,
-the keys of paired computers, this PC's keys, a managed-mode enrollment), the registry key `HKCU\Software\Glide` (on
+the keys of paired computers, this PC's keys, a managed-mode enrollment), including
+`glide-mldsa65-host-<hash>.dpapi` and `glide-mldsa65-viewer-<hash>.dpapi`, the registry key `HKCU\Software\Glide` (on
 most PCs there is none) and its logs
 (`%LOCALAPPDATA%\Glide\*.log` and `*.log.1`), and any firewall rule you added (below).
 
@@ -580,8 +587,8 @@ it and installing Glide moves it to the Trash): quit it and delete `Glide Viewer
 computers but stop this Mac from being controlled, turn off **Settings → This Computer → Allow
 this computer to be controlled** (or `glide-uninstall --keep-viewer` on a Mac installed from the
 `.pkg`). Optionally delete, from `~/Library/Application Support/Glide`, `viewer.json`,
-`viewer-key` and `cloud-viewer.json` (saved connections and pinned host keys, this Mac's viewer
-key, a managed-mode enrollment).
+`viewer-key`, `glide-mldsa65-viewer-<hash>.key` and `cloud-viewer.json` (saved connections and
+pinned host keys, this Mac's viewer keys, a managed-mode enrollment).
 
 ## 7. Troubleshooting
 

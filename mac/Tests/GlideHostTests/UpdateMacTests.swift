@@ -324,7 +324,7 @@ import Testing
         let own = try OwnSigningKey.file(beside: host, role: .host, xPublic: h)
         let both = snapshot()
         #expect(both.hostMLDSA65 == Data(SHA256.hash(data: own.publicKey)).hex)
-        // The new version ships with session proofs off. Both keys must still match.
+        // The updater checks both keys even if the new version turns session proofs off.
         let now = try #require(UpdateStanding(reply: snapshot().reply))
         #expect(now == both)
         #expect(now.wrong(before: both, version: "") == nil)

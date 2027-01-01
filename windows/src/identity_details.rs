@@ -129,12 +129,16 @@ fn state(role: Role) -> std::sync::MutexGuard<'static, State> {
 
 fn change(role: Role, update: impl FnOnce(&mut State)) {
     if ENABLED {
-        let mut s = state(role);
-        update(&mut s);
-        if let Some(tx) = &s.notify {
-            // Coalesce refreshes. Never wait on the app during a handshake.
-            let _ = tx.try_send(());
-        }
+        update_state(role, update);
+    }
+}
+
+fn update_state(role: Role, update: impl FnOnce(&mut State)) {
+    let mut s = state(role);
+    update(&mut s);
+    if let Some(tx) = &s.notify {
+        // Coalesce refreshes. Never wait on the app during a handshake.
+        let _ = tx.try_send(());
     }
 }
 
@@ -216,14 +220,19 @@ pub(crate) mod app {
     impl Drop for Link {
         fn drop(&mut self) {
             if let Some(role) = self.role {
-                change(role, |s| self.disconnect(s));
+                update_state(role, |s| self.disconnect(s));
             }
         }
     }
 
     impl Link {
+        #[cfg(any(windows, all(target_os = "linux", feature = "linux-desktop")))]
         pub(crate) fn update(&mut self, role: crate::ipc::Role, report: Report) {
-            if !ENABLED {
+            self.update_if(ENABLED, role, report);
+        }
+
+        pub(super) fn update_if(&mut self, enabled: bool, role: crate::ipc::Role, report: Report) {
+            if !enabled {
                 return;
             }
             let local = match role {
@@ -233,7 +242,7 @@ pub(crate) mod app {
             };
             // A link keeps the role from its hello for its entire lifetime.
             let local = *self.role.get_or_insert(local);
-            change(local, |s| self.apply(s, report));
+            update_state(local, |s| self.apply(s, report));
         }
 
         pub(super) fn disconnect(&self, s: &mut State) {
@@ -285,7 +294,11 @@ impl State {
 }
 
 pub(crate) fn viewer(id: &str, name: &str, path: &std::path::Path) -> Option<String> {
-    if !ENABLED {
+    viewer_if(ENABLED, id, name, path)
+}
+
+fn viewer_if(enabled: bool, id: &str, name: &str, path: &std::path::Path) -> Option<String> {
+    if !enabled {
         return None;
     }
 
@@ -403,16 +416,19 @@ pub(crate) mod tests {
             assert_eq!(crate::ipc::parse(msg.encode().trim()).unwrap(), msg);
         }
         let count = || state(Role::Viewer).report.sessions.iter().filter(|s| s.peer == peer).count();
-        let mut first = app::Link::default();
-        first.update(crate::ipc::Role::Session, r.clone());
-        let mut second = app::Link::default();
-        r.sessions[0].outcome = Outcome::One;
-        second.update(crate::ipc::Role::Session, r.clone());
-        assert_eq!(count(), if ENABLED { 2 } else { 0 });
-        drop(first);
-        assert_eq!(count(), usize::from(ENABLED));
-        second.update(crate::ipc::Role::Session, Report::default());
-        assert_eq!(count(), 0);
+        for enabled in [false, true] {
+            r.sessions[0].outcome = Outcome::Both;
+            let mut first = app::Link::default();
+            first.update_if(enabled, crate::ipc::Role::Session, r.clone());
+            let mut second = app::Link::default();
+            r.sessions[0].outcome = Outcome::One;
+            second.update_if(enabled, crate::ipc::Role::Session, r.clone());
+            assert_eq!(count(), if enabled { 2 } else { 0 });
+            drop(first);
+            assert_eq!(count(), usize::from(enabled));
+            second.update_if(enabled, crate::ipc::Role::Session, Report::default());
+            assert_eq!(count(), 0);
+        }
         r.sessions.resize(crate::ipc::MAX_LIST + 1, r.sessions[0]);
         assert!(Msg::IdentityStatus { report: r }.validate().is_err());
     }
@@ -478,8 +494,9 @@ pub(crate) mod tests {
             .pin_key(store.config.listen_port);
         store.pin_host(&target, &peer, "Studio").unwrap();
         let path = store.path().unwrap();
-        let read = || viewer(&id, "Studio", &path);
-        assert_eq!(read().is_some(), ENABLED);
+        let read = || viewer_if(true, &id, "Studio", &path);
+        assert!(viewer_if(false, &id, "Studio", &path).is_none());
+        assert!(read().is_some());
         let before = std::fs::read(&path).unwrap();
         store.update(|c| {
             c.extra.insert(
@@ -489,8 +506,8 @@ pub(crate) mod tests {
                 }),
             );
         });
-        assert_eq!(read().is_some_and(|s| s.contains("Second key saved.")), ENABLED);
+        assert!(read().is_some_and(|s| s.contains("Second key saved.")));
         std::fs::write(&path, before).unwrap();
-        assert_eq!(read().is_some_and(|s| s.contains("One key.")), ENABLED);
+        assert!(read().is_some_and(|s| s.contains("One key.")));
     }
 }

@@ -275,13 +275,11 @@ public final class SessionLink: @unchecked Sendable {
     private var carrier: AwayCarrier?
     /// This device's own server was offered in this connection: once is enough (§3.9).
     private var offeredServer = false
-    /// "This is Studio, already paired": a new address of a computer that is known.
-    private var knownAs: String?
     /// ClientHello was sent: only now may the host send anything but the answer to the pairing.
     private var helloSent = false
     private var backoff = ReconnectBackoff()
     private var retry: DispatchWorkItem?
-    private var deadline: DispatchWorkItem?
+    private(set) var deadline: DispatchWorkItem?
     private var ticker: DispatchSourceTimer?
     private var pinger: DispatchSourceTimer?
     private var pingCount = 0
@@ -1302,7 +1300,7 @@ public final class SessionLink: @unchecked Sendable {
     private func startRace(_ lanes: [WayRace.Lane], _ pin: Data) {
         race?.cancel()
         let r = WayRace(lanes, queue: queue, identity: setup.identity, name: setup.deviceName, pin: pin,
-                        proofs: .viewer(setup.target, at: store.url, signer: setup.signer, log: log), log: log)
+                        proofs: .viewer(at: store.url, signer: setup.signer, log: log), log: log)
         race = r
         r.onFailed = { [weak self] in _ = self?.noWay.insert($0.target.pinKey) }
         r.start(won: { [weak self, weak r] w in
@@ -1550,7 +1548,7 @@ public final class SessionLink: @unchecked Sendable {
             return
         }
         pinAtHandshake = saved.pinnedKey(for: setup.target)
-        ch.performHandshake(identity: setup.identity, proofs: .viewer(setup.target, at: store.url, signer: setup.signer, log: log),
+        ch.performHandshake(identity: setup.identity, proofs: .viewer(at: store.url, signer: setup.signer, log: log),
                             name: setup.deviceName, pinned: pinAtHandshake, requestPairing: pairAgain, requireOpenPairingWindow: true, known: saved.knownKeys(for: setup.target)) { [weak self] r in
             guard let self, gen == self.generation, self.state.phase == .handshaking else { return }
             self.shaken(r, ch)
@@ -1592,11 +1590,6 @@ public final class SessionLink: @unchecked Sendable {
             cancelAway()  // this is the computer
             guard carrier == nil || !c.pairing else { return stop("\(state.label) asked to pair from anywhere. Pair it again at home.") }
             hostKey = c.hostKey
-            if c.known {
-                let target = setup.target
-                if let e = store.update({ self.knownAs = $0.recognize(target, key: c.hostKey, port: self.dialedPort) }) { log("\(e)") }
-                log("\(target.display) is a computer that is paired already")
-            }
             if c.pairing {
                 state.trouble = nil
                 state.phase = .pairing
@@ -1799,8 +1792,18 @@ public final class SessionLink: @unchecked Sendable {
         publish()
     }
 
+    private func recognizeHost() -> String? {
+        guard let key = channel?.takeKnownHost() else { return nil }
+        let target = setup.target, port = dialedPort
+        var name: String?
+        if let e = store.update({ name = $0.recognize(target, key: key, port: port) }) { log("\(e)") }
+        log("\(target.display) is a computer that is paired already")
+        return name
+    }
+
     private func authenticated(_ code: AuthCode) {
         guard state.phase == .authenticating || state.phase == .pairing else { return }
+        _ = recognizeHost() // A retry after unknownViewer must still require this key.
         if code == .ok {
             // Only what the user confirmed here is pinned.
             guard state.phase == .pairing, state.pairing?.waiting == true, let c = pending, let ch = channel else { return }
@@ -1840,6 +1843,7 @@ public final class SessionLink: @unchecked Sendable {
     }
 
     private func started(_ name: String, _ cfg: VideoConfig) {
+        let knownAs = recognizeHost()
         deadline?.cancel()
         deadline = nil
         channel?.maxRecordBytes = RecordCipher.maxRecord
@@ -1900,7 +1904,6 @@ public final class SessionLink: @unchecked Sendable {
         before = nil
         if let knownAs {
             say(ViewerStatusText.known(knownAs))
-            self.knownAs = nil
         }
         log("streaming \(cfg.width)x\(cfg.height) \(cfg.codec)")
         onCursor(.standard)
@@ -2230,7 +2233,6 @@ public final class SessionLink: @unchecked Sendable {
         way = nil
         portFinder?.cancel()
         portFinder = nil
-        dialedPort = nil
         picture(pictureRule.ended())
         hostKey = nil
         before?.close()
@@ -2275,7 +2277,9 @@ public final class SessionLink: @unchecked Sendable {
             // Closing right behind a message can lose it. The closure keeps the channel until it is out.
             if let last { ch.sendFinal(last.encoded, drainTimeout: 0.3, sendTimeout: 1) { _ = ch } } else { ch.close() }
         }
+        _ = recognizeHost()
         channel = nil
+        dialedPort = nil
         streams.lost()
         takeExtras()
         restoring = nil

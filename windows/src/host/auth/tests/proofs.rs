@@ -308,3 +308,53 @@ fn failed_save_after_check_still_answers_the_hello() {
     assert_eq!(work(&h.identity), [1, 1, 1, 1]);
     assert_eq!(std::fs::read(path).unwrap(), old);
 }
+
+/// The Swift test starts this process with an empty private directory. Exchange
+/// public keys outside the session so each end can check what it actually saved.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "started by GlideKit's RustHostTests"]
+fn glidekit_host() {
+    use crate::peer_identity::PeerIdentity;
+    use sha2::{Digest, Sha256};
+    use std::fs;
+
+    struct Confirm(std::path::PathBuf);
+    impl LocalConfirm for Confirm {
+        fn confirm(&self, req: &PairRequest, _: Arc<AtomicBool>) -> bool {
+            fs::write(self.0.join("code.tmp"), &req.code).unwrap();
+            fs::rename(self.0.join("code.tmp"), self.0.join("code")).unwrap();
+            true
+        }
+    }
+
+    let dir = std::path::PathBuf::from(std::env::var_os("GLIDE_INTEROP_DIR").unwrap());
+    let path = dir.join(trust::CONFIG_FILE);
+    let (mut id, new) = trust::load_or_create_identity(&dir).unwrap();
+    id.start_proofs(&dir, Role::Host, new);
+    let public = crate::own_key::load_or_create(&dir, Role::Host, &id.public()).unwrap().0;
+    fs::write(dir.join("host.pub"), public.public_key()).unwrap();
+    fs::write(dir.join("host.x"), id.public()).unwrap();
+    let store = TrustStore::new(Some(path.clone()), HostConfig::default());
+    let host = HostCtx::new(id, store, Arc::new(Confirm(dir.clone())));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    host.open_pairing(Duration::from_secs(30));
+    fs::write(dir.join("port.tmp"), listener.local_addr().unwrap().port().to_string()).unwrap();
+    fs::rename(dir.join("port.tmp"), dir.join("port")).unwrap();
+
+    for (i, expected) in [[0; 4], [1; 4], [2, 2, 1, 2]].into_iter().enumerate() {
+        let (stream, peer) = listener.accept().unwrap();
+        let session = accept(stream, peer.ip(), &host).unwrap();
+        assert_eq!(session.handshake_version, HFS_VERSION);
+        assert_eq!(session.paired_now, i == 0);
+        assert_eq!(session.viewer_key.as_slice(), fs::read(dir.join("viewer.x")).unwrap());
+        let counts = host.identity.signer().map_or([0; 4], |_| work(&host.identity));
+        assert_eq!(counts, expected, "session {i}: hashes, checks, saves, signatures");
+        let saved = trust::peer_identity(&path, &session.viewer_key).unwrap();
+        assert_eq!(saved, (i > 0).then(|| PeerIdentity {
+            mldsa65: Sha256::digest(fs::read(dir.join("viewer.pub")).unwrap()).into(),
+            required: false,
+        }));
+        crate::host::stream::run_test_session(session, "Rust", Arc::new(AtomicBool::new(false)));
+    }
+}

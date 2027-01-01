@@ -2760,7 +2760,7 @@ class Trust:
     def __init__(self, args):
         self.args = args
         self.lock = threading.Lock()
-        # Proposed. No version sends or expects this. The opt-in mock keeps all keys in memory.
+        # Identity proofs (§2.8). A learns, B is proposed. The opt-in mock keeps all keys in memory.
         self.identity = getattr(args, "identity", None)
         if self.identity:
             import glide_identity as gi
@@ -3864,7 +3864,7 @@ class Session:
         preamble = magic + self.recv_exact(gn.CLIENT_PREAMBLE_LEN - 4)
         n_h = os.urandom(32)
 
-        # Proposed. No version sends or expects this.
+        # Identity proofs (§2.8). A learns, B is proposed.
         identity = getattr(self.args, "identity", None)
         if identity:
             import glide_identity as gi
@@ -5448,7 +5448,7 @@ def stream_selftest(check):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--identity", choices=("A", "B"),
-                    help="Proposed. No version sends or expects this. In-memory keys only. B signs with R.")
+                    help="Identity proofs (§2.8). A learns, B is proposed. In-memory keys only. B signs with R.")
     ap.add_argument("--bind", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=7421)
     ap.add_argument("--udp", action="store_true", help="offer UDP video to direct viewers with caps bit 19")

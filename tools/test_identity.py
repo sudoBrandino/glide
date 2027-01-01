@@ -1,4 +1,4 @@
-"""Proposed. No version sends or expects this.
+"""Identity proofs (§2.8). A learns, B is proposed.
 
 Run python3 tools/test_identity.py with tools/requirements.txt.
 """

@@ -45,7 +45,7 @@ fn updater_only_reports_existing_usable_keys() {
     assert_eq!(both.host_mldsa65.as_ref(), Some(&host_hash));
     assert_eq!(wrong(&one, &both, ""), None);
     assert!(wrong(&both, &one, "").unwrap().contains("host"));
-    // The new version ships with session proofs off. Both keys must still match.
+    // The updater checks both keys even if the new version turns session proofs off.
     let reply = serde_json::to_vec(&snapshot()).unwrap();
     let now: Standing = serde_json::from_slice(&reply).unwrap();
     assert_eq!(now, both);
@@ -238,6 +238,16 @@ fn linux_paths() {
         .unwrap()
         .success());
     assert!(dir.join("xdg/glide/identity.key").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn temporary_file_owner_must_match_the_user_or_token_default() {
+    assert!(owns_temporary_file("user", "user", Some("default")));
+    assert!(owns_temporary_file("default", "user", Some("default")));
+    assert!(!owns_temporary_file("other", "user", Some("default")));
+    assert!(owns_temporary_file("user", "user", None));
+    assert!(!owns_temporary_file("other", "user", None));
 }
 
 #[test]

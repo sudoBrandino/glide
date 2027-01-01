@@ -484,8 +484,14 @@ as a whole.
 ```sh
 glide host off
 sudo pacman -Rs glide-remote-desktop    # Ubuntu, Debian: sudo apt purge …; Fedora: sudo dnf remove …
-rm -r ~/.config/glide     # optional: also forget the settings, this PC's key and the pairings
+rm -r ~/.config/glide     # optional: also forget the settings, this PC's keys and the pairings
 ```
+
+Removing the package leaves your keys in place. From the next version the host keeps
+`glide-mldsa65-host-<hash>.key` in `~/.config/glide`. The viewer keeps
+`glide-mldsa65-viewer-<hash>.key` there too, or in `$XDG_CONFIG_HOME/glide` if set.
+Each name uses the SHA-256 hash of the corresponding public X25519 key. Deleting the
+settings folder removes the keys in it.
 
 The firewall rules stay, also after the package is gone: one for each private network, six in all.
 `sudo ufw status` lists them with the comment *Glide*. This takes them out again, whether the button in the

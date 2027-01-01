@@ -1,0 +1,81 @@
+name: Session interoperability
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: &exchange
+      - ".github/workflows/interop.yml"
+      - "windows/Cargo.toml"
+      - "windows/Cargo.lock"
+      - "windows/rust-toolchain.toml"
+      - "windows/build.rs"
+      - "windows/tests/run_ignored.py"
+      - "windows/src/handshake.rs"
+      - "windows/src/handshake/**"
+      - "windows/src/noise.rs"
+      - "windows/src/crypto.rs"
+      - "windows/src/mlkem.rs"
+      - "windows/src/mlkem/**"
+      - "windows/src/mldsa.rs"
+      - "windows/src/identity*.rs"
+      - "windows/src/peer_identity.rs"
+      - "windows/src/own_key.rs"
+      - "windows/src/own_key/**"
+      - "windows/src/net.rs"
+      - "windows/src/protocol.rs"
+      - "windows/src/host/auth.rs"
+      - "windows/src/host/auth/**"
+      - "windows/src/host/trust.rs"
+      - "windows/src/host/stream.rs"
+      - "mac/Sources/GlideCore/**"
+      - "ios/Kit/**"
+      - "!ios/Kit/**/*.md"
+  push:
+    branches: [main]
+    paths: *exchange
+
+permissions:
+  contents: read
+
+concurrency:
+  group: interop-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux:
+    name: Rust host and GlideKit viewer
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+        working-directory: windows
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the Rust host
+        working-directory: windows
+        run: |
+          set -o pipefail
+          cargo test --locked --lib --no-run --message-format=json-render-diagnostics |
+            python3 tests/run_ignored.py --record
+      - name: Swift toolchain
+        id: swift
+        run: |
+          set -eo pipefail
+          { swift --version; clang --version; cat /etc/os-release; } | tee "$RUNNER_TEMP/toolchain"
+          echo "hash=$(sha256sum "$RUNNER_TEMP/toolchain" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/swiftpm/repositories
+          key: ios-swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.swift.outputs.hash }}-${{ hashFiles('ios/Kit/Package.swift', 'ios/Kit/Package.resolved') }}
+      - name: Pair and connect twice over loopback
+        working-directory: ios/Kit
+        run: |
+          set -eo pipefail
+          GLIDE_INTEROP_HOST="$GLIDE_TEST_EXE" swift test --force-resolved-versions --cache-path "$RUNNER_TEMP/swiftpm" \
+            --filter RustHostTests.testLearnsOnce | tee "$RUNNER_TEMP/interop.log"
+          grep -Fq 'GlideKit completed three sessions with the Rust host' "$RUNNER_TEMP/interop.log"

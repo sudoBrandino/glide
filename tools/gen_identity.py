@@ -1,4 +1,4 @@
-"""Proposed. No version sends or expects this.
+"""Identity proofs (§2.8). A learns, B is proposed.
 
 python3 tools/gen_identity.py OUTPUT
 Replay the public XXhfs encapsulation with distinct test ephemerals and nonces.
@@ -219,7 +219,7 @@ def vectors():
         refused.append(dict(case, error=reason))
 
     return {
-        "_comment": "Proposed. No version sends or expects this. Public test keys only. Hex bytes. "
+        "_comment": "Identity proofs (§2.8). A learns, B is proposed. Public test keys only. Hex bytes. "
                     "Noise messages omit lengths. Records include lengths. Saved entries use a 32-byte zero hash. "
                     "With stop_before, later handshake bytes are fixture data only and must not be sent.",
         "viewer_static": seed("viewer").hex(), "host_static": seed("host").hex(),

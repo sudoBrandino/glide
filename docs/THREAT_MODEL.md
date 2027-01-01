@@ -18,6 +18,14 @@ mechanism is specified in [`PROTOCOL.md`](PROTOCOL.md) §1–2; how to report a 
   - Windows host key (PC as host): `%APPDATA%\Glide\host-identity.dpapi`, DPAPI with its own
     extra entropy.
   - Mac viewer key (Mac as viewer): `viewer-key`, mode 0600.
+  - Linux host and viewer keys: `host-identity.key` and `identity.key`, mode 0600.
+- **Signing keys.** The second private key for each role is also a secret. Its name
+  includes the SHA-256 hash of that role's public X25519 key in lowercase hex.
+  Mac and Linux store `glide-mldsa65-host-<hash>.key` and `glide-mldsa65-viewer-<hash>.key`
+  beside the corresponding keys above, mode 0600. Windows uses
+  `glide-mldsa65-host-<hash>.dpapi` and `glide-mldsa65-viewer-<hash>.dpapi` with DPAPI.
+  On iPhone and iPad, `glide-mldsa65-viewer-<hash>.key` is a Keychain account under
+  `dev.getglide.ios.identity`.
 - **Pairing lists:** the Mac host's `host.json` and the Windows host's `host.json`. The
   Windows file's integrity rests only on the `%APPDATA%` permissions: whoever can write it can
   add a viewer.
@@ -45,10 +53,16 @@ of the ordinary session handshake. Application messages still use protocol versi
   desktop records and the UDP media keys delivered inside the session. It applies in either
   connection direction, including the inner session over Away or a Cloud relay. It does
   nothing for past recordings, sessions with older software, traffic timing or packet sizes.
-- **What stays classical.** The identity keys and pins still use X25519. Authentication
-  still depends on that algorithm. The design does not address an active adversary able
-  to impersonate either identity with a quantum computer. Away discovery and its outer
-  tunnel, Cloud control messages and the separate Secure Screens handshake do not gain
+- **What stays classical.** Authentication still depends on the paired X25519 keys.
+  Starting with the next version, two paired computers can exchange ML-DSA-65 proofs in
+  ordinary revision 3 sessions. Each remembers the hash of the first valid signing key it
+  sees for the other computer. This is preparation only. **It adds no protection yet.**
+  Glide still allows a peer with just its paired X25519 key, even after learning a second
+  key. A changed signing key or a bad signature does not bar the peer or replace the
+  saved hash. Someone who can already pose as the other computer during that first
+  exchange could have their own signing key remembered. See [§2.8](PROTOCOL.md#28-identity-proofs).
+  Away discovery and its outer tunnel, Cloud control messages and the separate
+  Secure Screens handshake do not gain
   independent post-quantum protection. Secure Screens records travel inside the session.
 - **Negotiation.** The viewer offers both revisions. The host must select the highest
   supported revision in range. Revision 2 authenticates the original client preamble,
@@ -166,9 +180,15 @@ security step.** Decline any pairing prompt you didn't start.
   keyboard, and a compromised computer can put anything there. A program that opens its own window in the middle gets the
   rest until the person stops it. Glide stops by itself when that computer shows a lock screen or an administrator prompt,
   as soon as its message says so: up to 20 characters or so may already be on their way.
-- **A stolen key.** Copying `host-key` or the viewer's `identity.dpapi` (with the user's DPAPI
-  secrets) allows impersonation. Unpair (Mac: *Paired Viewers ▸ Unpair…*; viewer: *Forget host*)
-  and re-pair to rotate.
+- **A stolen key.** First unpair the affected device on every other computer that trusts
+  it. That stops someone using a copy of its X25519 key from connecting as that device.
+  A signing key alone grants no access. Removing the last pairing for a peer forgets its
+  X25519 pin and the saved signing key hash. Pairing again also clears the old hash, so
+  the next ordinary exchange can learn it again. Neither action replaces local keys.
+  On a trusted desktop, quit Glide and stop its host, then delete the affected role's
+  X25519 file and its matching signing key file listed under [Assets](#assets). Glide
+  creates new keys the next time that role starts. Pair each computer that knew the old
+  key again. On iPhone and iPad, Glide has no way to reset the device's Keychain keys.
 - **Key material in memory.** The Rust clients wipe private keys, DH results, chaining keys and
   session keys when they are dropped (`zeroize`). The Mac's Swift code keeps keys in `Data`
   and CryptoKit types, which it can't reliably wipe: copies may linger in freed memory until

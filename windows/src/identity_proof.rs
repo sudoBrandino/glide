@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-pub(crate) const ENABLED: bool = false;
+pub(crate) const ENABLED: bool = true;
 pub(crate) const SESSION: u8 = 2;
 const PAIR: u8 = 4;
 pub(crate) const PROOF: u8 = 0x0b;
@@ -35,7 +35,11 @@ pub(crate) struct Proofs {
 
 impl Identity {
     pub(crate) fn start_proofs(&mut self, dir: &Path, role: Role, new_x: bool) {
-        if ENABLED {
+        self.start_proofs_if(ENABLED, dir, role, new_x);
+    }
+
+    fn start_proofs_if(&mut self, enabled: bool, dir: &Path, role: Role, new_x: bool) {
+        if enabled {
             self.load_proofs(dir, role, new_x);
         }
     }
@@ -274,12 +278,14 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        for role in [Role::Host, Role::Viewer] {
-            let mut id = Identity::generate();
-            id.start_proofs(&dir, role, false);
-            assert_eq!(id.signer().is_some(), ENABLED);
+        for enabled in [false, true] {
+            for role in [Role::Host, Role::Viewer] {
+                let mut id = Identity::generate();
+                id.start_proofs_if(enabled, &dir, role, false);
+                assert_eq!(id.signer().is_some(), enabled);
+            }
+            assert_eq!(dir.read_dir().unwrap().count(), if enabled { 2 } else { 0 });
         }
-        assert_eq!(dir.read_dir().unwrap().count(), if ENABLED { 2 } else { 0 });
     }
 
     #[test]

@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 /// §2.8. The switch controls key loading as well as both sides of negotiation.
-private let learnSessionIdentities = false
+private let learnSessionIdentities = true
 
 /// A load or signing failure sticks for this process, including later connections
 /// that reuse the same X key. Never make a replacement key on an error.
@@ -19,7 +19,11 @@ package final class SessionSigner: @unchecked Sendable {
 
     let sign: (GlideMLDSA65, Data, Data) throws -> Data
 
-    init(enabled: Bool, sign: @escaping (GlideMLDSA65, Data, Data) throws -> Data) {
+    let observe: ((SessionProofs.Work) -> Void)?
+
+    init(enabled: Bool, observe: ((SessionProofs.Work) -> Void)? = nil,
+         sign: @escaping (GlideMLDSA65, Data, Data) throws -> Data) {
+        self.observe = observe
         self.enabled = enabled
         self.sign = sign
     }
@@ -65,12 +69,12 @@ public struct SessionProofs {
                                                    paired: @escaping (C, Data) -> Bool,
                                                    log: @escaping (String) -> Void) -> Self {
         guard signer.enabled else { return .off }
-        return Self(validate: true, signer: signer, snapshot: { try C.snapshot(for: $0, at: url, paired: paired) }, log: log)
+        return Self(validate: true, signer: signer, snapshot: { try C.snapshot(for: $0, at: url, paired: paired) }, log: log, observe: signer.observe)
     }
 
-    package static func viewer(_ target: ViewerTarget, at url: URL, signer: SessionSigner = .viewer, log: @escaping (String) -> Void) -> Self {
+    package static func viewer(at url: URL, signer: SessionSigner = .viewer, log: @escaping (String) -> Void) -> Self {
         ordinary(signer, config: ViewerConfig.self, url: url, paired: { config, key in
-            config.pinnedKey(for: target) == key
+            config.pairedKeys.contains(key)
         }, log: log)
     }
 

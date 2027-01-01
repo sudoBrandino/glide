@@ -46,8 +46,27 @@ public final class SecureChannel: @unchecked Sendable {
     // The Mac's outer timer runs on the main queue, negotiation on the network queue.
     private var answered = false
     private var viewerProofEnd: TimeInterval?
+    private var knownHost: Data?
     private static let viewerProofExtra: TimeInterval = 3
     package var hostAnswered: Bool { sendLock.withLock { answered } }
+
+    /// Message 2 proved this key. Teardown can run before the write of message 3 completes.
+    func judgeHost(_ key: Data, pinned: Data?, known: Set<Data>, pairAsked: Bool) -> Pins.Verdict {
+        sendLock.withLock {
+            let verdict = Pins.judge(key, pinned: pinned, known: known, pairAsked: pairAsked)
+            if verdict == .known { knownHost = key }
+            return verdict
+        }
+    }
+
+    /// Pin the new address on the first answer or at teardown. An earlier
+    /// settings write would invalidate the pending proof's pairing snapshot.
+    package func takeKnownHost() -> Data? {
+        sendLock.withLock {
+            defer { knownHost = nil }
+            return knownHost
+        }
+    }
 
     package static func slowConnection(_ host: String) -> String {
         "\(host) answered, but the connection is too slow."
@@ -436,8 +455,6 @@ public final class SecureChannel: @unchecked Sendable {
         public let handshakeHash: Data
         /// msg3 asked to pair: expect PairReveal next.
         public let pairing: Bool
-        /// No key was pinned for this address, but this one is for another (`Pins`): pin it here too.
-        public var known = false
     }
 
     public enum ViewerFailure: Error, CustomStringConvertible {
@@ -469,7 +486,7 @@ public final class SecureChannel: @unchecked Sendable {
             do {
                 let (key, info) = try result.get()
                 if proofs.validate { _ = try IdentityProof.negotiated(version: info.version, host: info.flags, viewer: 0) }
-                let verdict = Pins.judge(key, pinned: pinned, known: known, pairAsked: requestPairing)
+                let verdict = judgeHost(key, pinned: pinned, known: known, pairAsked: requestPairing)
                 if verdict == .refused { completion(.failure(ViewerFailure.hostKeyChanged(pinned: pinned ?? Data(), presented: key))); return }
                 let pairing = verdict == .pair
                 if pairing && requireOpenPairingWindow && !info.pairingOpen {
@@ -501,7 +518,7 @@ public final class SecureChannel: @unchecked Sendable {
                                 } catch { completion(.failure(error)); return }
                             }
                             if pairing { sendLock.withLock { viewerPairing = .reveal } }
-                            completion(.success(ViewerConnected(hostKey: key, hostInfo: info, viewerNonce: v.nonce, handshakeHash: est.handshakeHash, pairing: pairing, known: verdict == .known)))
+                            completion(.success(ViewerConnected(hostKey: key, hostInfo: info, viewerNonce: v.nonce, handshakeHash: est.handshakeHash, pairing: pairing)))
                         }
                     } catch { completion(.failure(error)) }
                 }

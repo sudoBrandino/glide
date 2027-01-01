@@ -1,4 +1,4 @@
-"""Proposed. No version sends or expects this.
+"""Identity proofs (§2.8). A learns, B is proposed.
 
 §2.8 reference for already authenticated Noise transcripts. Entries are in memory.
 """

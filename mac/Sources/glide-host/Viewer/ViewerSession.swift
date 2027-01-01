@@ -164,8 +164,6 @@ final class ViewerSession: NSObject, KeySink {
     private var usualOnly = false
     /// The usual way's failure, reported if the direct ones fail too.
     private var usualFailure: (() -> Void)?
-    /// `target` turned out to be this computer, which is already paired: said once the session is there.
-    private var knownAs: String?
     let connectionID: String?
     /// What the user called it (saved connection name, else the address).
     let label: String
@@ -1187,7 +1185,7 @@ final class ViewerSession: NSObject, KeySink {
         }
         guard !lanes.isEmpty else { return false }
         let r = WayRace(lanes, queue: net, identity: identity, name: Host.current().localizedName ?? "Mac", pin: pin,
-                        proofs: cloud == nil ? .viewer(target, at: ViewerPaths.config, log: viewerLog) : .managed, log: { viewerLog($0) })
+                        proofs: cloud == nil ? .viewer(at: ViewerPaths.config, log: viewerLog) : .managed, log: { viewerLog($0) })
         race = r
         r.onFailed = { [weak self] w in DispatchQueue.main.async { _ = self?.noWay.insert(w.target.pinKey) } }
         let gen = generation
@@ -1646,7 +1644,7 @@ final class ViewerSession: NSObject, KeySink {
             stop(message: pairingOffText)
             return
         }
-        ch.performHandshake(identity: identity, proofs: cloud == nil ? .viewer(target, at: ViewerPaths.config, log: viewerLog) : .managed,
+        ch.performHandshake(identity: identity, proofs: cloud == nil ? .viewer(at: ViewerPaths.config, log: viewerLog) : .managed,
                             name: Host.current().localizedName ?? "Mac", pinned: pinned,
                             requestPairing: cloud == nil && (forcePair || repair) && mayPair, requireOpenPairingWindow: true,
                             known: cloud == nil ? (try? ViewerStore.load())?.knownKeys(for: target) ?? [] : []) { [weak self] res in
@@ -1712,11 +1710,6 @@ final class ViewerSession: NSObject, KeySink {
         case .success(let vc):
             cancelAway()  // this is the computer
             endRace()
-            if vc.known {
-                let t = target, port = dialedPort
-                ViewerStore.update { knownAs = $0.recognize(t, key: vc.hostKey, port: port) }
-                viewerLog("\(attemptLog): recognized a previously paired computer")
-            }
             if vc.pairing, !mayPair {
                 // The host started a pairing this Mac may not take part in.
                 stop(message: cloud != nil ? "\(shownName) asked to pair over Glide Cloud. Not connecting." : pairingOffText)
@@ -1889,6 +1882,14 @@ final class ViewerSession: NSObject, KeySink {
         DispatchQueue.main.async { [weak self] in self?.handle(m, gen) }
     }
 
+    private func recognizeHost() -> String? {
+        guard let key = channel?.takeKnownHost() else { return nil }
+        var name: String?
+        ViewerStore.update { name = $0.recognize(target, key: key, port: dialedPort) }
+        viewerLog("\(attemptLog): recognized a previously paired computer")
+        return name
+    }
+
     private func handle(_ m: HostMessage, _ gen: Int) {
         guard gen == generation, let ch = channel else { return }
         switch m {
@@ -1907,6 +1908,7 @@ final class ViewerSession: NSObject, KeySink {
             askToPair(gen, code: code, hostKey: vc.hostKey, channel: ch)
         case let .authResult(code):
             guard phase == .authenticating || phase == .pairing else { return }
+            _ = recognizeHost() // A retry after unknownViewer must still require this key.
             viewerLog("\(attemptLog): AuthResult \(code.rawValue) (\(code))")
             dismissPairingAlert()
             if code == .ok, phase == .pairing, pairConfirmed, let vc = pendingPair {
@@ -1947,6 +1949,7 @@ final class ViewerSession: NSObject, KeySink {
             }
         case let .serverHello(_, sentName, cfg):
             guard phase == .authenticating else { return }
+            let knownAs = recognizeHost()
             let name = CloudText.deviceName(sentName)
             phase = .streaming
             if let key = currentPin() {
@@ -2000,7 +2003,6 @@ final class ViewerSession: NSObject, KeySink {
             }
             if let knownAs {
                 toast.show(ViewerStatusText.known(knownAs), seconds: 5)
-                self.knownAs = nil
             }
             sayKeysLimited()
         case let .videoConfig(cfg):
@@ -2804,6 +2806,7 @@ final class ViewerSession: NSObject, KeySink {
         stopClipboard()
         clip.ended()
         channel?.close()
+        _ = recognizeHost()
         channel = nil
         carrier = nil  // ends with the connection, when everything has arrived
         way = nil
