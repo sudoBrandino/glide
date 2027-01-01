@@ -10,6 +10,12 @@ trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin" "$T/release"
 export T NO_COLOR=1 PATH="$T/bin:$PATH"
 export GLIDE_OS_RELEASE="$T/os-release"
+export HOME="$T/home" XDG_CONFIG_HOME="$T/xdg"
+mkdir -p "$HOME/.config/glide" "$XDG_CONFIG_HOME/glide"
+host_key="$HOME/.config/glide/glide-mldsa65-host-$(printf '%064d' 1).key"
+viewer_key="$XDG_CONFIG_HOME/glide/glide-mldsa65-viewer-$(printf '%064d' 2).key"
+echo fixture > "$host_key"
+echo fixture > "$viewer_key"
 PKG=Glide-9.8.7-arch-linux-x64.pkg.tar.zst
 
 # The latest release is 9.8.7; its files are in $T/release.
@@ -79,6 +85,7 @@ untouched() { [[ ! -e "$T/sudo.log" ]] || { fails=$((fails + 1)); echo "FAIL  $1
 reset; check "installs the latest release" 0 "installed Glide 9.8.7" --yes
 grep -qE "^sudo pacman -U --noconfirm /.*/$PKG$" "$T/sudo.log" || { fails=$((fails + 1)); echo "FAIL  not handed to pacman"; }
 reset; echo 9.8.6-1 > "$T/installed"; check "updates an older one" 0 "installed: 9.8.6, to install: 9.8.7" --yes
+if ! grep -qx fixture "$host_key" || ! grep -qx fixture "$viewer_key"; then echo 'changed a signing key'; exit 1; fi
 reset; echo 9.8.7-2 > "$T/installed"; check "up to date" 0 "Glide 9.8.7 is already installed" --yes; untouched "up to date"
 reset; echo other > "$T/release/$PKG"; check "a damaged download" 1 "checksum mismatch" --yes; untouched "a damaged download"
 reset; : > "$T/release/SHA256SUMS"; check "a release without a Linux package" 1 "has no Linux download" --yes; untouched "no package"

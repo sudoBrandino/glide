@@ -216,7 +216,10 @@ check "  says why" grep -qF "is another app (com.example.not-glide)" "$T/out"
 check "  that app untouched" test -f "$APP/Contents/Resources/marker"
 check "  nothing in the Trash" bash -c '! compgen -G "$0/.Trash/*" >/dev/null' "$HOME"
 check "  no staging folder left" no_stage "$HOME/Applications"
+key="$GLIDE_HOST_CONFIG_DIR/glide-mldsa65-viewer-$(printf '%064d' 1).key"
+echo fixture > "$key"
 check "--uninstall leaves it alone" run --uninstall
+check "  ordinary uninstall keeps signing keys" grep -qx fixture "$key"
 check "  still there" test -f "$APP/Contents/Resources/marker"
 rm -rf "$APP"
 mv "$T/ours.app" "$APP"
@@ -453,6 +456,8 @@ make_app "$OLDAPP" glide-host "$LABEL" 0.7.0
 make_app "$GLIDE_APPLICATIONS_DIR/Glide Viewer.app" glide-viewer org.example.installtest.glide.viewer 0.7.0
 mkdir -p "$GLIDE_HOST_CONFIG_DIR"
 echo '{}' > "$GLIDE_HOST_CONFIG_DIR/host.json"
+echo fixture > "$key"
+echo partial > "$key.123.tmp"
 plutil -create xml1 "$PLIST"
 plutil -insert Label -string "$LABEL" "$PLIST"
 plutil -insert ProgramArguments -array "$PLIST"
@@ -554,7 +559,10 @@ check "  says what is connected" grep -q "controlling another computer" "$T/out"
 stop_mock_sock
 
 rm -f "$T/tcc-no-app.log"
+check "upgrades preserve the viewer signing key" grep -qx fixture "$key"
 check "uninstall --purge" run --uninstall --purge
+check "  signing key removed" test ! -e "$key"
+check "  interrupted signing key write removed" test ! -e "$key.123.tmp"
 check "  its grants reset while the app was there: macOS refuses it afterwards" test ! -e "$T/tcc-no-app.log"
 check "  app removed" test ! -e "$APP"
 check "  agent removed" test ! -e "$PLIST"

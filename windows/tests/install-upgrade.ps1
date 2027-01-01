@@ -144,6 +144,9 @@ try {
     $ConfigFile = Join-Path $ConfigDir 'config.json'
     $config = Read-ViewerConfig
     if (-not (Save-ViewerConfig $config)) { throw 'settings were not created' }
+    $seedFile = Join-Path $ConfigDir ('glide-mldsa65-host-' + ('a' * 64) + '.dpapi')
+    [IO.File]::WriteAllText($seedFile, 'fixture')
+    [IO.File]::WriteAllText("$seedFile.123.tmp", 'partial')
     $config = Read-ViewerConfig
     if (Save-ViewerConfig $config) { throw 'rewrote unchanged settings' }
     $config.version = 2
@@ -160,6 +163,25 @@ try {
     [IO.File]::WriteAllText($ConfigFile, '{')
     Assert-Failure { Read-ViewerConfig } 'cannot read'
     if ([IO.File]::ReadAllText($ConfigFile) -cne '{') { throw 'reset invalid settings' }
+    if ([IO.File]::ReadAllText($seedFile) -cne 'fixture') { throw 'changed a signing key' }
+
+    # Just the installer's settings cleanup, with a private log directory and no registry writes.
+    $uninstall = $tree.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Uninstall-Viewer' }, $true)
+    $cleanup = $uninstall.Body.Find({ param($n) $n -is [Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$Purge' }, $true)
+    if (-not $cleanup) { throw 'no purge branch' }
+    $local = $env:LOCALAPPDATA
+    try {
+        $env:LOCALAPPDATA = $work
+        function Remove-ItemProperty {}
+        function Info {}
+        function Ok {}
+        foreach ($Purge in $false, $true) {
+            & ([scriptblock]::Create($cleanup.Extent.Text))
+            foreach ($path in $seedFile, "$seedFile.123.tmp") {
+                if ([IO.File]::Exists($path) -eq $Purge) { throw "unexpected key cleanup with Purge=$Purge" }
+            }
+        }
+    } finally { $env:LOCALAPPDATA = $local }
 } finally {
     $lock.Dispose()
     [IO.Directory]::Delete($work, $true)
