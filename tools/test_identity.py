@@ -456,6 +456,17 @@ class MockSessions(unittest.TestCase):
                 self.assertEqual(host.recv_ctr, 0)
                 self.assertNotIn(self.pub, trust.entries)
 
+    def test_refusal_survives_an_unread_hello(self):
+        trust = self.host(None, paired=False)
+        with self.link(trust) as (sock, host, done):
+            _, tx, read, _ = self.start(sock, trust)
+            sock.sendall(gn.record(tx, HELLO))
+            with self.assertRaisesRegex(gi.Refusal, "AuthResult 1"):
+                read("answer")
+            self.assertIsNone(done.result())
+            host.sock.close()
+            self.assertEqual(sock.recv(1), b"")  # the end, not a reset
+
     def test_bad_pairing_proof(self):
         trust = self.host("B", paired=False)
         with self.link(trust) as (sock, host, done):
