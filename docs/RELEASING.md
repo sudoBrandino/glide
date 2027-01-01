@@ -27,7 +27,7 @@ with the release checks. Cargo audit does not cover these C sources.
 | [mlkem-native](../mac/Sources/GlideCore/CGlideMLKEM/README.md) | [Advisories](https://github.com/pq-code-package/mlkem-native/security/advisories) and [releases](https://github.com/pq-code-package/mlkem-native/releases) |
 | [mldsa-native](../mac/Sources/GlideCore/CGlideMLDSA/README.md) | [Advisories](https://github.com/pq-code-package/mldsa-native/security/advisories) and [releases](https://github.com/pq-code-package/mldsa-native/releases) |
 
-For iOS, follow the [export compliance steps](../ios/AppStore.md#encryption) before uploading.
+For iOS, check that the [export compliance answers](../ios/AppStore.md#encryption) still fit before uploading.
 
 Use Xcode 27.3 (27C47) for Mac and iOS distribution. On a build Mac select it for
 the current shell with `export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`
