@@ -457,6 +457,7 @@ mod tests {
         /// In use for so many questions.
         used: AtomicU32,
         full: bool,
+        restart_error: Option<&'static str>,
         prepared: Mutex<Option<String>>,
         /// In use once it is prepared.
         late: Mutex<bool>,
@@ -495,6 +496,9 @@ mod tests {
             Ok(())
         }
         fn restart(&self, asked: &Asked) -> std::io::Result<bool> {
+            if let Some(why) = self.restart_error {
+                return Err(std::io::Error::other(why));
+            }
             if self.surprises.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
                 return Ok(false);
             }
@@ -526,7 +530,7 @@ mod tests {
         let web = Web::default()
             .with(&get::latest(&signer.keys, None), signer.list("1.2.0", super::super::now(), &zip, &[("Glide.exe", b"new")]))
             .with("https://github.com/sudoBrandino/glide/releases/download/v1.2.0/Glide-1.2.0-windows-x64.zip", zip);
-        Fake { updater: u, signer, web, steps: Default::default(), used: AtomicU32::new(0), full: false, prepared: Default::default(), late: Default::default(), restarted: AtomicBool::new(false), windows_closed: AtomicBool::new(false), surprises: AtomicU32::new(0), cancels: Default::default(), cancel_at: None }
+        Fake { updater: u, signer, web, steps: Default::default(), used: AtomicU32::new(0), full: false, restart_error: None, prepared: Default::default(), late: Default::default(), restarted: AtomicBool::new(false), windows_closed: AtomicBool::new(false), surprises: AtomicU32::new(0), cancels: Default::default(), cancel_at: None }
     }
 
     fn laptop() -> Asked {
@@ -882,6 +886,17 @@ mod tests {
             u.now();
         });
         assert!(f.restarted.load(Ordering::SeqCst) && f.windows_closed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_failed_restart_reports_why_and_discards_the_staged_update() {
+        let u = updater("1.1.0");
+        let f = Fake { restart_error: Some("Windows couldn’t save the update for the next sign-in"), ..fake(&u) };
+        u.install(&f, Asked::Here);
+        assert_eq!(last(&f), NoRoom);
+        assert_eq!(u.doing().why, "the update can't start: Windows couldn’t save the update for the next sign-in");
+        assert!(!f.restarted.load(Ordering::SeqCst));
+        assert!(f.prepared.lock().unwrap().is_none());
     }
 
     #[test]

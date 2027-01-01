@@ -364,7 +364,11 @@ impl System for Here {
         job.before = app::standing();
         p.note(&job)?;
         // Before anything else, so that nothing can stop it half way for good.
-        run_once(Some(&p.helper()))?;
+        if let Err(e) = run_once(Some(&p.helper())) {
+            // The value may have been written before the flush failed.
+            let _ = run_once(None);
+            return Err(io::Error::other(format!("Windows couldn’t save the update for the next sign-in: {e}")));
+        }
         // The viewer that asked is told first.
         std::thread::sleep(Duration::from_millis(500));
         let ready = start_helper(&p, &job, true).and_then(|mut helper| {
@@ -746,7 +750,10 @@ fn run_once(helper: Option<&Path>) -> io::Result<()> {
         match helper {
             Some(h) => {
                 let v = wide(once_command(h));
-                RegSetKeyValueW(HKEY_CURRENT_USER, RUN_ONCE, RUN_ONCE_NAME, REG_SZ.0, Some(v.as_ptr().cast()), (v.len() * 2) as u32)
+                RegSetKeyValueW(HKEY_CURRENT_USER, RUN_ONCE, RUN_ONCE_NAME, REG_SZ.0, Some(v.as_ptr().cast()), (v.len() * 2) as u32).ok()?;
+                // Registry writes can lag behind the job on disk. Flush the user's hive
+                // before exchanging files, including Glide's regular sign-in entry.
+                RegFlushKey(HKEY_CURRENT_USER)
             }
             None => match RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_ONCE, RUN_ONCE_NAME) {
                 ERROR_FILE_NOT_FOUND => ERROR_SUCCESS,
@@ -954,6 +961,8 @@ pub fn finish() -> ExitCode {
     if job.phase == Phase::Done {
         return ExitCode::SUCCESS;
     }
+    // A fresh exchange requires a durable way back. If the exchange already
+    // started, finish it even if another sign-in cannot be arranged.
     let once = run_once(Some(&p.helper()));
     if let Err(e) = &once {
         crate::viewer_log!("update: RunOnce: {e}");
