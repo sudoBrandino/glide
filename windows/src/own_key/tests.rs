@@ -241,6 +241,35 @@ fn linux_paths() {
 }
 
 #[test]
+fn startup_only_removes_old_temporary_files_for_its_role() {
+    use std::time::{Duration, SystemTime};
+    let dir = directory();
+    let tmp = |role: Role, n: u8| dir.join(format!("{}.{}.tmp", role.name(&X), crate::util::hex(&[n; 16])));
+    let old = tmp(Role::Host, 1);
+    let fresh = tmp(Role::Host, 2);
+    let other = tmp(Role::Viewer, 3);
+    let directory = tmp(Role::Host, 4);
+    let malformed = dir.join(format!("{}.short.tmp", Role::Host.name(&X)));
+    let extra = old.with_extension("tmp.bak");
+    let age = SystemTime::now() - Duration::from_secs(2 * 86_400);
+    for path in [&old, &other, &malformed, &extra] {
+        File::create(path).unwrap().set_modified(age).unwrap();
+    }
+    fs::create_dir(&directory).unwrap();
+    fs::write(&fresh, b"writing").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&other, tmp(Role::Host, 5)).unwrap();
+
+    key(&dir, Role::Host, &X);
+    assert!(!old.exists());
+    for path in [&fresh, &other, &directory, &malformed, &extra] {
+        assert!(path.exists());
+    }
+    #[cfg(unix)]
+    assert!(tmp(Role::Host, 5).is_symlink());
+}
+
+#[test]
 fn abrupt_exit_at_each_step() {
     for step in ["drawn", "opened", "partial", "written", "flushed", "linked", "published", "verified", "synced"] {
         let dir = directory();

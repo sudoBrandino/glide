@@ -96,7 +96,8 @@ public enum ConfigFile {
         } catch is Busy { return false }
     }
 
-    private static func locked<R>(_ url: URL, wait: Bool, _ body: () throws -> R) throws -> R {
+    static func locked<R>(_ url: URL, wait: Bool, lockFile: (Int32, Int32) -> Int32 = { flock($0, $1) },
+                          _ body: () throws -> R) throws -> R {
         if wait { processLock.lock() }
         else if !processLock.try() { throw Busy() }
         defer { processLock.unlock() }
@@ -104,13 +105,13 @@ public enum ConfigFile {
         let fd = open(lockPath, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw Failure.unwritable(path: url.path, reason: "can't open \(lockPath): \(String(cString: strerror(errno)))") }
         defer { _ = Darwin.close(fd) }  // closing releases the flock
-        while flock(fd, wait ? LOCK_EX : LOCK_EX | LOCK_NB) != 0 {
+        while lockFile(fd, wait ? LOCK_EX : LOCK_EX | LOCK_NB) != 0 {
             let e = errno
             if !wait && (e == EWOULDBLOCK || e == EAGAIN) { throw Busy() }
             if e == EINTR { continue }
             // A file system without flock (some network shares): the in-process lock still
             // serializes this process's writers; say once that other processes aren't.
-            if wait && (e == ENOTSUP || e == EOPNOTSUPP || e == ENOLCK) {
+            if e == ENOTSUP || e == EOPNOTSUPP || e == ENOLCK {
                 warnNoFlockOnce(lockPath, e)
                 break
             }

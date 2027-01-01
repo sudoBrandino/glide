@@ -84,11 +84,18 @@ pub(crate) fn remove(fields: &mut Fields, key: &Key) {
 // number cannot be recycled, even for a byte-identical re-pair within the
 // same second. An unrelated settings write just defers learning one session.
 pub(crate) struct Pairing {
-    file: File,
+    original: Original,
     path: std::path::PathBuf,
     peer: Key,
     role: Role,
     pub(crate) entry: Option<PeerIdentity>,
+}
+
+enum Original {
+    Number { file: File, id: (u64, u64) },
+    // Some network shares have no file numbers. Identical re-pairings are
+    // indistinguishable there, but even an in-place edit changes these bytes.
+    Contents(String),
 }
 
 enum Settings {
@@ -97,13 +104,10 @@ enum Settings {
 }
 
 impl Settings {
-    fn read(mut file: &File, role: Role, peer: Key) -> io::Result<(Self, Option<PeerIdentity>)> {
-        use std::io::Read;
-        let mut text = String::new();
-        file.read_to_string(&mut text)?;
+    fn parse(text: &str, role: Role, peer: Key) -> io::Result<(Self, Option<PeerIdentity>)> {
         Ok(match role {
             Role::Host => {
-                let c = crate::host::trust::HostConfig::parse(&text).map_err(|_| invalid())?;
+                let c = crate::host::trust::HostConfig::parse(text).map_err(|_| invalid())?;
                 if !c.is_paired(&peer) {
                     return Err(io::ErrorKind::NotFound.into());
                 }
@@ -124,9 +128,18 @@ impl Settings {
 
 impl Pairing {
     pub(crate) fn read(path: &Path, role: Role, peer: Key) -> io::Result<Self> {
-        let file = File::open(path)?;
-        let (_, entry) = Settings::read(&file, role, peer)?;
-        Ok(Self { file, path: path.to_owned(), peer, role, entry })
+        Self::read_with(path, role, peer, crate::files::file_id)
+    }
+
+    fn read_with(path: &Path, role: Role, peer: Key, number: impl FnOnce(&File, &std::fs::Metadata) -> Option<(u64, u64)>) -> io::Result<Self> {
+        let mut file = File::open(path)?;
+        let text = io::read_to_string(&mut file)?;
+        let (_, entry) = Settings::parse(&text, role, peer)?;
+        let original = match number(&file, &file.metadata()?) {
+            Some(id) => Original::Number { file, id },
+            None => Original::Contents(text),
+        };
+        Ok(Self { original, path: path.to_owned(), peer, role, entry })
     }
 
     pub(crate) fn save(self, hash: Key, until: Instant) -> Result<(), &'static str> {
@@ -140,15 +153,24 @@ impl Pairing {
             Role::Viewer => "lock",
         };
         let _lock = try_lock(&self.path.with_extension(ext)).map_err(|_| "cannot lock settings")?.ok_or("settings busy")?;
-        let id = |f: &File| crate::files::file_id(f, &f.metadata().ok()?);
-        let current = File::open(&self.path).map_err(|_| "cannot reopen settings")?;
-        if id(&current).is_none_or(|n| Some(n) != id(&self.file)) {
+        let mut current = File::open(&self.path).map_err(|_| "cannot reopen settings")?;
+        let text = io::read_to_string(&mut current).map_err(|_| "pairing or settings unavailable")?;
+        let unchanged = match self.original {
+            Original::Number { file, id } => {
+                let same = current.metadata().ok().and_then(|m| crate::files::file_id(&current, &m)) == Some(id);
+                drop(file);
+                same
+            }
+            Original::Contents(original) => text == original,
+        };
+        drop(current);
+        if !unchanged {
             return Err("settings changed");
         }
         in_time(until)?;
         // An editor can change the contents without replacing the file.
         // Recheck the pairing and preserve any such edits under the writer lock.
-        let (mut settings, entry) = Settings::read(&current, self.role, self.peer).map_err(|_| "pairing or settings unavailable")?;
+        let (mut settings, entry) = Settings::parse(&text, self.role, self.peer).map_err(|_| "pairing or settings unavailable")?;
         if entry.is_some() {
             return Err("keeping saved key");
         }
@@ -167,8 +189,9 @@ impl Pairing {
         let tmp = crate::host::trust::write_new_private(&self.path, text.as_bytes()).map_err(|_| "cannot stage identity")?;
         // sync_all may have consumed the remaining budget. Never queue a
         // retry or publish its result after the connection timed out.
-        in_time(until).and_then(|()| std::fs::rename(&tmp, &self.path).map_err(|_| "cannot save identity")).inspect_err(|_| {
+        crate::config::retry_access(Some(until), || std::fs::rename(&tmp, &self.path)).map_err(|_| {
             let _ = std::fs::remove_file(tmp);
+            "cannot save identity"
         })
     }
 }
@@ -222,6 +245,38 @@ mod tests {
         let host = TrustStore::new(Some(dir.join(trust::CONFIG_FILE)), HostConfig::default());
         host.add("Studio", &X).unwrap();
         (viewer, host)
+    }
+
+    #[test]
+    fn without_file_numbers_only_the_first_session_learns() {
+        let (viewer, _host) = paired("network-proof");
+        let v = viewer.path().unwrap();
+        let h = v.with_file_name(trust::CONFIG_FILE);
+        let until = Instant::now() + std::time::Duration::from_secs(5);
+        for (path, role) in [(&h, Role::Host), (&v, Role::Viewer)] {
+            let read = || Pairing::read_with(path, role, X, |_, _| None).unwrap();
+            let edited = read();
+            let mut bytes = fs::read(path).unwrap();
+            bytes.push(b' ');
+            fs::write(path, &bytes).unwrap();
+            assert_eq!(edited.save([0; 32], until), Err("settings changed"));
+            assert_eq!(fs::read(path).unwrap(), bytes);
+
+            let unpaired = read();
+            fs::write(path, "{}").unwrap();
+            assert_eq!(unpaired.save([0; 32], until), Err("settings changed"));
+            assert_eq!(file(path), json!({}));
+            fs::write(path, bytes).unwrap();
+
+            let raced = read();
+            for session in 1..=5 {
+                let p = read();
+                assert_eq!(p.entry.map(|e| e.mldsa65), (session > 1).then_some([1; 32]));
+                assert_eq!(p.save([session; 32], until).is_ok(), session == 1);
+            }
+            assert_eq!(raced.save([6; 32], until), Err("settings changed"));
+            assert_eq!(read().entry.unwrap().mldsa65, [1; 32]);
+        }
     }
 
     #[test]

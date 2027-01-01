@@ -19,7 +19,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Map, Value};
 
 pub const CONFIG_VERSION: u32 = 1;
@@ -667,20 +667,28 @@ pub fn to_json(c: &Config) -> String {
 }
 
 /// Retry temporary sharing or access errors before giving up on a config read or replace.
-fn retry_access<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    for _ in 0..3 {
+pub(crate) fn retry_access<T>(until: Option<Instant>, mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let delay = Duration::from_millis(30);
+    let mut retries = 3;
+    loop {
+        if until.is_some_and(|end| Instant::now() >= end) {
+            return Err(ErrorKind::TimedOut.into());
+        }
         match operation() {
             Err(e) if e.kind() == ErrorKind::PermissionDenied || (cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33))) => {
-                std::thread::sleep(Duration::from_millis(30));
+                if retries == 0 || until.is_some_and(|end| end.saturating_duration_since(Instant::now()) <= delay) {
+                    return Err(e);
+                }
+                retries -= 1;
+                std::thread::sleep(delay);
             }
             result => return result,
         }
     }
-    operation()
 }
 
 fn read_config(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match retry_access(|| fs::read(path)) {
+    match retry_access(None, || fs::read(path)) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -738,7 +746,7 @@ fn save(path: &Path, c: &Config) -> io::Result<()> {
         fs::create_dir_all(dir)?;
     }
     let tmp = write_new(path, "tmp", to_json(c).as_bytes())?;
-    let result = retry_access(|| fs::rename(&tmp, path));
+    let result = retry_access(None, || fs::rename(&tmp, path));
     if result.is_err() {
         let _ = fs::remove_file(tmp);
     }
@@ -1208,6 +1216,19 @@ pub fn record_placement(c: &mut Config, m: &MonitorDesc, normal: Rect, maximized
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identity_rename_retries_only_while_there_is_time() {
+        let mut calls = 0;
+        let result = retry_access(Some(Instant::now() + Duration::from_secs(5)), || {
+            calls += 1;
+            if calls == 1 { Err(ErrorKind::PermissionDenied.into()) } else { Ok(()) }
+        });
+        result.unwrap();
+        assert_eq!(calls, 2);
+        let expired: io::Result<()> = retry_access(Some(Instant::now()), || panic!("tried to publish after expiry"));
+        assert_eq!(expired.unwrap_err().kind(), ErrorKind::TimedOut);
+    }
 
     #[test]
     fn dialogs_are_in_the_middle_and_on_the_monitor() {

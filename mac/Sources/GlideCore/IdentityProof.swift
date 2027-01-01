@@ -169,7 +169,7 @@ final class ProofExchange {
     let ownX: Data
     private let peer: PeerSnapshot?
     private let peerX: Data
-    private(set) var checkedBoth = false
+    private(set) var outcome = IdentityDetails.Outcome.one
     let transcript: Data
     let active: () -> Bool
 
@@ -233,21 +233,21 @@ final class ProofExchange {
         }
         try checkTime()
         var problem: IdentityDetails.Problem?
-        checkedBoth = false
+        outcome = .one
         if let saved = peer?.entry, saved.mldsa65 != proof.hash {
             problem = .changed(saved: saved.mldsa65)
             route.log("identity: signing key changed, keeping saved key")
         } else if !valid() {
             route.log("identity: invalid signature, ignoring proof")
-        } else {
-            checkedBoth = true
-            if peer == nil { problem = .unsaved("pairing or settings unavailable") }
-        }
-        if checkedBoth, let peer, peer.entry == nil {
+        } else if peer?.entry != nil {
+            outcome = .both
+        } else if let peer {
             try checkTime()
             do {
                 route.observe?(.save)
-                if try !peer.save(proof.hash, active) {
+                if try peer.save(proof.hash, active) {
+                    outcome = .saved
+                } else {
                     problem = .unsaved("settings busy or pairing changed")
                     route.log("identity: settings busy or pairing changed, skipped save")
                 }
@@ -255,9 +255,11 @@ final class ProofExchange {
                 problem = .unsaved("could not write settings")
                 route.log("identity: could not save signing key")
             }
+        } else {
+            problem = .unsaved("pairing or settings unavailable")
         }
         try checkTime()
-        if checkedBoth || problem != nil { route.signer?.details.record(problem, for: peerX) }
+        if outcome != .one || problem != nil { route.signer?.details.record(problem, for: peerX) }
         return proof.hash
     }
 }

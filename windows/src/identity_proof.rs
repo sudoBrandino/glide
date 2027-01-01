@@ -3,7 +3,7 @@
 use crate::crypto::{Opener, TAG_LEN};
 use crate::handshake::{HFS_VERSION, VIEWER_FLAG_PAIR_REQUEST};
 use crate::identity::Identity;
-use crate::identity_details::{self, Problem};
+use crate::identity_details::{self, Outcome, Problem};
 use crate::mldsa::{self, SigningKey};
 use crate::own_key::{self, Role};
 use crate::peer_identity::Pairing;
@@ -205,7 +205,7 @@ impl Proofs {
 
     /// A changed key costs one digest but no signature check. Neither it
     /// nor a bad signature can revoke or replace a saved entry.
-    pub(crate) fn check(&self, t: &Transcript, frame: &[u8], pairing: Option<Pairing>, local: Role, until: Instant) -> Result<(Key, bool), &'static str> {
+    pub(crate) fn check(&self, t: &Transcript, frame: &[u8], pairing: Option<Pairing>, local: Role, until: Instant) -> Result<(Key, Outcome), &'static str> {
         in_time(until)?;
         if frame.len() != BODY - TAG_LEN || frame[0] != PROOF {
             return Err("expected identity proof");
@@ -219,7 +219,7 @@ impl Proofs {
         if let Some(old) = saved.filter(|e| e.mldsa65 != hash) {
             identity_details::record(local, peer, Some(Problem::Changed(old.mldsa65)));
             local.log("peer signing key changed, keeping saved key");
-            return in_time(until).map(|()| (hash, false));
+            return in_time(until).map(|()| (hash, Outcome::One));
         }
         let (sender, viewer_hash) = match local {
             Role::Host => (Role::Viewer, None),
@@ -233,24 +233,31 @@ impl Proofs {
         in_time(until)?;
         if !valid {
             local.log("bad identity signature, ignoring proof");
-            return in_time(until).map(|()| (hash, false));
+            return in_time(until).map(|()| (hash, Outcome::One));
         }
-        let mut problem = pairing.is_none().then_some(Problem::Unavailable);
-        if let Some(p) = pairing.filter(|_| saved.is_none()) {
+        let (outcome, problem) = if saved.is_some() {
+            (Outcome::Both, None)
+        } else if let Some(p) = pairing {
             #[cfg(test)]
             self.counts.saves.fetch_add(1, Ordering::Relaxed);
-            if let Err(reason) = p.save(hash, until) {
-                local.log(reason);
-                problem = Some(match reason {
-                    "settings busy" | "settings changed" | "keeping saved key" => Problem::Busy,
-                    "pairing or settings unavailable" | "cannot reopen settings" => Problem::Unavailable,
-                    _ => Problem::Write,
-                });
+            match p.save(hash, until) {
+                Ok(()) => (Outcome::Saved, None),
+                Err(reason) => {
+                    local.log(reason);
+                    let problem = match reason {
+                        "settings busy" | "settings changed" | "keeping saved key" => Problem::Busy,
+                        "pairing or settings unavailable" | "cannot reopen settings" => Problem::Unavailable,
+                        _ => Problem::Write,
+                    };
+                    (Outcome::One, Some(problem))
+                }
             }
-        }
+        } else {
+            (Outcome::One, Some(Problem::Unavailable))
+        };
         in_time(until)?;
         identity_details::record(local, peer, problem);
-        Ok((hash, true))
+        Ok((hash, outcome))
     }
 }
 
@@ -262,6 +269,11 @@ mod tests {
     #[test]
     fn startup_switch_controls_both_roles_and_disk() {
         let dir = crate::cloud::store::temp_dir("switch");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         for role in [Role::Host, Role::Viewer] {
             let mut id = Identity::generate();
             id.start_proofs(&dir, role, false);
@@ -322,7 +334,20 @@ mod tests {
                     if column == "bad signature" {
                         frame[2 + mldsa::PUBLIC] ^= 1;
                     }
-                    checker.check(&t, &frame, Some(read()), Role::Host, Instant::now() + std::time::Duration::from_secs(5)).unwrap();
+                    let until = Instant::now() + std::time::Duration::from_secs(5);
+                    let check = |p| checker.check(&t, &frame, p, Role::Host, until).unwrap().1;
+                    let stale = read();
+                    let outcome = check(Some(read()));
+                    if column == "bad signature" || (state != "unknown" && old != shown) {
+                        assert_eq!(outcome, Outcome::One);
+                    } else if state == "unknown" {
+                        assert_eq!(outcome, Outcome::Saved);
+                        assert_eq!(check(Some(stale)), Outcome::One);
+                        assert_eq!(check(None), Outcome::One);
+                        assert_eq!(check(Some(read())), Outcome::Both);
+                    } else {
+                        assert_eq!(outcome, Outcome::Both);
+                    }
                 }
                 let result = match read().entry {
                     None => "unknown",

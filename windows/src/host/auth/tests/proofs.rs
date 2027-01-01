@@ -35,19 +35,24 @@ fn files() -> ClientMsg {
 #[test]
 fn ordinary_and_files_learn_once_and_skip_a_changed_key() {
     let (h, mut a, dir) = peers();
-    assert!(run_with(&h, &a, &files()).0.is_ok());
+    assert_eq!(run_with(&h, &a, &files()).0.unwrap().identity_check, Outcome::Saved);
     for id in [&h.identity, &a.identity] {
         assert_eq!(work(id), [1, 1, 1, 1]);
     }
     let saved = || trust::peer_identity(&dir.join(trust::CONFIG_FILE), &a.identity.public()).unwrap().unwrap();
     let old = saved();
     h.open_pairing(Duration::from_secs(30));
-    assert!(run(&h, &a).0.is_ok());
+    assert_eq!(run(&h, &a).0.unwrap().identity_check, Outcome::Both);
     assert_eq!(work(&h.identity), [2, 2, 1, 2]);
     assert_eq!(work(&a.identity), [2, 2, 1, 2]);
     // A restored viewer still has its paired X key.
     let new_dir = dir.join("new");
     std::fs::create_dir(&new_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&new_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let mut replacement = Identity::from_bytes(a.identity.secret().to_bytes());
     replacement.load_proofs(&new_dir, Role::Viewer, false);
     let mut restored = a.clone();
@@ -69,7 +74,7 @@ fn reverse_connection_proves_both_keys_without_pairing() {
     let host = thread::spawn(move || answer_hello(TcpStream::connect(address).unwrap(), address.ip(), &ctx));
     let (s, peer) = listener.accept().unwrap();
     let viewer = Connection::from_stream_timeout(s, &a, &hello(), PREAUTH_TIMEOUT, &|| panic!("unexpected pairing"), Some(peer.ip())).unwrap();
-    assert!(viewer.checked_both);
+    assert_eq!(viewer.identity_check, Outcome::Saved);
     viewer.stop();
     assert!(!host.join().unwrap().unwrap().1);
     assert_eq!(work(&h.identity), [1; 4]);
@@ -136,7 +141,7 @@ fn racing_routes_exchange_proofs_only_on_the_winner() {
     let connect = move |addr: &str| Connection::from_stream_in_turn(TcpStream::connect(addr)?, &auth, &hello(), &shared);
     let fallback = connect.clone();
     let viewer = crate::direct_way::race_fallbacks(vec![address.clone(); 2], &turn, fallback, move || connect(&address)).unwrap();
-    assert!(viewer.checked_both);
+    assert_eq!(viewer.identity_check, Outcome::Saved);
     viewer.stop();
     assert_eq!(hosts.join().unwrap(), 1);
     assert!(turn.is_over());
@@ -241,7 +246,7 @@ fn bad_signature_continues_but_stalled_proof_cannot_extend_the_deadline() {
             assert!(result.err().unwrap().to_string().contains("timed out"));
             assert_eq!(work(&h.identity), [0; 4]);
         } else {
-            assert!(!result.unwrap().checked_both);
+            assert_eq!(result.unwrap().identity_check, Outcome::One);
             assert_eq!(work(&h.identity), [1, 1, 0, 1]);
         }
         assert!(trust::peer_identity(&dir.join(trust::CONFIG_FILE), &a.identity.public()).unwrap().is_none());

@@ -3,6 +3,18 @@ import Foundation
 /// Only the open channels and recent learning problems live here. A saved key
 /// always comes from the settings being displayed, even during a session.
 final class IdentityDetails: @unchecked Sendable {
+    enum Outcome {
+        case one, saved, both
+
+        var sentence: String {
+            switch self {
+            case .one: "In this session one key was checked"
+            case .saved: "The second key was saved in this session"
+            case .both: "In this session both keys were checked"
+            }
+        }
+    }
+
     enum Problem: Equatable {
         case changed(saved: Data)
         case unsaved(String)
@@ -10,15 +22,15 @@ final class IdentityDetails: @unchecked Sendable {
 
     private let lock = NSLock()
     private var problems: [Data: Problem] = [:]
-    private var sessions: [(id: UUID, peer: Data, both: Bool, files: Bool)] = []
+    private var sessions: [(id: UUID, peer: Data, outcome: Outcome, files: Bool)] = []
 
     func record(_ problem: Problem?, for key: Data) {
         lock.withLock { problems[key] = problem }
     }
 
-    func connected(_ key: Data, both: Bool, files: Bool = false) -> Connection {
+    func connected(_ key: Data, outcome: Outcome, files: Bool = false) -> Connection {
         let id = UUID()
-        lock.withLock { sessions.append((id, key, both, files)) }
+        lock.withLock { sessions.append((id, key, outcome, files)) }
         return Connection { [self] in lock.withLock { sessions.removeAll { $0.id == id } } }
     }
 
@@ -53,7 +65,7 @@ final class IdentityDetails: @unchecked Sendable {
         for check in checks {
             let kind = check.files ? "Files" : "Screen"
             let prefix = checks.count > 1 ? kind + " · " : ""
-            lines.append(prefix + (check.both ? "In this session both keys were checked" : "In this session one key was checked"))
+            lines.append(prefix + check.outcome.sentence)
         }
         return lines.joined(separator: ". ") + "."
     }
