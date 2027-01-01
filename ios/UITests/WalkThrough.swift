@@ -248,13 +248,15 @@ final class WalkThrough: XCTestCase {
             address.tap()
             address.typeText("x:0")
             XCTAssert(app.staticTexts["address-issue"].waitForExistence(timeout: 3))
-            XCTAssertFalse(app.navigationBars.buttons["Connect"].isEnabled)
+            let connect = app.navigationBars.buttons["Connect"]
+            XCTAssert(connect.wait(for: \.isEnabled, toEqual: false, timeout: 3))
             address.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 3))
             address.typeText(host)
-            XCTAssertFalse(app.staticTexts["address-issue"].exists)
-            XCTAssert(app.navigationBars.buttons["Connect"].isEnabled)
+            // The address has an error until its port is typed. Give the screen time to follow the last digit.
+            XCTAssert(app.staticTexts["address-issue"].waitForNonExistence(timeout: 3))
+            XCTAssert(connect.wait(for: \.isEnabled, toEqual: true, timeout: 3))
             shot("add-address-dark")
-            try tap(app.navigationBars.buttons["Connect"], "Connect")
+            try tap(connect, "Connect")
         }
 
         // Six digits. Without a connection there is nothing more to see.
@@ -713,13 +715,13 @@ final class WalkThrough: XCTestCase {
         XCTAssertTrue(issue.waitForExistence(timeout: 3))
         XCTAssertEqual(issue.label, "Use a port from 1 to 65535, or leave it out.")
         XCTAssertGreaterThan(issue.frame.height, address.frame.height, "the error gets multiple lines")
-        XCTAssertFalse(connect.isEnabled)
+        XCTAssert(connect.wait(for: \.isEnabled, toEqual: false, timeout: 3))
         shot("large-add-invalid-port")
         address.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: (longAddress + ":0").count))
         let host = Self.env["HOST"] ?? "127.0.0.1:7520"
         address.typeText(host)
         guard address.value as? String == host else { return XCTFail("expected only the mock host address") }
-        XCTAssertFalse(issue.exists)
+        XCTAssertTrue(issue.waitForNonExistence(timeout: 3))
         connect.tap()
         let match = app.buttons["pairing-yes"]
         guard match.waitForExistence(timeout: 30) else { return XCTFail("no pairing code") }
