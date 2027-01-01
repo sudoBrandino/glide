@@ -10,22 +10,15 @@ package final class GlideMLDSA65 {
     private let handle: OpaquePointer
     let publicKey: Data
 
-    convenience init() throws {
-        try self.init(input: nil)
-    }
-
-    /// The caller supplies exclusive mutable storage. Consume and wipe it in place,
-    /// even on malformed input. Never turn the seed into a Data or Array here.
-    convenience init(consuming seed: UnsafeMutableRawBufferPointer) throws {
+    /// Supply exclusively owned mutable storage. If Data is shared,
+    /// withUnsafeMutableBytes first copies it and only that copy is wiped.
+    /// Consume the seed in place even on malformed input.
+    init(consuming seed: UnsafeMutableRawBufferPointer) throws {
         defer { glide_mldsa65_wipe(seed.baseAddress, seed.count) }
         guard seed.count == Int(GLIDE_MLDSA65_SEED_SIZE) else { throw Failure.invalidInput }
-        try self.init(input: UnsafeRawBufferPointer(seed))
-    }
-
-    private init(input: UnsafeRawBufferPointer?) throws {
         var key = Data(count: Self.publicKeySize)
         guard let result = key.withUnsafeMutableBytes({
-            glide_mldsa65_create($0.baseAddress, $0.count, input?.baseAddress, input?.count ?? 0)
+            glide_mldsa65_create($0.baseAddress, $0.count, seed.baseAddress, seed.count)
         }) else { throw Failure.creation }
         handle = result
         publicKey = key

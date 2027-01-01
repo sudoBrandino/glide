@@ -18,19 +18,17 @@ final class GlideMLDSA65Tests: XCTestCase {
         return try bytes.withUnsafeMutableBytes { try GlideMLDSA65(consuming: $0) }
     }
 
-    func testFreshAndLoaded() throws {
+    func testSeededSignatures() throws {
         let seed = String(repeating: "2a", count: 32)
-        let loaded = try load(seed)
-        XCTAssertEqual(loaded.publicKey, try load(seed).publicKey)
+        let key = try load(seed)
+        XCTAssertEqual(key.publicKey, try load(seed).publicKey)
         let msg = Data(repeating: 1, count: 161), ctx = Data("glide identity v1 viewer".utf8)
-        for key in [try GlideMLDSA65(), loaded] {
-            let sig = try key.sign(msg, context: ctx)
-            XCTAssertNotEqual(sig, try key.sign(msg, context: ctx))
-            XCTAssertTrue(GlideMLDSA65.verify(publicKey: key.publicKey, message: msg, context: ctx, signature: sig))
-            XCTAssertFalse(GlideMLDSA65.verify(publicKey: key.publicKey, message: msg, context: ctx.dropLast(), signature: sig))
-            XCTAssertThrowsError(try key.sign(msg, context: Data(count: 256)))
-            XCTAssertThrowsError(try key.sign(msg, context: msg.dropFirst()))
-        }
+        let sig = try key.sign(msg, context: ctx)
+        XCTAssertNotEqual(sig, try key.sign(msg, context: ctx))
+        XCTAssertTrue(GlideMLDSA65.verify(publicKey: key.publicKey, message: msg, context: ctx, signature: sig))
+        XCTAssertFalse(GlideMLDSA65.verify(publicKey: key.publicKey, message: msg, context: ctx.dropLast(), signature: sig))
+        XCTAssertThrowsError(try key.sign(msg, context: Data(count: 256)))
+        XCTAssertThrowsError(try key.sign(msg, context: msg.dropFirst()))
         for n in [0, 31, 33] {
             XCTAssertThrowsError(try load(String(repeating: "2a", count: n)))
         }
