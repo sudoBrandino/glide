@@ -101,17 +101,11 @@ final class PeerIdentityTests: XCTestCase {
     }
     #endif
 
-    func testDamagedEntryIsAnErrorAndIsNotRewritten() throws {
+    func testNonObjectContainerIsAFileError() throws {
         let store = try paired()
         var json = try object(store.url)
-        let valid: [String: Any] = ["mldsa65": hash, "required": true]
-        let bad: [Any] = [
-            NSNull(), [], ["short": valid], [key.hex: NSNull()],
-            [key.hex: ["mldsa65": hash]], [key.hex: ["mldsa65": hash, "required": 1]],
-            [key.hex: ["mldsa65": String(repeating: "z", count: 64), "required": false]],
-            [key.hex: valid, key.hex.uppercased(): valid],
-        ]
-        for map in bad {
+        let invalid: [Any] = [NSNull(), []]
+        for map in invalid {
             json["identityKeys"] = map
             let bytes = try JSONSerialization.data(withJSONObject: json)
             try bytes.write(to: store.url)
@@ -120,5 +114,77 @@ final class PeerIdentityTests: XCTestCase {
             XCTAssertNotNil(store.update { $0.startFullScreen = true })
             XCTAssertEqual(try Data(contentsOf: store.url), bytes)
         }
+    }
+
+    func testDamagedEntriesOnlyBlockTheirOwnPeer() throws {
+        let other = Data(repeating: 0xcd, count: 32)
+        let valid: [String: Any] = ["mldsa65": hash, "required": true]
+        let bad: [[String: Any]] = [
+            [key.hex: NSNull()], [key.hex: []],
+            [key.hex: ["mldsa65": hash]], [key.hex: ["mldsa65": hash, "required": 1]],
+            [key.hex: ["mldsa65": String(repeating: "z", count: 64), "required": false]],
+            [key.hex: ["later": [1, NSNull()], "required": true]],
+            [key.hex: valid, key.hex.uppercased(): NSNull()],
+            [key.hex: valid, key.hex.uppercased(): ["mldsa65": String(repeating: "0", count: 64), "required": false]],
+        ]
+        for var map in bad {
+            let store = try paired()
+            let url = store.url
+            XCTAssertNil(store.update { $0.pin(b.target!, key: other, name: b.name, at: Date()) })
+            var json = try object(url)
+            map[other.hex] = valid
+            json["identityKeys"] = map
+            try JSONSerialization.data(withJSONObject: json).write(to: url)
+            XCTAssertThrowsError(try ViewerConfig.peerIdentity(for: key, at: url))
+            XCTAssertThrowsError(try ViewerConfig.tryLearnIdentity(for: key, publicKey: publicKey, at: url))
+            XCTAssertEqual(try ViewerConfig.peerIdentity(for: other, at: url)?.required, true)
+            XCTAssertNil(store.update { $0.startFullScreen = true })
+            XCTAssertEqual(try object(url)["identityKeys"] as? NSDictionary, map as NSDictionary)
+            XCTAssertNil(store.remove(id: b.id))
+            XCTAssertNil(try store.load().pinnedKey(for: b.target!))
+            XCTAssertNil(store.update {
+                $0.connections.append(b)
+                $0.pin(b.target!, key: other, name: b.name, at: Date())
+            })
+            XCTAssertTrue(try ViewerConfig.tryLearnIdentity(for: other, publicKey: publicKey, at: url))
+            let healthy = [other.hex: ["mldsa65": hash, "required": false] as [String: Any]]
+            map[other.hex] = healthy[other.hex]
+            XCTAssertEqual(try object(url)["identityKeys"] as? NSDictionary, map as NSDictionary)
+
+            XCTAssertNil(store.update { $0.pin(a.target!, key: key, name: a.name, at: Date()) })
+            XCTAssertEqual(try object(url)["identityKeys"] as? NSDictionary, healthy as NSDictionary)
+            json["identityKeys"] = map
+            try JSONSerialization.data(withJSONObject: json).write(to: url)
+            XCTAssertNil(store.remove(id: a.id))
+            XCTAssertEqual(try object(url)["identityKeys"] as? NSDictionary, healthy as NSDictionary)
+        }
+    }
+
+    func testRequiredWinsAcrossSpellingsAndBadNamesAreOrphans() throws {
+        let store = try paired()
+        var json = try object(store.url)
+        let entries: [String: Any] = [
+            key.hex: ["mldsa65": hash, "required": false],
+            key.hex.uppercased(): ["mldsa65": hash.uppercased(), "required": true, "later": 5],
+        ]
+        var map = entries
+        map["short"] = NSNull()
+        map[String(repeating: "z", count: 64)] = NSNull()
+        json["identityKeys"] = map
+        try JSONSerialization.data(withJSONObject: json).write(to: store.url)
+        XCTAssertEqual(try ViewerConfig.peerIdentity(for: key, at: store.url)?.required, true)
+        XCTAssertFalse(try ViewerConfig.tryLearnIdentity(for: key, publicKey: publicKey, at: store.url))
+        XCTAssertNil(store.update { $0.startFullScreen = true })
+        XCTAssertEqual(try object(store.url)["identityKeys"] as? NSDictionary, entries as NSDictionary)
+    }
+
+    func testFailedSaveDoesNotLearn() throws {
+        // The file and lock fit in 255 bytes. The staging name exceeds NAME_MAX.
+        let store = try paired()
+        let url = store.url.deletingLastPathComponent().appendingPathComponent(String(repeating: "a", count: 250))
+        try FileManager.default.copyItem(at: store.url, to: url)
+        try ConfigFile.withLock(url) {}
+        XCTAssertThrowsError(try ViewerConfig.tryLearnIdentity(for: key, publicKey: publicKey, at: url))
+        XCTAssertEqual(try Data(contentsOf: url), try Data(contentsOf: store.url))
     }
 }

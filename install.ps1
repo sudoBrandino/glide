@@ -394,26 +394,6 @@ Options, with the script saved to a file (.\install.ps1 -Mac 192.168.1.50) or in
     # text), with the file's own line endings (LF, as the viewer writes them, for a new file).
     function Save-ViewerConfig($Config) {
         [void][IO.Directory]::CreateDirectory($ConfigDir)
-        # This installer also writes config.json. Keep each identity object intact
-        # while any address still has the key, just as the viewer does.
-        if ($Config.PSObject.Properties['identityKeys']) {
-            $keys = $Config.identityKeys
-            $bad = "Invalid identityKeys in $ConfigFile. Settings were left in place."
-            if ($keys -isnot [Management.Automation.PSCustomObject]) { throw $bad }
-            $paired = @{}
-            if ($Config.PSObject.Properties['pinned_hosts'] -and $null -ne $Config.pinned_hosts) {
-                foreach ($pin in $Config.pinned_hosts.PSObject.Properties) {
-                    if ($pin.Value.key -is [string]) { $paired[$pin.Value.key.Trim()] = $true }
-                }
-            }
-            foreach ($item in @($keys.PSObject.Properties)) {
-                $entry = $item.Value
-                if ($item.Name -notmatch '\A[0-9A-Fa-f]{64}\z' -or $entry.mldsa65 -isnot [string] -or
-                    $entry.mldsa65 -notmatch '\A[0-9A-Fa-f]{64}\z' -or $entry.required -isnot [bool]) { throw $bad }
-                if (-not $paired.ContainsKey($item.Name)) { $keys.PSObject.Properties.Remove($item.Name) }
-            }
-            if (@($keys.PSObject.Properties).Count -eq 0) { $Config.PSObject.Properties.Remove('identityKeys') }
-        }
         $json = (ConvertTo-Json -InputObject $Config -Depth 32) -replace "`r`n", "`n"
         $lock = $null
         try { $lock = Lock-ViewerConfig } catch { throw "cannot lock $ConfigFile. Close Glide and retry. $($_.Exception.Message)" }

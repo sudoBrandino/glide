@@ -36,27 +36,13 @@ fn entry(value: &Value) -> io::Result<PeerIdentity> {
     })
 }
 
-// Keep the original objects, including unknown fields. Reject ambiguous spellings
-// of the same key. Never default a missing, null or malformed requirement to false.
+// Only the container must be an object. A different container needs a new
+// field name. Leave each paired value intact until that peer is looked up.
 pub(crate) fn prune(fields: &mut Fields, paired: impl FnOnce() -> HashSet<Key>) -> io::Result<()> {
     let Some(value) = fields.get_mut(FIELD) else { return Ok(()) };
     let map = value.as_object_mut().ok_or_else(invalid)?;
     let paired = paired();
-    let mut seen = HashSet::new();
-    let mut orphans = Vec::new();
-    for (s, value) in map.iter() {
-        let key = decode(s)?;
-        if !seen.insert(key) {
-            return Err(invalid());
-        }
-        entry(value)?;
-        if !paired.contains(&key) {
-            orphans.push(s.clone());
-        }
-    }
-    for s in orphans {
-        map.remove(&s);
-    }
+    map.retain(|name, _| decode(name).is_ok_and(|key| paired.contains(&key)));
     if map.is_empty() {
         fields.remove(FIELD);
     }
@@ -67,7 +53,20 @@ pub(crate) fn read(fields: &Fields, key: &Key) -> io::Result<Option<PeerIdentity
     let Some(value) = fields.get(FIELD) else { return Ok(None) };
     let map = value.as_object().ok_or_else(invalid)?;
     let k = hex(key);
-    map.iter().find(|(s, _)| s.eq_ignore_ascii_case(&k)).map(|(_, v)| entry(v)).transpose()
+    let mut found: Option<PeerIdentity> = None;
+    for (name, value) in map {
+        if name.eq_ignore_ascii_case(&k) {
+            let mut current = entry(value)?;
+            if let Some(previous) = found {
+                if current.mldsa65 != previous.mldsa65 {
+                    return Err(invalid());
+                }
+                current.required |= previous.required;
+            }
+            found = Some(current);
+        }
+    }
+    Ok(found)
 }
 
 pub(crate) fn remove(fields: &mut Fields, key: &Key) {
@@ -206,22 +205,11 @@ mod tests {
     }
 
     #[test]
-    fn invalid_is_never_unknown_or_overwritten() {
+    fn non_object_container_is_a_file_error() {
         let (viewer, _) = paired("identity-invalid");
         let v = viewer.path().unwrap();
         let h = v.with_file_name(trust::CONFIG_FILE);
-        let x = hex(&X);
-        let valid = json!({"mldsa65": HASH, "required": true});
-        for bad in [
-            Value::Null,
-            json!([]),
-            json!({"short": valid}),
-            json!({x.clone(): null}),
-            json!({x.clone(): {"mldsa65": HASH}}),
-            json!({x.clone(): {"mldsa65": HASH, "required": 1}}),
-            json!({x.clone(): {"mldsa65": "z".repeat(64), "required": false}}),
-            json!({x.clone(): valid, x.to_ascii_uppercase(): valid}),
-        ] {
+        for bad in [Value::Null, json!([])] {
             for path in [&v, &h] {
                 let mut saved = file(path);
                 saved[FIELD] = bad.clone();
@@ -236,6 +224,102 @@ mod tests {
             assert_eq!(file(&v)[FIELD], bad);
             assert_eq!(file(&h)[FIELD], bad);
         }
+    }
+
+    #[test]
+    fn damaged_entries_only_block_their_own_peer() {
+        const Y: Key = [0xcd; 32];
+        let x = hex(&X);
+        let valid = json!({"mldsa65": HASH, "required": true});
+        for mut map in [
+            json!({x.clone(): null}),
+            json!({x.clone(): []}),
+            json!({x.clone(): {"mldsa65": HASH}}),
+            json!({x.clone(): {"mldsa65": HASH, "required": 1}}),
+            json!({x.clone(): {"mldsa65": "z".repeat(64), "required": false}}),
+            json!({x.clone(): {"later": [1, null], "required": true}}),
+            json!({x.clone(): valid, x.to_ascii_uppercase(): null}),
+            json!({x.clone(): valid, x.to_ascii_uppercase(): {"mldsa65": "00".repeat(32), "required": false}}),
+        ] {
+            let (mut viewer, host) = paired("identity-damaged");
+            viewer.pin_host("b:7420", &Y, "Desk").unwrap();
+            host.add("Desk", &Y).unwrap();
+            let v = viewer.path().unwrap();
+            let h = v.with_file_name(trust::CONFIG_FILE);
+            let seed = |path: &Path, entries: &Value| {
+                let mut saved = file(path);
+                saved[FIELD] = entries.clone();
+                fs::write(path, saved.to_string()).unwrap();
+            };
+            map[hex(&Y)] = valid.clone();
+            seed(&v, &map);
+            seed(&h, &map);
+            assert!(config::peer_identity(&v, &X).is_err());
+            assert!(trust::peer_identity(&h, &X).is_err());
+            assert!(config::try_learn_identity(&v, &X, &M).is_err());
+            assert!(trust::try_learn_identity(&h, &X, &M).is_err());
+            assert!(config::peer_identity(&v, &Y).unwrap().unwrap().required);
+            assert!(trust::peer_identity(&h, &Y).unwrap().unwrap().required);
+            viewer.try_update(|c| c.hud = !c.hud).unwrap();
+            trust::set_allow_control(&h, true).unwrap();
+            assert_eq!(file(&v)[FIELD], map);
+            assert_eq!(file(&h)[FIELD], map);
+            viewer.forget_host("b:7420").unwrap().unwrap();
+            host.remove("Desk").unwrap();
+            viewer.pin_host("b:7420", &Y, "Desk").unwrap();
+            host.add("Desk", &Y).unwrap();
+            assert!(config::try_learn_identity(&v, &Y, &M).unwrap());
+            assert!(trust::try_learn_identity(&h, &Y, &M).unwrap());
+            map[hex(&Y)]["required"] = json!(false);
+            assert_eq!(file(&v)[FIELD], map);
+            assert_eq!(file(&h)[FIELD], map);
+
+            // Either recovery action removes all spellings, even on a fresh load.
+            viewer.pin_host("a:7420", &X, "Studio").unwrap();
+            host.add("Studio", &X).unwrap();
+            let healthy = json!({hex(&Y): map[hex(&Y)]});
+            assert_eq!(file(&v)[FIELD], healthy);
+            assert_eq!(file(&h)[FIELD], healthy);
+            seed(&v, &map);
+            seed(&h, &map);
+            viewer.forget_host("a:7420").unwrap().unwrap();
+            host.remove("Studio").unwrap();
+            assert_eq!(file(&v)[FIELD], healthy);
+            assert_eq!(file(&h)[FIELD], healthy);
+        }
+    }
+
+    #[test]
+    fn required_wins_across_spellings_and_bad_names_are_orphans() {
+        let (mut viewer, _) = paired("identity-spellings");
+        let v = viewer.path().unwrap();
+        let x = hex(&X);
+        let entries = json!({
+            x.clone(): {"mldsa65": HASH, "required": false},
+            x.to_ascii_uppercase(): {"mldsa65": HASH.to_ascii_uppercase(), "required": true, "later": 5}
+        });
+        let mut saved = file(&v);
+        saved[FIELD] = entries.clone();
+        saved[FIELD]["short"] = Value::Null;
+        saved[FIELD]["z".repeat(64)] = Value::Null;
+        fs::write(&v, saved.to_string()).unwrap();
+        assert!(config::peer_identity(&v, &X).unwrap().unwrap().required);
+        assert!(!config::try_learn_identity(&v, &X, &M).unwrap());
+        viewer.try_update(|c| c.hud = !c.hud).unwrap();
+        assert_eq!(file(&v)[FIELD], entries);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_save_does_not_learn() {
+        // The file and lock fit in 255 bytes. The staging name exceeds NAME_MAX.
+        let (viewer, _) = paired("identity-failed-write");
+        let v = viewer.path().unwrap();
+        let path = v.with_file_name(format!("{}.json", "a".repeat(240)));
+        fs::copy(&v, &path).unwrap();
+        drop(config::lock_config(&path).unwrap());
+        assert!(config::try_learn_identity(&path, &X, &M).is_err());
+        assert_eq!(fs::read(path).unwrap(), fs::read(v).unwrap());
     }
 
     #[test]

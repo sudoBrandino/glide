@@ -84,13 +84,13 @@ public enum ConfigFile {
 
     /// Opportunistic change to an existing file. Don't wait on either lock and
     /// don't write anything if the file is absent or the caller declines.
-    static func tryUpdate<T: Codable>(_ url: URL, _ change: (inout T) -> Bool) throws -> Bool {
+    static func tryUpdate<T: Codable>(_ url: URL, _ change: (inout T) throws -> Bool) throws -> Bool {
         do {
             return try locked(url, wait: false) {
                 guard let data = try readData(url) else { return false }
                 var value = try decode(T.self, data, url)
                 let unknown = try unknownKeys(in: data, decoded: value, url: url)
-                guard change(&value) else { return false }
+                guard try change(&value) else { return false }
                 try write(value, extra: unknown, to: url)
                 return true
             }

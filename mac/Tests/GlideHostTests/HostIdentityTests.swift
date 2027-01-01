@@ -28,4 +28,32 @@ import Testing
         try Data(#"{"identityKeys":null}"#.utf8).write(to: url)
         #expect(throws: ConfigFile.Failure.self) { try HostConfig.peerIdentity(for: key, at: url) }
     }
+
+    @Test func damageDoesNotPreventRevokingOrPairing() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("host.json")
+        let key = Data(repeating: 0xab, count: 32), other = Data(repeating: 0xcd, count: 32)
+        let m = Data(repeating: 7, count: 1952)
+        func update(_ change: (inout HostConfig) -> Void) throws {
+            try ConfigFile.update(url, defaults: { HostConfig() }, change)
+        }
+        try update {
+            $0.pairViewer(name: "Studio", key: key, at: Date())
+            $0.pairViewer(name: "Desk", key: other, at: Date())
+        }
+        var json = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        json["identityKeys"] = [key.hex: ["later": "unknown", "required": true]]
+        try JSONSerialization.data(withJSONObject: json).write(to: url)
+        #expect(throws: IdentityKeys.Failure.self) { try HostConfig.tryLearnIdentity(for: key, publicKey: m, at: url) }
+        #expect(try HostConfig.tryLearnIdentity(for: other, publicKey: m, at: url))
+        #expect(try HostConfig.peerIdentity(for: other, at: url)?.required == false)
+        try update { $0.pairedViewers?.removeAll { $0.keyData == other } }
+        try update { $0.pairViewer(name: "Desk", key: other, at: Date()) }
+        #expect(try HostConfig.peerIdentity(for: other, at: url) == nil)
+        #expect(throws: IdentityKeys.Failure.self) { try HostConfig.peerIdentity(for: key, at: url) }
+        try update { $0.pairViewer(name: "Studio", key: key, at: Date()) }
+        #expect(try HostConfig.peerIdentity(for: key, at: url) == nil)
+    }
 }
