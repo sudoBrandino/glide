@@ -149,6 +149,35 @@ import Testing
         func add(_ new: [String]) throws { keys = try read() + new }
     }
 
+    @Test func viewerUpdatesTurnedOffWhileGlideQuits() throws {
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let v = try vectors(), pairs = UpdateKeys(pairs: try v.keyFile("two pairs"))
+        let folder = UpdateFolder(app: dir.appendingPathComponent("Glide.app"))
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let store = UpdateStore(file: dir.appendingPathComponent("updates.json"), second: Second())
+        let text = try v.list("current key")
+        let single = UpdateKeys("current \(pairs.names[0])\nspare \(pairs.names[1])\n")
+        for keys in [single, pairs] {
+            try folder.make()
+            try folder.keep(list: keys.form == .paired ? text : Data(text.dropFirst(4437)))
+            var m = UpdateMemory()
+            try store.save(m)
+            func check() throws {
+                let job = try #require(folder.job)
+                _ = try UpdateHelper.checkedList(folder, job: job, keys: keys, store: store, running: "1.1.1", now: 1_800_000_000)
+            }
+            var job = UpdateJob(from: "1.1.1", to: "1.2.0", app: folder.app.path, before: UpdateStanding(), by: "Laptop")
+            try folder.note(job)
+            try check()
+            m.fromViewers = false
+            try store.save(m)
+            #expect(throws: UpdateFolder.Problem.self) { try check() }
+            job.by = nil // Local and older job files omit the field.
+            try folder.note(job)
+            try check()
+        }
+    }
+
     @Test func theHelperReadsTheSettingsAgain() throws {
         defer { try? FileManager.default.removeItem(at: dir) }
         let v = try vectors(), keys = UpdateKeys(pairs: try v.keyFile("two pairs")), glide = try requirement("identifier \"dev.example.glide-test\"")
@@ -158,7 +187,8 @@ import Testing
         try folder.keep(list: v.list("current key"))
         let second = Second(), file = dir.appendingPathComponent("updates.json"), store = UpdateStore(file: file, second: second), now: UInt64 = 1_800_000_000
         func check(_ keys: UpdateKeys, _ version: String = "1.2.0") throws {
-            try UpdateHelper.check(folder.other, folder, version: version, keys: keys, requirement: glide, store: store, running: "1.1.1", now: now)
+            let job = UpdateJob(from: "1.1.1", to: version, app: folder.app.path, before: UpdateStanding(), by: nil)
+            try UpdateHelper.check(folder.other, folder, job: job, keys: keys, requirement: glide, store: store, running: "1.1.1", now: now)
         }
         var m = UpdateMemory()
         _ = try m.take(v.list("current key"), keys: keys, running: "1.1.1", now: now)

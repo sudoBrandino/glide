@@ -217,27 +217,34 @@ final class UpdateHelper: UpdateHands {
 
     // MARK: UpdateHands
 
-    func check(_ new: URL, _ folder: UpdateFolder, _ job: UpdateJob) throws { try Self.check(new, folder, version: job.to, keys: keys, requirement: requirement) }
+    func check(_ new: URL, _ folder: UpdateFolder, _ job: UpdateJob) throws { try Self.check(new, folder, job: job, keys: keys, requirement: requirement) }
 
     func isWhole(_ app: URL) -> Bool { UpdateSignature.isWhole(app, requirement: requirement) }
 
-    /// `version`: the one that was prepared.
-    static func check(_ new: URL, _ folder: UpdateFolder, version: String, keys: UpdateKeys, requirement: SecRequirement, store: UpdateStore = AppUpdates.store,
+    static func check(_ new: URL, _ folder: UpdateFolder, job: UpdateJob, keys: UpdateKeys, requirement: SecRequirement, store: UpdateStore = AppUpdates.store,
                       running: String = GlideVersion.version, now: UInt64 = UInt64(Date().timeIntervalSince1970)) throws {
-        let list: UpdateList
+        let list = try checkedList(folder, job: job, keys: keys, store: store, running: running, now: now)
+        try UpdateSignature.check(new, requirement: requirement)
+        guard UpdateSignature.version(of: new) == list.version else { throw UpdateFolder.Problem("the new app isn’t Glide \(list.version)") }
+    }
+
+    static func checkedList(_ folder: UpdateFolder, job: UpdateJob, keys: UpdateKeys, store: UpdateStore, running: String, now: UInt64) throws -> UpdateList {
+        // Read again after Glide quits. A viewer may have lost permission or Glide may have seen a newer list.
+        let saved = keys.form == .paired || job.by != nil ? (try? store.read()) : nil
+        if job.by != nil {
+            guard let saved else { throw UpdateFolder.Problem("the settings can’t be read right now") }
+            guard saved.allowsViewers else { throw UpdateFolder.Problem("paired computers may no longer update Glide here") }
+        }
         switch keys.form {
         case .single:
             guard let text = folder.list, let l = try? UpdateList.open(text, keys: keys) else { throw UpdateFolder.Problem("the list isn’t signed by the Glide project") }
             guard ReleaseVersion.older(running, l.version) else { throw UpdateFolder.Problem("Glide \(l.version) isn’t newer") }
-            list = l
+            return l
         case .paired:
             guard let text = folder.list else { throw UpdateFolder.Problem("the list is gone") }
-            // Read again: Glide may have seen a newer list since the helper started.
-            guard let saved = try? store.read() else { throw UpdateFolder.Problem("the settings can’t be read right now") }
-            list = try saved.check(prepared: text, version: version, keys: keys, running: running, now: now)
+            guard let saved else { throw UpdateFolder.Problem("the settings can’t be read right now") }
+            return try saved.check(prepared: text, version: job.to, keys: keys, running: running, now: now)
         }
-        try UpdateSignature.check(new, requirement: requirement)
-        guard UpdateSignature.version(of: new) == list.version else { throw UpdateFolder.Problem("the new app isn’t Glide \(list.version)") }
     }
 
     /// launchd would start Glide again.

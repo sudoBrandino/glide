@@ -102,8 +102,9 @@ final class AppUpdates: UpdateSystem, @unchecked Sendable {
             guard r.status == 0 else { throw UpdateFolder.Problem("unpacking failed: \(r.output.trimmingCharacters(in: .whitespacesAndNewlines))") }
             unlink(f.zip.path)
             try f.keep(list: text)
-            do { try UpdateHelper.check(f.other, f, version: list.version, keys: keys.without(updater.memory.withdrawn), requirement: own) } catch { throw UpdateFailure(.badDownload, error.localizedDescription) }
-            try f.note(UpdateJob(from: GlideVersion.version, to: list.version, app: Instance.bundlePath, before: Self.standing(), by: asked.viewer, byKey: asked.viewerKey))
+            let job = UpdateJob(from: GlideVersion.version, to: list.version, app: Instance.bundlePath, before: Self.standing(), by: asked.viewer, byKey: asked.viewerKey)
+            do { try UpdateHelper.check(f.other, f, job: job, keys: keys.without(updater.memory.withdrawn), requirement: own) } catch { throw UpdateFailure(.badDownload, error.localizedDescription) }
+            try f.note(job)
         } catch {
             try? f.clear()
             throw error as? UpdateFailure ?? UpdateFailure(.noRoom, error.localizedDescription)
