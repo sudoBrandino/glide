@@ -1803,7 +1803,7 @@ final class ViewerSession: NSObject, KeySink {
             return
         }
         let m: HostMessage
-        do { m = try HostMessage.decode(d) }
+        do { m = try HostMessage.decode(d, proofAnnounced: ch.proofAnnounced) }
         catch WireError.unknownMessage { return }
         catch {
             // A malformed ServerHello would otherwise look like a generic handshake timeout.

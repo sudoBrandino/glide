@@ -1159,12 +1159,12 @@ public enum HostMessage {
         }
     }
 
-    public static func decode(_ d: Data) throws -> HostMessage {
+    public static func decode(_ d: Data, proofAnnounced: Bool = false) throws -> HostMessage {
         var r = ByteReader(d)
         let t = try r.u8()
         switch t {
         case 0x08:
-            guard let code = AuthCode(rawValue: try r.u8()), r.remaining == 0 else { throw WireError.malformed("invalid AuthResult") }
+            guard let code = AuthCode(rawValue: try r.u8()), r.remaining == 0, proofAnnounced || code != .identityRefused else { throw WireError.malformed("invalid AuthResult") }
             return .authResult(code)
         case 0x09:
             guard r.remaining == 32 else { throw WireError.malformed("invalid PairReveal") }

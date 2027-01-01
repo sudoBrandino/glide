@@ -607,7 +607,6 @@ public final class SecureChannel: @unchecked Sendable {
             return
         }
         if proofs.signer != nil { try IdentityProof.checkOrder(pt) }
-        if !proofAnnounced && pt.count == 2 && pt.first == 8 && pt.last == 6 { throw WireError.malformed("unexpected identity refusal") }
         let refused = try pairing && pairingRefused(pt)
         onMessage?(pt)
         if refused { close() }

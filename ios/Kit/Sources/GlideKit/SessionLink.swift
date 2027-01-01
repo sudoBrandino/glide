@@ -1608,7 +1608,7 @@ public final class SessionLink: @unchecked Sendable {
 
     private func received(_ d: Data) {
         let m: HostMessage
-        do { m = try HostMessage.decode(d) } catch WireError.unknownMessage { return } catch {
+        do { m = try HostMessage.decode(d, proofAnnounced: channel?.proofAnnounced == true) } catch WireError.unknownMessage { return } catch {
             if d.first == 0x02, state.phase == .authenticating { stop("\(state.label) sent a picture format that this app doesn't know.") }
             if let t = d.first, t == UdpPathMessage.offerType || t == UdpPathMessage.videoPathType, state.phase == .streaming { udp?.malformed(type: t) }
             return

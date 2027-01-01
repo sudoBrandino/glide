@@ -428,7 +428,7 @@ final class FilesLink {
 
     /// On `net`.
     private func received(_ d: Data, _ now: Int, _ ch: SecureChannel, _ door: Door, _ files: ViewerFiles) {
-        guard let m = try? HostMessage.decode(d) else { return }
+        guard let m = try? HostMessage.decode(d, proofAnnounced: ch.proofAnnounced) else { return }
         switch m {
         case let .serverHello(_, name, _):
             guard door.helloSent, !door.open else { return ch.close() }

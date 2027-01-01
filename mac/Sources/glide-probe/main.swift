@@ -352,12 +352,15 @@ struct ProbeConfig: IdentityConfig, ConfigKeys {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         key = try c.decode(String.self, forKey: .key)
         pins = try c.decode([String: String].self, forKey: .pins)
-        if c.contains(.saved) {
+        if SessionSigner.viewer.enabled && c.contains(.saved) {
             saved = try c.decode(IdentityKeys.self, forKey: .saved)
             identityKeys.keep(pairedKeys)
         }
     }
-    static var knownKeys: Set<String> { keys(CodingKeys.self) }
+    static var knownKeys: Set<String> {
+        let all = keys(CodingKeys.self)
+        return SessionSigner.viewer.enabled ? all : all.subtracting(["identityKeys"])
+    }
     static var url: URL {
         if let p = ProcessInfo.processInfo.environment["GLIDE_PROBE_CONFIG"], !p.isEmpty { return URL(fileURLWithPath: p) }
         return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Glide/probe.json")
@@ -384,6 +387,11 @@ struct ProbeConfig: IdentityConfig, ConfigKeys {
         // Locked read-modify-write: keys another version wrote stay in the file.
         do {
             try ConfigFile.update(ProbeConfig.url, defaults: { self }) { current in
+                guard SessionSigner.viewer.enabled else {
+                    current = self
+                    if let target { current.pins[target] = pin?.hex }
+                    return
+                }
                 guard current.key == key else { throw WireError.malformed("probe identity changed") }
                 if let target {
                     current.pins[target] = pin?.hex
@@ -455,7 +463,7 @@ func wire(_ c: NWConnection) {
     conn = c
     ch = SecureChannel(connection: c, queue: q)
 ch.onMessage = { d in
-        guard let m = try? HostMessage.decode(d) else { print("bad host message"); return }
+        guard let m = try? HostMessage.decode(d, proofAnnounced: ch.proofAnnounced) else { print("bad host message"); return }
         let now = hostTimeMicros()
         switch m {
         case .authResult(let c):

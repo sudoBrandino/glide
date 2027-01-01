@@ -10,7 +10,7 @@ package final class SessionSigner: @unchecked Sendable {
     package static let host = SessionSigner(enabled: learnSessionIdentities)
     package static let viewer = SessionSigner(enabled: learnSessionIdentities)
 
-    let enabled: Bool
+    package let enabled: Bool
     private let lock = NSLock()
     private var loaded: (x: Data, key: GlideMLDSA65)?
     private var failed = false
@@ -103,7 +103,7 @@ struct IdentityProof {
 
         func refusal(_ frame: Data) throws -> AuthCode? {
             guard case .host = self, frame.first == 8 else { return nil }
-            guard case let .authResult(code) = try HostMessage.decode(frame), code != .ok else {
+            guard case let .authResult(code) = try HostMessage.decode(frame, proofAnnounced: true), code != .ok else {
                 throw WireError.malformed("expected proof or refusal")
             }
             return code
