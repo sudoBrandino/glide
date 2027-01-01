@@ -497,9 +497,17 @@ fn run_delete(name: &str) -> Result<(), String> {
     }
 }
 
+// Serialize the last Run write with uninstall in each process. A policy
+// reload or Settings window may already have decided to enable sign-in.
+static REMOVING: Mutex<bool> = Mutex::new(false);
+
 fn run_set(name: &str, value: &str) -> Result<(), String> {
     if super::packaged::is_packaged() {
         return Err(NO_RUN_IN_PACKAGE.into());
+    }
+    let removing = REMOVING.lock().unwrap_or_else(|e| e.into_inner());
+    if *removing {
+        return Ok(());
     }
     let (n, v) = (wide(name), wide(value));
     let bytes = (v.len() * 2) as u32;

@@ -26,6 +26,12 @@ pub(crate) fn on_uninstall(close: impl FnOnce() + Send + 'static) {
     std::thread::spawn(move || loop {
         let removing = registry_dword(HKEY_LOCAL_MACHINE, INSTALLER, w!("Removing"));
         if removing.is_some_and(|t| crate::update::now().abs_diff(u64::from(t)) < 30) && msi_installed(&exe) {
+            // The installer may be running as SYSTEM or a different administrator.
+            // Leave the saved choices intact for the next start if removal fails.
+            *REMOVING.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            if let Err(e) = sync_signin_with(&exe, false) {
+                crate::viewer_log!("uninstall: {e}");
+            }
             close();
             return;
         }

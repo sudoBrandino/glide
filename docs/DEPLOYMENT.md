@@ -366,11 +366,13 @@ to close in every Windows session, including on a silent uninstall as SYSTEM. It
 the host up to 15 seconds to release input, restore the display and close files, then
 ends remaining processes from that installation. Other copies stay open.
 
-The MSI removes its machine-wide sign-in entry. It also removes the uninstalling user's
-`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Glide` if it points to that
-`Glide.exe` and the hive is accessible. It leaves other profiles alone. A deployment
-as SYSTEM can therefore leave stale per-user entries. Remove those at the next user
-sign-in after checking the target.
+The MSI removes its machine-wide sign-in entry. Before closing, each running Glide
+removes its user's `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Glide`
+entry if it points to this installation. This also works when SYSTEM or a different
+administrator uninstalls Glide. The MSI checks the account running the uninstall
+even if Glide wasn't open there. Users who weren't running Glide and whose account
+didn't run the uninstall may still have a matching entry. Remove it at their next
+sign-in after checking the target. Entries for other copies stay in place.
 
 Uninstalling removes the programs, shortcuts, firewall rules and the policy values the
 MSI wrote (values set by Group Policy or Intune stay until the policy is removed). Each user's

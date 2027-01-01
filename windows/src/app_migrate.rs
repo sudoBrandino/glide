@@ -418,6 +418,20 @@ mod tests {
     }
 
     #[test]
+    fn msi_failed_uninstall_restores_signin_from_saved_choices() {
+        let exe = Path::new(r"C:\Program Files\Glide\Glide.exe");
+        assert!(run_value_is_ours(&run_value(exe), exe));
+        assert!(!run_value_is_ours(&run_value(Path::new(r"D:\Glide\Glide.exe")), exe));
+        for (allow, open) in [(true, false), (false, true), (false, false)] {
+            let saved = Found { allow_control: Some(allow), open_at_signin: Some(open), ..Default::default() };
+            let next = plan(&saved);
+            assert_eq!(next.signin_entry && retarget(None, false, exe), allow || open);
+            assert_eq!((next.save_allow_control, next.save_open_at_signin), (None, None));
+            assert!(!plan(&Found { machine_run: true, ..saved }).signin_entry);
+        }
+    }
+
+    #[test]
     fn msi_autostart_opens_at_signin_until_the_user_chooses() {
         let p = plan(&Found { msi_autostart: true, machine_run: true, ..Default::default() });
         assert!(p.open_at_signin && !p.allow_control && !p.signin_entry);

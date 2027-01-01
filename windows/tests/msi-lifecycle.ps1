@@ -106,7 +106,8 @@ try {
     $account = New-LocalUser glidemsi -Password $password
     Add-LocalGroupMember -SID S-1-5-32-545 -Member $account
     $as = [pscredential]::new($account.Name, $password)
-    Invoke-Installer install "/i `"$First`" HOSTAUTOSTART=1"
+    # Without a machine-wide Run value, Glide writes one for the hosting user.
+    Invoke-Installer install "/i `"$First`""
     $original = Get-ItemPropertyValue $marker ProductCode
     if ((Get-ItemPropertyValue $marker Ready) -ne 1) { throw 'missing install commit' }
     $config = "$env:SystemDrive\glide-msi-$([guid]::NewGuid())"
@@ -123,11 +124,19 @@ try {
         GLIDE_CONFIG_DIR = $config; LOCALAPPDATA = $config; APPDATA = $config
         TEMP = $config; TMP = $config; GLIDE_NO_PARENT_CONSOLE = '1'
     }
-    $app = Start-Process $exe -Environment $environment -Credential $as -LoadUserProfile -WorkingDirectory (Split-Path $exe) -ArgumentList '--background' -PassThru
+    # Keep the user's hive loaded across restarts and removal. This same-name
+    # process outside the installation must also survive both uninstalls.
+    Copy-Item "$env:SystemRoot\System32\ping.exe" "$config\Glide.exe"
+    $other = Start-Process "$config\Glide.exe" -Credential $as -LoadUserProfile -WorkingDirectory $config -ArgumentList '-t 127.0.0.1' -WindowStyle Hidden -PassThru
+    $userRun = "Registry::HKEY_USERS\$($account.SID.Value)\Software\Microsoft\Windows\CurrentVersion\Run"
+    $launch = @{ FilePath = $exe; Environment = $environment; Credential = $as; LoadUserProfile = $true
+                 WorkingDirectory = Split-Path $exe; ArgumentList = '--background'; PassThru = $true }
+    $app = Start-Process @launch
     $session = $app.SessionId
     $before = Wait-ForGlide @()
     if ($app.Id -notin $before) { throw 'original app went away' }
-    # The uninstalling user's Run entry. Other users' hives are out of scope.
+    if ((Get-Item $userRun).GetValue('Glide') -ne $entry) { throw 'missing Run entry for the hosting user' }
+    # The administrator running the uninstall has a separate entry and no app.
     if (-not (Test-Path $run)) { New-Item $run | Out-Null }
     New-ItemProperty $run Glide -Value $entry -PropertyType String | Out-Null
     New-FailingMsi $Next "$work\fail.msi"
@@ -156,13 +165,24 @@ try {
     $after = Wait-ForGlide $before
     "ok   $before -> $after, same user and session"
 
-    # A process of the same name outside the install must survive.
-    Copy-Item "$env:SystemRoot\System32\ping.exe" "$work\Glide.exe"
-    $other = Start-Process "$work\Glide.exe" -ArgumentList '-t 127.0.0.1' -WindowStyle Hidden -PassThru
+    if ((Get-Item $userRun).GetValue('Glide') -ne $entry) { throw 'upgrade lost the Run entry for the hosting user' }
     Invoke-Installer uninstall "/x $code"
     if ((Get-InstalledProcesses) -or (Get-Process -Id $after -ErrorAction SilentlyContinue) -or (Get-Listeners) -or
         (Get-RunValue) -or (Test-Path $exe) -or $other.HasExited) { throw 'uninstall left Glide behind or closed another copy' }
-    'ok   uninstalled, no process, listener or Run value, other copy untouched'
+    if ($null -ne (Get-Item $userRun).GetValue('Glide')) { throw 'uninstall left the Run entry for the hosting user' }
+    'ok   uninstalled, no process, listener or Run value for either account, other copy untouched'
+
+    # The saved settings should restore a missing entry on the next start.
+    Invoke-Installer reinstall "/i `"$Next`""
+    $app = Start-Process @launch
+    $null = Wait-ForGlide @()
+    if ((Get-Item $userRun).GetValue('Glide') -ne $entry) { throw 'startup did not restore the Run entry' }
+    $otherEntry = "`"$config\Glide.exe`" --background"
+    Set-ItemProperty $userRun Glide $otherEntry
+    Invoke-Installer removeAgain "/x $code"
+    if ((Get-Item $userRun).GetValue('Glide') -ne $otherEntry -or $other.HasExited) { throw 'uninstall affected the other copy' }
+    Remove-ItemProperty $userRun Glide
+    'ok   sign-in restored on startup, unrelated Run entry preserved on uninstall'
 } finally {
     if ($viewer) { $viewer | Stop-Process -Force -ErrorAction SilentlyContinue }
     if ($other) { $other | Stop-Process -Force -ErrorAction SilentlyContinue }
