@@ -164,8 +164,6 @@ final class ViewerSession: NSObject, KeySink {
     private var usualOnly = false
     /// The usual way's failure, reported if the direct ones fail too.
     private var usualFailure: (() -> Void)?
-    /// Wait for the host's answer. Writing the new address sooner invalidates the proof's pairing snapshot.
-    private var knownHost: (key: Data, port: UInt16?)?
     let connectionID: String?
     /// What the user called it (saved connection name, else the address).
     let label: String
@@ -1712,7 +1710,6 @@ final class ViewerSession: NSObject, KeySink {
         case .success(let vc):
             cancelAway()  // this is the computer
             endRace()
-            knownHost = vc.known ? (vc.hostKey, dialedPort) : nil
             if vc.pairing, !mayPair {
                 // The host started a pairing this Mac may not take part in.
                 stop(message: cloud != nil ? "\(shownName) asked to pair over Glide Cloud. Not connecting." : pairingOffText)
@@ -1886,10 +1883,9 @@ final class ViewerSession: NSObject, KeySink {
     }
 
     private func recognizeHost() -> String? {
-        guard let host = knownHost else { return nil }
-        knownHost = nil
+        guard let key = channel?.takeKnownHost() else { return nil }
         var name: String?
-        ViewerStore.update { name = $0.recognize(target, key: host.key, port: host.port) }
+        ViewerStore.update { name = $0.recognize(target, key: key, port: dialedPort) }
         viewerLog("\(attemptLog): recognized a previously paired computer")
         return name
     }
@@ -2810,6 +2806,7 @@ final class ViewerSession: NSObject, KeySink {
         stopClipboard()
         clip.ended()
         channel?.close()
+        _ = recognizeHost()
         channel = nil
         carrier = nil  // ends with the connection, when everything has arrived
         way = nil

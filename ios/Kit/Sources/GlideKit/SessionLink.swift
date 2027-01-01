@@ -275,13 +275,11 @@ public final class SessionLink: @unchecked Sendable {
     private var carrier: AwayCarrier?
     /// This device's own server was offered in this connection: once is enough (§3.9).
     private var offeredServer = false
-    /// Wait for the host's answer. Writing the new address sooner invalidates the proof's pairing snapshot.
-    private var knownHost: (key: Data, port: UInt16?)?
     /// ClientHello was sent: only now may the host send anything but the answer to the pairing.
     private var helloSent = false
     private var backoff = ReconnectBackoff()
     private var retry: DispatchWorkItem?
-    private var deadline: DispatchWorkItem?
+    private(set) var deadline: DispatchWorkItem?
     private var ticker: DispatchSourceTimer?
     private var pinger: DispatchSourceTimer?
     private var pingCount = 0
@@ -1592,7 +1590,6 @@ public final class SessionLink: @unchecked Sendable {
             cancelAway()  // this is the computer
             guard carrier == nil || !c.pairing else { return stop("\(state.label) asked to pair from anywhere. Pair it again at home.") }
             hostKey = c.hostKey
-            knownHost = c.known ? (c.hostKey, dialedPort) : nil
             if c.pairing {
                 state.trouble = nil
                 state.phase = .pairing
@@ -1796,11 +1793,10 @@ public final class SessionLink: @unchecked Sendable {
     }
 
     private func recognizeHost() -> String? {
-        guard let host = knownHost else { return nil }
-        knownHost = nil
-        let target = setup.target
+        guard let key = channel?.takeKnownHost() else { return nil }
+        let target = setup.target, port = dialedPort
         var name: String?
-        if let e = store.update({ name = $0.recognize(target, key: host.key, port: host.port) }) { log("\(e)") }
+        if let e = store.update({ name = $0.recognize(target, key: key, port: port) }) { log("\(e)") }
         log("\(target.display) is a computer that is paired already")
         return name
     }
@@ -2237,7 +2233,6 @@ public final class SessionLink: @unchecked Sendable {
         way = nil
         portFinder?.cancel()
         portFinder = nil
-        dialedPort = nil
         picture(pictureRule.ended())
         hostKey = nil
         before?.close()
@@ -2282,7 +2277,9 @@ public final class SessionLink: @unchecked Sendable {
             // Closing right behind a message can lose it. The closure keeps the channel until it is out.
             if let last { ch.sendFinal(last.encoded, drainTimeout: 0.3, sendTimeout: 1) { _ = ch } } else { ch.close() }
         }
+        _ = recognizeHost()
         channel = nil
+        dialedPort = nil
         streams.lost()
         takeExtras()
         restoring = nil

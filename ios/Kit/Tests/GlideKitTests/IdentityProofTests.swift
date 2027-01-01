@@ -160,6 +160,59 @@ final class IdentityProofTests: XCTestCase {
         XCTAssertEqual(try store.load().pinnedKey(for: c.target), key)
     }
 
+    private enum Interruption { case close, timeout, signing, forget }
+
+    private func interruptedFirstVisit(_ interruption: Interruption) throws {
+        let mock = try MockHost(["--pair", "60", "--pair-confirm", "yes", "--identity", "A"])
+        let (store, key) = try knownHost(mock)
+        // The viewer signs after writing msg3, while the host is waiting for its proof.
+        let local = SessionSigner(enabled: true) { signer, message, context in
+            switch interruption {
+            case .close: mock.stop()
+            case .timeout, .forget: mock.freeze(true)
+            case .signing: throw WireError.closed
+            }
+            return try signer.sign(message, context: context)
+        }
+        local.prepare(x: v, new: true, log: { XCTFail($0) }) {
+            try OwnSigningKey.file(beside: store.url, role: .viewer, xPublic: v)
+        }
+        let c = Client(mock, identity: viewer, store: store, signer: local)
+        defer { c.link.close(); c.link.queue.sync {}; mock.freeze(false) }
+        if interruption == .timeout || interruption == .forget {
+            guard until(10, { c.state.phase == .authenticating }) else { return XCTFail("\(c.log)") }
+            XCTAssertNil(try store.load().pinnedKey(for: c.target))
+            if interruption == .forget {
+                XCTAssertNil(store.update { $0.forget(target) })
+                c.link.enterBackground()
+                c.link.queue.sync {}
+                XCTAssertEqual(c.state.phase, .paused)
+                XCTAssertTrue(try store.load().pairedKeys.isEmpty)
+                return
+            }
+            // Fire the real timeout on the link queue without waiting for the network deadline.
+            try c.link.queue.sync { try XCTUnwrap(c.link.deadline).perform() }
+            XCTAssertTrue(c.log.contains { $0.contains("too slow") })
+        }
+        guard until(10, { if case .retrying = c.state.overlay.card { return true }; return false }) else {
+            return XCTFail("\(c.log)")
+        }
+        XCTAssertEqual(local.unavailable, interruption == .signing)
+        XCTAssertEqual(try store.load().pinnedKey(for: c.target), key)
+        XCTAssertNil(try ViewerConfig.peerIdentity(for: key, at: store.url))
+        mock.freeze(false)
+        mock.stop()
+        try mock.run() // A different key answers the retry.
+        XCTAssertTrue(until(10) { c.state.keyChanged }, "\(mock.log) \(c.log)")
+        XCTAssertFalse(c.phases.contains(.pairing))
+        XCTAssertEqual(try store.load().pinnedKey(for: c.target), key)
+    }
+
+    func testNewAddressIsPinnedOnEarlyClose() throws { try interruptedFirstVisit(.close) }
+    func testNewAddressIsPinnedOnTimeout() throws { try interruptedFirstVisit(.timeout) }
+    func testNewAddressIsPinnedOnSigningFailure() throws { try interruptedFirstVisit(.signing) }
+    func testLeavingDoesNotRestoreAForgottenHost() throws { try interruptedFirstVisit(.forget) }
+
     func testViewerReconnectsAfterSigningFaultWithoutPairing() throws {
         let mock = try MockHost(["--pair", "60", "--pair-confirm", "yes", "--identity", "A"])
         let first = Client(mock, identity: viewer)
