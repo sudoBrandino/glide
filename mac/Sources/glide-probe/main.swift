@@ -53,7 +53,8 @@ func parseUInt16(_ f: String, _ s: String) -> UInt16 { guard let v = UInt16(s) e
 
 let port = parsePort(take("--port") ?? "7420")
 let forgetHost = flag("--forget-host")
-let seconds = parseDouble("--seconds", take("--seconds") ?? "8")
+let requestedSeconds = take("--seconds")
+let seconds = parseDouble("--seconds", requestedSeconds ?? "8")
 let modeArg = take("--mode")
 let mode: StreamMode
 switch modeArg {
@@ -461,7 +462,7 @@ func finish(_ reason: String) {
 
 func wire(_ c: NWConnection) {
     conn = c
-    ch = SecureChannel(connection: c, queue: q)
+    lock.withLock { ch = SecureChannel(connection: c, queue: q) }
 ch.onMessage = { d in
         guard let m = try? HostMessage.decode(d, proofRefusal: ch.proofRefusal) else { print("bad host message"); return }
         let now = hostTimeMicros()
@@ -606,5 +607,12 @@ if listenMode {
     wire(NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!, using: SecureChannel.tcpParameters()))
 }
 
-DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { finish("done") }
+// An explicit run length is a hard stop. The default also covers TCP setup,
+// so let a negotiated handshake use the rest of its own deadline.
+DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
+    let left = lock.withLock { ch?.remainingProofTime ?? 0 }
+    if requestedSeconds == nil, left > 0 {
+        DispatchQueue.main.asyncAfter(deadline: .now() + left) { finish("done") }
+    } else { finish("done") }
+}
 app.run()

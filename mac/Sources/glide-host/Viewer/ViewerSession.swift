@@ -1612,6 +1612,8 @@ final class ViewerSession: NSObject, KeySink {
                 let text: String
                 if self.phase == .pairing {
                     text = ViewerStatusText.authResult(.timeout, host: self.shownName, type: self.adviceType)
+                } else if self.phase != .connecting, self.channel?.hostAnswered == true {
+                    return self.failed(gen, SecureChannel.slowConnection(self.shownName), retryAfter: nil, answered: true)
                 } else if self.phase == .connecting && self.cloud == nil && self.carrier == nil {
                     let hint = self.portFinder?.failure.hint(for: self.target.host)
                     text = hint ?? "Timed out \(what) (\(self.shownName))\n" + ViewerStatusText.portHint(self.portForAdvice(self.target), type: self.adviceType)
@@ -1623,14 +1625,18 @@ final class ViewerSession: NSObject, KeySink {
             }
         }
         deadlineWork = w
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: w)
+        if phase == .handshaking, let channel {
+            channel.scheduleViewerTimeout(on: .main, w)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: w)
+        }
     }
 
     private func connected(_ gen: Int) {
         guard gen == generation, phase == .connecting, let ch = channel else { return }
         stopWaking()  // it answers
         phase = .handshaking
-        // Pre-auth deadline (PROTOCOL.md §2.4): 5 s for the handshake and PairReveal / ServerHello.
+        // Pre-auth deadline (PROTOCOL.md §2.4): 5 s through PairReveal / ServerHello, plus 3 s for negotiated proofs.
         arm(gen, seconds: 5, what: "waiting for the host")
         let pinned = currentPin()
         // A managed session never pairs: the cloud named the host key (pinned in memory).
@@ -1657,6 +1663,10 @@ final class ViewerSession: NSObject, KeySink {
         guard gen == generation, phase == .handshaking, let ch = channel else { return }
         switch res {
         case .failure(let e):
+            if SecureChannel.viewerTimedOut(e) {
+                if !fallBackFromSubstitute(gen) { failed(gen, SecureChannel.slowConnection(shownName), retryAfter: nil, answered: true) }
+                return
+            }
             if let reason = SessionProofs.signingFailure(e) {
                 endRace()
                 cancelAway()
@@ -2714,6 +2724,10 @@ final class ViewerSession: NSObject, KeySink {
     /// The channel closed (by the host or the network).
     private func closed(_ gen: Int, _ err: Error?) {
         guard gen == generation, phase != .stopped else { return }
+        if SecureChannel.viewerTimedOut(err) {
+            if !fallBackFromSubstitute(gen) { failed(gen, SecureChannel.slowConnection(shownName), retryAfter: nil, answered: true) }
+            return
+        }
         viewerLog("\(attemptLog): channel closed" + (err.map { " (error \(($0 as NSError).code))" } ?? ""))
         if fallBackFromSubstitute(gen) { return }
         if cloud != nil {

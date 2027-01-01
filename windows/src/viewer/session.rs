@@ -1576,7 +1576,8 @@ fn cached_tailscale<'a>(s: &Session, cache: &'a mut Option<(Instant, Option<crat
 /// through its meeting point too, if there is one.
 ///
 /// Where the computer was found the last time comes before the saved address, its names on the
-/// network after it (`find_again`): only the saved address's own failure is reported. A direct way in
+/// network after it (`find_again`): prefer the saved address's failure, but don't
+/// call a slow answer on another route silence. A direct way in
 /// this network gets a moment before all of them (`direct_way`).
 fn dial(
     s: &Session,
@@ -1611,11 +1612,22 @@ fn dial(
         Vec::new()
     };
     let raced_local = !vpn_fallbacks.is_empty();
+    let slow = Arc::new(AtomicBool::new(false));
+    let connect = {
+        let (auth, hello, slow) = (auth.clone(), hello.clone(), slow.clone());
+        move |stream, turn: &crate::net::Turn| {
+            Connection::from_stream_in_turn(stream, &auth, &hello, turn).inspect_err(|e| {
+                if e.slow_connection() {
+                    slow.store(true, Ordering::Relaxed);
+                }
+            })
+        }
+    };
     let direct = {
-        let (auth, hello, answered) = (auth.clone(), hello.clone(), answered.clone());
+        let (connect, answered) = (connect.clone(), answered.clone());
         move |w, turn: &crate::net::Turn| {
             let stream = crate::direct_way::connect(w)?;
-            let mut conn = Connection::from_stream_in_turn(stream, &auth, &hello, turn)?;
+            let mut conn = connect(stream, turn)?;
             answered.store(true, Ordering::Relaxed);
             crate::viewer_log!("connected directly at {} from {}", w.to, w.from);
             conn.came_directly(w);
@@ -1623,11 +1635,11 @@ fn dial(
         }
     };
     let usual = {
-        let (auth, hello, skip_substitute, answered) = (auth.clone(), hello.clone(), skip_substitute.clone(), answered.clone());
+        let (connect, pin, skip_substitute, answered) = (connect.clone(), auth.pinned, skip_substitute.clone(), answered.clone());
         let addr = addr.to_string();
         move |turn: &crate::net::Turn| {
             use crate::find_again::{try_names, worth_looking, NAME_TIMEOUT};
-            let mut handshake = |s| Connection::from_stream_in_turn(s, &auth, &hello, turn);
+            let mut handshake = |s| connect(s, turn);
             let mut skip = skip_substitute.load(Ordering::Relaxed);
             let before = crate::net::try_substitutes(&candidates, timeout, &mut skip, &mut handshake);
             // Not when the substitute only came too late.
@@ -1651,16 +1663,16 @@ fn dial(
                     } else {
                         (&place.names, &place.others)
                     };
-                    try_names(target, names, others, auth.pinned, timeout.min(NAME_TIMEOUT), &mut handshake).unwrap_or(Err(e))
+                    try_names(target, names, others, pin, timeout.min(NAME_TIMEOUT), &mut handshake).unwrap_or(Err(e))
                 }
                 other => other,
             }
         }
     };
-    let (auth_fb, hello_fb, answered_fb) = (auth.clone(), hello.clone(), answered.clone());
+    let answered_fb = answered.clone();
     let home = move |turn: &Arc<crate::net::Turn>| {
         let (a, b) = (turn.clone(), turn.clone());
-        if !vpn_fallbacks.is_empty() {
+        let result = if !vpn_fallbacks.is_empty() {
             let c = turn.clone();
             let fb_timeout = timeout.min(crate::find_again::NAME_TIMEOUT);
             crate::direct_way::race_fallbacks(
@@ -1668,7 +1680,7 @@ fn dial(
                 turn,
                 move |name| {
                     let stream = crate::net::tcp_connect(name, fb_timeout)?;
-                    let conn = Connection::from_stream_in_turn(stream, &auth_fb, &hello_fb, &c)?;
+                    let conn = connect(stream, &c)?;
                     answered_fb.store(true, Ordering::Relaxed);
                     Ok(conn)
                 },
@@ -1676,10 +1688,15 @@ fn dial(
             )
         } else {
             crate::direct_way::race(ways, turn, move |w| direct(w, &a), move || usual(&b))
-        }
+        };
+        result.map_err(|e| home_failure(e, slow.load(Ordering::Relaxed)))
     };
     let given_up = || shared.quit.load(Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed);
     elsewhere.dial(s.platform.store(), s.platform.elsewhere_allowed(), shared.pin_fallback.as_deref(), auth, hello, given_up, home)
+}
+
+fn home_failure(saved: ConnectError, slow: bool) -> ConnectError {
+    if slow && saved.nobody_there() { ConnectError::slow() } else { saved }
 }
 
 /// What the pin of the computer dialed says about where it may be (config `network_names`, `found_at`, `wake`).
@@ -3022,6 +3039,9 @@ mod tests {
         let io = |k: std::io::ErrorKind| Attempt::DialFailed(ConnectError::Io(k.into()));
         assert!(io(std::io::ErrorKind::ConnectionRefused).shows_it_is_awake());
         assert!(!io(std::io::ErrorKind::TimedOut).shows_it_is_awake());
+        let timeout = ConnectError::Io(std::io::ErrorKind::TimedOut.into());
+        assert!(Attempt::DialFailed(home_failure(timeout, true)).shows_it_is_awake());
+        assert!(home_failure(ConnectError::Rejected(protocol::AUTH_UNKNOWN_VIEWER), true).is_unknown_viewer());
         assert!(!io(std::io::ErrorKind::HostUnreachable).shows_it_is_awake());
         assert!(!Attempt::Again.shows_it_is_awake());
     }

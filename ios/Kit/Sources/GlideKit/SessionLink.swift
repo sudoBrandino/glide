@@ -1260,6 +1260,21 @@ public final class SessionLink: @unchecked Sendable {
         #endif
     }
 
+    private func waitForHello(_ ch: SecureChannel) {
+        deadline?.cancel()
+        let gen = generation
+        let item = DispatchWorkItem { [weak self, weak ch] in
+            guard let self, gen == self.generation, self.state.phase != .streaming, let ch else { return }
+            if ch.hostAnswered {
+                self.failed(SecureChannel.slowConnection(self.state.label), answered: true)
+            } else {
+                self.failed("\(self.state.label) didn't answer in time.", .mute)
+            }
+        }
+        deadline = item
+        ch.scheduleViewerTimeout(on: queue, item)
+    }
+
     /// Ends the attempt unless it gets further within `seconds`.
     private func arm(_ seconds: TimeInterval, _ trouble: Trouble? = nil, _ why: @escaping (SessionLink) -> String) {
         deadline?.cancel()
@@ -1455,7 +1470,7 @@ public final class SessionLink: @unchecked Sendable {
         attach(ch, gen)
         state.phase = .handshaking
         publish()
-        arm(5, .mute) { "\($0.state.label) didn't answer in time." }
+        waitForHello(ch)
         w.finish { [weak self] r in
             guard let self, gen == self.generation, self.state.phase == .handshaking else { return }
             self.shaken(r, ch)
@@ -1528,7 +1543,7 @@ public final class SessionLink: @unchecked Sendable {
         guard let ch = channel else { return }
         state.phase = .handshaking
         publish()
-        arm(5, .mute) { "\($0.state.label) didn't answer in time." }
+        waitForHello(ch)
         guard let saved = try? store.load() else {
             // Without the pins there is no telling whether this is the paired computer.
             stop("The saved computers can't be read, so the connection can't be checked.")
@@ -1545,6 +1560,7 @@ public final class SessionLink: @unchecked Sendable {
     private func shaken(_ r: Result<SecureChannel.ViewerConnected, Error>, _ ch: SecureChannel) {
         switch r {
         case let .failure(e):
+            if SecureChannel.viewerTimedOut(e) { return failed(SecureChannel.slowConnection(state.label), answered: true) }
             if let reason = SessionProofs.signingFailure(e) {
                 race?.cancel()
                 race = nil
@@ -1807,7 +1823,7 @@ public final class SessionLink: @unchecked Sendable {
             state.phase = .authenticating
             state.overlay.busy(title: "Paired. Starting…")
             publish()
-            arm(5, .mute) { "\($0.state.label) didn't answer in time." }
+            waitForHello(ch)
             hello(ch)
             return
         }
@@ -2141,6 +2157,7 @@ public final class SessionLink: @unchecked Sendable {
     // MARK: The end
 
     private func closed(_ e: Error?) {
+        if SecureChannel.viewerTimedOut(e) { return failed(SecureChannel.slowConnection(state.label), answered: true) }
         log("closed (\(e.map { "\($0)" } ?? "by the other side")) while \(state.phase)")
         switch state.phase {
         case .stopped, .paused, .idle: break

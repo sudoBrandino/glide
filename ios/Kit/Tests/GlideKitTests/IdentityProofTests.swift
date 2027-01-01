@@ -195,6 +195,31 @@ final class IdentityProofTests: XCTestCase {
         return ch
     }
 
+    func testViewerProofTimeIncludesHelloAndDoesNotRestartTheClock() throws {
+        let route = SessionProofs.viewer(target, at: try directory(), signer: try signer(v), log: { _ in })
+        let ch = channel(route, key: v, deadline: 5)
+        var now: TimeInterval = 4
+        ch.clock = { now }
+        XCTAssertFalse(ch.hostAnswered)
+        XCTAssertEqual(ch.remainingProofTime, 0)
+        try ch.allowViewerProofTime()
+        XCTAssertEqual(ch.remainingProofTime, 4)
+        let exchange = ch.exchange(Data(count: 32), peer: h, host: false)
+        now = 7.5
+        XCTAssertNoThrow(try exchange.checkTime())
+        XCTAssertEqual(ch.remainingProofTime, 0.5)
+        now = 8
+        XCTAssertThrowsError(try exchange.checkTime()) { XCTAssertTrue(SecureChannel.viewerTimedOut($0)) }
+        XCTAssertThrowsError(try ch.deliver(Data(), pairing: false, reply: { _ in })) {
+            XCTAssertTrue(SecureChannel.viewerTimedOut($0))
+        }
+        let late = channel(route, key: v, deadline: 5)
+        late.clock = { 5 }
+        XCTAssertThrowsError(try late.allowViewerProofTime())
+        XCTAssertEqual(late.remainingProofTime, 0)
+        XCTAssertFalse(SecureChannel.viewerTimedOut(ProofExchange.Failure.signing))
+    }
+
     func testPeerAndLocalTimeouts() throws {
         let route = SessionProofs.viewer(target, at: try directory(), signer: try signer(v), log: { _ in })
         let ch = channel(route, key: v, deadline: 5)
