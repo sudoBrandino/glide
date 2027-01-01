@@ -266,7 +266,7 @@ struct ProofSlot<'a>(&'a AtomicUsize);
 
 impl<'a> ProofSlot<'a> {
     fn take(ctx: &'a HostCtx) -> Option<Self> {
-        ctx.proof_slots.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        ctx.proof_slots.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
             (n < MAX_PREAUTH_CONNECTIONS).then_some(n + 1)
         }).ok().map(|_| Self(&ctx.proof_slots))
     }
@@ -1155,6 +1155,7 @@ mod fuzz;
 
 #[cfg(test)]
 mod tests {
+    mod proofs;
     use super::*;
     use crate::host::trust::HostConfig;
 

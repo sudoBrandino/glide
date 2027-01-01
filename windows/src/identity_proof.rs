@@ -54,16 +54,7 @@ impl Identity {
             Role::Viewer => crate::config::CONFIG_FILE,
             Role::Host => crate::host::trust::CONFIG_FILE,
         };
-        self.proofs = Some(Arc::new(Proofs {
-            hash: Sha256::digest(key.public_key()).into(),
-            key,
-            settings: dir.join(file),
-            failed: AtomicBool::new(false),
-            #[cfg(test)]
-            fail_sign: AtomicBool::new(false),
-            #[cfg(test)]
-            counts: Counts::default(),
-        }));
+        self.proofs = Some(Arc::new(Proofs::new(key, dir.join(file))));
     }
 
     pub(crate) fn signer(&self) -> Option<&Proofs> {
@@ -160,6 +151,19 @@ pub(crate) struct Counts {
 }
 
 impl Proofs {
+    pub(crate) fn new(key: SigningKey, settings: PathBuf) -> Self {
+        Self {
+            hash: Sha256::digest(key.public_key()).into(),
+            key,
+            settings,
+            failed: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_sign: AtomicBool::new(false),
+            #[cfg(test)]
+            counts: Counts::default(),
+        }
+    }
+
 
     pub(crate) fn sign(&self, t: &Transcript, viewer_hash: Option<Key>, until: Instant) -> Result<Vec<u8>, &'static str> {
         in_time(until)?;
@@ -224,5 +228,52 @@ impl Proofs {
         }
         in_time(until)?;
         Ok(hash)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::Sealer;
+
+    #[test]
+    fn disabled_start_does_not_touch_the_directory() {
+        let dir = crate::cloud::store::temp_dir("off").join("absent");
+        let mut id = Identity::generate();
+        id.start_proofs(&dir, Role::Host, false);
+        id.start_proofs(&dir, Role::Viewer, false);
+        assert!(id.proofs.is_none());
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn exact_length_before_reading_body_and_no_success_in_place_of_proof() {
+        let key = [1; 32];
+        assert_eq!(BODY, 5279);
+        assert_eq!(BODY * crate::host::auth::MAX_PREAUTH_CONNECTIONS, 84464);
+        for from in [Role::Host, Role::Viewer] {
+            for n in [0, 17, 19, 5278, 5280, u32::MAX] {
+                let mut data = n.to_le_bytes().to_vec();
+                data.extend([1; 10]);
+                let mut r = data.as_slice();
+                assert!(receive(&mut r, &mut Opener::new(&key), from).is_err());
+                assert_eq!(r.len(), 10);
+            }
+            for code in [0, 7] {
+                let wire = Sealer::new(&key).seal(&[crate::protocol::MSG_AUTH_RESULT, code]);
+                assert!(receive(wire.as_slice(), &mut Opener::new(&key), from).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn no_work_after_expiry() {
+        let p = Proofs::new(SigningKey::from_seed(&mut [7; 32]).unwrap(), PathBuf::new());
+        let t = Transcript { h: [0; 32], host: [1; 32], viewer: [2; 32] };
+        let expired = Instant::now();
+        assert!(p.sign(&t, None, expired).is_err());
+        assert!(p.check(&t, &[], None, Role::Host, expired).is_err());
+        assert_eq!(p.counts.signs.load(Ordering::Relaxed), 0);
+        assert_eq!(p.counts.hashes.load(Ordering::Relaxed), 0);
     }
 }

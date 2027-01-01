@@ -1,0 +1,179 @@
+use super::*;
+use crate::config;
+use crate::host::trust;
+use crate::net::{Auth, SessionKind};
+use std::sync::atomic::Ordering::Relaxed;
+
+fn peers() -> (Arc<HostCtx>, Auth, std::path::PathBuf) {
+    let dir = crate::cloud::store::temp_dir("proofs");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let (mut host, _) = ctx(Some(true));
+    let c = Arc::get_mut(&mut host).unwrap();
+    let mut v = Identity::generate();
+    c.trust = TrustStore::new(Some(dir.join(trust::CONFIG_FILE)), HostConfig::default());
+    c.trust.add("viewer", &v.public()).unwrap();
+    config::Store::open(Some(dir.clone())).0.pin_host("test:1", &c.identity.public(), "host").unwrap();
+    c.identity.load_proofs(&dir, Role::Host, true);
+    v.load_proofs(&dir, Role::Viewer, true);
+    let a = viewer_auth(&v, Some(c.identity.public()), TestUi::new(true));
+    (host, a, dir)
+}
+
+fn work(id: &Identity) -> [usize; 4] {
+    let n = &id.proofs.as_ref().unwrap().counts;
+    [&n.hashes, &n.checks, &n.saves, &n.signs].map(|v| v.load(Relaxed))
+}
+
+fn files() -> ClientMsg {
+    ClientMsg::FilesHello { version: 2, flags: 0, client_name: "viewer".into() }
+}
+
+#[test]
+fn ordinary_and_files_learn_once_and_skip_a_changed_key() {
+    let (h, mut a, dir) = peers();
+    assert!(run_with(&h, &a, &files()).0.is_ok());
+    for id in [&h.identity, &a.identity] {
+        assert_eq!(work(id), [1, 1, 1, 1]);
+    }
+    let saved = || trust::peer_identity(&dir.join(trust::CONFIG_FILE), &a.identity.public()).unwrap().unwrap();
+    let old = saved();
+    h.open_pairing(Duration::from_secs(30));
+    assert!(run(&h, &a).0.is_ok());
+    assert_eq!(work(&h.identity), [2, 2, 1, 2]);
+    assert_eq!(work(&a.identity), [2, 2, 1, 2]);
+    // A restored viewer still has its paired X key.
+    let new_dir = dir.join("new");
+    std::fs::create_dir(&new_dir).unwrap();
+    let mut replacement = Identity::from_bytes(a.identity.secret().to_bytes());
+    replacement.load_proofs(&new_dir, Role::Viewer, false);
+    let mut restored = a.clone();
+    restored.identity = replacement;
+    assert!(run(&h, &restored).0.is_ok());
+    assert_eq!(work(&h.identity), [3, 2, 1, 3]);
+    assert_eq!(saved(), old);
+    a.kind = SessionKind::Managed;
+    assert!(run(&h, &a).0.is_ok());
+    assert_eq!(work(&h.identity), [3, 2, 1, 3]);
+}
+
+#[test]
+fn stranger_pairing_and_managed_bridge_do_no_proof_work() {
+    let (h, mut a, _) = peers();
+    let stranger = viewer_auth(&Identity::generate(), a.pinned, TestUi::new(true));
+    assert!(matches!(run(&h, &stranger).1, Err(Failure::Rejected(AUTH_UNKNOWN_VIEWER))));
+    h.open_pairing(Duration::from_secs(30));
+    a.request_pairing = true;
+    assert!(run(&h, &a).1.unwrap().1);
+    assert_eq!(work(&a.identity), [0; 4]);
+    assert_eq!(work(&h.identity), [0; 4]);
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let host = thread::spawn(move || accept_relay(l.accept().unwrap().0, "managed", &h));
+    let mut v = ViewerHandshake::new(a.identity.secret(), "viewer", None, None);
+    let (_, info) = crate::net::read_host_key(&mut s, &mut v, Instant::now() + PREAUTH_TIMEOUT).unwrap();
+    assert_eq!(info.flags, 0);
+    drop(s);
+    assert!(host.join().unwrap().is_err());
+}
+
+#[test]
+fn busy_or_unavailable_writer_never_refuses() {
+    let (h, a, dir) = peers();
+    let hp = dir.join(trust::CONFIG_FILE);
+    let vp = dir.join(config::CONFIG_FILE);
+    let locks = (trust::lock_config(&hp).unwrap(), config::lock_config(&vp).unwrap());
+    assert!(run(&h, &a).0.is_ok());
+    drop(locks);
+    assert!(trust::peer_identity(&hp, &a.identity.public()).unwrap().is_none());
+    assert!(config::peer_identity(&vp, &h.identity.public()).unwrap().is_none());
+    for lock in [hp.with_extension("json.lock"), vp.with_extension("lock")] {
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+    }
+    assert!(run(&h, &a).0.is_ok());
+    assert!(trust::peer_identity(&hp, &a.identity.public()).unwrap().is_none());
+    assert!(config::peer_identity(&vp, &h.identity.public()).unwrap().is_none());
+}
+
+#[test]
+fn away_has_the_same_work_bound_without_address_charges() {
+    let (h, a, _) = peers();
+    let attempt = || {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let key = a.identity.public();
+        let hc = h.clone();
+        let host = thread::spawn(move || {
+            accept_away(l.accept().unwrap().0, &key, &hc).map(|mut au| {
+                assert!(au.hello.files_only);
+                assert_eq!(au.sealer.counter(), 1);
+                send(&au.stream, &mut au.sealer, &HostMsg::AuthResult { code: AUTH_BUSY }).unwrap();
+                close_gracefully(&au.stream);
+            })
+        });
+        assert!(matches!(Connection::connect(&addr.to_string(), &a, &files()), Err(ConnectError::Rejected(AUTH_BUSY))));
+        host.join().unwrap()
+    };
+    let slots: Vec<_> = (0..MAX_PREAUTH_CONNECTIONS).map(|_| ProofSlot::take(&h).unwrap()).collect();
+    assert_eq!(attempt(), Err(Failure::Rejected(AUTH_BUSY)));
+    assert_eq!(work(&h.identity), [0; 4]);
+    drop(slots);
+    assert_eq!(attempt(), Ok(()));
+    assert_eq!(work(&h.identity), [1, 1, 1, 1]);
+    assert_eq!(work(&a.identity), [1, 1, 1, 2]);
+    assert_eq!(h.proof_slots.load(Relaxed), 0);
+    assert!(h.backoff.lock().unwrap().blocked([127, 0, 0, 1].into(), Instant::now()).is_none());
+}
+
+#[test]
+fn bad_signature_continues_but_stalled_proof_cannot_extend_the_deadline() {
+    for stalled in [false, true] {
+        let (mut h, a, dir) = peers();
+        if stalled {
+            Arc::get_mut(&mut h).unwrap().preauth_timeout = Duration::from_millis(800);
+        }
+        let (mut s, host) = start_auth(&h);
+        let mut v = ViewerHandshake::new(a.identity.secret(), "viewer", None, None);
+        let (_, hi) = crate::net::read_host_key(&mut s, &mut v, Instant::now() + PREAUTH_TIMEOUT).unwrap();
+        assert_eq!(hi.flags, proof::SESSION);
+        let mut out = v.write_msg3(proof::SESSION);
+        let est = v.finish();
+        let mut seal = Sealer::new(est.send_key());
+        let mut frame = vec![0; 5263];
+        frame[0] = proof::PROOF;
+        out.extend(seal.seal(&frame));
+        if stalled {
+            out.pop();
+        } else {
+            out.extend(seal.seal(&hello().encode()));
+        }
+        s.write_all(&out).unwrap();
+        let result = host.join().unwrap();
+        if stalled {
+            assert!(result.err().unwrap().to_string().contains("timed out"));
+            assert_eq!(work(&h.identity), [0; 4]);
+        } else {
+            assert!(result.is_ok());
+            assert_eq!(work(&h.identity), [1, 1, 0, 1]);
+        }
+        assert!(trust::peer_identity(&dir.join(trust::CONFIG_FILE), &a.identity.public()).unwrap().is_none());
+    }
+}
+
+#[test]
+fn signing_failure_after_offer_is_local_and_sticky() {
+    let (h, a, _) = peers();
+    h.identity.signer().unwrap().fail_sign.store(true, Relaxed);
+    let (viewer, host) = run(&h, &a);
+    assert!(viewer.is_err());
+    let failure = host.unwrap_err();
+    assert!(matches!(failure, Failure::LocalProof("identity signing failed")));
+    assert!(!failure.charged());
+    assert!(h.identity.signer().is_none());
+    assert!(run(&h, &a).0.is_ok());
+    assert_eq!(work(&h.identity), [1, 1, 1, 1]);
+}

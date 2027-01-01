@@ -209,6 +209,27 @@ mod tests {
     }
 
     #[test]
+    fn proof_checked_before_an_identical_repair_cannot_be_saved_after_it() {
+        let (mut viewer, host) = paired("stale-proof");
+        let v = viewer.path().unwrap();
+        let h = v.with_file_name(trust::CONFIG_FILE);
+        let at_host = Pairing::read(&h, Role::Host, X).unwrap();
+        let at_viewer = Pairing::read(&v, Role::Viewer, X).unwrap();
+        viewer.pin_host("a:7420", &X, "Studio").unwrap();
+        host.add("Studio", &X).unwrap();
+        let until = Instant::now() + std::time::Duration::from_secs(5);
+        for old in [at_host, at_viewer] {
+            assert_eq!(old.save([1; 32], until), Err("settings changed"));
+        }
+        for (path, role) in [(&h, Role::Host), (&v, Role::Viewer)] {
+            let current = Pairing::read(path, role, X).unwrap();
+            assert!(current.entry.is_none());
+            assert!(current.save([1; 32], Instant::now()).is_err());
+            assert!(Pairing::read(path, role, X).unwrap().entry.is_none());
+        }
+    }
+
+    #[test]
     fn learn_once_and_only_while_paired() {
         let (mut viewer, host) = paired("identity-learn");
         let v = viewer.path().unwrap();
