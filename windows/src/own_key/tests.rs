@@ -15,6 +15,67 @@ fn key(dir: &Path, role: Role, public: &[u8; 32]) -> Vec<u8> {
 }
 
 #[test]
+fn updater_only_reports_existing_usable_keys() {
+    use crate::update::proof::{wrong, Standing};
+    let host = directory();
+    let viewer = directory();
+    let snapshot = || {
+        let mut s = Standing::default();
+        s.check_signers(Some(&host), Some(&viewer));
+        s
+    };
+    let empty = snapshot();
+    assert_eq!(empty, Standing::default());
+    assert_eq!(fs::read_dir(&host).unwrap().count() + fs::read_dir(&viewer).unwrap().count(), 0);
+    let v = crate::identity::load_or_create(Some(&viewer)).unwrap().0.public();
+    let h = crate::host::trust::load_or_create_identity(&host).unwrap().0.public();
+    assert_eq!(snapshot(), empty);
+    assert_eq!(fs::read_dir(&host).unwrap().count() + fs::read_dir(&viewer).unwrap().count(), 2);
+
+    let digest = |bytes: Vec<u8>| crate::util::hex(&Sha256::digest(bytes));
+    let viewer_hash = digest(key(&viewer, Role::Viewer, &v));
+    let one = snapshot();
+    assert_eq!(one.viewer_mldsa65.as_ref(), Some(&viewer_hash));
+    assert_eq!(one.host_mldsa65, None);
+    assert!(wrong(&one, &empty, "").unwrap().contains("viewer"));
+    assert_eq!(wrong(&empty, &one, ""), None);
+
+    let host_hash = digest(key(&host, Role::Host, &h));
+    let both = snapshot();
+    assert_eq!(both.host_mldsa65.as_ref(), Some(&host_hash));
+    assert_eq!(wrong(&one, &both, ""), None);
+    assert!(wrong(&both, &one, "").unwrap().contains("host"));
+    // The new version ships with session proofs off. Both keys must still match.
+    let reply = serde_json::to_vec(&snapshot()).unwrap();
+    let now: Standing = serde_json::from_slice(&reply).unwrap();
+    assert_eq!(now, both);
+    assert_eq!(wrong(&both, &now, ""), None);
+
+    let file = viewer.join(Role::Viewer.name(&v));
+    let modified = || fs::metadata(&file).unwrap().modified().unwrap();
+    let before = modified();
+    assert_eq!(wrong(&both, &snapshot(), ""), None);
+    assert_eq!(modified(), before);
+    fs::write(&file, b"damaged").unwrap();
+    let damaged = snapshot();
+    assert_eq!(damaged.viewer_mldsa65, None);
+    assert_eq!(fs::read(&file).unwrap(), b"damaged");
+    assert_eq!(wrong(&damaged, &both, ""), None);
+    assert!(wrong(&both, &damaged, "").unwrap().contains("viewer"));
+    fs::remove_file(&file).unwrap();
+    let _ = key(&viewer, Role::Viewer, &v);
+    assert!(wrong(&both, &snapshot(), "").unwrap().contains("viewer"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(snapshot().viewer_mldsa65, None);
+        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o644);
+    }
+}
+
+#[test]
 fn bound_to_role_and_full_key() {
     let dir = directory();
     let mut other = X;

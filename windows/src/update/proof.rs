@@ -23,6 +23,21 @@ pub struct Standing {
     pub paired: u32,
     /// Starts at sign-in.
     pub signin: bool,
+    /// SHA-256 of each usable signing key. Omitted for roles without a usable key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_mldsa65: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub viewer_mldsa65: Option<String>,
+}
+
+#[cfg(any(windows, test))]
+impl Standing {
+    // An update can disable session proofs and still use the same signing keys.
+    pub(crate) fn check_signers(&mut self, host: Option<&std::path::Path>, viewer: Option<&std::path::Path>) {
+        use crate::own_key::{signing_digest, Role};
+        self.host_mldsa65 = host.and_then(|dir| signing_digest(dir, Role::Host));
+        self.viewer_mldsa65 = viewer.and_then(|dir| signing_digest(dir, Role::Viewer));
+    }
 }
 
 /// What is wrong with the new version, or None when all is as before. Asked again and again until
@@ -39,6 +54,12 @@ pub fn wrong(before: &Standing, now: &Standing, version: &str) -> Option<String>
     }
     if now.paired < before.paired {
         return Some("paired computers are missing".into());
+    }
+    if before.host_mldsa65.is_some() && before.host_mldsa65 != now.host_mldsa65 {
+        return Some("Glide can’t sign with the same host identity key".into());
+    }
+    if before.viewer_mldsa65.is_some() && before.viewer_mldsa65 != now.viewer_mldsa65 {
+        return Some("Glide can’t sign with the same viewer identity key".into());
     }
     if !before.listening.is_empty() {
         if now.listening.is_empty() {
@@ -94,7 +115,7 @@ mod tests {
     use super::*;
 
     fn before() -> Standing {
-        Standing { version: "1.0.0".into(), allow: true, listening: vec!["0.0.0.0:7421".into()], key: "aa".into(), paired: 2, signin: true }
+        Standing { version: "1.0.0".into(), allow: true, listening: vec!["0.0.0.0:7421".into()], key: "aa".into(), paired: 2, signin: true, ..Standing::default() }
     }
 
     #[test]

@@ -790,7 +790,7 @@ private func proofTests() {
 
 /// A Mac with one Glide, whose apps are folders with a version in them.
 private final class FakeMac: UpdateHands {
-    enum Kind { case good, silent, dies, deaf, forgets, damaged }
+    enum Kind { case good, silent, dies, deaf, forgets, damaged, lostViewerKey }
     let root: URL, kind: Kind
     private(set) var folder: UpdateFolder
     var before = UpdateStanding()
@@ -907,6 +907,7 @@ private final class FakeMac: UpdateHands {
         s.version = v
         if v != "1.0.0", v != "1.1.0" { s.port = 0 }
         if isNew, kind == .forgets { s.paired = 0 }
+        if isNew, kind == .lostViewerKey { s.viewerMLDSA65 = nil }
         return s
     }
     func locked(out s: UpdateStanding) -> String? {
@@ -941,6 +942,12 @@ private func exchangeTests() {
         run(m)
         check(m.installed == "1.0.0" && m.running == "1.0.0" && m.folder.job?.why != nil && m.clock < 90, "a version that is \(k): the old one is back")
     }
+    let viewer = FakeMac(.lostViewerKey)
+    (viewer.before.allow, viewer.before.port, viewer.before.key, viewer.before.paired) = (false, 0, "", 0)
+    viewer.before.viewerMLDSA65 = Data(SHA256.hash(data: Data(UUID().uuidString.utf8))).hex
+    run(viewer)
+    check(viewer.installed == "1.0.0" && viewer.running == "1.0.0" && viewer.folder.job?.why?.contains("viewer") == true,
+          "a viewer-only Mac rolls back when the new version cannot use its signing key")
     let busy = FakeMac(.good)
     busy.stubborn = true
     run(busy)

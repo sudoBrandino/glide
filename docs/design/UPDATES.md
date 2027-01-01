@@ -245,9 +245,16 @@ Everything up to step 4 happens while the old version keeps running.
 |---|---|
 | It is the right one | version and place |
 | It can be controlled | the switch is as it was. If it was on, it listens, **and the helper gets in**: it connects to it like a viewer, up to the point where the host shows its key (PROTOCOL.md §1.2, message 2). That must be the key it had before |
+| Signing keys | For each role that could sign before restart, the new app can still sign with that key, even on a viewer-only computer |
 | Pairings | the same number of paired computers |
 | Opens at login | as before |
 | Mac: Screen Recording and Accessibility | a permission it had is still there |
+
+An update can turn off session proofs. Both versions still check the keys on disk.
+The old app records the SHA-256 of each usable ML-DSA-65 public key in the local update job.
+The new app reports those hashes in its local health reply. Both reopen the existing keys and
+sign and verify a test message without creating or repairing any files. Missing fields in the
+old record impose no requirement. A missing or different required hash is a failed health check.
 
 The helper connects on the computer itself, to an address Glide listens on. Whether the network lets somebody
 in from outside isn't checked: the update changes no address, port or program path, so the firewall rules and

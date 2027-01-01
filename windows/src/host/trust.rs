@@ -595,6 +595,13 @@ fn unseal(blob: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
     Ok(zeroize::Zeroizing::new(unhex(s)))
 }
 
+/// The updater must not create a missing identity or enable session proofs.
+#[cfg(any(windows, test))]
+pub(crate) fn existing_public(dir: &Path) -> Option<[u8; 32]> {
+    let blob = zeroize::Zeroizing::new(std::fs::read(identity_path(dir)).ok()?);
+    Some(Identity::from_slice(&unseal(&blob).ok()?)?.public())
+}
+
 /// Load the host key from `dir`, creating it on first start. An existing file that can't be read
 /// or decrypted is fatal: never silently replaced (every paired Mac would see a changed key).
 /// Returns (identity, created).

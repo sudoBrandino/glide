@@ -119,13 +119,23 @@ extension OwnSigningKey {
         fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0
     }
 
+    /// Both desktop roles store their X key as hex. Reopen the corresponding
+    /// signing key from disk. GlideMLDSA65 signs and verifies on construction.
+    package static func signingDigest(beside xFile: URL, role: Role) -> String? {
+        guard let text = try? String(contentsOf: xFile, encoding: .utf8),
+              let x = ViewerIdentity.parse(text)?.publicKey.rawRepresentation,
+              let own = try? file(beside: xFile, role: role, xPublic: x, step: { _ in },
+                                  existingOnly: true, syncDirectory: flush) else { return nil }
+        return Data(SHA256.hash(data: own.publicKey)).hex
+    }
+
     /// Pass HostIdentity.url or ViewerPaths.key, next to the X key already loaded.
     package static func file(beside xFile: URL, role: Role, xPublic: Data, step: (String) -> Void = { _ in }) throws -> Self {
         try file(beside: xFile, role: role, xPublic: xPublic, step: step, syncDirectory: flush)
     }
 
     static func file(beside xFile: URL, role: Role, xPublic: Data, step: (String) -> Void,
-                     syncDirectory: (Int32) -> Bool) throws -> Self {
+                     existingOnly: Bool = false, syncDirectory: (Int32) -> Bool) throws -> Self {
         let name = try name(role, xPublic)
         // Follow the settings link once. Use this descriptor for every operation below it.
         let dir = open(xFile.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
@@ -135,13 +145,13 @@ extension OwnSigningKey {
         guard fstat(dir, &st) == 0, st.st_uid == geteuid(), st.st_mode & 0o7777 == 0o700 else { throw Failure.unreadable }
         return try load(name, read: { bytes in
             let fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-            if fd < 0 && errno == ENOENT { return false }
+            if fd < 0 && errno == ENOENT && !existingOnly { return false }
             guard fd >= 0 else { throw Failure.unreadable }
             defer { close(fd) }
             var info = stat()
             guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid() else { throw Failure.unreadable }
             if info.st_mode & 0o7777 != 0o600 {
-                guard fchmod(fd, 0o600) == 0, fstat(fd, &info) == 0, info.st_mode & 0o7777 == 0o600 else { throw Failure.unreadable }
+                guard !existingOnly, fchmod(fd, 0o600) == 0, fstat(fd, &info) == 0, info.st_mode & 0o7777 == 0o600 else { throw Failure.unreadable }
             }
             guard info.st_size == bytes.count else { throw Failure.damaged }
             guard Darwin.read(fd, bytes.baseAddress!, bytes.count) == bytes.count else { throw Failure.unreadable }

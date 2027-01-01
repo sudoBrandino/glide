@@ -1064,14 +1064,17 @@ pub(super) fn standing() -> crate::update::proof::Standing {
     };
     let status = status.unwrap_or_default();
     let signin = run_get(HKEY_CURRENT_USER, migrate::RUN_VALUE).is_some_and(|v| migrate::run_value_is_ours(&v, &app().exe)) || machine_run();
-    crate::update::proof::Standing {
+    let mut standing = crate::update::proof::Standing {
         version: crate::update::running().into(),
         allow,
         listening: status.listening,
         key: status.key,
         paired: host_json().and_then(|p| crate::host::trust::HostConfig::load(&p).ok()).map_or(0, |c| c.paired_viewers.len() as u32),
         signin,
-    }
+        ..Default::default()
+    };
+    standing.check_signers(crate::host::trust::config_dir().as_deref(), crate::config::config_dir().as_deref());
+    standing
 }
 
 pub(super) fn tell_agent(m: &Msg) {

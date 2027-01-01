@@ -46,6 +46,28 @@ pub(crate) enum Failure {
     Key,
 }
 
+/// Reopen the current role's key without publishing or repairing anything.
+/// from_seed signs and verifies a fresh self-test before returning the key.
+#[cfg(any(windows, test))]
+pub(crate) fn signing_digest(dir: &Path, role: Role) -> Option<String> {
+    let public = match role {
+        Role::Host => crate::host::trust::existing_public(dir)?,
+        Role::Viewer => crate::identity::existing_public(dir)?,
+    };
+    let folder = Directory::open(dir, false).ok()?;
+    let (mut seed, file) = read(&folder, &role.name(&public), false).ok()??;
+    // Require the same flush as startup, including on read-only volumes.
+    #[cfg(windows)]
+    file.sync_all().ok()?;
+    #[cfg(unix)]
+    {
+        drop(file);
+        folder.0.sync_all().ok()?;
+    }
+    let key = SigningKey::from_seed(&mut seed).ok()?;
+    Some(crate::util::hex(&Sha256::digest(key.public_key())))
+}
+
 pub(crate) fn load_or_create(dir: &Path, role: Role, public: &[u8; 32]) -> Result<(SigningKey, Loaded), Failure> {
     load(dir, role, public, |bytes| getrandom::fill(bytes).map_err(|_| Failure::Random), |_| {})
 }
@@ -70,8 +92,8 @@ fn load_with_sync(
 ) -> Result<(SigningKey, Loaded), Failure> {
     let name = role.name(public);
     // The X key already has a directory. Don't create one for a missing identity.
-    let folder = Directory::open(dir).map_err(|_| Failure::Unreadable)?;
-    let ((mut seed, file), how) = if let Some(record) = read(&folder, &name)? {
+    let folder = Directory::open(dir, true).map_err(|_| Failure::Unreadable)?;
+    let ((mut seed, file), how) = if let Some(record) = read(&folder, &name, true)? {
         (record, Loaded::Existing)
     } else {
         let mut candidate = Zeroizing::new(vec![0; 32]);
@@ -79,7 +101,7 @@ fn load_with_sync(
         step("drawn");
         let won = publish(&folder, &name, &candidate, &step)?;
         step("published");
-        let record = read(&folder, &name)?.ok_or(Failure::ReadBack)?;
+        let record = read(&folder, &name, true)?.ok_or(Failure::ReadBack)?;
         if won && record.0[..] != candidate[..] {
             return Err(Failure::ReadBack);
         }
@@ -104,7 +126,7 @@ struct Directory(File);
 
 #[cfg(unix)]
 impl Directory {
-    fn open(dir: &Path) -> io::Result<Self> {
+    fn open(dir: &Path, repair: bool) -> io::Result<Self> {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
         let folder = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(dir)?;
         let m = folder.metadata()?;
@@ -114,7 +136,7 @@ impl Directory {
         }
         // A default Glide directory can start as 0755 or 0775 depending on umask.
         // Only tighten it if the name still points directly to this directory.
-        if m.mode() & 0o077 != 0
+        if repair && m.mode() & 0o077 != 0
             && dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("glide"))
             && dir.symlink_metadata().is_ok_and(|entry| entry.dev() == m.dev() && entry.ino() == m.ino())
         {
@@ -170,7 +192,7 @@ struct Directory(std::path::PathBuf);
 
 #[cfg(windows)]
 impl Directory {
-    fn open(dir: &Path) -> io::Result<Self> {
+    fn open(dir: &Path, _repair: bool) -> io::Result<Self> {
         std::path::absolute(dir).map(Self)
     }
 
@@ -216,7 +238,7 @@ fn checksum(name: &str, bytes: &[u8]) -> [u8; 32] {
 const MAX_RECORD: usize = 4096;
 type Secret = Zeroizing<Vec<u8>>;
 
-fn read(folder: &Directory, name: &str) -> Result<Option<(Secret, File)>, Failure> {
+fn read(folder: &Directory, name: &str, _repair: bool) -> Result<Option<(Secret, File)>, Failure> {
     let mut file = match folder.file(name, false) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -234,6 +256,9 @@ fn read(folder: &Directory, name: &str) -> Result<Option<(Secret, File)>, Failur
             return Err(Failure::Unreadable);
         }
         if m.mode() & 0o7777 != 0o600 {
+            if !_repair {
+                return Err(Failure::Unreadable);
+            }
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(std::fs::Permissions::from_mode(0o600)).map_err(|_| Failure::Unreadable)?;
             if file.metadata().map_err(|_| Failure::Unreadable)?.mode() & 0o7777 != 0o600 {
