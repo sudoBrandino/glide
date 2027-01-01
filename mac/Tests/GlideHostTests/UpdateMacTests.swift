@@ -285,14 +285,17 @@ import Testing
         let fm = FileManager.default
         defer { try? fm.removeItem(at: dir) }
         let host = dir.appendingPathComponent("host-key"), viewer = dir.appendingPathComponent("viewer-key")
-        func snapshot(_ enabled: Bool = true) -> UpdateStanding {
+        func snapshot() -> UpdateStanding {
             var s = UpdateStanding()
-            s.checkSigners(enabled: enabled, host: host, viewer: viewer)
+            s.checkSigners(host: host, viewer: viewer)
             return s
         }
         let empty = snapshot()
-        #expect(!fm.fileExists(atPath: dir.path))
+        let job = UpdateJob(from: "1.0.0", to: "1.1.0", app: "Glide.app", before: empty, by: nil)
+        let saved = try JSONEncoder().encode(job)
+        #expect(!String(decoding: saved, as: UTF8.self).contains("MLDSA65"))
         #expect(!empty.reply.contains("MLDSA65"))
+        #expect(!fm.fileExists(atPath: dir.path))
         let x = try ViewerIdentity.loadOrCreate(at: viewer).publicKey.rawRepresentation
         #expect(snapshot() == empty)
         #expect(try fm.contentsOfDirectory(atPath: dir.path) == ["viewer-key"])
@@ -300,14 +303,16 @@ import Testing
         let one = snapshot()
         #expect(one.viewerMLDSA65 == Data(SHA256.hash(data: v.publicKey)).hex)
         #expect(one.hostMLDSA65 == nil)
-        #expect(snapshot(false) == empty)
         #expect(empty.wrong(before: one, version: "")?.contains("viewer") == true)
         #expect(one.wrong(before: empty, version: "") == nil)
         let h = try ViewerIdentity.loadOrCreate(at: host).publicKey.rawRepresentation
         let own = try OwnSigningKey.file(beside: host, role: .host, xPublic: h)
         let both = snapshot()
         #expect(both.hostMLDSA65 == Data(SHA256.hash(data: own.publicKey)).hex)
-        #expect(UpdateStanding(reply: both.reply) == both)
+        // The new version ships with session proofs off. Both keys must still match.
+        let now = try #require(UpdateStanding(reply: snapshot().reply))
+        #expect(now == both)
+        #expect(now.wrong(before: both, version: "") == nil)
         #expect(one.wrong(before: both, version: "")?.contains("host") == true)
         #expect(both.wrong(before: one, version: "") == nil)
         let files = try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)

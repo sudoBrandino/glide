@@ -522,6 +522,17 @@ mod tests {
     const YES: Access = Access { mine: |_| true, private: |p| fs::create_dir(p), like: |_, _| Ok(()) };
 
     #[test]
+    fn without_keys_the_job_and_reply_omit_both_digests() {
+        let d = installed("no keys");
+        let dir = d.0.join("settings");
+        let mut j = job();
+        j.before.check_signers(Some(&dir), Some(&dir));
+        assert!(!serde_json::to_string(&j).unwrap().contains("mldsa65"));
+        assert!(!serde_json::to_string(&j.before).unwrap().contains("mldsa65"));
+        assert!(!dir.exists());
+    }
+
+    #[test]
     fn recovery_keeps_the_old_viewer_signing_requirement_without_a_listener() {
         let d = installed("viewer");
         let p = Place::new(&d.0, YES);

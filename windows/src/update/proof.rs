@@ -23,7 +23,7 @@ pub struct Standing {
     pub paired: u32,
     /// Starts at sign-in.
     pub signin: bool,
-    /// SHA-256 of each usable signing key. Absent in older records and with proofs off.
+    /// SHA-256 of each usable signing key. Omitted for roles without a usable key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_mldsa65: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -32,10 +32,11 @@ pub struct Standing {
 
 #[cfg(any(windows, test))]
 impl Standing {
-    pub(crate) fn check_signers(&mut self, enabled: bool, host: Option<&std::path::Path>, viewer: Option<&std::path::Path>) {
+    // An update can disable session proofs and still use the same signing keys.
+    pub(crate) fn check_signers(&mut self, host: Option<&std::path::Path>, viewer: Option<&std::path::Path>) {
         use crate::own_key::{signing_digest, Role};
-        self.host_mldsa65 = host.filter(|_| enabled).and_then(|dir| signing_digest(dir, Role::Host));
-        self.viewer_mldsa65 = viewer.filter(|_| enabled).and_then(|dir| signing_digest(dir, Role::Viewer));
+        self.host_mldsa65 = host.and_then(|dir| signing_digest(dir, Role::Host));
+        self.viewer_mldsa65 = viewer.and_then(|dir| signing_digest(dir, Role::Viewer));
     }
 }
 

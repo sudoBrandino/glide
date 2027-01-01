@@ -595,9 +595,10 @@ public struct UpdateStanding: Codable, Equatable, Sendable {
 
     public init() {}
 
-    package mutating func checkSigners(enabled: Bool, host: @autoclosure () -> URL, viewer: @autoclosure () -> URL) {
-        hostMLDSA65 = enabled ? OwnSigningKey.signingDigest(beside: host(), role: .host) : nil
-        viewerMLDSA65 = enabled ? OwnSigningKey.signingDigest(beside: viewer(), role: .viewer) : nil
+    // An update can disable session proofs and still use the same signing keys.
+    package mutating func checkSigners(host: URL, viewer: URL) {
+        hostMLDSA65 = OwnSigningKey.signingDigest(beside: host, role: .host)
+        viewerMLDSA65 = OwnSigningKey.signingDigest(beside: viewer, role: .viewer)
     }
 
     public init(from d: Decoder) throws {

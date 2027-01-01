@@ -1073,11 +1073,7 @@ pub(super) fn standing() -> crate::update::proof::Standing {
         signin,
         ..Default::default()
     };
-    standing.check_signers(
-        crate::identity_proof::ENABLED,
-        crate::host::trust::config_dir().as_deref(),
-        crate::config::config_dir().as_deref(),
-    );
+    standing.check_signers(crate::host::trust::config_dir().as_deref(), crate::config::config_dir().as_deref());
     standing
 }
 
