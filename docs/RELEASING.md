@@ -422,7 +422,10 @@ Glide says *Couldn't check* instead of offering it. What people read about the n
 `CHANGELOG.md` section: the first sentence of every entry, or, better, a `### In short` list at its top.
 
 **If the release workflow runs again** for a draft, it removes the lists. If you already signed, restore those exact
-lists only for identical files. Changed files need a new version number.
+lists only for identical files. Changed files need a new version number. Even one signed list left
+on the draft after an interrupted upload is checked against both downloads. If the saved lists
+are unusable, check the clock and restore the exact set in the signing folder's `new/` directory
+from the draft or a backup. Stop if there is no usable copy.
 
 **After a year without a release** apps no longer take the list as fresh. The first command with the newest release's
 tag gives it a new date. Renew only an unchanged release. The tool checks the tag on `main`, the keys, both zip
@@ -437,23 +440,24 @@ the new one doesn't run well on somebody's computer, the old one comes back and 
 
 ### Renewing 1.1.1 before N
 
-While **1.1.1 is still the latest public release**, it needs only its original `glide-update.txt`.
-It is already published. The new tool refuses its key file, even for renewal. For this one unchanged
-release only, use the reviewed earlier tool. From a checkout, verify its checksum and pin the tag to
-its published commit. Keep both original SSH items in place.
+While **1.1.1 is still the latest public release**, renew its original `glide-update.txt` with
+the reviewed standalone tool and both original SSH items in place.
 
 ```sh
-folder=$(mktemp -d "$HOME/glide-renew.XXXXXXXX") &&
-  git show 600c581fca6bd269db812858b196f889f9770c90:tools/glide_update.py > "$folder/glide_update.py" &&
-  cd "$folder" &&
-  echo 'a4e9ea717ee50cf1f508aa6cd2799cc67d8368b9798016d22fa3b5344a1c47b5  glide_update.py' | shasum -a 256 -c - &&
-  python3 -I glide_update.py release v1.1.1 --commit d070b9e99a33162eda01098f6c817248c539e568 --1password
+python3 -I glide_update.py renew-1.1.1 --1password
 ```
 
-Check the published list with `python3 -I glide_update.py publish v1.1.1` in that same verified folder.
-For an already public release this only verifies the files and download address. If an upload times out,
-check first. This earlier tool can sign again on retry. Retire this copy when N is public.
-Use the current tool for N and every later release.
+This command accepts no tag or draft. It checks the published commit
+`d070b9e99a33162eda01098f6c817248c539e568`, both original keys in order, both build attestations
+and the existing list at the release and public URL. Both downloads and the notes must still match
+the list signed by the current key. Only the date and number change. After confirmation it uses
+only the current SSH key, saves the previous and renewed lists, replaces the one file and checks
+the public URL. Once N is out, use `release` and `publish` for paired releases.
+
+If the upload breaks off, check the release before trying again. If the file is missing, first
+confirm that 1.1.1 is still latest and the downloads and tag are unchanged. Restore the exact
+`glide-update.txt` from the folder the command printed. Check the public download against it.
+Keep `previous.txt` as a backup. Stop if you cannot establish which files were signed.
 
 ### With the key in a file
 

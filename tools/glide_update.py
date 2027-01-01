@@ -5,6 +5,7 @@ both signatures in, checks them, and is the reference for what the apps decide a
   glide_update.py release vX.Y.Z --1password           all of it, on the maintainer's own computer, with the keys in 1Password
   glide_update.py release vX.Y.Z --key current.pem     the same, with current.pem and current-mldsa65.pem
   glide_update.py publish vX.Y.Z                       looks at the whole draft once more and publishes it (needs no key)
+  glide_update.py renew-1.1.1 --1password             only refresh the existing public 1.1.1 list before its successor ships
   glide_update.py fetch vX.Y.Z --dir OUT [--keys public.txt]    only the checks, the downloads and OUT/list.json
   glide_update.py make --dir DIST --changelog CHANGELOG.md [--number N] [--date D] VERSION > list.json
   glide_update.py to-sign list.json > message          what the key signs
@@ -414,7 +415,7 @@ def openssl():
 
 
 def openssl_verify(keys):
-    """Original reader interface, used by the 1.1.1 stand-in in test_glide_update.py."""
+    """Original reader interface for the 1.1.1 renewal and reference tests."""
     def verify(signature, msg):
         with tempfile.TemporaryDirectory() as d:
             p = lambda n: os.path.join(d, n)
@@ -812,10 +813,13 @@ class OnePassword:
                 raise SystemExit(f"error: 1Password has no ML-DSA-65 key for “{name}”, so nothing is signed. Looked for: {self.lost(ed)}")
         return [(name, ed, item[1]) for (name, ed), item in zip(self.keys, self.found)]
 
+    def current_ed25519(self):
+        text = self.ask("read", f"op://{self.vault}/{self.first}/private key?ssh-format=openssh").decode("ascii", "replace")
+        return PKCS8 + ssh_private(text, self.keys[0][1])
+
     def private(self):
         """Both private halves of the first pair, as DER. Nobody asks for those of the spare."""
-        text = self.ask("read", f"op://{self.vault}/{self.first}/private key?ssh-format=openssh").decode("ascii", "replace")
-        return PKCS8 + ssh_private(text, self.keys[0][1]), ml_private(self.seed(self.found[0]))
+        return self.current_ed25519(), ml_private(self.seed(self.found[0]))
 
 
 class KeyFiles:
@@ -891,7 +895,7 @@ def download(tag, sha, system, directory, ask):
     return attested(os.path.join(directory, name), tag, sha, ask)
 
 
-class Tag:
+class Revision:
     """The commit of a release. The tag is looked up once: everything after that is asked of its commit.
     `commit`: the one that is expected."""
     def __init__(self, tag, ask=gh, commit=None):
@@ -906,8 +910,6 @@ class Tag:
         if self.text("VERSION").strip() != self.version:
             raise SystemExit(f"error: VERSION at {tag} is {self.text('VERSION').strip()}")
         self.keys = self.content(KEYS)
-        self.pairs = require_pairs(self.keys, f"at {tag}")
-        self.set = pair_ids(self.pairs)
 
     def api(self, path, *more):
         return self.ask("api", f"repos/{REPO}/{path}", *more)
@@ -920,6 +922,13 @@ class Tag:
 
     def headline(self):
         return self.api(f"commits/{self.sha}", "--jq", '.commit.committer.date + "  " + (.commit.message | split("\\n")[0])').decode().strip()
+
+
+class Tag(Revision):
+    def __init__(self, tag, ask=gh, commit=None):
+        super().__init__(tag, ask, commit)
+        self.pairs = require_pairs(self.keys, f"at {tag}")
+        self.set = pair_ids(self.pairs)
 
 
 def fetch(tag, directory, commit=None, number=None, date=None, ask=gh, own=None):
@@ -964,7 +973,7 @@ def pair_ids(pairs):
 
 
 def key_set(data, where):
-    """Read history for continuity and new-keys only. Signing always requires pairs."""
+    """Read history for continuity and new-keys only. Every new release requires pairs."""
     pairs = read_pairs(data)
     if pairs:
         return pair_ids(pairs)
@@ -1352,6 +1361,10 @@ def identity(release):
     return release["id"], release["draft"], release["prerelease"], sorted((a["id"], a["name"], a["size"], a.get("digest"), a["state"], a["updated_at"]) for a in release["assets"])
 
 
+class ChangedRelease(SystemExit):
+    """A valid signature covers different release contents."""
+
+
 class Release:
     """The release of a `Tag` and all that its lists depend on, looked at once. It only reads, and anything that isn't
     as it must be ends in an error. A release has one list for every key set there ever was, each under its own name. A
@@ -1480,6 +1493,20 @@ class Release:
             raise SystemExit("error: not signed: openssl didn't make both signatures") from None
         return {name: self.carried[i][0] if i in self.carried else inner if i == 1 else outer for i, name in enumerate(self.names(), 1)}
 
+    def check_existing(self):
+        """A different computer may have uploaded only part of the signed release."""
+        for i, name in enumerate(self.names(), 1):
+            data = self.asset(self.here, name)
+            if data is None or (i in self.carried and data == self.carried[i][0]):
+                continue
+            try:
+                found = self.read_as(i, data)
+            except Refused as e:
+                raise SystemExit(f"error: cannot verify {name} on {self.t.tag} ({e}). Restore the signed copy before retrying") from None
+            inner = data if i == 1 else data[ML_LINE:]
+            if found["version"] != self.t.version or inner.partition(b"\n")[2] != self.payload(found["number"], found["date"]):
+                raise ChangedRelease(f"error: {self.t.tag} changed after signing {name}. Use a new version number")
+
     def check(self, lists):
         """Every copy takes its list, as far as it can take one, and all of them say what is really in this release."""
         t, same = self.t, None
@@ -1506,7 +1533,7 @@ class Release:
                 raise SystemExit(f"error: {name} doesn't have the same list in it as the others")
             same = inner
         if same.partition(b"\n")[2] != self.payload(found["number"], found["date"]):
-            raise SystemExit(f"error: the lists don't say what is in {t.tag}: was it built again after signing? Use a new version number for changes")
+            raise ChangedRelease(f"error: the lists don't say what is in {t.tag}: was it built again after signing? Use a new version number for changes")
         for i, (data, old) in self.last.items():
             if old["key"] == self.signer and data[ML_LINE if i > 1 else 0:] != same and old["number"] >= found["number"]:
                 raise SystemExit(f"error: this key signed {list_name(i)} in v{self.newest} at the same time or later. Is the clock right?")
@@ -1562,15 +1589,18 @@ def kept(r, folder):
         return None
     place, lists = os.path.join(folder, f"{r.t.tag}-{max(found)}"), {}
     there = lambda *name: os.path.exists(os.path.join(place, *name))
-    for name in r.names():
-        if there("new", name):
-            with open(os.path.join(place, "new", name), "rb") as f:
-                lists[name] = f.read()
     try:
+        for name in r.names():
+            if there("new", name):
+                with open(os.path.join(place, "new", name), "rb") as f:
+                    lists[name] = f.read()
         r.check(lists)
-    except SystemExit as e:
+    except ChangedRelease:
+        raise
+    except (SystemExit, OSError) as e:
         if r.draft:
-            raise SystemExit(f"error: the lists signed for {r.t.tag} in {place} no longer fit ({e}). Use a new version number") from None
+            raise SystemExit(f"error: cannot reuse the signed lists for {r.t.tag} in {place} ({e}). Check the clock and restore the exact "
+                             "signed files in new/ from backup or the draft. Nothing was signed or uploaded") from None
         print(f"The lists in {place} don't belong to {r.t.tag} as it is now, so they aren't used ({str(e).removeprefix('error: ')}).")
         return None
     return place, lists, there("done") or (not there("renewal") and time.time() - max(found) > 7 * 86400)
@@ -1587,6 +1617,7 @@ def release_paired(t, store, upload, confirm, folder, web=None):
             print(f"The keys in {t.tag} are yours.")
         if r.here.get("immutable"):
             raise SystemExit(f"error: GitHub lets nobody change {t.tag} any more. A new list takes a new release")
+        r.check_existing()
         place, lists, finished = kept(r, folder) or (None, None, True)
         complete = lists and all(r.asset(r.here, n) == x for n, x in lists.items())
         if complete and finished and r.draft:
@@ -1594,16 +1625,6 @@ def release_paired(t, store, upload, confirm, folder, web=None):
         elif lists and not (complete and finished):
             print(f"Going on with the lists that you signed already ({place}). Nothing is signed again.")
         else:
-            # Another computer may have signed it. Renew the date and number only.
-            previous = r.asset(r.here, r.names()[-1])
-            if previous:
-                try:
-                    old = open_paired(previous, r.pairs, r.verify)
-                except Refused:
-                    pass  # an interrupted upload may have left no usable list
-                else:
-                    if previous[ML_LINE:].partition(b"\n")[2] != r.payload(old["number"], old["date"]):
-                        raise SystemExit(f"error: {t.tag} changed after signing. Use a new version number")
             payload = r.payload()
             print(f"\n{payload.decode()}\n{t.tag} is commit {t.sha}, on main:\n  {t.headline()}\n")
             text, sentence = r.who()
@@ -1634,6 +1655,77 @@ def served(name):
     """What everybody gets under this name, or None."""
     r = subprocess.run(["curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "60", "-A", "Glide", LATEST + name], stdout=subprocess.PIPE)
     return None if r.returncode else r.stdout
+
+
+def renew_111(store, ask=gh, confirm=input, folder=FOLDER, web=None):
+    """The sole exception for an existing, public, unchanged 1.1.1. No tag or payload from the caller."""
+    version, sha = OLD_READER
+    tag = "v" + version
+    with only_one(folder), tempfile.TemporaryDirectory() as d:
+        def current():
+            t = Revision(tag, ask, sha)
+            if tuple((n, b64(k)) for n, k in read_keys(t.keys)) != ORIGINAL_KEYS:
+                raise SystemExit(f"error: {tag} does not have the original update keys")
+            r = release_of(t)
+            if r["draft"] or r["prerelease"] or r.get("immutable"):
+                raise SystemExit(f"error: {tag} must be public and allow renewal")
+            if not any(a["name"] == FILE_NAME and a["state"] == "uploaded" for a in r["assets"]):
+                raise SystemExit(f"error: restore the original signed {FILE_NAME} before renewing")
+            latest = json.loads(ask("release", "view", "--repo", REPO, "--json", "tagName"))["tagName"]
+            if latest != tag:
+                raise SystemExit(f"error: {tag} must be the latest public release and allow renewal")
+            return t, identity(r)
+
+        t, before = current()
+        keys = read_keys(t.keys)
+        for system in RELEASED:
+            download(tag, sha, system, d, ask)
+        path = os.path.join(d, FILE_NAME)
+        ask("release", "download", tag, "--repo", REPO, "--dir", d, "--pattern", FILE_NAME)
+        with open(path, "rb") as f:
+            previous = f.read()
+        verify = openssl_verify(keys)
+        try:
+            old = open_list(previous, verify)
+        except Refused as e:
+            raise SystemExit(f"error: cannot verify the published {FILE_NAME} ({e})") from None
+        log = t.text("CHANGELOG.md")
+        if old["key"] != "current" or previous.partition(b"\n")[2] != make(d, log, version, old["number"], old["date"]):
+            raise ChangedRelease(f"error: the signed {tag} release and the downloads disagree. Do not renew")
+        if (web or served)(FILE_NAME) != previous:
+            raise SystemExit(f"error: the public {FILE_NAME} differs from {tag}. Check the release before renewing")
+        number = int(time.time())
+        if number <= old["number"]:
+            raise SystemExit("error: check the clock before renewing")
+        payload = make(d, log, version, number, today())
+        vault = store()
+        if vault.signers() != keys:
+            raise SystemExit(f"error: the keys of {tag} are not yours")
+        print(f"{payload.decode()}\nOnly renew the existing list for {tag} at {sha}.")
+        if confirm(f"Type {version}: ").strip() != version:
+            raise SystemExit("not signed")
+        if current()[1] != before:
+            raise SystemExit(f"error: {tag} changed during renewal")
+        try:
+            signed = wrap(payload, _pkeyutl(openssl(), vault.current_ed25519(), message(payload), None).stdout)
+            if open_list(signed, verify)["key"] != "current":
+                raise Refused("signature")
+        except (Refused, OSError, subprocess.SubprocessError):
+            raise SystemExit("error: the renewal did not verify with the current key") from None
+        place = os.path.join(folder, f"renew-{tag}-{number}")
+        os.mkdir(place)
+        write(os.path.join(place, "previous.txt"), previous, sync=True)
+        path = os.path.join(place, FILE_NAME)
+        write(path, signed, sync=True)
+        sync_folder(place)
+        sync_folder(folder)
+        print(f"Saved the previous and renewed lists in {place}.")
+        if current()[1] != before:
+            raise SystemExit(f"error: {tag} changed during renewal. Nothing uploaded")
+        ask("release", "upload", tag, path, "--repo", REPO, "--clobber")
+        if (web or served)(FILE_NAME) != signed:
+            raise SystemExit(f"error: the public list does not yet match {path}. Check the download before retrying")
+        print(f"{tag}: renewed {FILE_NAME} and verified its public URL.")
 
 
 def is_served(t, lists, web, wait=time.sleep):
@@ -2963,6 +3055,9 @@ def main():
     a.add_argument("--folder", default=FOLDER, help="where the signed lists are kept (%(default)s)")
     a.add_argument("--no-upload", action="store_true", help="leave the signed lists in this folder")
     a.add_argument("tag")
+    a = sub.add_parser("renew-1.1.1", help="only the unchanged public release at its original commit")
+    a.add_argument("--1password", dest="vault", action="store_true", required=True)
+    a.add_argument("--account")
     a = sub.add_parser("publish")
     a.add_argument("--folder", default=FOLDER, help=argparse.SUPPRESS)
     a.add_argument("tag")
@@ -3012,7 +3107,7 @@ def main():
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
     # A checkout must be ready before contacting GitHub or reading any private input.
     # A standalone copy still checks the tag independently in Tag and Release.
-    if o.cmd == "release":
+    if o.cmd in ("release", "renew-1.1.1"):
         no_core_dumps()
     if o.cmd in ("release", "publish") and os.path.isfile(os.path.join(root, "tools", "release.sh")):
         shipped_keys(root)
@@ -3026,6 +3121,8 @@ def main():
         piped = PipedKeys(sys.stdin.buffer.read()) if o.key == "-" else None
         store = (lambda: OnePassword(o.account)) if o.vault else None
         release(o.tag, piped or o.key, not o.no_upload, confirm=(lambda _: o.tag[1:]) if piped else input, commit=o.commit, folder=o.folder, store=store)
+    elif o.cmd == "renew-1.1.1":
+        renew_111(lambda: OnePassword(o.account))
     elif o.cmd == "publish":
         publish(o.tag, folder=o.folder)
     elif o.cmd == "hand-over":

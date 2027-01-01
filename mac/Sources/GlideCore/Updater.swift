@@ -212,7 +212,8 @@ public enum OldGlide: String, Codable, Sendable {
     case gone
 }
 
-public struct UpdateFailure: Error, Equatable {
+public struct UpdateFailure: LocalizedError, Equatable {
+    public var errorDescription: String? { why }
     /// What the other computer is told.
     public var step: UpdateStep
     /// For the log and, in Settings, for the user.

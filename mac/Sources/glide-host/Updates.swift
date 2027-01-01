@@ -16,7 +16,7 @@ final class AppUpdates: UpdateSystem, @unchecked Sendable {
 
     static func read(_ file: Data?) -> UpdateKeys { UpdateKeys(pairs: file ?? Data()) }
 
-    /// This copy updates itself: it knows both keys, and it isn't the administrator who runs it. If not,
+    /// This copy updates itself: it knows both pairs, and it isn't the administrator who runs it. If not,
     /// it asks nobody anything and touches no update that it finds.
     static let isOn = keys.isComplete && geteuid() != 0
     static let store = UpdateStore(file: HostConfig.dir.appendingPathComponent(UpdateMemory.fileName), second: UpdatePreferences())
@@ -101,7 +101,11 @@ final class AppUpdates: UpdateSystem, @unchecked Sendable {
             unlink(f.zip.path)
             try f.keep(list: text)
             let job = UpdateJob(from: GlideVersion.version, to: list.version, app: Instance.bundlePath, before: Self.standing(), by: asked.viewer, byKey: asked.viewerKey)
-            do { try UpdateHelper.check(f.other, f, job: job, keys: keys.without(updater.memory.withdrawn), requirement: own) } catch { throw UpdateFailure(.badDownload, error.localizedDescription) }
+            do {
+                try UpdateHelper.check(f.other, f, job: job, keys: keys.without(updater.memory.withdrawn), requirement: own)
+            } catch {
+                throw error as? UpdateFailure ?? UpdateFailure(.badDownload, error.localizedDescription)
+            }
             try f.note(job)
         } catch {
             try? f.clear()

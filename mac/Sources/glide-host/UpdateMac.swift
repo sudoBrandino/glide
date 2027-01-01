@@ -231,7 +231,7 @@ final class UpdateHelper: UpdateHands {
     static func checkedList(_ folder: UpdateFolder, job: UpdateJob, keys: UpdateKeys, store: UpdateStore, running: String, now: UInt64) throws -> UpdateList {
         // Read again after Glide quits. A viewer may have lost permission or Glide may have seen a newer list.
         guard let saved = try? store.read() else { throw UpdateFolder.Problem("the settings can’t be read right now") }
-        guard job.by == nil || saved.allowsViewers else { throw UpdateFolder.Problem("paired computers may no longer update Glide here") }
+        guard job.by == nil || saved.allowsViewers else { throw UpdateFailure(.refused, "paired computers may no longer update Glide here") }
         guard let text = folder.list else { throw UpdateFolder.Problem("the list is gone") }
         return try saved.check(prepared: text, version: job.to, keys: keys, running: running, now: now)
     }

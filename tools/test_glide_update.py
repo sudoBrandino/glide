@@ -839,6 +839,112 @@ def test_kept(tmp):
     assert "is newer than v1.2.0" in w.sign(tag, "A", "B") and not w.vault.private
 
 
+def test_renew_111(tmp):
+    """The one pre-switch renewal is tied to the exact public tag, keys, list and downloads."""
+    tag, sha = "v1.1.1", up.OLD_READER[1]
+
+    def pinned():
+        w = World(tmp)
+        w.hub.commits[sha] = w.hub.commits[w.hub.tags[tag]]
+        w.hub.tags[tag] = sha
+        for a in w.hub.release(tag)["assets"]:
+            w.hub.attested.add((a["digest"][7:], tag, sha))
+        return w
+
+    def renew(w, names="AB", **how):
+        w.vault = Vault(*names)
+        return w.do(up.renew_111, store=lambda: up.OnePassword(ask=w.vault), **how)
+
+    w = pinned()
+    before = w.hub.web(OLD)
+    assert not (why := renew(w)), why
+    after = w.hub.web(OLD)
+    assert set(w.hub.lists(tag)) == {OLD} and before != after and not w.hub.runs
+    assert w.vault.private == [("ed25519", "A")]
+    verify = up.openssl_verify(up.read_keys(BARE_FILE))
+    assert up.open_list(after, verify)["key"] == "current"
+    assert up.open_list(after, verify)["number"] == int(now[0])
+    assert way(w.hub, "1.1.1") == (["1.1.1"], "current")
+    assert "complete" in w.sign(tag, "A", "B") and "complete" in w.publish(tag)
+    stops = {
+        "moved tag": lambda w: w.hub.tags.update({tag: "1" * 40}),
+        "other keys": lambda w: w.hub.commits[sha].update({up.KEYS: BARE_FILE.replace(b64(PUB["B"]).encode(), b64(PUB["C"]).encode())}),
+        "a draft": lambda w: w.hub.release(tag).update(draft=True),
+        "immutable": lambda w: w.hub.release(tag).update(immutable=True),
+        "N is out": lambda w: w.hub.build("1.2.0", key_file("A", "B"), w.record, draft=False),
+        "missing list": lambda w: w.hub.put(tag, OLD, None),
+        "damaged list": lambda w: w.hub.put(tag, OLD, b"broken"),
+        "spare": lambda w: w.published("1.1.1", "B", now[0] - DAY),
+        "future": lambda w: w.published("1.1.1", "A", now[0] + DAY),
+        "different public file": lambda w: setattr(w.hub, "web", lambda _: b"different"),
+    }
+    for why, spoil in stops.items():
+        w = pinned()
+        spoil(w)
+        before = w.hub.lists(tag)
+        assert renew(w) and not w.vault.private and w.hub.lists(tag) == before, why
+    for system, build in (("windows-x64", windows_zip), ("macos-universal", mac_zip)):
+        w = pinned()
+        data = build("1.1.1", BARE_FILE + b"# rebuilt\n")
+        w.hub.put(tag, f"Glide-1.1.1-{system}.zip", data)
+        w.hub.attested.add((hashlib.sha256(data).hexdigest(), tag, sha))
+        before = w.hub.lists(tag)
+        assert "Do not renew" in renew(w) and not w.vault.private and w.hub.lists(tag) == before
+    w = pinned()
+    assert "not yours" in renew(w, "AC") and not w.vault.private
+    assert "not signed" in renew(w, typed=["no"]) and not w.vault.private
+
+
+def test_interrupted_draft(tmp):
+    """Each surviving signed list constrains a second computer. An unusable local copy needs repair."""
+    for left in (OLD, NEW):
+        w = World(tmp)
+        tag = w.draft("1.2.0", "AB")
+        assert not w.sign(tag, "A", "B")
+        w.hub.put(tag, NEW if left == OLD else OLD, None)
+        before = w.hub.lists(tag)
+        data = windows_zip("1.2.0", key_file("A", "B") + b"# rebuilt\n")
+        w.hub.put(tag, "Glide-1.2.0-windows-x64.zip", data)
+        w.hub.attested.add((hashlib.sha256(data).hexdigest(), tag, w.hub.tags[tag]))
+        w.folder = tempfile.mkdtemp(dir=tmp)
+        why = w.sign(tag, "A", "B")
+        assert left in why and "new version number" in why and not w.vault.private and not w.questions, why
+        assert w.hub.lists(tag) == before
+    # The two oldest names are carried forward unchanged. Only the middle
+    # generation still has a signature on the rebuilt release.
+    w = World(tmp)
+    w.out(w.draft("1.2.0", "AB"), "A", "B")
+    w.out(w.draft("1.3.0", "BC"), "B", "C")
+    tag = w.draft("1.4.0", "CD")
+    now[0] += 3600
+    assert not w.sign(tag, "C", "D")
+    w.hub.put(tag, "glide-update-4.txt", None)
+    before = w.hub.lists(tag)
+    data = windows_zip("1.4.0", key_file("C", "D") + b"# rebuilt\n")
+    w.hub.put(tag, "Glide-1.4.0-windows-x64.zip", data)
+    w.hub.attested.add((hashlib.sha256(data).hexdigest(), tag, w.hub.tags[tag]))
+    w.folder = tempfile.mkdtemp(dir=tmp)
+    why = w.sign(tag, "C", "D")
+    assert "glide-update-3.txt" in why and "new version number" in why, why
+    assert not w.vault.private and not w.questions and w.hub.lists(tag) == before
+
+    for case in ("missing", "damaged", "old", "future"):
+        w = World(tmp)
+        tag = w.draft("1.2.0", "AB")
+        assert not w.sign(tag, "A", "B")
+        before = w.hub.lists(tag)
+        saved = os.path.join(w.folder, f"{tag}-{int(now[0])}", "new", NEW)
+        if case == "missing":
+            os.unlink(saved)
+        elif case == "damaged":
+            up.write(saved, b"broken")
+        else:
+            now[0] += up.MAX_AGE + DAY if case == "old" else -up.MAX_AHEAD - DAY
+        why = w.sign(tag, "A", "B")
+        assert "cannot reuse" in why and "restore" in why and "new version number" not in why, (case, why)
+        assert not w.vault.private and not w.questions and w.hub.lists(tag) == before
+
+
 def test_publish(tmp):
     """`publish` stops if any one thing in the draft isn't right, before it starts a check. And after the check, if one byte has changed."""
     w = World(tmp)
@@ -1226,7 +1332,7 @@ def test_format(tmp):
     return len(bad)
 
 
-TESTS = {f.__name__: f for f in (test_format, test_shipped_keys, test_incomplete_pairs, test_release, test_other_ways, test_breaking_off, test_breaking_off_a_renewal, test_sync, test_kept, test_publish, test_key_changes, test_programs)}
+TESTS = {f.__name__: f for f in (test_format, test_shipped_keys, test_incomplete_pairs, test_release, test_other_ways, test_breaking_off, test_breaking_off_a_renewal, test_sync, test_kept, test_renew_111, test_interrupted_draft, test_publish, test_key_changes, test_programs)}
 
 
 def main():

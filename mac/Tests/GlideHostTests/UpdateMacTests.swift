@@ -187,7 +187,9 @@ import Testing
         try check()
         m.fromViewers = false
         try store.save(m)
-        #expect(throws: UpdateFolder.Problem.self) { try check() }
+        let refusal = UpdateFailure(.refused, "paired computers may no longer update Glide here")
+        #expect(throws: refusal) { try check() }
+        #expect(refusal.localizedDescription == refusal.why)
         job.by = nil // Local and older job files omit the field.
         try folder.note(job)
         try check()
