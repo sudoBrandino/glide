@@ -46,7 +46,7 @@ final class IdentityProofTests: XCTestCase {
         XCTAssertNil(failed.key(for: v))
         let key = try signer(v, fail: true) { lines.append($0) }
         XCTAssertEqual(lines.filter { $0.contains("created") }.count, 1)
-        let route = SessionProofs.viewer(target, at: try directory(), signer: key) { lines.append($0) }
+        let route = SessionProofs.viewer(at: try directory(), signer: key) { lines.append($0) }
         var live = false
         let exchange = ProofExchange(route: route, h: Data(count: 32), viewer: v, host: h, localHost: false) { live }
         XCTAssertThrowsError(try exchange.make(.viewer))
@@ -85,6 +85,81 @@ final class IdentityProofTests: XCTestCase {
         }
     }
 
+    /// Leave the host known only by its saved name. The loopback address is new on the next dial.
+    private func knownHost(_ mock: MockHost) throws -> (ComputerStore, Data) {
+        let first = Client(mock, identity: viewer)
+        XCTAssertTrue(first.pair(), mock.log)
+        first.link.close()
+        first.link.queue.sync {}
+        let key = try XCTUnwrap(first.store.load().pinnedKey(for: first.target))
+        XCTAssertNil(first.store.update { c in
+            c.forget(first.target)
+            c.add(name: "Studio", address: target.display)
+            c.pin(target, key: key, name: "Studio", at: Date())
+        })
+        return (first.store, key)
+    }
+
+    func testLearnsAndChecksOnFirstVisitToAnotherAddress() throws {
+        let mock = try MockHost(["--pair", "60", "--pair-confirm", "yes", "--identity", "A"])
+        let (store, key) = try knownHost(mock)
+        let lock = NSLock()
+        var work: [SessionProofs.Work] = []
+        let local = SessionSigner(enabled: true, observe: { step in lock.withLock { work.append(step) } }) {
+            try $0.sign($1, context: $2)
+        }
+        local.prepare(x: v, new: true, log: { XCTFail($0) }) {
+            try OwnSigningKey.file(beside: store.url, role: .viewer, xPublic: v)
+        }
+        let address = ViewerTarget(host: "127.0.0.1", port: mock.port)
+        func visit(_ expected: [SessionProofs.Work], _ sentence: String) throws -> Data {
+            let before = try store.load()
+            XCTAssertNil(before.pinnedKey(for: address))
+            XCTAssertTrue(before.knownKeys(for: address).contains(key))
+            lock.withLock { work.removeAll() }
+            let c = Client(mock, identity: viewer, store: store, signer: local)
+            defer { c.link.close(); c.link.queue.sync {} }
+            XCTAssertTrue(until(10) { c.frames > 0 }, "\(mock.log) \(c.log)")
+            XCTAssertFalse(c.phases.contains(.pairing))
+            XCTAssertEqual(lock.withLock { work }, expected)
+            XCTAssertEqual(try store.load().pinnedKey(for: address), key)
+            let text = try XCTUnwrap(local.viewerDetails(address, at: store.url))
+            XCTAssertTrue(text.contains(sentence), text)
+            XCTAssertFalse(text.contains("couldn't be saved"), text)
+            let entry = try XCTUnwrap(ViewerConfig.peerIdentity(for: key, at: store.url))
+            XCTAssertFalse(entry.required)
+            return entry.mldsa65
+        }
+
+        let saved = try visit([.signAndSelfCheck, .hash, .verify, .save], "saved in this session")
+        XCTAssertNil(store.update { $0.forgetUnused(address) })
+        XCTAssertEqual(try visit([.signAndSelfCheck, .hash, .verify], "both keys were checked"), saved)
+        let different = Data(repeating: 7, count: 32)
+        XCTAssertNil(store.update { c in
+            c.forgetUnused(address)
+            c.removeIdentity(for: key)
+            XCTAssertTrue(try c.identityKeys.learn(key, hash: different))
+        })
+        XCTAssertEqual(try visit([.signAndSelfCheck, .hash], "different second key"), different)
+    }
+
+    func testKnownHostThatForgotUsStillPinsTheNewAddressBeforeRetry() throws {
+        let mock = try MockHost(["--pair", "60", "--pair-confirm", "yes", "--identity", "A"])
+        let (store, key) = try knownHost(mock)
+        // This viewer key isn't in the host's pairing list.
+        let other = Key()
+        let c = Client(mock, identity: other, store: store, signer: try signer(other.publicKey.rawRepresentation))
+        defer { c.link.close() }
+        XCTAssertTrue(until(10) { if case .retrying = c.state.overlay.card { return true }; return false }, mock.log)
+        XCTAssertTrue(mock.log.contains("unknown viewer"), mock.log)
+        XCTAssertEqual(try store.load().pinnedKey(for: c.target), key)
+        mock.stop()
+        try mock.run() // The identity mock generates a new host key each time it starts.
+        XCTAssertTrue(until(10) { c.state.keyChanged }, "\(mock.log) \(c.log)")
+        XCTAssertFalse(c.phases.contains(.pairing))
+        XCTAssertEqual(try store.load().pinnedKey(for: c.target), key)
+    }
+
     func testViewerReconnectsAfterSigningFaultWithoutPairing() throws {
         let mock = try MockHost(["--pair", "60", "--pair-confirm", "yes", "--identity", "A"])
         let first = Client(mock, identity: viewer)
@@ -115,6 +190,35 @@ final class IdentityProofTests: XCTestCase {
         XCTAssertNil(try ViewerConfig.peerIdentity(for: x, at: first.store.url))
     }
 
+    func testLearningRequiresTheSamePairingThroughoutTheExchange() throws {
+        let store = ComputerStore(directory: try directory())
+        let route = SessionProofs.viewer(at: store.url, signer: try signer(v), log: { _ in })
+        let remote = SessionProofs.viewer(at: store.url, signer: try signer(h), log: { _ in })
+        func pair() {
+            XCTAssertNil(store.update { $0.pin(target, key: h, name: "", at: Date()) })
+        }
+        pair()
+        let transcript = Data(count: 32)
+        func check(_ during: () -> Void) throws {
+            let local = ProofExchange(route: route, h: transcript, viewer: v, host: h, localHost: false) { true }
+            let peer = ProofExchange(route: remote, h: transcript, viewer: v, host: h, localHost: true) { true }
+            let sender = IdentityProof.Sender.host(viewerHash: try local.make(.viewer).hash)
+            let reply = try peer.make(sender)
+            during()
+            XCTAssertEqual(try local.receive(reply.frame, from: sender), reply.hash)
+            XCTAssertEqual(local.outcome, .one)
+            XCTAssertNil(try ViewerConfig.peerIdentity(for: h, at: store.url))
+        }
+        try check { XCTAssertNil(store.update { $0.forget(target) }) }
+        XCTAssertTrue(try store.load().pairedKeys.isEmpty)
+        try check {} // Never paired during this exchange.
+        pair()
+        try check {
+            XCTAssertNil(store.update { $0.forget(target) })
+            pair()
+        }
+    }
+
     func testPairingSnapshotAndDeadline() throws {
         let url = try directory().appendingPathComponent("viewer.json")
         func pair() throws {
@@ -122,7 +226,7 @@ final class IdentityProofTests: XCTestCase {
                 $0.pin(target, key: h, name: "", at: Date(timeIntervalSince1970: 123))
             }
         }
-        let route = SessionProofs.viewer(target, at: url, signer: try signer(v), log: { _ in })
+        let route = SessionProofs.viewer(at: url, signer: try signer(v), log: { _ in })
         let read = try XCTUnwrap(route.snapshot)
         XCTAssertThrowsError(try read(h))
         try pair()
@@ -133,7 +237,7 @@ final class IdentityProofTests: XCTestCase {
         let hash = Data(repeating: 19, count: 32)
         let delayed = ProofExchange(route: route, h: Data(count: 32), viewer: v, host: h, localHost: false) { true }
         let sender = IdentityProof.Sender.host(viewerHash: try delayed.make(.viewer).hash)
-        let remote = SessionProofs.viewer(target, at: url, signer: try signer(h), log: { _ in })
+        let remote = SessionProofs.viewer(at: url, signer: try signer(h), log: { _ in })
         let host = ProofExchange(route: remote, h: Data(count: 32), viewer: v, host: h, localHost: true) { true }
         try pair() // even identical file contents must invalidate a checked proof
         let response = try host.make(sender)
@@ -207,9 +311,9 @@ final class IdentityProofTests: XCTestCase {
         let url = try directory().appendingPathComponent("viewer.json")
         try ConfigFile.update(url, defaults: { ViewerConfig() }) { $0.pin(target, key: h, name: "", at: Date()) }
         var work: [SessionProofs.Work] = [], lines: [String] = []
-        var route = SessionProofs.viewer(target, at: url, signer: try signer(v)) { lines.append($0) }
+        var route = SessionProofs.viewer(at: url, signer: try signer(v)) { lines.append($0) }
         route.observe = { work.append($0) }
-        let remote = SessionProofs.viewer(target, at: url, signer: try signer(h), log: { _ in })
+        let remote = SessionProofs.viewer(at: url, signer: try signer(h), log: { _ in })
         let transcript = Data(count: 32)
         let checker = ProofExchange(route: route, h: transcript, viewer: v, host: h, localHost: false) { true }
         let peer = ProofExchange(route: remote, h: transcript, viewer: v, host: h, localHost: true) { true }
@@ -268,7 +372,7 @@ final class IdentityProofTests: XCTestCase {
     }
 
     func testViewerProofTimeIncludesHelloAndDoesNotRestartTheClock() throws {
-        let route = SessionProofs.viewer(target, at: try directory(), signer: try signer(v), log: { _ in })
+        let route = SessionProofs.viewer(at: try directory(), signer: try signer(v), log: { _ in })
         let ch = channel(route, key: v, deadline: 5)
         var now: TimeInterval = 4
         ch.clock = { now }
@@ -293,7 +397,7 @@ final class IdentityProofTests: XCTestCase {
     }
 
     func testPeerAndLocalTimeouts() throws {
-        let route = SessionProofs.viewer(target, at: try directory(), signer: try signer(v), log: { _ in })
+        let route = SessionProofs.viewer(at: try directory(), signer: try signer(v), log: { _ in })
         let ch = channel(route, key: v, deadline: 5)
         var now: TimeInterval = 1
         ch.clock = { now }
@@ -350,8 +454,8 @@ final class IdentityProofTests: XCTestCase {
             let recv = RecordCipher(key: SymmetricKey(data: try XCTUnwrap(keys.recv.key)))
             let transcript = try hs.handshakeHash + bytes(vector.viewer_x) + bytes(vector.host_x)
             let viewerX = try bytes(vector.viewer_x), hostX = try bytes(vector.host_x)
-            var atHost = SessionProofs.viewer(target, at: repository, signer: hostSigner, log: { _ in })
-            var atViewer = SessionProofs.viewer(target, at: repository, signer: viewerSigner, log: { _ in })
+            var atHost = SessionProofs.viewer(at: repository, signer: hostSigner, log: { _ in })
+            var atViewer = SessionProofs.viewer(at: repository, signer: viewerSigner, log: { _ in })
             let other = Data(repeating: 0xff, count: 32)
             let stored = PeerIdentity(mldsa65: other, required: false)
             var hostEntry = vector.at_host == "stored" ? stored : nil

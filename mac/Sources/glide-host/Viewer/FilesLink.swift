@@ -203,7 +203,7 @@ final class FilesLink {
         let ways = usualOnly ? [] : DirectWay.ways(to: target, first: dial.first, in: config, networks: Wake.networks()).filter { !noWay.contains($0.target.pinKey) }
         guard !ways.isEmpty else { return false }
         let r = WayRace(ways.map { WayRace.Lane($0) }, queue: net, identity: identity, name: Host.current().localizedName ?? "Mac", pin: key,
-                        proofs: .viewer(target, at: ViewerPaths.config, log: viewerLog), log: { viewerLog("files: \($0)") })
+                        proofs: .viewer(at: ViewerPaths.config, log: viewerLog), log: { viewerLog("files: \($0)") })
         race = r
         r.onFailed = { [weak self] w in DispatchQueue.main.async { _ = self?.noWay.insert(w.target.pinKey) } }
         net.async { [weak self] in
@@ -397,7 +397,7 @@ final class FilesLink {
         guard now == attempt, state == .connecting, let ch = channel else { return }
         waitForHello(ch, now, other: true)
         guard let pin = (try? ViewerStore.load())?.pinnedKey(for: target) else { return stop("This Mac isn't paired with \(label) any more.") }
-        ch.performHandshake(identity: identity, proofs: .viewer(target, at: ViewerPaths.config, log: viewerLog),
+        ch.performHandshake(identity: identity, proofs: .viewer(at: ViewerPaths.config, log: viewerLog),
                             name: Host.current().localizedName ?? "Mac", pinned: pin, requestPairing: false, requireOpenPairingWindow: true) { [weak self] r in
             DispatchQueue.main.async { self?.shaken(now, r) }
         }

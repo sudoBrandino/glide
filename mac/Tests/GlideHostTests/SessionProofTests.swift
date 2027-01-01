@@ -41,7 +41,7 @@ extension SessionBusyTests {
             var config = ViewerConfig()
             config.pin(target, key: host.key.publicKey.rawRepresentation, name: "host", at: Date())
             try ConfigFile.write(config, to: viewerFile)
-            return .viewer(target, at: viewerFile, signer: viewerSigner, log: { [log] line in log.with { $0.append(line) } })
+            return .viewer(at: viewerFile, signer: viewerSigner, log: { [log] line in log.with { $0.append(line) } })
         }
 
         deinit { try? FileManager.default.removeItem(at: folder) }

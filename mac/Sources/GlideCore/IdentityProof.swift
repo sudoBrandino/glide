@@ -72,9 +72,9 @@ public struct SessionProofs {
         return Self(validate: true, signer: signer, snapshot: { try C.snapshot(for: $0, at: url, paired: paired) }, log: log, observe: signer.observe)
     }
 
-    package static func viewer(_ target: ViewerTarget, at url: URL, signer: SessionSigner = .viewer, log: @escaping (String) -> Void) -> Self {
+    package static func viewer(at url: URL, signer: SessionSigner = .viewer, log: @escaping (String) -> Void) -> Self {
         ordinary(signer, config: ViewerConfig.self, url: url, paired: { config, key in
-            config.pinnedKey(for: target) == key
+            config.pairedKeys.contains(key)
         }, log: log)
     }
 
