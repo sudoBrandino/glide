@@ -452,7 +452,9 @@ try {
     }
 
     Install 'killed'
-    Check 'the helper proves the new version' (Wait-For { (Get-Phase) -eq 'proving' -and (Get-Helper) } 60) (Get-Phase)
+    # The helper records proving before starting the new app. This case needs a
+    # live app to restart the helper. The sign-in cases below stop both processes.
+    Check 'the helper proves the new version' (Wait-For { (Get-Phase) -eq 'proving' -and (Get-Helper) -and (Get-Glide) } 60) (Get-Phase)
     Check 'the next sign-in would go on with it' ("$(Get-Value $once 'GlideUpdate')".Contains("$dir\.update\run\Glide.exe")) (Get-Value $once 'GlideUpdate')
     $first = @(Get-Helper)[0].Id
     Stop-Process -Id $first -Force
