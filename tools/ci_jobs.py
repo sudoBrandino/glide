@@ -42,7 +42,7 @@ MAC_TOOLS = ["packaging/macos/", "packaging/mdm/", "packaging/homebrew/", "tools
              "tools/make-host-app.sh", "tools/notarize.sh", "tools/test-install.sh", "tools/test-login-item.sh",
              "tools/test-mac-sign.sh", "tools/test_mac_packaging.py"]
 MAC = ["mac/", "install.sh", *MAC_TOOLS]
-# windows/build.rs compiles the same verifier for every Rust app target.
+# windows/build.rs compiles the same wrapper for every Rust app target.
 MLDSA = "mac/Sources/GlideCore/CGlideMLDSA/"
 # On Linux only: the modules are `cfg(target_os = "linux")`.
 LINUX = ["windows/src/linux/", "windows/src/host/linux/", "windows/src/host/uinput.rs", "windows/src/viewer/joysticks.rs",
@@ -80,11 +80,12 @@ SKIPS = {
 }
 # Read after all, by a test in the job named.
 READS = {
+    "mac": ["mac/Tests/CGlideMLDSA/bench.c"],
     "rust": [MLDSA, "brand/tokens.json", "mac/Package.swift", "packaging/windows/wix/"],  # ui/theme.rs, secure/mod.rs, secure/rights.rs
     "linux": [MLDSA, "brand/app-icons/glide-app-icon-windows.svg",  # packaging/linux/arch/PKGBUILD
               "windows/src/host/win/encoder_state.rs", "windows/src/win/usb_setup.rs"],  # clippy: tests/host_encoder.rs, firewall.rs
     "windows": [MLDSA, "mac/Tests/GlideHostTests/Streams/", "packaging/windows/wix/"],  # host/win/sharp_tests.rs, secure/rights.rs
-    "exes": [MLDSA],
+    "exes": [MLDSA, "mac/Tests/CGlideMLDSA/bench.c"],
 }
 RUNS = {
     "secure": [*SECURE, MLDSA, "windows/Cargo.toml", "windows/Cargo.lock", "windows/build.rs", "windows/rust-toolchain.toml",
