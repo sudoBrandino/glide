@@ -522,6 +522,23 @@ mod tests {
     const YES: Access = Access { mine: |_| true, private: |p| fs::create_dir(p), like: |_, _| Ok(()) };
 
     #[test]
+    fn recovery_keeps_the_old_viewer_signing_requirement_without_a_listener() {
+        let d = installed("viewer");
+        let p = Place::new(&d.0, YES);
+        let mut j = job();
+        j.before.viewer_mldsa65 = Some(crate::util::hex(&Sha256::digest(b"viewer public key")));
+        let mut j = p.prepare("list", &files(), j, &go).unwrap();
+        p.swap(&mut j, &go).unwrap();
+        let mut recovered = p.job().unwrap();
+        let now = Standing { version: recovered.to.clone(), ..Default::default() };
+        let why = super::super::proof::wrong(&recovered.before, &now, &recovered.to).unwrap();
+        assert!(why.contains("viewer"));
+        p.undo(&mut recovered, &why, &go).unwrap();
+        assert_eq!(whole(&d), Found::Old);
+        assert_eq!(p.job().unwrap().why, Some(why));
+    }
+
+    #[test]
     fn there_and_back() {
         let d = installed("both");
         let start = state(&d);

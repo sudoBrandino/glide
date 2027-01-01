@@ -135,6 +135,13 @@ pub enum Loaded {
     Ephemeral,
 }
 
+/// The updater must not create a missing identity or enable session proofs.
+#[cfg(any(windows, test))]
+pub(crate) fn existing_public(dir: &Path) -> Option<[u8; 32]> {
+    let blob = zeroize::Zeroizing::new(std::fs::read(identity_path(dir)).ok()?);
+    Some(Identity::from_slice(&unseal(&blob).ok()?)?.public())
+}
+
 /// Load the identity from `dir`, creating it on first use. An existing file that can't be
 /// read/decrypted is an error (never silently replaced: that would unpair the viewer).
 pub fn load_or_create(dir: Option<&Path>) -> Result<(Identity, Loaded), String> {
