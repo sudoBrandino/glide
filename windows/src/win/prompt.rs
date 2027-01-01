@@ -334,18 +334,21 @@ mod tests {
         Prompt { heading: "Allow this?".into(), middle: Middle::Code("123 456".into()), answers: vec![("Allow".into(), Kind::Primary)], no: "Cancel".into(), guarded: true, ..Default::default() }
     }
 
-    /// Runs `f` with the window titled `title` once it is there.
+    /// FindWindowW can find the hidden window while it still has its trial
+    /// height. ui_window measures the content and fixes the size before showing it.
     fn with(title: &'static str, f: impl FnOnce(HWND) + Send + 'static) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
             for _ in 0..200 {
                 std::thread::sleep(Duration::from_millis(25));
                 // SAFETY: plain query.
                 if let Ok(h) = unsafe { FindWindowW(w!("GlideWindow"), &HSTRING::from(title)) } {
-                    std::thread::sleep(Duration::from_millis(150));
-                    return f(h);
+                    // SAFETY: plain query on the window we just found.
+                    if unsafe { IsWindowVisible(h) }.as_bool() {
+                        return f(h);
+                    }
                 }
             }
-            panic!("no window");
+            panic!("window {title} was never shown");
         })
     }
 

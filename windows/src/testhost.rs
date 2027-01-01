@@ -126,7 +126,9 @@ pub fn serve_with(mut s: TcpStream, cfg: &HostCfg, stream: impl FnOnce(TcpStream
     };
     let reject = |s: &mut TcpStream, send: &mut dyn FnMut(&mut TcpStream, HostMsg), code: u8| {
         send(s, HostMsg::AuthResult { code });
-        let _ = s.shutdown(std::net::Shutdown::Both);
+        // A pinned viewer sends ClientHello with msg3. Drain it as the real
+        // host does so a reset cannot wipe out the rejection on Windows.
+        crate::host::auth::close_gracefully(s);
         Outcome::Rejected(code)
     };
     let mut paired_now = false;
