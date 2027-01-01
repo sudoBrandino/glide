@@ -89,6 +89,9 @@ function Wait-ForGlide([int[]]$Previous) {
         return $all.ProcessId
     } while ((Get-Date) -lt $end)
     $all | Format-List ProcessId, SessionId, CommandLine | Out-Host
+    foreach ($log in 'app.log', 'host.log') {
+        Get-Content "$config\Glide\$log" -Tail 25 -ErrorAction SilentlyContinue | Out-Host
+    }
     throw 'no new background Glide and listening host'
 }
 
@@ -108,14 +111,18 @@ try {
     if ((Get-ItemPropertyValue $marker Ready) -ne 1) { throw 'missing install commit' }
     $config = "$env:SystemDrive\glide-msi-$([guid]::NewGuid())"
     New-Item -ItemType Directory $config | Out-Null
+    icacls $config /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*$($account.SID.Value):(OI)(CI)M" | Out-Null
+    if ($LASTEXITCODE) { throw 'cannot grant test account access to its folder' }
     $tools = Join-Path $PSScriptRoot '..\..\tools'
     $key = python -I -c 'import sys; sys.path.insert(0,sys.argv[1]); import probe_viewer as p; print(p.gn.raw_pub(p.load_key(sys.argv[2])).hex())' $tools "$work\viewer.key"
     if ($LASTEXITCODE -or $key -notmatch '^[a-f0-9]{64}$') { throw 'cannot prepare the loopback viewer' }
     $pair = @{ name = 'Test viewer'; key = $key; paired = '2026-01-01T00:00:00Z' }
     @{ bind = '127.0.0.1'; pairedViewers = @($pair); allowControl = $true } | ConvertTo-Json -Depth 4 | Set-Content "$config\host.json"
-    icacls $config /grant "*$($account.SID.Value):(OI)(CI)M" | Out-Null
-    if ($LASTEXITCODE) { throw 'cannot grant test account access to its folder' }
-    $environment = @{ GLIDE_CONFIG_DIR = $config; LOCALAPPDATA = $config; APPDATA = $config; TEMP = $config; TMP = $config; GLIDE_NO_PARENT_CONSOLE = '1' }
+    # Start-Process can pass the runner's profile paths to the new user.
+    $environment = @{
+        GLIDE_CONFIG_DIR = $config; LOCALAPPDATA = $config; APPDATA = $config
+        TEMP = $config; TMP = $config; GLIDE_NO_PARENT_CONSOLE = '1'
+    }
     $app = Start-Process $exe -Environment $environment -Credential $as -LoadUserProfile -WorkingDirectory (Split-Path $exe) -ArgumentList '--background' -PassThru
     $session = $app.SessionId
     $before = Wait-ForGlide @()
