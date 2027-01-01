@@ -136,8 +136,7 @@ impl Pairing {
         let map = fields.entry(FIELD).or_insert_with(|| Value::Object(Map::new())).as_object_mut().ok_or("invalid identity map")?;
         map.insert(hex(&self.peer), serde_json::json!({"mldsa65": hex(&hash), "required": false}));
         let text = match &self.settings {
-            Settings::Host(c) => serde_json::to_string_pretty(c).map_err(|_| "cannot encode host settings")? + "
-",
+            Settings::Host(c) => serde_json::to_string_pretty(c).map_err(|_| "cannot encode host settings")? + "\n",
             Settings::Viewer(c) => crate::config::to_json(c),
         };
         in_time(until)?;

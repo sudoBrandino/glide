@@ -758,37 +758,44 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, via: Via) -
         let _ = send(s, &mut sealer, &HostMsg::AuthResult { code: AUTH_BUSY });
         return Err(Failure::Busy);
     }
-    let transcript = Transcript { h: est.handshake_hash, viewer: vkey, host: ctx.identity.public() };
     let reply = if let Some(signer) = signer.filter(|_| exchange) {
         let Some(slot) = ProofSlot::take(ctx) else {
             return Err(reject(&mut sealer, AUTH_BUSY));
         };
         proof::in_time(until).map_err(Failure::LocalProof)?;
+        let transcript = Transcript { h: est.handshake_hash, viewer: vkey, host: ctx.identity.public() };
         let pairing = signer.pairing(Role::Host, vkey);
+        proof::in_time(until).map_err(Failure::LocalProof)?;
         let Incoming::Proof(frame) = proof::receive(Deadline { s, until }, &mut opener, Role::Viewer).map_err(err)? else {
             return Err(err("expected viewer proof"));
         };
         let hash = signer.check(&transcript, &frame, pairing, Role::Host, until).map_err(Failure::LocalProof)?;
         // A may ignore the signature, never an unpair or a policy change.
-        if paused() || ctx.slot.managed_busy() {
-            return Err(reject(&mut sealer, AUTH_BUSY));
-        }
         let Some(saved) = ctx.trust.name_of(&vkey) else {
             return Err(reject(&mut sealer, AUTH_UNKNOWN_VIEWER));
         };
         name = saved;
-        Some((signer, hash, slot))
+        proof::in_time(until).map_err(Failure::LocalProof)?;
+        let reply = move |sealer: &mut Sealer| -> Result<(), Failure> {
+            let _slot = slot;
+            let frame = signer.sign(&transcript, Some(hash), until).map_err(Failure::LocalProof)?;
+            write_handshake(s, &sealer.seal(&frame), until).map_err(err)?;
+            proof::in_time(until).map_err(Failure::LocalProof)
+        };
+        if paused() || ctx.slot.managed_busy() {
+            reply(&mut sealer)?;
+            return Err(reject(&mut sealer, AUTH_BUSY));
+        }
+        Some(reply)
     } else {
         None
     };
     let pt = read_record(s, &mut opener, hello_until, PREAUTH_MAX_RECORD).map_err(|e| err(format!("waiting for ClientHello: {e}")))?;
     let hello = Hello::decode(&pt).map_err(err)?;
-    if let Some((signer, hash, _slot)) = reply {
+    if let Some(reply) = reply {
         // Every answer, including files refusals and a late busy in the
         // session slot, uses the next counter after this proof.
-        let frame = signer.sign(&transcript, Some(hash), until).map_err(Failure::LocalProof)?;
-        write_handshake(s, &sealer.seal(&frame), until).map_err(err)?;
-        proof::in_time(until).map_err(Failure::LocalProof)?;
+        reply(&mut sealer)?;
     }
     super::log(&format!("conn {id}: authenticated session handshake revision {revision}"));
     Ok((sealer, opener, vkey, name, hello, paired_now, grant, rtt, revision))

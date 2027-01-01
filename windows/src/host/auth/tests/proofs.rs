@@ -177,3 +177,45 @@ fn signing_failure_after_offer_is_local_and_sticky() {
     assert!(run(&h, &a).0.is_ok());
     assert_eq!(work(&h.identity), [1, 1, 1, 1]);
 }
+
+#[test]
+fn viewer_signing_failure_ends_this_attempt() {
+    let (h, a, _) = peers();
+    a.identity.signer().unwrap().fail_sign.store(true, Relaxed);
+    let (viewer, host) = run(&h, &a);
+    assert!(matches!(viewer.err(), Some(ConnectError::SigningFailed)));
+    assert!(ConnectError::SigningFailed.is_final());
+    assert!(host.is_err());
+    assert_eq!(work(&h.identity), [0; 4]);
+    assert!(a.identity.signer().is_none());
+}
+
+#[test]
+fn invalid_entry_is_left_intact() {
+    let (h, a, dir) = peers();
+    let p = dir.join(trust::CONFIG_FILE);
+    let mut c = trust::HostConfig::load(&p).unwrap();
+    c.extra.insert("identityKeys".into(), serde_json::json!({crate::util::hex(&a.identity.public()): {"required": true}}));
+    c.save(&p).unwrap();
+    let before = std::fs::read(&p).unwrap();
+    assert!(run(&h, &a).0.is_ok());
+    assert_eq!(work(&h.identity), [1, 1, 0, 1]);
+    assert_eq!(std::fs::read(p).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_save_after_check_still_answers_the_hello() {
+    let (mut h, a, dir) = peers();
+    let path = dir.join(format!("{}.json", "a".repeat(240)));
+    std::fs::copy(dir.join(trust::CONFIG_FILE), &path).unwrap();
+    let old = std::fs::read(&path).unwrap();
+    // The settings and lock names fit, but the temporary file exceeds NAME_MAX.
+    let c = Arc::get_mut(&mut h).unwrap();
+    c.trust = TrustStore::new(Some(path.clone()), HostConfig::default());
+    let key = crate::mldsa::SigningKey::from_seed(&mut [3; 32]).unwrap();
+    c.identity.proofs = Some(Arc::new(proof::Proofs::new(key, path.clone())));
+    assert!(run(&h, &a).0.is_ok());
+    assert_eq!(work(&h.identity), [1, 1, 1, 1]);
+    assert_eq!(std::fs::read(path).unwrap(), old);
+}

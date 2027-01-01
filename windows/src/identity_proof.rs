@@ -164,7 +164,6 @@ impl Proofs {
         }
     }
 
-
     pub(crate) fn sign(&self, t: &Transcript, viewer_hash: Option<Key>, until: Instant) -> Result<Vec<u8>, &'static str> {
         in_time(until)?;
         let role = if viewer_hash.is_some() { Role::Host } else { Role::Viewer };
@@ -198,14 +197,17 @@ impl Proofs {
     /// nor a bad signature can revoke or replace a saved entry.
     pub(crate) fn check(&self, t: &Transcript, frame: &[u8], pairing: Option<Pairing>, local: Role, until: Instant) -> Result<Key, &'static str> {
         in_time(until)?;
-        let public: &[u8; mldsa::PUBLIC] = frame[2..2 + mldsa::PUBLIC].try_into().unwrap();
+        if frame.len() != BODY - TAG_LEN || frame[0] != PROOF {
+            return Err("expected identity proof");
+        }
+        let public = &frame[2..2 + mldsa::PUBLIC];
         let hash = Sha256::digest(public).into();
         #[cfg(test)]
         self.counts.hashes.fetch_add(1, Ordering::Relaxed);
         let saved = pairing.as_ref().and_then(|p| p.entry);
         if saved.is_some_and(|e| e.mldsa65 != hash) {
             local.log("peer signing key changed, keeping saved key");
-            return Ok(hash);
+            return in_time(until).map(|()| hash);
         }
         let (sender, viewer_hash) = match local {
             Role::Host => (Role::Viewer, None),
@@ -237,13 +239,14 @@ mod tests {
     use crate::crypto::Sealer;
 
     #[test]
-    fn disabled_start_does_not_touch_the_directory() {
-        let dir = crate::cloud::store::temp_dir("off").join("absent");
-        let mut id = Identity::generate();
-        id.start_proofs(&dir, Role::Host, false);
-        id.start_proofs(&dir, Role::Viewer, false);
-        assert!(id.proofs.is_none());
-        assert!(!dir.exists());
+    fn startup_switch_controls_both_roles_and_disk() {
+        let dir = crate::cloud::store::temp_dir("switch");
+        for role in [Role::Host, Role::Viewer] {
+            let mut id = Identity::generate();
+            id.start_proofs(&dir, role, false);
+            assert_eq!(id.signer().is_some(), ENABLED);
+        }
+        assert_eq!(dir.read_dir().unwrap().count(), if ENABLED { 2 } else { 0 });
     }
 
     #[test]

@@ -672,6 +672,8 @@ pub enum ConnectError {
     Io(std::io::Error),
     Crypto(CryptoError),
     Protocol(String),
+    /// Do not let another route silently retry without the announced key.
+    SigningFailed,
     /// Only the type byte of an out-of-order record is safe to show.
     UnexpectedMessage { expected: &'static str, tag: u8 },
     Handshake(HsError),
@@ -775,7 +777,7 @@ impl ConnectError {
             Self::PairingFailed(s) if s == "the host closed the connection" => "host disconnected during pairing".into(),
             Self::PairingFailed(s) if s.contains("doesn't match its commitment") => "pairing commitment mismatch".into(),
             Self::PairingFailed(_) => "pairing failed".into(),
-            Self::UnexpectedMessage { .. } | Self::PairingCancelled | Self::HostPairingClosed
+            Self::SigningFailed | Self::UnexpectedMessage { .. } | Self::PairingCancelled | Self::HostPairingClosed
             | Self::Handshake(_) | Self::Crypto(_) | Self::HostIsV1 | Self::ClosedBeforeHandshake => self.to_string(),
         }
     }
@@ -785,7 +787,7 @@ impl ConnectError {
     /// the same Mac on another address would not change it (and would spend another of the
     /// host's failed-attempt slots), so `try_substitutes` doesn't fall through on these.
     pub fn is_final(&self) -> bool {
-        matches!(self, ConnectError::Rejected(_) | ConnectError::PairingCancelled | ConnectError::PairingFailed(_))
+        matches!(self, ConnectError::SigningFailed | ConnectError::Rejected(_) | ConnectError::PairingCancelled | ConnectError::PairingFailed(_))
     }
 
     /// Nothing answered: the computer may be off or asleep. A refused connection is an answer.
@@ -827,6 +829,7 @@ impl ConnectError {
             },
             ConnectError::Handshake(HsError::BadMagic { .. }) => format!("The service at {host} doesn't appear to be Glide. Check the address and port"),
             ConnectError::Handshake(_) | ConnectError::Crypto(_) => format!("Couldn't establish a secure connection to {host}. Verify the address and update Glide on both computers"),
+            ConnectError::SigningFailed => "Could not sign this viewer’s identity proof. Restart Glide to try the signing key again".into(),
             ConnectError::Protocol(_) | ConnectError::UnexpectedMessage { .. } => format!("Unexpected response from {host}. Check the port and make sure Glide is up to date on both computers"),
             ConnectError::HostIsV1 => {
                 format!("{host} uses Glide v1. Update Glide there")
@@ -884,6 +887,7 @@ impl std::fmt::Display for ConnectError {
             ConnectError::Resolve(s) => write!(f, "cannot resolve {s}"),
             ConnectError::Io(e) => write!(f, "{e}"),
             ConnectError::Crypto(e) => write!(f, "{e}"),
+            ConnectError::SigningFailed => write!(f, "identity signing failed"),
             ConnectError::Protocol(s) => write!(f, "{s}"),
             ConnectError::UnexpectedMessage { expected, tag } => write!(f, "expected {expected}, got message type 0x{tag:02x}"),
             ConnectError::Handshake(e) => write!(f, "{e}"),
@@ -1375,7 +1379,14 @@ impl Connection {
             let t = Transcript { h: est.handshake_hash, viewer: auth.identity.public(), host: host_key };
             proof::in_time(preauth).map_err(proof_error)?;
             let entry = signer.pairing(Role::Viewer, host_key);
-            let frame = signer.sign(&t, None, preauth).map_err(proof_error)?;
+            let frame = signer.sign(&t, None, preauth).map_err(|reason| {
+                if auth.identity.signer().is_none() {
+                    turn.give_up();
+                    ConnectError::SigningFailed
+                } else {
+                    proof_error(reason)
+                }
+            })?;
             out.extend(sealer.seal(&frame));
             Some((signer, t, entry))
         } else {
