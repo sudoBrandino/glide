@@ -1249,7 +1249,7 @@ pub(crate) fn session_thread(mut s: Session) {
             let st = s.platform.store().lock().unwrap();
             (st.config.pinned_key_or(&shared.pin_target, shared.pin_fallback.as_deref()), st.config.known_keys(&shared.pin_target))
         };
-        let auth = Auth {
+        let mut auth = Auth {
             kind: crate::net::SessionKind::Ordinary,
             identity: connector.identity.clone(),
             name: hello_name(&connector.hello),
@@ -1329,7 +1329,7 @@ pub(crate) fn session_thread(mut s: Session) {
                     }
                 }
                 let ts = cached_tailscale(s, &mut ts_cache);
-                both_round(s, addr, listener.as_ref(), &auth, &hello, &mut backoff, &refused, ts, &skip_substitute, &mut elsewhere)
+                both_round(s, addr, listener.as_ref(), &mut auth, &hello, &mut backoff, &refused, ts, &skip_substitute, &mut elsewhere)
             }
         };
         if attempt.shows_it_is_awake() {
@@ -1573,6 +1573,32 @@ fn cached_tailscale<'a>(s: &Session, cache: &'a mut Option<(Instant, Option<crat
     cache.as_ref().and_then(|(_, st)| st.as_ref())
 }
 
+/// A failed first visit has no Connection to carry the known key back. Wait for the
+/// handshake to return before writing settings so proof learning can finish first.
+fn usual_handshake(
+    stream: std::net::TcpStream,
+    auth: &mut Auth,
+    hello: &ClientMsg,
+    turn: &crate::net::Turn,
+    store: &Mutex<Store>,
+) -> Result<Connection, ConnectError> {
+    let known = std::cell::Cell::new(None);
+    let progress = |step| {
+        if let crate::net::Progress::Known(key, port) = step {
+            known.set(Some((key, port)));
+        }
+    };
+    let result = Connection::handshake(stream, auth, hello, crate::net::HANDSHAKE_TIMEOUT, &progress, None, turn);
+    if let (Err(_), Some((key, port))) = (&result, known.get()) {
+        let mut st = store.lock().unwrap();
+        st.update(|c| _ = c.recognize(&auth.target, &key, port));
+        // A Tailscale substitute can fall through to the saved address in this same dial.
+        auth.pinned = st.config.pinned_key(&auth.target);
+        auth.known = st.config.known_keys(&auth.target);
+    }
+    result
+}
+
 /// TCP connect (within `timeout`, the peer's Tailscale address first when enabled, then the
 /// saved address) + handshake (`net::dial_candidates`). A paired computer that isn't there is called
 /// through its meeting point too, if there is one.
@@ -1615,15 +1641,17 @@ fn dial(
     };
     let raced_local = !vpn_fallbacks.is_empty();
     let slow = Arc::new(AtomicBool::new(false));
-    let connect = {
-        let (auth, hello, slow) = (auth.clone(), hello.clone(), slow.clone());
-        move |stream, turn: &crate::net::Turn| {
-            Connection::from_stream_in_turn(stream, &auth, &hello, turn).inspect_err(|e| {
-                if e.slow_connection() {
-                    slow.store(true, Ordering::Relaxed);
-                }
-            })
+    let note_slow = {
+        let slow = slow.clone();
+        move |e: &ConnectError| {
+            if e.slow_connection() {
+                slow.store(true, Ordering::Relaxed);
+            }
         }
+    };
+    let connect = {
+        let (auth, hello, note_slow) = (auth.clone(), hello.clone(), note_slow.clone());
+        move |stream, turn: &crate::net::Turn| Connection::from_stream_in_turn(stream, &auth, &hello, turn).inspect_err(&note_slow)
     };
     let direct = {
         let (connect, answered) = (connect.clone(), answered.clone());
@@ -1636,12 +1664,15 @@ fn dial(
             Ok(conn)
         }
     };
-    let usual = {
-        let (connect, pin, skip_substitute, answered) = (connect.clone(), auth.pinned, skip_substitute.clone(), answered.clone());
+    let mut usual = {
+        let (mut auth, hello, platform) = (auth.clone(), hello.clone(), s.platform.clone());
+        let (pin, skip_substitute, answered) = (auth.pinned, skip_substitute.clone(), answered.clone());
         let addr = addr.to_string();
         move |turn: &crate::net::Turn| {
             use crate::find_again::{try_names, worth_looking, NAME_TIMEOUT};
-            let mut handshake = |s| connect(s, turn);
+            let mut handshake = |s| {
+                usual_handshake(s, &mut auth, &hello, turn, platform.store()).inspect_err(&note_slow)
+            };
             let mut skip = skip_substitute.load(Ordering::Relaxed);
             let before = crate::net::try_substitutes(&candidates, timeout, &mut skip, &mut handshake);
             // Not when the substitute only came too late.
@@ -1844,7 +1875,7 @@ fn both_round(
     s: &Session,
     addr: &str,
     listener: Option<&std::net::TcpListener>,
-    auth: &Auth,
+    auth: &mut Auth,
     hello: &ClientMsg,
     backoff: &mut peers::Backoff,
     refused: &dyn Fn(String),
@@ -1867,6 +1898,10 @@ fn both_round(
         Err(e @ ConnectError::Away { .. }) => e,
         Err(e) => return Attempt::DialFailed(e),
     };
+    // A substitute may have proved a known key before the saved address failed to connect.
+    if listener.is_some() && auth.pinned.is_none() {
+        auth.pinned = s.platform.store().lock().unwrap().config.pinned_key_or(&auth.target, shared.pin_fallback.as_deref());
+    }
     match listener {
         Some(l) => match accept_round(s, l, auth, hello, backoff, Some(BOTH_ACCEPT_WAIT), refused) {
             Attempt::Again if !shared.paused.load(Ordering::Relaxed) => Attempt::NoAnswer(no_answer),
@@ -2922,21 +2957,36 @@ mod tests {
         }
     }
 
-    /// One pairing per computer: at another address its key is known, and it says so.
-    #[test]
-    fn a_known_computer_at_a_new_address_needs_no_pairing() {
+    mod known_host;
+
+    fn known_computer(proofs: bool) -> Rig {
         let host = TcpListener::bind("127.77.4.1:0").unwrap();
         let new = host.local_addr().unwrap().to_string();
-        let (host_id, viewer_id) = (Identity::generate(), Identity::generate());
+        let (mut host_id, mut viewer_id) = (Identity::generate(), Identity::generate());
         let dir = crate::cloud::store::temp_dir("viewer-known");
         let mut store = Store::open(Some(dir.clone())).0;
         store.pin_host("10.0.0.5:7420", &host_id.public(), "studio.local").unwrap();
         store.update(|c| c.connections.push(crate::connections::SavedConnection { id: "c1".into(), name: "Studio".into(), address: "10.0.0.5".into(), ..Default::default() }));
-        let mut r = Rig::on(host, &new, host_id.clone(), viewer_id, dir, false);
+        if proofs {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            host_id.load_proofs(&dir, crate::own_key::Role::Host, true);
+            viewer_id.load_proofs(&dir, crate::own_key::Role::Viewer, true);
+        }
+        Rig::on(host, &new, host_id, viewer_id, dir, false)
+    }
+
+    /// One pairing per computer: at another address its key is known, and it says so.
+    #[test]
+    fn a_known_computer_at_a_new_address_needs_no_pairing() {
+        let mut r = known_computer(false);
         r.start();
         let out = serve_with(r.host.accept().unwrap().0, &r.cfg(true), |s, _, _| {
             r.until("connected", |r| r.seen().iter().any(|e| e == "connected"));
-            assert_eq!(r.desk.store.lock().unwrap().config.pinned_key(&new), Some(host_id.public()));
+            assert_eq!(r.desk.store.lock().unwrap().config.pinned_key(&r.shared.pin_target), Some(r.host_id.public()));
             assert_eq!(r.shared.just_known.lock().unwrap().as_deref(), Some("This is Studio, already paired."));
             assert!(r.shared.just_paired.lock().unwrap().is_none());
             r.shared.quit();

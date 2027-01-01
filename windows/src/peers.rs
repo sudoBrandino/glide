@@ -590,6 +590,7 @@ impl PreAuthDeadline {
             Progress::Answered => g.answered = true,
             Progress::Proofs(extra) => g.end += extra,
             Progress::Pairing => g.done = true,
+            Progress::Known(..) => {} // Inbound connections have no known addresses.
         }
     }
 

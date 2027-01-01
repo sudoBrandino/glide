@@ -1014,6 +1014,9 @@ pub(crate) fn read_host_key(stream: &mut TcpStream, hs: &mut ViewerHandshake, pr
 pub(crate) enum Progress {
     Answered,
     Proofs(Duration),
+    /// A computer paired at another address proved its key in msg2.
+    #[cfg_attr(not(any(windows, test, all(target_os = "linux", feature = "linux-desktop"))), expect(dead_code, reason = "only the desktop viewer recognizes other addresses"))]
+    Known([u8; 32], Option<u16>),
     Pairing,
 }
 
@@ -1416,6 +1419,9 @@ impl Connection {
         // Who may call this computer isn't about an address: only the pin counts there.
         let known = if inbound.is_none() { &auth.known } else { &Default::default() };
         let verdict = crate::pins::judge(&host_key, auth.pinned.as_ref(), known, auth.request_pairing);
+        if verdict == crate::pins::Verdict::Known && auth.kind == SessionKind::Ordinary {
+            progress(Progress::Known(host_key, stream.peer_addr().ok().map(|p| p.port())));
+        }
         if let (crate::pins::Verdict::Refused, Some(pinned)) = (verdict, auth.pinned) {
             // Abort before msg3: an impostor learns nothing about this viewer.
             let _ = stream.shutdown(Shutdown::Both);
