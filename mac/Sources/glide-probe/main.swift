@@ -348,7 +348,7 @@ struct ProbeConfig: IdentityConfig, ConfigKeys {
     }
     enum CodingKeys: String, CodingKey, CaseIterable { case key, pins, saved = "identityKeys" }
     init(key: String) { self.key = key }
-    init(from decoder: Decoder) throws {
+    init(from decoder: Swift.Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         key = try c.decode(String.self, forKey: .key)
         pins = try c.decode([String: String].self, forKey: .pins)
