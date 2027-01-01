@@ -111,13 +111,21 @@ impl Directory {
         let folder = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(dir)?;
         let m = folder.metadata()?;
         // SAFETY: geteuid takes no arguments.
-        if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o022 != 0 {
+        if m.uid() != unsafe { libc::geteuid() } {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        // Keep the default Glide folder private. An override or a symlink can
-        // name a directory also used by other programs.
-        if m.mode() & 0o077 != 0 && dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("glide")) && !dir.is_symlink() {
-            folder.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        // A default Glide directory can start as 0755 or 0775 depending on umask.
+        // Only tighten it if the name still points directly to this directory.
+        if m.mode() & 0o077 != 0
+            && dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("glide"))
+            && dir.symlink_metadata().is_ok_and(|entry| entry.dev() == m.dev() && entry.ino() == m.ino())
+        {
+            folder.set_permissions(std::fs::Permissions::from_mode(m.mode() & 0o700))?;
+        }
+        // A linked folder or arbitrary override can also serve other programs.
+        // Do not chmod those, but never use a directory writable by others.
+        if folder.metadata()?.mode() & 0o022 != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
         Ok(Self(folder))
     }
