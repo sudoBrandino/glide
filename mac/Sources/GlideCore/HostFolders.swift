@@ -149,6 +149,11 @@ public final class HostFolders: @unchecked Sendable {
         return plain.prefix(OwnSigningKey.prefix.count).lowercased() == OwnSigningKey.prefix
     }
 
+    // An entry ends where its name does. Don't copy the whole d_name field.
+    private static func entryName(_ entry: UnsafePointer<dirent>) -> String {
+        String(cString: UnsafeRawPointer(entry).advanced(by: MemoryLayout<dirent>.offset(of: \.d_name)!).assumingMemoryBound(to: CChar.self))
+    }
+
     /// Is this some Glide's folder with keys in it?
     private static func hasKeys(_ dir: String) -> Bool {
         guard let n = parts(dir).last, n.compare("glide", options: .caseInsensitive) == .orderedSame else { return false }
@@ -156,10 +161,7 @@ public final class HostFolders: @unchecked Sendable {
         guard let d = opendir(dir) else { return false }
         defer { closedir(d) }
         while let entry = readdir(d) {
-            let name = withUnsafePointer(to: &entry.pointee.d_name) {
-                String(cString: UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self))
-            }
-            if signingKey(name) { return true }
+            if signingKey(entryName(entry)) { return true }
         }
         return false
     }
@@ -389,8 +391,7 @@ public final class HostFolders: @unchecked Sendable {
                 if errno != 0, listed == 0 { return (Refused.because(errno).status, []) }
                 break
             }
-            // Not a copy of the whole field: an entry ends where its name does.
-            let name = String(cString: UnsafeRawPointer(e).advanced(by: MemoryLayout<dirent>.offset(of: \.d_name)!).assumingMemoryBound(to: CChar.self))
+            let name = Self.entryName(e)
             guard name != ".", name != "..", let (kind, st) = look.entry(dir, name, hidden: flags & FolderMessage.hidden != 0) else { continue }
             if listed == listedMax { return give(dir.real).map { (FileStatus.tooLarge, $0) } ?? (FileStatus.io, []) }
             let shown = Self.shown(name), long = 23 + shown.utf8.count

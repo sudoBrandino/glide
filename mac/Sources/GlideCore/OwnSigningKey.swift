@@ -72,9 +72,13 @@ package struct OwnSigningKey {
 extension OwnSigningKey {
     /// A separate generic password under the viewer's existing service. Never update
     /// an item, even if it is locked, malformed or unavailable on this device.
+    package static func keychain(xPublic: Data) throws -> Self {
+        try keychain(xPublic: xPublic, copy: SecItemCopyMatching, insert: SecItemAdd)
+    }
+
     static func keychain(xPublic: Data,
-                         copy: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus = SecItemCopyMatching,
-                         insert: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus = SecItemAdd) throws -> Self {
+                         copy: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus,
+                         insert: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus) throws -> Self {
         let account = try name(.viewer, xPublic)
         let query: [CFString: Any] = [kSecClass: kSecClassGenericPassword,
                                      kSecAttrService: "dev.getglide.ios.identity", kSecAttrAccount: account]
