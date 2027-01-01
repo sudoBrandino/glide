@@ -87,7 +87,7 @@ pub(crate) struct Pairing {
     file: File,
     path: std::path::PathBuf,
     peer: Key,
-    settings: Settings,
+    role: Role,
     pub(crate) entry: Option<PeerIdentity>,
 }
 
@@ -96,13 +96,12 @@ enum Settings {
     Viewer(Box<crate::config::Config>),
 }
 
-impl Pairing {
-    pub(crate) fn read(path: &Path, role: Role, peer: Key) -> io::Result<Self> {
+impl Settings {
+    fn read(mut file: &File, role: Role, peer: Key) -> io::Result<(Self, Option<PeerIdentity>)> {
         use std::io::Read;
-        let mut file = File::open(path)?;
         let mut text = String::new();
         file.read_to_string(&mut text)?;
-        let (settings, entry) = match role {
+        Ok(match role {
             Role::Host => {
                 let c = crate::host::trust::HostConfig::parse(&text).map_err(|_| invalid())?;
                 if !c.is_paired(&peer) {
@@ -119,33 +118,51 @@ impl Pairing {
                 let entry = read(&c.extra, &peer)?;
                 (Settings::Viewer(Box::new(c)), entry)
             }
-        };
-        Ok(Self { file, path: path.to_owned(), peer, settings, entry })
+        })
+    }
+}
+
+impl Pairing {
+    pub(crate) fn read(path: &Path, role: Role, peer: Key) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let (_, entry) = Settings::read(&file, role, peer)?;
+        Ok(Self { file, path: path.to_owned(), peer, role, entry })
     }
 
-    pub(crate) fn save(mut self, hash: Key, until: Instant) -> Result<(), &'static str> {
+    pub(crate) fn save(self, hash: Key, until: Instant) -> Result<(), &'static str> {
         use crate::identity_proof::in_time;
         in_time(until)?;
         if self.entry.is_some() {
             return Err("keeping saved key");
         }
-        let (ext, fields) = match &mut self.settings {
-            Settings::Host(c) => ("json.lock", &mut c.extra),
-            Settings::Viewer(c) => ("lock", &mut c.extra),
+        let ext = match self.role {
+            Role::Host => "json.lock",
+            Role::Viewer => "lock",
         };
-        let map = fields.entry(FIELD).or_insert_with(|| Value::Object(Map::new())).as_object_mut().ok_or("invalid identity map")?;
-        map.insert(hex(&self.peer), serde_json::json!({"mldsa65": hex(&hash), "required": false}));
-        let text = match &self.settings {
-            Settings::Host(c) => serde_json::to_string_pretty(c).map_err(|_| "cannot encode host settings")? + "\n",
-            Settings::Viewer(c) => crate::config::to_json(c),
-        };
-        in_time(until)?;
         let _lock = try_lock(&self.path.with_extension(ext)).map_err(|_| "cannot lock settings")?.ok_or("settings busy")?;
         let id = |f: &File| crate::files::file_id(f, &f.metadata().ok()?);
         let current = File::open(&self.path).map_err(|_| "cannot reopen settings")?;
         if id(&current).is_none_or(|n| Some(n) != id(&self.file)) {
             return Err("settings changed");
         }
+        in_time(until)?;
+        // An editor can change the contents without replacing the file.
+        // Recheck the pairing and preserve any such edits under the writer lock.
+        let (mut settings, entry) = Settings::read(&current, self.role, self.peer).map_err(|_| "pairing or settings unavailable")?;
+        if entry.is_some() {
+            return Err("keeping saved key");
+        }
+        in_time(until)?;
+        let fields = match &mut settings {
+            Settings::Host(c) => &mut c.extra,
+            Settings::Viewer(c) => &mut c.extra,
+        };
+        let map = fields.entry(FIELD).or_insert_with(|| Value::Object(Map::new())).as_object_mut().ok_or("invalid identity map")?;
+        map.insert(hex(&self.peer), serde_json::json!({"mldsa65": hex(&hash), "required": false}));
+        let text = match &settings {
+            Settings::Host(c) => serde_json::to_string_pretty(c).map_err(|_| "cannot encode host settings")? + "\n",
+            Settings::Viewer(c) => crate::config::to_json(c),
+        };
         in_time(until)?;
         let tmp = crate::host::trust::write_new_private(&self.path, text.as_bytes()).map_err(|_| "cannot stage identity")?;
         // sync_all may have consumed the remaining budget. Never queue a
@@ -225,6 +242,37 @@ mod tests {
             assert!(current.entry.is_none());
             assert!(current.save([1; 32], Instant::now()).is_err());
             assert!(Pairing::read(path, role, X).unwrap().entry.is_none());
+        }
+    }
+
+    #[test]
+    fn learning_respects_in_place_edits_during_verification() {
+        let (viewer, _host) = paired("edited-proof");
+        let v = viewer.path().unwrap();
+        let h = v.with_file_name(trust::CONFIG_FILE);
+        let until = Instant::now() + std::time::Duration::from_secs(5);
+        for (path, role) in [(&h, Role::Host), (&v, Role::Viewer)] {
+            let mut edited = file(path);
+            let old = Pairing::read(path, role, X).unwrap();
+            fs::write(path, "{}").unwrap();
+            assert!(old.save([1; 32], until).is_err());
+            assert_eq!(file(path), json!({}));
+
+            fs::write(path, edited.to_string()).unwrap();
+            let old = Pairing::read(path, role, X).unwrap();
+            edited[FIELD] = json!({hex(&X): {"mldsa65": HASH, "required": true}});
+            fs::write(path, edited.to_string()).unwrap();
+            assert_eq!(old.save([1; 32], until), Err("keeping saved key"));
+            assert_eq!(file(path), edited);
+
+            edited.as_object_mut().unwrap().remove(FIELD);
+            fs::write(path, edited.to_string()).unwrap();
+            let old = Pairing::read(path, role, X).unwrap();
+            edited["later"] = json!([42]);
+            fs::write(path, edited.to_string()).unwrap();
+            old.save([1; 32], until).unwrap();
+            assert_eq!(file(path)["later"], json!([42]));
+            assert_eq!(Pairing::read(path, role, X).unwrap().entry.unwrap().mldsa65, [1; 32]);
         }
     }
 

@@ -61,6 +61,49 @@ fn ordinary_and_files_learn_once_and_skip_a_changed_key() {
 }
 
 #[test]
+fn reverse_connection_proves_both_keys_without_pairing() {
+    let (h, a, _) = peers();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let ctx = h.clone();
+    let host = thread::spawn(move || answer_hello(TcpStream::connect(address).unwrap(), address.ip(), &ctx));
+    let (s, peer) = listener.accept().unwrap();
+    let viewer = Connection::from_stream_timeout(s, &a, &hello(), PREAUTH_TIMEOUT, &|| panic!("unexpected pairing"), Some(peer.ip())).unwrap();
+    viewer.stop();
+    assert!(!host.join().unwrap().unwrap().1);
+    assert_eq!(work(&h.identity), [1; 4]);
+    assert_eq!(work(&a.identity), [1; 4]);
+}
+
+#[test]
+fn racing_routes_exchange_proofs_only_on_the_winner() {
+    let (h, a, _) = peers();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let ctx = h.clone();
+    let hosts = thread::spawn(move || {
+        // Hold the replies until the usual route and both fallbacks have connected.
+        let routes: Vec<_> = (0..3).map(|_| listener.accept().unwrap()).collect();
+        let handles: Vec<_> = routes.into_iter().map(|(s, peer)| {
+            let ctx = ctx.clone();
+            thread::spawn(move || answer_hello(s, peer.ip(), &ctx))
+        }).collect();
+        handles.into_iter().map(|h| h.join().unwrap()).filter(Result::is_ok).count()
+    });
+    let turn = Arc::new(crate::net::Turn::default());
+    let shared = turn.clone();
+    let auth = a.clone();
+    let connect = move |addr: &str| Connection::from_stream_in_turn(TcpStream::connect(addr)?, &auth, &hello(), &shared);
+    let fallback = connect.clone();
+    let viewer = crate::direct_way::race_fallbacks(vec![address.clone(); 2], &turn, fallback, move || connect(&address)).unwrap();
+    viewer.stop();
+    assert_eq!(hosts.join().unwrap(), 1);
+    assert!(turn.is_over());
+    assert_eq!(work(&h.identity), [1; 4]);
+    assert_eq!(work(&a.identity), [1; 4]);
+}
+
+#[test]
 fn stranger_pairing_and_managed_bridge_do_no_proof_work() {
     let (h, mut a, _) = peers();
     let stranger = viewer_auth(&Identity::generate(), a.pinned, TestUi::new(true));

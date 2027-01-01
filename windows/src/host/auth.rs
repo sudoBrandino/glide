@@ -766,7 +766,11 @@ fn accept_inner(s: &TcpStream, peer: IpAddr, ctx: &HostCtx, id: u64, via: Via) -
         let transcript = Transcript { h: est.handshake_hash, viewer: vkey, host: ctx.identity.public() };
         let pairing = signer.pairing(Role::Host, vkey);
         proof::in_time(until).map_err(Failure::LocalProof)?;
-        let Incoming::Proof(frame) = proof::receive(Deadline { s, until }, &mut opener, Role::Viewer).map_err(err)? else {
+        let Incoming::Proof(frame) = proof::receive(Deadline { s, until }, &mut opener, Role::Viewer).map_err(|e| match e {
+            proof::ReceiveError::Io(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => err("viewer proof timed out"),
+            proof::ReceiveError::Io(e) => err(format!("reading viewer proof: {e}")),
+            proof::ReceiveError::Protocol(reason) => err(reason),
+        })? else {
             return Err(err("expected viewer proof"));
         };
         let hash = signer.check(&transcript, &frame, pairing, Role::Host, until).map_err(Failure::LocalProof)?;
@@ -1258,22 +1262,26 @@ mod tests {
         let c2 = ctx.clone();
         let h = thread::spawn(move || {
             let (s, peer) = l.accept().unwrap();
-            accept(s, peer.ip(), &c2).map(|mut au| {
-                assert_eq!((au.handshake_version, au.hello.version), (HFS_VERSION, 2));
-                let cfg =
-                    crate::protocol::VideoConfig { width: 1920, height: 1080, codec: crate::protocol::Codec::H264, chroma: 0, color: 0, scale: 1.5 };
-                let m = HostMsg::ServerHello { version: 2, host_name: "WIN-PC".into(), config: cfg };
-                (&au.stream).write_all(&au.sealer.seal(&m.encode())).unwrap();
-                // Keep the socket open until the viewer has read it.
-                let _ = au.opener.read_record(&mut au.stream, &mut Vec::new());
-                (au.viewer_name, au.paired_now)
-            })
+            answer_hello(s, peer.ip(), &c2)
         });
         let r = Connection::connect(&addr.to_string(), a, hello);
         if let Ok(c) = &r {
             c.stop();
         }
         (r, h.join().unwrap())
+    }
+
+    fn answer_hello(s: TcpStream, peer: IpAddr, ctx: &HostCtx) -> Result<(String, bool), Failure> {
+        accept(s, peer, ctx).map(|mut au| {
+            assert_eq!((au.handshake_version, au.hello.version), (HFS_VERSION, 2));
+            let cfg =
+                crate::protocol::VideoConfig { width: 1920, height: 1080, codec: crate::protocol::Codec::H264, chroma: 0, color: 0, scale: 1.5 };
+            let m = HostMsg::ServerHello { version: 2, host_name: "WIN-PC".into(), config: cfg };
+            (&au.stream).write_all(&au.sealer.seal(&m.encode())).unwrap();
+            // Keep the socket open until the viewer has read it.
+            let _ = au.opener.read_record(&mut au.stream, &mut Vec::new());
+            (au.viewer_name, au.paired_now)
+        })
     }
 
     /// A connection for files goes through the same door as one for the screen (§15.1): whatever the host's state, both

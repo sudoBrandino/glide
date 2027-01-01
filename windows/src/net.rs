@@ -1101,6 +1101,24 @@ fn read_host_record(opener: &mut Opener, mut reader: impl Read, buf: &mut Vec<u8
     Ok((msg, buf[0]))
 }
 
+fn proof_error(reason: &'static str) -> ConnectError {
+    crate::viewer_log!("identity: {reason}");
+    match reason {
+        proof::DEADLINE => ConnectError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, reason)),
+        _ => ConnectError::Protocol(reason.into()),
+    }
+}
+
+fn read_host_proof(reader: impl Read, opener: &mut Opener) -> Result<Incoming, ConnectError> {
+    proof::receive(reader, opener, Role::Host).map_err(|e| match e {
+        proof::ReceiveError::Io(e) => {
+            crate::viewer_log!("identity: reading host proof failed ({})", io_reason(&e));
+            ConnectError::Io(e)
+        }
+        proof::ReceiveError::Protocol(reason) => proof_error(reason),
+    })
+}
+
 fn unexpected_host_message(expected: &'static str, tag: u8) -> ConnectError {
     ConnectError::UnexpectedMessage { expected, tag }
 }
@@ -1358,10 +1376,6 @@ impl Connection {
         }
         // Until this returns.
         let _turn = turn.take()?;
-        let proof_error = |e: &'static str| {
-            crate::viewer_log!("identity: {e}");
-            ConnectError::Protocol(e.into())
-        };
         if proof::ENABLED || auth.identity.proofs.is_some() {
             proof::negotiated(info.version, info.flags, 0).map_err(proof_error)?;
         }
@@ -1487,7 +1501,7 @@ impl Connection {
         }
 
         if let Some((signer, transcript, entry)) = exchange {
-            match proof::receive(timed(&mut reader, preauth), &mut opener, Role::Host).map_err(proof_error)? {
+            match read_host_proof(timed(&mut reader, preauth), &mut opener)? {
                 Incoming::Refusal(code) => return Err(ConnectError::Rejected(code)),
                 Incoming::Proof(frame) => {
                     if turn.is_over() {
@@ -1871,6 +1885,28 @@ pub(crate) mod tests {
             pairing: ui,
             inbound_pairing: Arc::new(|| true),
         }
+    }
+
+    #[test]
+    fn host_proof_io_failures_still_allow_network_fallback() {
+        use std::io::ErrorKind;
+        struct Failed(ErrorKind);
+        impl Read for Failed {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(self.0.into())
+            }
+        }
+        let mut open = Opener::new(&[0; 32]);
+        for kind in [ErrorKind::ConnectionReset, ErrorKind::TimedOut, ErrorKind::WouldBlock] {
+            for prefix in [&[][..], &(2 + crate::crypto::TAG_LEN as u32).to_le_bytes()[..]] {
+                let reader = prefix.chain(Failed(kind));
+                let error = read_host_proof(reader, &mut open).err().unwrap();
+                assert!(error.nobody_there());
+                assert!(matches!(error, ConnectError::Io(e) if e.kind() == kind));
+            }
+        }
+        assert!(matches!(proof_error(proof::in_time(Instant::now()).unwrap_err()), ConnectError::Io(e) if e.kind() == ErrorKind::TimedOut));
+        assert!(matches!(read_host_proof(&[0; 4][..], &mut open), Err(ConnectError::Protocol(_))));
     }
 
     #[test]

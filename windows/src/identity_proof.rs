@@ -48,7 +48,7 @@ impl Identity {
             }
         };
         if how == own_key::Loaded::Created && !new_x {
-            role.log("created a signing key for an existing device key");
+            role.log("created a signing key for this device key");
         }
         let file = match role {
             Role::Viewer => crate::config::CONFIG_FILE,
@@ -118,27 +118,34 @@ pub(crate) enum Incoming {
     Refusal(u8),
 }
 
+pub(crate) enum ReceiveError {
+    Io(std::io::Error),
+    Protocol(&'static str),
+}
+
 /// Check the prefix before allocating, then the phase-specific type. Do not
 /// teach the general message decoder to accept AuthResult 6.
-pub(crate) fn receive(mut r: impl Read, opener: &mut Opener, from: Role) -> Result<Incoming, &'static str> {
+pub(crate) fn receive(mut r: impl Read, opener: &mut Opener, from: Role) -> Result<Incoming, ReceiveError> {
     let mut prefix = [0; 4];
-    r.read_exact(&mut prefix).map_err(|_| "reading identity proof length failed or timed out")?;
+    r.read_exact(&mut prefix).map_err(ReceiveError::Io)?;
     let n = u32::from_le_bytes(prefix) as usize;
     if n != BODY && !(from == Role::Host && n == 2 + TAG_LEN) {
-        return Err("wrong identity proof length");
+        return Err(ReceiveError::Protocol("wrong identity proof length"));
     }
     let mut body = vec![0; n];
-    r.read_exact(&mut body).map_err(|_| "reading identity proof failed or timed out")?;
-    opener.open_in_place(&mut body).map_err(|_| "identity record failed to decrypt")?;
+    r.read_exact(&mut body).map_err(ReceiveError::Io)?;
+    opener.open_in_place(&mut body).map_err(|_| ReceiveError::Protocol("identity record failed to decrypt"))?;
     match body.as_slice() {
         [crate::protocol::MSG_AUTH_RESULT, code @ 1..=REFUSED] => Ok(Incoming::Refusal(*code)),
         [PROOF, ..] if n == BODY => Ok(Incoming::Proof(body)),
-        _ => Err("expected identity proof"),
+        _ => Err(ReceiveError::Protocol("expected identity proof")),
     }
 }
 
+pub(crate) const DEADLINE: &str = "identity proof deadline exceeded";
+
 pub(crate) fn in_time(until: Instant) -> Result<(), &'static str> {
-    if Instant::now() >= until { Err("identity proof deadline exceeded") } else { Ok(()) }
+    if Instant::now() >= until { Err(DEADLINE) } else { Ok(()) }
 }
 
 #[cfg(test)]
