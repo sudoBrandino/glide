@@ -281,6 +281,20 @@ import Testing
         #expect(try p.read() == ["b"])
     }
 
+    @Test func updateWithoutTheSigningCheck() throws {
+        let reply = #"health {"accessibility":false,"allow":true,"key":"aa","login":false,"paired":2,"port":7421,"screenRecording":false,"version":"1.1.1"}"#
+        var now = try #require(UpdateStanding(reply: reply))
+        #expect(!now.checksSigningKeys)
+        let saved = #"{"phase":"proving","from":"1.1.0","to":"1.1.1","app":"Glide.app","before":{"allow":true,"key":"aa","paired":2,"port":7421,"hostMLDSA65":"h","viewerMLDSA65":"v"}}"#
+        let job = try JSONDecoder().decode(UpdateJob.self, from: Data(saved.utf8))
+        #expect(now.wrong(before: job.before, version: job.to) == nil)
+        now.port = 0
+        #expect(now.wrong(before: job.before, version: job.to)?.contains("listen") == true)
+        now.port = 7421
+        now.checksSigningKeys = true
+        #expect(now.wrong(before: job.before, version: job.to)?.contains("host") == true)
+    }
+
     @Test func updateReopensOnlyUsableSigningKeys() throws {
         let fm = FileManager.default
         defer { try? fm.removeItem(at: dir) }
@@ -295,6 +309,7 @@ import Testing
         let saved = try JSONEncoder().encode(job)
         #expect(!String(decoding: saved, as: UTF8.self).contains("MLDSA65"))
         #expect(!empty.reply.contains("MLDSA65"))
+        #expect(UpdateStanding(reply: empty.reply)?.checksSigningKeys == true)
         #expect(!fm.fileExists(atPath: dir.path))
         let x = try ViewerIdentity.loadOrCreate(at: viewer).publicKey.rawRepresentation
         #expect(snapshot() == empty)
@@ -339,6 +354,7 @@ import Testing
         let reply = try #require(Instance.handle("health", showSetup: {}, quit: { _ in }))
         let s = try #require(UpdateStanding(reply: reply))
         #expect(s.version == GlideVersion.version)
+        #expect(s.checksSigningKeys)
     }
 
     @Test func theHelperTakesOnlyAnUpdatesFolder() throws {

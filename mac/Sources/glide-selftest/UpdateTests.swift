@@ -907,7 +907,7 @@ private final class FakeMac: UpdateHands {
         s.version = v
         if v != "1.0.0", v != "1.1.0" { s.port = 0 }
         if isNew, kind == .forgets { s.paired = 0 }
-        if isNew, kind == .lostViewerKey { s.viewerMLDSA65 = nil }
+        if isNew, kind == .lostViewerKey { s.checksSigningKeys = true; s.viewerMLDSA65 = nil }
         return s
     }
     func locked(out s: UpdateStanding) -> String? {

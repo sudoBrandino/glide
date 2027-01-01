@@ -536,12 +536,13 @@ mod tests {
     fn recovery_keeps_the_old_viewer_signing_requirement_without_a_listener() {
         let d = installed("viewer");
         let p = Place::new(&d.0, YES);
-        let mut j = job();
-        j.before.viewer_mldsa65 = Some(crate::util::hex(&Sha256::digest(b"viewer public key")));
+        // A job from before the capability field still requires its saved hash.
+        let j: Job = serde_json::from_str(r#"{"phase":"ready","from":"1.0.0","to":"1.1.0","files":[],"args":[],
+            "before":{"viewer_mldsa65":"viewer"}}"#).unwrap();
         let mut j = p.prepare("list", &files(), j, &go).unwrap();
         p.swap(&mut j, &go).unwrap();
         let mut recovered = p.job().unwrap();
-        let now = Standing { version: recovered.to.clone(), ..Default::default() };
+        let now = Standing { version: recovered.to.clone(), checks_signing_keys: true, ..Default::default() };
         let why = super::super::proof::wrong(&recovered.before, &now, &recovered.to).unwrap();
         assert!(why.contains("viewer"));
         p.undo(&mut recovered, &why, &go).unwrap();

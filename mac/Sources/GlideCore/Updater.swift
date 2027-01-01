@@ -589,6 +589,8 @@ public struct UpdateStanding: Codable, Equatable, Sendable {
     public var login = false
     public var screenRecording = false
     public var accessibility = false
+    /// True even if neither key works. Older health replies omit this field.
+    package var checksSigningKeys = false
     /// Omitted in older jobs and when the role has no usable signing key.
     package var hostMLDSA65: String?
     package var viewerMLDSA65: String?
@@ -597,6 +599,7 @@ public struct UpdateStanding: Codable, Equatable, Sendable {
 
     // An update can disable session proofs and still use the same signing keys.
     package mutating func checkSigners(host: URL, viewer: URL) {
+        checksSigningKeys = true
         hostMLDSA65 = OwnSigningKey.signingDigest(beside: host, role: .host)
         viewerMLDSA65 = OwnSigningKey.signingDigest(beside: viewer, role: .viewer)
     }
@@ -612,6 +615,7 @@ public struct UpdateStanding: Codable, Equatable, Sendable {
         login = try c.decodeIfPresent(Bool.self, forKey: .login) ?? false
         screenRecording = try c.decodeIfPresent(Bool.self, forKey: .screenRecording) ?? false
         accessibility = try c.decodeIfPresent(Bool.self, forKey: .accessibility) ?? false
+        checksSigningKeys = try c.decodeIfPresent(Bool.self, forKey: .checksSigningKeys) ?? false
         hostMLDSA65 = try c.decodeIfPresent(String.self, forKey: .hostMLDSA65)
         viewerMLDSA65 = try c.decodeIfPresent(String.self, forKey: .viewerMLDSA65)
     }
@@ -637,8 +641,8 @@ public struct UpdateStanding: Codable, Equatable, Sendable {
         if paired < b.paired { return "paired computers are missing" }
         if b.screenRecording && !screenRecording { return "macOS took back the Screen Recording permission" }
         if b.accessibility && !accessibility { return "macOS took back the \(MacPermission.control.name) permission" }
-        if let old = b.hostMLDSA65, hostMLDSA65 != old { return "Glide can’t sign with the same host identity key" }
-        if let old = b.viewerMLDSA65, viewerMLDSA65 != old { return "Glide can’t sign with the same viewer identity key" }
+        if checksSigningKeys, let old = b.hostMLDSA65, hostMLDSA65 != old { return "Glide can’t sign with the same host identity key" }
+        if checksSigningKeys, let old = b.viewerMLDSA65, viewerMLDSA65 != old { return "Glide can’t sign with the same viewer identity key" }
         if b.port != 0 {
             if port == 0 { return "it doesn’t listen for other computers" }
             if !b.key.isEmpty && key != b.key { return "this computer’s key changed" }
