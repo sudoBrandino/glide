@@ -400,6 +400,11 @@ result as the apps do, and uploads it. Read the commit and the version before yo
 minutes it may ask 1Password again. With `--no-upload` it leaves `glide-update.txt` in the folder instead. If you use several
 accounts of 1Password and the release has [both kinds of keys](#a-release-with-both-kinds-of-keys), add `--account`.
 
+**Signing approves these exact files for this version.** Before you confirm publication, *Update check* puts the signed
+lists and downloads in a workflow artifact. Signed-in readers of the repository can download it even while the
+release is a draft. Declining publication can't take those copies back. If you find a fault after signing, stop
+and give the fix a new version number.
+
 Then, instead of the button on GitHub:
 
 ```sh
@@ -410,16 +415,27 @@ It needs no key. A draft can change after it was signed, so this looks at all of
 where they were built, every file in the Windows one, and whether the list says exactly that. Then
 [*Update check*](../.github/workflows/update-check.yml) starts the finished programs on a Mac and on Windows, and asks them which
 keys they have and whether they take the list. That takes some minutes. Then it asks for the version, looks once more whether anything has changed,
-publishes the draft, and fetches the list from where every Glide gets it. If it ends with an error before `is out`, nothing was published.
+publishes the draft, and fetches the list from where every Glide gets it.
+
+GitHub may publish even if its reply never arrives. On an error sending that request the tool reads the release
+again. If the status is still unknown, check the tag on GitHub. For a draft, retry `publish` only if you still
+intend to publish. For a release that's out, `publish` only checks the files and the public download addresses.
+It asks for no key and starts no workflow.
 
 **Don't publish a draft without its list.** Such a release can be downloaded as always, but
 Glide says *Couldn't check* instead of offering it. What people read about the new version comes from its
 `CHANGELOG.md` section: the first sentence of every entry, or, better, a `### In short` list at its top.
 
-**If the release workflow runs again** for a draft, it takes the lists away, because they were made for the old files. Sign it again.
+**If the release workflow runs again** for a draft, it removes the lists. If you already signed, restore those exact
+lists only for identical files. Changed files need a new version number.
 
 **After a year without a release** apps no longer take the list as fresh. The first command with the newest release's
-tag gives it a new date. Nothing has to be published then.
+tag gives it a new date. Renew only an unchanged release. The tool checks the tag on `main`, the keys, both zip
+attestations and the list against the downloads. With pairs it also checks the proofs, published key history,
+signer, list numbers and any older lists that must stay, reads back each upload and checks the public URLs.
+Renewal skips the draft workflow that starts the finished apps. If GitHub still serves the old lists, use
+`publish` to check again without a key. With pairs, retrying `release` on the same Mac also reuses the pending
+renewal until the public downloads match.
 
 **Before a release goes out**, also ask: can the version before it still read every file that this one writes? If
 the new one doesn't run well on somebody's computer, the old one comes back and has to live with those files.
@@ -500,15 +516,17 @@ newest release's tag. To go back to signing on your own computer, set the variab
 
 ### If the key leaks or is lost, or a list was signed by mistake
 
-Sign the next release with the spare. In 1Password: rename `Glide update key` to `Glide old key` and `Glide spare key` to
-`Glide update key`, and make a new `Glide spare key`. (With files: `--key spare.pem`.) Every installed Glide that
-sees one list from the spare key never again takes one from the key before it, whatever that key had signed. So
-this can't be undone: from then on the spare is the key in use.
+**Today the only two-field file the release tool accepts is the original pair of Ed25519 keys in their original
+order.** If both are safe and the problem was a bad build, leave them alone and ship a higher, corrected version.
+If only the spare was lost, keep signing with the current key while preparing a replacement, provided you still
+have the original public halves. The 1Password route needs both SSH items. Restore a missing item from backup.
 
-Before you tag that release, change `packaging/update-keys.txt`: the old `spare` line becomes `current` and stays
-above a new pair, which becomes `spare`. (With files, the same two lines go into a new `public.txt` next to the key that signs
-now.) The tool signs only with the key that comes first in the tag's file, so a spare taken by mistake is refused
-before anything is uploaded.
+If the current key is lost or exposed, a spare leaks, or a mistaken list needs the spare to override it, stop
+normal releases. Changing a line in the two-field file or passing `--key spare.pem` won't rotate keys.
+Complete the reviewed switch to [both kinds of keys](#the-second-kind-of-key) with the surviving signer and a
+fresh spare, including the app readers, proofs, record and release checks. Until that is ready there is no
+automatic rotation with this tool. If neither signer is safe, everyone must install the recovery release by hand.
+For the switch and later releases, follow [If a pair is lost or leaks](#if-a-pair-is-lost-or-leaks).
 
 **The Mac's signing certificate matters too.** A Mac takes an update only if it is signed like the running app. When
 releases move from the self-signed certificate to a Developer ID, that one version has to be installed by hand, and
@@ -525,7 +543,10 @@ the Ed25519 key in it, not by its name. So leave the tag, the fields and the vau
 the two SSH keys get other names. With both kinds in one account, whoever gets into that account has both.
 
 On the Mac that signs, with OpenSSL 3.5 or newer (`brew upgrade openssl@3`) and a copy of the tool from a commit that you
-have read:
+have read, use the same Mac and login throughout. Before confirming either command, compare the account and vault
+names and IDs with `op account list` and `op vault list --account ACCOUNT_ID`. In 1Password check that both SSH
+items are in your own **Private** or **Personal** vault and that nobody else has access. A name alone doesn't
+establish that. Cancel if either ID is wrong or the vault is shared.
 
 1. `python3 -I glide_update.py new-keys --1password --rehearse` makes one worthless item, reads it back and names it.
    Delete that item afterwards. If it ends with an error, don't go on.
@@ -536,12 +557,24 @@ have read:
    `packaging/update-keys-check.txt`, and the new last line of
    [`packaging/update-key-sets.txt`](../packaging/update-key-sets.txt) with the version of the next release.
 
-If it breaks off, run the same command again: it looks for what is there and goes on with it. It never changes or deletes
-an item. What 1Password says about an error isn't shown, because it could have a part of a key in it.
+**If creation stops**, keep `~/.glide-update` on that Mac. Before asking 1Password, the tool writes
+`creating-…/item.json` there with the time, account and vault IDs and both public keys. It adds the item ID
+when it gets the reply and renames the folder to `key-…` after checking the item. No seed goes in the note.
+The lock and notes are local. Never retry in a different home folder or on another computer.
+
+- Let 1Password sync, then retry on that Mac with an empty output folder. The tool checks the public key and
+  any recorded item ID. It won't make another key while the request is unresolved.
+- If it stops again, use the account and vault in the note. Check all vaults, the archive and *Recently Deleted*
+  for the item ID or the tag `glide-update-mldsa65` and the full `ed25519` field. Compare `mldsa65` too.
+  Restore the matching item or a missing note from backup. If they disagree, leave both alone and investigate.
+- Only after confirming the request **failed before creating an item**, with no ID returned and no matching
+  item after sync, move that one `creating-…` folder out of `~/.glide-update` by hand and retry. An empty search
+  alone is insufficient. If the outcome is uncertain, stop. Never discard a completed `key-…` folder to retry.
 
 **What it compares with.** The keys in the finished Mac download of the newest release, which must be the ones at its tag
-and in the last line of `update-key-sets.txt` for that version. That file has every key set that was ever in a release. Lines are only
-added to it. These changes are possible:
+and in the last line of that release's `update-key-sets.txt`. The tool pins the original 1.0.0 entry for
+releases that predate the record. Keep every byte of the published file, including comments. Append one line
+only when keys change, naming the exact version being released.
 
 | The new key set | Who signs that release |
 |---|---|
@@ -583,8 +616,15 @@ For releases with ML-DSA-65 keys. A pair is lost as soon as one of its halves is
 | The spare leaks, or a half of it | A new spare, at once. If both halves leaked, somebody can take the first key out of use on a computer. That one then needs the newest version by hand |
 | Neither pair can sign | Two new pairs. Everybody installs the next version by hand |
 
-The names in 1Password say which is which: rename the SSH keys as described [above](#if-the-key-leaks-or-is-lost-or-a-list-was-signed-by-mistake), make
-a new SSH key `Glide spare key`, and run `new-keys` again.
+In 1Password rename a retired SSH item out of the way if it's still there. **For a lost spare**, keep
+`Glide update key` in place and make a new `Glide spare key`. **To promote a surviving spare**, rename
+`Glide spare key` to `Glide update key`, then make a new `Glide spare key`. A copy that sees a list signed by
+the promoted spare permanently stops trusting the previous signer. Leave surviving ML-DSA-65 items alone.
+
+Run `new-keys` as above. Review both public pairs, their proofs and the new record line together before tagging.
+Sign with the first pair in the new file. For file-based signing, match `public.txt` to both complete pairs and
+use the two private files of the first pair. If a leaked spare has already withdrawn the current signer on a
+computer, install the corrected version there by hand.
 
 ## Getting the certificates and keys
 

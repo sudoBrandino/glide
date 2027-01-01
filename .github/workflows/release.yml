@@ -1004,7 +1004,7 @@ jobs:
             gh release create "$TAG" "${files[@]}" --draft --verify-tag "${pre[@]}" \
               --title "Glide $VERSION" --notes-file out/RELEASE_NOTES.md
           fi
-          echo "Draft release $TAG is ready for review. Then sign it, also if it was signed before, and publish it (docs/RELEASING.md, With every release)." >> "$GITHUB_STEP_SUMMARY"
+          echo "Draft release $TAG is ready for review. Signing approves these files. Changes after signing need a new version number (docs/RELEASING.md, With every release)." >> "$GITHUB_STEP_SUMMARY"
 
   # The signed list that Glide takes updates from is made in its own workflow and protected
   # environment (update-list.yml), which waits for its own approval.
