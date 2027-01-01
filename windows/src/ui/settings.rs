@@ -2013,7 +2013,7 @@ pub(crate) mod tests {
                 h.viewer_identity = Some(text);
                 let mut w = Window::new(LIGHT, (880.0, 1240.0), 1.0);
                 let all = w.described(|ui| drop(v.ui(ui)));
-                assert!(all.iter().any(|n| n.label() == Some(text)));
+                assert!(all.iter().any(|n| n.role() == Role::Label && n.value() == Some(text)));
                 w.save(&format!("{name}-own-{role}"));
             }
             for (case, text) in crate::identity_details::tests::pictures() {
@@ -2026,7 +2026,7 @@ pub(crate) mod tests {
                 h.paired[0].identity = Some(text.clone());
                 let mut w = Window::new(LIGHT, (840.0, 1100.0), 1.0);
                 let all = w.described(|ui| drop(v.ui(ui)));
-                assert!(all.iter().any(|n| n.label() == Some(&text)));
+                assert!(all.iter().any(|n| n.role() == Role::Label && n.value() == Some(&text)));
                 w.save(&format!("{name}-host-{case}"));
             }
         }

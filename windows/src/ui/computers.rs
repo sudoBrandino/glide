@@ -1535,7 +1535,7 @@ mod tests {
                 f.identity = Some(text.clone());
                 let mut w = Window::new(DARK, (900.0, 680.0), 1.0);
                 let all = w.described(|ui| drop(v.ui(ui)));
-                assert!(all.iter().any(|n| n.label() == Some(&text)));
+                assert!(all.iter().any(|n| n.role() == Role::Label && n.value() == Some(&text)));
                 w.save(&format!("{name}-edit-{case}"));
             }
         }
