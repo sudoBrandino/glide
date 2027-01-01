@@ -1680,6 +1680,7 @@ impl HostMsg {
         let (&t, body) = buf.split_first().ok_or(DecodeError::Empty)?;
         let mut r = Reader::new(t, body);
         let msg = match t {
+            crate::identity_proof::PROOF if crate::identity_proof::ENABLED => return Err(DecodeError::BadLength(t)),
             MSG_AUTH_RESULT => match body {
                 [code @ AUTH_OK..=AUTH_BUSY] => HostMsg::AuthResult { code: *code },
                 _ => return Err(DecodeError::BadLength(t)),

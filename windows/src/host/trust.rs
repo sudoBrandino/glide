@@ -188,19 +188,14 @@ pub fn peer_identity(path: &Path, key: &[u8; 32]) -> Result<Option<PeerIdentity>
 }
 
 /// No wait on either the TrustStore mutex or another process.
+#[cfg(test)]
 pub fn try_learn_identity(path: &Path, key: &[u8; 32], public: &[u8; crate::mldsa::PUBLIC]) -> Result<bool, String> {
-    let Some(_lock) = peer_identity::try_lock(&path.with_extension("json.lock")).map_err(|e| e.to_string())? else { return Ok(false) };
-    let mut config = HostConfig::load(path)?;
-    if !config.is_paired(key) || !peer_identity::learn(&mut config.extra, key, public).map_err(|e| e.to_string())? {
-        return Ok(false);
-    }
-    config.save(path)?;
-    Ok(true)
+    peer_identity::try_learn(path, crate::own_key::Role::Host, *key, public).map_err(|e| e.to_string())
 }
 
 /// Writes and syncs `bytes` to a new file next to `path` with a unique name (never shared with
 /// another writer, never an existing file), owner read/write only on Unix. Removed on failure.
-fn write_new_private(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+pub(crate) fn write_new_private(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);

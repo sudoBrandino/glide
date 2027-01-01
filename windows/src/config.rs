@@ -757,7 +757,11 @@ pub(crate) fn lock_config(path: &Path) -> io::Result<File> {
 // For the proof path, read the file itself. Store::open can migrate, fall back
 // to defaults and wait for a writer, none of which belongs on that path.
 fn identity_config(path: &Path) -> io::Result<Config> {
-    let loaded = parse_file(read_config(path)?.as_deref());
+    identity_settings(read_config(path)?.as_deref())
+}
+
+pub(crate) fn identity_settings(bytes: Option<&[u8]>) -> io::Result<Config> {
+    let loaded = parse_file(bytes);
     if loaded.read_only || loaded.needs_backup {
         return Err(io::Error::new(ErrorKind::InvalidData, loaded.warning.unwrap_or_else(|| "invalid config".into())));
     }
@@ -769,14 +773,9 @@ pub fn peer_identity(path: &Path, key: &[u8; 32]) -> io::Result<Option<PeerIdent
 }
 
 /// True only if this session saved a new identity for a still-paired host.
+#[cfg(test)]
 pub fn try_learn_identity(path: &Path, key: &[u8; 32], public: &[u8; crate::mldsa::PUBLIC]) -> io::Result<bool> {
-    let Some(_lock) = peer_identity::try_lock(&path.with_extension("lock"))? else { return Ok(false) };
-    let mut config = identity_config(path)?;
-    if !config.paired_keys().contains(key) || !peer_identity::learn(&mut config.extra, key, public)? {
-        return Ok(false);
-    }
-    save(path, &config)?;
-    Ok(true)
+    peer_identity::try_learn(path, crate::own_key::Role::Viewer, *key, public)
 }
 
 /// `GLIDE_CONFIG_DIR`, else `%APPDATA%\Glide` (Windows) / `$XDG_CONFIG_HOME|~/.config/glide`.

@@ -1250,6 +1250,7 @@ pub(crate) fn session_thread(mut s: Session) {
             (st.config.pinned_key_or(&shared.pin_target, shared.pin_fallback.as_deref()), st.config.known_keys(&shared.pin_target))
         };
         let auth = Auth {
+            kind: crate::net::SessionKind::Ordinary,
             identity: connector.identity.clone(),
             name: hello_name(&connector.hello),
             target: shared.pin_target.clone(),

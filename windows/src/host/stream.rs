@@ -284,6 +284,10 @@ impl RecordReader {
 
     /// The next record's plaintext; `Ok(None)` when the read timed out (state kept, call again).
     pub fn poll<R: Read>(&mut self, r: &mut R, opener: &mut Opener) -> Result<Option<Vec<u8>>, CryptoError> {
+        self.poll_with_proofs(r, opener, crate::identity_proof::ENABLED)
+    }
+
+    fn poll_with_proofs(&mut self, r: &mut impl Read, opener: &mut Opener, proofs: bool) -> Result<Option<Vec<u8>>, CryptoError> {
         loop {
             let want = if self.filled < 4 {
                 4
@@ -300,7 +304,11 @@ impl RecordReader {
                 if self.buf.len() > 1 << 20 {
                     self.buf = Vec::new(); // don't keep a huge buffer after one large record
                 }
-                return pt.map(Some);
+                let pt = pt?;
+                if proofs && pt.first() == Some(&crate::identity_proof::PROOF) {
+                    return Err(CryptoError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, "late identity proof")));
+                }
+                return Ok(Some(pt));
             }
             if self.buf.len() < want {
                 self.buf.resize(want, 0);
@@ -1020,6 +1028,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn streaming_rejects_a_late_proof_only_when_enabled() {
+        let key = crate::handshake::random32();
+        let mut sealer = Sealer::new(&key);
+        let mut proof = vec![0; 2 + crate::mldsa::PUBLIC + crate::mldsa::SIGNATURE];
+        proof[0] = crate::identity_proof::PROOF;
+        let wire = sealer.seal(&proof);
+        let read = |enabled| RecordReader::default().poll_with_proofs(&mut wire.as_slice(), &mut Opener::new(&key), enabled);
+        assert_eq!(read(false).unwrap(), Some(proof));
+        assert!(matches!(read(true), Err(CryptoError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData));
     }
 
     /// Read timeouts in the middle of a length prefix or a body don't lose framing.

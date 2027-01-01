@@ -1,10 +1,10 @@
-//! Pure ML-DSA-65. Only verification is used by the apps so far.
+//! Pure ML-DSA-65.
 use std::ffi::{c_int, c_void};
 use std::ptr::NonNull;
 use zeroize::Zeroize;
 
 pub(crate) const PUBLIC: usize = 1952;
-const SIGNATURE: usize = 3309;
+pub(crate) const SIGNATURE: usize = 3309;
 
 unsafe extern "C" {
     fn glide_mldsa65_create(public: *mut u8, public_len: usize, seed: *const u8, seed_len: usize) -> *mut c_void;
@@ -62,6 +62,12 @@ pub(crate) struct SigningKey {
     handle: NonNull<c_void>,
     public: [u8; PUBLIC],
 }
+
+// SAFETY: The C allocation has no thread affinity. After creation the only
+// operation before exclusive destruction is glide_mldsa65_sign, which reads
+// a const key and uses per-call scratch space, randomness and output.
+unsafe impl Send for SigningKey {}
+unsafe impl Sync for SigningKey {}
 
 #[derive(Debug)]
 pub(crate) struct Failed;

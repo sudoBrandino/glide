@@ -626,14 +626,14 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
-    let identity = match crate::identity::load_or_create(cfg_dir.as_deref()) {
+    let (mut identity, new_key) = match crate::identity::load_or_create(cfg_dir.as_deref()) {
         Ok((id, how)) => {
             match how {
                 crate::identity::Loaded::Created => crate::viewer_log!("created this viewer's key ({})", id.fingerprint()),
                 crate::identity::Loaded::Ephemeral => crate::viewer_log!("warning: no config folder; using a temporary key (pairing won't be remembered)"),
                 crate::identity::Loaded::Existing => {}
             }
-            id
+            (id, how == crate::identity::Loaded::Created)
         }
         Err(e) => {
             crate::viewer_log!("error: {e}\n(move the file away to create a new key; the viewer must then be paired again)");
@@ -643,6 +643,9 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     if args.identity {
         println!("{}", identity.fingerprint());
         return ExitCode::SUCCESS;
+    }
+    if let Some(dir) = cfg_dir.as_deref() {
+        identity.start_proofs(dir, crate::own_key::Role::Viewer, new_key);
     }
     let host = match &target {
         TargetSpec::Connect(h) | TargetSpec::Both { host: h, .. } => h.clone(),
@@ -834,6 +837,7 @@ pub fn main(argv: Vec<String>) -> ExitCode {
         return bench_refuse("LAN connections are turned off by your organization");
     }
     let auth = Auth {
+        kind: crate::net::SessionKind::Ordinary,
         identity,
         name: client_name(),
         target: pin_target.clone(),
