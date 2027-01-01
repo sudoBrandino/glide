@@ -1,43 +1,8 @@
-//! Pure ML-DSA-65, using the same verifier as the Mac.
-
-unsafe extern "C" {
-    fn glide_mldsa65_verify(
-        key: *const u8, key_len: usize,
-        message: *const u8, message_len: usize,
-        context: *const u8, context_len: usize,
-        signature: *const u8, signature_len: usize,
-    ) -> std::ffi::c_int;
-}
-
-pub(super) fn verify(key: &[u8], message: &[u8], context: &[u8], signature: &[u8]) -> bool {
-    // CGlideMLDSA.h requires disjoint buffers. Shared Rust slices may overlap.
-    let buffers = [key, message, context, signature];
-    for (i, a) in buffers.iter().enumerate() {
-        for b in &buffers[..i] {
-            if a.is_empty() || b.is_empty() {
-                continue;
-            }
-            if a.as_ptr_range().contains(&b.as_ptr()) || b.as_ptr_range().contains(&a.as_ptr()) {
-                return false;
-            }
-        }
-    }
-
-    // SAFETY: The disjoint slices stay live and immutable for the whole call. C reads
-    // only, retains no pointers and checks lengths before calling mldsa-native.
-    unsafe {
-        glide_mldsa65_verify(
-            key.as_ptr(), key.len(),
-            message.as_ptr(), message.len(),
-            context.as_ptr(), context.len(),
-            signature.as_ptr(), signature.len(),
-        ) == 1
-    }
-}
+//! Update signatures and cross-checks with RustCrypto.
 
 #[cfg(test)]
 mod tests {
-    use super::verify;
+    use crate::mldsa::verify;
     use crate::update::list::base64;
     use crate::util::unhex;
     use ml_dsa::{KeyInit, MlDsa65, Signature, VerifyingKey};
