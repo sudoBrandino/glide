@@ -268,8 +268,10 @@ final class WalkThrough: XCTestCase {
         let match = app.buttons["pairing-yes"]
         for _ in 0..<20 where !match.isEnabled { pause(0.5) }
         match.tap()
-        // The first time the bar is open, and slides into its handle.
-        guard app.buttons["disconnect"].waitForExistence(timeout: 60) else { return XCTFail("no picture") }
+        // The first time the bar is open for four seconds, and slides into its handle. On a busy simulator
+        // it can be gone before anybody looks.
+        let inSession = app.descendants(matching: .any).matching(NSPredicate(format: "identifier IN %@", ["disconnect", "session-controls"])).firstMatch
+        guard inSession.waitForExistence(timeout: 60) else { return XCTFail("no picture") }
         shot("first-session")
         guard controls.waitForExistence(timeout: 15) else { return XCTFail("the bar stays") }
 
@@ -534,7 +536,11 @@ final class WalkThrough: XCTestCase {
             try tap(app.buttons["Details of Studio Mac"], "the details")
             pause(1)
             shot("details")
-            spoken("details", ["Close", "Save", "Unpair…", "Remove…"])
+            spoken("details", ["Close", "Save"])
+            // Further down, where the form may not have made them yet.
+            reach(app.buttons["Remove…"])
+            shot("details-end")
+            spoken("details", ["Close", "Unpair…", "Remove…"])
             try tap(app.buttons["close"], "Close")
             pause(1)
         }
@@ -720,7 +726,15 @@ final class WalkThrough: XCTestCase {
         address.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: (longAddress + ":0").count))
         let host = Self.env["HOST"] ?? "127.0.0.1:7520"
         address.typeText(host)
-        guard address.value as? String == host else { return XCTFail("expected only the mock host address") }
+        // Typing was late or incomplete once on a busy simulator: then once more, and the log says so.
+        if !address.wait(for: \.stringValue, toEqual: host, timeout: 3) {
+            print("SECOND TYPING NEEDED: the field has \(address.stringValue)")
+            address.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: address.stringValue.count))
+            address.typeText(host)
+        }
+        guard address.wait(for: \.stringValue, toEqual: host, timeout: 3) else {
+            return XCTFail("expected only the mock host address, not \(address.stringValue)")
+        }
         XCTAssertTrue(issue.waitForNonExistence(timeout: 3))
         connect.tap()
         let match = app.buttons["pairing-yes"]
@@ -950,4 +964,8 @@ final class WalkThrough: XCTestCase {
             print("AUDIT \(place): \(found) found")
         } catch { print("AUDIT \(place) didn't run: \(error)") }
     }
+}
+
+private extension XCUIElement {
+    var stringValue: String { value as? String ?? "" }
 }

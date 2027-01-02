@@ -78,7 +78,8 @@ final class IdentityProofTests: XCTestCase {
                 }
                 c.link.close()
                 XCTAssertTrue(until(5) { c.log.contains { $0.hasPrefix("over:") } })
-                XCTAssertFalse(signer.viewerDetails(first.target, at: first.store.url)?.contains("this session") == true)
+                // The log says it before the connection is let go.
+                XCTAssertTrue(until(5) { signer.viewerDetails(first.target, at: first.store.url)?.contains("this session") != true })
                 let entry = try ViewerConfig.peerIdentity(for: x, at: c.store.url)
                 if enabled { XCTAssertEqual(entry?.required, false) } else { XCTAssertNil(entry) }
             }
