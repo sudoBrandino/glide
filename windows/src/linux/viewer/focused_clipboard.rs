@@ -301,12 +301,13 @@ impl Focused {
         if let Some(heard) = heard {
             // Destroying the source ourselves doesn't prove the desktop took its replacement.
             // A window that just lost the keyboard gets no offer.
-            if l.q.flush().is_err() || heard.recv_timeout(START).is_err() {
+            let taken = l.q.flush().is_ok() && heard.recv_timeout(START).is_ok();
+            if !taken {
                 l.device.seat.lock().unwrap().waiting = None;
                 self.st.known = None;
-                if let Some(old) = old.filter(|s| s.secret) {
-                    self.erase(old);
-                }
+            }
+            if let Some(old) = old.filter(|s| s.secret) {
+                self.retire(old, taken);
             }
         }
     }
@@ -384,17 +385,20 @@ impl Focused {
             let _ = self.clear();
             // No window had the keyboard, so settle couldn't even try.
             if let Some(old) = self.st.source.take_if(|s| s.secret) {
-                self.erase(old);
+                self.retire(old, false);
             }
         }
     }
 
-    fn erase(&self, old: Source) {
+    /// On disconnect there may be nobody left to handle the old source's cancellation.
+    fn retire(&self, old: Source, taken: bool) {
         if old.proxy.is_alive() {
             old.proxy.destroy();
             let _ = self.flush();
         }
-        old.proxy.data::<Copied>().cloned().into_iter().for_each(gnome_clipboard::forget);
+        if !taken {
+            old.proxy.data::<Copied>().cloned().into_iter().for_each(gnome_clipboard::forget);
+        }
     }
 }
 

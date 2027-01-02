@@ -523,7 +523,9 @@ fn run(board: &mut dyn Board, shared: &Shared, wake: &Wake, sync: &mut ClipSync)
             shared.apply_sharing(sync);
             let (any, secrets) = sync.sends();
             board.sends(any, secrets);
-            if let Some((d, privacy)) = shared.incoming.lock().unwrap().take() {
+            // Applying can wait for the window. Don't block the next delivery with its lock held.
+            let incoming = shared.incoming.lock().unwrap().take();
+            if let Some((d, privacy)) = incoming {
                 apply(board, sync, d, privacy)?;
             }
             if board.unknown() {
