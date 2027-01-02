@@ -50,6 +50,8 @@ const RTF: [&str; 2] = ["text/rtf", "application/rtf"];
 /// Password managers mark secrets with it (value `secret`), and clipboard histories skip those.
 /// The type alone counts, whatever its value: when in doubt, it is a secret.
 pub const SECRET: &str = "x-kde-passwordManagerHint";
+/// Klipper adds this when it refills an empty clipboard, including after the owner quits.
+const REFILL: &str = "application/x-kde-onlyReplaceEmpty";
 /// Marks what Glide itself put on the clipboard; the number names the content.
 const OWN: &str = "application/x-glide-copy-";
 /// Marks Glide's promise of files copied on the other computer (§6.7, §6.8). They are never sent back.
@@ -387,8 +389,25 @@ struct State {
     source: Option<Source>,
     /// `source` is a secret of the viewer's.
     secret: bool,
+    /// The last copy carried a password hint, including Glide's own.
+    marked: bool,
     pastes: Arc<AtomicUsize>,
     finished: bool,
+}
+
+impl State {
+    /// Klipper can put the text back without its password hint. Only an explicit hint counts
+    /// for the next refill, or an app reusing the refill type could keep the mark indefinitely.
+    fn selection(&mut self, types: &mut Vec<String>) {
+        if types.is_empty() || types.iter().any(|t| t == PROMISED) {
+            return; // File promises use the hint only to stay out of clipboard history.
+        }
+        let marked = is_secret(types);
+        if self.marked && !marked && types.iter().any(|t| t == REFILL) {
+            types.push(SECRET.into());
+        }
+        self.marked = marked;
+    }
 }
 
 fn own_marker(mimes: &[String]) -> Option<u64> {
@@ -426,6 +445,10 @@ macro_rules! data_control {
                 use $device::Event;
                 match ev {
                     Event::Selection { id } => {
+                        // Several selections can arrive before the next call to Board::types.
+                        if let Some(types) = id.as_ref().and_then(|o| o.data::<Mimes>()) {
+                            s.selection(&mut types.lock().unwrap());
+                        }
                         if let Some(old) = std::mem::replace(&mut s.offer, id.map(Offer::$kind)) {
                             match old {
                                 Offer::Ext(o) => o.destroy(),
@@ -1088,20 +1111,47 @@ mod tests {
                 assert_eq!(state.changes, 0);
                 assert!(state.offer.is_none());
 
-                let offer: $offer_ty = registry.bind(3, 1, &qh, Mimes::default());
-                for t in [TEXT[0], SECRET] {
-                    let event = $offer::Event::Offer { mime_type: t.into() };
-                    State::event(&mut state, &offer, event, offer.data::<Mimes>().unwrap(), &conn, &qh);
-                }
-                State::event(&mut state, &device, $device::Event::Selection { id: Some(offer) }, &(), &conn, &qh);
-                assert_eq!(state.changes, 1);
-                let types = mimes(state.offer.as_ref().unwrap());
-                assert!(is_secret(&types));
+                let select = |state: &mut State, types: &[&str]| {
+                    let offer: $offer_ty = registry.bind(3, 1, &qh, Mimes::default());
+                    for &t in types {
+                        let event = $offer::Event::Offer { mime_type: t.into() };
+                        State::event(state, &offer, event, offer.data::<Mimes>().unwrap(), &conn, &qh);
+                    }
+                    State::event(state, &device, $device::Event::Selection { id: Some(offer) }, &(), &conn, &qh);
+                    is_secret(&mimes(state.offer.as_ref().unwrap()))
+                };
+                let refill = [TEXT[2], REFILL, TEXT[0]];
+                assert!(!select(&mut state, &refill), "already there at startup");
+                assert!(select(&mut state, &[TEXT[0], SECRET]));
+                State::event(&mut state, &device, $device::Event::Selection { id: None }, &(), &conn, &qh);
+                assert!(state.offer.is_none());
+                let concealed = select(&mut state, &refill);
+                assert!(concealed);
+                assert_eq!(state.changes, 4);
                 for (privacy, secrets) in [(false, true), (true, false), (true, true)] {
-                    let (mut sync, _peer) = Peer::new(privacy, secrets, true);
-                    sync.start(0);
-                    assert_eq!(sync.changed(state.changes, is_secret(&types)), privacy && secrets);
+                    let (mut sync, mut peer) = Peer::new(privacy, secrets, true);
+                    sync.start(1);
+                    peer.got();
+                    let read = sync.changed(state.changes, concealed);
+                    assert_eq!(read, privacy && secrets);
+                    if read {
+                        sync.local(LocalClip::Text("example".into()), concealed, state.changes);
+                    }
+                    let got = peer.got();
+                    if privacy && secrets {
+                        assert!(matches!(&got[..], [HostMsg::ClipboardWithPrivacy(_, ClipboardPrivacy::Concealed)]));
+                    } else {
+                        assert!(got.is_empty());
+                    }
                 }
+                assert!(!select(&mut state, &refill), "the type alone cannot renew the mark");
+                assert!(select(&mut state, &["application/x-glide-copy-7", TEXT[0], SECRET]));
+                assert!(select(&mut state, &refill), "Glide's own source went away");
+                assert!(select(&mut state, &[TEXT[0], SECRET]));
+                assert!(!select(&mut state, &[TEXT[0]]), "a new copy or history pick");
+                assert!(!select(&mut state, &refill));
+                select(&mut state, &[PROMISED, SECRET, "text/uri-list"]);
+                assert!(!select(&mut state, &refill), "a file promise isn't a password");
             }};
         }
         check!(ext_data_control_device_v1, ExtDataControlDeviceV1, ext_data_control_offer_v1, ExtDataControlOfferV1, 1);
