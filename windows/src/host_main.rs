@@ -830,8 +830,10 @@ fn start_link(late: Arc<std::sync::OnceLock<Late>>, updates: Arc<HostUpdates>, p
         #[cfg(windows)]
         hand_over: Box::new(move || {
             if let Some(l) = handover.get() {
-                let now = std::time::Instant::now();
-                if !l.ctx.window.in_use(now) && !crate::host::privacy::in_use(now) && !l.updates.hold() && l.slot.retire_if_idle() {
+                if l.slot.retire_if_idle(|| {
+                    let now = std::time::Instant::now();
+                    l.ctx.window.in_use(now) || crate::host::privacy::in_use(now) || l.updates.hold()
+                }) {
                     l.quit();
                 }
             }

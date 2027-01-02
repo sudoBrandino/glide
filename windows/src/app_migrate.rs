@@ -186,18 +186,42 @@ pub fn msi_handover(original: &str, installed: Option<&str>, checked: &str, comm
     committed && idle && original != checked && installed == Some(checked)
 }
 
-/// The app can inherit a running host after a crash. Never downgrade a newer
-/// host. Up to and including 1.1.1 the host ignored HandOver, but its full
-/// status already identified active screen, managed and file connections.
-pub fn msi_host_message(app: &str, host: &str, status: &crate::ipc::AgentStatus) -> Option<crate::ipc::Msg> {
-    use crate::ipc::{HostSession, Msg};
-    use crate::update::version::older;
-    if !older(host, app) || status.key.is_empty() || status.host_session != HostSession::None || status.cloud_session.is_some()
-        || status.hold || !status.files_open.is_empty() || status.pairing_left.is_some()
-    {
-        return None;
+/// An installed window can inherit a running host after a crash. Create
+/// fresh state on each connection, even when the same host reconnects.
+pub struct OlderMsiHost {
+    legacy: bool,
+    next: Option<Instant>,
+}
+
+impl OlderMsiHost {
+    pub fn connected(app: &str, host: &str) -> Option<Self> {
+        use crate::update::version::older;
+        older(host, app).then(|| Self { legacy: !older("1.1.1", host), next: None })
     }
-    Some(if older("1.1.1", host) { Msg::HandOver {} } else { Msg::Quit {} })
+
+    pub fn observe(&mut self, status: &crate::ipc::AgentStatus, now: Instant) {
+        if status.key.is_empty() || status.host_session != crate::ipc::HostSession::None || status.cloud_session.is_some()
+            || status.hold || !status.files_open.is_empty() || status.pairing_left.is_some()
+        {
+            self.next = None;
+            return;
+        }
+        // 1.1.1 ignores HandOver and doesn't report reconnect holds. Its
+        // files::kept::KEEP_FOR (30 min) outlasts PASTES_FOR (2 min),
+        // privacy::GRACE (10 s) and privacy::LEFT_ALONE (10 min).
+        let delay = if self.legacy { Duration::from_secs(30 * 60 + 1) } else { Duration::ZERO };
+        self.next.get_or_insert(now + delay);
+    }
+
+    /// The pipe sends only changes. Check the deadline on the supervisor's
+    /// timer, including retries if the host still has a transfer to resume.
+    pub fn message(&mut self, now: Instant) -> Option<crate::ipc::Msg> {
+        if now < self.next? {
+            return None;
+        }
+        self.next = Some(now + Duration::from_secs(5));
+        Some(if self.legacy { crate::ipc::Msg::Quit {} } else { crate::ipc::Msg::HandOver {} })
+    }
 }
 
 /// Keep a temporary gap in MSI-owned policy from turning off sharing. A
@@ -339,21 +363,58 @@ mod tests {
     #[test]
     fn msi_replaces_only_an_older_idle_host() {
         use crate::ipc::{AgentStatus, HostSession, Msg};
-        let mut s = AgentStatus::default();
-        assert_eq!(msi_host_message("1.1.2", "1.1.1", &s), None);
-        s.key = "ready".into();
-        assert_eq!(msi_host_message("1.1.2", "1.1.1", &s), Some(Msg::Quit {}));
-        assert_eq!(msi_host_message("1.1.3", "1.1.2", &s), Some(Msg::HandOver {}));
+        let now = Instant::now();
         for host in ["1.1.3", "1.1.4", "unknown"] {
-            assert_eq!(msi_host_message("1.1.3", host, &s), None);
+            assert!(OlderMsiHost::connected("1.1.3", host).is_none());
         }
+        let mut host = OlderMsiHost::connected("1.1.3", "1.1.2").unwrap();
+        let mut s = AgentStatus::default();
+        host.observe(&s, now);
+        assert_eq!(host.message(now), None);
+        s.key = "ready".into();
+        host.observe(&s, now);
+        assert_eq!(host.message(now), Some(Msg::HandOver {}));
+        assert_eq!(host.message(now), None);
+        assert_eq!(host.message(now + Duration::from_secs(5)), Some(Msg::HandOver {}));
         for session in [HostSession::Direct, HostSession::Cloud, HostSession::Files] {
             s.host_session = session;
-            assert_eq!(msi_host_message("1.1.2", "1.1.1", &s), None);
+            host.observe(&s, now);
+            assert_eq!(host.message(now + Duration::from_secs(60)), None);
         }
+    }
+
+    #[test]
+    fn msi_legacy_host_needs_continuous_idle_on_one_connection() {
+        use crate::ipc::{AgentStatus, HostSession, Msg};
+        let connect = || OlderMsiHost::connected("1.1.2", "1.1.1").unwrap();
+        let mut host = connect();
+        let mut s = AgentStatus { key: "ready".into(), ..Default::default() };
+        let mut now = Instant::now();
+        let hold = Duration::from_secs(30 * 60);
+        host.observe(&s, now);
+        assert_eq!(host.message(now), None);
+        now += hold;
+        assert_eq!(host.message(now), None);
+        s.host_session = HostSession::Files;
+        host.observe(&s, now);
         s.host_session = HostSession::None;
+        host.observe(&s, now);
+        now += hold;
+        assert_eq!(host.message(now), None);
         s.hold = true;
-        assert_eq!(msi_host_message("1.1.2", "1.1.1", &s), None);
+        host.observe(&s, now);
+        now += hold;
+        assert_eq!(host.message(now), None);
+        s.hold = false;
+        host.observe(&s, now);
+        now += hold;
+        let mut reconnected = connect();
+        reconnected.observe(&s, now);
+        now += Duration::from_secs(1);
+        host.observe(&s, now); // another idle report doesn't extend the wait
+        assert_eq!(host.message(now), Some(Msg::Quit {}));
+        assert_eq!(reconnected.message(now), None);
+        assert_eq!(reconnected.message(now + hold), Some(Msg::Quit {}));
     }
 
     #[test]

@@ -366,6 +366,12 @@ to close in every Windows session, including on a silent uninstall as SYSTEM. It
 the host up to 15 seconds to release input, restore the display and close files, then
 ends remaining processes from that installation. Other copies stay open.
 
+When you uninstall by hand with a Glide window open, Windows may ask you to close
+Glide before the MSI can do so. Choose **Ignore** to continue, or quit Glide from
+the notification area and choose **Retry**. **Cancel** at this prompt leaves Glide
+running. Silent removal (`/qn`) skips the question. If removal fails after Glide
+has closed, open it again locally to restore sharing and sign-in from its settings.
+
 The MSI removes its machine-wide sign-in entry. Before closing, each running Glide
 removes its user's `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Glide`
 entry if it points to this installation. This also works when SYSTEM or a different

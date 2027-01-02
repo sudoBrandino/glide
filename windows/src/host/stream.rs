@@ -571,18 +571,22 @@ impl SessionSlot {
         here || self.kept.any() || self.files_kept.any()
     }
 
-    /// Status on the pipe may already be stale. Decide under the same lock as
-    /// enter, enter_files and reserve_managed, without stopping any connection.
+    /// Close admissions before checking holds outside the slot lock. Session
+    /// teardown runs before SlotLease::drop calls leave, but a transfer worker
+    /// may still be saving a reconnect after the bounded wait in SessionFiles.
     #[cfg(any(windows, test))]
-    pub fn retire_if_idle(&self) -> bool {
-        if self.in_use(false) {
+    pub fn retire_if_idle(&self, other_busy: impl FnOnce() -> bool) -> bool {
+        {
+            let mut g = self.state.lock().unwrap();
+            if g.retiring || g.current.is_some() || g.reserved || !g.files.is_empty() || !g.door.is_empty() {
+                return false;
+            }
+            g.retiring = true;
+        }
+        if self.kept.holds_handover() || self.files_kept.holds_handover() || other_busy() {
+            self.state.lock().unwrap().retiring = false;
             return false;
         }
-        let mut g = self.state.lock().unwrap();
-        if g.retiring || g.taken() || !g.files.is_empty() || !g.door.is_empty() {
-            return false;
-        }
-        g.retiring = true;
         true
     }
 
@@ -799,21 +803,44 @@ mod tests {
     fn handover_never_evicts_a_session_or_admits_one_after_the_check() {
         let slot = SessionSlot::default();
         let screen = slot.enter(1, Duration::ZERO).unwrap();
-        assert!(!slot.retire_if_idle());
+        assert!(!slot.retire_if_idle(|| false));
         assert!(!screen.load(Ordering::SeqCst));
         slot.leave(1);
         let files = slot.enter_files(2, [1; 32], Duration::ZERO).unwrap();
-        assert!(!slot.retire_if_idle());
+        assert!(!slot.retire_if_idle(|| false));
         assert!(!files.load(Ordering::SeqCst));
         slot.leave(2);
         assert!(slot.reserve_managed());
-        assert!(!slot.retire_if_idle());
+        assert!(!slot.retire_if_idle(|| false));
         slot.release_managed();
-        assert!(slot.retire_if_idle());
+        assert!(slot.retire_if_idle(|| false));
         assert!(slot.enter(3, Duration::ZERO).is_none());
         assert!(slot.enter_files(4, [1; 32], Duration::ZERO).is_none());
         assert!(!slot.reserve_managed());
         assert!(slot.enter_managed(5).is_none());
+    }
+
+    #[test]
+    fn handover_reopens_admissions_when_a_hold_appears() {
+        let slot = SessionSlot::default();
+        assert!(!slot.retire_if_idle(|| {
+            assert!(slot.enter(1, Duration::ZERO).is_none());
+            assert!(!slot.reserve_managed());
+            true
+        }));
+        assert!(slot.enter(2, Duration::ZERO).is_some());
+        let worker = slot.kept.worker();
+        slot.leave(2);
+        assert!(!slot.retire_if_idle(|| false));
+        drop(worker);
+        assert!(slot.enter_files(3, [1; 32], Duration::ZERO).is_some());
+        let worker = slot.files_kept.worker();
+        slot.leave(3);
+        assert!(!slot.retire_if_idle(|| false));
+        drop(worker);
+        assert!(slot.reserve_managed());
+        slot.release_managed();
+        assert!(slot.retire_if_idle(|| false));
     }
 
     #[test]

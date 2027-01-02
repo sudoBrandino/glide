@@ -173,7 +173,7 @@ struct State {
     msi_retry: migrate::MsiRetry,
     policy_wait: Option<Instant>,
     /// The installed host can reconnect after the window restarted.
-    host_version: String,
+    older_host: Option<migrate::OlderMsiHost>,
 }
 
 struct App {
@@ -1373,10 +1373,8 @@ fn hello(c: &Arc<Conn>, role: Role, id: Option<String>, version: &str) {
             }
             st.status = None;
             st.agent_note = None;
-            // The window may have crashed during an upgrade. A surviving MSI
-            // host must still make its own idle decision before it leaves.
             let different = version != env!("CARGO_PKG_VERSION");
-            st.host_version = version.into();
+            st.older_host = app().product.as_ref().and_then(|_| migrate::OlderMsiHost::connected(crate::update::running(), version));
             let stop = (different && app().product.is_none()) || !st.allow;
             drop(st);
             if stop {
@@ -1408,6 +1406,7 @@ fn gone(c: &Arc<Conn>, role: Option<Role>) {
     match role {
         Some(Role::Agent) if st.agent_conn.as_ref().is_some_and(|a| Arc::ptr_eq(a, c)) => {
             st.agent_conn = None;
+            st.older_host = None;
             st.status = None;
             // Its prompts can't be answered any more.
             for (_, cancel) in st.prompts.drain() {
@@ -1428,12 +1427,7 @@ fn gone(c: &Arc<Conn>, role: Option<Role>) {
 fn from_agent(c: &Arc<Conn>, m: Msg) {
     match m {
         Msg::AgentStatus { status } => {
-            // The early pipe also lets us stop an agent during initialization. Its
-            // placeholder has no key yet, and can't handle pairing or prove readiness.
-            if status.key.is_empty() {
-                return;
-            }
-            let (pair, older) = {
+            let pair = {
                 let mut st = state();
                 // A replaced agent may still have messages queued. Its status cannot
                 // prove the new agent healthy or make the current session look idle.
@@ -1441,24 +1435,24 @@ fn from_agent(c: &Arc<Conn>, m: Msg) {
                     return;
                 }
                 let now = Instant::now();
+                if let Some(host) = &mut st.older_host {
+                    host.observe(&status, now);
+                }
+                // A placeholder has no key yet, and can't pair or prove readiness.
+                if status.key.is_empty() {
+                    return;
+                }
                 if let Some(a) = st.agent.as_mut().filter(|a| a.child.id() == c.peer_pid) {
                     a.startup.ready(now);
                 }
-                let older = if app().product.is_some() && st.prompts.is_empty() {
-                    migrate::msi_host_message(crate::update::running(), &st.host_version, &status)
-                } else {
-                    None
-                };
                 if status.host_session != ipc::HostSession::None || status.cloud_session.is_some() || !status.files_open.is_empty() {
                     st.msi_retry = Default::default();
                 }
                 st.status = Some((status, now));
-                (std::mem::take(&mut st.pending_pair) && st.allow, older)
+                std::mem::take(&mut st.pending_pair) && st.allow
             };
             if pair {
                 let _ = c.send(&Msg::OpenPairing {});
-            } else if let Some(message) = older.filter(|_| pipe::process_exe_path(c.peer_pid).is_ok_and(|p| crate::setup::same_path(&p, &app().exe))) {
-                let _ = c.send(&message);
             }
             post(WM_REFRESH);
         }
@@ -1664,6 +1658,14 @@ fn supervise() {
                         crate::viewer_log!("host agent didn't stop; ending it");
                         let _ = a.child.kill();
                     }
+                }
+            }
+            Want::Nothing if wanted && !stopping && !st.pending_pair && st.prompts.is_empty() => {
+                let Some(message) = st.older_host.as_mut().and_then(|host| host.message(now)) else { continue };
+                let Some(c) = st.agent_conn.clone() else { continue };
+                drop(st);
+                if pipe::process_exe_path(c.peer_pid).is_ok_and(|p| crate::setup::same_path(&p, &app().exe)) {
+                    let _ = c.send(&message);
                 }
             }
             Want::Nothing => {}
