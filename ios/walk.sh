@@ -36,10 +36,12 @@ done) &
 trap 'kill %1 2> /dev/null || true; pkill -f "dns-sd -P Studio Mac _glide" || true; pkill -CONT -f "mock_host.py .*--port $port " || true' EXIT
 xcodebuild test-without-building -project ios/Glide.xcodeproj -scheme Glide -derivedDataPath out/dd \
   -destination "id=$1" -only-testing:"GlideUITests/WalkThrough/$test" -parallel-testing-enabled NO > "$log" 2>&1 || code=$?
-grep -E "error:|AUDIT|SECOND (TAP|PRESS)|Test Case.*(passed|failed)|crash" "$log" | sort -u | head -80 || true
+grep -E "error:|AUDIT|SECOND (TAP|PRESS|TYPING)|Test Case.*(passed|failed)|crash" "$log" | sort -u | head -80 || true
 if [ "$code" != 0 ]; then
   grep -E '^(STEP|APPEARANCE|SHOT) ' "$log" | tail -n 10 || true
   tail -n 15 "$log"
+  # What the other computer saw of it.
+  tail -n 20 "out/host-$port.log" || true
 fi
 # What the app itself logged.
 xcrun simctl spawn "$1" log show --last 6m --style compact --predicate 'subsystem == "dev.getglide.ios"' > "out/app-$2.log" 2>&1 || true
