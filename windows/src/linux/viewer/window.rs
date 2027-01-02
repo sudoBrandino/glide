@@ -663,6 +663,12 @@ impl State {
         }
     }
 
+    pub(super) fn clipboard_input(&self, serial: u32) {
+        if let Some(d) = &self.clipboard {
+            d.input(serial);
+        }
+    }
+
     fn resize(&mut self, size: (i32, i32), scale: u32, qh: &QueueHandle<Self>) {
         let mut s = self.stage.lock().unwrap();
         if let Some(Err(e)) = self.frame.as_mut().map(|f| f.arrange(size, scale, &self.compositor, qh)) {
@@ -863,6 +869,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
 impl Dispatch<wl_pointer::WlPointer, ()> for State {
     fn event(s: &mut Self, _: &wl_pointer::WlPointer, ev: wl_pointer::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
         use wl_pointer::{Axis, AxisSource, ButtonState, Event as E};
+        if let E::Button { serial, .. } = ev {
+            s.clipboard_input(serial);
+        }
         // Wayland's down is positive, the protocol's up.
         let add = |to: &mut (i32, i32), axis: Axis, v: i32| match axis {
             Axis::HorizontalScroll => to.0 += v,

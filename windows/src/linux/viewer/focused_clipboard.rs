@@ -16,7 +16,7 @@ use std::io::PipeReader;
 use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use wayland_client::protocol::{wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 
@@ -39,6 +39,8 @@ struct Selection {
 struct Seat {
     serial: Option<u32>,
     selection: Option<Arc<Selection>>,
+    /// The mark of the replacement. GNOME can offer its saved copy in between, without any marks.
+    waiting: Option<(String, mpsc::Sender<()>)>,
 }
 
 impl Seat {
@@ -47,17 +49,35 @@ impl Seat {
             o.destroy();
         }
         self.selection = next;
+        let types = self.selection.as_ref().and_then(|s| s.types.as_ref());
+        if let Some((_, done)) = self.waiting.take_if(|(mark, _)| types.is_some_and(|t| t.contains(mark))) {
+            let _ = done.send(());
+        }
+    }
+
+    fn expect(&mut self, mark: &str) -> mpsc::Receiver<()> {
+        let (done, heard) = mpsc::channel();
+        self.waiting = Some((mark.into(), done));
+        heard
     }
 
     fn focus(&mut self, serial: Option<u32>) -> bool {
         if serial.is_none() {
             self.replace(None);
+            self.waiting = None;
         }
         std::mem::replace(&mut self.serial, serial).is_some() != serial.is_some()
     }
 
+    /// A click gives a newer serial, but doesn't give the window the keyboard.
+    fn input(&mut self, serial: u32) {
+        if self.serial.is_some() {
+            self.serial = Some(serial);
+        }
+    }
+
     fn current(&self) -> Option<&Arc<Selection>> {
-        self.serial.and(self.selection.as_ref())
+        self.serial.filter(|_| self.waiting.is_none()).and(self.selection.as_ref())
     }
 
     fn still(&self, selection: &Arc<Selection>) -> bool {
@@ -86,6 +106,10 @@ impl Device {
 
     pub fn focus(&self, serial: Option<u32>) -> bool {
         self.seat.lock().unwrap().focus(serial)
+    }
+
+    pub fn input(&self, serial: u32) {
+        self.seat.lock().unwrap().input(serial);
     }
 
     /// Wait for the window to handle the selection and keyboard events up to here.
@@ -128,6 +152,19 @@ struct Content {
     secret: bool,
 }
 
+struct Source {
+    of: Of,
+    serial: u32,
+    proxy: wl_data_source::WlDataSource,
+    secret: bool,
+}
+
+/// Mutter ignores even a new source with the same serial until the old one is gone.
+/// Requests are ordered only on the same window's connection.
+fn release_first(old: Option<(Of, u32)>, of: Of, serial: u32) -> bool {
+    old == Some((of, serial))
+}
+
 #[derive(Default)]
 struct State {
     /// The selection this reader has seen, while its window still has the keyboard.
@@ -155,8 +192,7 @@ struct State {
     focused: Option<Of>,
     /// Glide's, not on the clipboard yet: no window has had the keyboard since.
     pending: Option<Content>,
-    source: Option<(Of, wl_data_source::WlDataSource)>,
-    secret: bool,
+    source: Option<Source>,
     pastes: Arc<AtomicUsize>,
 }
 
@@ -198,7 +234,7 @@ impl Focused {
         let now = self.windows.all();
         while let Some(i) = self.lines.iter().position(|l| !now.iter().any(|w| Of(w.0) == l.of)) {
             // GNOME keeps a copy of what came over it.
-            if self.st.source.as_ref().is_some_and(|s| s.0 == self.lines[i].of) {
+            if self.st.source.as_ref().is_some_and(|s| s.of == self.lines[i].of) {
                 // What waits for the keyboard goes on waiting. An emptying that had to wait doesn't: by then
                 // something else can be there.
                 let waits = self.st.pending.take();
@@ -245,14 +281,34 @@ impl Focused {
     fn settle(&mut self) {
         let Some(of) = self.st.focused else { return };
         let Some(l) = self.lines.iter().find(|l| l.of == of) else { return };
-        let seat = l.device.seat.lock().unwrap();
+        let mut seat = l.device.seat.lock().unwrap();
         let Some(serial) = seat.serial else { return };
         let Some(c) = self.st.pending.take() else { return };
         let source = l.device.manager.create_data_source(&l.q.handle(), c.copied);
         c.types.iter().for_each(|t| source.offer(t.clone()));
+        let old = self.st.source.take();
+        let release = release_first(old.as_ref().map(|s| (s.of, s.serial)), of, serial);
+        // The first type is Glide's mark of this particular copy, or NOTHING for a clear.
+        let heard = (release || old.as_ref().is_some_and(|s| s.secret)).then(|| seat.expect(&c.types[0]));
+        if let Some(s) = old.as_ref().filter(|_| release) {
+            s.proxy.destroy();
+        }
         l.device.proxy.set_selection(Some(&source), serial);
-        (self.st.source, self.st.secret, self.st.types) = (Some((of, source)), c.secret, Some(c.types));
+        drop(seat);
+        self.st.source = Some(Source { of, serial, proxy: source, secret: c.secret });
+        self.st.types = Some(c.types);
         self.st.known = Some(Vec::new());
+        if let Some(heard) = heard {
+            // Destroying the source ourselves doesn't prove the desktop took its replacement.
+            // A window that just lost the keyboard gets no offer.
+            if l.q.flush().is_err() || heard.recv_timeout(START).is_err() {
+                l.device.seat.lock().unwrap().waiting = None;
+                self.st.known = None;
+                if let Some(old) = old.filter(|s| s.secret) {
+                    self.erase(old);
+                }
+            }
+        }
     }
 
     /// Whether what the desktop told is something else than before.
@@ -324,21 +380,21 @@ impl Focused {
 
     /// A secret doesn't outlive the connection it came over, in GNOME's copy either.
     fn forget(&mut self) {
-        let Some((_, old)) = self.st.source.clone().filter(|_| self.st.secret) else { return };
-        // The desktop says so when it has taken it.
-        let taken = |s: &mut Focused| {
-            let end = Instant::now() + START;
-            while s.st.pending.is_none() && old.is_alive() && Instant::now() < end {
-                if s.hear(end.saturating_duration_since(Instant::now()), None).is_err() {
-                    return false;
-                }
+        if self.st.source.as_ref().is_some_and(|s| s.secret) {
+            let _ = self.clear();
+            // No window had the keyboard, so settle couldn't even try.
+            if let Some(old) = self.st.source.take_if(|s| s.secret) {
+                self.erase(old);
             }
-            s.st.pending.is_none() && !old.is_alive()
-        };
-        if self.clear().is_err() || !taken(self) {
-            // Without the keyboard no window can.
-            old.data::<Copied>().cloned().into_iter().for_each(gnome_clipboard::forget);
         }
+    }
+
+    fn erase(&self, old: Source) {
+        if old.proxy.is_alive() {
+            old.proxy.destroy();
+            let _ = self.flush();
+        }
+        old.proxy.data::<Copied>().cloned().into_iter().for_each(gnome_clipboard::forget);
     }
 }
 
@@ -467,7 +523,7 @@ impl Dispatch<wl_data_source::WlDataSource, Copied> for State {
             // Something else was copied.
             wl_data_source::Event::Cancelled => {
                 source.destroy();
-                if s.source.as_ref().is_some_and(|s| s.1 == *source) {
+                if s.source.as_ref().is_some_and(|s| s.proxy == *source) {
                     s.source = None;
                     // Without the keyboard nothing says so: what was Glide's is still in `types`.
                     if s.focused.is_none() && s.types.as_ref().is_some_and(|t| is_own(t)) {
@@ -483,6 +539,47 @@ impl Dispatch<wl_data_source::WlDataSource, Copied> for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clicks_update_the_serial_only_with_the_keyboard() {
+        let mut seat = Seat::default();
+        seat.input(3);
+        assert_eq!(seat.serial, None);
+        assert!(seat.focus(Some(4)));
+        assert_eq!(seat.serial, Some(4));
+        let old = Some((Of(1), 4));
+        assert!(release_first(old, Of(1), 4));
+        assert!(!release_first(None, Of(1), 4));
+        assert!(!release_first(old, Of(2), 4));
+        seat.input(5);
+        assert_eq!(seat.serial, Some(5));
+        assert!(!release_first(old, Of(1), seat.serial.unwrap()));
+        assert!(seat.focus(None));
+        seat.input(6);
+        assert_eq!(seat.serial, None);
+    }
+
+    #[test]
+    fn only_the_replacement_confirms_that_the_secret_is_gone() {
+        let mut seat = Seat::default();
+        let offer = |t: &str| Some(Arc::new(Selection { types: Some(vec![t.into()]), ..Selection::default() }));
+        for mark in [NOTHING, "application/x-glide-copy-2"] {
+            seat.focus(Some(1));
+            let heard = seat.expect(mark);
+            seat.replace(Some(Arc::new(Selection::default())));
+            assert!(seat.current().is_none());
+            seat.replace(offer(TEXT[0]));
+            assert!(seat.current().is_none());
+            assert_eq!(heard.try_recv(), Err(mpsc::TryRecvError::Empty));
+            seat.replace(offer(mark));
+            assert!(seat.current().is_some());
+            assert_eq!(heard.try_recv(), Ok(()));
+
+            let heard = seat.expect(mark);
+            seat.focus(None);
+            assert_eq!(heard.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        }
+    }
 
     #[test]
     fn the_menu_and_a_reconnect_can_see_the_same_offer_without_sharing() {
