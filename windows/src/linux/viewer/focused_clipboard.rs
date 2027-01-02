@@ -61,6 +61,11 @@ impl Seat {
         heard
     }
 
+    /// Only what was expected with this mark. A later connection's reader may wait for its own by now.
+    fn give_up(&mut self, mark: &str) {
+        self.waiting.take_if(|(m, _)| m == mark);
+    }
+
     fn focus(&mut self, serial: Option<u32>) -> bool {
         if serial.is_none() {
             self.replace(None);
@@ -289,7 +294,8 @@ impl Focused {
         let old = self.st.source.take();
         let release = release_first(old.as_ref().map(|s| (s.of, s.serial)), of, serial);
         // The first type is Glide's mark of this particular copy, or NOTHING for a clear.
-        let heard = (release || old.as_ref().is_some_and(|s| s.secret)).then(|| seat.expect(&c.types[0]));
+        let mark = c.types[0].clone();
+        let heard = (release || old.as_ref().is_some_and(|s| s.secret)).then(|| seat.expect(&mark));
         if let Some(s) = old.as_ref().filter(|_| release) {
             s.proxy.destroy();
         }
@@ -303,7 +309,7 @@ impl Focused {
             // A window that just lost the keyboard gets no offer.
             let taken = l.q.flush().is_ok() && heard.recv_timeout(START).is_ok();
             if !taken {
-                l.device.seat.lock().unwrap().waiting = None;
+                l.device.seat.lock().unwrap().give_up(&mark);
                 self.st.known = None;
             }
             if let Some(old) = old.filter(|s| s.secret) {
@@ -386,6 +392,7 @@ impl Focused {
         }
         // The window can stay open without this reader. Let GNOME serve its saved copy instead
         // of asking a source nobody listens to. A secret is still here only without the keyboard.
+        // Once GNOME has taken NOTHING, it has no saved copy that could come back (meta-clipboard-manager.c).
         if let Some(old) = self.st.source.take() {
             self.retire(old, false);
         }
@@ -579,6 +586,14 @@ mod tests {
             seat.replace(offer(mark));
             assert!(seat.current().is_some());
             assert_eq!(heard.try_recv(), Ok(()));
+
+            let first = seat.expect(mark);
+            let second = seat.expect("application/x-glide-copy-3");
+            assert_eq!(first.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+            seat.give_up(mark);
+            assert_eq!(second.try_recv(), Err(mpsc::TryRecvError::Empty), "the other reader still waits");
+            seat.give_up("application/x-glide-copy-3");
+            assert!(seat.current().is_some());
 
             let heard = seat.expect(mark);
             seat.focus(None);
