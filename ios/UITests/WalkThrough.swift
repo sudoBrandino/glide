@@ -536,7 +536,11 @@ final class WalkThrough: XCTestCase {
             try tap(app.buttons["Details of Studio Mac"], "the details")
             pause(1)
             shot("details")
-            spoken("details", ["Close", "Save", "Unpair…", "Remove…"])
+            spoken("details", ["Close", "Save"])
+            // Further down, where the form may not have made them yet.
+            reach(app.buttons["Remove…"])
+            shot("details-end")
+            spoken("details", ["Close", "Unpair…", "Remove…"])
             try tap(app.buttons["close"], "Close")
             pause(1)
         }
