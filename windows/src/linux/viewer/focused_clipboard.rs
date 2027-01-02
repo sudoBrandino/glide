@@ -40,7 +40,14 @@ struct Seat {
     serial: Option<u32>,
     selection: Option<Arc<Selection>>,
     /// The mark of the replacement. GNOME can offer its saved copy in between, without any marks.
-    waiting: Option<(String, mpsc::Sender<()>)>,
+    waiting: Option<Waiting>,
+    waits: u64,
+}
+
+struct Waiting {
+    id: u64,
+    mark: String,
+    done: mpsc::Sender<()>,
 }
 
 impl Seat {
@@ -50,20 +57,21 @@ impl Seat {
         }
         self.selection = next;
         let types = self.selection.as_ref().and_then(|s| s.types.as_ref());
-        if let Some((_, done)) = self.waiting.take_if(|(mark, _)| types.is_some_and(|t| t.contains(mark))) {
-            let _ = done.send(());
+        if let Some(w) = self.waiting.take_if(|w| types.is_some_and(|t| t.contains(&w.mark))) {
+            let _ = w.done.send(());
         }
     }
 
-    fn expect(&mut self, mark: &str) -> mpsc::Receiver<()> {
+    fn expect(&mut self, mark: &str) -> (u64, mpsc::Receiver<()>) {
         let (done, heard) = mpsc::channel();
-        self.waiting = Some((mark.into(), done));
-        heard
+        self.waits += 1;
+        self.waiting = Some(Waiting { id: self.waits, mark: mark.into(), done });
+        (self.waits, heard)
     }
 
-    /// Only what was expected with this mark. A later connection's reader may wait for its own by now.
-    fn give_up(&mut self, mark: &str) {
-        self.waiting.take_if(|(m, _)| m == mark);
+    /// Only this wait. A later connection's reader may have begun its own by now, for the same mark too.
+    fn give_up(&mut self, id: u64) {
+        self.waiting.take_if(|w| w.id == id);
     }
 
     fn focus(&mut self, serial: Option<u32>) -> bool {
@@ -294,8 +302,7 @@ impl Focused {
         let old = self.st.source.take();
         let release = release_first(old.as_ref().map(|s| (s.of, s.serial)), of, serial);
         // The first type is Glide's mark of this particular copy, or NOTHING for a clear.
-        let mark = c.types[0].clone();
-        let heard = (release || old.as_ref().is_some_and(|s| s.secret)).then(|| seat.expect(&mark));
+        let wait = (release || old.as_ref().is_some_and(|s| s.secret)).then(|| seat.expect(&c.types[0]));
         if let Some(s) = old.as_ref().filter(|_| release) {
             s.proxy.destroy();
         }
@@ -304,12 +311,12 @@ impl Focused {
         self.st.source = Some(Source { of, serial, proxy: source, secret: c.secret });
         self.st.types = Some(c.types);
         self.st.known = Some(Vec::new());
-        if let Some(heard) = heard {
+        if let Some((id, heard)) = wait {
             // Destroying the source ourselves doesn't prove the desktop took its replacement.
             // A window that just lost the keyboard gets no offer.
             let taken = l.q.flush().is_ok() && heard.recv_timeout(START).is_ok();
             if !taken {
-                l.device.seat.lock().unwrap().give_up(&mark);
+                l.device.seat.lock().unwrap().give_up(id);
                 self.st.known = None;
             }
             if let Some(old) = old.filter(|s| s.secret) {
@@ -577,7 +584,7 @@ mod tests {
         let offer = |t: &str| Some(Arc::new(Selection { types: Some(vec![t.into()]), ..Selection::default() }));
         for mark in [NOTHING, "application/x-glide-copy-2"] {
             seat.focus(Some(1));
-            let heard = seat.expect(mark);
+            let (_, heard) = seat.expect(mark);
             seat.replace(Some(Arc::new(Selection::default())));
             assert!(seat.current().is_none());
             seat.replace(offer(TEXT[0]));
@@ -587,15 +594,15 @@ mod tests {
             assert!(seat.current().is_some());
             assert_eq!(heard.try_recv(), Ok(()));
 
-            let first = seat.expect(mark);
-            let second = seat.expect("application/x-glide-copy-3");
+            let (old, first) = seat.expect(mark);
+            let (new, second) = seat.expect(mark);
             assert_eq!(first.try_recv(), Err(mpsc::TryRecvError::Disconnected));
-            seat.give_up(mark);
+            seat.give_up(old);
             assert_eq!(second.try_recv(), Err(mpsc::TryRecvError::Empty), "the other reader still waits");
-            seat.give_up("application/x-glide-copy-3");
+            seat.give_up(new);
             assert!(seat.current().is_some());
 
-            let heard = seat.expect(mark);
+            let (_, heard) = seat.expect(mark);
             seat.focus(None);
             assert_eq!(heard.try_recv(), Err(mpsc::TryRecvError::Disconnected));
         }
