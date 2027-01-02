@@ -54,6 +54,7 @@ rustc -O -C panic=abort -C strip=symbols --edition 2021 "${remap[@]}" -C link-ar
 
 install -Dm644 "$ROOT/packaging/linux/glide-host.service" -t "$stage/usr/lib/systemd/user"
 install -Dm755 "$ROOT/packaging/linux/allow-firewall" -t "$stage/usr/lib/glide"
+install -Dm644 "$ROOT/packaging/linux/stop-on-remove" -t "$stage/usr/lib/glide"
 install -Dm644 "$ROOT/packaging/linux/dev.brandino.glide.policy" -t "$stage/usr/share/polkit-1/actions"
 install -Dm644 "$ROOT/packaging/linux/dev.brandino.glide.desktop" -t "$stage/usr/share/applications"
 install -Dm644 "$ROOT/brand/app-icons/glide-app-icon-windows.svg" "$stage/usr/share/icons/hicolor/scalable/apps/dev.brandino.glide.svg"
@@ -90,7 +91,7 @@ Homepage: https://getglide.dev
 Description: ${SUMMARY%%:*}
  ${SUMMARY#*: }.
  .
- Nobody can connect to this computer until you allow it in Glide.
+ The host is off by default. Installing Glide again keeps your settings.
 END
 install -m755 "$ROOT"/packaging/linux/any/{postinst,prerm} "$deb/DEBIAN/"
 (cd "$deb" && find usr -type f -print0 | sort -z | xargs -0 md5sum) >"$deb/DEBIAN/md5sums"

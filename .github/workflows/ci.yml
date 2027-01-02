@@ -219,7 +219,7 @@ jobs:
             tools/check.sh tools/pr-map.sh tools/test-release-verify.sh tools/test-mac-sign.sh \
             tools/test-install-linux.sh tools/linux-repos.sh tools/check-linux-ffmpeg.sh \
             tools/build-linux-packages.sh tools/linux-ffmpeg-libs.sh tools/test-linux-package.sh \
-            packaging/linux/any/postinst packaging/linux/any/prerm \
+            packaging/linux/any/postinst packaging/linux/any/prerm packaging/linux/stop-on-remove \
             tools/test-linux-firewall.sh packaging/linux/allow-firewall \
             packaging/macos/uninstall.sh packaging/macos/scripts/host/{common.sh,preinstall,postinstall}
           tools/test-release-verify.sh  # the release's exact package inventory
@@ -440,6 +440,7 @@ jobs:
           # Tied to this FFmpeg: pacman must refuse the next one until Glide is built for it.
           pacman -Qi glide-remote-desktop | grep -E 'libavcodec\.so=[0-9]+-64'
           glide --version | grep -F "$(cat ../../../VERSION)"
+          ../../../tools/test-linux-package.sh /tmp/out
 
   # Rust viewer: platform-independent unit tests on Linux, and clippy for both targets.
   rust:
