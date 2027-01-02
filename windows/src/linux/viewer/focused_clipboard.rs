@@ -239,7 +239,7 @@ impl Focused {
                 // something else can be there.
                 let waits = self.st.pending.take();
                 self.forget();
-                (self.st.source, self.st.pending) = (None, waits);
+                self.st.pending = waits;
             }
             self.lines.remove(i);
         }
@@ -383,10 +383,11 @@ impl Focused {
     fn forget(&mut self) {
         if self.st.source.as_ref().is_some_and(|s| s.secret) {
             let _ = self.clear();
-            // No window had the keyboard, so settle couldn't even try.
-            if let Some(old) = self.st.source.take_if(|s| s.secret) {
-                self.retire(old, false);
-            }
+        }
+        // The window can stay open without this reader. Let GNOME serve its saved copy instead
+        // of asking a source nobody listens to. A secret is still here only without the keyboard.
+        if let Some(old) = self.st.source.take() {
+            self.retire(old, false);
         }
     }
 
@@ -396,7 +397,7 @@ impl Focused {
             old.proxy.destroy();
             let _ = self.flush();
         }
-        if !taken {
+        if old.secret && !taken {
             old.proxy.data::<Copied>().cloned().into_iter().for_each(gnome_clipboard::forget);
         }
     }
