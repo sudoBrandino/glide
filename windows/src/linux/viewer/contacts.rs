@@ -58,6 +58,9 @@ pub fn ask_for_pens(globals: &GlobalList, seat: &wl_seat::WlSeat, qh: &QueueHand
 impl Dispatch<wl_touch::WlTouch, ()> for State {
     fn event(s: &mut Self, _: &wl_touch::WlTouch, ev: wl_touch::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
         use wl_touch::Event as E;
+        if let E::Down { serial, .. } | E::Up { serial, .. } = ev {
+            s.clipboard_input(serial);
+        }
         // Wayland has no pressure.
         let finger = |id: i32, phase, at| Event::Finger(Finger { key: id.into(), phase, at, pressure: 0 });
         match ev {
@@ -160,6 +163,9 @@ impl Tool {
 impl Dispatch<ZwpTabletToolV2, Mutex<Tool>> for State {
     fn event(s: &mut Self, tool: &ZwpTabletToolV2, ev: zwp_tablet_tool_v2::Event, pen: &Mutex<Tool>, _: &Connection, qh: &QueueHandle<Self>) {
         use zwp_tablet_tool_v2::Event as E;
+        if let E::Down { serial } | E::Button { serial, .. } = ev {
+            s.clipboard_input(serial);
+        }
         if s.contacts.pen_on_frame.as_ref() == Some(tool) {
             match ev {
                 E::Motion { x, y } => s.frame_moved((x, y), qh),
