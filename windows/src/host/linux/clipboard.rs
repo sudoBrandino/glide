@@ -1,5 +1,5 @@
-//! The desktop's clipboard, through `ext-data-control-v1`: it needs no focused window. A thread of
-//! its own waits for changes; nothing polls. GNOME doesn't have that protocol: `Board` is what its
+//! The desktop's clipboard, through ext or wlr data control, without a focused window. A thread of
+//! its own waits for changes; nothing polls. GNOME offers neither: `Board` is what its
 //! own way (`gnome_clipboard.rs`) and this one have in common.
 //!
 //! On Wayland the app that content was copied in hands it out itself, on every paste. For what the
@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use wayland_client::globals::{registry_queue_init, GlobalListContents};
+use wayland_client::globals::{registry_queue_init, Global, GlobalListContents};
 use wayland_client::protocol::{wl_registry, wl_seat};
 use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::ext::data_control::v1::client::{
@@ -33,6 +33,12 @@ use wayland_protocols::ext::data_control::v1::client::{
     ext_data_control_manager_v1::ExtDataControlManagerV1,
     ext_data_control_offer_v1::{self, ExtDataControlOfferV1},
     ext_data_control_source_v1::{self, ExtDataControlSourceV1},
+};
+use wayland_protocols_wlr::data_control::v1::client::{
+    zwlr_data_control_device_v1::{self, ZwlrDataControlDeviceV1},
+    zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
+    zwlr_data_control_offer_v1::{self, ZwlrDataControlOfferV1},
+    zwlr_data_control_source_v1::{self, ZwlrDataControlSourceV1},
 };
 
 /// Text, best first.
@@ -336,16 +342,49 @@ impl Copied {
     }
 }
 
+/// Older versions of KWin offer only the wlroots interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Protocol {
+    Ext,
+    Wlr,
+}
+
+pub(super) fn protocol(globals: &[Global]) -> Option<Protocol> {
+    let has = |name: &str| globals.iter().any(|g| g.interface == name && g.version >= 1);
+    if has(ExtDataControlManagerV1::interface().name) {
+        Some(Protocol::Ext)
+    } else if has(ZwlrDataControlManagerV1::interface().name) {
+        Some(Protocol::Wlr)
+    } else {
+        None
+    }
+}
+
+enum Control {
+    Ext(ExtDataControlManagerV1, ExtDataControlDeviceV1),
+    Wlr(ZwlrDataControlManagerV1, ZwlrDataControlDeviceV1),
+}
+
+enum Offer {
+    Ext(ExtDataControlOfferV1),
+    Wlr(ZwlrDataControlOfferV1),
+}
+
+enum Source {
+    Ext(ExtDataControlSourceV1),
+    Wlr(ZwlrDataControlSourceV1),
+}
+
 type Mimes = Mutex<Vec<String>>;
 
 #[derive(Default)]
 struct State {
     /// The clipboard's content; None = empty.
-    offer: Option<ExtDataControlOfferV1>,
+    offer: Option<Offer>,
     /// Counts what the desktop reported.
     changes: u64,
     /// Glide's content while it is on the clipboard.
-    source: Option<ExtDataControlSourceV1>,
+    source: Option<Source>,
     /// `source` is a secret of the viewer's.
     secret: bool,
     pastes: Arc<AtomicUsize>,
@@ -366,71 +405,96 @@ pub fn is_own(types: &[String]) -> bool {
     own_marker(types).is_some()
 }
 
-fn mimes(o: &ExtDataControlOfferV1) -> Vec<String> {
-    o.data::<Mimes>().map(|m| m.lock().unwrap().clone()).unwrap_or_default()
+fn mimes(o: &Offer) -> Vec<String> {
+    let types = match o {
+        Offer::Ext(o) => o.data::<Mimes>(),
+        Offer::Wlr(o) => o.data::<Mimes>(),
+    };
+    types.map(|m| m.lock().unwrap().clone()).unwrap_or_default()
 }
 
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     fn event(_: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
 }
 
-impl Dispatch<ExtDataControlDeviceV1, ()> for State {
-    fn event(s: &mut Self, _: &ExtDataControlDeviceV1, ev: ext_data_control_device_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        use ext_data_control_device_v1::Event;
-        match ev {
-            Event::Selection { id } => {
-                if let Some(old) = std::mem::replace(&mut s.offer, id) {
-                    old.destroy();
-                }
-                s.changes += 1;
-            }
-            // Text selected with the mouse isn't copied.
-            Event::PrimarySelection { id: Some(o) } => o.destroy(),
-            Event::Finished => s.finished = true,
-            _ => {}
-        }
-    }
-    event_created_child!(State, ExtDataControlDeviceV1, [
-        ext_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ExtDataControlOfferV1, Mimes::default()),
-    ]);
-}
-
-impl Dispatch<ExtDataControlOfferV1, Mimes> for State {
-    fn event(_: &mut Self, _: &ExtDataControlOfferV1, ev: ext_data_control_offer_v1::Event, mimes: &Mimes, _: &Connection, _: &QueueHandle<Self>) {
-        if let ext_data_control_offer_v1::Event::Offer { mime_type } = ev {
-            let mut m = mimes.lock().unwrap();
-            // Far more than any app offers.
-            if m.len() < 1000 {
-                m.push(mime_type);
-            }
-        }
-    }
-}
-
-impl Dispatch<ExtDataControlSourceV1, Copied> for State {
-    fn event(s: &mut Self, source: &ExtDataControlSourceV1, ev: ext_data_control_source_v1::Event, copied: &Copied, _: &Connection, _: &QueueHandle<Self>) {
-        use ext_data_control_source_v1::Event;
-        match ev {
-            Event::Send { mime_type, fd } => paste(copied.get(&mime_type), fd, &s.pastes, |_| ()),
-            // Something else was copied.
-            Event::Cancelled => {
-                source.destroy();
-                if s.source.as_ref() == Some(source) {
-                    s.source = None;
+// The two protocols use different proxy and event types for the same requests and events.
+// Only the Wayland bindings differ. In particular, both feed exactly the same MIME list to Board.
+macro_rules! data_control {
+    ($kind:ident, $manager:ty, $device:ident, $device_ty:ty, $offer:ident, $offer_ty:ty, $source:ident, $source_ty:ty) => {
+        impl Dispatch<$device_ty, ()> for State {
+            fn event(s: &mut Self, _: &$device_ty, ev: $device::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+                use $device::Event;
+                match ev {
+                    Event::Selection { id } => {
+                        if let Some(old) = std::mem::replace(&mut s.offer, id.map(Offer::$kind)) {
+                            match old {
+                                Offer::Ext(o) => o.destroy(),
+                                Offer::Wlr(o) => o.destroy(),
+                            }
+                        }
+                        s.changes += 1;
+                    }
+                    // Text selected with the mouse isn't copied.
+                    Event::PrimarySelection { id: Some(o) } => o.destroy(),
+                    Event::Finished => s.finished = true,
+                    _ => {}
                 }
             }
-            _ => {}
+            event_created_child!(State, $device_ty, [
+                $device::EVT_DATA_OFFER_OPCODE => ($offer_ty, Mimes::default()),
+            ]);
         }
-    }
+
+        impl Dispatch<$offer_ty, Mimes> for State {
+            fn event(_: &mut Self, _: &$offer_ty, ev: $offer::Event, mimes: &Mimes, _: &Connection, _: &QueueHandle<Self>) {
+                if let $offer::Event::Offer { mime_type } = ev {
+                    let mut m = mimes.lock().unwrap();
+                    // Far more than any app offers.
+                    if m.len() < 1000 {
+                        m.push(mime_type);
+                    }
+                }
+            }
+        }
+
+        impl Dispatch<$source_ty, Copied> for State {
+            fn event(s: &mut Self, source: &$source_ty, ev: $source::Event, copied: &Copied, _: &Connection, _: &QueueHandle<Self>) {
+                use $source::Event;
+                match ev {
+                    Event::Send { mime_type, fd } => paste(copied.get(&mime_type), fd, &s.pastes, |_| ()),
+                    // Something else was copied.
+                    Event::Cancelled => {
+                        source.destroy();
+                        if matches!(&s.source, Some(Source::$kind(current)) if current == source) {
+                            s.source = None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        delegate_noop!(State: $manager);
+    };
 }
-delegate_noop!(State: ExtDataControlManagerV1);
+
+data_control!(
+    Ext, ExtDataControlManagerV1,
+    ext_data_control_device_v1, ExtDataControlDeviceV1,
+    ext_data_control_offer_v1, ExtDataControlOfferV1,
+    ext_data_control_source_v1, ExtDataControlSourceV1
+);
+data_control!(
+    Wlr, ZwlrDataControlManagerV1,
+    zwlr_data_control_device_v1, ZwlrDataControlDeviceV1,
+    zwlr_data_control_offer_v1, ZwlrDataControlOfferV1,
+    zwlr_data_control_source_v1, ZwlrDataControlSourceV1
+);
 delegate_noop!(State: ignore wl_seat::WlSeat);
 
 struct Link {
     q: EventQueue<State>,
     state: State,
-    manager: ExtDataControlManagerV1,
-    device: ExtDataControlDeviceV1,
+    control: Control,
 }
 
 impl Link {
@@ -439,21 +503,43 @@ impl Link {
         let (globals, mut q) = registry_queue_init::<State>(&conn).map_err(|e| format!("no Wayland desktop: {e}"))?;
         let qh = q.handle();
         let need = |e: wayland_client::globals::BindError| format!("this desktop doesn't share its clipboard ({e})");
-        let manager: ExtDataControlManagerV1 = globals.bind(&qh, 1..=1, ()).map_err(need)?;
+        let which = globals.contents().with_list(protocol).ok_or("this desktop doesn’t share its clipboard")?;
         let seat: wl_seat::WlSeat = globals.bind(&qh, 1..=7, ()).map_err(need)?;
-        let device = manager.get_data_device(&seat, &qh, ());
+        let control = match which {
+            Protocol::Ext => {
+                let m: ExtDataControlManagerV1 = globals.bind(&qh, 1..=1, ()).map_err(need)?;
+                let d = m.get_data_device(&seat, &qh, ());
+                Control::Ext(m, d)
+            }
+            Protocol::Wlr => {
+                let m: ZwlrDataControlManagerV1 = globals.bind(&qh, 1..=2, ()).map_err(need)?;
+                let d = m.get_data_device(&seat, &qh, ());
+                Control::Wlr(m, d)
+            }
+        };
         let mut state = State::default();
         // The desktop reports the current content first.
         wait_until(&mut q, &mut state, START, "clipboard", |s| s.changes > 0 || s.finished)?;
-        Ok(Link { q, state, manager, device })
+        Ok(Link { q, state, control })
     }
 
     /// Puts it on the clipboard, as those types.
     fn offer(&mut self, copied: Copied, types: Vec<String>) {
-        let source = self.manager.create_data_source(&self.q.handle(), copied);
-        types.into_iter().for_each(|t| source.offer(t));
-        self.device.set_selection(Some(&source));
-        self.state.source = Some(source);
+        let qh = self.q.handle();
+        self.state.source = Some(match &self.control {
+            Control::Ext(m, d) => {
+                let source = m.create_data_source(&qh, copied);
+                types.into_iter().for_each(|t| source.offer(t));
+                d.set_selection(Some(&source));
+                Source::Ext(source)
+            }
+            Control::Wlr(m, d) => {
+                let source = m.create_data_source(&qh, copied);
+                types.into_iter().for_each(|t| source.offer(t));
+                d.set_selection(Some(&source));
+                Source::Wlr(source)
+            }
+        });
     }
 }
 
@@ -468,15 +554,20 @@ impl Board for Link {
 
     fn ask(&self, mime: &str) -> Result<PipeReader, String> {
         let (r, w) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
-        if let Some(offer) = &self.state.offer {
-            offer.receive(mime.into(), w.as_fd());
+        match &self.state.offer {
+            Some(Offer::Ext(o)) => o.receive(mime.into(), w.as_fd()),
+            Some(Offer::Wlr(o)) => o.receive(mime.into(), w.as_fd()),
+            None => {}
         }
         self.q.flush().map_err(|e| format!("the Wayland connection ended: {e}"))?;
         Ok(r)
     }
 
     fn clear(&mut self) -> Result<(), String> {
-        self.device.set_selection(None);
+        match &self.control {
+            Control::Ext(_, d) => d.set_selection(None),
+            Control::Wlr(_, d) => d.set_selection(None),
+        }
         self.q.flush().map_err(|e| format!("the Wayland connection ended: {e}"))
     }
 
@@ -488,7 +579,11 @@ impl Board for Link {
 
     fn clear_promise(&mut self) -> Result<(), String> {
         // The desktop empties the clipboard with it, but only if nothing else was copied since.
-        self.state.source.take().iter().for_each(|s| s.destroy());
+        match self.state.source.take() {
+            Some(Source::Ext(s)) => s.destroy(),
+            Some(Source::Wlr(s)) => s.destroy(),
+            None => {}
+        }
         self.q.flush().map_err(|e| format!("the Wayland connection ended: {e}"))
     }
 
@@ -959,6 +1054,57 @@ pub fn write(mut data: &[u8], fd: OwnedFd) -> bool {
 mod tests {
     use super::*;
     use crate::protocol::HostMsg;
+
+    #[test]
+    fn prefers_ext_even_when_wlr_comes_first() {
+        let ext = Global { name: 1, interface: "ext_data_control_manager_v1".into(), version: 1 };
+        let wlr = Global { name: 2, interface: "zwlr_data_control_manager_v1".into(), version: 2 };
+        assert_eq!(protocol(&[]), None);
+        assert_eq!(protocol(std::slice::from_ref(&ext)), Some(Protocol::Ext));
+        assert_eq!(protocol(std::slice::from_ref(&wlr)), Some(Protocol::Wlr));
+        assert_eq!(protocol(&[wlr, ext]), Some(Protocol::Ext));
+    }
+
+    // Use local proxies on a socket pair. No connection to the user's desktop.
+    delegate_noop!(State: ignore wl_registry::WlRegistry);
+
+    #[test]
+    fn both_interfaces_keep_passwords_and_mouse_selections_out_of_sync() {
+        use crate::host::clipboard::tests::Peer;
+        let (client, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(client).unwrap();
+        let q = conn.new_event_queue::<State>();
+        let qh = q.handle();
+        let registry = conn.display().get_registry(&qh, ());
+
+        macro_rules! check {
+            ($device:ident, $device_ty:ty, $offer:ident, $offer_ty:ty, $version:literal) => {{
+                let mut state = State::default();
+                let device: $device_ty = registry.bind(1, $version, &qh, ());
+                let primary: $offer_ty = registry.bind(2, 1, &qh, Mimes::default());
+                State::event(&mut state, &device, $device::Event::PrimarySelection { id: Some(primary) }, &(), &conn, &qh);
+                assert_eq!(state.changes, 0);
+                assert!(state.offer.is_none());
+
+                let offer: $offer_ty = registry.bind(3, 1, &qh, Mimes::default());
+                for t in [TEXT[0], SECRET] {
+                    let event = $offer::Event::Offer { mime_type: t.into() };
+                    State::event(&mut state, &offer, event, offer.data::<Mimes>().unwrap(), &conn, &qh);
+                }
+                State::event(&mut state, &device, $device::Event::Selection { id: Some(offer) }, &(), &conn, &qh);
+                assert_eq!(state.changes, 1);
+                let types = mimes(state.offer.as_ref().unwrap());
+                assert!(is_secret(&types));
+                for (privacy, secrets) in [(false, true), (true, false), (true, true)] {
+                    let (mut sync, _peer) = Peer::new(privacy, secrets, true);
+                    sync.start(0);
+                    assert_eq!(sync.changed(state.changes, is_secret(&types)), privacy && secrets);
+                }
+            }};
+        }
+        check!(ext_data_control_device_v1, ExtDataControlDeviceV1, ext_data_control_offer_v1, ExtDataControlOfferV1, 1);
+        check!(zwlr_data_control_device_v1, ZwlrDataControlDeviceV1, zwlr_data_control_offer_v1, ZwlrDataControlOfferV1, 2);
+    }
 
     #[test]
     fn own_content_is_recognised() {

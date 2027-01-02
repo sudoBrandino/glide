@@ -178,7 +178,10 @@ pub trait Devices: Send {
     fn types_text(&self) -> bool {
         false
     }
-    fn text(&mut self, _text: &str) {}
+    /// True if the layout could type every character.
+    fn text(&mut self, _text: &str) -> bool {
+        false
+    }
     /// A place on the streamed display, 0 to 1.
     fn motion(&mut self, x: f32, y: f32);
     /// The same on another display. `fresh`: it may have been unplugged since the last time.
@@ -201,6 +204,8 @@ pub trait Devices: Send {
 pub type Connect = Box<dyn Fn(&str) -> Result<Box<dyn Devices>, String> + Send>;
 
 pub struct Injector {
+    /// A layout gap since the session last checked (§3.6). No typed text or lengths in the log.
+    text_missing: bool,
     held: Held,
     connect_to: Connect,
     /// Whether the devices will type text, asked while they aren't there yet: the viewer hears it once, at
@@ -221,7 +226,7 @@ pub struct Injector {
 
 impl Injector {
     pub fn new(active: Arc<Activity>, out: &OutputInfo, connect_to: Connect, will_type: fn() -> bool, contacts: Pointing) -> Injector {
-        let mut i = Injector { connect_to, will_type, display: out.name.clone(), held: Held::default(), devices: None, last_try: None, last_error: None, active, pointers: Contacts::new(contacts), bound: BTreeMap::new(), touched: BTreeMap::new() };
+        let mut i = Injector { text_missing: false, connect_to, will_type, display: out.name.clone(), held: Held::default(), devices: None, last_try: None, last_error: None, active, pointers: Contacts::new(contacts), bound: BTreeMap::new(), touched: BTreeMap::new() };
         i.connect();
         i
     }
@@ -411,13 +416,19 @@ impl InputSink for Injector {
             // With one of these held it would be a shortcut.
             InputEvent::Text(ref t) => {
                 if !self.held.all().iter().any(|r| matches!(r, Release::Key(usage) if SHORTCUT.contains(usage))) {
-                    self.with(|d| d.text(t.as_str()));
+                    let mut missing = false;
+                    self.with(|d| missing = !d.text(t.as_str()));
+                    self.text_missing |= missing;
                 }
             }
             InputEvent::ReleaseAll => self.release_all(),
             // Not offered (`caps`).
             InputEvent::MouseDelta { .. } | InputEvent::Locks(_) | InputEvent::Consumer { .. } => {}
         }
+    }
+
+    fn text_missing(&mut self) -> bool {
+        std::mem::take(&mut self.text_missing)
     }
 
     fn caps(&self) -> u32 {
@@ -642,16 +653,21 @@ impl Devices for Virtual {
 
     /// Types what the keyboard layout in use has a key for, and leaves out the rest: a layout made for the
     /// occasion would reach X11 programs too late, and they would type something else.
-    fn text(&mut self, text: &str) {
+    fn text(&mut self, text: &str) -> bool {
         let layout = self.xkb.0.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE);
+        let mut complete = true;
         for c in text.chars() {
-            let Some(&(code, mods)) = self.chars.get(&(layout, c)) else { continue };
+            let Some(&(code, mods)) = self.chars.get(&(layout, c)) else {
+                complete = false;
+                continue;
+            };
             // Neither a held Shift nor Caps Lock changes the text.
             self.keyboard.modifiers(mods, 0, 0, layout);
             self.keyboard.key(Self::time(), code - 8, 1);
             self.keyboard.key(Self::time(), code - 8, 0);
         }
         self.keyboard.modifiers(self.mods.0, self.mods.1, self.mods.2, self.mods.3);
+        complete
     }
 
     fn motion(&mut self, x: f32, y: f32) {
@@ -916,17 +932,21 @@ impl KeycodeTyper {
     /// Types the characters of `text` that `layout` (or the desktop's reported active group) can
     /// produce via `send(evdev, down)`. Temporarily releases any viewer-held modifier keys (such as
     /// Shift) while typing and restores them afterwards, never leaving a synthesized modifier pressed.
-    pub fn type_text(&mut self, text: &str, layout: Option<xkb::LayoutIndex>, mut send: impl FnMut(u32, bool)) {
+    /// Returns false if the layout lacks any of the characters.
+    pub fn type_text(&mut self, text: &str, layout: Option<xkb::LayoutIndex>, mut send: impl FnMut(u32, bool)) -> bool {
         self.refresh();
         let layout = layout.unwrap_or_else(|| self.watch.as_ref().map_or(0, |w| w.state.group));
+        let mut complete = true;
         let mut seq: Vec<&(u32, Vec<u32>)> = Vec::new();
         for c in text.chars() {
             if let Some(entry) = self.table.get(&(layout, c)) {
                 seq.push(entry);
+            } else {
+                complete = false;
             }
         }
         if seq.is_empty() {
-            return;
+            return complete;
         }
         for &held in &self.held_mods {
             send(held, false);
@@ -944,6 +964,7 @@ impl KeycodeTyper {
         for &held in &self.held_mods {
             send(held, true);
         }
+        complete
     }
 }
 
@@ -1071,7 +1092,7 @@ mod tests {
                 st.serialize_mods(xkb::STATE_MODS_LOCKED),
             );
             let mut out = String::new();
-            typer.type_text(text, Some(layout), |evdev, down| {
+            let complete = typer.type_text(text, Some(layout), |evdev, down| {
                 let kc = xkb::Keycode::new(evdev + 8);
                 if down {
                     let s = st.key_get_utf8(kc);
@@ -1086,6 +1107,7 @@ mod tests {
                 st.serialize_mods(xkb::STATE_MODS_LATCHED),
                 st.serialize_mods(xkb::STATE_MODS_LOCKED),
             );
+            assert_eq!(complete, out == text);
             assert_eq!(after, before, "modifier state drifted after typing");
             (out, after)
         };
@@ -1105,7 +1127,7 @@ mod tests {
             assert_eq!(got, expected, "{layout} with Left Shift held");
             // Unmapped-only text emits no key events at all (doesn't touch held Shift).
             let mut events = 0usize;
-            typer.type_text("字👩", Some(0), |_, _| events += 1);
+            assert!(!typer.type_text("字👩", Some(0), |_, _| events += 1));
             assert_eq!(events, 0, "{layout}: unmapped text must emit nothing");
             typer.note_key(42, false);
         }
@@ -1180,6 +1202,7 @@ mod tests {
 
     fn without_desktop() -> Injector {
         Injector {
+            text_missing: false,
             held: Held::default(),
             connect_to: Box::new(|_| Err(String::new())),
             will_type: || false,
@@ -1192,6 +1215,32 @@ mod tests {
             bound: BTreeMap::new(),
             touched: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn missing_characters_are_reported_once() {
+        struct Keyboard;
+        impl Devices for Keyboard {
+            fn text(&mut self, text: &str) -> bool { text.is_ascii() }
+            fn key(&mut self, _: u16, _: bool) {}
+            fn motion(&mut self, _: f32, _: f32) {}
+            fn button(&mut self, _: u8, _: bool) {}
+            fn wheel(&mut self, _: f32, _: f32) {}
+            fn flush(&mut self) -> Result<(), String> { Ok(()) }
+        }
+        let mut i = without_desktop();
+        i.devices = Some(Box::new(Keyboard));
+        let text = |s: &str| InputEvent::Text(crate::protocol::InputText::new(s.into()).unwrap());
+        i.handle(&text("ok"));
+        assert!(!i.text_missing());
+        i.handle(&text("aäöü"));
+        i.handle(&text("👩"));
+        i.handle(&text("ok"));
+        assert!(i.text_missing());
+        assert!(!i.text_missing());
+        i.handle(&InputEvent::Key { usage: 0xe0, down: true });
+        i.handle(&text("ä"));
+        assert!(!i.text_missing(), "Ctrl prevented typing");
     }
 
     #[test]

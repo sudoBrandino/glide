@@ -27,8 +27,8 @@ starts and nothing listens after that.
 | Ubuntu 24.04 and 26.04, Debian 13 | `Glide-X.Y.Z-linux-x64.deb` | installing, starting and removing it |
 | Fedora 44 and 45 | `Glide-X.Y.Z-linux-x64.rpm` | installing, starting and removing it |
 
-Each release is checked that way on each of these systems. The desktops of Ubuntu 24.04 (GNOME 46, Plasma 5.27)
-and Debian 13 (GNOME 48, Plasma 6.3) haven't been tried with Glide.
+Each release is checked that way on each of these systems. For the desktop versions tried as host and
+viewer, see [GNOME and KDE](#gnome-and-kde).
 
 By hand, it is the same three steps. Download the package for your system and `SHA256SUMS` from
 [the latest release](https://github.com/sudoBrandino/glide/releases/latest) into the same folder, then there:
@@ -293,7 +293,8 @@ sync** in the menu turns that off, and `--no-clipboard` for one connection. What
 **Where pasting doesn't work,** click into the field on the other computer and choose **Type the clipboard** in the menu. Glide
 types the text you copied here, up to 5000 characters. Any key or click stops it. If the text has line breaks or tabs, Glide asks
 first because Return can send a message or run a command. The other computer must support typed text.
-On Linux, including GNOME and KDE, the host needs a keyboard layout that can type those characters.
+A Linux host skips characters its keyboard layout can’t type, such as ä on a US keyboard. If that happens,
+Glide asks you to compare the typed text with the original.
 
 **Your microphone:** while you control another Linux computer, **Use your microphone on the other computer** in the menu lets
 programs on it use the microphone here, for calls or dictation. It is off in every new session. A
@@ -316,12 +317,16 @@ there, `glide forget ADDRESS` lets you pair again. Otherwise somebody may be pre
 
 ## GNOME and KDE
 
-Glide also runs on GNOME and KDE Plasma 6, with their Wayland sessions. X11 sessions can't be shown.
+Glide also runs on GNOME and KDE Plasma with their Wayland sessions. X11 sessions can't be shown.
 `glide host` says so if your desktop doesn't work with Glide.
 
-**What this was tested with:** Ubuntu 26.04 with GNOME 50.1 and with KDE Plasma 6.6, in a virtual machine and
-with test programs on the other side. The same on Fedora 45 with KDE Plasma 6.8; there GNOME 51.2 only without a
-screen: picture, input and clipboard. No computer with a real graphics card was tested, and no older version.
+KDE Plasma 5.27 on Ubuntu 24.04 and Plasma 6.3 on Debian 13 were tried in virtual machines without a
+graphics card, as host and as viewer. Clipboard sharing on both and file drops from Dolphin on Plasma 6.3
+still need to be checked again after the fixes.
+
+GNOME 50.1 and KDE Plasma 6.6 on Ubuntu 26.04 and Plasma 6.8 on Fedora 45 were tried in virtual machines
+with test programs on the other side. On Fedora 45 with GNOME 51.2, only picture, input and clipboard were
+tested, without a screen. None of these tests used a real graphics card.
 
 ### Build it on Ubuntu or Fedora
 

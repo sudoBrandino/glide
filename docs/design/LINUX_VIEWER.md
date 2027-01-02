@@ -69,7 +69,7 @@ that part can't be tested here: the server has none. ◻
 
 ## Clipboard and sound
 
-- **Clipboard:** the host's Linux code (`ext-data-control`), with its rules for passwords, connected to
+- **Clipboard:** the host's Linux code (`ext-data-control` or `wlr-data-control`), with its rules for passwords, connected to
   the viewer's side. It works without the focus. On Wayland copied content goes with the program that
   put it there, so after a session Glide keeps running without a window until something else is copied.
 - **Sound:** PipeWire plays from the same buffer the Windows viewer uses, 512 samples (11 ms) at a time.

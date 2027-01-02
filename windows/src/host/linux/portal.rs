@@ -464,11 +464,12 @@ impl Devices for Input {
         self.typer.is_some()
     }
 
-    fn text(&mut self, text: &str) {
-        let Some(mut typer) = self.typer.take() else { return };
+    fn text(&mut self, text: &str) -> bool {
+        let Some(mut typer) = self.typer.take() else { return false };
         let path = self.path();
-        typer.type_text(text, None, |code, down| self.tell("NotifyKeyboardKeycode", (path.clone(), PropMap::new(), code as i32, down as u32)));
+        let complete = typer.type_text(text, None, |code, down| self.tell("NotifyKeyboardKeycode", (path.clone(), PropMap::new(), code as i32, down as u32)));
         self.typer = Some(typer);
+        complete
     }
 
     fn motion(&mut self, x: f32, y: f32) {

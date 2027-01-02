@@ -13,7 +13,7 @@ three interfaces: a picture source, input devices, a cursor.
 |---|---|---|---|---|
 | Hyprland | `ext-image-copy-capture` | virtual keyboard and pointer | `ext-data-control` | no |
 | GNOME 47 and later | `org.gnome.Mutter.ScreenCast` over PipeWire | `org.gnome.Mutter.RemoteDesktop` | the same | no |
-| KDE Plasma 6.4 and later | `zkde_screencast` over PipeWire ✔ | `org_kde_kwin_fake_input` ✔ | `ext-data-control` ✔ | no |
+| KDE Plasma (including 5.27 and 6.3) | `zkde_screencast` over PipeWire ✔ | `org_kde_kwin_fake_input` ✔ | `ext-data-control` ✔ or `zwlr_data_control_manager_v1` | no |
 | Others with the portal | ScreenCast portal over PipeWire | RemoteDesktop portal | none | once |
 | Everything else, X11 included | – | – | – | says that it can't |
 

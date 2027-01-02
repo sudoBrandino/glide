@@ -33,7 +33,7 @@ pub fn usable(globals: &GlobalList) -> Option<Result<(), String>> {
     let (cast, input) = (version(ZkdeScreencastUnstableV1::interface().name), version(OrgKdeKwinFakeInput::interface().name));
     match (cast, input) {
         (Some(_), Some(v)) if v >= INPUT_VERSION => Some(Ok(())),
-        (Some(_), Some(_)) => Some(Err("this version of KDE is too old for Glide (it needs Plasma 6)".into())),
+        (Some(_), Some(_)) => Some(Err("this version of KDE Plasma doesn’t support remote keyboard and mouse control".into())),
         _ if version("org_kde_plasma_shell").or(version("kde_output_order_v1")).is_some() => Some(Err(refused(
             "KDE doesn't let Glide show and control the screen, because its launcher entry isn't installed. Install Glide's package, or copy packaging/linux/dev.brandino.glide.desktop to /usr/share/applications and log in again".into(),
         ))),
@@ -238,11 +238,12 @@ impl Devices for Input {
         self.typer.is_some()
     }
 
-    fn text(&mut self, text: &str) {
-        let Some(mut typer) = self.typer.take() else { return };
+    fn text(&mut self, text: &str) -> bool {
+        let Some(mut typer) = self.typer.take() else { return false };
         let layout = self.active_layout();
-        typer.type_text(text, Some(layout), |code, down| self.fake.keyboard_key(code, down as u32));
+        let complete = typer.type_text(text, Some(layout), |code, down| self.fake.keyboard_key(code, down as u32));
         self.typer = Some(typer);
+        complete
     }
 
     fn motion(&mut self, x: f32, y: f32) {
