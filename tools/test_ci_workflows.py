@@ -399,12 +399,13 @@ esac
 """)
     (root / "python3").chmod(0o755)
     sign = step(jobs("update-list")["sign"], "Sign it and upload it to the release")
-    for second in ("the second one", ""):
-        run(sign, KEY="the first one", KEY_MLDSA65=second, TAG="v1.2.0", GITHUB_SHA="0" * 40, RUNNER_TEMP="temp", PATH=f"{root}{os.pathsep}{os.environ['PATH']}")
-        said = (root / "python.log").read_text().splitlines()
-        assert said[:3] == [f"-I tools/glide_update.py release v1.2.0 --commit {'0' * 40} --key - --folder temp/lists", "the first one", second]
-        assert not any("the first one" in line or "the second one" in line for line in said[3:])
-    run(sign, ok=False, KEY="", KEY_MLDSA65="", TAG="v1.2.0")
+    for first, second in (("", ""), ("the first one", ""), ("", "the second one"), ("the first one", "the second one")):
+        complete = bool(first and second)
+        run(sign, ok=complete, KEY=first, KEY_MLDSA65=second, TAG="v1.2.0", GITHUB_SHA="0" * 40, RUNNER_TEMP="temp", PATH=f"{root}{os.pathsep}{os.environ['PATH']}")
+        assert (root / "python.log").exists() == complete
+    said = (root / "python.log").read_text().splitlines()
+    assert said[:3] == [f"-I tools/glide_update.py release v1.2.0 --commit {'0' * 40} --key - --folder temp/lists", "the first one", "the second one"]
+    assert not any("the first one" in line or "the second one" in line for line in said[3:])
     for name in ("gh", "gh.log", "python3", "python.log", "assets.json"):
         (root / name).unlink()
 

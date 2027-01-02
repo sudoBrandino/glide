@@ -2,7 +2,7 @@
 """Releases whose list has two signatures, and `publish` (tools/glide_update.py), against stand-ins for GitHub, 1Password
 and the finished programs. All keys are made here and thrown away. Needs OpenSSL 3.5 and `cryptography`.
 
-The way with one signature, `new-keys` and the format itself are in `glide_update.py --selftest`."""
+`new-keys` and the format itself are in `glide_update.py --selftest`."""
 import concurrent.futures, contextlib, hashlib, io, json, os, re, subprocess, sys, tempfile, time, traceback, types, zipfile
 from unittest import mock
 
@@ -341,7 +341,7 @@ class World:
             self.questions.append(question)
             return next(typed) if typed else re.search(r"“(.*)”|Type (\S+): $", question).group(1) or re.search(r"Type (\S+): $", question).group(1)
         with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said), mock.patch.object(subprocess, "run", guarded), \
-                mock.patch.dict(vars(up), {"LEGACY": tuple(zip(ROLES, (e for e, _ in BARE))), "paired_openssl": lambda: PROGRAM, "served": self.hub.web, "paired_verify": verify_once}), \
+                mock.patch.dict(vars(up), {"ORIGINAL_KEYS": tuple(zip(ROLES, (e for e, _ in BARE))), "paired_openssl": lambda: PROGRAM, "served": self.hub.web, "paired_verify": verify_once}), \
                 mock.patch.object(time, "time", lambda: now[0]), mock.patch.object(time, "sleep", lambda s: None):
             try:
                 f(*a, confirm=confirm, ask=self.hub, folder=self.folder, **how)
@@ -406,31 +406,56 @@ def with_key_folder(test):
     return run
 
 
+def test_shipped_keys(tmp):
+    """A checkout, before any tag, remote or signing key is available."""
+    os.mkdir(os.path.join(tmp, "packaging"))
+    os.mkdir(os.path.join(tmp, "tools"))
+    tool = os.path.join(tmp, "tools", "glide_update.py")
+    with open(TOOL, "rb") as f:
+        up.write(tool, f.read())
+    up.write(os.path.join(tmp, "tools", "release.sh"), b"")
+    put = lambda name, data: up.write(os.path.join(tmp, name), data)
+    put(up.KEYS, BARE_FILE)
+    for cmd in (["release", "v1.2.0", "--key", "-"], ["publish", "v1.2.0"]):
+        r = started([sys.executable, "-IB", tool, *cmd], input=b"", capture_output=True, env={**os.environ, "PATH": ""})
+        assert r.returncode == 1 and b"two complete Ed25519 and ML-DSA-65 pairs" in r.stderr, r
+    original = tuple(zip(ROLES, (e for e, _ in BARE)))
+    record = up.record_line(1, "1.0.0", BARE).encode()
+    with mock.patch.object(up, "ORIGINAL_KEYS", original):
+        def rejected(why):
+            try:
+                up.shipped_keys(tmp)
+            except SystemExit as e:
+                assert why in str(e), e
+                return
+            raise AssertionError(why)
+        put(up.KEYS, key_file("A", "B"))
+        put(up.RECORD, record)
+        rejected("last line")
+        put(up.RECORD, record + up.record_line(2, "1.2.0", key_set("A", "B")).encode())
+        rejected(up.PROOF)
+        for bad in (PROOFS["AC"], proof("B", "A"), proof("A", "B2")):
+            put(up.PROOF, bad)
+            rejected("must prove")
+        put(up.PROOF, PROOFS["AB"])
+        up.shipped_keys(tmp)
+        put(up.KEYS, key_file("A", "C"))
+        rejected("last line")
+        put(up.RECORD, record + up.record_line(2, "1.2.0", key_set("A", "C")).encode())
+        rejected("keep the Ed25519 keys")
+
+
 @with_key_folder
-def test_old_way(tmp, d):
-    """The key file of 1.1.1 and only that goes the old way."""
+def test_incomplete_pairs(tmp, d):
+    """Even an exact copy of 1.1.1's key file cannot authorize a release."""
     pem = os.path.join(d, "current.pem")
-    from cryptography.hazmat.primitives import serialization as s
-    up.write(pem, ED["A"].private_bytes(s.Encoding.PEM, s.PrivateFormat.PKCS8, s.NoEncryption()))
-    up.write(os.path.join(os.path.dirname(pem), "public.txt"), BARE_FILE)
     lines = BARE_FILE.splitlines(True)
     pair = key_file("A", "B").splitlines(True)
     good = lambda w, **k: w.hub.build("1.2.0", **{"keys": BARE_FILE, "record": w.record, **k})
-    # 1.1.1 predates the record. A renewal and the public check both work without it.
     w = World(tmp)
-    assert not w.do(up.release, "v1.1.1", pem), w.said
-    assert not w.publish("v1.1.1") and "out already" in w.said and not w.hub.runs, w.said
-    w.hub.build("1.1.2", BARE_FILE, None)
-    w.published("1.1.2", "A", now[0] + 1)
-    assert "missing " + up.RECORD in w.publish("v1.1.2") and not w.hub.runs
-    w = World(tmp)
-    good(w)
-    assert not w.do(up.release, "v1.2.0", pem), w.said
-    assert "glide_update.py publish v1.2.0" in w.said
-    assert list(w.hub.lists("v1.2.0")) == [OLD] and not os.listdir(w.folder), "the old way doesn't use anything new"
-    assert not w.publish("v1.2.0"), w.said
-    assert way(w.hub, "1.1.1", sets={**SETS, "1.2.0": (1, "AB")}) == (["1.1.1", "1.2.0"], "current")
-    others = {"another spare": lines[0] + f"spare {b64(PUB['C'])}\n".encode(), "the other order": lines[1] + lines[0], "another name": BARE_FILE.replace(b"spare", b"other"), "one key": lines[0],
+    for invoke in (lambda: w.sign("v1.1.1", "A", "B"), lambda: w.publish("v1.1.1")):
+        assert "two complete Ed25519 and ML-DSA-65 pairs" in invoke() and not w.questions and not w.hub.runs
+    others = {"exact old keys": BARE_FILE, "another spare": lines[0] + f"spare {b64(PUB['C'])}\n".encode(), "the other order": lines[1] + lines[0], "another name": BARE_FILE.replace(b"spare", b"other"), "one key": lines[0],
               "three keys": BARE_FILE + f"late {b64(PUB['C'])}\n".encode(), "only the first converted": pair[0] + lines[1], "only the second": lines[0] + pair[1], "one pair": pair[0], "nothing": b"# Later\n"}
     for why, keys in others.items():
         for command in (lambda w: w.do(up.release, "v1.2.0", pem), lambda w: w.sign("v1.2.0", "A", "B"), lambda w: w.publish("v1.2.0")):
@@ -438,13 +463,13 @@ def test_old_way(tmp, d):
             good(w, keys=keys)
             w.published("1.2.0", "A", now[0])
             before = w.hub.lists("v1.2.0")
-            assert "neither two complete pairs nor exactly the keys of 1.1.1" in command(w) and w.hub.lists("v1.2.0") == before and w.hub.release("v1.2.0")["draft"], why
+            assert "two complete Ed25519 and ML-DSA-65 pairs" in command(w) and w.hub.lists("v1.2.0") == before and w.hub.release("v1.2.0")["draft"], why
     # A release has both lists already, and then a tag with the old key file: nothing in the release or a missing field makes that right.
     w = World(tmp)
     w.out(w.draft("1.2.0", "AB"), "A", "B")
     w.hub.build("1.3.0", BARE_FILE, w.record)
     w.published("1.3.0", "A", now[0])
-    assert "can't follow" in w.publish("v1.3.0"), w.said
+    assert "two complete Ed25519 and ML-DSA-65 pairs" in w.publish("v1.3.0"), w.said
     return len(others)
 
 
@@ -481,6 +506,7 @@ def test_release(tmp):
         return lambda w: w.hub.put("v1.2.0", f"Glide-1.2.0-{kind}.zip", {"macos-universal": mac_zip, "windows-x64": windows_zip}[kind]("1.2.0", key_file("A", "B2")))
     stops = {
         "the proof is missing": (files(proof=b""), "belong together"), "a proof of another pair": (files(proof=pa + proof("B2")), "belong together"), "the proofs in the other order": (files(proof=pb + pa), "belong together"),
+        "new spare during the switch": (files(keys=key_file("A", "C"), proof=PROOFS["AC"], record=first + line("A", "C")), "keep the Ed25519 keys"),
         "the spare signs": (files(keys=key_file("B", "A"), proof=proof("B", "A"), record=first), "can't follow"),
         "no line in the record": (files(record=first), "must be its key set"), "another set in the record": (files(record=first + line("A", "B2")), "must be its key set"),
         "a line too early": (files(record=first + line("A", "B", v="1.1.2")), "from 1.1.2 to 1.2.0"),
@@ -576,14 +602,11 @@ def test_other_ways(tmp, d):
         raise AssertionError("no key")
     except SystemExit:
         pass
-    # GitHub's way for a tag with one signature, with one key or both.
-    w = World(tmp)
-    w.hub.build("1.2.0", BARE_FILE, w.record)
-    assert "isn't an Ed25519 key" in w.do(up.release, "v1.2.0", up.PipedKeys(ml("A"))) and not w.hub.lists("v1.2.0")
+    # A two-field tag fails even if both secrets are supplied.
     for more in (b"", ml("A")):
         w = World(tmp)
         w.hub.build("1.2.0", BARE_FILE, w.record)
-        assert not w.do(up.release, "v1.2.0", up.PipedKeys(ed("A") + more), commit=w.hub.tags["v1.2.0"]) and list(w.hub.lists("v1.2.0")) == [OLD]
+        assert "two complete Ed25519 and ML-DSA-65 pairs" in w.do(up.release, "v1.2.0", up.PipedKeys(ed("A") + more), commit=w.hub.tags["v1.2.0"]) and not w.hub.lists("v1.2.0")
         assert "not " + "cd" * 20 in w.do(up.release, "v1.2.0", up.PipedKeys(ed("A")), commit="cd" * 20)
     # --no-upload: both files or none. Without the option, the same command uploads those and signs nothing.
     here, there = os.getcwd(), tempfile.mkdtemp(dir=tmp)
@@ -602,7 +625,7 @@ def test_other_ways(tmp, d):
             assert f.read() == data
     # The steps one by one, for a key on a computer without a network.
     out = tempfile.mkdtemp(dir=tmp)
-    with mock.patch.dict(vars(up), {"paired_openssl": lambda: PROGRAM, "LEGACY": tuple(zip(ROLES, (e for e, _ in BARE)))}), mock.patch.object(time, "time", lambda: now[0]):
+    with mock.patch.dict(vars(up), {"paired_openssl": lambda: PROGRAM, "ORIGINAL_KEYS": tuple(zip(ROLES, (e for e, _ in BARE)))}), mock.patch.object(time, "time", lambda: now[0]):
         payload, pairs, _ = up.fetch(tag, out, ask=w.hub, own=up.read_pairs(key_file("A", "B")))
         for own in (key_file("A", "B2"), BARE_FILE):
             try:
@@ -618,17 +641,21 @@ def test_other_ways(tmp, d):
     run = lambda *a: started([sys.executable, "-IB", TOOL, *a], capture_output=True)
     assert run("wrap", p("list"), p("s1")).stdout == inner and run("wrap", p("one"), p("s2")).stdout == outer
     check = lambda keys, *files: run("check", "--dir", out, "--keys", p(keys), "1.2.0", *map(p, files))
-    assert check("keys", "one", "two").returncode == 0 and check("bare", "one").returncode == 0, check("keys", "one", "two").stderr
+    assert check("keys", "one", "two").returncode == 0 and check("bare", "one").returncode != 0, check("keys", "one", "two").stderr
     for keys, *files in (("keys", "one"), ("bare", "one", "two"), ("keys", "one", "wrong"), ("keys", "one", "mixed"), ("keys", "one", "one")):
-        assert check(keys, *files).returncode == 1, (keys, files)
+        assert check(keys, *files).returncode != 0, (keys, files)
     assert b"They are yours" in run("keys", p("keys"), p("keys")).stdout and run("keys", p("keys"), p("bare")).returncode == 1
     # The commands that read a private key leave no core dump: before the first program is started, the limits are 0.
     with tempfile.TemporaryDirectory() as b:
+        # The reviewed standalone copy runs away from the checkout.
+        tool = os.path.join(b, "glide_update.py")
+        with open(TOOL, "rb") as f:
+            up.write(tool, f.read())
         for name in ("op", "gh"):
             up.write(os.path.join(b, name), b'#!/bin/sh\n(ulimit -Sc; ulimit -Hc) > "$0.limits"\nexit 1\n')
             os.chmod(os.path.join(b, name), 0o755)
         for how, stdin in ((["--1password"], b""), (["--key", file], b""), (["--key", "-"], ed("A"))):
-            r = started(["sh", "-c", 'ulimit -Sc "$(ulimit -Hc)"; exec "$@"', "sh", sys.executable, "-IB", TOOL, "release", "v1.2.0", *how], env={**os.environ, "PATH": b + os.pathsep + os.environ["PATH"]}, input=stdin, capture_output=True)
+            r = started(["sh", "-c", 'ulimit -Sc "$(ulimit -Hc)"; exec "$@"', "sh", sys.executable, "-IB", tool, "release", "v1.2.0", *how], env={**os.environ, "PATH": b + os.pathsep + os.environ["PATH"]}, input=stdin, capture_output=True)
             assert r.returncode == 1, r
             with open(os.path.join(b, "gh.limits")) as f:
                 assert f.read() == "0\n0\n", "a program that is started could leave a core dump"
@@ -810,6 +837,112 @@ def test_kept(tmp):
     w.hub.release(tag)["immutable"] = False
     w.out(w.draft("1.3.0", "AB", line=False), "A", "B")
     assert "is newer than v1.2.0" in w.sign(tag, "A", "B") and not w.vault.private
+
+
+def test_renew_111(tmp):
+    """The one pre-switch renewal is tied to the exact public tag, keys, list and downloads."""
+    tag, sha = "v1.1.1", up.OLD_READER[1]
+
+    def pinned():
+        w = World(tmp)
+        w.hub.commits[sha] = w.hub.commits[w.hub.tags[tag]]
+        w.hub.tags[tag] = sha
+        for a in w.hub.release(tag)["assets"]:
+            w.hub.attested.add((a["digest"][7:], tag, sha))
+        return w
+
+    def renew(w, names="AB", **how):
+        w.vault = Vault(*names)
+        return w.do(up.renew_111, store=lambda: up.OnePassword(ask=w.vault), **how)
+
+    w = pinned()
+    before = w.hub.web(OLD)
+    assert not (why := renew(w)), why
+    after = w.hub.web(OLD)
+    assert set(w.hub.lists(tag)) == {OLD} and before != after and not w.hub.runs
+    assert w.vault.private == [("ed25519", "A")]
+    verify = up.openssl_verify(up.read_keys(BARE_FILE))
+    assert up.open_list(after, verify)["key"] == "current"
+    assert up.open_list(after, verify)["number"] == int(now[0])
+    assert way(w.hub, "1.1.1") == (["1.1.1"], "current")
+    assert "complete" in w.sign(tag, "A", "B") and "complete" in w.publish(tag)
+    stops = {
+        "moved tag": lambda w: w.hub.tags.update({tag: "1" * 40}),
+        "other keys": lambda w: w.hub.commits[sha].update({up.KEYS: BARE_FILE.replace(b64(PUB["B"]).encode(), b64(PUB["C"]).encode())}),
+        "a draft": lambda w: w.hub.release(tag).update(draft=True),
+        "immutable": lambda w: w.hub.release(tag).update(immutable=True),
+        "N is out": lambda w: w.hub.build("1.2.0", key_file("A", "B"), w.record, draft=False),
+        "missing list": lambda w: w.hub.put(tag, OLD, None),
+        "damaged list": lambda w: w.hub.put(tag, OLD, b"broken"),
+        "spare": lambda w: w.published("1.1.1", "B", now[0] - DAY),
+        "future": lambda w: w.published("1.1.1", "A", now[0] + DAY),
+        "different public file": lambda w: setattr(w.hub, "web", lambda _: b"different"),
+    }
+    for why, spoil in stops.items():
+        w = pinned()
+        spoil(w)
+        before = w.hub.lists(tag)
+        assert renew(w) and not w.vault.private and w.hub.lists(tag) == before, why
+    for system, build in (("windows-x64", windows_zip), ("macos-universal", mac_zip)):
+        w = pinned()
+        data = build("1.1.1", BARE_FILE + b"# rebuilt\n")
+        w.hub.put(tag, f"Glide-1.1.1-{system}.zip", data)
+        w.hub.attested.add((hashlib.sha256(data).hexdigest(), tag, sha))
+        before = w.hub.lists(tag)
+        assert "Do not renew" in renew(w) and not w.vault.private and w.hub.lists(tag) == before
+    w = pinned()
+    assert "not yours" in renew(w, "AC") and not w.vault.private
+    assert "not signed" in renew(w, typed=["no"]) and not w.vault.private
+
+
+def test_interrupted_draft(tmp):
+    """Each surviving signed list constrains a second computer. An unusable local copy needs repair."""
+    for left in (OLD, NEW):
+        w = World(tmp)
+        tag = w.draft("1.2.0", "AB")
+        assert not w.sign(tag, "A", "B")
+        w.hub.put(tag, NEW if left == OLD else OLD, None)
+        before = w.hub.lists(tag)
+        data = windows_zip("1.2.0", key_file("A", "B") + b"# rebuilt\n")
+        w.hub.put(tag, "Glide-1.2.0-windows-x64.zip", data)
+        w.hub.attested.add((hashlib.sha256(data).hexdigest(), tag, w.hub.tags[tag]))
+        w.folder = tempfile.mkdtemp(dir=tmp)
+        why = w.sign(tag, "A", "B")
+        assert left in why and "new version number" in why and not w.vault.private and not w.questions, why
+        assert w.hub.lists(tag) == before
+    # The two oldest names are carried forward unchanged. Only the middle
+    # generation still has a signature on the rebuilt release.
+    w = World(tmp)
+    w.out(w.draft("1.2.0", "AB"), "A", "B")
+    w.out(w.draft("1.3.0", "BC"), "B", "C")
+    tag = w.draft("1.4.0", "CD")
+    now[0] += 3600
+    assert not w.sign(tag, "C", "D")
+    w.hub.put(tag, "glide-update-4.txt", None)
+    before = w.hub.lists(tag)
+    data = windows_zip("1.4.0", key_file("C", "D") + b"# rebuilt\n")
+    w.hub.put(tag, "Glide-1.4.0-windows-x64.zip", data)
+    w.hub.attested.add((hashlib.sha256(data).hexdigest(), tag, w.hub.tags[tag]))
+    w.folder = tempfile.mkdtemp(dir=tmp)
+    why = w.sign(tag, "C", "D")
+    assert "glide-update-3.txt" in why and "new version number" in why, why
+    assert not w.vault.private and not w.questions and w.hub.lists(tag) == before
+
+    for case in ("missing", "damaged", "old", "future"):
+        w = World(tmp)
+        tag = w.draft("1.2.0", "AB")
+        assert not w.sign(tag, "A", "B")
+        before = w.hub.lists(tag)
+        saved = os.path.join(w.folder, f"{tag}-{int(now[0])}", "new", NEW)
+        if case == "missing":
+            os.unlink(saved)
+        elif case == "damaged":
+            up.write(saved, b"broken")
+        else:
+            now[0] += up.MAX_AGE + DAY if case == "old" else -up.MAX_AHEAD - DAY
+        why = w.sign(tag, "A", "B")
+        assert "cannot reuse" in why and "restore" in why and "new version number" not in why, (case, why)
+        assert not w.vault.private and not w.questions and w.hub.lists(tag) == before
 
 
 def test_publish(tmp):
@@ -1083,7 +1216,7 @@ def test_key_changes(tmp):
 
 def test_programs(tmp):
     """What update-check.yml does: one job hands over, the others start the finished programs."""
-    env = mock.patch.dict(vars(up), {"LEGACY": tuple(zip(ROLES, (e for e, _ in BARE))), "paired_openssl": lambda: PROGRAM})
+    env = mock.patch.dict(vars(up), {"ORIGINAL_KEYS": tuple(zip(ROLES, (e for e, _ in BARE))), "paired_openssl": lambda: PROGRAM})
 
     def unpack(path, directory, system):
         with zipfile.ZipFile(path) as z:
@@ -1114,17 +1247,12 @@ def test_programs(tmp):
         return "", said.getvalue(), d
     # The programs above look at the real time.
     now[0] = time.time() - 60
-    # A release with one signature, as the next one may be.
     w = World(tmp)
-    w.hub.build("1.1.2", BARE_FILE, w.record)
-    w.published("1.1.2", "A", now[0])
-    why, said, _ = go(w, "v1.1.2")
-    assert not why and said.count("Glide.exe") == 2 and said.count("Glide,") == 2 and "The reader of 1.1.1, glide-update.txt: newer" in said, (why, said)
     # The first with pairs, and the one after it: then the last program is asked too.
     tag = w.draft("1.2.0", "AB")
     assert not w.sign(tag, "A", "B")
     why, said, d = go(w, tag)
-    assert not why and said.count("format") == 2 and said.count("before") == 0, (why, said)
+    assert not why and said.count("format") == 2 and said.count("before") == 0 and "The reader of 1.1.1, glide-update.txt: newer" in said, (why, said)
     assert sorted(os.listdir(d)) == ["expected.json", "glide_update.py", "lists", "new", "old"]
     clean(*(open(os.path.join(at, n), "rb").read() for at, _, names in os.walk(d) for n in names))
     assert "other files than those" in go(w, tag, total="0" * 64)[0] and "not " + "cd" * 20 in go(w, tag, commit="cd" * 20)[0]
@@ -1204,7 +1332,7 @@ def test_format(tmp):
     return len(bad)
 
 
-TESTS = {f.__name__: f for f in (test_format, test_old_way, test_release, test_other_ways, test_breaking_off, test_breaking_off_a_renewal, test_sync, test_kept, test_publish, test_key_changes, test_programs)}
+TESTS = {f.__name__: f for f in (test_format, test_shipped_keys, test_incomplete_pairs, test_release, test_other_ways, test_breaking_off, test_breaking_off_a_renewal, test_sync, test_kept, test_renew_111, test_interrupted_draft, test_publish, test_key_changes, test_programs)}
 
 
 def main():

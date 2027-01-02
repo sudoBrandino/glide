@@ -136,7 +136,7 @@ public struct UpdateMemory: Codable, Equatable, Sendable {
         } catch {
             // Such as the one of a Glide that knew no pairs: the last look doesn't count either. Whether Glide
             // may look stays as the user said.
-            if keys.form == .paired { looked = 0 }
+            looked = 0
             return nil
         }
     }
@@ -212,7 +212,8 @@ public enum OldGlide: String, Codable, Sendable {
     case gone
 }
 
-public struct UpdateFailure: Error, Equatable {
+public struct UpdateFailure: LocalizedError, Equatable {
+    public var errorDescription: String? { why }
     /// What the other computer is told.
     public var step: UpdateStep
     /// For the log and, in Settings, for the user.

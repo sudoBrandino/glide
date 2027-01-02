@@ -14,8 +14,6 @@ private struct UpdateVectors: Decodable {
     }
     struct Message: Decodable { let name: String, hex: String }
     struct Seen: Decodable, Equatable { let number: UInt64, version: String }
-    struct Step: Decodable { let data: Data, running: String, now: UInt64, result: String, withdrawn: [String], seen: [String: Seen] }
-    struct History: Decodable { let name: String, steps: [Step] }
     struct MacZip: Decodable { let name: String, data: Data, good: Bool }
     struct KeyFile: Decodable { let name: String, data: Data, keys: [String] }
     struct Paired: Decodable {
@@ -34,7 +32,7 @@ private struct UpdateVectors: Decodable {
         }
     }
     let paired: Paired
-    let histories: [History], mac_zips: [MacZip], key_files: [KeyFile]
+    let mac_zips: [MacZip], key_files: [KeyFile]
     let keys: String, cases: [Case], messages: [Message], versions_in_order: [String], not_versions: [String]
 }
 
@@ -49,12 +47,12 @@ private struct Partner {
     }
 }
 
-/// The partners of every `FakeRelease`'s two keys. nil: its lists have one signature.
+/// Set only for the tests that generate lists on macOS 26 or later.
 private var partners: (key: Partner, spare: Partner)?
 
 /// A release that GitHub could have, signed with a key of its own.
 private final class FakeRelease: UpdateSystem {
-    let zip = Data("the new app".utf8), key = Curve25519.Signing.PrivateKey(), spare = Curve25519.Signing.PrivateKey(), keys: UpdateKeys, second = partners
+    let zip = Data("the new app".utf8), key = Curve25519.Signing.PrivateKey(), spare = Curve25519.Signing.PrivateKey(), keys: UpdateKeys, second = partners!
     var list = Data(), served: Data?
     var updater: Updater!
     private let lock = NSLock()
@@ -79,8 +77,7 @@ private final class FakeRelease: UpdateSystem {
 
     init(running: String, version: String = "1.2.0", store: UpdateStore? = nil) {
         let (a, b) = (key.publicKey.rawRepresentation.base64EncodedString(), spare.publicKey.rawRepresentation.base64EncodedString())
-        keys = second.map { UpdateKeys(pairs: Data("current \(a) \($0.key.key.base64EncodedString())\nspare \(b) \($0.spare.key.base64EncodedString())\n".utf8)) }
-            ?? UpdateKeys("current \(a)\nspare \(b)\n")
+        keys = UpdateKeys(pairs: Data("current \(a) \(second.key.key.base64EncodedString())\nspare \(b) \(second.spare.key.base64EncodedString())\n".utf8))
         list = make(version, number: UInt64(Date().timeIntervalSince1970))
         updater = Updater(store: store, running: running, keys: keys, now: now, quiet: 0.04)
     }
@@ -92,7 +89,6 @@ private final class FakeRelease: UpdateSystem {
         let body = Data(#"{"type":"glide-update","version":"\#(v)","date":"2027-01-15","number":\#(number),"files":[\#(files)],"notes":[{"kind":"new","text":"Several screens."}]}"#.utf8)
         let signature = try! (isSpare ? spare : key).signature(for: Data("glide-update-v1\n".utf8) + body)
         let inner = Data("glide-update-v1 \(signature.base64EncodedString())\n".utf8) + body
-        guard let second else { return inner }
         return Data("glide-update-mldsa65-v1 \((isSpare ? second.spare : second.key).sign(inner).base64EncodedString())\n".utf8) + inner
     }
 
@@ -169,13 +165,14 @@ func updateTests(vectorsDir: URL) throws {
     let vectors = try JSONDecoder().decode(UpdateVectors.self, from: Data(contentsOf: vectorsDir.appendingPathComponent("update-vectors.json")))
     pairedTests(vectors)
     stackTests(vectors.paired)
-    let releaseTests = { memoryTests(); unreadTests(); withdrawnTests(); flowTests(); lookTests() }
-    releaseTests()
-    // All of it again with lists that need both signatures, which no Glide asks for yet.
     if let key = Partner(), let spare = Partner() {
         print("Updates with both signatures")
         partners = (key, spare)
-        releaseTests()
+        memoryTests()
+        unreadTests()
+        withdrawnTests()
+        flowTests()
+        lookTests()
         preparedTests()
         partners = nil
     } else { print("  --   only macOS 26 and later can sign the lists for the tests with both signatures") }
@@ -244,18 +241,16 @@ private func result(_ body: () throws -> Bool) -> String {
 /// The reader for both signatures, against the reference: `paired` in the vectors.
 private func pairedTests(_ v: UpdateVectors) {
     let p = v.paired
-    func both(_ k: UpdateKeys) -> [[String?]] { k.entries.map { [$0.ed25519, $0.mldsa65] } }
+    func both(_ k: UpdateKeys) -> [[String]] { k.entries.map { [$0.ed25519, $0.mldsa65] } }
     var wrong = p.key_files.filter { f in both(UpdateKeys(pairs: f.data)) != (f.keys.isEmpty ? [] : both(p.pairs(f.keys))) }.map(\.name)
     check(p.key_files.count >= 21 && p.pairs("AB").isComplete && wrong.isEmpty, "\(p.key_files.count) files with pairs as in the reference \(wrong)")
-    // Neither parser takes the other's file, and what it can't read never leads to the other one.
-    check(p.key_files.allSatisfy { !UpdateKeys($0.data).isComplete || $0.name == "two fields" } && UpdateKeys(pairs: Data(v.keys.utf8)).count == 0, "one form of key file each")
     for f in p.key_files where f.keys.isEmpty {
         let n = NoWeb(UpdateKeys(pairs: f.data))
         n.updater.look(n, quiet: false)
         n.updater.install(n, .here)
-        check(n.keys.form == .paired && n.said == nil && n.updater.doing == UpdateDoing(), "asks nobody and installs nothing: \(f.name)")
+        check(n.said == nil && n.updater.doing == UpdateDoing(), "asks nobody and installs nothing: \(f.name)")
     }
-    check((p.pairs("AB").listName, p.pairs("AB").maxBytes) == ("glide-update-2.txt", 69973) && (UpdateKeys(v.keys).listName, UpdateKeys(v.keys).maxBytes) == ("glide-update.txt", 65536), "each form has its list and its limit")
+    check((p.pairs("AB").listName, p.pairs("AB").maxBytes) == ("glide-update-2.txt", 69973), "the paired list and its limit")
 
     wrong = []
     for c in p.cases {
@@ -267,8 +262,6 @@ private func pairedTests(_ v: UpdateVectors) {
             return isNewer
         }
         if got != c.result || signer != c.signer.map({ p.signers[$0]!.ed25519.base64EncodedString() }) { wrong.append("\(c.name): \(got), not \(c.result)") }
-        // The reader of today takes none of these files, whatever its keys are.
-        if c.name != "old file alone", (try? UpdateList.open(c.data, keys: UpdateKeys(v.keys))) != nil { wrong.append("\(c.name): taken with one signature") }
     }
     check(p.cases.count >= 33 && wrong.isEmpty, "\(p.cases.count) lists with both signatures as in the reference \(wrong)")
     let old = v.cases.filter { (try? UpdateList.open($0.data, keys: p.pairs("AB"))) != nil }.map(\.name)
@@ -323,7 +316,7 @@ private func stackTests(_ p: UpdateVectors.Paired) {
 /// GitHub with one file, at a time of its own.
 private final class OneList: UpdateSystem {
     let list: Data, now: UInt64
-    var keys = UpdateKeys(), updater: Updater!, asked: [String] = []
+    var keys = UpdateKeys(pairs: Data()), updater: Updater!, asked: [String] = []
     init(_ list: Data, now: UInt64) { self.list = list; self.now = now }
     func get(_ url: String, max: Int, progress: @escaping (Int) -> Bool) throws -> Data {
         asked.append(url)
@@ -340,7 +333,7 @@ private final class OneList: UpdateSystem {
 
 /// Which file is asked for, and what happens to a list that was kept but is no use.
 private func lookTests() {
-    let name = partners == nil ? "glide-update.txt" : "glide-update-2.txt"
+    let name = "glide-update-2.txt"
     var f = FakeRelease(running: "1.1.0")
     f.hasList = false
     f.updater.look(f, quiet: false)
@@ -355,14 +348,13 @@ private func lookTests() {
         var m = UpdateMemory()
         _ = try? m.take(f.list, keys: f.keys, running: "1.1.0", now: f.now)
         (m.look, m.fromViewers, m.told) = (look, false, "1.2.0")
-        // With one signature, from a Glide that knew no partners. Else simply damaged.
-        m.list = f.second == nil ? Data("rubbish".utf8) : m.list.dropFirst(4437)
+        // A cached list from 1.1.1.
+        m.list = Data(m.list.dropFirst(4437))
         let store = UpdateStore(file: file, second: Kept())
         try? store.save(m)
         let u = Updater(store: store, running: "1.1.0", keys: f.keys, now: f.now)
-        // Only with pairs: what is installed today waits for the next day.
-        if partners != nil { m.looked = 0 }
-        check(u.newer(offer: false) == nil && u.memory == m && m.isDue(now: f.now) == (partners != nil && look == true), "a kept list that is no use, look=\(look.map { "\($0)" } ?? "not asked")")
+        m.looked = 0
+        check(u.newer(offer: false) == nil && u.memory == m && m.isDue(now: f.now) == (look == true), "a kept list that is no use, look=\(look.map { "\($0)" } ?? "not asked")")
     }
 }
 
@@ -428,41 +420,29 @@ private func preparedTests() {
 private func vectorTests(_ dir: URL) throws {
     let v = try JSONDecoder().decode(UpdateVectors.self, from: Data(contentsOf: dir.appendingPathComponent("update-vectors.json")))
     try signatureTests(dir, v.paired)
-    let keys = UpdateKeys(v.keys)
-    check(keys.isComplete && !UpdateKeys(String(v.keys.split(separator: "\n")[0])).isComplete, "two keys, never one alone")
-    check(UpdateKeys(v.keys + "third rubbish\n").count == 0, "a damaged keys file counts as none")
-    var wrong = v.key_files.filter { UpdateKeys($0.data).names != $0.keys }.map(\.name)
-    check(v.key_files.count >= 40 && wrong.isEmpty, "\(v.key_files.count) key files as in the reference \(wrong)")
-    wrong = []
-    for c in v.cases {
-        var got: String, list: UpdateList?
-        do {
-            list = try UpdateList.open(c.data, keys: keys)
-            got = try list!.isNewer(than: c.running, seenNumber: c.seen_number, seenVersion: c.seen_version, now: c.now) ? "newer" : "current"
-        } catch { got = (error as? UpdateList.Refused)?.rawValue ?? "\(error)" }
-        var ok = got == c.result
-        if ok, got == "newer", let l = list {
-            ok = l.version == c.version && l.date == c.date && l.number == c.number
-                && l.notes == (c.notes ?? []).map { UpdateList.Note(kind: $0.kind, text: $0.text) }
-                && Dictionary(l.files.map { ($0.system, $0.name) }, uniquingKeysWith: { a, _ in a }) == c.names
+    check(v.key_files.allSatisfy { !UpdateKeys(pairs: $0.data).isComplete }, "no two-field key file enables updates")
+    var wrong = [String]()
+    // Preserve the original payload and version checks inside the new envelope.
+    if let first = Partner(), let spare = Partner() {
+        let lines = v.keys.split(separator: "\n")
+        let keys = UpdateKeys(pairs: Data("\(lines[0]) \(first.key.base64EncodedString())\n\(lines[1]) \(spare.key.base64EncodedString())\n".utf8))
+        for c in v.cases {
+            var got: String, list: UpdateList?
+            do {
+                let outer = (c.name == "signed with the spare key" ? spare : first).sign(c.data)
+                list = try UpdateList.open(Data("glide-update-mldsa65-v1 \(outer.base64EncodedString())\n".utf8) + c.data, keys: keys)
+                got = try list!.isNewer(than: c.running, seenNumber: c.seen_number, seenVersion: c.seen_version, now: c.now) ? "newer" : "current"
+            } catch { got = (error as? UpdateList.Refused)?.rawValue ?? "\(error)" }
+            var ok = got == c.result
+            if ok, got == "newer", let l = list {
+                ok = l.version == c.version && l.date == c.date && l.number == c.number
+                    && l.notes == (c.notes ?? []).map { UpdateList.Note(kind: $0.kind, text: $0.text) }
+                    && Dictionary(l.files.map { ($0.system, $0.name) }, uniquingKeysWith: { a, _ in a }) == c.names
+            }
+            if !ok { wrong.append("\(c.name): \(got), not \(c.result)") }
         }
-        if !ok { wrong.append("\(c.name): \(got), not \(c.result)") }
+        check(v.cases.count >= 60 && wrong.isEmpty, "\(v.cases.count) lists as in the reference \(wrong)")
     }
-    check(v.cases.count >= 60 && wrong.isEmpty, "\(v.cases.count) lists as in the reference \(wrong)")
-
-    // What one computer sees, one list after the other.
-    let ids = Dictionary(uniqueKeysWithValues: v.keys.split(separator: "\n").map { $0.split(separator: " ").map(String.init) }.filter { $0.count == 2 }.map { ($0[0], $0[1]) })
-    for h in v.histories {
-        var m = UpdateMemory(), ok = true
-        for s in h.steps {
-            var got: String
-            do { got = try m.take(s.data, keys: keys, running: s.running, now: s.now) == nil ? "current" : "newer" } catch { got = (error as? UpdateList.Refused)?.rawValue ?? "\(error)" }
-            let seen = Dictionary(uniqueKeysWithValues: s.seen.map { (ids[$0]!, UpdateMemory.Seen(number: $1.number, version: $1.version)) })
-            ok = ok && got == s.result && m.withdrawn == s.withdrawn.map { ids[$0]! } && m.seen == seen
-        }
-        check(ok, h.name)
-    }
-    check(v.histories.count >= 5, "\(v.histories.count) histories")
 
     wrong = v.mac_zips.filter { (UpdateZip.problem($0.data) == nil) != $0.good }.map(\.name)
     check(v.mac_zips.count >= 30 && v.mac_zips.contains { $0.good } && wrong.isEmpty, "\(v.mac_zips.count) downloads for the Mac \(wrong)")
@@ -519,7 +499,7 @@ private func memoryTests() {
     f.updater.look(f, quiet: true)
     let again = Updater(store: store, running: "1.1.0", keys: f.keys, now: f.now)
     check(again.newer(offer: true)?.version == "1.2.0", "what was found is still there after a restart")
-    check(Updater(store: store, running: "1.1.0", keys: UpdateKeys(), now: f.now).newer(offer: true) == nil, "and is checked again")
+    check(Updater(store: store, running: "1.1.0", keys: UpdateKeys(pairs: Data()), now: f.now).newer(offer: true) == nil, "and is checked again")
     check(Updater(store: store, running: "1.2.0", keys: f.keys, now: f.now).newer(offer: true) == nil, "not once it is installed")
     // An older list, correctly signed, is out of date.
     f.list = f.make("1.1.9", number: f.now + 5)
@@ -720,7 +700,7 @@ private func flowTests() {
     check(f.last == .noRoom, "and that counts for the others too")
 
     let one = "current \(Data(repeating: 1, count: 32).base64EncodedString())\n"
-    for (name, keys) in [("none", UpdateKeys()), ("one", UpdateKeys(one)), ("rubbish", UpdateKeys("x\n"))] {
+    for (name, keys) in [("none", UpdateKeys(pairs: Data())), ("one", UpdateKeys(pairs: Data(one.utf8))), ("rubbish", UpdateKeys(pairs: Data("x\n".utf8)))] {
         let n = NoWeb(keys)
         n.updater.look(n, quiet: true)
         n.updater.look(n, quiet: false)

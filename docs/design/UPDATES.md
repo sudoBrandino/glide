@@ -1,7 +1,8 @@
 # Updating Glide
 
-Status: **built, switched off until the signing key exists** ([The key](#the-key-the-maintainers-step)).
-Without the two keys in the app, Glide neither asks about new versions nor installs any.
+N denotes the first future release with paired update keys. The release note for N is
+
+> Starting with N, Glide's built-in updater on Mac and Windows requires both Ed25519 and ML-DSA-65 signatures from the same trusted pair before installing a newer release. The updater already on the computer decides what it requires, including when a paired viewer asks. This protection starts after upgrading to N.
 
 ## What it does
 
@@ -29,19 +30,15 @@ Without the two keys in the app, Glide neither asks about new versions nor insta
 | Way | Good | Bad |
 |---|---|---|
 | **A. Same signer as the running app** (macOS code signature) | Exists today. Also what makes macOS keep the privacy permissions | Mac only: the Windows files are not signed. The same key signs every build, so it says nothing about which release is the newest |
-| **B. A signature made in the release workflow** (Ed25519 over a list of files) | The same on every system, works offline, about 100 lines, no dependency on a service. Covers version, file, size and hash together | A new key somebody has to make, keep and replace |
+| **B. Sign the list of files** | The same on every system, works offline, no dependency on a service. Covers version, file, size and hash together | Signing keys to make, keep and replace |
 | **C. GitHub's build attestations, checked in the app** | No key to keep. Names repository, workflow and tag | The app would need X.509, Sigstore's transparency log and its changing root keys, in Rust and in Swift. An app that isn't updated for a year may no longer be able to check anything, and then can't update. Another request to GitHub for every file |
 
-**Chosen: B for every system, plus A on the Mac. C is checked in the release workflow, right before B signs.**
-
-So the app has one small check, and the signature still says what C says: this file was built from a tag of
-this repository by its release workflow. On the Mac a stolen update key alone isn't enough, because the app
-must also carry the signature of the running one.
+The built-in updater uses B, plus A on the Mac. The signing tool checks C before signing the lists.
 
 ## The signed list
 
-One file per release, `glide-update.txt`, next to the downloads. One file, so that list and signature can't
-come from two different releases.
+The original `glide-update.txt` stays next to the downloads for 1.1.1. It also forms the inner
+part of the [new file](#a-second-signature-on-the-list).
 
 ```
 glide-update-v1 <base64 Ed25519 signature>
@@ -70,7 +67,8 @@ break in front. The app checks it **before** it parses anything. Limits: 64 KiB 
 - `notes` comes from the version's section in `CHANGELOG.md`: the first sentence of each entry. A
   subsection `### In short` replaces that when there is one.
 
-**Where it comes from:** `https://github.com/sudoBrandino/glide/releases/latest/download/glide-update.txt`.
+Each copy requests its [own filename](#which-file-a-copy-asks-for) under
+`https://github.com/sudoBrandino/glide/releases/latest/download/`.
 GitHub answers with the newest published release that isn't a pre-release. Drafts are never offered.
 
 **Never backwards.** A version is offered only if it is newer than the running one. Glide also remembers the
@@ -89,17 +87,15 @@ yesterday's list for up to a year. A shorter limit would mean signing every few 
 
 ## A second signature on the list
 
-**No release or app uses this format yet.** The Python reference and the `paired` section of
-[`update-vectors.json`](../update-vectors.json) describe how to read it. The signing tool can make it, but does so only
-for a release whose key file has two complete pairs. The existing file stays as it is.
+In N, Windows reads the built-in pairs in `windows/src/update/mod.rs`. The Mac reads the app resource
+in `mac/Sources/glide-host/Updates.swift`. Neither reader accepts a two-field key file. An empty set
+disables checking and installation. The helper checks the staged list again against current withdrawals
+and settings before replacing files. Recovery after the exchange can proceed offline.
 
-The Mac app contains the reader, but its key file is still read as one with single keys, so it asks for
-`glide-update.txt` and needs one signature. `AppUpdates.read` in `mac/Sources/glide-host/Updates.swift` is
-the one place that decides. The name of the list, its limits, the reader and the last check before an update
-is installed follow from it.
-
-`Glide.app/Contents/MacOS/Glide --check-update-list [FILE]` prints the keys that this copy trusts and, with a
-file, what it makes of that list, as one line of JSON. It reads no settings, asks nobody and installs nothing.
+Run `Glide.exe --check-update-list [FILE]` or `Glide.app/Contents/MacOS/Glide --check-update-list [FILE]`
+to print the keys this build trusts and, given a file, its decision as one line of JSON. This reads no
+settings, contacts no server and installs nothing. See the `paired` cases in
+[`update-vectors.json`](../update-vectors.json).
 
 `glide-update-2.txt` adds one line to the front of `glide-update.txt`:
 
@@ -116,13 +112,13 @@ The rest must match `glide-update.txt` byte for byte, including any final newlin
 
 ### Keys and proofs
 
-The proposed key file has two lines of keys in order, current and spare. Each has a name, an
+The key file for N has two lines of keys in order, current and spare. Each has a name, an
 Ed25519 public key (32 bytes) and an ML-DSA-65 public key (1,952 bytes). The keys take 44 and
 2,604 characters in canonical base64. The existing rules for spaces, comments and line endings
 still apply. A missing or extra field, a wrong length, an invalid key or a repeated name or key
 invalidates the whole file. A length check alone cannot tell whether the ML-DSA key is the right partner.
 
-For tests, `update-keys-check.txt` has exactly one line per pair, in the same order. Each line has
+For the release checks, `update-keys-check.txt` has exactly one line per pair, in the same order. Each line has
 the base64 Ed25519 public key, one space and a base64 ML-DSA-65 signature over the **32 raw bytes**
 of that key, with context `glide-update-pair-v1`. A proof checks the pairing at the time of signing.
 The reader needs only the public pairs to open a list.
@@ -163,6 +159,12 @@ a file under every name in it.** If a set knows the signer, its file is the new 
 can read, unchanged, from the release before. Such a copy finds an older version there, which it can still install, and asks
 for the next name from then on. With the new list under one name only, a copy that missed two changes of keys
 would stay where it is.
+
+Both clients pin the name for their key generation. When adding a record after N, change
+`Keys::file_name` in `windows/src/update/list.rs` and `UpdateKeys.listName` in
+`mac/Sources/GlideCore/Updates.swift` together. The next set needs `glide-update-3.txt`.
+Tests compare each name with the last record. The finished-program check independently derives
+the expected name from the record length. The server cannot choose the generation for an app.
 
 ### Making and publishing it
 
@@ -298,6 +300,13 @@ that puts it right, a damaged new `Glide.exe`, a file in use, an old file that c
 installed over an unfinished update, a Glide without keys and a full disk. The code that decides is tested by stopping
 it before every single step (`update::swap`, `UpdateFolder`).
 
+To rehearse the transition in a disposable VM, build `v1.1.1` with `test-hooks`. Build the
+candidate twice with `test-hooks` and versions 90.1.0 and 90.1.1, including both forwarders
+beside the first candidate. Pass their paths to `update.ps1` as `-PreviousExe`, `-Exe` and
+`-NextExe`, respectively. The test compares executable hashes, records the HTTP requests and
+restarts the helper from an interrupted exchange with hosting off and on. The viewer case
+calls the updater at the point where an authenticated request enters it.
+
 **Mac.** The app is swapped in one step (`RENAME_SWAP`), so there is always a whole app in its place. macOS
 ties "open at login" to one build: after the swap the install script's LaunchAgent is written again (same
 content, a new file) and loaded, as `install.sh` does since 0.9.7. The app's own login item is registered
@@ -382,7 +391,7 @@ viewer sends its message only to a host that has sent the first one (PROTOCOL.md
 | | an endless, very slow or broken download | size limits while reading, a time limit for the whole answer (about a minute for the list), hash |
 | | a list dated far ahead, so that no honest one comes after it | refused, and the spare key withdraws the other one |
 | Somebody with write access to the releases, without the key | a changed download, a new release | the signature. The signing tool itself first checks that the tag's commit is on `main`, that the release is the newest, and each file's build attestation: from this commit, by the release workflow, on GitHub's machines. It also signs only if that commit has exactly the keys that the maintainer made |
-| Somebody with the update key | needs to get in between as well: a false release, or TLS. On the Mac also the signing certificate. On Windows that would be enough | the key is in the maintainer's password manager, not on GitHub or a server. Every app trusts two keys from the start: this one and a spare that isn't used until then. With the spare the project can move to a new key without anybody reinstalling |
+| Somebody with access to the signing account | sign a false list and distribute it | both members of a pair can be in the same account. Keep the spare available for recovery. The Mac also checks the app signature |
 | A taken-over viewer | make the host run its file | it can send none |
 | | restart the host again and again, or keep it busy | it can only update to something newer, and a version that went back not again for a day. For a minute the answer is the same and costs nothing |
 | | update against the wish of the person there | it could do that today with the mouse. Somebody using Glide there isn't interrupted |
@@ -392,16 +401,12 @@ viewer sends its message only to a host that has sent the first one (PROTOCOL.md
 
 ## The key: the maintainer's step
 
-In [RELEASING.md](../RELEASING.md#the-update-key). The file `packaging/update-keys.txt` is plain ASCII with the line ends of
-Unix or Windows: per line a name, spaces and the key in base64, and `#` begins a comment. With anything else in it, a
-name or key that is there twice, or a weak key, it has no keys at all. The signing tool and both apps read it
-in the same way (`key_files` in `docs/update-vectors.json`). In short: two key pairs, made on a computer of the maintainer's
-own. The first signs the releases, the second is the spare and signs nothing until it is needed. **Both** public halves go into
-`packaging/update-keys.txt`. With only one key in that file one-click updates stay off.
+See [RELEASING.md](../RELEASING.md#the-update-key). Use the [key and proof format](#keys-and-proofs)
+for `packaging/update-keys.txt` and `packaging/update-keys-check.txt`. Keep the key history in
+`packaging/update-key-sets.txt`. The first pair signs releases. Keep the spare for recovery.
 
 `tools/glide_update.py release` signs on that computer (recommended). It compares the keys in the release's commit
-with the maintainer's own, in 1Password or in `public.txt` next to the key: the same names and keys in the same order, or nothing is signed. Then neither a
-stolen token nor a server is enough. `publish` then looks at the finished draft once more, tries the finished programs with the
+with the maintainer's own, in 1Password or in `public.txt` next to the key: the same names and keys in the same order, or nothing is signed. `publish` then looks at the finished draft once more, tries the finished programs with the
 list, and publishes it. The workflow `update-list.yml` can do the same with the key in an environment
 `update-signing`. It is off until the variable `GLIDE_UPDATE_SIGNING` says `on`. A workflow that names an
 environment that doesn't exist makes GitHub create one **without protection**, which is why the job waits for the

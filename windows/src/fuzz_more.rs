@@ -203,16 +203,6 @@ pub(crate) fn sound(data: &[u8]) {
 pub(crate) fn update_list(data: &[u8]) {
     use crate::update::{list, version::Version};
     use std::sync::OnceLock;
-    static KEYS: OnceLock<(ed25519_dalek::SigningKey, list::Keys)> = OnceLock::new();
-    let (key, keys) = KEYS.get_or_init(|| {
-        let pair = [[7; 32], [8; 32]].map(|b| ed25519_dalek::SigningKey::from_bytes(&b));
-        let text: String = pair.iter().enumerate().map(|(i, k)| format!("k{i} {}\n", base64(k.verifying_key().as_bytes()))).collect();
-        let keys = list::Keys::parse(&text);
-        assert!(keys.complete());
-        (pair[0].clone(), keys)
-    });
-    use ed25519_dalek::Signer;
-    let _ = list::open(data, keys);
     static PAIRS: OnceLock<list::Keys> = OnceLock::new();
     let pairs = PAIRS.get_or_init(|| {
         let v: serde_json::Value = serde_json::from_str(include_str!("../../docs/update-vectors.json")).unwrap();
@@ -220,23 +210,18 @@ pub(crate) fn update_list(data: &[u8]) {
         list::Keys::parse_pairs(std::str::from_utf8(&file).unwrap())
     });
     let _ = list::open(data, pairs);
-    let signature = key.sign(&[b"glide-update-v1\n", data].concat());
-    let signed = [b"glide-update-v1 ", base64(&signature.to_bytes()).as_bytes(), b"\n", data].concat();
-    if let Ok(l) = list::open(&signed, keys) {
+    // Feed arbitrary payloads directly to the parser as well as exercising the signed envelope.
+    if let Some(l) = list::test_payload(data) {
         let _ = list::newer(&l, "1.0.0", &list::Seen::default(), 1_800_000_000);
         for d in &l.files {
             assert!(d.name.starts_with("Glide-") && !d.name.contains(['/', '\\']), "{d:?}");
         }
     }
     if let Ok(s) = std::str::from_utf8(data) {
-        let _ = (Version::parse(s), list::Keys::parse(s), list::Keys::parse_pairs(s), crate::update::get::redirect("https://github.com/a/b", s));
+        let _ = (Version::parse(s), list::Keys::parse_pairs(s), crate::update::get::redirect("https://github.com/a/b", s));
     }
     let m = list::Member { name: "Glide.exe".into(), size: 100_000, sha256: [0; 32] };
     let _ = crate::update::zip::take(data, &m);
-}
-
-fn base64(b: &[u8]) -> String {
-    crate::seckey::agent::base64(b, true)
 }
 
 /// `cargo test` runs every target on mutated samples and on noise, like `fuzz_tests`.
@@ -360,7 +345,7 @@ mod seeded {
         for c in v["cases"].as_array().unwrap().iter().chain(v["mac_zips"].as_array().unwrap()) {
             let Some(data) = c["data"].as_str().filter(|d| !d.is_empty()) else { continue };
             let data = crate::update::tests::unbase64(data);
-            // What is behind the signature is signed anew.
+            // Feed the inner JSON to the parser.
             let from = if data.starts_with(b"glide-update") { data.iter().position(|b| *b == b'\n').map_or(0, |n| n + 1) } else { 0 };
             all.push(data[from..].to_vec());
         }

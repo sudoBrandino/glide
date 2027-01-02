@@ -122,6 +122,7 @@ cmd_check() {
     [[ "$entries" == 0 ]] \
       || die "changelog.d still has $entries entry files; run tools/release.sh fold and move them to [$VERSION] before tagging"
   fi
+  python3 -I "$ROOT/tools/glide_update.py" shipped-keys
   if [[ "$GLIDE_BUILD_COMMIT" == *-dirty ]]; then
     echo "warning: the working tree has uncommitted changes; artifacts are stamped $GLIDE_BUILD_COMMIT" >&2
   fi

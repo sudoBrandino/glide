@@ -84,46 +84,27 @@ public struct ReleaseVersion: Comparable, Sendable {
 /// The project's public keys (packaging/update-keys.txt), in the order of the file: the one in use
 /// first, then the spare.
 public struct UpdateKeys: Sendable {
-    /// What a list needs to count, and with it the file that is asked for. Whoever reads the key file chooses
-    /// it (`AppUpdates.read`). It never depends on what is in the key file or in a list.
-    public enum Form: Equatable, Sendable {
-        /// An Ed25519 signature: glide-update.txt.
-        case single
-        /// Also an ML-DSA-65 signature by the partner of the same key: glide-update-2.txt.
-        case paired
-    }
-
     private struct Key: Sendable {
         /// What the file calls it, for people.
         let label: String
         let ed25519: Data
-        /// Its ML-DSA-65 key. Every key has one if the form is `paired`.
-        let partner: Data?
+        let partner: Data
         /// `UpdateMemory` knows the pair by its Ed25519 key, as copies without partners do.
         var name: String { ed25519.base64EncodedString() }
     }
 
-    public let form: Form
     private let keys: [Key]
     /// In base64, by which `UpdateMemory` knows them.
     private var withdrawn: Set<String> = []
 
-    public init() { (form, keys) = (.single, []) }
-
-    /// A name and the key in base64 on each line, `#` for comments. The file is plain ASCII with the line
-    /// ends of Unix or Windows: what looks like one line is one line for everybody who reads it. Anything
-    /// wrong in it: no keys at all.
-    public init(_ file: Data) { (form, keys) = (.single, Self.read(file, .single) ?? []) }
-    public init(_ text: String) { self.init(Data(text.utf8)) }
-
-    /// The same rules with a third field, the ML-DSA-65 key. Two complete pairs, or no keys at all.
+    /// A label and two base64 keys per line. Two complete pairs, or no keys at all.
     public init(pairs file: Data) {
-        let found = Self.read(file, .paired) ?? []
-        (form, keys) = (.paired, found.count == 2 ? found : [])
+        let found = Self.read(file) ?? []
+        keys = found.count == 2 ? found : []
     }
 
     /// By bytes: for Swift's text, more than these are line ends and spaces.
-    private static func read(_ file: Data, _ form: Form) -> [Key]? {
+    private static func read(_ file: Data) -> [Key]? {
         var names: Set<String> = [], found: [Key] = []
         let lines = file.split(separator: 0x0A, omittingEmptySubsequences: false)
         for (i, raw) in lines.enumerated() {
@@ -131,14 +112,11 @@ public struct UpdateKeys: Sendable {
             guard line.allSatisfy({ (0x20...0x7E).contains($0) }) else { return nil }
             let parts = line.prefix { $0 != 0x23 }.split(separator: 0x20).map { String(decoding: $0, as: UTF8.self) }
             if parts.isEmpty { continue }
-            guard parts.count == (form == .paired ? 3 : 2), let k = UpdateList.base64(parts[1]), k.count == 32, !isWeak(k),
+            guard found.count < 2, parts.count == 3, let k = UpdateList.base64(parts[1]), k.count == 32, validPoint(k),
                   !found.contains(where: { $0.ed25519 == k }), names.insert(parts[0]).inserted,
                   (try? Curve25519.Signing.PublicKey(rawRepresentation: k)) != nil else { return nil }
-            var partner: Data?
-            if form == .paired {
-                guard let p = UpdateList.base64(parts[2]), p.count == GlideMLDSA65.publicKeySize, !found.contains(where: { $0.partner == p }) else { return nil }
-                partner = p
-            }
+            guard let partner = UpdateList.base64(parts[2]), partner.count == GlideMLDSA65.publicKeySize,
+                  !found.contains(where: { $0.partner == partner }) else { return nil }
             found.append(Key(label: parts[0], ed25519: k, partner: partner))
         }
         return found
@@ -151,10 +129,52 @@ public struct UpdateKeys: Sendable {
                 "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05", "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"]
     }()
 
-    private static func isWeak(_ key: Data) -> Bool {
+    /// Importing a raw CryptoKit key can check only its length. Match the reference's
+    /// public-key validation before accepting either pair. This never handles secrets.
+    private static func validPoint(_ key: Data) -> Bool {
         var y = Data(key)
         y[31] &= 0x7F
-        return weak.contains(y.hex)
+        guard !weak.contains(y.hex) else { return false }
+
+        // Base 2^15, 17 limbs. Fold 2^255 back to 19 modulo 2^255 - 19.
+        let mask: UInt64 = 32767
+        var point = [UInt64](repeating: 0, count: 17)
+        for i in 0..<255 where y[i / 8] & (1 << (i % 8)) != 0 { point[i / 15] |= 1 << (i % 15) }
+        func product(_ a: [UInt64], _ b: [UInt64]) -> [UInt64] {
+            var r = [UInt64](repeating: 0, count: 17)
+            for i in 0..<17 {
+                for j in 0..<17 { r[(i + j) % 17] += a[i] * b[j] * (i + j < 17 ? 1 : 19) }
+            }
+            repeat {
+                for i in 0..<16 { r[i + 1] += r[i] >> 15; r[i] &= mask }
+                r[0] += 19 * (r[16] >> 15)
+                r[16] &= mask
+            } while r[0] > mask
+            return r
+        }
+        // x² = 121666 (y² - 1) / (121666 - 121665 y²). Multiplying by
+        // the denominator instead preserves whether the result is a square.
+        var p = [UInt64](repeating: mask, count: 17)
+        p[0] -= 18
+        let yy = product(point, point)
+        var numerator = zip(yy, p).map { $0 + $1 }
+        numerator[0] -= 1
+        var denominator = zip(p, yy).map { (2 * $0 - $1) * 121665 }
+        denominator[0] += 121666
+        var factor = product(numerator, denominator)
+        var scale = [UInt64](repeating: 0, count: 17)
+        scale[0] = 121666
+        factor = product(factor, scale)
+        // Euler's criterion. The exponent (p - 1) / 2 has all bits except 0 and 3 set below bit 254.
+        var one = [UInt64](repeating: 0, count: 17)
+        one[0] = 1
+        var result = one
+        for i in 0..<254 {
+            if i != 0 && i != 3 { result = product(result, factor) }
+            factor = product(factor, factor)
+        }
+        p[0] += 1
+        return result == one || result == p
     }
 
     /// In base64, in the order of the file.
@@ -163,21 +183,21 @@ public struct UpdateKeys: Sendable {
     /// One line of the file.
     public struct Entry: Equatable, Sendable {
         public let name, ed25519: String
-        public let mldsa65: String?
+        public let mldsa65: String
     }
 
     /// As the file has them, the withdrawn ones too.
-    public var entries: [Entry] { keys.map { Entry(name: $0.label, ed25519: $0.name, mldsa65: $0.partner?.base64EncodedString()) } }
+    public var entries: [Entry] { keys.map { Entry(name: $0.label, ed25519: $0.name, mldsa65: $0.partner.base64EncodedString()) } }
 
     /// The list that a release has for these keys, and how long it may be.
-    public var listName: String { form == .paired ? "glide-update-2.txt" : "glide-update.txt" }
-    public var maxBytes: Int { form == .paired ? UpdateList.maxBytes : UpdateList.maxInner }
+    public var listName: String { "glide-update-2.txt" }
+    public var maxBytes: Int { UpdateList.maxBytes }
 
     public var count: Int { keys.count }
 
     /// Both keys are there: the one in use and the spare. With one alone the project could never move
     /// to another, so nothing is installed then.
-    public var isComplete: Bool { keys.count >= 2 }
+    public var isComplete: Bool { keys.count == 2 }
 
     /// The same, but nothing that these keys signed counts any more.
     public func without(_ withdrawn: [String]) -> UpdateKeys {
@@ -190,15 +210,12 @@ public struct UpdateKeys: Sendable {
     /// theft, can be put right with the spare, whatever it has signed until then.
     func before(_ key: String) -> [String] { Array(names.prefix { $0 != key }) }
 
-    /// The key that signed it. With pairs, `second` counts too: what the partner of that same key, and no
-    /// other, has to have signed, and its signature.
-    func signer(_ message: Data, _ signature: Data, second: (message: Data, signature: Data)? = nil) -> String? {
+    /// Only the Ed25519 signer's own partner may sign the complete inner file.
+    func signer(_ message: Data, _ signature: Data, second: (message: Data, signature: Data)) -> String? {
         guard let k = keys.first(where: {
             !withdrawn.contains($0.name) && (try? Curve25519.Signing.PublicKey(rawRepresentation: $0.ed25519))?.isValidSignature(signature, for: message) == true
         }) else { return nil }
-        if form == .paired {
-            guard let partner = k.partner, let second, GlideMLDSA65.verify(publicKey: partner, message: second.message, context: Data(UpdateList.secondMagic.utf8), signature: second.signature) else { return nil }
-        }
+        guard GlideMLDSA65.verify(publicKey: k.partner, message: second.message, context: Data(UpdateList.secondMagic.utf8), signature: second.signature) else { return nil }
         return k.name
     }
 }
@@ -274,19 +291,13 @@ public struct UpdateList: Equatable, Sendable {
     /// The list in `data`, if it is signed with one of `keys`. Nothing in it is read before that, and
     /// nothing is opened unless they are complete.
     public static func open(_ data: Data, keys: UpdateKeys) throws -> UpdateList {
-        switch keys.form {
-        case .single:
-            guard keys.isComplete else { throw Refused.signature }
-            return try openInner(Data(data)) { keys.signer($0, $1) }
-        case .paired:
-            let data = Data(data)
-            guard keys.isComplete, data.count <= maxBytes else { throw Refused.format }
-            let line = data.prefix(secondLine), inner = Data(data.dropFirst(secondLine)), start = Data((secondMagic + " ").utf8)
-            // Byte by byte: what isn't exactly this is another file.
-            guard line.count == secondLine, line.last == 0x0A, line.starts(with: start),
-                  let second = base64(String(decoding: line.dropFirst(start.count).dropLast(), as: UTF8.self)), second.count == GlideMLDSA65.signatureSize else { throw Refused.format }
-            return try openInner(inner) { keys.signer($0, $1, second: (inner, second)) }
-        }
+        let data = Data(data)
+        guard keys.isComplete, data.count <= maxBytes else { throw Refused.format }
+        let line = data.prefix(secondLine), inner = Data(data.dropFirst(secondLine)), start = Data((secondMagic + " ").utf8)
+        // Byte by byte: what isn't exactly this is another file.
+        guard line.count == secondLine, line.last == 0x0A, line.starts(with: start),
+              let second = base64(String(decoding: line.dropFirst(start.count).dropLast(), as: UTF8.self)), second.count == GlideMLDSA65.signatureSize else { throw Refused.format }
+        return try openInner(inner) { keys.signer($0, $1, second: (inner, second)) }
     }
 
     /// `signer`: the key that made a signature over a message, if everything it takes is right.

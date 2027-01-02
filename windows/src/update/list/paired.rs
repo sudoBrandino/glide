@@ -30,16 +30,25 @@ fn keys(v: &Value, order: &str) -> Keys {
 }
 
 #[test]
-fn shipped_keys_still_select_the_original_reader() {
-    let keys = crate::update::keys();
-    assert!(keys.complete() && !keys.paired());
-    assert_eq!(keys.max_bytes(), 65536);
-    assert_eq!(get::latest(&keys, None), "https://github.com/sudoBrandino/glide/releases/latest/download/glide-update.txt");
-    assert!(keys.all.iter().all(|k| k.ml.is_none()));
-    assert!(!Keys::parse_pairs(crate::update::KEYS_FILE).complete());
-    let v = vectors();
-    assert!(!Keys::parse(std::str::from_utf8(&data(&v["key_files"][0])).unwrap()).complete());
-    assert_eq!(open(&data(&v["cases"][0]), &keys), Err(Refused::Format));
+fn shipped_pairs_match_the_proofs_and_record() {
+    use sha2::{Digest, Sha256};
+    let keys = Keys::parse_pairs(crate::update::KEYS_FILE);
+    assert!(keys.complete(), "packaging/update-keys.txt needs two complete Ed25519 and ML-DSA-65 pairs");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../packaging/update-keys-check.txt");
+    assert!(proofs_match(&keys, &std::fs::read(path).expect("missing packaging/update-keys-check.txt")));
+    let record = include_str!("../../../../packaging/update-key-sets.txt");
+    let rows: Vec<_> = record.lines().map(|l| l.split('#').next().unwrap().split_ascii_whitespace().collect::<Vec<_>>()).filter(|r| !r.is_empty()).collect();
+    assert!(rows.len() >= 2);
+    let last = rows.last().unwrap();
+    assert_eq!(last.len(), 6);
+    assert_eq!(last[0], keys.file_name());
+    for (i, k) in keys.all.iter().enumerate() {
+        assert_eq!(k.name, ["current", "spare"][i]);
+        let column = 2 + i * 2;
+        assert_eq!(rows[0][column], rows[1][column], "preserve the Ed25519 keys of 1.1.1 in order");
+        assert_eq!(last[column], k.id);
+        assert_eq!(last[column + 1], crate::util::hex(&Sha256::digest(base64(k.ml.as_bytes()).unwrap())));
+    }
 }
 
 #[test]
@@ -67,7 +76,7 @@ fn key_files() {
 fn proofs_match(keys: &Keys, bytes: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else { return false };
     let mut lines = text.lines();
-    keys.paired && keys.complete() && keys.all.iter().all(|k| {
+    keys.complete() && keys.all.iter().all(|k| {
         let Some((id, sig)) = lines.next().and_then(|s| s.split_once(' ')) else { return false };
         id == k.id && ml_signature(sig.as_bytes()).is_some_and(|s| k.verifies(k.ed.as_bytes(), PROOF_CONTEXT, &s))
     }) && lines.next().is_none()
