@@ -415,7 +415,7 @@ pub fn run(mut connector: Connector, o: Options, held: &mut Held) -> Result<(), 
         sound: sound.clone(),
         microphone,
         clipboards: clipboards.clone(),
-        windows: Windows::new(0, window.stage().lock().unwrap().conn.clone()),
+        windows: Windows::new(0, window.clipboard()),
         files: files.clone(),
         hevc: AtomicBool::new(choice.hevc),
         lan_allowed: o.lan_allowed,
@@ -606,6 +606,9 @@ impl View {
             }
             Window::wait(wins.iter_mut().map(|w| &mut w.window), until, wake)?;
             for i in 0..wins.len() {
+                if wins[i].window.clipboard_changed() {
+                    self.desk.clipboards.lock().unwrap().current.iter().for_each(Clipboard::look_again);
+                }
                 for e in wins[i].window.take_events() {
                     self.on_event(&mut wins[i], e)?;
                     self.let_all_go(wins)?;
@@ -874,7 +877,7 @@ impl View {
             Pane::Side(s) => sides.iter().any(|x| Arc::ptr_eq(x, s)),
             Pane::Main => true,
         });
-        if self.desk.windows.set(wins.iter().map(|w| (w.id, w.window.stage().lock().unwrap().conn.clone())).collect()) {
+        if self.desk.windows.set(wins.iter().filter_map(|w| w.window.clipboard().map(|d| (w.id, d))).collect()) {
             self.desk.clipboards.lock().unwrap().current.iter().for_each(Clipboard::look_again);
         }
         // The one in use is gone: what was held there is let go of.
@@ -1162,8 +1165,8 @@ impl View {
             Cmd::ToggleClipboard => self.switch_clipboard(w),
             Cmd::TypeClipboard => self.type_clipboard(w),
             Cmd::SendFiles => {
-                let windows = self.desk.windows.clone();
-                self.send_files(move |f| f.send_copied(&windows));
+                let selection = Focused::snapshot(&Windows::new(w.id, w.window.clipboard()));
+                self.send_files(move |f| f.send_copied(&selection));
             }
             Cmd::ReceiveFiles => self.act(w, Action::PullFiles),
             Cmd::CancelFiles => self.act(w, Action::CancelFiles),

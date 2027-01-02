@@ -9,18 +9,16 @@ use crate::host::linux::clipboard::{is_own, is_secret, paste, read, Board, Copie
 use crate::host::linux::files::FILE_LISTS;
 use crate::host::linux::gnome_clipboard;
 use crate::host::linux::lock::Saw;
-use crate::host::linux::wl::{take_arrived, wait_shared, wait_until, Wake};
+use crate::host::linux::wl::{take_arrived, wait_shared, Wake};
 use crate::protocol::CLIPBOARD_MAX_BYTES;
-use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::PipeReader;
 use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
-use wayland_client::globals::{registry_queue_init, GlobalListContents};
-use wayland_client::protocol::{wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_keyboard, wl_registry, wl_seat};
-use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_client::protocol::{wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 
 const START: Duration = Duration::from_secs(2);
 const IDLE: Duration = Duration::from_secs(60);
@@ -29,26 +27,93 @@ const SLIDING: Duration = Duration::from_millis(100);
 /// Takes the place of a secret: GNOME keeps a copy of what it knows, but not of this.
 const NOTHING: &str = "application/x-glide-nothing";
 
-type Mimes = Mutex<Vec<String>>;
+/// One selection event, including an empty clipboard. Only the window replaces or destroys it.
+/// No content is read until sync needs it or the user asks.
+#[derive(Default)]
+struct Selection {
+    offer: Option<wl_data_offer::WlDataOffer>,
+    types: Option<Vec<String>>,
+}
+
+#[derive(Default)]
+struct Seat {
+    serial: Option<u32>,
+    selection: Option<Arc<Selection>>,
+}
+
+impl Seat {
+    fn replace(&mut self, next: Option<Arc<Selection>>) {
+        if let Some(o) = self.selection.as_ref().and_then(|s| s.offer.as_ref()) {
+            o.destroy();
+        }
+        self.selection = next;
+    }
+
+    fn focus(&mut self, serial: Option<u32>) -> bool {
+        if serial.is_none() {
+            self.replace(None);
+        }
+        std::mem::replace(&mut self.serial, serial).is_some() != serial.is_some()
+    }
+
+    fn current(&self) -> Option<&Arc<Selection>> {
+        self.serial.and(self.selection.as_ref())
+    }
+
+    fn still(&self, selection: &Arc<Selection>) -> bool {
+        self.current().is_some_and(|s| Arc::ptr_eq(s, selection))
+    }
+}
+
+/// The window listens even between connections. Each reader borrows the current offer.
+#[derive(Clone)]
+pub(super) struct Device {
+    conn: Connection,
+    window: QueueHandle<super::window::State>,
+    manager: wl_data_device_manager::WlDataDeviceManager,
+    proxy: wl_data_device::WlDataDevice,
+    seat: Arc<Mutex<Seat>>,
+}
+
+impl Device {
+    pub fn new(conn: Connection, window: QueueHandle<super::window::State>, manager: wl_data_device_manager::WlDataDeviceManager, device: wl_data_device::WlDataDevice) -> Self {
+        Self { conn, window, manager, proxy: device, seat: Arc::default() }
+    }
+
+    pub fn select(&self, offer: Option<wl_data_offer::WlDataOffer>, types: Option<Vec<String>>) {
+        self.seat.lock().unwrap().replace(Some(Arc::new(Selection { offer, types })));
+    }
+
+    pub fn focus(&self, serial: Option<u32>) -> bool {
+        self.seat.lock().unwrap().focus(serial)
+    }
+
+    /// Wait for the window to handle the selection and keyboard events up to here.
+    fn caught_up(&self) -> bool {
+        let (done, heard) = mpsc::channel();
+        self.conn.display().sync(&self.window, done);
+        self.conn.flush().is_ok() && heard.recv_timeout(START).is_ok()
+    }
+}
 
 /// The connections of the session's windows, by `Win::id`.
 #[derive(Clone, Default)]
-pub struct Windows(Arc<Mutex<Vec<(u32, Connection)>>>);
+pub struct Windows(Arc<Mutex<Vec<(u32, Device)>>>);
 
 impl Windows {
-    pub fn new(id: u32, conn: Connection) -> Windows {
-        Windows(Arc::new(Mutex::new(vec![(id, conn)])))
+    pub fn new(id: u32, device: Option<Device>) -> Windows {
+        Windows(Arc::new(Mutex::new(device.into_iter().map(|d| (id, d)).collect())))
     }
 
     /// Those there are now. True = that is something new.
-    pub fn set(&self, now: Vec<(u32, Connection)>) -> bool {
+    pub fn set(&self, now: Vec<(u32, Device)>) -> bool {
         let mut all = self.0.lock().unwrap();
         let same = all.iter().map(|w| w.0).eq(now.iter().map(|w| w.0));
         *all = now;
         !same
     }
 
-    fn all(&self) -> Vec<(u32, Connection)> {
+    fn all(&self) -> Vec<(u32, Device)> {
         self.0.lock().unwrap().clone()
     }
 }
@@ -65,11 +130,8 @@ struct Content {
 
 #[derive(Default)]
 struct State {
-    /// The other programs' content, as long as a window has the keyboard. The next one is told what is
-    /// there before the last one hears that it lost the keyboard, or after.
-    offers: HashMap<Of, wl_data_offer::WlDataOffer>,
-    /// The window that was told last.
-    at: Option<Of>,
+    /// The selection this reader has seen, while its window still has the keyboard.
+    at: Option<(Of, Arc<Selection>)>,
     /// The types of what is there, or was when the last window lost the keyboard.
     types: Option<Vec<String>>,
     changes: u64,
@@ -90,13 +152,11 @@ struct State {
     /// The computer was locked since `known`; and since what was `known` before.
     locked: bool,
     was_locked: bool,
-    /// The window with the keyboard, and the number of its last event, which taking the clipboard over needs.
-    focused: Option<(Of, u32)>,
+    focused: Option<Of>,
     /// Glide's, not on the clipboard yet: no window has had the keyboard since.
     pending: Option<Content>,
     source: Option<(Of, wl_data_source::WlDataSource)>,
     secret: bool,
-    keyboards: HashMap<Of, wl_keyboard::WlKeyboard>,
     pastes: Arc<AtomicUsize>,
 }
 
@@ -104,41 +164,7 @@ struct State {
 struct Line {
     of: Of,
     q: EventQueue<State>,
-    conn: Connection,
-    manager: wl_data_device_manager::WlDataDeviceManager,
-    device: wl_data_device::WlDataDevice,
-    seat: wl_seat::WlSeat,
-}
-
-impl Line {
-    fn open(id: u32, conn: Connection, st: &mut State) -> Result<Line, String> {
-        let (globals, mut q) = registry_queue_init::<State>(&conn).map_err(|e| format!("no Wayland desktop: {e}"))?;
-        let (qh, of) = (q.handle(), Of(id));
-        let need = |e: wayland_client::globals::BindError| format!("this desktop has no clipboard ({e})");
-        let manager: wl_data_device_manager::WlDataDeviceManager = globals.bind(&qh, 1..=3, ()).map_err(need)?;
-        let seat: wl_seat::WlSeat = globals.bind(&qh, 5..=7, of).map_err(need)?;
-        let device = manager.get_data_device(&seat, &qh, of);
-        // With the keyboard it is told what is there. Two answers: what the seat has, then whether
-        // this window has its keyboard.
-        for _ in 0..2 {
-            let sync = conn.display().sync(&qh, ());
-            wait_until(&mut q, st, START, "clipboard", |_| !sync.is_alive())?;
-        }
-        Ok(Line { of, q, conn, manager, device, seat })
-    }
-
-    fn close(self, st: &mut State) {
-        st.lost(self.of);
-        // The window may live on, for the next connection.
-        if let Some(k) = st.keyboards.remove(&self.of) {
-            k.release();
-        }
-        if self.device.version() >= 2 {
-            self.device.release();
-        }
-        self.seat.release();
-        let _ = self.conn.flush();
-    }
+    device: Device,
 }
 
 pub struct Focused {
@@ -152,13 +178,23 @@ pub struct Focused {
 
 impl Focused {
     pub fn new(windows: &Windows) -> Result<Focused, String> {
-        let mut f = Focused { lines: Vec::new(), st: State::default(), windows: windows.clone(), saw: Saw::new(), sliding: false };
-        f.follow()?;
+        let mut f = Self::snapshot(windows);
+        if f.lines.is_empty() {
+            return Err("this desktop has no clipboard".into());
+        }
+        f.saw = Saw::new();
         Ok(f)
     }
 
+    /// Capture the offer, not the contents. A menu request can use this without starting sync.
+    pub fn snapshot(windows: &Windows) -> Focused {
+        let mut f = Focused { lines: Vec::new(), st: State::default(), windows: windows.clone(), saw: None, sliding: false };
+        f.follow();
+        f
+    }
+
     /// Windows have come and gone.
-    fn follow(&mut self) -> Result<(), String> {
+    fn follow(&mut self) {
         let now = self.windows.all();
         while let Some(i) = self.lines.iter().position(|l| !now.iter().any(|w| Of(w.0) == l.of)) {
             // GNOME keeps a copy of what came over it.
@@ -169,19 +205,30 @@ impl Focused {
                 self.forget();
                 (self.st.source, self.st.pending) = (None, waits);
             }
-            self.lines.remove(i).close(&mut self.st);
+            self.lines.remove(i);
         }
-        let mut failed = None;
-        for (id, conn) in now {
+        for (id, device) in now {
             if !self.lines.iter().any(|l| l.of == Of(id)) {
-                match Line::open(id, conn, &mut self.st) {
-                    Ok(l) => self.lines.push(l),
-                    Err(e) => failed = Some(e),
-                }
+                self.lines.push(Line { of: Of(id), q: device.conn.new_event_queue(), device });
             }
         }
-        // One that has just closed is no reason to stop.
-        failed.filter(|_| self.lines.is_empty()).map_or(Ok(()), Err)
+        self.refresh();
+    }
+
+    fn refresh(&mut self) {
+        let focused = self.lines.iter().find_map(|l| {
+            let seat = l.device.seat.lock().unwrap();
+            seat.serial.map(|_| (l.of, seat.current().cloned()))
+        });
+        self.st.focused = focused.as_ref().map(|(of, _)| *of);
+        match focused {
+            Some((of, Some(s))) => self.st.selected(of, &s),
+            _ => self.st.at = None,
+        }
+    }
+
+    pub fn current(&self) -> bool {
+        self.st.at.as_ref().is_some_and(|(of, s)| self.lines.iter().any(|l| l.of == *of && l.device.seat.lock().unwrap().still(s)))
     }
 
     fn flush(&self) -> Result<(), String> {
@@ -189,17 +236,21 @@ impl Focused {
     }
 
     fn hear(&mut self, limit: Duration, wake: Option<&Wake>) -> Result<(), String> {
-        wait_shared(&mut self.lines.iter_mut().map(|l| &mut l.q).collect::<Vec<_>>(), &mut self.st, limit, wake)
+        wait_shared(&mut self.lines.iter_mut().map(|l| &mut l.q).collect::<Vec<_>>(), &mut self.st, limit, wake)?;
+        self.refresh();
+        Ok(())
     }
 
     /// Puts what waits for the keyboard on the clipboard, if a window has it now.
     fn settle(&mut self) {
-        let Some((of, serial)) = self.st.focused else { return };
+        let Some(of) = self.st.focused else { return };
         let Some(l) = self.lines.iter().find(|l| l.of == of) else { return };
+        let seat = l.device.seat.lock().unwrap();
+        let Some(serial) = seat.serial else { return };
         let Some(c) = self.st.pending.take() else { return };
-        let source = l.manager.create_data_source(&l.q.handle(), c.copied);
+        let source = l.device.manager.create_data_source(&l.q.handle(), c.copied);
         c.types.iter().for_each(|t| source.offer(t.clone()));
-        l.device.set_selection(Some(&source), serial);
+        l.device.proxy.set_selection(Some(&source), serial);
         (self.st.source, self.st.secret, self.st.types) = (Some((of, source)), c.secret, Some(c.types));
         self.st.known = Some(Vec::new());
     }
@@ -241,11 +292,9 @@ impl Focused {
         let Some(saw) = self.saw.as_ref().filter(|_| self.sliding) else { return };
         let locked = saw.locked();
         self.sliding = saw.on();
-        let told = self.lines.iter_mut().try_for_each(|l| {
-            let sync = l.conn.display().sync(&l.q.handle(), ());
-            wait_until(&mut l.q, &mut self.st, START, "clipboard", |_| !sync.is_alive())
-        });
-        self.st.locked |= locked && (told.is_err() || self.st.told || self.st.focused.is_none());
+        let caught_up = self.lines.iter().all(|l| l.device.caught_up());
+        self.refresh();
+        self.st.locked |= locked && (!caught_up || self.st.told || self.st.focused.is_none());
         self.look();
     }
 
@@ -263,7 +312,10 @@ impl Focused {
     /// it has it back, or another one has it.
     fn receive(&self, mime: &str) -> Result<PipeReader, String> {
         let (r, w) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
-        if let Some(o) = self.st.at.and_then(|of| self.st.offers.get(&of)) {
+        let Some((of, s)) = &self.st.at else { return Ok(r) };
+        let Some(l) = self.lines.iter().find(|l| l.of == *of) else { return Ok(r) };
+        let seat = l.device.seat.lock().unwrap();
+        if let Some(o) = s.offer.as_ref().filter(|_| seat.still(s)) {
             o.receive(mime.into(), w.as_fd());
         }
         self.flush()?;
@@ -347,7 +399,7 @@ impl Board for Focused {
     }
 
     fn sends(&mut self, any: bool, secrets: bool) {
-        if self.st.sends_now(any, secrets) && self.st.at.is_some_and(|of| self.st.offers.contains_key(&of)) {
+        if self.st.sends_now(any, secrets) && self.current() {
             // What is there now is from before.
             self.st.told = true;
             self.look();
@@ -359,7 +411,7 @@ impl Board for Focused {
     }
 
     fn arrived(&mut self) -> Result<(), String> {
-        self.follow()?;
+        self.follow();
         self.lines.iter_mut().try_for_each(|l| take_arrived(&mut l.q, &mut self.st))?;
         self.look();
         Ok(())
@@ -368,7 +420,7 @@ impl Board for Focused {
     fn wait(&mut self, wake: &Wake) -> Result<(), String> {
         // It was sent, or never will be.
         self.st.read = Vec::new();
-        self.follow()?;
+        self.follow();
         self.hear(if self.sliding { SLIDING } else { IDLE }, Some(wake))?;
         self.look();
         self.slid();
@@ -383,24 +435,6 @@ impl Board for Focused {
 impl Drop for Focused {
     fn drop(&mut self) {
         self.forget();
-        std::mem::take(&mut self.lines).into_iter().for_each(|l| l.close(&mut self.st));
-    }
-}
-
-impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
-    fn event(_: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
-}
-
-impl Dispatch<wl_seat::WlSeat, Of> for State {
-    fn event(s: &mut Self, seat: &wl_seat::WlSeat, ev: wl_seat::Event, of: &Of, _: &Connection, qh: &QueueHandle<Self>) {
-        let wl_seat::Event::Capabilities { capabilities: WEnum::Value(c) } = ev else { return };
-        let has = c.contains(wl_seat::Capability::Keyboard);
-        if has {
-            s.keyboards.entry(*of).or_insert_with(|| seat.get_keyboard(qh, *of));
-        } else if let Some(k) = s.keyboards.remove(of) {
-            k.release();
-            s.lost(*of);
-        }
     }
 }
 
@@ -416,54 +450,13 @@ impl State {
         more
     }
 
-    fn lost(&mut self, of: Of) {
-        self.focused.take_if(|f| f.0 == of);
-        if let Some(o) = self.offers.remove(&of) {
-            o.destroy();
+    fn selected(&mut self, of: Of, selection: &Arc<Selection>) {
+        if self.at.as_ref().is_some_and(|(_, s)| Arc::ptr_eq(s, selection)) {
+            return;
         }
-    }
-}
-
-impl Dispatch<wl_keyboard::WlKeyboard, Of> for State {
-    fn event(s: &mut Self, _: &wl_keyboard::WlKeyboard, ev: wl_keyboard::Event, of: &Of, _: &Connection, _: &QueueHandle<Self>) {
-        match ev {
-            wl_keyboard::Event::Enter { serial, .. } | wl_keyboard::Event::Key { serial, .. } => s.focused = Some((*of, serial)),
-            wl_keyboard::Event::Leave { .. } => s.lost(*of),
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<wl_data_device::WlDataDevice, Of> for State {
-    fn event(s: &mut Self, _: &wl_data_device::WlDataDevice, ev: wl_data_device::Event, of: &Of, _: &Connection, _: &QueueHandle<Self>) {
-        // Things dragged over the window are the window's business.
-        match ev {
-            wl_data_device::Event::Selection { id } => {
-                s.types = id.as_ref().and_then(|o| o.data::<Mimes>()).map(|m| m.lock().unwrap().clone());
-                if let Some(old) = s.offers.remove(of) {
-                    old.destroy();
-                }
-                s.offers.extend(id.map(|o| (*of, o)));
-                (s.at, s.told) = (Some(*of), true);
-            }
-            wl_data_device::Event::Enter { id: Some(o), .. } => o.destroy(),
-            _ => {}
-        }
-    }
-    event_created_child!(State, wl_data_device::WlDataDevice, [
-        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, Mimes::default()),
-    ]);
-}
-
-impl Dispatch<wl_data_offer::WlDataOffer, Mimes> for State {
-    fn event(_: &mut Self, _: &wl_data_offer::WlDataOffer, ev: wl_data_offer::Event, mimes: &Mimes, _: &Connection, _: &QueueHandle<Self>) {
-        if let wl_data_offer::Event::Offer { mime_type } = ev {
-            let mut m = mimes.lock().unwrap();
-            // Far more than any app offers.
-            if m.len() < 1000 {
-                m.push(mime_type);
-            }
-        }
+        self.types.clone_from(&selection.types);
+        self.at = Some((of, selection.clone()));
+        self.told = true;
     }
 }
 
@@ -487,15 +480,34 @@ impl Dispatch<wl_data_source::WlDataSource, Copied> for State {
     }
 }
 
-impl Dispatch<wayland_client::protocol::wl_callback::WlCallback, ()> for State {
-    fn event(_: &mut Self, _: &wayland_client::protocol::wl_callback::WlCallback, _: wayland_client::protocol::wl_callback::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
-}
-
-delegate_noop!(State: wl_data_device_manager::WlDataDeviceManager);
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_menu_and_a_reconnect_can_see_the_same_offer_without_sharing() {
+        let mut seat = Seat::default();
+        let files = Arc::new(Selection { types: Some(vec![FILE_LISTS[0].into()]), ..Selection::default() });
+        seat.replace(Some(files.clone()));
+        assert!(seat.current().is_none());
+        assert!(seat.focus(Some(1)));
+        for _ in 0..3 {
+            let mut reader = State::default();
+            reader.selected(Of(2), seat.current().unwrap());
+            assert_eq!(reader.types, files.types);
+            assert_eq!(reader.changes, 0);
+            assert!(reader.read.is_empty());
+            reader.told = false;
+            assert!(!seat.focus(Some(2)));
+            reader.selected(Of(2), seat.current().unwrap());
+            assert!(!reader.told);
+        }
+        seat.replace(Some(Arc::new(Selection::default())));
+        assert!(!seat.still(&files));
+        assert!(seat.focus(None));
+        seat.focus(Some(3));
+        assert!(seat.current().is_none());
+    }
 
     #[test]
     fn coming_back_to_the_window_is_not_a_new_copy() {
