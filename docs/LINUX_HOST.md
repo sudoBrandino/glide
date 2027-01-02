@@ -321,8 +321,9 @@ Glide also runs on GNOME and KDE Plasma with their Wayland sessions. X11 session
 `glide host` says so if your desktop doesn't work with Glide.
 
 KDE Plasma 5.27 on Ubuntu 24.04 and Plasma 6.3 on Debian 13 were tried in virtual machines without a
-graphics card, as host and as viewer. Clipboard sharing on both and file drops from Dolphin on Plasma 6.3
-still need to be checked again after the fixes.
+graphics card, as host and as viewer. Clipboard sharing and copied files work on both. Files dragged from
+Dolphin can get lost if you let go the moment they reach Glide's window, on Plasma 5.27 more often: hold them
+there briefly.
 
 GNOME 50.1 and KDE Plasma 6.6 on Ubuntu 26.04 and Plasma 6.8 on Fedora 45 were tried in virtual machines
 with test programs on the other side. On Fedora 45 with GNOME 51.2, only picture, input and clipboard were
@@ -426,6 +427,9 @@ It works as [above](#control-another-computer), with four differences on GNOME:
 - If a password manager on this computer ends right after you copied a password, GNOME keeps the text but not the
   mark that it is a secret, and Glide sends it like any other text once its window is active. So leave the password
   manager open, or turn **Clipboard sync** off.
+
+KDE Plasma loses that mark in the same way, whether it runs on this computer or on the one you control. There Glide sends the
+text at once.
 
 ## Update
 
@@ -549,7 +553,7 @@ When this PC is controlled:
   own (some games and design programs) and with a Hyprcursor-only theme: there it is part of the picture.
 - **After a restart** nobody can connect until somebody is signed in at the PC ([more](#after-a-restart)).
 - **Passwords you copy** are kept from the other computer only when the password manager marks them as
-  secret.
+  secret. KDE Plasma loses that mark when the password manager closes: leave it open, or turn **Clipboard sync** off.
 - **On GNOME,** if Glide is stopped by force while a password from the other computer is on the clipboard, it
   stays there until something else is copied.
 
