@@ -204,7 +204,7 @@ pub trait Devices: Send {
 pub type Connect = Box<dyn Fn(&str) -> Result<Box<dyn Devices>, String> + Send>;
 
 pub struct Injector {
-    /// A layout gap since the session last checked (§3.6). No typed text or lengths in the log.
+    /// A layout or delivery failure since the session last checked (§3.6).
     text_missing: bool,
     held: Held,
     connect_to: Connect,
@@ -416,9 +416,9 @@ impl InputSink for Injector {
             // With one of these held it would be a shortcut.
             InputEvent::Text(ref t) => {
                 if !self.held.all().iter().any(|r| matches!(r, Release::Key(usage) if SHORTCUT.contains(usage))) {
-                    let mut missing = false;
-                    self.with(|d| missing = !d.text(t.as_str()));
-                    self.text_missing |= missing;
+                    let mut complete = false;
+                    let sent = self.with(|d| complete = d.text(t.as_str()));
+                    self.text_missing |= !sent || !complete;
                 }
             }
             InputEvent::ReleaseAll => self.release_all(),
@@ -1219,18 +1219,30 @@ mod tests {
 
     #[test]
     fn missing_characters_are_reported_once() {
-        struct Keyboard;
+        struct Keyboard { fail_flush: bool }
         impl Devices for Keyboard {
             fn text(&mut self, text: &str) -> bool { text.is_ascii() }
             fn key(&mut self, _: u16, _: bool) {}
             fn motion(&mut self, _: f32, _: f32) {}
             fn button(&mut self, _: u8, _: bool) {}
             fn wheel(&mut self, _: f32, _: f32) {}
-            fn flush(&mut self) -> Result<(), String> { Ok(()) }
+            fn flush(&mut self) -> Result<(), String> {
+                if self.fail_flush { Err("gone".into()) } else { Ok(()) }
+            }
         }
         let mut i = without_desktop();
-        i.devices = Some(Box::new(Keyboard));
         let text = |s: &str| InputEvent::Text(crate::protocol::InputText::new(s.into()).unwrap());
+        i.will_type = || true;
+        assert_eq!(i.caps(), INPUT_CAPS_TEXT);
+        i.last_try = None;
+        i.handle(&text("ok"));
+        assert!(i.text_missing(), "no keyboard after trying to connect");
+        assert!(!i.text_missing());
+        i.devices = Some(Box::new(Keyboard { fail_flush: true }));
+        i.handle(&text("ok"));
+        assert!(i.text_missing(), "the desktop connection failed while sending");
+        assert!(!i.text_missing());
+        i.devices = Some(Box::new(Keyboard { fail_flush: false }));
         i.handle(&text("ok"));
         assert!(!i.text_missing());
         i.handle(&text("aäöü"));
