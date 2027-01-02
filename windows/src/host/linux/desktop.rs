@@ -3,7 +3,7 @@
 //! at the computer (docs/design/LINUX_DESKTOPS.md).
 
 use super::bus::Bus;
-use super::{gnome, kde, portal};
+use super::{clipboard, gnome, kde, portal};
 use crate::host::log;
 use crate::linux::replaced;
 use std::sync::Mutex;
@@ -20,7 +20,7 @@ pub enum Way {
 
 /// The way that works here. Err = none, with what to tell the user.
 pub fn way() -> Result<Way, String> {
-    let r = find();
+    let r = globals().and_then(|g| find(&g));
     // Once per change, not once per connection.
     static LAST: Mutex<Option<String>> = Mutex::new(None);
     let text = match &r {
@@ -43,11 +43,14 @@ pub fn notes() -> Option<String> {
     if ["WAYLAND_DISPLAY", "DISPLAY"].iter().all(|v| std::env::var_os(v).is_none()) {
         return None;
     }
-    note(find(), super::lock::gnome_locks_by_itself)
+    let globals = globals();
+    let clipboard = globals.as_ref().is_ok_and(|g| g.contents().with_list(clipboard::protocol).is_some());
+    note(globals.and_then(|g| find(&g)), clipboard, super::lock::gnome_locks_by_itself)
 }
 
-fn note(way: Result<(Way, Option<String>), String>, gnome_locks: impl FnOnce() -> bool) -> Option<String> {
-    match way {
+fn note(way: Result<(Way, Option<String>), String>, clipboard: bool, gnome_locks: impl FnOnce() -> bool) -> Option<String> {
+    let missing = !clipboard && matches!(way, Ok((Way::Protocols | Way::Kde | Way::Portal, _)));
+    let note = match way {
         Err(e) => Some(format!("Paired computers can't see this one: {e}.")),
         Ok((Way::Portal, why)) => {
             let asks = "The desktop asks here, at this computer, before another one may see and control it. Somebody has to be here the first time, and sometimes later.";
@@ -58,6 +61,12 @@ fn note(way: Result<(Way, Option<String>), String>, gnome_locks: impl FnOnce() -
                 .into(),
         ),
         Ok(_) => None,
+    };
+    if missing {
+        let why = "This desktop doesn’t let Glide share the clipboard with connected computers.";
+        Some(note.map_or(why.into(), |n| format!("{n} {why}")))
+    } else {
+        note
     }
 }
 
@@ -70,14 +79,17 @@ fn name(w: Way) -> &'static str {
     }
 }
 
+fn globals() -> Result<GlobalList, String> {
+    super::wl::Desktop::open().map(|(_, globals, ..)| globals).map_err(|e| x11().unwrap_or(e))
+}
+
 /// The way, and why it isn't the desktop's own.
-fn find() -> Result<(Way, Option<String>), String> {
-    let (_conn, globals, ..) = super::wl::Desktop::open().map_err(|e| x11().unwrap_or(e))?;
-    if protocols(&globals) {
+fn find(globals: &GlobalList) -> Result<(Way, Option<String>), String> {
+    if protocols(globals) {
         return Ok((Way::Protocols, None));
     }
     let bus = Bus::session();
-    let own = match kde::usable(&globals) {
+    let own = match kde::usable(globals) {
         Some(r) => Some(r.map(|()| Way::Kde)),
         None => bus.as_ref().ok().and_then(gnome::usable).map(|r| r.map(|()| Way::Gnome)),
     };
@@ -93,7 +105,7 @@ fn choose(own: Option<Result<Way, String>>, portal: bool) -> Result<(Way, Option
         Some(Err(why)) if portal => Ok((Way::Portal, Some(why))),
         Some(Err(why)) => Err(why),
         None if portal => Ok((Way::Portal, None)),
-        None => Err("this desktop doesn't let programs show and control the screen. Glide works with GNOME, KDE Plasma 6 and Hyprland".into()),
+        None => Err("this desktop doesn't let programs show and control the screen. Glide works with GNOME, KDE Plasma and Hyprland".into()),
     }
 }
 
@@ -114,12 +126,15 @@ mod tests {
 
     #[test]
     fn says_what_a_desktop_does_not_do() {
-        assert_eq!(note(Ok((Way::Kde, None)), || true), None);
-        assert_eq!(note(Ok((Way::Protocols, None)), || true), None);
-        assert_eq!(note(Ok((Way::Gnome, None)), || false), None);
-        assert!(note(Ok((Way::Portal, Some("KDE says no".into()))), || true).unwrap().ends_with("KDE says no."));
-        assert!(note(Ok((Way::Gnome, None)), || true).unwrap().contains("automatic lock"));
-        assert!(note(Err("GNOME 3 is too old".into()), || false).unwrap().ends_with("GNOME 3 is too old."));
+        assert_eq!(note(Ok((Way::Kde, None)), true, || true), None);
+        assert_eq!(note(Ok((Way::Protocols, None)), true, || true), None);
+        assert_eq!(note(Ok((Way::Gnome, None)), false, || false), None);
+        assert!(note(Ok((Way::Kde, None)), false, || false).unwrap().contains("clipboard"));
+        let both = note(Ok((Way::Portal, None)), false, || false).unwrap();
+        assert!(both.contains("asks here") && both.contains("clipboard"));
+        assert!(note(Ok((Way::Portal, Some("KDE says no".into()))), true, || true).unwrap().ends_with("KDE says no."));
+        assert!(note(Ok((Way::Gnome, None)), true, || true).unwrap().contains("automatic lock"));
+        assert!(note(Err("GNOME 3 is too old".into()), false, || false).unwrap().ends_with("GNOME 3 is too old."));
     }
 
     #[test]

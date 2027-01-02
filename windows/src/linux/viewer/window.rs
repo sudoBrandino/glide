@@ -150,6 +150,33 @@ struct Offered {
     agreed: AtomicBool,
 }
 
+/// KWin can hear the previous window reject a drag after it heard us accept it. Even a
+/// Copy action doesn't tell us whether the source still sees a target. Refresh on the
+/// first motion and at most once per 16 ms after that, using the serial from enter.
+struct Drag {
+    serial: u32,
+    last_motion: Option<u32>,
+}
+
+impl Drag {
+    fn motion(&mut self, time: u32) -> Option<u32> {
+        if self.last_motion.is_some_and(|last| time.wrapping_sub(last) < 16) {
+            return None;
+        }
+        self.last_motion = Some(time);
+        Some(self.serial)
+    }
+}
+
+fn accept(offer: &wl_data_offer::WlDataOffer, serial: u32, files: bool) {
+    use wl_data_device_manager::DndAction;
+    if offer.version() >= 3 {
+        let copy = if files { DndAction::Copy } else { DndAction::None };
+        offer.set_actions(copy, copy);
+    }
+    offer.accept(serial, files.then(|| FILE_LIST.into()));
+}
+
 /// A list of files dropped on the window. Whoever dragged them is writing it.
 pub struct Dropped {
     list: PipeReader,
@@ -211,7 +238,7 @@ pub(super) struct State {
     clipboard: Option<Device>,
     clipboard_changed: bool,
     /// Something dragged is over the window.
-    dragged: Option<wl_data_offer::WlDataOffer>,
+    dragged: Option<(wl_data_offer::WlDataOffer, Drag)>,
     dropped: Option<Dropped>,
     takes_files: bool,
     stage: Arc<Mutex<Stage>>,
@@ -994,23 +1021,29 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
     fn event(s: &mut Self, _: &wl_data_device::WlDataDevice, ev: wl_data_device::Event, _: &(), conn: &Connection, _: &QueueHandle<Self>) {
         use wl_data_device::Event as E;
         match ev {
-            E::Enter { serial, id: Some(o), .. } => {
-                let files = s.takes_files && o.data::<Offered>().is_some_and(Offered::files);
-                o.accept(serial, files.then(|| FILE_LIST.into()));
-                if o.version() >= 3 {
-                    let copy = if files { wl_data_device_manager::DndAction::Copy } else { wl_data_device_manager::DndAction::None };
-                    o.set_actions(copy, copy);
-                }
-                if let Some(old) = s.dragged.replace(o) {
+            E::Enter { serial, id, .. } => {
+                if let Some((old, _)) = s.dragged.take() {
                     old.destroy();
                 }
-                if !files {
-                    s.dragged.take().into_iter().for_each(|o| o.destroy());
+                let Some(o) = id else { return };
+                let files = s.takes_files && o.data::<Offered>().is_some_and(Offered::files);
+                accept(&o, serial, files);
+                if files {
+                    s.dragged = Some((o, Drag { serial, last_motion: None }));
+                } else {
+                    o.destroy();
                 }
             }
-            E::Leave => s.dragged.take().into_iter().for_each(|o| o.destroy()),
+            E::Motion { time, .. } if s.takes_files => {
+                if let Some((o, drag)) = &mut s.dragged {
+                    if let Some(serial) = drag.motion(time) {
+                        accept(o, serial, true);
+                    }
+                }
+            }
+            E::Leave => s.dragged.take().into_iter().for_each(|(o, _)| o.destroy()),
             E::Drop => {
-                let Some(offer) = s.dragged.take() else { return };
+                let Some((offer, _)) = s.dragged.take() else { return };
                 let Ok((list, to)) = std::io::pipe() else { return offer.destroy() };
                 offer.receive(FILE_LIST.into(), to.as_fd());
                 // `to` has to be closed here, or the list would never end.
@@ -1093,6 +1126,18 @@ mod tests {
         offer.add("text/uri-list".into());
         assert!(offer.files());
         assert!(!offer.agreed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn motion_renews_acceptance_with_the_enter_serial() {
+        let mut drag = Drag { serial: 107, last_motion: None };
+        assert_eq!(drag.motion(93193), Some(107));
+        assert_eq!(drag.motion(93194), None);
+        assert_eq!(drag.motion(93214), Some(107));
+        let mut next = Drag { serial: 132, last_motion: None };
+        assert_eq!(next.motion(u32::MAX - 5), Some(132));
+        assert_eq!(next.motion(3), None);
+        assert_eq!(next.motion(10), Some(132));
     }
 
     fn cursor(w: u32, h: u32, (hot_x, hot_y): (u32, u32)) -> CursorImage {

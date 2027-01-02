@@ -160,10 +160,18 @@ struct Clipboards {
     /// The running connection's.
     current: Option<Clipboard>,
     ended: Vec<Clipboard>,
+    unavailable: bool,
+    said_unavailable: bool,
 }
 
 impl Clipboards {
+    /// Once per viewer window, even if the host sends its capabilities again on reconnect.
+    fn warn(&mut self) -> bool {
+        self.sharing.on && self.unavailable && !std::mem::replace(&mut self.said_unavailable, true)
+    }
+
     fn end(&mut self) {
+        self.unavailable = false;
         if let Some(c) = self.current.take() {
             c.end();
             self.ended.push(c);
@@ -332,6 +340,7 @@ impl Extras for Beside {
                 }
                 let windows = self.windows.clone();
                 all.current = Clipboard::start_on(sync, Box::new(move || open_clipboard(&windows)), false).inspect_err(|e| crate::viewer_log!("no clipboard sync: {e}")).ok();
+                all.unavailable = all.current.is_none();
             }
             HostMsg::Clipboard(d) => all.current.iter().for_each(|c| c.apply(d.clone(), ClipboardPrivacy::Ordinary)),
             HostMsg::ClipboardWithPrivacy(d, p) => all.current.iter().for_each(|c| c.apply(d.clone(), p)),
@@ -1477,6 +1486,10 @@ impl View {
                 f.switch(now.on);
             }
         }
+        // The clipboard can fail before the window says “Connected”. Show this afterwards.
+        if !at_once && self.met && all.warn() {
+            self.note("Glide can’t sync the clipboard on this desktop");
+        }
     }
 
     /// Tells the host a window's size once it has settled; else how long that takes.
@@ -1841,6 +1854,18 @@ fn bit(button: u8) -> u8 {
 mod tests {
     use super::*;
     use crate::protocol::{CAP_FILES, CAP_VIEWER_FILE_CLIP};
+
+    #[test]
+    fn warns_once_only_when_clipboard_sharing_is_on() {
+        let mut all = Clipboards { unavailable: true, ..Clipboards::default() };
+        assert!(!all.warn());
+        all.sharing.on = true;
+        assert!(all.warn());
+        assert!(!all.warn());
+        all.end();
+        all.unavailable = true;
+        assert!(!all.warn());
+    }
 
     #[test]
     fn clipboard_sync_that_was_turned_off_is_off() {

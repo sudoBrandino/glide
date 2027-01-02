@@ -548,10 +548,11 @@ impl Devices for Input {
         self.typer.is_some()
     }
 
-    fn text(&mut self, text: &str) {
-        let Some(mut typer) = self.typer.take() else { return };
-        typer.type_text(text, None, |code, down| self.tell("NotifyKeyboardKeycode", (code, down)));
+    fn text(&mut self, text: &str) -> bool {
+        let Some(mut typer) = self.typer.take() else { return false };
+        let complete = typer.type_text(text, None, |code, down| self.tell("NotifyKeyboardKeycode", (code, down)));
         self.typer = Some(typer);
+        complete
     }
 
     fn motion(&mut self, x: f32, y: f32) {
