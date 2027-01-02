@@ -44,6 +44,7 @@ check_removal() {
   reinstall >"$work/again.log" 2>&1 || { tail -n 30 "$work/again.log"; die "installing it again fails"; }
   want "it still starts" glide --version
   want "a host started by hand survives an update" kill -0 "$old"
+  want "the update replaced the running executable" test ! "/proc/$old/exe" -ef /usr/bin/glide
   want "the unrelated glide survives an update" kill -0 "$other"
   want "the service was left running" eval "! stopped"
 
@@ -81,8 +82,8 @@ if command -v apt-get >/dev/null; then
   owned() { dpkg -S "$1" 2>/dev/null | grep -v "^glide-remote-desktop:"; }
 else
   pkg="$(ls "$OUT"/Glide-*-linux-x64.rpm)"
-  install() { dnf install -y --setopt=localpkg_gpgcheck=0 "$@"; }
-  reinstall() { rpm -U --replacepkgs "$pkg"; }
+  install() { dnf install -y "$@"; }
+  reinstall() { dnf reinstall -y "$pkg"; }
   remove() { dnf remove -y --no-autoremove glide-remote-desktop; }
   version() { rpm -q --qf '%{version}' glide-remote-desktop; }
   files() { rpm -ql glide-remote-desktop; }
