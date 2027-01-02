@@ -800,6 +800,8 @@ fn host_updates(ask: Arc<std::sync::OnceLock<crate::host::updates::Ask>>) -> Hos
 #[cfg(any(windows, target_os = "linux"))]
 fn start_link(late: Arc<std::sync::OnceLock<Late>>, updates: Arc<HostUpdates>, port: u16, host_name: String) -> Arc<crate::host::agent_link::AppLink> {
     use crate::host::agent_link::{AppLink, Handlers};
+    #[cfg(windows)]
+    let handover = late.clone();
     let (l1, l2, l3, l4, l5, l6) = (late.clone(), late.clone(), late.clone(), late.clone(), late.clone(), late);
     AppLink::start(Handlers {
         open_pairing: Box::new(move || {
@@ -825,6 +827,17 @@ fn start_link(late: Arc<std::sync::OnceLock<Late>>, updates: Arc<HostUpdates>, p
             }
         }),
         update_state: Box::new(move |step, percent, version| updates.tell(step, percent, version)),
+        #[cfg(windows)]
+        hand_over: Box::new(move || {
+            if let Some(l) = handover.get() {
+                if l.slot.retire_if_idle(|| {
+                    let now = std::time::Instant::now();
+                    l.ctx.window.in_use(now) || crate::host::privacy::in_use(now) || l.updates.hold()
+                }) {
+                    l.quit();
+                }
+            }
+        }),
         quit: Box::new(move || match l4.get() {
             Some(l) => l.quit(),
             None => std::process::exit(0),
@@ -1000,6 +1013,14 @@ pub fn main(argv: Vec<String>) -> ExitCode {
     };
     // What the app asks of the agent works once everything below exists.
     let late: Arc<std::sync::OnceLock<Late>> = Arc::new(std::sync::OnceLock::new());
+    #[cfg(windows)]
+    {
+        let late = late.clone();
+        crate::win::glide_app::msi::on_uninstall(move || match late.get() {
+            Some(l) => l.quit(),
+            None => std::process::exit(0),
+        });
+    }
     // Early: until then, being asked to end ends Glide at once.
     #[cfg(target_os = "linux")]
     {

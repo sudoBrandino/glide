@@ -58,6 +58,24 @@
          the limits of their rights, the service sets itself (secure::rights). -->
     <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
                   DowngradeErrorMessage="A newer version of Glide is already installed." />
+    <!-- Restart Manager cannot tell whether somebody is using this connection.
+         Disable its detection and shutdown. Let the running app hand over after
+         commit, and close only on uninstall. No FilesInUse dialog is authored. -->
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+    <Property Id="LIMITUI" Value="1" />
+    <Property Id="REBOOT" Value="ReallySuppress" />
+    <Binary Id="GlideLifecycle" SourceFile="$(var.Lifecycle)" />
+    <CustomAction Id="CloseGlide" BinaryRef="GlideLifecycle" DllEntry="CloseGlide"
+                  Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="RemoveGlideRun" BinaryRef="GlideLifecycle" DllEntry="RemoveGlideRun"
+                  Execute="deferred" Impersonate="yes" Return="ignore" />
+    <CustomAction Id="GlideReady" BinaryRef="GlideLifecycle" DllEntry="GlideReady"
+                  Execute="commit" Impersonate="no" Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="CloseGlide" Before="RemoveGlideRun" Condition='REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE' />
+      <Custom Action="RemoveGlideRun" Before="RemoveRegistryValues" Condition='REMOVE = "ALL" AND NOT UPGRADINGPRODUCTCODE' />
+      <Custom Action="GlideReady" Before="InstallFinalize" Condition='NOT REMOVE' />
+    </InstallExecuteSequence>
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
     <!-- Windows 10 or later (VersionNT64 is 603 for 8.1; 10 and 11 report 603 too, so check the
@@ -238,6 +256,8 @@
       <Component Id="InstallMarker" Bitness="always64">
         <RegistryValue Root="HKLM" Key="SOFTWARE\Glide\Installer" Name="InstallDir" Type="string"
                        Value="[INSTALLFOLDER]" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Glide\Installer" Name="ProductCode" Type="string" Value="[ProductCode]" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\Glide\Installer" Name="Ready" Type="integer" Value="0" />
         <RegistryValue Root="HKLM" Key="SOFTWARE\Glide\Installer" Name="Version" Type="string"
                        Value="$(var.Version)" />
       </Component>

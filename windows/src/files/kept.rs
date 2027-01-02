@@ -94,6 +94,8 @@ type AllowedFn = Arc<dyn Fn(&Who) -> bool + Send + Sync>;
 
 #[derive(Default)]
 pub(super) struct Store {
+    /// One extra reference per transfer worker until its last possible put.
+    workers: Arc<()>,
     out: Vec<KeptOut>,
     inc: Vec<KeptIn>,
     finished: Vec<Finished>,
@@ -293,6 +295,19 @@ impl Kept {
     /// Asks `f` about the transfer from `who`.
     pub(super) fn with_in<T>(&self, who: &Who, f: impl FnOnce(&Incoming) -> T) -> Option<T> {
         self.inner.0.lock().unwrap().inc.iter().find(|o| o.who == *who).map(|o| f(&o.inc))
+    }
+
+    /// Session teardown waits only briefly for disk I/O. Keep the host
+    /// alive across the gap between leaving the slot and saving a transfer.
+    pub(crate) fn worker(&self) -> Arc<()> {
+        self.inner.0.lock().unwrap().workers.clone()
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn holds_handover(&self) -> bool {
+        let s = self.inner.0.lock().unwrap();
+        Arc::strong_count(&s.workers) > 1 || !s.out.is_empty() || !s.inc.is_empty()
+            || !s.pastes.is_empty() || s.pastings.iter().any(KeptPasting::waits)
     }
 
     /// Is anything kept?

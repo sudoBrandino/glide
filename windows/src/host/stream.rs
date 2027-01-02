@@ -348,6 +348,8 @@ pub struct SessionSlot {
 
 #[derive(Default)]
 struct SlotState {
+    /// The idle host committed to an installer handover. Admit no more sessions.
+    retiring: bool,
     current: Option<(u64, Arc<AtomicBool>)>,
     /// `current` is a managed session.
     holder_managed: bool,
@@ -402,7 +404,7 @@ impl SessionSlot {
         let deadline = std::time::Instant::now() + wait;
         let mut g = self.state.lock().unwrap();
         loop {
-            if g.managed_busy() {
+            if g.retiring || g.managed_busy() {
                 return None;
             }
             let Some((old, stop)) = g.current.clone() else { break };
@@ -468,7 +470,7 @@ impl SessionSlot {
             return None;
         }
         let stop = Arc::new(AtomicBool::new(false));
-        if g.managed_busy() || g.files.len() >= FILES_SESSIONS_MAX {
+        if g.retiring || g.managed_busy() || g.files.len() >= FILES_SESSIONS_MAX {
             return None;
         }
         g.files.push(FilesSession { id, viewer, stop: stop.clone(), replaced: false, ended: None, moving: Box::new(|| false), name: None });
@@ -523,7 +525,7 @@ impl SessionSlot {
     /// copied without the screen. It ends the connections for files that are only open.
     pub fn reserve_managed(&self) -> bool {
         let mut g = self.state.lock().unwrap();
-        if g.taken() {
+        if g.retiring || g.taken() {
             return false;
         }
         for f in &mut g.files {
@@ -543,7 +545,7 @@ impl SessionSlot {
     /// is after `reserve_managed`, which LAN sessions respect).
     pub fn enter_managed(&self, id: u64) -> Option<Arc<AtomicBool>> {
         let mut g = self.state.lock().unwrap();
-        if g.current.is_some() {
+        if g.retiring || g.current.is_some() {
             return None;
         }
         let stop = Arc::new(AtomicBool::new(false));
@@ -567,6 +569,25 @@ impl SessionSlot {
         let here = g.taken() || !g.files.is_empty() || !g.door.is_empty();
         drop(g);
         here || self.kept.any() || self.files_kept.any()
+    }
+
+    /// Close admissions before checking holds outside the slot lock. Session
+    /// teardown runs before SlotLease::drop calls leave, but a transfer worker
+    /// may still be saving a reconnect after the bounded wait in SessionFiles.
+    #[cfg(any(windows, test))]
+    pub fn retire_if_idle(&self, other_busy: impl FnOnce() -> bool) -> bool {
+        {
+            let mut g = self.state.lock().unwrap();
+            if g.retiring || g.current.is_some() || g.reserved || !g.files.is_empty() || !g.door.is_empty() {
+                return false;
+            }
+            g.retiring = true;
+        }
+        if self.kept.holds_handover() || self.files_kept.holds_handover() || other_busy() {
+            self.state.lock().unwrap().retiring = false;
+            return false;
+        }
+        true
     }
 
     /// A managed session holds or has reserved the slot: LAN viewers are refused (busy).
@@ -776,6 +797,50 @@ mod tests {
         );
         let vf = HostMsg::VideoFrame { frame_id: 2, capture_time_us: 3, flags: 1, rects: None, data: vec![0, 0, 0, 1, 0x65] };
         assert_eq!(hex(&vf.encode()), "40020000000300000000000000010000000165");
+    }
+
+    #[test]
+    fn handover_never_evicts_a_session_or_admits_one_after_the_check() {
+        let slot = SessionSlot::default();
+        let screen = slot.enter(1, Duration::ZERO).unwrap();
+        assert!(!slot.retire_if_idle(|| false));
+        assert!(!screen.load(Ordering::SeqCst));
+        slot.leave(1);
+        let files = slot.enter_files(2, [1; 32], Duration::ZERO).unwrap();
+        assert!(!slot.retire_if_idle(|| false));
+        assert!(!files.load(Ordering::SeqCst));
+        slot.leave(2);
+        assert!(slot.reserve_managed());
+        assert!(!slot.retire_if_idle(|| false));
+        slot.release_managed();
+        assert!(slot.retire_if_idle(|| false));
+        assert!(slot.enter(3, Duration::ZERO).is_none());
+        assert!(slot.enter_files(4, [1; 32], Duration::ZERO).is_none());
+        assert!(!slot.reserve_managed());
+        assert!(slot.enter_managed(5).is_none());
+    }
+
+    #[test]
+    fn handover_reopens_admissions_when_a_hold_appears() {
+        let slot = SessionSlot::default();
+        assert!(!slot.retire_if_idle(|| {
+            assert!(slot.enter(1, Duration::ZERO).is_none());
+            assert!(!slot.reserve_managed());
+            true
+        }));
+        assert!(slot.enter(2, Duration::ZERO).is_some());
+        let worker = slot.kept.worker();
+        slot.leave(2);
+        assert!(!slot.retire_if_idle(|| false));
+        drop(worker);
+        assert!(slot.enter_files(3, [1; 32], Duration::ZERO).is_some());
+        let worker = slot.files_kept.worker();
+        slot.leave(3);
+        assert!(!slot.retire_if_idle(|| false));
+        drop(worker);
+        assert!(slot.reserve_managed());
+        slot.release_managed();
+        assert!(slot.retire_if_idle(|| false));
     }
 
     #[test]

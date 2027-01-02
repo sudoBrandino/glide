@@ -308,6 +308,22 @@ carries over because the code requirement doesn't change between releases. The W
 fixed UpgradeCode makes every release replace the previous one (MajorUpgrade); keep the same
 properties, or none (they are remembered).
 
+On Windows, the running app waits for the MSI to commit and for host sessions, viewer
+windows, file connections and pairing to finish. It starts the installed copy in the
+same user's session, keeping a background app in the notification area. The MSI never
+starts Glide as SYSTEM. A failed upgrade leaves the old app running. When upgrading
+from a release without this handover (including 1.1.1), or if Glide was started as
+administrator, quit and reopen Glide as a normal user once everyone has disconnected.
+Do the same if Windows Installer rollback is disabled. Windows then skips the
+[commit action](https://learn.microsoft.com/en-us/windows/win32/msi/commit-custom-actions)
+that tells the running Glide the installation succeeded.
+
+The MSI suppresses automatic restarts. If Windows Installer returns
+[3010](https://learn.microsoft.com/en-us/windows/win32/msi/error-codes), the install
+succeeded but Windows needs a restart to finish it. In an Intune Win32 app, map
+`3010` to [Soft reboot](https://learn.microsoft.com/en-us/intune/intune-service/apps/apps-win32-add)
+under **Program → Return codes**. Schedule that restart after sessions finish.
+
 **Windows Secure Screens.** Deploy the complete newer all-users MSI over the existing install
 so it can preserve access. Leave *Uninstall* unchecked for supersedence. The MSI doesn't
 support repair or modification. Don't replace individual programs with files from the ZIP.
@@ -345,7 +361,26 @@ $p = Get-ChildItem HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall |
 Start-Process msiexec.exe -Wait -ArgumentList "/x $($p.PSChildName) /qn"
 ```
 
-This removes the programs, shortcuts, firewall rules, sign-in entries and the policy values the
+Uninstalling ends connections. Before removing files, the MSI asks the installed Glide
+to close in every Windows session, including on a silent uninstall as SYSTEM. It gives
+the host up to 15 seconds to release input, restore the display and close files, then
+ends remaining processes from that installation. Other copies stay open.
+
+When you uninstall by hand with a Glide window open, Windows may ask you to close
+Glide before the MSI can do so. Choose **Ignore** to continue, or quit Glide from
+the notification area and choose **Retry**. **Cancel** at this prompt leaves Glide
+running. Silent removal (`/qn`) skips the question. If removal fails after Glide
+has closed, open it again locally to restore sharing and sign-in from its settings.
+
+The MSI removes its machine-wide sign-in entry. Before closing, each running Glide
+removes its user's `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Glide`
+entry if it points to this installation. This also works when SYSTEM or a different
+administrator uninstalls Glide. The MSI checks the account running the uninstall
+even if Glide wasn't open there. Users who weren't running Glide and whose account
+didn't run the uninstall may still have a matching entry. Remove it at their next
+sign-in after checking the target. Entries for other copies stay in place.
+
+Uninstalling removes the programs, shortcuts, firewall rules and the policy values the
 MSI wrote (values set by Group Policy or Intune stay until the policy is removed). Each user's
 `%APPDATA%\Glide` (settings, keys, enrollment) and `HKCU\Software\Glide` are left behind; delete them if needed, and revoke the
 devices in the console.

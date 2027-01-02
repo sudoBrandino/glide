@@ -1924,11 +1924,19 @@ impl Service {
         });
         {
             let sh = sh.clone();
-            std::thread::Builder::new().name("glide-files-out".into()).spawn(move || out_worker(&sh)).expect("spawn files-out");
+            let worker = sh.kept.worker();
+            std::thread::Builder::new().name("glide-files-out".into()).spawn(move || {
+                let _worker = worker;
+                out_worker(&sh);
+            }).expect("spawn files-out");
         }
         {
             let sh = sh.clone();
-            std::thread::Builder::new().name("glide-files-in".into()).spawn(move || in_worker(&sh, rx)).expect("spawn files-in");
+            let worker = sh.kept.worker();
+            std::thread::Builder::new().name("glide-files-in".into()).spawn(move || {
+                let _worker = worker;
+                in_worker(&sh, rx);
+            }).expect("spawn files-in");
         }
         Service { sh }
     }

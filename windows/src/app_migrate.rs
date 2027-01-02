@@ -11,6 +11,7 @@
 //! (the HKCU Run value "Glide Viewer"). Both are decided once and then saved.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// The one sign-in entry (HKCU, and HKLM for an MSI with HOSTAUTOSTART=1).
 pub const RUN_VALUE: &str = "Glide";
@@ -180,6 +181,82 @@ pub fn msi_version_ready(running: &str, installed: &str) -> bool {
     matches!((Version::parse(running), Version::parse(installed)), (Some(a), Some(b)) if a <= b)
 }
 
+/// Only hand over to the product we checked, after commit and while idle.
+pub fn msi_handover(original: &str, installed: Option<&str>, checked: &str, committed: bool, idle: bool) -> bool {
+    committed && idle && original != checked && installed == Some(checked)
+}
+
+/// An installed window can inherit a running host after a crash. Create
+/// fresh state on each connection, even when the same host reconnects.
+pub struct OlderMsiHost {
+    legacy: bool,
+    next: Option<Instant>,
+}
+
+impl OlderMsiHost {
+    pub fn connected(app: &str, host: &str) -> Option<Self> {
+        use crate::update::version::older;
+        older(host, app).then(|| Self { legacy: !older("1.1.1", host), next: None })
+    }
+
+    pub fn observe(&mut self, status: &crate::ipc::AgentStatus, now: Instant) {
+        if status.key.is_empty() || status.host_session != crate::ipc::HostSession::None || status.cloud_session.is_some()
+            || status.hold || !status.files_open.is_empty() || status.pairing_left.is_some()
+        {
+            self.next = None;
+            return;
+        }
+        // 1.1.1 ignores HandOver and doesn't report reconnect holds. Its
+        // files::kept::KEEP_FOR (30 min) outlasts PASTES_FOR (2 min),
+        // privacy::GRACE (10 s) and privacy::LEFT_ALONE (10 min).
+        let delay = if self.legacy { Duration::from_secs(30 * 60 + 1) } else { Duration::ZERO };
+        self.next.get_or_insert(now + delay);
+    }
+
+    /// The pipe sends only changes. Check the deadline on the supervisor's
+    /// timer, including retries if the host still has a transfer to resume.
+    pub fn message(&mut self, now: Instant) -> Option<crate::ipc::Msg> {
+        if now < self.next? {
+            return None;
+        }
+        self.next = Some(now + Duration::from_secs(5));
+        Some(if self.legacy { crate::ipc::Msg::Quit {} } else { crate::ipc::Msg::HandOver {} })
+    }
+}
+
+/// Keep a temporary gap in MSI-owned policy from turning off sharing. A
+/// missing commit action must never disable policy reloads indefinitely.
+pub fn wait_for_msi(since: &mut Option<Instant>, ready: bool, now: Instant) -> bool {
+    if ready {
+        *since = None;
+        return false;
+    }
+    now.duration_since(*since.get_or_insert(now)) < Duration::from_secs(180)
+}
+
+#[derive(Default)]
+pub struct MsiRetry {
+    product: String,
+    attempt: usize,
+    next: Option<Instant>,
+}
+
+impl MsiRetry {
+    pub fn due(&self, product: &str, now: Instant) -> bool {
+        self.product != product || self.next.is_none_or(|t| now >= t)
+    }
+
+    pub fn tried(&mut self, product: &str, now: Instant) {
+        if self.product != product {
+            self.product = product.into();
+            self.attempt = 0;
+        }
+        let delays = [5, 30, 120, 300];
+        self.next = Some(now + Duration::from_secs(delays[self.attempt]));
+        self.attempt = (self.attempt + 1).min(delays.len() - 1);
+    }
+}
+
 /// During takeover the old program deliberately still exists until its entries are safe.
 pub fn retarget_for_msi(current: Option<&Path>, current_exists: bool, msi_exe: &Path, old_dir: &Path) -> bool {
     retarget(current, current_exists, msi_exe)
@@ -283,6 +360,101 @@ pub fn run_value_is_ours(value: &str, glide_exe: &Path) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn msi_replaces_only_an_older_idle_host() {
+        use crate::ipc::{AgentStatus, HostSession, Msg};
+        let now = Instant::now();
+        for host in ["1.1.3", "1.1.4", "unknown"] {
+            assert!(OlderMsiHost::connected("1.1.3", host).is_none());
+        }
+        let mut host = OlderMsiHost::connected("1.1.3", "1.1.2").unwrap();
+        let mut s = AgentStatus::default();
+        host.observe(&s, now);
+        assert_eq!(host.message(now), None);
+        s.key = "ready".into();
+        host.observe(&s, now);
+        assert_eq!(host.message(now), Some(Msg::HandOver {}));
+        assert_eq!(host.message(now), None);
+        assert_eq!(host.message(now + Duration::from_secs(5)), Some(Msg::HandOver {}));
+        for session in [HostSession::Direct, HostSession::Cloud, HostSession::Files] {
+            s.host_session = session;
+            host.observe(&s, now);
+            assert_eq!(host.message(now + Duration::from_secs(60)), None);
+        }
+    }
+
+    #[test]
+    fn msi_legacy_host_needs_continuous_idle_on_one_connection() {
+        use crate::ipc::{AgentStatus, HostSession, Msg};
+        let connect = || OlderMsiHost::connected("1.1.2", "1.1.1").unwrap();
+        let mut host = connect();
+        let mut s = AgentStatus { key: "ready".into(), ..Default::default() };
+        let mut now = Instant::now();
+        let hold = Duration::from_secs(30 * 60);
+        host.observe(&s, now);
+        assert_eq!(host.message(now), None);
+        now += hold;
+        assert_eq!(host.message(now), None);
+        s.host_session = HostSession::Files;
+        host.observe(&s, now);
+        s.host_session = HostSession::None;
+        host.observe(&s, now);
+        now += hold;
+        assert_eq!(host.message(now), None);
+        s.hold = true;
+        host.observe(&s, now);
+        now += hold;
+        assert_eq!(host.message(now), None);
+        s.hold = false;
+        host.observe(&s, now);
+        now += hold;
+        let mut reconnected = connect();
+        reconnected.observe(&s, now);
+        now += Duration::from_secs(1);
+        host.observe(&s, now); // another idle report doesn't extend the wait
+        assert_eq!(host.message(now), Some(Msg::Quit {}));
+        assert_eq!(reconnected.message(now), None);
+        assert_eq!(reconnected.message(now + hold), Some(Msg::Quit {}));
+    }
+
+    #[test]
+    fn msi_policy_wait_expires_and_resets_only_when_ready() {
+        let now = Instant::now();
+        let mut since = None;
+        assert!(wait_for_msi(&mut since, false, now));
+        assert!(!wait_for_msi(&mut since, false, now + Duration::from_secs(180)));
+        assert!(!wait_for_msi(&mut since, false, now + Duration::from_secs(200)));
+        assert!(!wait_for_msi(&mut since, true, now + Duration::from_secs(201)));
+        assert!(wait_for_msi(&mut since, false, now + Duration::from_secs(202)));
+    }
+
+    #[test]
+    fn msi_retries_less_often_until_a_different_product_arrives() {
+        let mut now = Instant::now();
+        let mut retry = MsiRetry::default();
+        for seconds in [5, 30, 120, 300, 300] {
+            assert!(retry.due("new", now));
+            retry.tried("new", now);
+            now += Duration::from_secs(seconds);
+            assert!(!retry.due("new", now - Duration::from_secs(1)));
+        }
+        retry.tried("new", now);
+        assert!(retry.due("another", now));
+        retry.tried("another", now);
+        assert!(retry.due("another", now + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn installed_glide_waits_for_commit_and_idle() {
+        assert!(!msi_handover("old", Some("old"), "old", true, true));
+        assert!(!msi_handover("old", None, "new", true, true));
+        assert!(!msi_handover("old", Some("new"), "new", false, true));
+        assert!(!msi_handover("old", Some("new"), "new", true, false));
+        assert!(msi_handover("old", Some("new"), "new", true, true));
+        assert!(!msi_handover("old", Some("old"), "new", true, true)); // rolled back
+        assert!(!msi_handover("old", Some("third"), "new", true, true));
+    }
+
     struct Dword(Option<u32>);
     impl crate::cloud::managed::PolicySource for Dword {
         fn string(&self, _: &str) -> Option<String> {
@@ -304,6 +476,20 @@ mod tests {
         assert!(all.starts_with("This closes the connections to Studio and Laptop, the connection from the computer that controls this PC and Glide’s window.\n\nOther computers can’t control this one until"), "{all}");
         assert_eq!(quit_text(&["a", "b", "c", "d"], false, &["Studio"], false, false).unwrap(), "This closes your 4 connections to other computers and the connection through which Studio looks at files on this PC.");
         assert!(quit_text(&[], false, &["a", "b"], false, true).unwrap().starts_with("This closes the connections of 2 computers to files on this PC."));
+    }
+
+    #[test]
+    fn msi_failed_uninstall_restores_signin_from_saved_choices() {
+        let exe = Path::new(r"C:\Program Files\Glide\Glide.exe");
+        assert!(run_value_is_ours(&run_value(exe), exe));
+        assert!(!run_value_is_ours(&run_value(Path::new(r"D:\Glide\Glide.exe")), exe));
+        for (allow, open) in [(true, false), (false, true), (false, false)] {
+            let saved = Found { allow_control: Some(allow), open_at_signin: Some(open), ..Default::default() };
+            let next = plan(&saved);
+            assert_eq!(next.signin_entry && retarget(None, false, exe), allow || open);
+            assert_eq!((next.save_allow_control, next.save_open_at_signin), (None, None));
+            assert!(!plan(&Found { machine_run: true, ..saved }).signin_entry);
+        }
     }
 
     #[test]

@@ -43,17 +43,18 @@ icacls "${letter}:\" /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
 $secret = 'Gl1de!' + [guid]::NewGuid().ToString('N')
 if ($env:GITHUB_ACTIONS) { "::add-mask::$secret" }
 $password = ConvertTo-SecureString $secret -AsPlainText -Force
-New-LocalUser glideupdate -Password $password | Out-Null
-Add-LocalGroupMember -SID S-1-5-32-545 -Member glideupdate
-$as = [pscredential]::new('glideupdate', $password)
-$rule = @{ Name = 'glide-update-test'; DisplayName = 'Glide (update test)'; Direction = 'Inbound'; Action = 'Allow'; Protocol = 'TCP'; LocalPort = 7461
-           Program = "$env:SystemDrive\Users\glideupdate\AppData\Local\Programs\Glide\Glide.exe" }
-New-NetFirewallRule @rule | Out-Null
-$read = { $r = Get-NetFirewallRule -Name glide-update-test; "$($r.Enabled) $($r.Action) $($r.Profile) $(($r | Get-NetFirewallApplicationFilter).Program) $(($r | Get-NetFirewallPortFilter).LocalPort)" }
-$before = & $read
-
-$server = Start-Process python -ArgumentList '-m', 'http.server', $web, '--bind', '127.0.0.1', '--directory', "$work\feed" -PassThru -WindowStyle Hidden -RedirectStandardError "$work\web.txt"
+$account = $createdRule = $server = $null
 try {
+    $account = New-LocalUser glideupdate -Password $password
+    Add-LocalGroupMember -SID S-1-5-32-545 -Member glideupdate
+    $as = [pscredential]::new('glideupdate', $password)
+    $rule = @{ Name = 'glide-update-test'; DisplayName = 'Glide (update test)'; Direction = 'Inbound'; Action = 'Allow'; Protocol = 'TCP'; LocalPort = 7461
+               Program = "$env:SystemDrive\Users\glideupdate\AppData\Local\Programs\Glide\Glide.exe" }
+    $createdRule = New-NetFirewallRule @rule
+    $read = { $r = Get-NetFirewallRule -Name glide-update-test; "$($r.Enabled) $($r.Action) $($r.Profile) $(($r | Get-NetFirewallApplicationFilter).Program) $(($r | Get-NetFirewallPortFilter).LocalPort)" }
+    $before = & $read
+
+    $server = Start-Process python -ArgumentList '-m', 'http.server', $web, '--bind', '127.0.0.1', '--directory', "$work\feed" -PassThru -WindowStyle Hidden -RedirectStandardError "$work\web.txt"
     $p = Start-Process powershell.exe -Credential $as -LoadUserProfile -WorkingDirectory $work -PassThru -RedirectStandardOutput "$work\out.txt" -RedirectStandardError "$work\err.txt" `
         -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$work\update-user.ps1", '-Feed', "$work\feed", '-Web', $web, '-Small', "${letter}:", '-Asked', "$work\web.txt", '-Out', "$work\result.txt"
     $null = $p.Handle
@@ -71,13 +72,21 @@ try {
         Get-ChildItem "$env:SystemDrive\Users\glideupdate\AppData\Local\Glide\*.log" | ForEach-Object { "---- $($_.Name)"; Get-Content $_ }
         throw 'the test hung'
     }
+    $after = & $read
+    if ($after -ne $before) { throw "the firewall rule changed: $before -> $after" }
+    'ok   the firewall rule as before'
 } finally {
-    Get-Process Glide, powershell -IncludeUserName -ErrorAction SilentlyContinue | Where-Object UserName -like '*\glideupdate' | Stop-Process -Force -ErrorAction SilentlyContinue
-    $server | Stop-Process -Force -ErrorAction SilentlyContinue
+    if ($server) { $server | Stop-Process -Force -ErrorAction SilentlyContinue }
+    try {
+        if ($createdRule) { $createdRule | Remove-NetFirewallRule }
+    } finally {
+        if ($account) {
+            Get-Process Glide, powershell -IncludeUserName -ErrorAction SilentlyContinue |
+                Where-Object UserName -eq "$env:COMPUTERNAME\glideupdate" | Stop-Process -Force -ErrorAction SilentlyContinue
+            Remove-LocalUser -SID $account.SID
+        }
+    }
 }
-$after = & $read
-if ($after -ne $before) { throw "the firewall rule changed: $before -> $after" }
-'ok   the firewall rule as before'
 # As administrator it finishes nobody's update: this program could be anybody's.
 $admin = "$work\admin\.update\run"
 New-Item -ItemType Directory $admin | Out-Null

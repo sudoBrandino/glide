@@ -116,12 +116,17 @@ try {
     $FirewallExt = Join-Path $ExtDir 'wixext5\WixToolset.Firewall.wixext.dll'
     if (-not (Test-Path -LiteralPath $FirewallExt)) { throw "no wixext5\WixToolset.Firewall.wixext.dll in $FirewallPkg" }
 
+    # A native x64 DLL in the signed package. Only system libraries at runtime.
+    $Lifecycle = Join-Path $Work 'lifecycle.dll'
+    & gcc.exe -m64 -std=c11 -O2 -Wall -Wextra -Werror -static -shared -s -o $Lifecycle (Join-Path $PSScriptRoot 'wix\lifecycle.c') -ladvapi32 -lmsi
+    if ($LASTEXITCODE) { throw 'building the MSI actions failed' }
+
     $Msi = Join-Path $OutDir "Glide-$Version-windows-x64.msi"
     $candidate = Join-Path $Work "Glide-$Version-windows-x64.msi"
     Write-Host "==> MSI $MsiVersion from $ExeDir"
     & $Wix build -arch x64 -pdbtype none `
         -ext $FirewallExt `
-        -d "Version=$MsiVersion" -d "ExeDir=$ExeDir" -d "Notices=$(Join-Path $Root 'THIRD_PARTY_NOTICES.txt')" @Secure `
+        -d "Lifecycle=$Lifecycle" -d "Version=$MsiVersion" -d "ExeDir=$ExeDir" -d "Notices=$(Join-Path $Root 'THIRD_PARTY_NOTICES.txt')" @Secure `
         -o $candidate @Sources
     if ($LASTEXITCODE -ne 0) { throw 'wix build failed' }
 

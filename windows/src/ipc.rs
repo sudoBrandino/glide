@@ -402,7 +402,8 @@ pub enum Msg {
     Health {
         standing: crate::update::proof::Standing,
     },
-    /// The installed app asks the running per-user app to yield its mutex when idle.
+    /// The installed app asks the old app to yield its mutex when idle.
+    /// The app also asks its Windows host to stop only if still idle.
     HandOver {},
     /// Both false means the caller was refused.
     HandOverReply { accepted: bool, busy: bool },

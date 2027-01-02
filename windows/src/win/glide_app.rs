@@ -48,6 +48,7 @@ use windows::Win32::System::Registry::{RegDeleteKeyValueW, RegSetKeyValueW, HKEY
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+pub(crate) mod msi;
 pub(crate) mod switch;
 
 use super::pipe::{self, Conn};
@@ -168,9 +169,15 @@ struct State {
     #[cfg(feature = "secure-screens")]
     guided_pid: Option<u32>,
     switch_complete: bool,
+    replacement: Option<(String, Child)>,
+    msi_retry: migrate::MsiRetry,
+    policy_wait: Option<Instant>,
+    /// The installed host can reconnect after the window restarted.
+    older_host: Option<migrate::OlderMsiHost>,
 }
 
 struct App {
+    product: Option<String>,
     exe: PathBuf,
     /// Glide Cloud: the organization's computers are in a `--session org` window.
     org: bool,
@@ -239,7 +246,13 @@ pub fn main(mut l: AppLaunch) -> ExitCode {
     let name = wide(&mutex);
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("Glide.exe"));
     // Held (never closed) for the life of the process.
+    let restarting = msi::restarting();
     let handed_over = if switch::first(&name) {
+        None
+    } else if restarting {
+        if !msi::request(&name) {
+            return ExitCode::FAILURE;
+        }
         None
     } else {
         match hand_over(l, &exe, &name) {
@@ -257,11 +270,11 @@ pub fn main(mut l: AppLaunch) -> ExitCode {
         crate::viewer_log!("Glide app {} ({})", crate::version::display(), exe.display());
     }
     let org = apply_policy();
-    let _ = APP.set(App { exe: exe.clone(), org, state: Mutex::new(State::default()), hwnd: AtomicIsize::new(0) });
+    let _ = APP.set(App { product: msi::product(&exe), exe: exe.clone(), org, state: Mutex::new(State::default()), hwnd: AtomicIsize::new(0) });
 
     // Only relaunch the previous copy on rollback if it was actually running and handed over
     // (never blindly launch a dormant path discovered from Run/Start Menu).
-    let takeover = handed_over.map(|old| (old, true)).or_else(|| switch::discover(&exe).map(|old| (old, false)));
+    let takeover = if restarting { None } else { handed_over.map(|old| (old, true)).or_else(|| switch::discover(&exe).map(|old| (old, false))) };
     let (plan, switched) = if let Some((old, handed_over)) = takeover {
         crate::viewer_log!("switch: taking over from {}", old.display());
         let found = match switch::settings(&old) {
@@ -318,7 +331,7 @@ pub fn main(mut l: AppLaunch) -> ExitCode {
             st.open_at_signin = plan.open_at_signin;
             st.machine_run = machine_run();
         }
-        let act = app_args::activation(l, true, plan.open_at_signin);
+        let act = app_args::activation(l, !restarting, plan.open_at_signin);
         if l.background && !act.show_main && !act.this_computer && !migrate::keep_running(plan.allow_control || plan.open_at_signin, false, 0) {
             crate::viewer_log!("started at sign-in with nothing to do: exiting");
             super::packaged::wait_startup_task(Duration::from_secs(3));
@@ -333,7 +346,8 @@ pub fn main(mut l: AppLaunch) -> ExitCode {
         ensure_supervisor();
         (plan, false)
     };
-    let mut act = app_args::activation(l, true, plan.open_at_signin);
+    // A tray restart is not a sign-in, even if sign-in normally opens a window.
+    let mut act = app_args::activation(l, !restarting, plan.open_at_signin);
     if switched {
         if l.background && !act.show_main && !act.this_computer && !migrate::keep_running(plan.allow_control || plan.open_at_signin, false, 0) {
             crate::viewer_log!("switch finished at sign-in with nothing to keep running: exiting");
@@ -483,9 +497,17 @@ fn run_delete(name: &str) -> Result<(), String> {
     }
 }
 
+// Serialize the last Run write with uninstall in each process. A policy
+// reload or Settings window may already have decided to enable sign-in.
+static REMOVING: Mutex<bool> = Mutex::new(false);
+
 fn run_set(name: &str, value: &str) -> Result<(), String> {
     if super::packaged::is_packaged() {
         return Err(NO_RUN_IN_PACKAGE.into());
+    }
+    let removing = REMOVING.lock().unwrap_or_else(|e| e.into_inner());
+    if *removing {
+        return Ok(());
     }
     let (n, v) = (wide(name), wide(value));
     let bytes = (v.len() * 2) as u32;
@@ -871,6 +893,10 @@ fn reload_settings() {
     }
     let on = config_store().config.open_at_signin.unwrap_or(false);
     let policy = migrate::allow_control_policy(&[&RegSource::machine(), &RegSource::user()]);
+    // MajorUpgrade briefly removes the old product's policy before restoring it.
+    if app().product.is_some() && migrate::wait_for_msi(&mut state().policy_wait, msi::ready(), Instant::now()) && policy.is_none() {
+        return;
+    }
     let changed = {
         let mut st = state();
         st.open_at_signin = on;
@@ -1347,8 +1373,9 @@ fn hello(c: &Arc<Conn>, role: Role, id: Option<String>, version: &str) {
             }
             st.status = None;
             st.agent_note = None;
-            // An agent from another version (Glide was updated while it ran): replace it.
-            let stop = version != env!("CARGO_PKG_VERSION") || !st.allow;
+            let different = version != env!("CARGO_PKG_VERSION");
+            st.older_host = app().product.as_ref().and_then(|_| migrate::OlderMsiHost::connected(crate::update::running(), version));
+            let stop = (different && app().product.is_none()) || !st.allow;
             drop(st);
             if stop {
                 let _ = c.send(&Msg::Quit {});
@@ -1361,6 +1388,7 @@ fn hello(c: &Arc<Conn>, role: Role, id: Option<String>, version: &str) {
             let closing = (st.cancelled.remove(&id).is_some_and(|t| t.elapsed() < LAUNCH_GRACE) || st.quitting) && same;
             // It is connecting until it says otherwise.
             let doing = same.then_some(ipc::SessionState::Connecting);
+            st.msi_retry = Default::default();
             st.sessions.push(Session { pid: c.peer_pid, id, conn: c.clone(), doing, closing });
             drop(st);
             if same {
@@ -1378,6 +1406,7 @@ fn gone(c: &Arc<Conn>, role: Option<Role>) {
     match role {
         Some(Role::Agent) if st.agent_conn.as_ref().is_some_and(|a| Arc::ptr_eq(a, c)) => {
             st.agent_conn = None;
+            st.older_host = None;
             st.status = None;
             // Its prompts can't be answered any more.
             for (_, cancel) in st.prompts.drain() {
@@ -1398,11 +1427,6 @@ fn gone(c: &Arc<Conn>, role: Option<Role>) {
 fn from_agent(c: &Arc<Conn>, m: Msg) {
     match m {
         Msg::AgentStatus { status } => {
-            // The early pipe also lets us stop an agent during initialization. Its
-            // placeholder has no key yet, and can't handle pairing or prove readiness.
-            if status.key.is_empty() {
-                return;
-            }
             let pair = {
                 let mut st = state();
                 // A replaced agent may still have messages queued. Its status cannot
@@ -1411,8 +1435,18 @@ fn from_agent(c: &Arc<Conn>, m: Msg) {
                     return;
                 }
                 let now = Instant::now();
+                if let Some(host) = &mut st.older_host {
+                    host.observe(&status, now);
+                }
+                // A placeholder has no key yet, and can't pair or prove readiness.
+                if status.key.is_empty() {
+                    return;
+                }
                 if let Some(a) = st.agent.as_mut().filter(|a| a.child.id() == c.peer_pid) {
                     a.startup.ready(now);
+                }
+                if status.host_session != ipc::HostSession::None || status.cloud_session.is_some() || !status.files_open.is_empty() {
+                    st.msi_retry = Default::default();
                 }
                 st.status = Some((status, now));
                 std::mem::take(&mut st.pending_pair) && st.allow
@@ -1626,6 +1660,14 @@ fn supervise() {
                     }
                 }
             }
+            Want::Nothing if wanted && !stopping && !st.pending_pair && st.prompts.is_empty() => {
+                let Some(message) = st.older_host.as_mut().and_then(|host| host.message(now)) else { continue };
+                let Some(c) = st.agent_conn.clone() else { continue };
+                drop(st);
+                if pipe::process_exe_path(c.peer_pid).is_ok_and(|p| crate::setup::same_path(&p, &app().exe)) {
+                    let _ = c.send(&message);
+                }
+            }
             Want::Nothing => {}
         }
     }
@@ -1722,6 +1764,7 @@ fn run_ui(first: Activation, background: bool) -> ExitCode {
         update_tray();
         SetTimer(Some(hwnd), RELOAD_TIMER, 5000, None);
         check_firewall();
+        msi::watch();
         check_other_install(!background);
         // After the window: its notifications need the tray icon.
         super::reverse::start(super::reverse::Side {
