@@ -428,9 +428,6 @@ It works as [above](#control-another-computer), with four differences on GNOME:
   mark that it is a secret, and Glide sends it like any other text once its window is active. So leave the password
   manager open, or turn **Clipboard sync** off.
 
-KDE Plasma loses that mark in the same way, whether it runs on this computer or on the one you control. There Glide sends the
-text at once.
-
 ## Update
 
 Glide never looks for updates itself. The [releases page](https://github.com/sudoBrandino/glide/releases)
@@ -553,7 +550,8 @@ When this PC is controlled:
   own (some games and design programs) and with a Hyprcursor-only theme: there it is part of the picture.
 - **After a restart** nobody can connect until somebody is signed in at the PC ([more](#after-a-restart)).
 - **Passwords you copy** are kept from the other computer only when the password manager marks them as
-  secret. KDE Plasma loses that mark when the password manager closes: leave it open, or turn **Clipboard sync** off.
+  secret. On KDE Plasma, if Glide saw that mark, it also treats what the clipboard manager puts back when the
+  password manager closes as secret.
 - **On GNOME,** if Glide is stopped by force while a password from the other computer is on the clipboard, it
   stays there until something else is copied.
 
