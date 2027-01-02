@@ -149,11 +149,27 @@ impl Files {
     }
 
     /// The files copied on this computer. May take a while.
-    pub fn send_copied(&self, windows: &super::Windows) -> Result<(), String> {
-        let copied = super::open_clipboard(windows).and_then(|b| clipboard::copied_files_on(b.as_ref()));
+    pub fn send_copied(&self, selection: &super::Focused) -> Result<(), String> {
+        if Desk.locked() {
+            return Err("Unlock this computer to send files".into());
+        }
+        let copied = match clipboard::open() {
+            Ok(b) => clipboard::copied_files_on(b.as_ref()),
+            Err(e) if crate::host::linux::shows_clipboard() => Err(e),
+            Err(_) => {
+                let files = clipboard::copied_files_on(selection);
+                if !selection.current() {
+                    return Err("Copy the files again and try again".into());
+                }
+                files
+            }
+        };
         let paths = copied.map_err(|e| format!("Can’t read the clipboard: {e}"))?.paths;
         if paths.is_empty() {
             return Err("Copy files in this computer’s file manager first, or drag them onto this window".into());
+        }
+        if Desk.locked() {
+            return Err("Unlock this computer to send files".into());
         }
         self.service.send_paths(paths);
         Ok(())

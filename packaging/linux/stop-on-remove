@@ -1,0 +1,40 @@
+#!/bin/sh
+# Only on removal. Stop the services first so systemd won't start them again.
+if [ -d /run/systemd/system ]; then
+  for user in $(timeout 30 systemctl list-units --plain --no-legend 'user@*.service' | sed -n 's/^user@\([0-9]*\)\.service.*/\1/p'); do
+    timeout 30 systemctl --quiet --user --machine="$user@" stop glide-host.service || :
+  done
+fi
+
+# The installed program, including windows and hosts started by hand. Skip containers.
+ours() {
+  [ "$1/ns/mnt" -ef /proc/self/ns/mnt ] || return 1
+  [ "$1/exe" -ef /usr/bin/glide ] && return 0
+  # An update can leave the old program running. Arch's media player uses the same
+  # path, so also check for our .deb/.rpm starter or the Arch host's usage text.
+  [ "$(readlink "$1/exe" 2>/dev/null)" = '/usr/bin/glide (deleted)' ] &&
+    LC_ALL=C grep -aFq -e '/usr/lib/glide/glide-' -e 'glide --host-agent' "$1/exe" 2>/dev/null
+}
+
+set --
+for dir in /proc/[0-9]*; do
+  if ours "$dir" && kill -TERM "${dir##*/}" 2>/dev/null; then
+    set -- "$@" "$dir"
+  fi
+done
+
+# Give everyone the same grace period. A PID may have been reused in the meantime.
+for _ in 1 2 3; do
+  [ "$#" -gt 0 ] || exit 0
+  sleep 1
+  for dir do
+    shift
+    [ -e "$dir/exe" ] && set -- "$@" "$dir"
+  done
+done
+for dir do
+  if ours "$dir"; then
+    kill -KILL "${dir##*/}" 2>/dev/null || :
+  fi
+done
+exit 0

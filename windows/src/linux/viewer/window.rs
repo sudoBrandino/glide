@@ -1,6 +1,7 @@
 //! A session's window on a Wayland desktop: its surfaces, and what the user does in it as events.
 
 use super::contacts::Contacts;
+use super::focused_clipboard::Device;
 use super::keys::Key;
 use super::picture::{lay, pixels, steps, Kept, Layer, Stage, LAYERS, MENU, QUESTION, SCALE_ONE};
 use crate::connbar::Rect;
@@ -143,8 +144,7 @@ struct Scroll {
 /// What is being dragged, or was dropped.
 #[derive(Default)]
 struct Offered {
-    /// It is a list of files.
-    files: AtomicBool,
+    types: Mutex<Vec<String>>,
     /// The desktop and the app it comes from agreed that it can be dropped here. Only then an offer may
     /// be finished; at any other time that is an error, which closes the window.
     agreed: AtomicBool,
@@ -194,7 +194,22 @@ impl Monitor {
     }
 }
 
+impl Offered {
+    fn add(&self, mime: String) {
+        let mut types = self.types.lock().unwrap();
+        if types.len() < 1000 {
+            types.push(mime);
+        }
+    }
+
+    fn files(&self) -> bool {
+        self.types.lock().unwrap().iter().any(|t| t == FILE_LIST)
+    }
+}
+
 pub(super) struct State {
+    clipboard: Option<Device>,
+    clipboard_changed: bool,
     /// Something dragged is over the window.
     dragged: Option<wl_data_offer::WlDataOffer>,
     dropped: Option<Dropped>,
@@ -334,12 +349,16 @@ impl Window {
         let cursor_view = viewporter.get_viewport(&cursor_surface, &qh, ());
 
         super::contacts::ask_for_pens(&globals, &seat, &qh);
-        // Files can be dropped on it.
-        if let Ok(m) = globals.bind::<wl_data_device_manager::WlDataDeviceManager, _, _>(&qh, 1..=3, ()) {
-            m.get_data_device(&seat, &qh, ());
-        }
+        // Mutter sends a drag to just one data device. Keep the same one for the window's
+        // lifetime, including when clipboard sharing is off or a new session starts.
+        let clipboard = globals.bind::<wl_data_device_manager::WlDataDeviceManager, _, _>(&qh, 1..=3, ()).ok().map(|m| {
+            let device = m.get_data_device(&seat, &qh, ());
+            Device::new(conn.clone(), qh.clone(), m, device)
+        });
 
         let mut st = State {
+            clipboard,
+            clipboard_changed: false,
             dragged: None,
             dropped: None,
             takes_files: false,
@@ -391,6 +410,14 @@ impl Window {
         self.surface.attach(None, 0, 0);
         self.surface.commit();
         let _ = self.st.stage.lock().unwrap().conn.flush();
+    }
+
+    pub(super) fn clipboard(&self) -> Option<Device> {
+        self.st.clipboard.clone()
+    }
+
+    pub fn clipboard_changed(&mut self) -> bool {
+        std::mem::take(&mut self.st.clipboard_changed)
     }
 
     pub fn stage(&self) -> Arc<Mutex<Stage>> {
@@ -610,6 +637,7 @@ fn set_smallest(toplevel: &xdg_toplevel::XdgToplevel, frame: Option<&Frame>) {
 impl Drop for Window {
     fn drop(&mut self) {
         // The clipboard may hold on to the connection for a moment, which would keep the window there.
+        self.st.keyboard_focus(None);
         self.toplevel.destroy();
         let _ = self.q.flush();
     }
@@ -629,6 +657,12 @@ fn bind_outputs(globals: &GlobalList, qh: &QueueHandle<State>) -> Vec<Monitor> {
 }
 
 impl State {
+    fn keyboard_focus(&mut self, serial: Option<u32>) {
+        if let Some(d) = &self.clipboard {
+            self.clipboard_changed |= d.focus(serial);
+        }
+    }
+
     fn resize(&mut self, size: (i32, i32), scale: u32, qh: &QueueHandle<Self>) {
         let mut s = self.stage.lock().unwrap();
         if let Some(Err(e)) = self.frame.as_mut().map(|f| f.arrange(size, scale, &self.compositor, qh)) {
@@ -769,6 +803,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
         }
         if let Some(k) = s.keyboard.take_if(|_| !keyboard) {
             k.release();
+            s.keyboard_focus(None);
             s.events.push(Event::Focus(false));
         }
         if pointer && s.pointer.is_none() {
@@ -799,11 +834,16 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
             // Keys held at that moment belong to what came before (Super, to get here).
             wl_keyboard::Event::Enter { serial, .. } => {
                 s.serial = serial;
+                s.keyboard_focus(Some(serial));
                 s.events.push(Event::Focus(true));
             }
-            wl_keyboard::Event::Leave { .. } => s.events.push(Event::Focus(false)),
+            wl_keyboard::Event::Leave { .. } => {
+                s.keyboard_focus(None);
+                s.events.push(Event::Focus(false));
+            }
             wl_keyboard::Event::Key { serial, key, state: WEnum::Value(state), .. } => {
                 s.serial = serial;
+                s.keyboard_focus(Some(serial));
                 let code = xkb::Keycode::new(key.saturating_add(8));
                 let (sym, repeats) = s.xkb.as_ref().map_or((0, true), |x| (x.key_get_one_sym(code).raw(), x.get_keymap().key_repeats(code)));
                 s.events.push(Event::Key(Key { code: key, sym, repeats }, state != wl_keyboard::KeyState::Released));
@@ -946,7 +986,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
         use wl_data_device::Event as E;
         match ev {
             E::Enter { serial, id: Some(o), .. } => {
-                let files = s.takes_files && o.data::<Offered>().is_some_and(|l| l.files.load(Ordering::Relaxed));
+                let files = s.takes_files && o.data::<Offered>().is_some_and(Offered::files);
                 o.accept(serial, files.then(|| FILE_LIST.into()));
                 if o.version() >= 3 {
                     let copy = if files { wl_data_device_manager::DndAction::Copy } else { wl_data_device_manager::DndAction::None };
@@ -969,8 +1009,13 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
                 s.dropped = Some(Dropped { list, offer, conn: conn.clone() });
                 s.events.push(Event::Dropped);
             }
-            // The clipboard is read elsewhere (`host::linux::clipboard`).
-            E::Selection { id: Some(o) } => o.destroy(),
+            E::Selection { id } => {
+                let types = id.as_ref().and_then(|o| o.data::<Offered>()).map(|o| o.types.lock().unwrap().clone());
+                if let Some(d) = &s.clipboard {
+                    d.select(id, types);
+                    s.clipboard_changed = true;
+                }
+            }
             _ => {}
         }
     }
@@ -982,7 +1027,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
 impl Dispatch<wl_data_offer::WlDataOffer, Offered> for State {
     fn event(_: &mut Self, _: &wl_data_offer::WlDataOffer, ev: wl_data_offer::Event, o: &Offered, _: &Connection, _: &QueueHandle<Self>) {
         match ev {
-            wl_data_offer::Event::Offer { mime_type } if mime_type == FILE_LIST => o.files.store(true, Ordering::Relaxed),
+            wl_data_offer::Event::Offer { mime_type } => o.add(mime_type),
             // Older desktops send none.
             wl_data_offer::Event::Action { dnd_action } => {
                 let agreed = matches!(dnd_action, WEnum::Value(a) if a == wl_data_device_manager::DndAction::Copy);
@@ -1010,7 +1055,11 @@ delegate_noop!(State: wl_region::WlRegion);
 delegate_noop!(State: wl_shm_pool::WlShmPool);
 delegate_noop!(State: ignore wl_shm::WlShm);
 delegate_noop!(State: ignore wl_buffer::WlBuffer);
-delegate_noop!(State: ignore wl_callback::WlCallback);
+impl Dispatch<wl_callback::WlCallback, std::sync::mpsc::Sender<()>> for State {
+    fn event(_: &mut Self, _: &wl_callback::WlCallback, _: wl_callback::Event, done: &std::sync::mpsc::Sender<()>, _: &Connection, _: &QueueHandle<Self>) {
+        let _ = done.send(());
+    }
+}
 delegate_noop!(State: ignore wp_presentation::WpPresentation);
 delegate_noop!(State: wp_viewporter::WpViewporter);
 delegate_noop!(State: wp_viewport::WpViewport);
@@ -1026,6 +1075,16 @@ delegate_noop!(State: zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_uri_list_accepts_a_drop() {
+        let offer = Offered::default();
+        offer.add("text/plain".into());
+        assert!(!offer.files());
+        offer.add("text/uri-list".into());
+        assert!(offer.files());
+        assert!(!offer.agreed.load(Ordering::Relaxed));
+    }
 
     fn cursor(w: u32, h: u32, (hot_x, hot_y): (u32, u32)) -> CursorImage {
         CursorImage { w, h, hot_x, hot_y, bgra: [200, 100, 50, 128].repeat((w * h) as usize) }

@@ -4,8 +4,8 @@ if [ "$1" = configure ] && [ -z "$2" ]; then
   cat <<'END'
 Open Glide from the launcher to control your other computers.
 
-Nobody can connect to this one. To let your other computers control it, choose "This computer" there, or
-run this as yourself, not as root:
+The host is off on a first install. If you left it on, it starts at your next sign-in.
+To turn it on now, choose "This computer" in Glide or run this as yourself, without sudo:
 
   glide host on
 END

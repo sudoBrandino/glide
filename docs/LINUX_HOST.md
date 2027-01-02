@@ -57,7 +57,7 @@ The FFmpeg of [RPM Fusion](https://rpmfusion.org) works too, and encodes with le
 
 ## Let other computers in
 
-Letting others in is off after installing: nothing listens.
+The first time you install Glide, the host is off. Installing it again keeps your settings.
 
 Open **Glide** from the launcher and choose **Set up this computer** or **This computer**.
 
@@ -115,7 +115,11 @@ The same without the window. Run these on the PC, as yourself and not with `sudo
 | `glide host anywhere LINK` | Lets paired computers reach this one from anywhere, through [your own small server](USER_GUIDE.md#from-anywhere-with-your-own-server) |
 | `glide host anywhere`, `glide host anywhere off` | Shows which server that is, or turns it off |
 
-The picture travels over UDP, from this PC's port 7422, so a lost packet doesn't hold up
+If two users on this PC want to run hosts at the same time, they need different ports.
+The second user can set `"port": 7423` at the top level of their `~/.config/glide/host.json`
+and run `systemctl --user restart glide-host`.
+
+The picture travels over UDP, from this PC's port (7422 by default), so a lost packet doesn't hold up
 the ones after it. That needs no firewall rule of its own: this PC sends first, and the firewall lets the answers in.
 Where UDP doesn't get through, the picture uses the TCP connection. To keep everything on TCP, set
 `"udp": {"enabled": false}` in `~/.config/glide/host.json` and restart the host with
@@ -481,13 +485,18 @@ as a whole.
 
 ## Remove
 
+Removing the package ends all users' connections, closes Glide windows and stops hosts, including
+those started by hand with `glide --host-agent`. It leaves received files, settings, keys and pairings
+in place. If you leave the host on, it starts at your next sign-in after you install Glide again.
+Run `glide host off` before removal to keep it off.
+
 ```sh
-glide host off
+glide host off            # optional
 sudo pacman -Rs glide-remote-desktop    # Ubuntu, Debian: sudo apt purge …; Fedora: sudo dnf remove …
 rm -r ~/.config/glide     # optional: also forget the settings, this PC's keys and the pairings
 ```
 
-Removing the package leaves your keys in place. From the next version the host keeps
+From the next version the host keeps
 `glide-mldsa65-host-<hash>.key` in `~/.config/glide`. The viewer keeps
 `glide-mldsa65-viewer-<hash>.key` there too, or in `$XDG_CONFIG_HOME/glide` if set.
 Each name uses the SHA-256 hash of the corresponding public X25519 key. Deleting the
